@@ -511,23 +511,22 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
             '[EFFORT_PROFILE]: Quick Win'
         ].join('\n');
 
-    let GraphqlService, PullRequestService, RepositoryService, originalQuery, originalViewerLogin;
+    let GraphqlService, PullRequestService, originalQuery;
+
+    const approvalOperation = rest => ({
+        query : (...args) => GraphqlService.query(...args),
+        source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
+        rest
+    });
 
     test.beforeAll(async () => {
         GraphqlService      = (await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs')).default;
         PullRequestService  = (await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs')).default;
-        RepositoryService   = (await import('../../../../../../ai/services/github-workflow/RepositoryService.mjs')).default;
         originalQuery       = GraphqlService.query.bind(GraphqlService);
-        originalViewerLogin = RepositoryService.viewerLogin;
     });
 
     test.afterAll(() => {
-        GraphqlService.query          = originalQuery;
-        RepositoryService.viewerLogin = originalViewerLogin;
-    });
-
-    test.beforeEach(() => {
-        RepositoryService.viewerLogin = 'neo-gpt-emmy';
+        GraphqlService.query = originalQuery;
     });
 
     test('reviewer invited on clean base, then base moves before approval: conflict and unavailable refuse without mutating, and fresh positive submits one approval', async () => {
@@ -540,6 +539,7 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
         GraphqlService.query = async (query, variables) => {
             if (query.includes('GetPullRequestId')) {
                 return {
+                    viewer: {__typename: 'User', databaseId: 101, login: 'neo-gpt-emmy'},
                     repository: {
                         activationIssue: null,
                         pullRequest    : {
@@ -592,13 +592,14 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
             return PullRequestService.managePrReview(
                 {repo: 'neo-agent-brain', action: 'create', pr_number: 1900, state: 'APPROVED', body: VALID_APPROVAL_BODY},
                 {
-                    waitFn,
-                    execFn: async command => {
-                        if (command.includes('/requested_reviewers')) reviewerMutations++;
+                    ...approvalOperation(async (method, path) => {
+                        expect(method).toBe('GET');
+                        expect(path).toBe('/repos/neomjs/neo-agent-brain/pulls/1900');
                         const next = responses[Math.min(idx++, responses.length - 1)];
                         if (next instanceof Error) throw next;
-                        return next;
-                    }
+                        return JSON.parse(next.stdout);
+                    }),
+                    waitFn
                 }
             );
         };
@@ -681,15 +682,15 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
             {repo: 'neo-agent-brain', action: 'create', pr_number: 1900, state: 'APPROVED', body: VALID_APPROVAL_BODY},
             {
                 waitFn: async () => {},
-                execFn: async () => {
+                ...approvalOperation(async () => {
                     const response = mergeabilityResponse(true, {headSha: REVIEWED_HEAD, baseSha: MOVED_BASE, mergeableState: 'behind'});
                     // Simulate a concurrent push and base advance immediately after the final REST read
                     // before AddPullRequestReview executes: commitOID binds the approval to REVIEWED_HEAD,
                     // while the separate-read base limitation remains explicit.
                     remoteHeadOid = LATER_PUSHED_HEAD;
                     remoteBaseSha = LATER_BASE;
-                    return response;
-                }
+                    return JSON.parse(response.stdout);
+                })
             }
         );
         expect(approved.code).toBeUndefined();
@@ -712,11 +713,12 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
     test('COMMENT, REQUEST_CHANGES, review updates, and unacknowledged-RC approvals retain existing paths without REST mergeability reads', async () => {
         let   mergeabilityReads    = 0;
         const nonApprovalVariables = [],
-              failIfRead           = {execFn: async () => { mergeabilityReads++; throw new Error('unexpected mergeability read'); }};
+              failIfRead           = approvalOperation(async () => { mergeabilityReads++; throw new Error('unexpected mergeability read'); });
 
         GraphqlService.query = async (query, variables) => {
             if (query.includes('GetPullRequestId')) {
                 return {
+                    viewer: {__typename: 'User', databaseId: 101, login: 'neo-gpt-emmy'},
                     repository: {
                         activationIssue: {
                             id                            : 'I_kwDOUBzDFM15257',
@@ -780,11 +782,11 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
         );
         expect(unack.code).toBe('PR_REVIEW_STATE_VALIDATION_FAILED');
 
-        const overBudgetRc = await PullRequestService.managePrReview(
+        const unqualifiedRc = await PullRequestService.managePrReview(
             {repo: 'neo-agent-brain', action: 'create', pr_number: 1900, state: 'REQUEST_CHANGES', body: VALID_RC_BODY},
             failIfRead
         );
-        expect(overBudgetRc.code).toBe('PR_REVIEW_BUDGET_VALIDATION_FAILED');
+        expect(unqualifiedRc.code).toBe('PR_REVIEW_BUDGET_VALIDATION_FAILED');
 
         const comment = await PullRequestService.managePrReview(
             {repo: 'neo-agent-brain', action: 'create', pr_number: 1900, state: 'COMMENT', body: VALID_COMMENT_BODY},
