@@ -167,7 +167,7 @@ On a managed macOS Codex seat, the operator can restrict helpers to Luna or Terr
 
 Choose **Start** in Fleet. Brain reconciles the policy into the seat's private Codex configuration using the selected Codex CLI. It preserves the main model, reasoning effort and unrelated settings. On first installation, or when the executable definition changes, Start reports the fingerprint that needs review. Open the selected CLI's `/hooks` in that same `CODEX_HOME`, review and trust **Require fresh Terra or Luna helpers**, then retry Start. Future Starts verify the native trust state. An already-running chat can retain its earlier settings until the seat reloads.
 
-For each helper, supply an explicit Luna or Terra model and `fork_turns: "none"`. Give the helper the facts, file paths or symbols it needs in a brief. The guard rejects inherited history, unpinned bulk launches and resuming an unverified helper. A fresh helper still receives its ordinary system and workspace instructions.
+Fleet keeps an existing supported Luna or Terra helper default and otherwise selects Luna. It updates its own marked paragraph in the seat instructions on subsequent starts. For each launch, explicitly select either family and set `fork_turns: "none"`. Give the helper the facts, file paths or symbols it needs in a brief. The guard rejects inherited history, unpinned bulk launches and resuming an unverified helper. A fresh helper still receives its ordinary system and workspace instructions.
 
 ## Provision Git Commit Identity
 

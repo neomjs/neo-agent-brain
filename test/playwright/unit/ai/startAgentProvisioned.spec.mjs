@@ -463,6 +463,33 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         }
     });
 
+    test('release and bench refusals precede an invalid Codex policy, including a policy-time race', async () => {
+        const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-codex-admission-')));
+        try {
+            const agents = repoAgent('a'), seatHome = path.join(root, 'a');
+            Object.assign(agents.a, {harnessType:'codex-desktop', seatHome});
+            await fs.mkdir(seatHome);
+            await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), '{"policy":"unknown"}');
+            const lifecycle = makeLifecycle({agents});
+            let   reads     = 0, participation = {status:'operator_benched', reason:'paused', since:'2026-10-05T12:00:00.000Z'};
+            const start     = readParticipation => startAgentProvisioned({
+                lifecycleService:lifecycle, agentId:'a', managedRoot:root, instanceRoot:root,
+                ensureRepo:makeEnsureRepo(path.join(seatHome, 'repo')),
+                prepareWorkspace:makePrepareWorkspace(), agentosRuntimeRoot:'/installed/neo', readParticipation
+            });
+            await expect(start(async () => participation)).rejects.toThrow(/benched while its start was being prepared/);
+            Object.assign(agents.a, {launchOwner:'external', launchOwnerSince:'2026-10-05T12:00:00.000Z'});
+            await expect(start(async () => null)).rejects.toThrow(/released while its start was being prepared/);
+            Object.assign(agents.a, {launchOwner:'fleet', launchOwnerSince:null});
+            await expect(start(async () => ++reads === 1 ? {status:'active'} : participation))
+                .rejects.toThrow(/benched while its start was being prepared/);
+            expect(reads).toBe(2);
+            expect(lifecycle.calls.start).toHaveLength(0)
+        } finally {
+            await fs.rm(root, {recursive:true, force:true})
+        }
+    });
+
     test('provisions the target, binds AgentOS runtime, then launches from the target root', async () => {
         const events           = [],
               lifecycle        = makeLifecycle({agents: repoAgent('a'), events}),

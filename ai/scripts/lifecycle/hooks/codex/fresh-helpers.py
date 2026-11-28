@@ -4,7 +4,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-MODELS = {"gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"}
+MODELS = set()  # Filled from Fleet's allowed helper models before hashing.
 GUIDANCE = ('Start a new helper with fork_turns="none" and explicit model '
             '"gpt-6-luna" or "gpt-6.1-terra" (5.6 Luna/Terra also allowed). '
             'Pass only a short, self-contained brief.')

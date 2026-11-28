@@ -83,6 +83,45 @@ test('the projected hook accepts only an explicit fresh Terra or Luna launch', a
     expect(decide('resume_agent', {})).toBe('deny')
 });
 
+test('refreshes a versioned instruction block in place and preserves every permitted resident default', async () => {
+    const home   = '/tmp/helper-policy', cwd = '/tmp/checkout', begin = '<!-- Fleet Codex helper policy begin -->',
+          end    = '<!-- Fleet Codex helper policy end -->',
+          before = 'Operator heading\r\n\r\n', after = '\r\n\r\nOperator footer',
+          old    = before + begin + '\r\nEarlier rule.\r\nSecond old line.\r\n' + end + after;
+    for (const model of ['gpt-6-luna','gpt-6.1-terra','gpt-5.6-luna','gpt-5.6-terra','gpt-6.2-sol']) {
+        const native = nativeConfig(home, {developer_instructions:old, agents:{default_subagent_model:model}});
+        await reconcileCodexHelperPolicy({home, cwd, request:native.request});
+        expect(native.local.agents.default_subagent_model).toBe(model === 'gpt-6.2-sol' ? 'gpt-6-luna' : model);
+        const text = native.local.developer_instructions;
+        expect(text.startsWith(before + begin + '\r\n')).toBe(true);
+        expect(text.endsWith('\r\n' + end + after)).toBe(true);
+        expect(text).not.toContain('old line');
+        expect(text.split(begin)).toHaveLength(2);
+        native.calls.length = 0;
+        await reconcileCodexHelperPolicy({home, cwd, request:native.request});
+        expect(native.calls.map(c => c.method)).toEqual(['config/read','hooks/list']);
+        expect(native.local.developer_instructions).toBe(text)
+    }
+});
+
+test('adopts the exact pilot paragraph and refuses ambiguous markers before writing', async () => {
+    const home   = '/tmp/helper-policy', cwd = '/tmp/checkout',
+          pilot  = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
+          older  = pilot.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
+          suffix = '\n\nQuoted for context: ' + pilot;
+    for (const legacy of [pilot,older]) {
+        const native = nativeConfig(home, {developer_instructions:'Keep my header\n\n' + legacy + suffix});
+        await reconcileCodexHelperPolicy({home,cwd,request:native.request});
+        const next = native.local.developer_instructions;
+        expect(next.startsWith('Keep my header\n\n<!-- Fleet Codex helper policy begin -->')).toBe(true);
+        expect(next.endsWith('<!-- Fleet Codex helper policy end -->'+suffix)).toBe(true);
+        expect(next.slice(0,-suffix.length)).not.toContain(legacy)
+    }
+    const native = nativeConfig(home, {developer_instructions:'<!-- Fleet Codex helper policy begin -->\nResident notes'});
+    await expect(reconcileCodexHelperPolicy({home,cwd,request:native.request})).rejects.toThrow('Ambiguous managed');
+    expect(native.calls.map(c => c.method)).toEqual(['config/read'])
+});
+
 test('follow-ups only reach the current family’s open, fresh, lightweight helper', async () => {
     const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-family-')));
     const db   = new Database(path.join(home, 'state_5.sqlite'));

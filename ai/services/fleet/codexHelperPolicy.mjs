@@ -6,14 +6,42 @@ import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
 import {deriveCodexHome}         from './deriveHarnessLaunchSpec.mjs';
 import {withCodexAppServer}      from './codexAppServer.mjs';
 
-const marker       = '.neo-codex-helper-policy.json',
-      policy       = 'fresh-terra-luna',
-      label        = 'Require fresh Terra or Luna helpers',
-      matcher      = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
-      instructions = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
-      source       = new URL('../../scripts/lifecycle/hooks/codex/fresh-helpers.py', import.meta.url);
+const marker          = '.neo-codex-helper-policy.json',
+      policy          = 'fresh-terra-luna',
+      label           = 'Require fresh Terra or Luna helpers',
+      matcher         = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
+      helperModels    = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+      modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
+      begin           = '<!-- Fleet Codex helper policy begin -->',
+      end             = '<!-- Fleet Codex helper policy end -->',
+      instructions    = 'Choose an explicit Terra or Luna model for each helper and set fork_turns="none". Give it a short, self-contained brief with useful file paths or symbols. Keep the parent transcript out of the brief.',
+      unmarked        = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
+      earlierUnmarked = unmarked.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
+      source          = new URL('../../scripts/lifecycle/hooks/codex/fresh-helpers.py', import.meta.url);
 
 const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\"'\"'") + "'";
+
+/** @summary Update only Fleet's delimited paragraph, adopting the exact unmarked pilot text in place. */
+function helperInstructions(existing) {
+    const newline = existing.includes('\r\n') ? '\r\n' : '\n',
+          block   = [begin, instructions, end].join(newline),
+          markers = [...existing.matchAll(/^<!-- Fleet Codex helper policy (begin|end) -->$/gm)];
+
+    if (markers.length) {
+        if (markers.length !== 2 || markers[0][0] !== begin || markers[1][0] !== end) {
+            throw new Error('Ambiguous managed Codex helper instruction block')
+        }
+        return existing.slice(0, markers[0].index) + block + existing.slice(markers[1].index + end.length)
+    }
+    let   adopted  = false;
+    const migrated = existing.replace(/^GPT helper launches[^\r\n]*$/gm, line => {
+        if (line !== unmarked && line !== earlierUnmarked) return line;
+        if (adopted) return '';
+        adopted = true;
+        return block
+    });
+    return adopted ? migrated : [existing, block].filter(Boolean).join(newline + newline)
+}
 
 /** @summary Read the operator's bounded, non-executable enrollment outside the replaceable harness home. */
 async function enrolled(seatHome) {
@@ -36,13 +64,17 @@ async function enrolled(seatHome) {
 
 /**
  * @summary Reconcile only the enrolled seat's helper declaration by optimistic native config update.
- * Codex hashes the inline command and home binding. A definition change requires its own native review.
+ * Codex hashes the inline Python body, interpreter and home binding. The continuation check reads
+ * Codex's state_5.sqlite and first rollout record; revalidate those contracts on a Codex upgrade.
  * @param {Object} options Private Codex home, checkout and sequential native request function.
  * @returns {Promise<Object>} Codex's enabled flag, definition fingerprint and native trust status.
  */
 export async function reconcileCodexHelperPolicy({home, cwd, request}) {
-    const configPath = path.join(home, 'config.toml'),
-          command    = '/usr/bin/python3 -I -S -c ' + quote(await fs.readFile(source, 'utf8')) + ' ' + quote(home) +
+    const template = await fs.readFile(source, 'utf8');
+    if (!template.includes(modelSlot)) throw new Error('Missing model declaration in Codex helper hook template');
+    const hook       = template.replace(modelSlot, '{' + helperModels.map(model => JSON.stringify(model)).join(', ') + '}'),
+          configPath = path.join(home, 'config.toml'),
+          command    = '/usr/bin/python3 -I -S -c ' + quote(hook) + ' ' + quote(home) +
               " || { echo 'Neo helper policy unavailable; refusing helper call.' >&2; exit 2; }",
           declaration = {matcher, hooks:[{type:'command', command, timeout:5, statusMessage:label}]},
           settings = await request('config/read', {includeLayers:true, cwd}),
@@ -59,9 +91,10 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
     if (!isDeepStrictEqual(own[0], declaration)) {
         replace('hooks.PreToolUse', own.length ? groups.map(group => group === own[0] ? declaration : group) : [...groups, declaration])
     }
-    if (local.agents?.default_subagent_model !== 'gpt-6-luna') replace('agents.default_subagent_model', 'gpt-6-luna');
+    if (!helperModels.includes(local.agents?.default_subagent_model)) replace('agents.default_subagent_model', 'gpt-6-luna');
     const existing = local.developer_instructions ?? '';
-    if (!existing.includes(instructions)) replace('developer_instructions', [existing, instructions].filter(Boolean).join('\n\n'));
+    const updated  = helperInstructions(existing);
+    if (updated !== existing) replace('developer_instructions', updated);
     if (edits.length) {
         await request('config/batchWrite', {edits, expectedVersion:layer.version, filePath:configPath, reloadUserConfig:true})
     }
@@ -76,6 +109,11 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
     return {enabled, trustStatus, fingerprint:currentHash}
 }
 
+/** @summary Whether a managed seat has a Codex home where an operator can enroll a helper policy. */
+export function canConfigureCodexHelpers(agent) {
+    return ['codex', 'codex-desktop'].includes(agent.harnessType) && !agent.metadata?.launch && Boolean(agent.seatHome)
+}
+
 /**
  * @summary Before a managed Start, require the enrolled Codex seat's exact guard to be active.
  * Unenrolled and other-harness seats need no Codex CLI operation. Fleet never writes a trust hash.
@@ -83,8 +121,7 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
  * @returns {Promise<void>}
  */
 export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolveBinary, signal}) {
-    if (!['codex','codex-desktop'].includes(agent.harnessType) || agent.metadata?.launch || !agent.seatHome ||
-        !await enrolled(agent.seatHome)) return;
+    if (!canConfigureCodexHelpers(agent) || !await enrolled(agent.seatHome)) return;
 
     const home = deriveCodexHome({harnessType:agent.harnessType, instanceHome:deriveAgentInstanceHome({
         instanceRoot, agentId:agent.id, harnessType:agent.harnessType
