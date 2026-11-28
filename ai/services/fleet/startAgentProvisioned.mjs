@@ -1,8 +1,9 @@
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR}     from './mcpServers.mjs';
 import {ensureAgentRepo, ensureAgentRepos, fastForwardAgentRepo}
     from './ensureAgentRepo.mjs';
-import {installSeatDependencies}  from './installAgentRepoDependencies.mjs';
-import {LAUNCH_ADMISSION_REASONS} from '../../../src/fleet/contract/launchAdmission.mjs';
+import {installSeatDependencies}                            from './installAgentRepoDependencies.mjs';
+import {canConfigureCodexHelpers, requireCodexHelperPolicy} from './codexHelperPolicy.mjs';
+import {LAUNCH_ADMISSION_REASONS}                           from '../../../src/fleet/contract/launchAdmission.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, servedPlaneBinding, tenantProvesSeat}
     from './launchCredentialOwners.mjs';
 import {launchRefusalOf}                      from '../../../src/fleet/contract/launchAuthority.mjs';
@@ -84,16 +85,34 @@ function validAntigravityStartContext(context) {
  * @throws {Error} when the seat's launch authority was released, or its identity benched, while preparation ran.
  * @private
  */
-async function spawnPermitted({lifecycleService, registry, agentId, startOptions, readParticipation}) {
-    const participation = readParticipation ? await readParticipation() : null,
-          definition    = registry.getAgent(agentId),
-          released      = launchRefusalOf(definition),
-          refusal       = released ?? launchRefusalOf(definition, participation);
+async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, agentId, startOptions, readParticipation}) {
+    const checkAdmission = participation => {
+        const definition = registry.getAgent(agentId),
+              released   = launchRefusalOf(definition),
+              refusal    = released ?? launchRefusalOf(definition, participation);
 
-    startOptions?.startSignal?.throwIfAborted();
+        startOptions?.startSignal?.throwIfAborted();
+        if (refusal) {
+            throw new Error(`startAgentProvisioned: agent '${agentId}' was ${refusal}; it was ${released ? 'released' : 'benched'} while its start was being prepared, so the harness is not spawned.`)
+        }
+    };
 
-    if (refusal) {
-        throw new Error(`startAgentProvisioned: agent '${agentId}' was ${refusal}; it was ${released ? 'released' : 'benched'} while its start was being prepared, so the harness is not spawned.`)
+    checkAdmission(readParticipation ? await readParticipation() : null);
+    if (canConfigureCodexHelpers(agent)) {
+        try {
+            await requireCodexHelperPolicy({
+                agent, instanceRoot, cwd:startOptions?.cwd, signal:startOptions?.startSignal,
+                resolveBinary: () => {
+                    if (startOptions?.remoteMcpCapability?.binaryPath) return startOptions.remoteMcpCapability.binaryPath;
+                    const generation = lifecycleService.selectedHarnessGeneration(agent.harnessType);
+                    return generation ? lifecycleService.harnessGenerationLaunch(agent.harnessType, generation).binaryPath :
+                        lifecycleService.getHarnessBinaryPath('codex')
+                }
+            })
+        } finally {
+            // A release, bench or Stop during the native check takes precedence over its result.
+            checkAdmission(readParticipation ? await readParticipation() : null);
+        }
     }
 
     return startOptions ? lifecycleService.start(agentId, startOptions) : lifecycleService.start(agentId)
@@ -521,7 +540,8 @@ async function provisionAgent({
 
         await readOffered();
 
-        return spawnPermitted({lifecycleService, registry, agentId, readParticipation, startOptions: {resolvedCredential, startSignal}});
+        return spawnPermitted({lifecycleService, registry, agent, instanceRoot:instanceRoot ?? lifecycleService.getInstanceRoot?.(),
+            agentId, readParticipation, startOptions: {resolvedCredential, startSignal}});
     }
 
     // The identity the seat's commits carry, resolved before anything is cloned or bound: without one, every commit
@@ -942,6 +962,8 @@ async function provisionAgent({
         status = await spawnPermitted({
             lifecycleService,
             registry,
+            agent,
+            instanceRoot: seatInstanceRoot,
             agentId,
             readParticipation,
             startOptions: {

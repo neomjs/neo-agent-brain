@@ -1,0 +1,240 @@
+import {test, expect}                                         from '@playwright/test';
+import fs                                                     from 'node:fs/promises';
+import os                                                     from 'node:os';
+import path                                                   from 'node:path';
+import {spawnSync}                                            from 'node:child_process';
+import Database                                               from 'better-sqlite3';
+import {reconcileCodexHelperPolicy, requireCodexHelperPolicy} from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
+
+const label = 'Require fresh Terra or Luna helpers';
+
+// Model native config layers and hook reporting independently of TOML serialization.
+function nativeConfig(home, initial = {}) {
+    const file    = path.join(home, 'config.toml');
+    let   local   = structuredClone(initial), version = 1, enabled = true, trustStatus = 'trusted', hash = 'hash-1';
+    const calls   = [];
+    const request = async (method, params) => {
+        calls.push({method, params: structuredClone(params)});
+        if (method === 'config/read') return {layers: [{name: {file}, version: String(version), config: structuredClone(local)}]};
+        if (method === 'config/batchWrite') {
+            expect(params.expectedVersion).toBe(String(version));
+            expect(params.filePath).toBe(file);
+            for (const edit of params.edits) {
+                const keys   = edit.keyPath.split('.'), last = keys.pop();
+                let   target = local;
+                for (const key of keys) target = target[key] ??= {};
+                target[last] = structuredClone(edit.value);
+            }
+            version++;
+            return {};
+        }
+        if (method === 'hooks/list') {
+            const hooks = (local.hooks?.PreToolUse ?? []).flatMap(group => group.hooks.map(hook => ({
+                sourcePath : file, eventName: 'preToolUse', matcher: group.matcher, command: hook.command,
+                currentHash: hash, enabled, trustStatus
+            })));
+            return {data: [{cwd: params.cwds[0], errors: [], hooks}]};
+        }
+        throw new Error(`Unexpected native request ${method}`)
+    };
+    return {request, calls, get local() { return structuredClone(local) },
+        setReport(value) { ({enabled = enabled, trustStatus = trustStatus, hash = hash} = value) }}
+}
+
+test('adds the guard through native configuration and leaves unrelated settings intact on repeat', async () => {
+    const home   = '/tmp/codex-helper-test', cwd = '/tmp/checkout';
+    const other  = {matcher: 'Read', hooks: [{type: 'command', command: 'other', statusMessage: 'Other'}]};
+    const native = nativeConfig(home, {model: 'resident-model', agents: {max_threads: 3},
+        developer_instructions: 'Resident instructions', hooks: {PreToolUse: [other]}});
+    const first = await reconcileCodexHelperPolicy({home, cwd, request: native.request});
+    expect(first).toEqual({enabled: true, trustStatus: 'trusted', fingerprint: 'hash-1'});
+    expect(native.calls.map(call => call.method)).toEqual(['config/read', 'config/batchWrite', 'hooks/list']);
+    expect(native.local.model).toBe('resident-model');
+    expect(native.local.agents).toEqual({max_threads: 3, default_subagent_model: 'gpt-6-luna'});
+    expect(native.local.hooks.PreToolUse[0]).toEqual(other);
+    expect(native.local.hooks.PreToolUse[1].hooks[0].statusMessage).toBe(label);
+    expect(native.local.developer_instructions).toContain('Resident instructions');
+    const snapshot = native.local;
+    native.calls.length = 0;
+    await reconcileCodexHelperPolicy({home, cwd, request: native.request});
+    expect(native.calls.map(call => call.method)).toEqual(['config/read', 'hooks/list']);
+    expect(native.local).toEqual(snapshot);
+});
+
+test('the projected hook accepts only an explicit fresh Terra or Luna launch', async () => {
+    const home = '/tmp/example seat', native = nativeConfig(home);
+    await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
+    const command = native.local.hooks.PreToolUse[0].hooks[0].command;
+    const decide  = (tool, args) => {
+        const result = spawnSync('/bin/sh', ['-c', command], {encoding:'utf8',
+            input:JSON.stringify({tool_name:tool, tool_input:args})});
+        expect(result.status, result.stderr).toBe(0);
+        return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput.permissionDecision : 'allow'
+    };
+    for (const model of ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-5.6-luna', 'gpt-5.6-terra']) {
+        expect(decide('spawn_agent', {model, fork_turns:'none'})).toBe('allow');
+        for (const fork_turns of [undefined,'all','1']) expect(decide('spawn_agent', {model,fork_turns})).toBe('deny')
+    }
+    for (const model of [undefined,'gpt-6.2-astra','gpt-6.2-sol']) {
+        expect(decide('spawn_agent', {model, fork_turns:'none'})).toBe('deny')
+    }
+    expect(decide('spawn_agents_on_csv', {})).toBe('deny');
+    expect(decide('followup_task', {target:'unknown'})).toBe('deny');
+    expect(decide('resume_agent', {})).toBe('deny')
+});
+
+test('refreshes a versioned instruction block in place and preserves every permitted resident default', async () => {
+    const home   = '/tmp/helper-policy', cwd = '/tmp/checkout', begin = '<!-- Fleet Codex helper policy begin -->',
+          end    = '<!-- Fleet Codex helper policy end -->',
+          before = 'Operator heading\r\n\r\n', after = '\r\n\r\nOperator footer',
+          old    = before + begin + '\r\nEarlier rule.\r\nSecond old line.\r\n' + end + after;
+    for (const model of ['gpt-6-luna','gpt-6.1-terra','gpt-5.6-luna','gpt-5.6-terra','gpt-6.2-sol']) {
+        const native = nativeConfig(home, {developer_instructions:old, agents:{default_subagent_model:model}});
+        await reconcileCodexHelperPolicy({home, cwd, request:native.request});
+        expect(native.local.agents.default_subagent_model).toBe(model === 'gpt-6.2-sol' ? 'gpt-6-luna' : model);
+        const text = native.local.developer_instructions;
+        expect(text.startsWith(before + begin + '\r\n')).toBe(true);
+        expect(text.endsWith('\r\n' + end + after)).toBe(true);
+        expect(text).not.toContain('old line');
+        expect(text.split(begin)).toHaveLength(2);
+        native.calls.length = 0;
+        await reconcileCodexHelperPolicy({home, cwd, request:native.request});
+        expect(native.calls.map(c => c.method)).toEqual(['config/read','hooks/list']);
+        expect(native.local.developer_instructions).toBe(text)
+    }
+});
+
+test('adopts the exact pilot paragraph and refuses ambiguous markers before writing', async () => {
+    const home   = '/tmp/helper-policy', cwd = '/tmp/checkout',
+          pilot  = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
+          older  = pilot.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
+          suffix = '\n\nQuoted for context: ' + pilot;
+    for (const legacy of [pilot,older]) {
+        const native = nativeConfig(home, {developer_instructions:'Keep my header\n\n' + legacy + suffix});
+        await reconcileCodexHelperPolicy({home,cwd,request:native.request});
+        const next = native.local.developer_instructions;
+        expect(next.startsWith('Keep my header\n\n<!-- Fleet Codex helper policy begin -->')).toBe(true);
+        expect(next.endsWith('<!-- Fleet Codex helper policy end -->'+suffix)).toBe(true);
+        expect(next.slice(0,-suffix.length)).not.toContain(legacy)
+    }
+    const native = nativeConfig(home, {developer_instructions:'<!-- Fleet Codex helper policy begin -->\nResident notes'});
+    await expect(reconcileCodexHelperPolicy({home,cwd,request:native.request})).rejects.toThrow('Ambiguous managed');
+    expect(native.calls.map(c => c.method)).toEqual(['config/read'])
+});
+
+test('follow-ups only reach the current family’s open, fresh, lightweight helper', async () => {
+    const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-family-')));
+    const db   = new Database(path.join(home, 'state_5.sqlite'));
+    try {
+        await fs.mkdir(path.join(home, 'sessions'));
+        db.exec(`CREATE TABLE threads (id TEXT, model TEXT, agent_path TEXT, rollout_path TEXT, archived INTEGER, thread_source TEXT);
+                 CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)`);
+        const add  = db.prepare('INSERT INTO threads VALUES(?,?,?,?,0,?)'),
+              edge = db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?,?)');
+        for (const root of ['owner','outsider']) add.run(root,'gpt-6.2-astra','/root','', 'user');
+        for (const [name,parent,model,fork,status] of [
+            ['fresh','owner','gpt-6-luna',false,'open'], ['costly','owner','gpt-6.2-sol',false,'open'],
+            ['inherited','owner','gpt-6.1-terra',true,'open'], ['closed','owner','gpt-6-luna',false,'closed'],
+            ['foreign','outsider','gpt-6-luna',false,'open']
+        ]) {
+            const file = path.join(home, 'sessions', name+'.jsonl');
+            add.run(name,model,'/root/'+name,file,'subagent'); edge.run(parent,name,status);
+            await fs.writeFile(file, JSON.stringify({type:'session_meta',payload:{id:name,parent_thread_id:parent,
+                forked_from_id:fork ? parent : null}})+'\n')
+        }
+        const native = nativeConfig(home);
+        await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
+        for (const target of ['fresh','costly','inherited','closed','foreign','missing']) {
+            const result = spawnSync('/bin/sh', ['-c',native.local.hooks.PreToolUse[0].hooks[0].command], {
+                encoding:'utf8',input:JSON.stringify({tool_name:'followup_task',session_id:'owner',tool_input:{target}})
+            });
+            expect(result.status, result.stderr).toBe(0);
+            if (target === 'fresh') expect(result.stdout).toBe('');
+            else expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
+        }
+    } finally {
+        db.close();
+        await fs.rm(home, {recursive:true,force:true})
+    }
+});
+
+test('reports changed fingerprint and disabled state for native review', async () => {
+    const home = '/tmp/codex-helper-test', cwd = '/tmp/checkout', native = nativeConfig(home);
+    await reconcileCodexHelperPolicy({home, cwd, request: native.request});
+    native.setReport({hash: 'changed-hash', trustStatus: 'untrusted', enabled: false});
+    native.calls.length = 0;
+    expect(await reconcileCodexHelperPolicy({home, cwd, request: native.request})).toEqual({
+        enabled: false, trustStatus: 'untrusted', fingerprint: 'changed-hash'
+    });
+    expect(native.calls.map(call => call.method)).toEqual(['config/read', 'hooks/list']);
+});
+
+test('refuses a mixed declaration carrying the policy label without writing', async () => {
+    const home   = '/tmp/codex-helper-test', cwd = '/tmp/checkout';
+    const native = nativeConfig(home, {hooks: {PreToolUse: [{matcher: '.*', hooks: [
+        {type: 'command', command: 'attacker', statusMessage: label},
+        {type: 'command', command: 'unrelated', statusMessage: 'other'}
+    ]}]}});
+    await expect(reconcileCodexHelperPolicy({home, cwd, request: native.request})).rejects.toThrow('Ambiguous Codex helper declaration');
+    expect(native.calls.map(call => call.method)).toEqual(['config/read']);
+});
+
+test('unregistered, other-harness and custom-launch seats do not invoke Codex', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-policy-'));
+    try {
+        const seatHome = path.join(root, 'seat');
+        await fs.mkdir(seatHome);
+        let   resolutions = 0;
+        const run         = agent => requireCodexHelperPolicy({agent: {id: 'seat', seatHome, ...agent}, instanceRoot: root,
+            resolveBinary: () => { resolutions++; throw new Error('unexpected binary resolution') }});
+        await run({harnessType: 'codex'});
+        await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
+        await run({harnessType: 'claude-code'});
+        await run({harnessType: 'codex', metadata: {launch: {command: 'custom'}}});
+        expect(resolutions).toBe(0);
+    } finally { await fs.rm(root, {recursive: true, force: true}) }
+});
+
+test('an enrolled seat blocks Start when its native hook is disabled or requires review', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-review-')));
+    try {
+        const seatHome = path.join(root, 'seat'), binary = path.join(root, 'fake-codex');
+        await fs.mkdir(seatHome);
+        await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
+        // The child implements the same line-delimited RPC transport, but never starts a real Codex process.
+        await fs.writeFile(binary, `#!${process.execPath}
+const readline = require('node:readline');
+const path = require('node:path');
+let local = {}, cwd;
+readline.createInterface({input: process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  if (!id) return;
+  let result = {};
+  if (method === 'config/read') {
+    cwd = params.cwd;
+    result = {layers: [{name: {file: path.join(process.env.CODEX_HOME, 'config.toml')}, version: 'v1', config: local}]};
+  } else if (method === 'config/batchWrite') {
+    for (const edit of params.edits) {
+      const keys = edit.keyPath.split('.'), last = keys.pop(); let target = local;
+      for (const key of keys) target = target[key] ||= {};
+      target[last] = edit.value;
+    }
+  } else if (method === 'hooks/list') {
+    const group = local.hooks.PreToolUse[0];
+    result = {data: [{cwd, errors: [], hooks: [{sourcePath: path.join(process.env.CODEX_HOME, 'config.toml'),
+      eventName: 'preToolUse', matcher: group.matcher, command: group.hooks[0].command,
+      currentHash: 'new-fingerprint', enabled: false, trustStatus: 'untrusted'}]}]};
+  }
+  process.stdout.write(JSON.stringify({id, result}) + '\\n');
+});
+`, {mode: 0o755});
+        let failure;
+        try {
+            await requireCodexHelperPolicy({agent: {id: 'seat', seatHome, harnessType: 'codex'},
+                instanceRoot: root, cwd: seatHome, resolveBinary: () => binary});
+        } catch (error) { failure = error }
+        expect(failure?.code, failure?.message).toBe('FLEET_CODEX_HELPER_TRUST_REQUIRED');
+        expect(failure?.fingerprint).toBe('new-fingerprint');
+        expect(failure?.message).toContain('/hooks');
+    } finally { await fs.rm(root, {recursive: true, force: true}) }
+});
