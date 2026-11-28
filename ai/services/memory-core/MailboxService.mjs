@@ -4912,7 +4912,8 @@ class MailboxService extends Base {
      * `bySubjectTag` keeps the `COUNTS_SUBJECT_TAG_LIMIT` most frequent tags (ties by name)
      * and `otherSubjectTags: {tags, messages}` totals the rest; `unreadDirectMessageIds` keeps the
      * first `COUNTS_DIRECT_ID_LIMIT` ids in view order (newest first by default) and
-     * `unreadDirectMessageIdsOmitted` counts the rest. Under both limits the answer is unchanged.
+     * `unreadDirectMessageIdsOmitted` counts the rest, which an observer read with `directOnly` lists.
+     * Under both limits the answer is unchanged.
      * @param {Object} options
      * @param {Object[]} options.matchedRows SQL rows with `messageId`, `subject`, `sentBy`, `isBroadcast`, and `readAt` in view order.
      * @param {Object} options.resolvedIdentityAliases Resolved alias map when present.

@@ -3265,7 +3265,7 @@ paths:
                           type: string
                       unreadDirectMessageIdsOmitted:
                         type: integer
-                        description: "Present only when more than 10 unread direct messages match: how many ids the list leaves out."
+                        description: "Present only when more than 10 unread direct messages match: how many ids the list leaves out. To list them, page `list_messages({observer: {scope: 'own'}, directOnly: true, status: 'all', projection: 'compact', since})` and keep the rows whose `readAt` is null: `directOnly` requires an observer read, and an observer read takes only `status: 'all'`."
         '500':
           description: Error
           content:
