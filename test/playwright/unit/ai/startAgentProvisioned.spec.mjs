@@ -443,6 +443,26 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         expect(lifecycle.calls.start).toHaveLength(1);
     });
 
+    test('an enrolled Codex seat checks its operator policy after workspace preparation and before spawn', async () => {
+        const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-codex-helper-start-')));
+        try {
+            const agents = repoAgent('a'), seatHome = path.join(root, 'a'), events = [];
+            Object.assign(agents.a, {harnessType:'codex-desktop', seatHome});
+            await fs.mkdir(seatHome);
+            await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), '{"policy":"unknown"}');
+            const lifecycle = makeLifecycle({agents, events});
+            await expect(startAgentProvisioned({
+                lifecycleService:lifecycle, agentId:'a', managedRoot:root, instanceRoot:root,
+                ensureRepo:makeEnsureRepo(path.join(seatHome, 'repo'), events),
+                prepareWorkspace:makePrepareWorkspace(events), agentosRuntimeRoot:'/installed/neo'
+            })).rejects.toThrow('Unsupported Fleet Codex helper policy');
+            expect(events).toContain('prepare');
+            expect(lifecycle.calls.start).toHaveLength(0)
+        } finally {
+            await fs.rm(root, {recursive:true, force:true})
+        }
+    });
+
     test('provisions the target, binds AgentOS runtime, then launches from the target root', async () => {
         const events           = [],
               lifecycle        = makeLifecycle({agents: repoAgent('a'), events}),

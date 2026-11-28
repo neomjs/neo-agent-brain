@@ -157,6 +157,18 @@ For stdio clients, `NEO_AGENT_IDENTITY` is the authoritative local identity pin.
 GitHub CLI fallback is useful for humans, but a team agent should not depend on an
 ambient shell login.
 
+### Fresh Codex helpers
+
+On a managed macOS Codex seat, the operator can restrict helpers to Luna or Terra with a fresh conversation. Place a file named `.neo-codex-helper-policy.json` in the seat directory beside `harness/`. Its complete contents are:
+
+```json
+{"policy":"fresh-terra-luna"}
+```
+
+Choose **Start** in Fleet. Brain reconciles the policy into the seat's private Codex configuration using the selected Codex CLI. It preserves the main model, reasoning effort and unrelated settings. On first installation, or when the executable definition changes, Start reports the fingerprint that needs review. Open the selected CLI's `/hooks` in that same `CODEX_HOME`, review and trust **Require fresh Terra or Luna helpers**, then retry Start. Future Starts verify the native trust state. An already-running chat can retain its earlier settings until the seat reloads.
+
+For each helper, supply an explicit Luna or Terra model and `fork_turns: "none"`. Give the helper the facts, file paths or symbols it needs in a brief. The guard rejects inherited history, unpinned bulk launches and resuming an unverified helper. A fresh helper still receives its ordinary system and workspace instructions.
+
 ## Provision Git Commit Identity
 
 `NEO_AGENT_IDENTITY` binds a harness to its Memory Core node, and a per-clone `GH_TOKEN`

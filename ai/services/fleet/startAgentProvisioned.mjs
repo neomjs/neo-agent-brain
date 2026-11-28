@@ -2,6 +2,7 @@ import {REMOTE_MCP_CREDENTIAL_ENV_VAR}     from './mcpServers.mjs';
 import {ensureAgentRepo, ensureAgentRepos, fastForwardAgentRepo}
     from './ensureAgentRepo.mjs';
 import {installSeatDependencies}  from './installAgentRepoDependencies.mjs';
+import {requireCodexHelperPolicy} from './codexHelperPolicy.mjs';
 import {LAUNCH_ADMISSION_REASONS} from '../../../src/fleet/contract/launchAdmission.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, servedPlaneBinding, tenantProvesSeat}
     from './launchCredentialOwners.mjs';
@@ -84,7 +85,16 @@ function validAntigravityStartContext(context) {
  * @throws {Error} when the seat's launch authority was released, or its identity benched, while preparation ran.
  * @private
  */
-async function spawnPermitted({lifecycleService, registry, agentId, startOptions, readParticipation}) {
+async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, agentId, startOptions, readParticipation}) {
+    await requireCodexHelperPolicy({
+        agent, instanceRoot, cwd:startOptions?.cwd, signal:startOptions?.startSignal,
+        resolveBinary: () => {
+            if (startOptions?.remoteMcpCapability?.binaryPath) return startOptions.remoteMcpCapability.binaryPath;
+            const generation = lifecycleService.selectedHarnessGeneration(agent.harnessType);
+            return generation ? lifecycleService.harnessGenerationLaunch(agent.harnessType, generation).binaryPath :
+                lifecycleService.getHarnessBinaryPath('codex')
+        }
+    });
     const participation = readParticipation ? await readParticipation() : null,
           definition    = registry.getAgent(agentId),
           released      = launchRefusalOf(definition),
@@ -521,7 +531,8 @@ async function provisionAgent({
 
         await readOffered();
 
-        return spawnPermitted({lifecycleService, registry, agentId, readParticipation, startOptions: {resolvedCredential, startSignal}});
+        return spawnPermitted({lifecycleService, registry, agent, instanceRoot:instanceRoot ?? lifecycleService.getInstanceRoot?.(),
+            agentId, readParticipation, startOptions: {resolvedCredential, startSignal}});
     }
 
     // The identity the seat's commits carry, resolved before anything is cloned or bound: without one, every commit
@@ -942,6 +953,8 @@ async function provisionAgent({
         status = await spawnPermitted({
             lifecycleService,
             registry,
+            agent,
+            instanceRoot: seatInstanceRoot,
             agentId,
             readParticipation,
             startOptions: {
