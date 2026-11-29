@@ -469,7 +469,12 @@ test.describe('sourceTreeIndex & codeIndex CLI', () => {
         );
         expect(engineDriveAbort.exitCode).toBe(1);
         expect(engineDriveAbort.output).toContain('Not indexed (1):');
-        expect(engineDriveAbort.output).toContain('EventSimulator.mjs:8 class DriveAbort extends Error (secondary-class-in-module)');
+        // The Engine's own source sets the line, so the witness follows its edits.
+        const driveAbortLine = fs.readFileSync(path.join(engineSrcDir, 'main/addon/EventSimulator.mjs'), 'utf8')
+            .split('\n').findIndex(line => line.startsWith('class DriveAbort extends Error')) + 1;
+
+        expect(driveAbortLine).toBeGreaterThan(0);
+        expect(engineDriveAbort.output).toContain(`EventSimulator.mjs:${driveAbortLine} class DriveAbort extends Error (secondary-class-in-module)`);
     });
 
     test('reads git provenance via git CLI for checkouts and isolates non-git or node_modules roots', () => {

@@ -112,13 +112,11 @@ test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (
             expect(manifest.artifacts[1].revision).toBe(brainRevision);
             expect(manifest.artifacts.every(item => item.count > 0)).toBe(true);
 
-            // The old global hierarchy cannot represent these copied class names with different
-            // parents; the source-path resolver preserves their separate `extends` identities.
+            // The source-path resolver reads each module's own `extends`; same-name classes with
+            // different parents are covered on fixtures in repositoryClassHierarchyResolver.spec.mjs.
             const timer = await moduleContext(manifest.artifacts[0].path, 'examples/component/timer/MainContainer.mjs');
-            const video = await moduleContext(manifest.artifacts[0].path, 'examples/component/video/MainContainer.mjs');
 
             expect(timer?.extends).toBe('Neo.examples.ConfigurationViewport');
-            expect(video?.extends).toBe('Neo.container.Viewport');
             expect(await moduleContext(manifest.artifacts[1].path, 'src/evolution/config.mjs'))
                 .toMatchObject({extends: 'Neo.brain.evolution.ConfigBase'});
 

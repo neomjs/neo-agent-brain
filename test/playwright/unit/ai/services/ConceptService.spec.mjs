@@ -23,8 +23,8 @@ import path                                                from 'path';
 import os                                                  from 'os';
 import {createRequire}                                     from 'module';
 
-// The production ontology stayed in the Engine at the split; the Brain reads it through its Engine dependency.
-const productionConceptsDir = path.join(path.dirname(createRequire(import.meta.url).resolve('neo.mjs/package.json')), '.neo-ai-data/concepts');
+// The Engine 13.3.1 ontology (65 concepts, 182 edges), kept as a fixture since the Engine deleted its copy.
+const productionConceptsDir = path.join(import.meta.dirname, 'fixtures/concepts');
 
 /**
  * Creates a temporary concepts directory with test JSONL files.
@@ -1023,7 +1023,8 @@ test.describe('Neo.ai.services.ConceptService', () => {
                 rows  : [{source: 'alpha-concept', target: 'file:src/Neo.mjs', type: 'IMPLEMENTED_BY'}]
             })).toThrow(/STORE_WRITE_GUARD: refusing a concept-ontology write/);
 
-            ConceptService.defaultConceptsDir = productionConceptsDir;
+            // An installed package's store path is a production path too, whether or not the package ships one.
+            ConceptService.defaultConceptsDir = path.join(path.dirname(createRequire(import.meta.url).resolve('neo.mjs/package.json')), '.neo-ai-data/concepts');
 
             let thrown = null;
             try {
