@@ -79,13 +79,15 @@ function route(extractorId, root, include, options, exclude = []) {
  * the Brain's `learn/` has no tree and uses an explicit file-selected parser mode.
  *
  * @param {String} repoSlug `neo` or `neo-agent-brain`.
+ * @param {Object} [options]
+ * @param {Boolean} [options.themeHooks=false] The installed Engine exposes its manifest compiler.
  * @returns {{repoSlug: String, roots: String[], profile: Object}}
  */
-export function createCoreCorpusProfilePlan(repoSlug) {
+export function createCoreCorpusProfilePlan(repoSlug, {themeHooks = false} = {}) {
     if (repoSlug === ENGINE_REPO_SLUG) {
         return {
             repoSlug,
-            roots  : ['src', 'apps', 'examples', 'docs/app', 'learn', 'test/playwright'],
+            roots  : ['src', 'apps', 'examples', 'docs/app', 'learn', 'test/playwright', ...(themeHooks ? ['resources/css'] : [])],
             profile: {
                 profileSchemaVersion: 1,
                 routes              : [
@@ -96,7 +98,10 @@ export function createCoreCorpusProfilePlan(repoSlug) {
                     createAdrTerritoryRoute({requiredRoots: ['learn/agentos/decisions']}),
                     route('LearningSource', 'learn', ['tree.json', '**/*.md'],
                         {treePath: 'learn/tree.json'}, [...LEARNING_ADR_EXCLUDES]),
-                    route('TestSource', 'test/playwright', ['**/*.mjs'])
+                    route('TestSource', 'test/playwright', ['**/*.mjs']),
+                    ...(themeHooks ? [route('ThemeHookManifestSource', 'resources/css',
+                        ['src/**/*.css', 'theme-base/**/*.css', '*/Global.css'], undefined,
+                        ['src/apps/**', 'src/examples/**', 'theme-base/apps/**', 'theme-base/examples/**'])] : [])
                 ],
                 fallback: {action: 'exclude'}
             }
