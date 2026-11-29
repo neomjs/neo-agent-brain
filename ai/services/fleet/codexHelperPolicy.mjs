@@ -5,6 +5,7 @@ import {isDeepStrictEqual}       from 'node:util';
 import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
 import {deriveCodexHome}         from './deriveHarnessLaunchSpec.mjs';
 import {withCodexAppServer}      from './codexAppServer.mjs';
+import {updateCodexHooksFile}    from './codexHooksFile.mjs';
 
 const marker          = '.neo-codex-helper-policy.json',
       policy          = 'fresh-terra-luna',
@@ -63,7 +64,23 @@ async function enrolled(seatHome) {
 }
 
 /**
- * @summary Reconcile only the enrolled seat's helper declaration by optimistic native config update.
+ * @summary Find a single Fleet-owned helper group without claiming another hook in the same group.
+ */
+function helperGroupIndex(groups, command) {
+    let index = -1;
+    for (const [i, group] of groups.entries()) {
+        if (!group.hooks.some(hook => hook.statusMessage === label || hook.command === command)) continue;
+        if (index !== -1 || group.hooks.length !== 1 || group.hooks[0].statusMessage !== label ||
+            group.hooks[0].type !== 'command' || group.matcher !== matcher) {
+            throw new Error('Ambiguous Codex helper declaration')
+        }
+        index = i
+    }
+    return index
+}
+
+/**
+ * @summary Reconcile the enrolled seat's JSON hook and migrate the previous inline declaration.
  * Codex hashes the inline Python body, interpreter and home binding. The continuation check reads
  * Codex's state_5.sqlite and first rollout record; revalidate those contracts on a Codex upgrade.
  * @param {Object} options Private Codex home, checkout and sequential native request function.
@@ -74,6 +91,7 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
     if (!template.includes(modelSlot)) throw new Error('Missing model declaration in Codex helper hook template');
     const hook       = template.replace(modelSlot, '{' + helperModels.map(model => JSON.stringify(model)).join(', ') + '}'),
           configPath = path.join(home, 'config.toml'),
+          hookPath   = path.join(home, 'hooks.json'),
           command    = '/usr/bin/python3 -I -S -c ' + quote(hook) + ' ' + quote(home) +
               " || { echo 'Neo helper policy unavailable; refusing helper call.' >&2; exit 2; }",
           declaration = {matcher, hooks:[{type:'command', command, timeout:5, statusMessage:label}]},
@@ -81,28 +99,40 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
           layer = settings.layers.find(entry => entry.name.file === configPath),
           local = layer?.config ?? {},
           groups = local.hooks?.PreToolUse ?? [],
-          own = groups.filter(group => group.hooks.some(hook => hook.statusMessage === label)),
+          legacy = helperGroupIndex(groups, command),
           edits = [],
           replace = (keyPath, value) => edits.push({keyPath, value, mergeStrategy:'replace'});
 
-    if (!layer?.version || own.length > 1 || own.some(group => group.hooks.length !== 1)) {
-        throw new Error('Ambiguous Codex helper declaration or missing user configuration layer')
-    }
-    if (!isDeepStrictEqual(own[0], declaration)) {
-        replace('hooks.PreToolUse', own.length ? groups.map(group => group === own[0] ? declaration : group) : [...groups, declaration])
+    if (!layer?.version) throw new Error('Missing Codex user configuration layer');
+    if (legacy !== -1) {
+        if (!isDeepStrictEqual(groups[legacy], declaration)) throw new Error('Ambiguous Codex helper declaration in config.toml');
+        // Codex indexes trust by source and group position. Keep subsequent resident groups at their original indexes.
+        const remaining = groups.slice();
+        if (legacy === remaining.length - 1) remaining.pop();
+        else remaining[legacy] = {hooks: []};
+        replace('hooks.PreToolUse', remaining.length ? remaining : null)
     }
     if (!helperModels.includes(local.agents?.default_subagent_model)) replace('agents.default_subagent_model', 'gpt-6-luna');
     const existing = local.developer_instructions ?? '';
     const updated  = helperInstructions(existing);
     if (updated !== existing) replace('developer_instructions', updated);
+    // A failed version check leaves the original guard in place. Retry adopts the identical JSON entry.
+    await updateCodexHooksFile(home, hooks => {
+        const entries = hooks.PreToolUse ?? [], index = helperGroupIndex(entries, command);
+        if (isDeepStrictEqual(entries[index], declaration)) return false;
+        if (index === -1) entries.push(declaration);
+        else entries[index] = declaration;
+        hooks.PreToolUse = entries;
+        return true
+    });
     if (edits.length) {
         await request('config/batchWrite', {edits, expectedVersion:layer.version, filePath:configPath, reloadUserConfig:true})
     }
 
     const report = (await request('hooks/list', {cwds:[cwd]})).data.find(entry => entry.cwd === cwd);
-    const hits   = report?.hooks.filter(h => h.sourcePath === configPath && h.eventName === 'preToolUse' &&
+    const hits   = report?.hooks.filter(h => [hookPath, configPath].includes(h.sourcePath) && h.eventName === 'preToolUse' &&
         h.matcher === matcher && h.command === command);
-    if (!report || report.errors?.length || hits.length !== 1 || !hits[0].currentHash) {
+    if (!report || report.errors?.length || hits.length !== 1 || hits[0].sourcePath !== hookPath || !hits[0].currentHash) {
         throw new Error('Codex could not verify the installed helper declaration')
     }
     const {enabled, trustStatus, currentHash} = hits[0];

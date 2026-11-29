@@ -11,9 +11,8 @@ import path                            from 'node:path';
 import {execFile, execFileSync, spawn} from 'node:child_process';
 import {createHash}                    from 'node:crypto';
 import {promisify}                     from 'node:util';
-import {withOutboxLock}                from './outboxLock.mjs';
 import {codexThreadStartMs}            from './primaryWakeSelection.mjs';
-import {writeFileAtomic}               from '../../services/shared/atomicFileWrite.mjs';
+import {updateCodexHooksFile}          from '../../services/fleet/codexHooksFile.mjs';
 
 const run        = promisify(execFile), UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       MAX_HEADER = 1024 * 1024, MAX_TAIL = 4 * 1024 * 1024;
@@ -44,28 +43,13 @@ export async function materializeCodexWakeAdmission({home, workspaceRoot, nodePa
         ![previous.nodePath, previous.modulePath].every(value => typeof value === 'string' && path.isAbsolute(value)))) {
         throw new Error('Prior Codex wake hook does not match this seat')
     }
-    const sourcePath = path.join(home, 'hooks.json');
-    if (!(await fs.lstat(home)).isDirectory() || await fs.realpath(home) !== home) {
-        throw new Error('Codex seat home must be a real directory')
-    }
-    return withOutboxLock(`${sourcePath}.neo-wake`, async () => {
-        let config = {};
-        try {
-            const stat = await fs.lstat(sourcePath);
-            if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Codex hooks config must be a regular file');
-            const handle = await fs.open(sourcePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-            try { config = JSON.parse(await handle.readFile('utf8')) } finally { await handle.close() }
-        } catch (error) { if (error.code !== 'ENOENT') throw error }
-        if (!config || typeof config !== 'object' || Array.isArray(config) ||
-            (config.hooks !== undefined && (!config.hooks || typeof config.hooks !== 'object' || Array.isArray(config.hooks)))) {
-            throw new Error('Invalid Codex hooks config')
-        }
-        config.hooks ||= {};
-        const groups = config.hooks.UserPromptSubmit || [];
+    const sourcePath = path.join(home, 'hooks.json'),
+          command    = wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId});
+    await updateCodexHooksFile(home, hooks => {
+        const groups = hooks.UserPromptSubmit ?? [];
         if (!Array.isArray(groups)) throw new Error('Invalid Codex submit hooks');
-        const command    = wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId}),
-              oldCommand = previous && wakeHookCommand(previous);
-        let owned = null;
+        const oldCommand = previous && wakeHookCommand(previous);
+        let   owned      = null;
         for (const group of groups) {
             if (!Array.isArray(group?.hooks)) throw new Error('Invalid Codex hook group');
             for (const hook of group.hooks) {
@@ -81,14 +65,14 @@ export async function materializeCodexWakeAdmission({home, workspaceRoot, nodePa
             }
         }
         // Do not rewrite a trusted definition: even harmless formatting changes can invalidate trust.
-        if (owned?.hook.command === command) return {sourcePath, command};
+        if (owned?.hook.command === command) return false;
         const nextHook = {type: 'command', command, statusMessage: HOOK_STATUS, timeout: 10};
         if (owned) owned.group.hooks[0] = nextHook;
         else groups.push({hooks: [nextHook]});
-        config.hooks.UserPromptSubmit = groups;
-        await writeFileAtomic(sourcePath, JSON.stringify(config, null, 2) + '\n', {mode: 0o600, preserveMode: true});
-        return {sourcePath, command}
-    })
+        hooks.UserPromptSubmit = groups;
+        return true
+    });
+    return {sourcePath, command}
 }
 
 function validate(home, threadId) {
