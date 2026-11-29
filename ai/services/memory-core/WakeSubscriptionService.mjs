@@ -27,8 +27,9 @@ import {
     projectIdentityWakeReachability,
     projectPullRouteVerdict
 } from './wakeDeliveryProjection.mjs';
-import {readWakeDelivery} from './wakeDeliveryReader.mjs';
-import {ownOpenWorkOf}    from './openWorkCopyStore.mjs';
+import {readWakeDelivery}                                            from './wakeDeliveryReader.mjs';
+import {ownOpenWorkOf}                                               from './openWorkCopyStore.mjs';
+import {isPullDigestDue, isUrgentWakeEvent, resolveCoalesceWindowMs} from './wakeCoalescePolicy.mjs';
 import {
     WAKE_SETTLE_EVENT_TYPE,
     isSettleableSourceEventId,
@@ -2282,6 +2283,30 @@ class WakeSubscriptionService extends Base {
             };
         }
 
+        // A pull route arms no timer, so its poll asks the flush policy a push route's engine follows.
+        // Held messages stay above the caller's watermark and ride the first poll that finds them due.
+        // A push route's poll is a resync: its engine already coalesced.
+        if (subscription.harnessTarget === PULL_HARNESS_TARGET) {
+            if (messages.length === pending && !this.isPullRouteDue(subscription, events)) {
+                return {
+                    subscriptionId,
+                    pending  : 0,
+                    reason   : `held by the coalescing window: ${pending} message event(s) not yet due`,
+                    watermark: sinceLogId
+                };
+            }
+
+            // The refractory's input, stamped as `lastPollAt` is: an observation, never a cursor, non-fatal
+            try {
+                const lastDigestAt = new Date().toISOString();
+
+                GraphService.upsertNode({id: subscriptionId, properties: {lastDigestAt}});
+                subscription.lastDigestAt = lastDigestAt;
+            } catch (error) {
+                logger.warn(`[WakeSubscription] lastDigestAt stamp failed for ${subscriptionId}: ${error?.message ?? error}`);
+            }
+        }
+
         // the caller's own open work rides a digest that its events made; it is state, so it makes none itself
         return {
             subscriptionId,
@@ -2291,6 +2316,39 @@ class WakeSubscriptionService extends Base {
             eventsReplayed: events.length,
             watermark     : lastLogId
         };
+    }
+
+    /**
+     * @summary Whether a pull route's pending messages are due under the flush policy the push routes'
+     * timers follow ({@link isPullDigestDue}), with the same `wakeDispatch` leaves and per-route window
+     * override. A message without a readable `sentAt` makes the digest due: a hold must never strand it.
+     * @param {Object}   subscription The route, with its `lastDigestAt` stamp.
+     * @param {Object[]} events       Pending `wake/sent_to_me` events.
+     * @param {Number}   [now=Date.now()]
+     * @returns {Boolean}
+     * @protected
+     */
+    isPullRouteDue(subscription, events, now = Date.now()) {
+        const
+            {wakeDispatch} = AiConfig.orchestrator,
+            queuedAt       = events.map(event => Date.parse(event.payload?.sentAt));
+
+        if (queuedAt.some(time => !Number.isFinite(time))) return true;
+
+        return isPullDigestDue({
+            now,
+            queuedAt,
+            urgentQueuedAt: events.filter(event => isUrgentWakeEvent(event, now)).map(event => Date.parse(event.payload.sentAt)),
+            lastFlushAt   : Date.parse(subscription.lastDigestAt) || 0,
+            windowMs      : resolveCoalesceWindowMs({
+                overrideSeconds: subscription.harnessTargetMetadata?.coalesceWindow,
+                defaultSeconds : wakeDispatch.coalesceWindowSeconds
+            }),
+            urgentWindowMs    : wakeDispatch.urgentCoalesceWindowMs,
+            urgentRefractoryMs: wakeDispatch.urgentFlushRefractorySeconds * 1000,
+            refractoryMs      : wakeDispatch.flushRefractorySeconds * 1000,
+            capMs             : wakeDispatch.flushHardCapSeconds * 1000
+        })
     }
 
     /**

@@ -6,6 +6,7 @@ import {
     computeUrgentFlushDelayMs,
     computeUrgentFlushHoldMs,
     isMessageWakeFresh,
+    isPullDigestDue,
     isUrgentWakeEnvelope,
     isUrgentWakeEvent,
     MESSAGE_WAKE_MAX_AGE_MS,
@@ -304,5 +305,45 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
                 urgentRefractoryMs : 5_000
             })).toBe(0);
         });
+    });
+
+    test.describe('isPullDigestDue — the push routes\' flush, asked at read time (#1983)', () => {
+        const pull = {windowMs: 150_000, urgentWindowMs: 50, urgentRefractoryMs: 5_000};
+
+        test('a burst inside the rolling window is due once, when the window after its last arrival closes', () => {
+            const queuedAt = [T0, T0 + 60_000, T0 + 100_000];
+
+            expect(isPullDigestDue({...pull, queuedAt, now: T0 + 249_999})).toBe(false);
+            expect(isPullDigestDue({...pull, queuedAt, now: T0 + 250_000})).toBe(true)
+        });
+
+        test('the hard cap from the first arrival beats a window that keeps rolling', () => {
+            const queuedAt = [T0, T0 + 140_000, T0 + 280_000];
+
+            expect(isPullDigestDue({...pull, queuedAt, now: T0 + COALESCE_HARD_CAP_MS - 1})).toBe(false);
+            expect(isPullDigestDue({...pull, queuedAt, now: T0 + COALESCE_HARD_CAP_MS})).toBe(true)
+        });
+
+        test('after a delivered digest, nothing is due inside the refractory', () => {
+            const opts = {...pull, windowMs: 30_000, lastFlushAt: T0, queuedAt: [T0 + 10_000]};
+
+            expect(isPullDigestDue({...opts, now: T0 + POST_FLUSH_REFRACTORY_MS - 1})).toBe(false);
+            expect(isPullDigestDue({...opts, now: T0 + POST_FLUSH_REFRACTORY_MS})).toBe(true)
+        });
+
+        test('a fresh high-priority arrival takes the urgent micro-window and its own refractory', () => {
+            expect(isPullDigestDue({...pull, queuedAt: [T0], urgentQueuedAt: [T0], now: T0 + 49})).toBe(false);
+            expect(isPullDigestDue({...pull, queuedAt: [T0], urgentQueuedAt: [T0], now: T0 + 50})).toBe(true);
+
+            const afterDelivery = {...pull, queuedAt: [T0 + 1_000], urgentQueuedAt: [T0 + 1_000], lastFlushAt: T0};
+
+            expect(isPullDigestDue({...afterDelivery, now: T0 + 4_999})).toBe(false);
+            expect(isPullDigestDue({...afterDelivery, now: T0 + 5_000})).toBe(true)
+        });
+
+        test('nothing pending is never due, and a zero window is due at once', () => {
+            expect(isPullDigestDue({...pull, queuedAt: [], now: T0})).toBe(false);
+            expect(isPullDigestDue({...pull, windowMs: 0, queuedAt: [T0], now: T0})).toBe(true)
+        })
     })
 });

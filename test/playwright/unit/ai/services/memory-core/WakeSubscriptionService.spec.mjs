@@ -1993,6 +1993,49 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
           expect(result.digest).toContain('sent a minute ago');
       });
 
+      test('a pull route holds a fresh message for the coalescing window, then delivers it and starts the refractory (#1983)', async () => {
+          const {subscriptionId} = insertDurableSubscription({trigger: 'SENT_TO_ME', harnessTarget: 'none'});
+          const poll             = () => RequestContextService.run({agentIdentityNodeId: '@alice'},
+              () => WakeSubscriptionService.pollDigest({subscriptionId}));
+          const send = (id, sentAt) => {
+              GraphService.upsertNode({id, type: 'MESSAGE', name: id, properties: {subject: id, author: '@bob', sentAt}});
+              GraphService.linkNodes(id, '@alice', 'SENT_TO', 1, {});
+          };
+
+          GraphService.upsertNode({id: '@alice', type: 'AGENT', name: 'Alice', properties: {}});
+          send('MESSAGE:pull-fresh', new Date().toISOString());
+
+          const held = await poll();
+
+          expect(held.pending).toBe(0);
+          expect(held.reason).toContain('held by the coalescing window');
+          expect(held.watermark).toBe(0);
+
+          // The same message, sent before the window: due, delivered, and the delivery is stamped
+          send('MESSAGE:pull-fresh', new Date(Date.now() - 10 * 60 * 1000).toISOString());
+
+          const delivered = await poll();
+
+          expect(delivered.pending).toBe(1);
+          expect(Date.parse(GraphService.db.nodes.get(subscriptionId).properties.lastDigestAt)).toBeGreaterThan(Date.now() - 60_000);
+
+          // After that delivery, a message past the window still waits out the refractory, unless it
+          // is past the hard cap, which beats the refractory by design
+          const route   = WakeSubscriptionService._loadSubscription(subscriptionId),
+                sentAgo = ms => [{eventType: 'wake/sent_to_me', payload: {sentAt: new Date(Date.now() - ms).toISOString()}}];
+
+          expect(WakeSubscriptionService.isPullRouteDue(route, sentAgo(200_000))).toBe(false);
+          expect(WakeSubscriptionService.isPullRouteDue(route, sentAgo(10 * 60 * 1000))).toBe(true);
+
+          // On a route with no delivery yet, a fresh high-priority message is due after the urgent
+          // micro-window, a normal one waits for the window, and one without a readable sentAt never waits
+          const sent = (priority, sentAt) => [{eventType: 'wake/sent_to_me', payload: {priority, sentAt}}];
+
+          expect(WakeSubscriptionService.isPullRouteDue({}, sent('high',   new Date(Date.now() - 1_000).toISOString()))).toBe(true);
+          expect(WakeSubscriptionService.isPullRouteDue({}, sent('normal', new Date(Date.now() - 1_000).toISOString()))).toBe(false);
+          expect(WakeSubscriptionService.isPullRouteDue({}, sent('normal', undefined))).toBe(true)
+      });
+
       test('a watermark-less poll surfaces an unread receipt-backed broadcast, and not a read one', async () => {
           const {subscriptionId} = insertDurableSubscription({
               trigger      : 'SENT_TO_ME',
