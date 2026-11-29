@@ -2297,12 +2297,19 @@ class WakeSubscriptionService extends Base {
                 };
             }
 
-            // The refractory's input, stamped as `lastPollAt` is: an observation, never a cursor, non-fatal
+            // The refractories' inputs, stamped as `lastPollAt` is: observations, never cursors, non-fatal.
+            // As on a push route, only a digest that carried an urgent event starts the urgent refractory.
             try {
-                const lastDigestAt = new Date().toISOString();
+                const
+                    now        = Date.now(),
+                    properties = {lastDigestAt: new Date(now).toISOString()};
 
-                GraphService.upsertNode({id: subscriptionId, properties: {lastDigestAt}});
-                subscription.lastDigestAt = lastDigestAt;
+                if (events.some(event => isUrgentWakeEvent(event, now))) {
+                    properties.lastUrgentDigestAt = properties.lastDigestAt
+                }
+
+                GraphService.upsertNode({id: subscriptionId, properties});
+                Object.assign(subscription, properties);
             } catch (error) {
                 logger.warn(`[WakeSubscription] lastDigestAt stamp failed for ${subscriptionId}: ${error?.message ?? error}`);
             }
@@ -2322,8 +2329,9 @@ class WakeSubscriptionService extends Base {
     /**
      * @summary Whether a pull route's pending messages are due under the flush policy the push routes'
      * timers follow ({@link isPullDigestDue}), with the same `wakeDispatch` leaves and per-route window
-     * override. A message without a readable `sentAt` makes the digest due: a hold must never strand it.
-     * @param {Object}   subscription The route, with its `lastDigestAt` stamp.
+     * override. A message without a readable `sentAt`, or with one after `now` (a clock rollback), makes the
+     * digest due: no bounded hold can be measured from it, and a hold must never strand it.
+     * @param {Object}   subscription The route, with its `lastDigestAt` and `lastUrgentDigestAt` stamps.
      * @param {Object[]} events       Pending `wake/sent_to_me` events.
      * @param {Number}   [now=Date.now()]
      * @returns {Boolean}
@@ -2334,14 +2342,15 @@ class WakeSubscriptionService extends Base {
             {wakeDispatch} = AiConfig.orchestrator,
             queuedAt       = events.map(event => Date.parse(event.payload?.sentAt));
 
-        if (queuedAt.some(time => !Number.isFinite(time))) return true;
+        if (queuedAt.some(time => !Number.isFinite(time) || time > now)) return true;
 
         return isPullDigestDue({
             now,
             queuedAt,
-            urgentQueuedAt: events.filter(event => isUrgentWakeEvent(event, now)).map(event => Date.parse(event.payload.sentAt)),
-            lastFlushAt   : Date.parse(subscription.lastDigestAt) || 0,
-            windowMs      : resolveCoalesceWindowMs({
+            urgentQueuedAt   : events.filter(event => isUrgentWakeEvent(event, now)).map(event => Date.parse(event.payload.sentAt)),
+            lastFlushAt      : Date.parse(subscription.lastDigestAt) || 0,
+            lastUrgentFlushAt: Date.parse(subscription.lastUrgentDigestAt) || 0,
+            windowMs         : resolveCoalesceWindowMs({
                 overrideSeconds: subscription.harnessTargetMetadata?.coalesceWindow,
                 defaultSeconds : wakeDispatch.coalesceWindowSeconds,
                 capMs          : wakeDispatch.flushHardCapSeconds * 1000

@@ -396,15 +396,17 @@ export function computeUrgentFlushHoldMs({
  *
  * {@link computeFlushDelayMs} evaluated at the newest arrival is the moment a push route's rolling
  * timer would fire; {@link computeFlushHoldMs} then applies the refractory of a delivery since. Fresh
- * high-priority arrivals take the urgent micro-window the same way.
+ * high-priority arrivals take the urgent micro-window, held only by the refractory of the last digest that
+ * carried an urgent event, as a push route's engine keeps the two delivery stamps apart.
  * @param {Object}   opts
- * @param {Number}   opts.now                 Current epoch ms.
- * @param {Number[]} opts.queuedAt            Arrival times of the pending events, epoch ms.
- * @param {Number[]} [opts.urgentQueuedAt=[]] Arrival times of the pending events {@link isUrgentWakeEvent} accepts.
- * @param {Number}   [opts.lastFlushAt=0]     Epoch ms of the route's last delivered digest (`0` = none).
- * @param {Number}   opts.windowMs            Effective window from {@link resolveCoalesceWindowMs}.
- * @param {Number}   opts.urgentWindowMs      Urgent micro-window in ms.
- * @param {Number}   opts.urgentRefractoryMs  Post-urgent refractory floor in ms.
+ * @param {Number}   opts.now                      Current epoch ms.
+ * @param {Number[]} opts.queuedAt                 Arrival times of the pending events, epoch ms.
+ * @param {Number[]} [opts.urgentQueuedAt=[]]      Arrival times of the pending events {@link isUrgentWakeEvent} accepts.
+ * @param {Number}   [opts.lastFlushAt=0]          Epoch ms of the route's last delivered digest (`0` = none).
+ * @param {Number}   [opts.lastUrgentFlushAt=0]    Epoch ms of its last digest that carried an urgent event (`0` = none).
+ * @param {Number}   opts.windowMs                 Effective window from {@link resolveCoalesceWindowMs}.
+ * @param {Number}   opts.urgentWindowMs           Urgent micro-window in ms.
+ * @param {Number}   opts.urgentRefractoryMs       Post-urgent refractory floor in ms.
  * @param {Number}   [opts.refractoryMs=POST_FLUSH_REFRACTORY_MS] Mechanism constant, as in {@link computeFlushHoldMs}.
  * @param {Number}   [opts.capMs=COALESCE_HARD_CAP_MS]           Mechanism constant, as in {@link computeFlushHoldMs}.
  * @returns {Boolean}
@@ -412,8 +414,9 @@ export function computeUrgentFlushHoldMs({
 export function isPullDigestDue({
     now,
     queuedAt,
-    urgentQueuedAt = [],
-    lastFlushAt    = 0,
+    urgentQueuedAt    = [],
+    lastFlushAt       = 0,
+    lastUrgentFlushAt = 0,
     windowMs,
     urgentWindowMs,
     urgentRefractoryMs,
@@ -425,7 +428,7 @@ export function isPullDigestDue({
     if (urgentQueuedAt.length) {
         const
             firstUrgentQueuedAt = Math.min(...urgentQueuedAt),
-            urgent              = {windowMs, firstUrgentQueuedAt, lastUrgentFlushAt: lastFlushAt, urgentRefractoryMs, capMs},
+            urgent              = {windowMs, firstUrgentQueuedAt, lastUrgentFlushAt, urgentRefractoryMs, capMs},
             urgentDueAt         = firstUrgentQueuedAt + computeUrgentFlushDelayMs({...urgent, now: firstUrgentQueuedAt, urgentWindowMs});
 
         if (now >= urgentDueAt && computeUrgentFlushHoldMs({...urgent, now}) === 0) return true

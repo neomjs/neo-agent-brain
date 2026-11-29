@@ -331,14 +331,19 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
             expect(isPullDigestDue({...opts, now: T0 + POST_FLUSH_REFRACTORY_MS})).toBe(true)
         });
 
-        test('a fresh high-priority arrival takes the urgent micro-window and its own refractory', () => {
+        test('a fresh high-priority arrival takes the urgent micro-window, held only by an urgent digest\'s refractory', () => {
             expect(isPullDigestDue({...pull, queuedAt: [T0], urgentQueuedAt: [T0], now: T0 + 49})).toBe(false);
             expect(isPullDigestDue({...pull, queuedAt: [T0], urgentQueuedAt: [T0], now: T0 + 50})).toBe(true);
 
-            const afterDelivery = {...pull, queuedAt: [T0 + 1_000], urgentQueuedAt: [T0 + 1_000], lastFlushAt: T0};
+            const arrival = {...pull, queuedAt: [T0 + 1_000], urgentQueuedAt: [T0 + 1_000], lastFlushAt: T0};
 
-            expect(isPullDigestDue({...afterDelivery, now: T0 + 4_999})).toBe(false);
-            expect(isPullDigestDue({...afterDelivery, now: T0 + 5_000})).toBe(true)
+            // After an ordinary digest, the micro-window alone delays it, as on a push route
+            expect(isPullDigestDue({...arrival, now: T0 + 1_049})).toBe(false);
+            expect(isPullDigestDue({...arrival, now: T0 + 1_050})).toBe(true);
+
+            // After a digest that carried an urgent event, the urgent refractory holds it
+            expect(isPullDigestDue({...arrival, lastUrgentFlushAt: T0, now: T0 + 4_999})).toBe(false);
+            expect(isPullDigestDue({...arrival, lastUrgentFlushAt: T0, now: T0 + 5_000})).toBe(true)
         });
 
         test('nothing pending is never due, and a zero window is due at once', () => {
