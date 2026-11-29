@@ -301,7 +301,7 @@ paths:
 
   /component/styles/get:
     post:
-      summary: Read named computed CSS values on a component. Pass [] in variables to discover Engine theme hooks.
+      summary: Read computed CSS values or discover Engine theme hooks with [] in variables; use when checking live styles.
       operationId: get_computed_styles
       x-neo-tool-tier: read
       x-pass-as-object: true
