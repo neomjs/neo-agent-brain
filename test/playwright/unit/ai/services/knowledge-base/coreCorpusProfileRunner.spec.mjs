@@ -18,8 +18,10 @@ import {
 } from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfileRunner.mjs';
 import {createRepositoryRevisionReader}       from '../../../../../../ai/services/knowledge-base/helpers/repositoryRevisionReader.mjs';
 import {createExtractorCatalogue}             from '../../../../../../ai/services/knowledge-base/source/ExtractorCatalogue.mjs';
-import {compileExtractionProfile}             from '../../../../../../ai/services/knowledge-base/helpers/extractionProfileRunner.mjs';
-import {assertNoCoreCorpusAcquisitionOverlap} from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfilePlan.mjs';
+import {compileExtractionProfile,runExtractionProfile}             from '../../../../../../ai/services/knowledge-base/helpers/extractionProfileRunner.mjs';
+import {assertNoCoreCorpusAcquisitionOverlap,createCoreCorpusProfilePlan} from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfilePlan.mjs';
+
+import {createThemeHookManifestExtractor, loadInstalledThemeHookCompiler} from '../../../../../../ai/services/knowledge-base/source/ThemeHookManifestSource.mjs';
 
 const ENGINE_REVISION = 'a'.repeat(40),
       BRAIN_REVISION  = 'b'.repeat(40),
@@ -172,6 +174,70 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             dataPath, prepared, tenantId: 'neo-shared', createHashFn: () => 'hash'
         })).rejects.toThrow('Brain source invalid');
         await expect(fs.access(`${dataPath}.profiles.json`)).rejects.toMatchObject({code: 'ENOENT'});
+    });
+
+
+    test('indexes pinned Engine theme hooks through the shared CSS route', async () => {
+        const contents = new Map([
+            ['resources/css/src/button/Base.css', '.neo-button:hover {background: var(--neo-button-primary-background-color-hover)}'],
+            ['resources/css/theme-base/button/Base.css', '.neo-theme-neo-light {--neo-button-primary-background-color-hover: var(--neo-color-background-accent-hover)}'],
+            ['resources/css/src/apps/demo/Viewport.css', '.demo {--neo-button-primary-background-color-hover: red}']
+        ]);
+        const reader = createRepositoryRevisionReader({
+            gitMirror: {
+                async listRevisionEntries() {
+                    return [...contents.keys()].map(sourcePath => ({sourcePath, mode: '100644', type: 'blob', oid: 'f'.repeat(40)}))
+                },
+                async readRevisionBlob({sourcePath}) {return Buffer.from(contents.get(sourcePath))},
+                async prefetchRevisionBlobs() {return {status: 'local'}}
+            },
+            mirrorRoot: directory, tenantId: 'neo-shared', repoSlug: 'neo', revision: ENGINE_REVISION
+        });
+        const route = createCoreCorpusProfilePlan('neo', {themeHooks: true}).profile.routes
+            .find(item => item.extractorId === 'ThemeHookManifestSource');
+        const catalogue = createExtractorCatalogue([createThemeHookManifestExtractor(entries => {
+            expect(entries.map(([name]) => name)).toEqual(['src/button/Base.css', 'theme-base/button/Base.css']);
+            return {
+                schemaVersion: 1,
+                components: {
+                    'button/Base.css': [{
+                        name: '--neo-button-primary-background-color-hover',
+                        roles: ['--neo-color-background-accent-hover'],
+                        declaredIn: ['theme-base/button/Base.css'],
+                        readers: [{line: 1, property: 'background', selector: '.neo-button:hover'}]
+                    }]
+                }
+            }
+        })]);
+        const chunks = [];
+        const result = await runExtractionProfile({
+            catalogue,
+            profile: {profileSchemaVersion: 1, routes: [route], fallback: {action: 'exclude'}},
+            repositoryReader: reader,
+            writeStream: {write(line) {chunks.push(JSON.parse(line));}},
+            createHashFn: () => 'hash'
+        });
+
+        expect(result.count).toBe(1);
+        expect(chunks[0]).toMatchObject({
+            name: '--neo-button-primary-background-color-hover',
+            sourcePath: 'resources/css/src/button/Base.css',
+            line_start: 1
+        });
+        expect(chunks[0].content).toContain('Role --neo-color-background-accent-hover');
+        expect(chunks[0].content).toContain('Declaration resources/css/theme-base/button/Base.css')
+    });
+
+    test('uses the compiler from the selected Engine pin when it is available', async () => {
+        expect(await loadInstalledThemeHookCompiler(directory)).toBeNull();
+        expect(createCoreCorpusProfilePlan('neo').roots).not.toContain('resources/css');
+
+        const installed = path.join(directory, 'node_modules/neo.mjs/buildScripts/util');
+        await fs.mkdir(installed, {recursive: true});
+        await fs.writeFile(path.join(installed, 'themeHookManifest.mjs'),
+            'export const compileThemeHookManifest = () => ({schemaVersion: 1});');
+        const compiler = await loadInstalledThemeHookCompiler(directory);
+        expect(compiler([])).toEqual({schemaVersion: 1})
     });
 
     test('turns a provider refusal into a CLI failure while preserving the MCP error receipt', async () => {

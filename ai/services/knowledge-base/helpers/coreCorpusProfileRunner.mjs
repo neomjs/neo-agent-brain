@@ -4,7 +4,8 @@ import fs                                    from 'node:fs/promises';
 import path                                  from 'node:path';
 import {finished}                            from 'node:stream/promises';
 
-import ExtractorCatalogue                                                    from '../source/ExtractorCatalogue.mjs';
+import ExtractorCatalogue, {createExtractorCatalogue} from '../source/ExtractorCatalogue.mjs';
+import {createThemeHookManifestExtractor, loadInstalledThemeHookCompiler} from '../source/ThemeHookManifestSource.mjs';
 import {createExtractionProfileIdentity}                                     from './extractionProfileContract.mjs';
 import {compileExtractionProfile, runExtractionProfile}                      from './extractionProfileRunner.mjs';
 import {createBrainImageRevisionReader, createInstalledEngineRevisionReader} from './imageRevisionReader.mjs';
@@ -53,6 +54,7 @@ export function coreCorpusManifestPath(dataPath) {
  * @param {Object} [options.catalogue=ExtractorCatalogue]
  * @param {Function} [options.engineReaderFactory]
  * @param {Function} [options.brainReaderFactory]
+ * @param {Function} [options.themeHookCompilerLoader] Loads the installed Engine compiler.
  * @returns {Promise<Object[]>} Repository plans with compiled route authority.
  */
 export async function prepareCoreCorpusProfiles({
@@ -62,7 +64,8 @@ export async function prepareCoreCorpusProfiles({
     hierarchyResolver,
     catalogue = ExtractorCatalogue,
     engineReaderFactory = createInstalledEngineRevisionReader,
-    brainReaderFactory = createBrainImageRevisionReader
+    brainReaderFactory = createBrainImageRevisionReader,
+    themeHookCompilerLoader = loadInstalledThemeHookCompiler
 } = {}) {
     if (!hierarchyResolver?.id || !hierarchyResolver?.version || typeof hierarchyResolver.resolve !== 'function') {
         throw refuse('KB_CORE_CORPUS_HIERARCHY_REQUIRED', 'Shared core corpus requires one identity-bearing hierarchy resolver')
@@ -71,7 +74,11 @@ export async function prepareCoreCorpusProfiles({
     const prepared = [];
 
     for (const repoSlug of CORE_CORPUS_REPO_SLUGS) {
-        const plan   = createCoreCorpusProfilePlan(repoSlug);
+        const compiler = repoSlug === 'neo' ? await themeHookCompilerLoader(brainRoot) : null,
+              plan = createCoreCorpusProfilePlan(repoSlug, {themeHooks: Boolean(compiler)}),
+              activeCatalogue = compiler
+                  ? createExtractorCatalogue([...catalogue.list(), createThemeHookManifestExtractor(compiler)])
+                  : catalogue;
         const reader = repoSlug === 'neo'
             ? await engineReaderFactory({brainRoot, roots: plan.roots, tenantId, repoSlug})
             : await brainReaderFactory({brainRoot, roots: plan.roots, tenantId, repoSlug, revision: brainRevision});
@@ -82,13 +89,13 @@ export async function prepareCoreCorpusProfiles({
 
         const compiled = await compileExtractionProfile({
             profile         : plan.profile,
-            catalogue,
+            catalogue       : activeCatalogue,
             repositoryReader: reader,
             hierarchyResolver
         });
         const extractionIdentity = createExtractionProfileIdentity({
             profile          : compiled.profile,
-            catalogue,
+            catalogue       : activeCatalogue,
             hierarchyIdentity: {id: hierarchyResolver.id, version: hierarchyResolver.version}
         });
 
