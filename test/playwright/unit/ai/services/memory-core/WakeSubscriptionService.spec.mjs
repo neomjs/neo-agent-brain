@@ -1995,28 +1995,37 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
 
       test('a pull route holds a fresh message for the coalescing window, then delivers it and starts the refractory (#1983)', async () => {
           const {subscriptionId} = insertDurableSubscription({trigger: 'SENT_TO_ME', harnessTarget: 'none'});
-          const poll             = () => RequestContextService.run({agentIdentityNodeId: '@alice'},
-              () => WakeSubscriptionService.pollDigest({subscriptionId}));
+          const poll             = sinceLogId => RequestContextService.run({agentIdentityNodeId: '@alice'},
+              () => WakeSubscriptionService.pollDigest({subscriptionId, sinceLogId}));
           const send = (id, sentAt) => {
               GraphService.upsertNode({id, type: 'MESSAGE', name: id, properties: {subject: id, author: '@bob', sentAt}});
               GraphService.linkNodes(id, '@alice', 'SENT_TO', 1, {});
           };
 
           GraphService.upsertNode({id: '@alice', type: 'AGENT', name: 'Alice', properties: {}});
+          send('MESSAGE:pull-baseline', new Date().toISOString());
+
+          // A watermark-less poll establishes the baseline: never held, never stamped
+          const baseline = await poll();
+
+          expect(baseline.pending).toBe(1);
+          expect(baseline.watermark).toBeGreaterThan(0);
+          expect(GraphService.db.nodes.get(subscriptionId).properties.lastDigestAt).toBeUndefined();
+
           send('MESSAGE:pull-fresh', new Date().toISOString());
 
-          const held = await poll();
+          const held = await poll(baseline.watermark);
 
           expect(held.pending).toBe(0);
           expect(held.reason).toContain('held by the coalescing window');
-          expect(held.watermark).toBe(0);
+          expect(held.watermark).toBe(baseline.watermark);
 
-          // The same message, sent before the window: due, delivered, and the delivery is stamped
-          send('MESSAGE:pull-fresh', new Date(Date.now() - 10 * 60 * 1000).toISOString());
+          // A message sent before the window makes the batch due: both ride one digest, and it is stamped
+          send('MESSAGE:pull-old', new Date(Date.now() - 10 * 60 * 1000).toISOString());
 
-          const delivered = await poll();
+          const delivered = await poll(baseline.watermark);
 
-          expect(delivered.pending).toBe(1);
+          expect(delivered.pending).toBe(2);
           expect(Date.parse(GraphService.db.nodes.get(subscriptionId).properties.lastDigestAt)).toBeGreaterThan(Date.now() - 60_000);
 
           // After that delivery, a message past the window still waits out the refractory, unless it

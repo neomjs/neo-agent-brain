@@ -2285,8 +2285,9 @@ class WakeSubscriptionService extends Base {
 
         // A pull route arms no timer, so its poll asks the flush policy a push route's engine follows.
         // Held messages stay above the caller's watermark and ride the first poll that finds them due.
-        // A push route's poll is a resync: its engine already coalesced.
-        if (subscription.harnessTarget === PULL_HARNESS_TARGET) {
+        // A watermark-less poll only establishes the caller's baseline and wakes nobody, so it is never
+        // held or stamped. A push route's poll is a resync: its engine already coalesced.
+        if (sinceLogId && subscription.harnessTarget === PULL_HARNESS_TARGET) {
             if (messages.length === pending && !this.isPullRouteDue(subscription, events)) {
                 return {
                     subscriptionId,
@@ -2342,7 +2343,8 @@ class WakeSubscriptionService extends Base {
             lastFlushAt   : Date.parse(subscription.lastDigestAt) || 0,
             windowMs      : resolveCoalesceWindowMs({
                 overrideSeconds: subscription.harnessTargetMetadata?.coalesceWindow,
-                defaultSeconds : wakeDispatch.coalesceWindowSeconds
+                defaultSeconds : wakeDispatch.coalesceWindowSeconds,
+                capMs          : wakeDispatch.flushHardCapSeconds * 1000
             }),
             urgentWindowMs    : wakeDispatch.urgentCoalesceWindowMs,
             urgentRefractoryMs: wakeDispatch.urgentFlushRefractorySeconds * 1000,
