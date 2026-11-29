@@ -301,15 +301,14 @@ paths:
 
   /component/styles/get:
     post:
-      summary: Read browser getComputedStyle values or CSS variables on a component; use when verifying live theming, colors, or CSS.
+      summary: Read computed CSS values or discover Engine theme hooks with [] in variables; use when checking live styles.
       operationId: get_computed_styles
       x-neo-tool-tier: read
       x-pass-as-object: true
       description: |
-        Retrieves the computed styles for a component.
-
-        **When to Use:**
-        To verify visual state and theming (The "Visual Gap").
+        Pass CSS property or CSS custom-property names in `variables` to read their computed values.
+        Pass `variables: []` to discover available Engine theme hooks and read their values on the live component.
+        Older builds and builds without the hook manifest return an empty styles object for `[]`.
       tags: [Component]
       requestBody:
         required: true
@@ -2509,7 +2508,7 @@ components:
           type: array
           items:
             type: string
-          description: The list of style properties/variables to retrieve
+          description: CSS property or custom-property names to read. Pass [] to discover Engine theme hooks in supported builds.
         sessionId:
           type: string
           description: The target App Worker Session ID
