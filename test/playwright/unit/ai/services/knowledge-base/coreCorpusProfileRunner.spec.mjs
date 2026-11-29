@@ -228,7 +228,7 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
         expect(chunks[0].content).toContain('Declaration resources/css/theme-base/button/Base.css')
     });
 
-    test('uses the compiler from the selected Engine pin when it is available', async () => {
+    test('leaves older pins unchanged and refuses a compiler outside the resolved Engine package', async () => {
         expect(await loadInstalledThemeHookCompiler(directory)).toBeNull();
         expect(createCoreCorpusProfilePlan('neo').roots).not.toContain('resources/css');
 
@@ -236,8 +236,7 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
         await fs.mkdir(installed, {recursive: true});
         await fs.writeFile(path.join(installed, 'themeHookManifest.mjs'),
             'export const compileThemeHookManifest = () => ({schemaVersion: 1});');
-        const compiler = await loadInstalledThemeHookCompiler(directory);
-        expect(compiler([])).toEqual({schemaVersion: 1})
+        await expect(loadInstalledThemeHookCompiler(directory)).rejects.toThrow('does not match the selected Brain root')
     });
 
     test('turns a provider refusal into a CLI failure while preserving the MCP error receipt', async () => {

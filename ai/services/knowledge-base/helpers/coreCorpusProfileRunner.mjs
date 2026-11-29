@@ -325,10 +325,8 @@ export async function assertCurrentCoreCorpusRevisions({
 /**
  * @summary Embeds two separately stamped core repositories without retiring legacy rows.
  *
- * The first delivery is additive by design: `#417` owns old conversation-row retirement, while
- * `#419` owns the separate source-code-row migration receipt required by `#282` AC-9 before
- * routine stale deletion can resume. An explicit staleStrategy must fail instead of overriding
- * `deleteStale: false` inside VectorService.
+ * Routine stale deletion requires separate migration of legacy conversation and source-code rows.
+ * An explicit staleStrategy fails here so VectorService always receives `deleteStale: false`.
  *
  * @param {Object} options
  * @param {String} options.dataPath Resolved absolute Knowledge Base data path.

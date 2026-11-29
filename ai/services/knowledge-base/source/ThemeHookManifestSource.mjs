@@ -1,6 +1,6 @@
 import fs              from 'node:fs/promises';
 import path            from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
 
 const cssRoot = 'resources/css/';
 
@@ -10,16 +10,23 @@ const cssRoot = 'resources/css/';
  * @returns {Promise<Function|null>} Compiler, or null for Engine pins that predate it.
  */
 export async function loadInstalledThemeHookCompiler(brainRoot) {
-    const file = path.join(brainRoot, 'node_modules/neo.mjs/buildScripts/util/themeHookManifest.mjs');
+    const specifier = 'neo.mjs/buildScripts/util/themeHookManifest.mjs',
+          file      = path.join(brainRoot, 'node_modules', specifier);
+
+    let selectedFile;
 
     try {
-        await fs.access(file)
+        selectedFile = await fs.realpath(file)
     } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw error
     }
 
-    const {compileThemeHookManifest} = await import(pathToFileURL(file).href);
+    if (selectedFile !== fileURLToPath(import.meta.resolve(specifier))) {
+        throw new Error('Installed Engine theme-hook compiler does not match the selected Brain root')
+    }
+
+    const {compileThemeHookManifest} = await import('neo.mjs/buildScripts/util/themeHookManifest.mjs');
 
     return typeof compileThemeHookManifest === 'function' ? compileThemeHookManifest : null
 }
