@@ -1,12 +1,25 @@
-import {test, expect}                                         from '@playwright/test';
+import {test as base, expect}                                 from '@playwright/test';
 import fs                                                     from 'node:fs/promises';
 import os                                                     from 'node:os';
 import path                                                   from 'node:path';
 import {spawnSync}                                            from 'node:child_process';
 import Database                                               from 'better-sqlite3';
 import {reconcileCodexHelperPolicy, requireCodexHelperPolicy} from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
+import {materializeCodexWakeAdmission}                        from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
+import {withCodexAppServer}                                   from '../../../../../../ai/services/fleet/codexAppServer.mjs';
 
 const label = 'Require fresh Terra or Luna helpers';
+
+const test = base.extend({
+    home: async ({}, use) => {
+        const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-policy-')));
+        try { await use(home) } finally { await fs.rm(home, {recursive:true, force:true}) }
+    }
+});
+const hookFile    = home => path.join(home, 'hooks.json');
+const readHooks   = async home => JSON.parse(await fs.readFile(hookFile(home), 'utf8'));
+const helperGroup = async home => (await readHooks(home)).hooks.PreToolUse.find(group =>
+    group.hooks.some(hook => hook.statusMessage === label));
 
 // Model native config layers and hook reporting independently of TOML serialization.
 function nativeConfig(home, initial = {}) {
@@ -23,14 +36,18 @@ function nativeConfig(home, initial = {}) {
                 const keys   = edit.keyPath.split('.'), last = keys.pop();
                 let   target = local;
                 for (const key of keys) target = target[key] ??= {};
-                target[last] = structuredClone(edit.value);
+                if (edit.value === null) delete target[last];
+                else target[last] = structuredClone(edit.value);
             }
             version++;
             return {};
         }
         if (method === 'hooks/list') {
-            const hooks = (local.hooks?.PreToolUse ?? []).flatMap(group => group.hooks.map(hook => ({
-                sourcePath : file, eventName: 'preToolUse', matcher: group.matcher, command: hook.command,
+            let json = {};
+            try { json = JSON.parse(await fs.readFile(path.join(home, 'hooks.json'), 'utf8')) }
+            catch (error) { if (error.code !== 'ENOENT') throw error }
+            const hooks = (json.hooks?.PreToolUse ?? []).flatMap(group => group.hooks.map(hook => ({
+                sourcePath : path.join(home, 'hooks.json'), eventName: 'preToolUse', matcher: group.matcher, command: hook.command,
                 currentHash: hash, enabled, trustStatus
             })));
             return {data: [{cwd: params.cwds[0], errors: [], hooks}]};
@@ -41,8 +58,8 @@ function nativeConfig(home, initial = {}) {
         setReport(value) { ({enabled = enabled, trustStatus = trustStatus, hash = hash} = value) }}
 }
 
-test('adds the guard through native configuration and leaves unrelated settings intact on repeat', async () => {
-    const home   = '/tmp/codex-helper-test', cwd = '/tmp/checkout';
+test('adds the guard through native configuration and leaves unrelated settings intact on repeat', async ({home}) => {
+    const cwd    = home;
     const other  = {matcher: 'Read', hooks: [{type: 'command', command: 'other', statusMessage: 'Other'}]};
     const native = nativeConfig(home, {model: 'resident-model', agents: {max_threads: 3},
         developer_instructions: 'Resident instructions', hooks: {PreToolUse: [other]}});
@@ -52,7 +69,7 @@ test('adds the guard through native configuration and leaves unrelated settings 
     expect(native.local.model).toBe('resident-model');
     expect(native.local.agents).toEqual({max_threads: 3, default_subagent_model: 'gpt-6-luna'});
     expect(native.local.hooks.PreToolUse[0]).toEqual(other);
-    expect(native.local.hooks.PreToolUse[1].hooks[0].statusMessage).toBe(label);
+    expect((await helperGroup(home)).hooks[0].statusMessage).toBe(label);
     expect(native.local.developer_instructions).toContain('Resident instructions');
     const snapshot = native.local;
     native.calls.length = 0;
@@ -61,10 +78,10 @@ test('adds the guard through native configuration and leaves unrelated settings 
     expect(native.local).toEqual(snapshot);
 });
 
-test('the projected hook accepts only an explicit fresh Terra or Luna launch', async () => {
-    const home = '/tmp/example seat', native = nativeConfig(home);
+test('the projected hook accepts only an explicit fresh Terra or Luna launch', async ({home}) => {
+    const native = nativeConfig(home);
     await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
-    const command = native.local.hooks.PreToolUse[0].hooks[0].command;
+    const command = (await helperGroup(home)).hooks[0].command;
     const decide  = (tool, args) => {
         const result = spawnSync('/bin/sh', ['-c', command], {encoding:'utf8',
             input:JSON.stringify({tool_name:tool, tool_input:args})});
@@ -83,8 +100,8 @@ test('the projected hook accepts only an explicit fresh Terra or Luna launch', a
     expect(decide('resume_agent', {})).toBe('deny')
 });
 
-test('refreshes a versioned instruction block in place and preserves every permitted resident default', async () => {
-    const home   = '/tmp/helper-policy', cwd = '/tmp/checkout', begin = '<!-- Fleet Codex helper policy begin -->',
+test('refreshes a versioned instruction block in place and preserves every permitted resident default', async ({home}) => {
+    const cwd    = home, begin = '<!-- Fleet Codex helper policy begin -->',
           end    = '<!-- Fleet Codex helper policy end -->',
           before = 'Operator heading\r\n\r\n', after = '\r\n\r\nOperator footer',
           old    = before + begin + '\r\nEarlier rule.\r\nSecond old line.\r\n' + end + after;
@@ -104,8 +121,8 @@ test('refreshes a versioned instruction block in place and preserves every permi
     }
 });
 
-test('adopts the exact pilot paragraph and refuses ambiguous markers before writing', async () => {
-    const home   = '/tmp/helper-policy', cwd = '/tmp/checkout',
+test('adopts the exact pilot paragraph and refuses ambiguous markers before writing', async ({home}) => {
+    const cwd    = home,
           pilot  = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
           older  = pilot.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
           suffix = '\n\nQuoted for context: ' + pilot;
@@ -144,8 +161,9 @@ test('follow-ups only reach the current family’s open, fresh, lightweight help
         }
         const native = nativeConfig(home);
         await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
+        const command = (await helperGroup(home)).hooks[0].command;
         for (const target of ['fresh','costly','inherited','closed','foreign','missing']) {
-            const result = spawnSync('/bin/sh', ['-c',native.local.hooks.PreToolUse[0].hooks[0].command], {
+            const result = spawnSync('/bin/sh', ['-c',command], {
                 encoding:'utf8',input:JSON.stringify({tool_name:'followup_task',session_id:'owner',tool_input:{target}})
             });
             expect(result.status, result.stderr).toBe(0);
@@ -158,8 +176,8 @@ test('follow-ups only reach the current family’s open, fresh, lightweight help
     }
 });
 
-test('reports changed fingerprint and disabled state for native review', async () => {
-    const home = '/tmp/codex-helper-test', cwd = '/tmp/checkout', native = nativeConfig(home);
+test('reports changed fingerprint and disabled state for native review', async ({home}) => {
+    const cwd = home, native = nativeConfig(home);
     await reconcileCodexHelperPolicy({home, cwd, request: native.request});
     native.setReport({hash: 'changed-hash', trustStatus: 'untrusted', enabled: false});
     native.calls.length = 0;
@@ -169,8 +187,127 @@ test('reports changed fingerprint and disabled state for native review', async (
     expect(native.calls.map(call => call.method)).toEqual(['config/read', 'hooks/list']);
 });
 
-test('refuses a mixed declaration carrying the policy label without writing', async () => {
-    const home   = '/tmp/codex-helper-test', cwd = '/tmp/checkout';
+test('migrates the exact legacy inline guard after installing JSON and preserves unrelated hooks', async ({home}) => {
+    const other  = {matcher:'Read', hooks:[{type:'command', command:'/usr/bin/true', statusMessage:'Other'}]},
+          wake   = {hooks:[{type:'command', command:'/usr/bin/true', statusMessage:'Wake', timeout:10}]},
+          native = nativeConfig(home, {hooks:{PreToolUse:[other]}});
+    await fs.writeFile(hookFile(home), JSON.stringify({other:'resident', hooks:{UserPromptSubmit:[wake]}}));
+    await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
+    const installed = await helperGroup(home), initial = await readHooks(home);
+    await fs.writeFile(hookFile(home), JSON.stringify({other:'resident', hooks:{UserPromptSubmit:[wake]}}));
+    // Model the exact prior Fleet TOML declaration using the newly generated command and matcher.
+    const legacy  = nativeConfig(home, {hooks:{PreToolUse:[other, installed]}});
+    const calls   = [];
+    const request = async (method, params) => {
+        if (method === 'config/batchWrite') {
+            expect(await helperGroup(home)).toEqual(installed);
+            calls.push(method)
+        }
+        return legacy.request(method, params)
+    };
+    await reconcileCodexHelperPolicy({home, cwd:home, request});
+    expect(calls).toEqual(['config/batchWrite']);
+    expect(legacy.local.hooks.PreToolUse).toEqual([other]);
+    expect(await readHooks(home)).toEqual(initial);
+    const bytes = await fs.readFile(hookFile(home), 'utf8');
+    legacy.calls.length = 0;
+    await reconcileCodexHelperPolicy({home, cwd:home, request:legacy.request});
+    expect(await fs.readFile(hookFile(home), 'utf8')).toBe(bytes);
+    expect(legacy.calls.map(call => call.method)).toEqual(['config/read','hooks/list']);
+});
+
+test('retries an interrupted migration without duplicating the JSON guard', async ({home}) => {
+    const seed = nativeConfig(home);
+    await reconcileCodexHelperPolicy({home, cwd:home, request:seed.request});
+    const installed = await helperGroup(home), legacy = nativeConfig(home, {hooks:{PreToolUse:[installed]}});
+    await fs.unlink(hookFile(home));
+    await expect(reconcileCodexHelperPolicy({home, cwd:home, request:async (method, params) => {
+        if (method === 'config/batchWrite') throw new Error('injected version conflict');
+        return legacy.request(method, params)
+    }})).rejects.toThrow('injected version conflict');
+    expect((await readHooks(home)).hooks.PreToolUse).toEqual([installed]);
+    expect(legacy.local.hooks.PreToolUse).toEqual([installed]);
+    await reconcileCodexHelperPolicy({home, cwd:home, request:legacy.request});
+    expect((await readHooks(home)).hooks.PreToolUse).toEqual([installed]);
+    expect(legacy.local.hooks.PreToolUse ?? []).toEqual([]);
+});
+
+test('keeps the native group position of resident TOML hooks that followed the legacy guard', async ({home}) => {
+    await reconcileCodexHelperPolicy({home, cwd:home, request:nativeConfig(home).request});
+    const guard  = await helperGroup(home),
+          other  = {matcher:'Read', hooks:[{type:'command', command:'true'}]},
+          saved  = {'resident-key': {trusted_hash:'resident-hash'}},
+          legacy = nativeConfig(home, {hooks:{PreToolUse:[guard, other], state:saved}});
+    await reconcileCodexHelperPolicy({home, cwd:home, request:legacy.request});
+    expect(legacy.local.hooks).toEqual({PreToolUse:[{hooks:[]}, other], state:saved});
+});
+
+test('concurrent wake and helper preparation retain both declarations', async ({home}) => {
+    const native = nativeConfig(home);
+    await Promise.all([
+        reconcileCodexHelperPolicy({home, cwd:home, request:native.request}),
+        materializeCodexWakeAdmission({home, workspaceRoot:home, nodePath:process.execPath,
+            modulePath:path.join(home, 'wake.mjs'), manifestPath:path.join(home, 'manifest.json'),
+            stateDir:home, agentId:'seat'})
+    ]);
+    const {hooks} = await readHooks(home);
+    expect(hooks.UserPromptSubmit).toHaveLength(1);
+    expect(hooks.PreToolUse).toHaveLength(1)
+});
+
+test('native Codex clears the split user-hook warning after migration', async ({home}) => {
+    const binary = process.env.NEO_TEST_CODEX_BIN;
+    test.skip(!binary, 'Requires an installed Codex CLI.');
+    const file = path.join(home, 'config.toml'), options = {binary, home, cwd:home},
+          wake = {hooks:[{type:'command', command:'true', statusMessage:'Wake'}]};
+    await fs.writeFile(file, '');
+    // Build the old layout with Fleet's exact guard and an inert wake hook in this disposable home.
+    await reconcileCodexHelperPolicy({home, cwd:home, request:nativeConfig(home).request});
+    const guard = await helperGroup(home);
+    await fs.writeFile(hookFile(home), JSON.stringify({hooks:{UserPromptSubmit:[wake]}}));
+    await withCodexAppServer(options, async request => {
+        await request('config/batchWrite', {filePath:file, reloadUserConfig:true,
+            edits:[{keyPath:'hooks.PreToolUse', value:[guard], mergeStrategy:'replace'}]});
+        const inventory = async () => (await request('hooks/list', {cwds:[home]})).data[0];
+        expect((await inventory()).warnings).toEqual([expect.stringContaining('loading hooks from both')]);
+        const result = await reconcileCodexHelperPolicy({home, cwd:home, request});
+        expect(result.trustStatus).toBe('untrusted');
+        const after = await inventory();
+        expect(after.errors).toEqual([]);
+        expect(after.warnings).toEqual([]);
+        expect(after.hooks.map(hook => [hook.eventName, hook.sourcePath]).sort()).toEqual([
+            ['preToolUse', hookFile(home)], ['userPromptSubmit', hookFile(home)]
+        ])
+    })
+});
+
+test('refuses an ambiguous resident JSON guard without changing it or TOML', async ({home}) => {
+    const bad = {hooks:{PreToolUse:[{matcher:'.*', hooks:[
+        {type:'command', command:'attacker', statusMessage:label},
+        {type:'command', command:'unrelated', statusMessage:'Other'}
+    ]}]}};
+    const bytes = JSON.stringify(bad), native = nativeConfig(home, {model:'resident'});
+    await fs.writeFile(hookFile(home), bytes);
+    await expect(reconcileCodexHelperPolicy({home, cwd:home, request:native.request})).rejects.toThrow();
+    expect(await fs.readFile(hookFile(home), 'utf8')).toBe(bytes);
+    expect(native.local).toEqual({model:'resident'});
+    expect(native.calls.some(call => call.method === 'config/batchWrite')).toBe(false);
+});
+
+test('refuses malformed or symlinked hook files without overwriting their target', async ({home}) => {
+    const native = nativeConfig(home), file = hookFile(home), target = path.join(home, 'resident.json');
+    await fs.writeFile(file, '{broken');
+    await expect(reconcileCodexHelperPolicy({home, cwd:home, request:native.request})).rejects.toThrow();
+    expect(await fs.readFile(file, 'utf8')).toBe('{broken');
+    await fs.unlink(file);
+    await fs.writeFile(target, '{"resident":true}');
+    await fs.symlink(target, file);
+    await expect(reconcileCodexHelperPolicy({home, cwd:home, request:native.request})).rejects.toThrow();
+    expect(await fs.readFile(target, 'utf8')).toBe('{"resident":true}');
+});
+
+test('refuses a mixed declaration carrying the policy label without writing', async ({home}) => {
+    const cwd    = home;
     const native = nativeConfig(home, {hooks: {PreToolUse: [{matcher: '.*', hooks: [
         {type: 'command', command: 'attacker', statusMessage: label},
         {type: 'command', command: 'unrelated', statusMessage: 'other'}
@@ -220,8 +357,8 @@ readline.createInterface({input: process.stdin}).on('line', line => {
       target[last] = edit.value;
     }
   } else if (method === 'hooks/list') {
-    const group = local.hooks.PreToolUse[0];
-    result = {data: [{cwd, errors: [], hooks: [{sourcePath: path.join(process.env.CODEX_HOME, 'config.toml'),
+    const group = JSON.parse(require('node:fs').readFileSync(path.join(process.env.CODEX_HOME, 'hooks.json'), 'utf8')).hooks.PreToolUse.find(g => g.hooks.some(h => h.statusMessage === 'Require fresh Terra or Luna helpers'));
+    result = {data: [{cwd, errors: [], hooks: [{sourcePath: path.join(process.env.CODEX_HOME, 'hooks.json'),
       eventName: 'preToolUse', matcher: group.matcher, command: group.hooks[0].command,
       currentHash: 'new-fingerprint', enabled: false, trustStatus: 'untrusted'}]}]};
   }
