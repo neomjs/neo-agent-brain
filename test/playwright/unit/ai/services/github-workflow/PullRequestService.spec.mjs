@@ -1347,16 +1347,16 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
     });
 });
 
-import {test, expect}  from '@playwright/test';
-import {execFileSync}  from 'node:child_process';
-import fs              from 'fs';
-import os              from 'node:os';
-import path            from 'path';
-import vm              from 'vm';
-import * as yaml       from 'js-yaml';
-import Neo             from 'neo.mjs/src/Neo.mjs';
-import * as core       from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
+import {test, expect}    from '@playwright/test';
+import {execFileSync}    from 'node:child_process';
+import fs                from 'fs';
+import os                from 'node:os';
+import path              from 'path';
+import * as yaml         from 'js-yaml';
+import * as reviewPolicy from 'neo-agent-skills/pr-review-policy';
+import Neo               from 'neo.mjs/src/Neo.mjs';
+import * as core         from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager   from 'neo.mjs/src/manager/Instance.mjs';
 
 test.describe('Neo.ai.services.github-workflow.PullRequestService — checkoutPullRequest (#13052)', () => {
     let buildCheckoutPullRequest;
@@ -1864,96 +1864,40 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — getPullReq
 });
 
 /**
- * @summary Returns the inline GitHub Script used by the agent PR review-body lint workflow. The
- * workflow is the engine's, so it is read from the engine this checkout installs.
- * @returns {String} The workflow script source.
- */
-function getAgentPrReviewBodyLintScript() {
-    const
-        workflowUrl = new URL(import.meta.resolve('neo.mjs/.github/workflows/agent-pr-review-body-lint.yml')),
-        workflow    = yaml.load(fs.readFileSync(workflowUrl, 'utf8')),
-        step        = workflow.jobs['lint-pr-review-body'].steps.find(item => item.name === 'Validate PR Review Body');
-
-    return step.with.script;
-}
-
-/**
- * @summary Executes the review-body lint workflow script with stubbed GitHub Actions services.
- * @param {Object} options Execution options.
- * @param {String} options.body Review body to validate.
- * @param {Object|null} [options.activationIssue] Activation issue GraphQL projection.
+ * @summary Judges one submitted review with the review policy `neo-agent-skills` ships, from the envelope its
+ * reusable PR-review workflow writes.
+ * @param {Object} options
+ * @param {String} options.body Review body to judge.
+ * @param {Object} [options.closingPullRequests] The activation issue's closing-PR history; by default one
+ * `dev` merge at the budget activation.
  * @param {String} [options.createdAt='2026-07-16T13:57:02Z'] Reviewed PR creation timestamp.
- * @param {String} [options.reviewer='neo-gpt-euclid'] GitHub login for the simulated reviewer.
- * @param {String} [options.state='approved'] GitHub webhook review state.
- * @returns {Promise<Object>} Captured workflow comments, failures, and log lines.
+ * @param {String} [options.reviewer='neo-gpt-euclid'] GitHub login of the reviewer.
+ * @param {String} [options.state='APPROVED'] Review state, as the REST API reports it.
+ * @returns {{comment: String|null, verdict: Object}} The verdict, and the corrective comment a failure posts.
  */
-async function runAgentPrReviewBodyLintWorkflow({
-    activationIssue,
+function judgeAgentReview({
     body,
+    closingPullRequests = {
+        hasNextPage: false,
+        nodes      : [{baseRefName: 'dev', mergedAt: '2026-07-16T13:57:03Z', number: 15310, state: 'MERGED'}],
+        totalCount : 1
+    },
     createdAt = '2026-07-16T13:57:02Z',
-    reviewer = 'neo-gpt-euclid',
-    state = 'approved'
-} = {}) {
-    const
-        comments = [],
-        failures = [],
-        logs     = [],
-        context  = {
-            repo   : {owner: 'neomjs', repo: 'neo'},
-            payload: {
-                review: {
-                    id  : 1391001,
-                    user: {login: reviewer},
-                    body,
-                    state
-                },
-                pull_request: {created_at: createdAt, number: 13910}
-            }
-        },
-        coreStub = {
-            setFailed: message => failures.push(message)
-        },
-        defaultActivationIssue = {
-            id                            : 'I_kwDOABcD15257',
-            closedByPullRequestsReferences: {
-                totalCount: 1,
-                nodes     : [{
-                    number     : 15310,
-                    state      : 'MERGED',
-                    mergedAt   : '2026-07-16T13:57:03Z',
-                    baseRefName: 'dev'
-                }],
-                pageInfo: {hasNextPage: false}
-            }
-        },
-        githubStub = {
-            graphql: async () => ({
-                repository: {
-                    activationIssue: activationIssue === undefined ? defaultActivationIssue : activationIssue
-                }
-            }),
-            rest: {
-                issues: {
-                    createComment: async payload => comments.push(payload)
-                }
-            }
-        },
-        consoleStub = {
-            log: message => logs.push(message)
-        };
+    reviewer  = 'neo-gpt-euclid',
+    state     = 'APPROVED'
+}) {
+    const envelope = {
+        budgetActivation: {base: 'dev', closingPullRequests, issue: 15257},
+        pullRequest     : {createdAt, number: 13910},
+        repository      : 'neomjs/neo',
+        review          : {body, id: 1391001, reviewer, state}
+    };
 
-    await vm.runInNewContext(
-        `(async () => {\n${getAgentPrReviewBodyLintScript()}\n})()`,
-        {
-            console: consoleStub,
-            context,
-            core   : coreStub,
-            github : githubStub
-        },
-        {timeout: 1000}
-    );
+    reviewPolicy.assertEnvelope(envelope);
 
-    return {comments, failures, logs};
+    const verdict = reviewPolicy.judgeReview(envelope);
+
+    return {comment: verdict.outcome === 'fail' ? reviewPolicy.correctiveComment(envelope, verdict) : null, verdict};
 }
 
 /**
@@ -2398,10 +2342,11 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
 
         expect(result.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
         expect(result.message).toContain('Origin Session ID');
+        expect(judgeAgentReview({body: noOrigin}).verdict.finding).toBe('Origin Session ID: a Memory Core UUID on its own line');
     });
 
-    // One table for both copies of the Round-1 Review ID check: the service below, and the Engine's
-    // review-body lint, which keeps the same predicate. The placeholder and a link both open with `[`;
+    // One table for both copies of the Round-1 Review ID check: the service below, and the review policy
+    // `neo-agent-skills` ships, which keeps the same predicate. The placeholder and a link both open with `[`;
     // only the link continues with `(`. An empty value must not borrow the separator, or the next line.
     const REVIEW_ID_LINK   = '[5256218531](https://github.com/neomjs/neo/pull/1#pullrequestreview-5256218531)',
           REVIEW_ID_VALUES = {
@@ -2436,15 +2381,16 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         }
     });
 
-    test('#380: workflow lint reads the Round-1 Review ID like the service does', async () => {
+    test('#380: the review policy reads the Round-1 Review ID like the service does', () => {
         for (const value of REVIEW_ID_VALUES.accepted) {
-            expect.soft((await runAgentPrReviewBodyLintWorkflow({body: withReviewId(value)})).failures, value).toEqual([]);
+            expect.soft(judgeAgentReview({body: withReviewId(value)}).verdict.code, value).toBe('REVIEW_SHAPE_VALID');
         }
 
         for (const value of REVIEW_ID_VALUES.refused) {
-            const {failures} = await runAgentPrReviewBodyLintWorkflow({body: withReviewId(value)});
-
-            expect.soft(failures.join('\n'), JSON.stringify(value)).toContain('Round-1 Review ID: the round this dispositions');
+            expect.soft(judgeAgentReview({body: withReviewId(value)}).verdict, JSON.stringify(value)).toMatchObject({
+                code   : 'TEMPLATE_INCOMPLETE',
+                finding: 'Round-1 Review ID: the review this round dispositions'
+            });
         }
     });
 
@@ -4695,53 +4641,46 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         expect(graphqlCallCount).toBe(0);
     });
 
-    test('#13910: workflow lint accepts documented Micro-Delta review bodies', async () => {
-        const result = await runAgentPrReviewBodyLintWorkflow({
-            body : VALID_MICRO_DELTA_REVIEW_BODY,
-            state: 'commented'
+    test('#13910: the review policy accepts documented Micro-Delta review bodies', () => {
+        expect(judgeAgentReview({body: VALID_MICRO_DELTA_REVIEW_BODY, state: 'COMMENTED'})).toEqual({
+            comment: null,
+            verdict: {code: 'REVIEW_SHAPE_VALID', finding: null, outcome: 'pass', shape: 'micro-delta'}
         });
-
-        expect(result.failures).toEqual([]);
-        expect(result.comments).toEqual([]);
-        expect(result.logs).toContain('✅ Micro-Delta body matches the documented circuit-breaker shape.');
     });
 
-    test('#16148: workflow lint accepts concrete origin sessions in every documented review format', async () => {
+    test('#16148: the review policy accepts concrete origin sessions in every documented review format', () => {
         const formats = [{
             body : VALID_REVIEW_BODY,
-            state: 'approved'
+            state: 'APPROVED'
         }, {
             body : VALID_FOLLOWUP_REVIEW_BODY,
-            state: 'approved'
+            state: 'APPROVED'
         }, {
             body : VALID_MICRO_DELTA_REVIEW_BODY,
-            state: 'commented'
+            state: 'COMMENTED'
         }];
 
         for (const format of formats) {
-            const result = await runAgentPrReviewBodyLintWorkflow(format);
-
-            expect(result.failures).toEqual([]);
-            expect(result.comments).toEqual([]);
+            expect(judgeAgentReview(format).verdict.code).toBe('REVIEW_SHAPE_VALID');
         }
     });
 
-    test('#16148: workflow lint rejects missing, placeholder, or malformed origin sessions in every documented review format', async () => {
+    test('#16148: the review policy rejects missing, placeholder, or malformed origin sessions in every documented review format', () => {
         const formats = [{
             body : VALID_REVIEW_BODY,
             field: `* **Origin Session ID:** ${REVIEW_ORIGIN_SESSION_ID}`,
             name : 'full',
-            state: 'approved'
+            state: 'APPROVED'
         }, {
             body : VALID_FOLLOWUP_REVIEW_BODY,
             field: `* **Origin Session ID:** ${REVIEW_ORIGIN_SESSION_ID}`,
             name : 'follow-up',
-            state: 'approved'
+            state: 'APPROVED'
         }, {
             body : VALID_MICRO_DELTA_REVIEW_BODY,
             field: `- **Origin Session ID:** ${REVIEW_ORIGIN_SESSION_ID}`,
             name : 'micro-delta',
-            state: 'commented'
+            state: 'COMMENTED'
         }];
         const invalidValues = [{
             name : 'missing',
@@ -4759,140 +4698,100 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                 const body = invalid.value === null
                     ? format.body.replace(`${format.field}\n`, '')
                     : format.body.replace(REVIEW_ORIGIN_SESSION_ID, invalid.value);
-                const result = await runAgentPrReviewBodyLintWorkflow({
-                    body,
-                    state: format.state
-                });
+                const {comment, verdict} = judgeAgentReview({body, state: format.state});
 
-                expect(result.failures, `${format.name} ${invalid.name}`).toHaveLength(1);
-                expect(result.comments, `${format.name} ${invalid.name}`).toHaveLength(1);
-                expect(result.comments[0].body, `${format.name} ${invalid.name}`).toContain('Origin Session');
+                expect(verdict, `${format.name} ${invalid.name}`).toMatchObject({
+                    code   : 'TEMPLATE_INCOMPLETE',
+                    finding: 'Origin Session ID: a Memory Core UUID on its own line'
+                });
+                expect(comment, `${format.name} ${invalid.name}`).toContain('First finding: Origin Session ID');
             }
         }
     });
 
-    test('#13910: workflow lint rejects incomplete Micro-Delta bodies before canonical fallback', async () => {
+    test('#13910: the review policy rejects incomplete Micro-Delta bodies before canonical fallback', () => {
         const incompleteBody = VALID_MICRO_DELTA_REVIEW_BODY
             .replace('- **Measured Discussion Cost:** > 24KB\n', '');
 
-        const result = await runAgentPrReviewBodyLintWorkflow({
-            body : incompleteBody,
-            state: 'commented'
-        });
+        const {comment, verdict} = judgeAgentReview({body: incompleteBody, state: 'COMMENTED'});
 
-        expect(result.failures).toEqual([
-            'Agent micro-delta review body missing required circuit-breaker anchors. See follow-up comment on PR #13910.'
-        ]);
-        expect(result.comments).toHaveLength(1);
-        expect(result.comments[0].body).toContain('Agent Micro-Delta Review Body Lint Violation');
-        expect(result.comments[0].body).toContain('.agents/skills/pr-review/assets/pr-review-micro-delta-template.md');
-        expect(result.comments[0].body).not.toContain('Visible anchors missing');
+        expect(verdict).toEqual({code: 'TEMPLATE_INCOMPLETE', finding: null, outcome: 'fail', shape: 'micro-delta'});
+        expect(comment).toContain('.agents/skills/pr-review/assets/pr-review-micro-delta-template.md');
+        // A skeleton line is checked silently, so the comment never names the one that is missing
+        expect(comment).not.toContain('Measured Discussion Cost');
     });
 
-    test('#13910: workflow lint rejects Micro-Delta semantic blocker shortcuts', async () => {
+    test('#13910: the review policy rejects Micro-Delta semantic blocker shortcuts', () => {
         const semanticShortcutBody = VALID_MICRO_DELTA_REVIEW_BODY
             .replace('- **Remaining Blocker Class:** mechanical-hygiene', '- **Remaining Blocker Class:** semantic-blocker');
 
-        const result = await runAgentPrReviewBodyLintWorkflow({
-            body : semanticShortcutBody,
-            state: 'commented'
+        expect(judgeAgentReview({body: semanticShortcutBody, state: 'COMMENTED'}).verdict).toEqual({
+            code   : 'TEMPLATE_INCOMPLETE',
+            finding: 'Remaining Blocker Class: mechanical-hygiene | metadata-drift',
+            outcome: 'fail',
+            shape  : 'micro-delta'
         });
-
-        expect(result.failures[0]).toContain('micro-delta review body missing required circuit-breaker anchors');
-        expect(result.comments[0].body).toContain('mechanical-hygiene or metadata-drift');
-        expect(result.comments[0].body).toContain('full follow-up review template instead');
     });
 
-    test('#15257: workflow provenance applies only after the activation issue closing-PR cutover', async () => {
+    test('#15257: the review policy applies provenance only after the activation issue closing-PR cutover', () => {
         const body          = VALID_ORDINARY_REQUEST_CHANGES_BODY;
-        const grandfathered = await runAgentPrReviewBodyLintWorkflow({
-            body,
-            createdAt: '2026-07-16T13:57:02Z',
-            state    : 'changes_requested'
-        });
-        const postCutover = await runAgentPrReviewBodyLintWorkflow({
-            body,
-            createdAt: '2026-07-16T13:57:04Z',
-            state    : 'changes_requested'
-        });
+        const grandfathered = judgeAgentReview({body, createdAt: '2026-07-16T13:57:02Z', state: 'CHANGES_REQUESTED'});
+        const postCutover   = judgeAgentReview({body, createdAt: '2026-07-16T13:57:04Z', state: 'CHANGES_REQUESTED'});
 
-        expect(grandfathered.failures).toEqual([]);
-        expect(postCutover.failures).toEqual([
-            'Post-activation agent REQUEST_CHANGES review lacks managed-path provenance or `[review-budget-bypass] reason: ...` disclosure. Use manage_pr_review or disclose the direct gh/UI bypass.'
-        ])
+        expect(grandfathered.verdict.code).toBe('REVIEW_SHAPE_VALID');
+        expect(postCutover.verdict.code).toBe('BUDGET_PROVENANCE_MISSING');
     });
 
-    test('#15257: workflow treats zero merged dev closers as pre-activation', async () => {
-        const result = await runAgentPrReviewBodyLintWorkflow({
-            activationIssue: {
-                id                            : 'I_kwDOABcD15257',
-                closedByPullRequestsReferences: {
-                    totalCount: 2,
-                    nodes     : [{number: 15311, state: 'OPEN', mergedAt: null, baseRefName: 'dev'}, {
-                        number     : 15312,
-                        state      : 'MERGED',
-                        mergedAt   : '2026-07-16T13:50:00Z',
-                        baseRefName: 'main'
-                    }],
-                    pageInfo: {hasNextPage: false}
-                }
+    test('#15257: the review policy treats zero merged dev closers as pre-activation', () => {
+        const {verdict} = judgeAgentReview({
+            body               : VALID_ORDINARY_REQUEST_CHANGES_BODY,
+            closingPullRequests: {
+                hasNextPage: false,
+                nodes      : [
+                    {baseRefName: 'dev',  mergedAt: null,                   number: 15311, state: 'OPEN'},
+                    {baseRefName: 'main', mergedAt: '2026-07-16T13:50:00Z', number: 15312, state: 'MERGED'}
+                ],
+                totalCount: 2
             },
-            body     : VALID_ORDINARY_REQUEST_CHANGES_BODY,
             createdAt: '2026-07-16T14:00:00Z',
-            state    : 'changes_requested'
+            state    : 'CHANGES_REQUESTED'
         });
 
-        expect(result.failures).toEqual([])
+        expect(verdict.code).toBe('REVIEW_SHAPE_VALID');
     });
 
-    test('#15257: workflow fails closed on missing, truncated, or malformed activation relations', async () => {
-        const body  = VALID_ORDINARY_REQUEST_CHANGES_BODY;
+    test('#15257: the review policy fails closed on missing, truncated, or malformed activation relations', () => {
         const cases = [{
-            name           : 'missing issue',
-            activationIssue: null,
-            message        : 'Cannot resolve review-budget activation issue #15257.'
+            // What the reusable workflow writes for an issue that resolves to nothing: JSON drops its undefined fields
+            name               : 'missing issue',
+            closingPullRequests: {}
         }, {
-            name           : 'truncated relation',
-            activationIssue: {
-                id                            : 'I_kwDOABcD15257',
-                closedByPullRequestsReferences: {
-                    totalCount: 1,
-                    nodes     : [],
-                    pageInfo  : {hasNextPage: true}
-                }
-            },
-            message: 'Cannot prove the complete closing-PR history for review-budget activation issue #15257.'
+            name               : 'truncated relation',
+            closingPullRequests: {hasNextPage: true, nodes: [], totalCount: 1}
         }, {
-            name           : 'invalid mergedAt',
-            activationIssue: {
-                id                            : 'I_kwDOABcD15257',
-                closedByPullRequestsReferences: {
-                    totalCount: 1,
-                    nodes     : [{number: 15312, state: 'MERGED', mergedAt: null, baseRefName: 'dev'}],
-                    pageInfo  : {hasNextPage: false}
-                }
-            },
-            message: 'Review-budget activation issue #15257 has a merged dev closer without a valid mergedAt.'
+            name               : 'invalid mergedAt',
+            closingPullRequests: {
+                hasNextPage: false,
+                nodes      : [{baseRefName: 'dev', mergedAt: null, number: 15312, state: 'MERGED'}],
+                totalCount : 1
+            }
         }];
 
-        for (const item of cases) {
-            const result = await runAgentPrReviewBodyLintWorkflow({
-                activationIssue: item.activationIssue,
-                body,
-                createdAt      : '2026-07-16T14:00:00Z',
-                state          : 'changes_requested'
+        for (const {closingPullRequests, name} of cases) {
+            const {verdict} = judgeAgentReview({
+                body     : VALID_ORDINARY_REQUEST_CHANGES_BODY,
+                closingPullRequests,
+                createdAt: '2026-07-16T14:00:00Z',
+                state    : 'CHANGES_REQUESTED'
             });
 
-            expect(result.failures, item.name).toEqual([item.message])
+            expect(verdict.code, name).toBe('BUDGET_ACTIVATION_UNPROVABLE');
         }
     });
 
-    test('#15257: workflow never lets bypass or COMMENTED weaken Drop+Supersede validation', async () => {
-        const commented = await runAgentPrReviewBodyLintWorkflow({
-            body : VALID_DROP_SUPERSEDE_REVIEW_BODY,
-            state: 'commented'
-        });
-        const malformedBypass = await runAgentPrReviewBodyLintWorkflow({
+    test('#15257: the review policy never lets bypass or COMMENTED weaken Drop+Supersede validation', () => {
+        const commented       = judgeAgentReview({body: VALID_DROP_SUPERSEDE_REVIEW_BODY, state: 'COMMENTED'});
+        const malformedBypass = judgeAgentReview({
             body: [
                 VALID_FOLLOWUP_REVIEW_BODY
                     .replace('**Status:** Approved', '**Status:** Drop+Supersede')
@@ -4900,60 +4799,45 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                 '[review-budget-bypass] reason: emergency direct review'
             ].join('\n'),
             createdAt: '2026-07-16T13:57:04Z',
-            state    : 'changes_requested'
+            state    : 'CHANGES_REQUESTED'
         });
 
-        expect(commented.failures).toEqual([
-            'A terminal Drop+Supersede verdict must use GitHub review state CHANGES_REQUESTED.'
-        ]);
-        expect(malformedBypass.failures[0]).toContain('Drop+Supersede body is incomplete')
+        expect(commented.verdict.code).toBe('DROP_SUPERSEDE_STATE');
+        expect(malformedBypass.verdict.code).toBe('DROP_SUPERSEDE_INCOMPLETE');
     });
 
-    test('#15257: workflow rejects either one-sided Drop+Supersede contradiction', async () => {
+    test('#15257: the review policy rejects either one-sided Drop+Supersede contradiction', () => {
         const cases = [
             VALID_DROP_SUPERSEDE_REVIEW_BODY.replace('**Status:** Drop+Supersede', '**Status:** Request Changes'),
             VALID_DROP_SUPERSEDE_REVIEW_BODY.replace('- **Decision**: Drop+Supersede', '- **Decision**: Request Changes')
         ];
 
         for (const body of cases) {
-            const result = await runAgentPrReviewBodyLintWorkflow({body, state: 'changes_requested'});
-
-            expect(result.failures).toHaveLength(1);
-            expect(result.failures[0]).toContain('Drop+Supersede body is incomplete');
-            expect(result.failures[0]).toContain('Status + Decision')
+            expect(judgeAgentReview({body, state: 'CHANGES_REQUESTED'}).verdict).toMatchObject({
+                code   : 'DROP_SUPERSEDE_INCOMPLETE',
+                finding: 'the Status and Decision lines both read Drop+Supersede'
+            });
         }
     });
 
-    test('#15257: workflow rejects override-only provenance after cutover', async () => {
+    test('#15257: the review policy rejects override-only provenance after cutover', () => {
         const body = managedReviewBody(
             VALID_ORDINARY_REQUEST_CHANGES_BODY
         ).replace('[review-budget-managed]\n', '[review-budget-override]\n');
-        const result = await runAgentPrReviewBodyLintWorkflow({
-            body,
-            createdAt: '2026-07-16T13:57:04Z',
-            state    : 'changes_requested'
-        });
 
-        expect(result.failures).toEqual([
-            '`[review-budget-override]` is valid only with managed-path provenance.'
-        ])
+        expect(judgeAgentReview({body, createdAt: '2026-07-16T13:57:04Z', state: 'CHANGES_REQUESTED'}).verdict.code)
+            .toBe('BUDGET_OVERRIDE_UNMANAGED');
     });
 
-    test('#13910: workflow lint requires Premise Coherence for canonical reviews', async () => {
+    test('#13910: the review policy requires Premise Coherence for canonical reviews', () => {
         const bodyWithoutPremiseCoherence = VALID_REVIEW_BODY
             .replace('* **Premise Coherence:** coheres: a substrate validator fix; flat-peer-team / facilitator-not-delegator unaffected.\n', '');
 
-        const result = await runAgentPrReviewBodyLintWorkflow({
-            body: bodyWithoutPremiseCoherence
-        });
+        const {comment, verdict} = judgeAgentReview({body: bodyWithoutPremiseCoherence});
 
-        expect(result.failures).toEqual([
-            'Agent review body missing required template anchors. See follow-up comment on PR #13910.'
-        ]);
-        expect(result.comments).toHaveLength(1);
-        expect(result.comments[0].body).toContain('Agent PR Review Body Lint Violation');
-        expect(result.comments[0].body).toContain('Premise Coherence');
-        expect(result.comments[0].body).toContain('all four premise fields');
+        expect(verdict).toEqual({code: 'TEMPLATE_INCOMPLETE', finding: 'Premise Coherence', outcome: 'fail', shape: 'canonical'});
+        expect(comment).toContain('First finding: Premise Coherence.');
+        expect(comment).toContain('.agents/skills/pr-review/assets/pr-review-template.md');
     });
 
     test('#14263: accepts a Micro-Review (blast-scaled light shape) — micro PRs are not gauntletted', async () => {
