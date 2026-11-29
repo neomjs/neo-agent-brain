@@ -105,7 +105,7 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
 
     if (!layer?.version) throw new Error('Missing Codex user configuration layer');
     if (legacy !== -1) {
-        if (!isDeepStrictEqual(groups[legacy], declaration)) throw new Error('Ambiguous Codex helper declaration in config.toml');
+        // helperGroupIndex proved the group is Fleet's, so a guard from an earlier template revision migrates too.
         // Codex indexes trust by source and group position. Keep subsequent resident groups at their original indexes.
         const remaining = groups.slice();
         if (legacy === remaining.length - 1) remaining.pop();

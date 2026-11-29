@@ -232,6 +232,20 @@ test('retries an interrupted migration without duplicating the JSON guard', asyn
     expect(legacy.local.hooks.PreToolUse ?? []).toEqual([]);
 });
 
+test('migrates a Fleet guard written from an earlier template revision', async ({home}) => {
+    await reconcileCodexHelperPolicy({home, cwd:home, request:nativeConfig(home).request});
+    const installed = await helperGroup(home),
+          drifted   = structuredClone(installed);
+    // The enrolled seats' guards carried one blank line fewer before a definition than the current template.
+    drifted.hooks[0].command = installed.hooks[0].command.replace('\n\n\ndef ', '\n\ndef ');
+    expect(drifted.hooks[0].command).not.toBe(installed.hooks[0].command);
+    await fs.unlink(hookFile(home));
+    const legacy = nativeConfig(home, {hooks:{PreToolUse:[drifted]}});
+    await reconcileCodexHelperPolicy({home, cwd:home, request:legacy.request});
+    expect((await readHooks(home)).hooks.PreToolUse).toEqual([installed]);
+    expect(legacy.local.hooks.PreToolUse ?? []).toEqual([]);
+});
+
 test('keeps the native group position of resident TOML hooks that followed the legacy guard', async ({home}) => {
     await reconcileCodexHelperPolicy({home, cwd:home, request:nativeConfig(home).request});
     const guard  = await helperGroup(home),
