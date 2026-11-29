@@ -920,8 +920,8 @@ test.describe('Neo.ai.daemons.services.ConceptIngestor', () => {
     });
 
     test('should project every resolvable relationship of the complete repository fixture', async () => {
-        // The repository ontology stayed in the Engine at the split; the Brain reads it through its Engine dependency.
-        ConceptService.defaultConceptsDir = path.join(path.dirname(createRequire(import.meta.url).resolve('neo.mjs/package.json')), '.neo-ai-data/concepts');
+        // The Engine 13.3.1 ontology, kept as a fixture since the Engine deleted its copy.
+        ConceptService.defaultConceptsDir = path.join(import.meta.dirname, '../fixtures/concepts');
 
         // Every declared file reference resolves in this checkout or in the Engine package, so all
         // 182 project; the fixture arms above prove that a missing one is reported instead.

@@ -1,7 +1,5 @@
 import {test, expect}  from '@playwright/test';
-import fs              from 'fs';
 import path            from 'path';
-import {createRequire} from 'module';
 import {generate}      from 'neo-agent-skills/agents-md';
 import {
     AGENTS_MD_POINTER_MARKER,
@@ -163,14 +161,11 @@ test.describe('projectSeatInstructions (a seat\'s maintainer instructions in its
             .toMatchObject({state: REPOSITORY_SUPPLIED, reason: 'the checkout carries AGENTS.md'})
     });
 
-    test('the pointer marker is the first line the pinned Engine commits', async () => {
-        const pointerModule = path.join(path.dirname(createRequire(import.meta.url).resolve('neo.mjs/package.json')), 'buildScripts/util/agentsMdPointer.mjs');
+    test('the pointer marker is the first line neo-agent-skills writes for the Engine', async () => {
+        const {POINTER_MARKER, pointerFor} = await import('neo-agent-skills/agents-md/pointer');
 
-        test.skip(!fs.existsSync(pointerModule), 'the pinned Engine predates the AGENTS.md pointer (neomjs/neo#20749)');
-
-        const {AGENTS_MD_POINTER} = await import(pointerModule);
-
-        expect(AGENTS_MD_POINTER.split('\n')[0]).toBe(AGENTS_MD_POINTER_MARKER)
+        expect(POINTER_MARKER).toBe(AGENTS_MD_POINTER_MARKER);
+        expect(pointerFor('neo').split('\n')[0]).toBe(AGENTS_MD_POINTER_MARKER)
     });
 
     test('only ENOENT means absent: a checkout path that cannot be observed fails loud', async () => {

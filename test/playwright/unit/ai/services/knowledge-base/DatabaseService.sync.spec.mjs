@@ -2,17 +2,16 @@ import {setup} from '../../../../setup.mjs';
 
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'CoreCorpusDatabaseSyncTest'}});
 
-import {test, expect}     from '@playwright/test';
-import Neo                from 'neo.mjs/src/Neo.mjs';
-import * as core          from 'neo.mjs/src/core/_export.mjs';
-import {execFileSync}     from 'node:child_process';
-import fs                 from 'node:fs/promises';
-import {createReadStream} from 'node:fs';
-import os                 from 'node:os';
-import path               from 'node:path';
-import readline           from 'node:readline';
+import {test, expect} from '@playwright/test';
+import Neo            from 'neo.mjs/src/Neo.mjs';
+import * as core      from 'neo.mjs/src/core/_export.mjs';
+import {execFileSync} from 'node:child_process';
+import fs             from 'node:fs/promises';
+import os             from 'node:os';
+import path           from 'node:path';
 
-import {readCoreCorpusManifest} from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfileRunner.mjs';
+import {readCoreCorpusManifest}                from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfileRunner.mjs';
+import {closeBundlePayload, openBundlePayload} from '../../../../../../ai/services/shared/bundlePayload.mjs';
 
 /**
  * @summary Uses the checked-out commit as the explicit revision for an unstamped test tree.
@@ -40,39 +39,38 @@ function checkoutRevision(root) {
 }
 
 /**
- * @summary Reads one named module-context chunk without loading an entire large JSONL into memory.
+ * @summary Returns the first chunk a predicate accepts, without loading an entire large JSONL into memory.
+ *
+ * Read like the embedder reads it: a record holding a raw U+2028 stays one line.
  * @param {String} file
- * @param {String} sourcePath
+ * @param {Function} predicate Receives each parsed chunk.
  * @returns {Promise<Object|null>}
  */
-async function moduleContext(file, sourcePath) {
-    for await (const line of readline.createInterface({input: createReadStream(file)})) {
-        if (!line) continue;
-        const chunk = JSON.parse(line);
+async function findChunk(file, predicate) {
+    const reader = openBundlePayload(file);
 
-        if (chunk.sourcePath === sourcePath && chunk.name.endsWith('[Module Context]')) {
-            return chunk
+    try {
+        for await (const line of reader) {
+            if (!line) continue;
+            const chunk = JSON.parse(line);
+
+            if (predicate(chunk)) return chunk
         }
+    } finally {
+        closeBundlePayload(reader)
     }
 
     return null
 }
 
 /**
- * @summary Returns the first chunk for one repository-relative source path.
+ * @summary Returns the module-context chunk of one repository-relative source path.
  * @param {String} file
  * @param {String} sourcePath
  * @returns {Promise<Object|null>}
  */
-async function firstChunk(file, sourcePath) {
-    for await (const line of readline.createInterface({input: createReadStream(file)})) {
-        if (!line) continue;
-        const chunk = JSON.parse(line);
-
-        if (chunk.sourcePath === sourcePath) return chunk
-    }
-
-    return null
+function moduleContext(file, sourcePath) {
+    return findChunk(file, chunk => chunk.sourcePath === sourcePath && chunk.name.endsWith('[Module Context]'))
 }
 
 test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (#282)', () => {
@@ -112,19 +110,24 @@ test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (
             expect(manifest.artifacts[1].revision).toBe(brainRevision);
             expect(manifest.artifacts.every(item => item.count > 0)).toBe(true);
 
-            // The old global hierarchy cannot represent these copied class names with different
-            // parents; the source-path resolver preserves their separate `extends` identities.
+            // The pinned Engine exports its theme-hook compiler, so the Engine profile carries hook records
+            const hoverHook = await findChunk(manifest.artifacts[0].path,
+                chunk => chunk.type === 'theme-hook' && chunk.name === '--neo-button-primary-background-color-hover');
+
+            expect(hoverHook?.content).toMatch(/^Declaration resources\/css\/theme-base\//m);
+            expect(hoverHook?.content).toMatch(/^Reader resources\/css\/src\/button\/Base\.css:\d+ /m);
+
+            // The source-path resolver reads each module's own `extends`; same-name classes with
+            // different parents are covered on fixtures in repositoryClassHierarchyResolver.spec.mjs.
             const timer = await moduleContext(manifest.artifacts[0].path, 'examples/component/timer/MainContainer.mjs');
-            const video = await moduleContext(manifest.artifacts[0].path, 'examples/component/video/MainContainer.mjs');
 
             expect(timer?.extends).toBe('Neo.examples.ConfigurationViewport');
-            expect(video?.extends).toBe('Neo.container.Viewport');
             expect(await moduleContext(manifest.artifacts[1].path, 'src/evolution/config.mjs'))
                 .toMatchObject({extends: 'Neo.brain.evolution.ConfigBase'});
 
             const sharedPath   = 'test/playwright/setup.mjs';
-            const engineShared = await firstChunk(manifest.artifacts[0].path, sharedPath);
-            const brainShared  = await firstChunk(manifest.artifacts[1].path, sharedPath);
+            const engineShared = await findChunk(manifest.artifacts[0].path, chunk => chunk.sourcePath === sharedPath);
+            const brainShared  = await findChunk(manifest.artifacts[1].path, chunk => chunk.sourcePath === sharedPath);
 
             expect(engineShared?.sourcePath).toBe(sharedPath);
             expect(brainShared?.sourcePath).toBe(sharedPath);

@@ -2,6 +2,7 @@ import {constants}                                             from 'node:fs';
 import {createRequire}                                         from 'node:module';
 import path                                                    from 'node:path';
 import {generate, readSupported}                               from 'neo-agent-skills/agents-md';
+import {POINTER_MARKER}                                        from 'neo-agent-skills/agents-md/pointer';
 import {MEMORY_LAYER_BOOT_FILES, renderCodexMemoryBootSection} from './seatMemoryLayerTemplate.mjs';
 
 /**
@@ -46,11 +47,10 @@ const REPOSITORY_INSTRUCTION_FILES = Object.freeze({
 const SKILLS_OWNER = /github\.com[/:]([^/]+)\//.exec(createRequire(import.meta.url)('neo-agent-skills/package.json').repository?.url ?? '')?.[1] ?? null;
 
 /**
- * The first line of the pointer the Engine commits as `AGENTS.md` (`AGENTS_MD_POINTER` in neomjs/neo's
- * `buildScripts/util/agentsMdPointer.mjs`). A checkout whose generation failed holds it instead of the rules.
- * Copied, because the Engine this repository pins predates the pointer; import it once the pin carries it.
+ * The first line of the pointer the Engine commits as `AGENTS.md`, owned by neo-agent-skills (`POINTER_MARKER`).
+ * A checkout whose generation failed holds it instead of the rules.
  */
-export const AGENTS_MD_POINTER_MARKER = '<!-- neo-agents-md: pointer -->';
+export const AGENTS_MD_POINTER_MARKER = POINTER_MARKER;
 
 const {NOT_APPLICABLE, PROJECTED, REPOSITORY_SUPPLIED} = SEAT_INSTRUCTION_STATES;
 

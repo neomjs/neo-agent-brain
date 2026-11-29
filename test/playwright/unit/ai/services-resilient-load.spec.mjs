@@ -76,15 +76,26 @@ test.describe('Neo.ai.services resilient eager-loading', () => {
         expect(typeof NeuralLink_DockService.executeDockOperation).toBe('function');
     });
 
-    test('wires dock helpers through the whitebox Neural Link fixture', () => {
+    test('wires dock helpers through the whitebox Neural Link fixture', async () => {
         const source = fs.readFileSync(new URL(import.meta.resolve('neo.mjs/test/playwright/fixtures.mjs')), 'utf8');
 
         expect(source).toContain('NeuralLink_DockService');
-        expect(source).toMatch(
-            /async getDockTopology\(componentId\) \{\s*return NeuralLink_DockService\.getDockTopology\(\{ sessionId, componentId \}\);\s*\}/s
-        );
-        expect(source).toMatch(
-            /async executeDockOperation\(componentId, descriptor\) \{\s*return NeuralLink_DockService\.executeDockOperation\(\{ sessionId, componentId, descriptor \}\);\s*\}/s
-        );
+
+        // The fixture's App connection routes dock tools to this Brain service with the session id.
+        const {createBridgeAppConnection} = await import('neo.mjs/test/playwright/dedicatedWorkerNeuralLink.mjs'),
+              calls      = [],
+              dock       = {
+                  getDockTopology     : async params => calls.push(['getDockTopology', params]),
+                  executeDockOperation: async params => calls.push(['executeDockOperation', params])
+              },
+              connection = createBridgeAppConnection({NeuralLink_DockService: dock}, 'session-1');
+
+        await connection.getDockTopology('dock-1');
+        await connection.executeDockOperation('dock-1', {action: 'close'});
+
+        expect(calls).toEqual([
+            ['getDockTopology',      {sessionId: 'session-1', componentId: 'dock-1'}],
+            ['executeDockOperation', {sessionId: 'session-1', componentId: 'dock-1', descriptor: {action: 'close'}}]
+        ]);
     });
 });
