@@ -111,7 +111,7 @@ async function scanDir(dir) {
 /**
  * Analyzes one synced issue markdown file for timeline truncation signals.
  * Report paths are relative to `baseDir` (the declared `issuesDir`) — never a
- * hardcoded repo root (`#459`).
+ * hardcoded repo root.
  * @param {String} filePath Absolute path to the markdown file.
  * @param {String} raw File contents.
  * @param {String} [baseDir] Declared issues directory used for relative paths.
