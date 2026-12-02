@@ -108,7 +108,16 @@ async function scanDir(dir) {
     return files;
 }
 
-function analyzeFile(filePath, raw) {
+/**
+ * Analyzes one synced issue markdown file for timeline truncation signals.
+ * Report paths are relative to `baseDir` (the declared `issuesDir`) — never a
+ * hardcoded repo root.
+ * @param {String} filePath Absolute path to the markdown file.
+ * @param {String} raw File contents.
+ * @param {String} [baseDir] Declared issues directory used for relative paths.
+ * @returns {Object}
+ */
+export function analyzeFile(filePath, raw, baseDir) {
     const parsed        = matter(raw);
     const commentsCount = parsed.data.commentsCount ?? 0;
     const issueNumber   = parsed.data.id ?? null;
@@ -134,7 +143,7 @@ function analyzeFile(filePath, raw) {
     return {
         issueNumber,
         state,
-        filePath: path.relative(projectRoot, filePath),
+        filePath: baseDir ? path.relative(baseDir, filePath) : path.basename(filePath),
         commentsCount,
         commentBlocks,
         eventLines,
@@ -156,9 +165,9 @@ async function main() {
     for (const f of files) {
         const raw = await fs.readFile(f, 'utf-8');
         try {
-            reports.push(analyzeFile(f, raw));
+            reports.push(analyzeFile(f, raw, issuesDir));
         } catch (e) {
-            reports.push({filePath: path.relative(projectRoot, f), error: e.message});
+            reports.push({filePath: path.relative(issuesDir, f), error: e.message});
         }
     }
 
@@ -177,7 +186,7 @@ async function main() {
         return;
     }
 
-    console.log(`Scanned ${files.length} active issues under ${path.relative(projectRoot, issuesDir)}/\n`);
+    console.log(`Scanned ${files.length} active issues under ${issuesDir}/\n`);
 
     console.log(`Confirmed truncation (commentsCount > rendered comment blocks): ${primary.length}`);
     for (const r of primary) {
