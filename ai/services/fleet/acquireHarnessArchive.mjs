@@ -210,6 +210,32 @@ function findExtractedAppBundle(directory, fsImpl) {
 }
 
 /**
+ * @summary Builds the in-process rejection memo key for a candidate build.
+ * @param {Object} options
+ * @param {String} options.root
+ * @param {String} options.family
+ * @param {String} options.rejectionId
+ * @param {String} options.admitterId
+ * @returns {String}
+ */
+function buildRejectionKey({root, family, rejectionId, admitterId}) {
+    return [path.resolve(root), family, rejectionId, admitterId].join('\0')
+}
+
+/**
+ * @summary Reads the prior in-process rejection reason recorded for a candidate build under `admitterId`.
+ * @param {Object} options
+ * @param {String} options.root Absolute store root.
+ * @param {String} options.family A harness generation family.
+ * @param {String} options.rejectionId Release discriminator (defaults to the caller's version or version+build).
+ * @param {String} options.admitterId {@link harnessAdmitterId} of the family's admitting code.
+ * @returns {String|null}
+ */
+export function getRejectedHarnessReason({root, family, rejectionId, admitterId}) {
+    return rejections.get(buildRejectionKey({root, family, rejectionId, admitterId})) ?? null
+}
+
+/**
  * @summary Fetches a candidate build's archive, verifies it (via digest, `verifyArchive`, or both), extracts it
  * and hands its one `.app` to admission, recording the archive URL as the generation's `source`. Callers run it
  * inside {@link serializeHarnessAcquisition}: it sweeps the family's staging left by a killed run, and the
@@ -218,6 +244,7 @@ function findExtractedAppBundle(directory, fsImpl) {
  * @param {String} options.root Absolute store root.
  * @param {String} options.family A harness generation family.
  * @param {String} options.version The short version the source names; admission refuses a bundle that carries another.
+ * @param {String} [options.rejectionId=options.version] Release discriminator for the in-process rejection memo (e.g. short+build version).
  * @param {String} options.archiveUrl
  * @param {String|null} [options.algorithm=null] A Node digest name (`sha256`, `sha512`) paired with `expectedDigest`.
  * @param {Buffer|null} [options.expectedDigest=null] The digest the source named.
@@ -225,6 +252,7 @@ function findExtractedAppBundle(directory, fsImpl) {
  * @param {Number|null} [options.expectedSize=null] The byte length the source named, if it names one.
  * @param {String} options.admitterId {@link harnessAdmitterId} of the family's admitting code.
  * @param {Boolean} [options.retryRejected=false] Fetch a build this admitter already rejected.
+ * @param {String[]} [options.legacyStagingPrefixes=[]] Additional retired staging directory prefixes to sweep under the family lock.
  * @param {Number} [options.maxBytes=MAX_ARCHIVE_BYTES]
  * @param {Function} [options.fetchImpl=globalThis.fetch]
  * @param {Function} [options.extractArchive=extractZipArchive] `(archivePath, destinationDir) => void|Promise`.
@@ -237,6 +265,7 @@ export async function acquireHarnessArchive({
     root,
     family,
     version,
+    rejectionId           = version,
     archiveUrl,
     algorithm             = null,
     expectedDigest        = null,
@@ -244,6 +273,7 @@ export async function acquireHarnessArchive({
     expectedSize          = null,
     admitterId,
     retryRejected         = false,
+    legacyStagingPrefixes = [],
     maxBytes              = MAX_ARCHIVE_BYTES,
     fetchImpl             = globalThis.fetch,
     extractArchive        = extractZipArchive,
@@ -259,7 +289,7 @@ export async function acquireHarnessArchive({
         throw refusal('verification-required', 'expectedDigest or verifyArchive is required')
     }
 
-    const rejectionKey = [path.resolve(root), family, version, admitterId].join('\0');
+    const rejectionKey = buildRejectionKey({root, family, rejectionId, admitterId});
 
     if (!retryRejected && rejections.has(rejectionKey)) {
         return {status: 'already-rejected', generation: null, reason: rejections.get(rejectionKey)}
@@ -270,15 +300,18 @@ export async function acquireHarnessArchive({
     if (!response?.ok) throw refusal('archive-fetch-failed', `HTTP ${response?.status ?? 'unknown'}`);
 
     const
-        familyRoot  = path.join(root, family),
-        stagingRoot = path.join(familyRoot, `${STAGING_PREFIX}${randomUUID()}`),
-        archivePath = path.join(stagingRoot, 'update.zip'),
-        extractDir  = path.join(stagingRoot, 'extracted');
+        familyRoot      = path.join(root, family),
+        stagingRoot     = path.join(familyRoot, `${STAGING_PREFIX}${randomUUID()}`),
+        archivePath     = path.join(stagingRoot, 'update.zip'),
+        extractDir      = path.join(stagingRoot, 'extracted'),
+        stagingPrefixes = [STAGING_PREFIX, ...legacyStagingPrefixes];
 
     fsImpl.mkdirSync(familyRoot, {recursive: true, mode: 0o700});
 
     for (const entry of fsImpl.readdirSync(familyRoot)) {
-        if (entry.startsWith(STAGING_PREFIX)) fsImpl.rmSync(path.join(familyRoot, entry), {recursive: true, force: true})
+        if (stagingPrefixes.some(prefix => entry.startsWith(prefix))) {
+            fsImpl.rmSync(path.join(familyRoot, entry), {recursive: true, force: true})
+        }
     }
 
     fsImpl.mkdirSync(extractDir, {recursive: true, mode: 0o700});

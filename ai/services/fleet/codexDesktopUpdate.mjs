@@ -6,6 +6,7 @@ import path                      from 'node:path';
 import {
     acquireHarnessArchive,
     compareDottedVersions,
+    getRejectedHarnessReason,
     harnessAdmitterId,
     serializeHarnessAcquisition
 } from './acquireHarnessArchive.mjs';
@@ -472,6 +473,33 @@ async function runAcquireCodexDesktopUpdate({
         };
     }
 
+    const
+        CODEX_LEGACY_STAGING_PREFIX = '.acquire-',
+        rejectionId                 = `${candidate.shortVersion}\0${candidate.buildVersion}`;
+
+    if (!retryRejected) {
+        const inProcessReason = getRejectedHarnessReason({root, family: CODEX_FAMILY, rejectionId, admitterId});
+        const ledgerMatch     = [...(ledger.rejected ?? [])]
+            .reverse()
+            .find(entry =>
+                entry.shortVersion === candidate.shortVersion &&
+                entry.buildVersion === candidate.buildVersion &&
+                entry.admitterId === admitterId
+            );
+        const priorReason = inProcessReason ?? ledgerMatch?.reason ?? null;
+
+        if (priorReason) {
+            return {
+                status    : 'already-rejected',
+                admitted  : false,
+                candidate,
+                selected,
+                generation: null,
+                reason    : priorReason
+            };
+        }
+    }
+
     if (checkOnly) {
         return {
             status    : 'update-available',
@@ -488,12 +516,14 @@ async function runAcquireCodexDesktopUpdate({
     try {
         outcome = await acquireHarnessArchive({
             root,
-            family      : CODEX_FAMILY,
-            version     : candidate.shortVersion,
-            archiveUrl  : candidate.archiveUrl,
-            expectedSize: candidate.length,
+            family               : CODEX_FAMILY,
+            version              : candidate.shortVersion,
+            rejectionId,
+            archiveUrl           : candidate.archiveUrl,
+            expectedSize         : candidate.length,
             admitterId,
             retryRejected,
+            legacyStagingPrefixes: [CODEX_LEGACY_STAGING_PREFIX],
             fsImpl,
             ...(seams.fetchImpl      && {fetchImpl            : seams.fetchImpl}),
             ...(seams.extractArchive && {extractArchive       : seams.extractArchive}),
