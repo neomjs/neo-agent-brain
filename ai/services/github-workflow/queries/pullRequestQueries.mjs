@@ -209,6 +209,38 @@ export const GET_MERGE_READINESS = `
 `;
 
 /**
+ * Query to fetch open pull requests that close one target issue, so merge readiness can surface
+ * earlier or sibling open pull requests sharing the same close target without blocking mergeability.
+ *
+ * Variables required:
+ * - $owner: String! - Repository owner
+ * - $repo: String! - Repository name
+ * - $issueNumber: Int! - Close-target issue number
+ */
+export const GET_ISSUE_COMPETING_PULL_REQUESTS = `
+  query GetIssueCompetingPullRequests($owner: String!, $repo: String!, $issueNumber: Int!) {
+    repository(owner: $owner, name: $repo) {
+      issue(number: $issueNumber) {
+        closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            number
+            state
+            isDraft
+            createdAt
+            author {
+              login
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+/**
  * Query to fetch a list of pull requests.
  *
  * Variables required:

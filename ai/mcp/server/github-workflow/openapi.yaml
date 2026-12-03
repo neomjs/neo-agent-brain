@@ -414,7 +414,10 @@ paths:
         three principals carries a copyable `[merge-eligible][B-prime:...]` marker. Negative or
         unreadable observations contain diagnostics and no marker. This resident-local observation
         reports what was merge-ready at `observedAt`; it never grants merge authority or promises
-        later validity.
+        later validity. It also reports `competingPullRequests`: open sibling pull requests that
+        close the same target issue(s) as `{number, author, createdAt, isDraft}` in creation order
+        (`[]` when no close target is declared or no other PR is open; `'unknown'` when the lookup
+        fails or truncates, never an empty list).
 
         **When to Use:**
         Use this tool to get the context of a pull request or issue — the initial proposal/body and the discussion history.
