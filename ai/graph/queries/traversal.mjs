@@ -25,7 +25,7 @@
  * @returns {Object[]} Sequential array of matched layout topological targets securely extracted.
  */
 export const getPaths = (database, startNodeId, config = {}) => {
-    let maxDepth  = config.maxDepth  || 3,
+    let maxDepth  = config.maxDepth  ?? 3,
         direction = config.direction || 'outbound',
         matches   = [],
         visited   = new Set(),
