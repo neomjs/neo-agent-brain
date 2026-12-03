@@ -22,7 +22,10 @@ import {
     inspectProviderActivityStatus,
     resolveProviderActivityStatusFile
 } from '../../../../../../ai/services/shared/providerActivityStatusStore.mjs';
-import {lifecycleGuardPath} from '../../../../../../ai/daemons/shared/lifecycleGuard.mjs';
+import {
+    exitLifecycleGuard,
+    lifecycleGuardPath
+} from '../../../../../../ai/daemons/shared/lifecycleGuard.mjs';
 
 test.describe('providerActivityStatusStore', () => {
     let tmpDir;
@@ -142,8 +145,7 @@ test.describe('providerActivityStatusStore', () => {
             // window (25ms retry against a fresh foreign owner) before the contender is removed
             setTimeout(async () => {
                 try {
-                    await fs.unlink(ownerPath);
-                    await fs.rmdir(guardPath);
+                    await exitLifecycleGuard({ownerFilePath: ownerPath, fsModule: fs});
                     resolve();
                 } catch (error) {
                     reject(error);
@@ -184,20 +186,32 @@ test.describe('providerActivityStatusStore', () => {
             lastFailureAt: 200
         }));
 
-        writer.publishSuccess(300);
-        await new Promise((resolve, reject) => {
-            // wall-clock-under-test: the write must stay pending through this live-contention
-            // window (25ms retry against a fresh foreign owner) before the contender is removed
-            setTimeout(async () => {
-                try {
-                    await fs.unlink(ownerPath);
-                    await fs.rmdir(guardPath);
-                    resolve();
-                } catch (error) {
-                    reject(error);
-                }
-            }, 1100);
-        });
+        const keepAlive = setInterval(() => {
+            const now = new Date();
+            fs.utimes(ownerPath, now, now).catch(() => {});
+        }, 200);
+
+        try {
+            writer.publishSuccess(300);
+            await writer.flush();
+
+            expect(JSON.parse(await fs.readFile(writer.file, 'utf8'))).toEqual({
+                schemaVersion: 1,
+                recorder     : 'memory-core',
+                lastSuccessAt: 100,
+                lastFailureAt: 200
+            });
+            expect(inspectProviderActivityStatus({
+                dbPath,
+                sinceTs          : 150,
+                requiredRecorders: ['memory-core']
+            })).toEqual({status: 'partial'});
+        } finally {
+            clearInterval(keepAlive);
+            await exitLifecycleGuard({ownerFilePath: ownerPath, fsModule: fs});
+        }
+
+        await writer.publishSuccess(300);
         await writer.flush();
 
         expect(JSON.parse(await fs.readFile(writer.file, 'utf8'))).toEqual({
