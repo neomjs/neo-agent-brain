@@ -1374,3 +1374,102 @@ test.describe('openWorkReducer — unanswered identity rows withhold false unown
         });
     });
 });
+
+test.describe('openWorkReducer — green rollup demotes to pending while a non-review suite is active (#1998)', () => {
+    const rerunHeadNode = ({
+        head = 'b'.repeat(40),
+        rollup = 'SUCCESS',
+        suites = [],
+        hasPreviousPage = false,
+        reviewers = [],
+        verdict = 'REVIEW_REQUIRED'
+    } = {}) => {
+        const raw = node({head, rollup, reviewers, verdict});
+        raw.commits.nodes[0].commit.checkSuites = {
+            pageInfo: {hasPreviousPage},
+            nodes   : suites
+        };
+        return raw
+    };
+
+    test('demotes transient SUCCESS rollup to pending when latest non-review suite is active and suppresses premature route-review wake', () => {
+        for (const activeStatus of ['QUEUED', 'IN_PROGRESS', 'PENDING', 'WAITING', 'REQUESTED']) {
+            const
+                at  = '2026-12-01T13:31:20.441Z',
+                raw = rerunHeadNode({
+                    suites: [
+                        {status: 'COMPLETED',  conclusion: 'SUCCESS', workflowRun: {event: 'pull_request', workflow: {id: 'WF_BASELINE'}}},
+                        {status: activeStatus, conclusion: null,      workflowRun: {event: 'pull_request', workflow: {id: 'WF_ENGINE'}}}
+                    ]
+                }),
+                row = normalizePullRequest(raw, identities),
+                reduced = reduceOpenWork({
+                    previous: {rows: {}, closed: {}, complete: true, missed: []},
+                    observed: {rows: [row], complete: true, missed: []},
+                    terminal: {rows: [], complete: true},
+                    since   : null,
+                    id      : at,
+                    identities
+                }),
+                planned = planOpenWorkWakes({
+                    state        : {observedAt: at, coverage: 'complete', snapshot: reduced, transitions: []},
+                    ledger       : {pulse: '2026-12-01T13:30:20.000Z', holding: {}, pendingMerges: {}, baselines: {}},
+                    now          : Date.parse(at),
+                    rotationSeats: ['@neo-gpt'],
+                    routeOf      : () => 'reachable'
+                });
+
+            expect(row.ci, `status ${activeStatus} must demote green rollup`).toBe('pending');
+            expect(holderOf(row)).toEqual({role: 'none', kind: null, ids: []});
+            expect(planned.wakes).toEqual([]);
+        }
+
+        // Unkeyed non-review suite (no workflowRun.workflow.id) in IN_PROGRESS also demotes green
+        const unkeyedActive = normalizePullRequest(rerunHeadNode({
+            suites: [
+                {status: 'COMPLETED',   conclusion: 'SUCCESS', workflowRun: {event: 'pull_request', workflow: {id: 'WF_BASELINE'}}},
+                {status: 'IN_PROGRESS', conclusion: null}
+            ]
+        }), identities);
+        expect(unkeyedActive.ci).toBe('pending');
+        expect(holderOf(unkeyedActive)).toEqual({role: 'none', kind: null, ids: []});
+
+        // Query cost stays unchanged at 5 / 6
+        expect(openWorkQueryCost(OPEN_WORK_SNAPSHOT)).toMatchObject({formulaCost: 5});
+        expect(openWorkQueryCost(OPEN_WORK_OUTSIDE_SNAPSHOT)).toMatchObject({formulaCost: 6});
+    });
+
+    test('preserves green rollup when suites are empty, omit status, only review suites are active, superseded incomplete suite completed, or page is truncated', () => {
+        // Empty checkSuites.nodes
+        expect(normalizePullRequest(rerunHeadNode({suites: []}), identities).ci).toBe('green');
+
+        // Legacy suite omitting string status
+        expect(normalizePullRequest(rerunHeadNode({
+            suites: [{conclusion: 'SUCCESS', workflowRun: {event: 'pull_request', workflow: {id: 'WF_ENGINE'}}}]
+        }), identities).ci).toBe('green');
+
+        // Active pull_request_review suite while non-review suites are COMPLETED stays green
+        expect(normalizePullRequest(rerunHeadNode({
+            suites: [
+                {status: 'COMPLETED',   conclusion: 'SUCCESS', workflowRun: {event: 'pull_request',        workflow: {id: 'WF_ENGINE'}}},
+                {status: 'IN_PROGRESS', conclusion: null,      workflowRun: {event: 'pull_request_review', workflow: {id: 'WF_REVIEW'}}}
+            ]
+        }), identities).ci).toBe('green');
+
+        // Older incomplete suite superseded by newer COMPLETED suite of the same workflow.id
+        expect(normalizePullRequest(rerunHeadNode({
+            suites: [
+                {status: 'IN_PROGRESS', conclusion: null,      workflowRun: {event: 'pull_request', workflow: {id: 'WF_ENGINE'}}},
+                {status: 'COMPLETED',   conclusion: 'SUCCESS', workflowRun: {event: 'pull_request', workflow: {id: 'WF_ENGINE'}}}
+            ]
+        }), identities).ci).toBe('green');
+
+        // Truncated checkSuites page falls back to rollup ('green')
+        expect(normalizePullRequest(rerunHeadNode({
+            hasPreviousPage: true,
+            suites         : [
+                {status: 'IN_PROGRESS', conclusion: null, workflowRun: {event: 'pull_request', workflow: {id: 'WF_ENGINE'}}}
+            ]
+        }), identities).ci).toBe('green');
+    });
+});

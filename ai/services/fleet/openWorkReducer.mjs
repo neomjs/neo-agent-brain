@@ -132,13 +132,39 @@ function hasSupersededWorkflowSuite(nodes) {
 }
 
 /**
+ * @summary Collapses non-review `CheckSuite` nodes so the newest run per `workflow.id` wins while unkeyed suites stay intact.
+ * @param {Object[]} headSuites Non-review `CheckSuite` nodes (oldest first).
+ * @returns {Object[]}
+ * @private
+ */
+function latestNonReviewSuitesOf(headSuites) {
+    const
+        latestSuites = [],
+        byWorkflow   = new Map();
+
+    for (const suite of headSuites) {
+        const workflowId = suite.workflowRun?.workflow?.id;
+        if (workflowId) {
+            byWorkflow.set(workflowId, suite);
+        } else {
+            latestSuites.push(suite);
+        }
+    }
+    latestSuites.push(...byWorkflow.values());
+
+    return latestSuites
+}
+
+/**
  * @summary Derive head CI state while ignoring informative `pull_request_review` check suites,
  * {@link REVIEW_ADMISSION_CONTEXT} commit statuses, and superseded same-workflow `CheckSuite` runs on the same SHA.
- * A green `statusCheckRollup` is returned unchanged (the helper never demotes green), and the newest
- * run per `workflow.id` wins because `checkSuites(last: N)` returns nodes oldest first (an ordering
- * assumption a later query change must preserve). Falls back to `statusCheckRollup.state` when
- * check-suite pagination is incomplete, none of those rollup-divergence conditions is present,
- * or legacy inputs omit `commit.status` / suite `status`.
+ * A green `statusCheckRollup` demotes to `'pending'` when a complete check-suite page shows any latest non-review
+ * `CheckSuite` (deduplicated by `workflow.id`) still carrying a string `status !== 'COMPLETED'`, preventing premature
+ * green wakes during in-place reruns; otherwise it stays `'green'` (including empty suites, omitted suite `status`,
+ * or incomplete `pull_request_review` suites). The newest run per `workflow.id` wins because `checkSuites(last: N)`
+ * returns nodes oldest first (an ordering assumption a later query change must preserve). Falls back to
+ * `statusCheckRollup.state` when check-suite pagination is incomplete, none of those rollup-divergence conditions is
+ * present, or legacy inputs omit `commit.status` / suite `status`.
  * @param {Object|undefined} commit Head commit node.
  * @param {{nodes: Object[], complete: Boolean}} suites Backward-paginated `checkSuites` connection (oldest first).
  * @returns {'green'|'pending'|'red'|null}
@@ -147,7 +173,19 @@ function hasSupersededWorkflowSuite(nodes) {
 function headCiOf(commit, suites) {
     const rollup = CI_STATES[commit?.statusCheckRollup?.state] ?? null;
 
-    if (rollup === 'green' || !suites.complete || !commit) {
+    if (!suites.complete || !commit) {
+        return rollup
+    }
+
+    const headSuites = suites.nodes.filter(suite => suite && !isInformativeReviewSuite(suite));
+
+    if (rollup === 'green') {
+        const latestSuites = latestNonReviewSuitesOf(headSuites);
+
+        if (latestSuites.some(suite => typeof suite.status === 'string' && suite.status !== 'COMPLETED')) {
+            return 'pending'
+        }
+
         return rollup
     }
 
@@ -163,25 +201,11 @@ function headCiOf(commit, suites) {
         return rollup
     }
 
-    const headSuites = suites.nodes.filter(suite => suite && !isInformativeReviewSuite(suite));
-
     if (headSuites.some(suite => typeof suite.status !== 'string')) {
         return rollup
     }
 
-    const
-        latestSuites = [],
-        byWorkflow   = new Map();
-
-    for (const suite of headSuites) {
-        const workflowId = suite.workflowRun?.workflow?.id;
-        if (workflowId) {
-            byWorkflow.set(workflowId, suite);
-        } else {
-            latestSuites.push(suite);
-        }
-    }
-    latestSuites.push(...byWorkflow.values());
+    const latestSuites = latestNonReviewSuitesOf(headSuites);
 
     if (latestSuites.length === 0 && rollupContexts.complete) {
         const byRun = new Map();
