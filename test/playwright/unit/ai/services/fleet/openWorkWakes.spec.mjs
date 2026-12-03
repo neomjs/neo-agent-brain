@@ -1638,6 +1638,147 @@ test.describe('openWorkWakes — an owed reply wakes beside the holder, once per
             .toEqual([expect.objectContaining({to: triage[0].to, role: 'reviewer', kind: 'respond-comment', episode: iso(2)})]);
         expect(replies(run.step(3, pr([said(-1), said(2), said(3)]), {}, {rotationSeats: roster})), 'once per episode').toEqual([])
     });
+
+    test('an untouched outside PR in approve-runs, pending CI, outside repair-ci, or an unowned PR wakes a rotation seat once per episode (AC-1, AC-2)', () => {
+        const
+            roster  = [ADA, GPT],
+            unowned = {kind: 'unowned', seat: null, login: 'someone'},
+            cases   = [
+                ['approve-runs',      'approve-runs', {owner: outside, ci: 'red',     runApproval: 'action_required'}],
+                ['pending CI',        null,           {owner: outside, ci: 'pending'}],
+                ['outside repair-ci', 'repair-ci',    {owner: outside, ci: 'red',     reviews: [{reviewer: 'tobiu', state: 'COMMENTED', onHead: true, bot: false}]}],
+                ['unowned PR',        null,           {owner: unowned, ci: 'pending'}]
+            ];
+
+        for (const [label, expectedHolderKind, row] of cases) {
+            const run = journey();
+
+            const baseline = run.step(0, [{...row, turns: []}], {}, {rotationSeats: roster});
+            expect(baseline.wakes.map(wake => wake.kind), `${label}: holder on baseline`).toEqual(expectedHolderKind ? [expectedHolderKind] : []);
+            expect(Object.values(run.ledger().holding).some(({wake}) => wake.kind === 'triage-outside'), `${label}: no triage-outside`).toBe(false);
+
+            const woken = replies(run.step(1, [{...row, turns: [said(1)]}], {}, {rotationSeats: roster}));
+
+            expect(woken, label).toEqual([expect.objectContaining({role: 'rotation', kind: 'respond-comment', episode: iso(1)})]);
+            expect(roster, label).toContain(woken[0].to);
+            expect(replies(run.step(2, [{...row, turns: [said(1)]}], {}, {rotationSeats: roster})), `${label}: once per episode`).toEqual([])
+        }
+    });
+
+    test('flipping from triage-outside to approve-runs preserves an active respond-comment slot without dropping or double-waking (AC-2, AC-3)', () => {
+        const
+            roster = [ADA, GPT],
+            runA   = journey(),
+            prA    = (turns, extra = {}) => [{owner: outside, ci: 'red', turns, ...extra}],
+            triage = runA.step(0, prA([said(-1)]), {}, {rotationSeats: roster}).wakes;
+
+        expect(triage).toEqual([expect.objectContaining({kind: 'triage-outside'})]);
+        const reply = replies(runA.step(2, prA([said(-1), said(2)]), {}, {rotationSeats: roster}));
+        expect(reply).toEqual([expect.objectContaining({to: triage[0].to, role: 'reviewer', kind: 'respond-comment', episode: iso(2)})]);
+        Object.values(runA.ledger().holding).find(entry => entry.wake.kind === 'respond-comment').messageId = 'MESSAGE:reply-active';
+
+        // A PR body edit flips holderOf from triage-outside to approve-runs, evicting triage-outside
+        expect(replies(runA.step(3, prA([said(-1), said(2)], {runApproval: 'action_required'}), {}, {rotationSeats: roster})), 'no duplicate on flip').toEqual([]);
+        expect(Object.values(runA.ledger().holding).some(({wake}) => wake.kind === 'triage-outside')).toBe(false);
+        expect(Object.values(runA.ledger().holding).filter(({wake}) => wake.kind === 'respond-comment'))
+            .toEqual([expect.objectContaining({status: 'admitted', messageId: 'MESSAGE:reply-active',
+                wake: expect.objectContaining({to: triage[0].to, role: 'reviewer', episode: iso(2)})})]);
+
+        // Subsequent pulse after triage-outside is already gone keeps the admitted slot with zero duplicate wake
+        expect(replies(runA.step(4, prA([said(-1), said(2)], {runApproval: 'action_required'}), {}, {rotationSeats: roster})), 'still held after eviction').toEqual([]);
+        expect(Object.values(runA.ledger().holding).filter(({wake}) => wake.kind === 'respond-comment'))
+            .toEqual([expect.objectContaining({status: 'admitted', messageId: 'MESSAGE:reply-active',
+                wake: expect.objectContaining({to: triage[0].to, role: 'reviewer', episode: iso(2)})})]);
+
+        // When the comment and the body edit land before any intermediate pulse, rotation responds once instead of dropping it
+        const runB = journey();
+        runB.step(0, prA([]), {}, {rotationSeats: roster});
+        const onFlip = replies(runB.step(3, prA([said(2)], {runApproval: 'action_required'}), {}, {rotationSeats: roster}));
+        expect(onFlip).toEqual([expect.objectContaining({role: 'rotation', kind: 'respond-comment', episode: iso(2)})]);
+        expect(replies(runB.step(4, prA([said(2)], {runApproval: 'action_required'}), {}, {rotationSeats: roster})), 'once per episode after simultaneous flip').toEqual([])
+    });
+
+    test('pending CI -> admitted triage -> run approval preserves the admitted rotation reply and its receipt until a maintainer replies (AC-2)', () => {
+        const
+            roster = [ADA, GPT],
+            run    = journey(),
+            pr     = (turns, extra = {}) => [{owner: outside, ci: 'pending', turns, ...extra}];
+
+        run.step(0, pr([]), {}, {rotationSeats: roster});
+        const first = replies(run.step(1, pr([said(1)]), {}, {rotationSeats: roster}));
+        expect(first).toEqual([expect.objectContaining({role: 'rotation', kind: 'respond-comment', episode: iso(1)})]);
+        Object.values(run.ledger().holding).find(entry => entry.wake.kind === 'respond-comment').messageId = 'MESSAGE:rot-pending-1';
+
+        // CI turns red and active triage-outside covers the comment without dropping the admitted rotation reply receipt
+        const triaged = run.step(2, pr([said(1)], {ci: 'red'}), {}, {rotationSeats: roster});
+        expect(triaged.wakes.map(wake => wake.kind)).toEqual(['triage-outside']);
+        expect(Object.values(run.ledger().holding).filter(({wake}) => wake.kind === 'respond-comment'))
+            .toEqual([expect.objectContaining({status: 'admitted', messageId: 'MESSAGE:rot-pending-1',
+                wake: expect.objectContaining({to: first[0].to, role: 'rotation', episode: iso(1)})})]);
+
+        // Body edit moves holder to approve-runs (evicting triage-outside): zero duplicate reply wake, receipt still held
+        const flipped = run.step(3, pr([said(1)], {ci: 'red', runApproval: 'action_required'}), {}, {rotationSeats: roster});
+        expect(flipped.wakes.map(wake => wake.kind)).toEqual(['approve-runs']);
+        expect(replies(flipped)).toEqual([]);
+        expect(Object.values(run.ledger().holding).filter(({wake}) => wake.kind === 'respond-comment'))
+            .toEqual([expect.objectContaining({status: 'admitted', messageId: 'MESSAGE:rot-pending-1',
+                wake: expect.objectContaining({to: first[0].to, role: 'rotation', episode: iso(1)})})]);
+
+        // Maintainer replies: the preserved rotation reply slot retires
+        expect(replies(run.step(4, pr([said(1), said(4, 'login:tobiu', true)], {ci: 'red', runApproval: 'action_required'}), {}, {rotationSeats: roster}))).toEqual([]);
+        expect(Object.keys(run.ledger().holding).filter(slot => slot.includes('respond-comment'))).toEqual([])
+    });
+
+    test('an untouched outside PR arriving live with an existing comment wakes triage-outside alone without double-waking respond-comment (AC-3)', () => {
+        const
+            roster = [ADA, GPT],
+            run    = journey();
+
+        run.step(0, [], {}, {rotationSeats: roster});
+        const first = run.step(1, [{owner: outside, ci: 'red', turns: [said(0)]}], {}, {rotationSeats: roster});
+
+        expect(first.wakes).toEqual([expect.objectContaining({kind: 'triage-outside'})]);
+        expect(replies(first)).toEqual([]);
+        expect(replies(run.step(2, [{owner: outside, ci: 'red', turns: [said(0), said(2)]}], {}, {rotationSeats: roster})))
+            .toEqual([expect.objectContaining({to: first.wakes[0].to, role: 'reviewer', kind: 'respond-comment', episode: iso(2)})])
+    });
+
+    test('rotation respond-comment baselines historical comments, carries across head pushes, retires on member reply, and opens a fresh episode on a later comment (AC-2, AC-4)', () => {
+        const
+            roster = [ADA, GPT],
+            H2     = 'b'.repeat(40),
+            run    = journey(),
+            pr     = (turns, head = HEAD) => [{owner: outside, ci: 'red', head, runApproval: 'action_required', turns}];
+
+        // Initial baseline does not burst historical comments on the first or subsequent pulse
+        expect(replies(run.step(0, pr([said(-5)]), {}, {rotationSeats: roster})), 'baseline first observation').toEqual([]);
+        expect(replies(run.step(1, pr([said(-5)]), {}, {rotationSeats: roster})), 'baseline stays quiet').toEqual([]);
+
+        // Non-seat member answers: baseline slot leaves the ledger
+        const memberReply = said(2, 'login:tobiu', true);
+        expect(replies(run.step(2, pr([said(-5), memberReply]), {}, {rotationSeats: roster}))).toEqual([]);
+        expect(Object.keys(run.ledger().holding).filter(slot => slot.includes('respond-comment'))).toEqual([]);
+
+        // New contributor comment after baseline wakes one rotation seat
+        const first = replies(run.step(3, pr([said(-5), memberReply, said(3)]), {}, {rotationSeats: roster}));
+        expect(first).toEqual([expect.objectContaining({role: 'rotation', kind: 'respond-comment', episode: iso(3)})]);
+        Object.values(run.ledger().holding).find(entry => entry.wake.kind === 'respond-comment').messageId = 'MESSAGE:rot-reply';
+
+        // Head push with unchanged episode carries the admitted rotation slot and receipt without double-waking
+        expect(replies(run.step(4, pr([said(-5), memberReply, said(3)], H2), {}, {rotationSeats: roster})), 'carried across head push').toEqual([]);
+        expect(Object.values(run.ledger().holding).filter(({wake}) => wake.kind === 'respond-comment'))
+            .toEqual([expect.objectContaining({status: 'admitted', messageId: 'MESSAGE:rot-reply',
+                wake: expect.objectContaining({head: H2, to: first[0].to, role: 'rotation', episode: iso(3)})})]);
+
+        // Member reply retires the slot; a later outside comment on the same head opens a fresh episode
+        const secondMemberReply = said(5, 'login:tobiu', true);
+        expect(replies(run.step(5, pr([said(-5), memberReply, said(3), secondMemberReply], H2), {}, {rotationSeats: roster}))).toEqual([]);
+        expect(Object.keys(run.ledger().holding).filter(slot => slot.includes('respond-comment'))).toEqual([]);
+
+        const second = replies(run.step(6, pr([said(-5), memberReply, said(3), secondMemberReply, said(6)], H2), {}, {rotationSeats: roster}));
+        expect(second).toEqual([expect.objectContaining({role: 'rotation', kind: 'respond-comment', head: H2, episode: iso(6)})]);
+        expect(second[0].key).not.toBe(first[0].key)
+    });
 });
 
 test.describe('openWorkWakes — one merge wakes one rebase (#1869)', () => {
