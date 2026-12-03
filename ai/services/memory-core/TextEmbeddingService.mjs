@@ -1522,7 +1522,6 @@ class TextEmbeddingService extends Base {
             req = httpModule.request(parsedUrl, {
                 method : 'POST',
                 headers: reqHeaders,
-                signal,
                 timeout: requestTimeoutMs
             }, (res) => {
                 let body = '';
@@ -1574,9 +1573,13 @@ class TextEmbeddingService extends Base {
             abortHandler = () => {
                 const error = getEmbeddingAbortError(signal, operationLabel);
 
-                // Node's native `http.request({signal})` listener owns the single request destroy.
-                // This Neo-owned listener restores the caller reason without issuing a second destroy.
+                // Neo owns the single `'abort'` listener and single request destroy so `cleanup()`
+                // removes the listener synchronously on every settlement path without waiting for
+                // Node's internal `http.request({signal})` socket-close teardown.
                 rejectOnce(error);
+                if (!req.destroyed) {
+                    req.destroy(error);
+                }
             };
             signal?.addEventListener('abort', abortHandler, {once: true});
 

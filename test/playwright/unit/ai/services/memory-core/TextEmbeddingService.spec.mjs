@@ -2162,9 +2162,12 @@ test.describe.serial('TextEmbeddingService #15694 — provider-neutral cancellat
             const http                = await import('node:http');
             const {getEventListeners} = await import('node:events');
 
-            let   requestCount = 0;
-            const server       = http.createServer(request => {
+            const controller        = new AbortController();
+            let   inFlightListeners = -1;
+            let   requestCount      = 0;
+            const server            = http.createServer(request => {
                 requestCount++;
+                inFlightListeners = getEventListeners(controller.signal, 'abort').length;
                 request.resume();
             });
             await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -2173,11 +2176,10 @@ test.describe.serial('TextEmbeddingService #15694 — provider-neutral cancellat
                 Object.assign(process.env, {
                     NEO_OPENAI_COMPATIBLE_HOST                  : `http://127.0.0.1:${server.address().port}`,
                     NEO_OPENAI_COMPATIBLE_CONTENTION_RETRY_COUNT: '0',
-                    NEO_OPENAI_COMPATIBLE_CONTENTION_TIMEOUT_MS : '10'
+                    NEO_OPENAI_COMPATIBLE_CONTENTION_TIMEOUT_MS : '200'
                 });
 
                 const {default: Service} = await import('./ai/services/memory-core/TextEmbeddingService.mjs');
-                const controller         = new AbortController();
 
                 let observed;
                 try {
@@ -2189,11 +2191,15 @@ test.describe.serial('TextEmbeddingService #15694 — provider-neutral cancellat
                     observed = error;
                 }
 
+                const listenersBeforeLateAbort = getEventListeners(controller.signal, 'abort').length;
+
                 controller.abort(new Error('late caller abort'));
                 await new Promise(resolve => setTimeout(resolve, 20));
 
                 console.log(JSON.stringify({
                     code     : observed?.code,
+                    inFlightListeners,
+                    listenersBeforeLateAbort,
                     listeners: getEventListeners(controller.signal, 'abort').length,
                     requestCount
                 }));
@@ -2204,9 +2210,11 @@ test.describe.serial('TextEmbeddingService #15694 — provider-neutral cancellat
         });
 
         expect(evidence).toEqual({
-            code        : 'OPENAI_COMPATIBLE_REQUEST_TIMEOUT',
-            listeners   : 0,
-            requestCount: 1
+            code                    : 'OPENAI_COMPATIBLE_REQUEST_TIMEOUT',
+            inFlightListeners       : 1,
+            listenersBeforeLateAbort: 0,
+            listeners               : 0,
+            requestCount            : 1
         });
     });
 
