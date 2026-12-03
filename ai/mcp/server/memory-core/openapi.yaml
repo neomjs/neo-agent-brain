@@ -163,7 +163,7 @@ x-neo-exact-tool-profiles:
 paths:
   /identity/family-snapshot:
     post:
-      summary: "Read protected family history and receipts; use for family decisions or publisher reconciliation."
+      summary: "Read protected family history and receipts; use when deciding family membership or reconciling publication."
       operationId: get_identity_publication_snapshot
       x-neo-tool-tier: read
       x-pass-as-object: true
