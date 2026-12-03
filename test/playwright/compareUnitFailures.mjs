@@ -207,6 +207,22 @@ export function formatSummary({head, base, diff}) {
     ].join('\n')
 }
 
+/** @summary Parses an attempt coordinate without inferring it from the comparison job. */
+function parseAttempt(value) {
+    const attempt = Number(value);
+
+    return /^[1-9][0-9]*$/.test(value ?? '') && Number.isSafeInteger(attempt) ? attempt : null;
+}
+
+/** @summary Reads the attempt that produced this report. Older or unreadable artifacts have unknown provenance. */
+function reportAttempt(reportPath) {
+    try {
+        return parseAttempt(fs.readFileSync(path.join(path.dirname(reportPath), 'run-attempt.txt'), 'utf8').trim());
+    } catch {
+        return null;
+    }
+}
+
 /**
  * @summary Compares the two reports, prints the introduced failures in the reporter's grammar, and
  * appends the summary to `GITHUB_STEP_SUMMARY` when the runner provides one.
@@ -220,6 +236,15 @@ export function main(argv = process.argv.slice(2), env = process.env) {
         const {values} = parseArgs({args: argv, options: {head: {type: 'string'}, base: {type: 'string'}}});
 
         if (!values.head || !values.base) throw new Error('both --head and --base are required');
+
+        const currentAttempt = parseAttempt(env.GITHUB_RUN_ATTEMPT);
+        const headAttempt    = currentAttempt ? reportAttempt(values.head) : null;
+
+        if (currentAttempt) {
+            const baseAttempt = reportAttempt(values.base);
+
+            console.log(`Brain Unit attempt ${currentAttempt} reads head report attempt ${headAttempt ?? 'unknown'} and base report attempt ${baseAttempt ?? 'unknown'}.`);
+        }
 
         const head    = summarizeReport(readReport('head', values.head), 'head'),
               base    = summarizeReport(readReport('base', values.base), 'base'),
@@ -239,6 +264,12 @@ export function main(argv = process.argv.slice(2), env = process.env) {
         }
 
         console.log(`compareUnitFailures: ${diff.introduced.length} introduced, ${diff.fixed.length} fixed, ${diff.preexisting.length} pre-existing`);
+
+        if (headAttempt !== null && headAttempt < currentAttempt) {
+            const rerun = /^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID ?? '') ? `gh run rerun ${env.GITHUB_RUN_ID}` : 'Re-run all jobs';
+
+            console.log(`This verdict re-compares head report attempt ${headAttempt}. Use ${rerun} for a fresh sample.`);
+        }
 
         return diff.introduced.length ? 1 : 0
     } catch (error) {

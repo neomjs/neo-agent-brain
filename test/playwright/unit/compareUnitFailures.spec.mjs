@@ -181,6 +181,46 @@ test.describe('compareUnitFailures', () => {
         }
     });
 
+    test('prints fresh and reused report attempts without changing the comparison result', () => {
+        const dir    = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-unit-attempts-')),
+              script = path.resolve(import.meta.dirname, '../compareUnitFailures.mjs'),
+              head   = path.join(dir, 'head'),
+              base   = path.join(dir, 'base'),
+              stamp  = (attempt, rows) => {
+                  for (const [side, tests] of [[head, rows], [base, [pass('specimen')]]]) {
+                      fs.writeFileSync(path.join(side, 'run-attempt.txt'), `${attempt}\n`);
+                      fs.writeFileSync(path.join(side, 'test-results.json'), JSON.stringify(report(tests)));
+                  }
+              },
+              run = attempt => spawnSync(process.execPath, [script,
+                  '--head', path.join(head, 'test-results.json'), '--base', path.join(base, 'test-results.json')
+              ], {encoding: 'utf8', env: {...process.env, GITHUB_RUN_ATTEMPT: String(attempt), GITHUB_RUN_ID: '12345', GITHUB_STEP_SUMMARY: ''}});
+
+        try {
+            fs.mkdirSync(head);
+            fs.mkdirSync(base);
+            stamp(1, [fail('specimen')]);
+
+            const first = run(1);
+            expect(first.status).toBe(1);
+            expect(first.stdout).toContain('attempt 1 reads head report attempt 1 and base report attempt 1');
+            expect(first.stdout).not.toContain('re-compares');
+
+            const reused = run(2);
+            expect(reused.status).toBe(1);
+            expect(reused.stdout).toContain('attempt 2 reads head report attempt 1 and base report attempt 1');
+            expect(reused.stdout.trimEnd().split('\n').at(-1)).toContain('gh run rerun 12345');
+
+            stamp(3, [pass('specimen')]);
+            const fresh = run(3);
+            expect(fresh.status).toBe(0);
+            expect(fresh.stdout).toContain('attempt 3 reads head report attempt 3 and base report attempt 3');
+            expect(fresh.stdout).not.toContain('re-compares');
+        } finally {
+            fs.rmSync(dir, {force: true, recursive: true});
+        }
+    });
+
     test('the command exits 1 on an introduced failure and 0 on pre-existing ones, and appends its summary', () => {
         const dir     = fs.mkdtempSync(path.join(os.tmpdir(), 'compare-unit-failures-')),
               summary = path.join(dir, 'summary.md'),

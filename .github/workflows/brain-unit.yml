@@ -70,12 +70,23 @@ jobs:
               continue-on-error: true
               run: npm run test-unit -- --global-timeout=600000
 
+            - name: Record the report attempt
+              if: ${{ !cancelled() }}
+              env:
+                  SUITE_ATTEMPT: ${{ github.run_attempt }}
+              run: |
+                  mkdir -p test/playwright/test-results/unit
+                  printf '%s\n' "$SUITE_ATTEMPT" > test/playwright/test-results/unit/run-attempt.txt
+
             - name: Keep the report
               if: ${{ !cancelled() }}
               uses: actions/upload-artifact@v7
               with:
                   name: unit-report-${{ matrix.side }}
-                  path: test/playwright/test-results/unit/test-results.json
+                  path: |
+                      test/playwright/test-results/unit/test-results.json
+                      test/playwright/test-results/unit/run-attempt.txt
+                  overwrite: true
                   if-no-files-found: warn
                   retention-days: 7
 
