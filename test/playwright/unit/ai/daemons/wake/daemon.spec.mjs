@@ -1281,17 +1281,21 @@ test.describe('Wake Daemon', () => {
         });
 
         await waitForDaemonReady(daemonProcess);
-        const fresh = insertMessageWake(db, {
-            agentId,
-            priority: 'normal',
-            subject : 'Current Peer Message'
-        });
-        const stale = insertMessageWake(db, {
-            agentId,
-            priority: 'high',
-            sentAt  : new Date(Date.now() - MESSAGE_WAKE_MAX_AGE_MS - 1_000).toISOString(),
-            subject : 'Four-Day Ghost Replay'
-        });
+
+        // Make the mixed queue visible to the daemon as a single batch.
+        const [fresh, stale] = db.transaction(() => [
+            insertMessageWake(db, {
+                agentId,
+                priority: 'normal',
+                subject : 'Current Peer Message'
+            }),
+            insertMessageWake(db, {
+                agentId,
+                priority: 'high',
+                sentAt  : new Date(Date.now() - MESSAGE_WAKE_MAX_AGE_MS - 1_000).toISOString(),
+                subject : 'Four-Day Ghost Replay'
+            })
+        ])();
 
         await deliveryPromise;
 
