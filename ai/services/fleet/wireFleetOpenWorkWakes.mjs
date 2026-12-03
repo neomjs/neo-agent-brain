@@ -12,7 +12,7 @@
 import path                                                                  from 'path';
 import {exhaustedUntilOf}                                                    from './capacityThrottleState.mjs';
 import {OPEN_WORK_FAILED_CHECKS}                                             from '../github-workflow/queries/openWorkQueries.mjs';
-import {absentOf, darkOf, familiesOf, fileStore, seatReaders}                from './wireFleetOpenWorkSource.mjs';
+import {absentOf, familiesOf, fileStore, rotationPresenceOf, seatReaders}    from './wireFleetOpenWorkSource.mjs';
 import {HOLDER_SILENT_MS, planOpenWorkWakes, ROTATION_SILENT_MS, wakeGateOf} from './openWorkWakes.mjs';
 import {REVIEW_ADMISSION_CONTEXT}                                            from './openWorkReducer.mjs';
 import {ciRepairEvidenceOf, mergeLineOf}                                     from './openWorkHolder.mjs';
@@ -312,8 +312,9 @@ function freshWake(wake, state, now) {
  *     and cached with it. The rotation passes those seats over until then; an unreadable map passes nobody over.
  * @param {Function} [options.readAbsent] The seats that show no sign they can act, read and cached with the route map.
  *     The rotation picks them last; an unreadable list marks nobody absent.
- * @param {Function} [options.readDark] The seats whose presence reads `dark`, read and cached with the route map.
- *     The rotation prefers active non-dark seats ahead of dark-but-reachable seats; an unreadable list marks nobody dark.
+ * @param {Function} [options.readSeatPresence] Known rotation presence tiers (`'active' | 'reachable' | 'inactive'`),
+ *     read and cached with the route map. Prioritizes online/idle seats ahead of reachable cold wakes; `null` preserves
+ *     the existing fallback.
  * @param {Function} [options.readFamilies] Seat to its model family, read and cached with the route map. A named
  *     outside PR's approval counts only from a seat of another known family; an unreadable map verifies none.
  * @param {Function} [options.now] Epoch milliseconds.
@@ -325,13 +326,14 @@ function freshWake(wake, state, now) {
  *     checks, read once before its send. A throw or null sends the wake with the names unknown.
  * @param {Function} [options.readDelivery] `(messageIds) → Promise<{messages}>`: the same verified plane's delivery
  *     read, asked about every admitted holder wake first observed at least `HOLDER_SILENT_MS` ago and every admitted
- *     rotation wake first observed at least `ROTATION_SILENT_MS` ago, at most `DELIVERY_READ_MAX` ids per call.
- *     A throw or an absent answer reads that call's messages unknown, so none of them is certified silent.
+ *     ownerless rotation wake (without a named holder) first observed at least `ROTATION_SILENT_MS` ago, at most
+ *     `DELIVERY_READ_MAX` ids per call. A throw or an absent answer reads that call's messages unknown, so none of
+ *     them is certified silent.
  * @param {Object} [options.log] Bounded diagnostics; sender error contents are never logged.
  * @returns {Function} Post-pulse callback with an async stop() method; persistence errors reject.
  */
 export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = async () => null, readExhausted = async () => null,
-    readAbsent = async () => null, readDark = async () => null, readFamilies = async () => null, now = Date.now, routesTtlMs = ROUTES_TTL_MS, gateOf = wakeGateOf, isEnabled = () => true,
+    readAbsent = async () => null, readSeatPresence = async () => null, readFamilies = async () => null, now = Date.now, routesTtlMs = ROUTES_TTL_MS, gateOf = wakeGateOf, isEnabled = () => true,
     rotationSeats, readFailedChecks = null, readDelivery = null, log = console}) {
     let running = null, queued = null, stopped = false, routes = null;
 
@@ -341,15 +343,17 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
     };
 
     /**
-     * @summary The delivery verdicts of every admitted holder or rotation wake old enough to have gone silent, read
-     * each round in batches of the plane's bound, oldest first: a fixed first batch would starve every wake behind it.
-     * A wake is delivered no earlier than its action was first observed, so a younger one is never asked about. A batch
-     * whose read fails leaves only its own wakes unknown.
+     * @summary The delivery verdicts of every admitted holder or ownerless rotation wake old enough to have gone
+     * silent, read each round in batches of the plane's bound, oldest first: a fixed first batch would starve every
+     * wake behind it. Named-holder escalations keep absence-only handoff and are excluded. A wake is delivered no
+     * earlier than its action was first observed, so a younger one is never asked about. A batch whose read fails
+     * leaves only its own wakes unknown.
      */
     const deliveriesOf = async (ledger, time) => {
         const ids = Object.values(ledger?.holding ?? {})
             .filter(entry => {
                 if (entry.status !== 'admitted' || !entry.messageId || entry.ciRepairDisposition === 'content') return false;
+                if (entry.wake.role === 'rotation' && entry.wake.holder) return false;
                 const threshold = entry.wake.role === 'rotation' ? ROTATION_SILENT_MS : HOLDER_SILENT_MS;
                 return Date.parse(entry.wake.episode) <= time - threshold
             })
@@ -370,18 +374,22 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
         return verdicts
     };
 
-    /** @summary Read the route projection, the plan resets, the absent/dark seats and the seats' families only when a plan has eligible work. */
+    /** @summary Read the route projection, plan resets, absent seats, rotation presence tiers and seat families only when a plan has eligible work. */
     async function routeMap() {
         const time = now();
         if (!routes || time < routes.at || time - routes.at >= routesTtlMs) {
-            const settled                                = read => Promise.resolve().then(read).catch(() => null),
-                [map, exhausted, absent, dark, families] = await Promise.all([settled(readUndeliverable), settled(readExhausted), settled(readAbsent), settled(readDark), settled(readFamilies)]),
-                plain                                    = (value, valid) => value && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every(valid) ? value : null;
+            const settled                                        = read => Promise.resolve().then(read).catch(() => null),
+                [map, exhausted, absent, seatPresence, families] = await Promise.all([settled(readUndeliverable), settled(readExhausted), settled(readAbsent), settled(readSeatPresence), settled(readFamilies)]),
+                plain                                            = (value, valid) => value && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every(valid) ? value : null;
 
-            routes = {at: time, map: plain(map, reason => reason === null || typeof reason === 'string'), exhausted: plain(exhausted, Number.isFinite),
-                absent  : Array.isArray(absent) && absent.every(seat => typeof seat === 'string') ? absent : null,
-                dark    : Array.isArray(dark) && dark.every(seat => typeof seat === 'string') ? dark : null,
-                families: plain(families, family => typeof family === 'string' && family.length > 0)}
+            routes = {
+                at          : time,
+                map         : plain(map, reason => reason === null || typeof reason === 'string'),
+                exhausted   : plain(exhausted, Number.isFinite),
+                absent      : Array.isArray(absent) && absent.every(seat => typeof seat === 'string') ? absent : null,
+                seatPresence: plain(seatPresence, tier => tier === 'active' || tier === 'reachable' || tier === 'inactive'),
+                families    : plain(families, family => typeof family === 'string' && family.length > 0)
+            }
         }
         return routes
     }
@@ -439,10 +447,10 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
             // a PR waiting in the merge line, which an absent author ahead releases though no wake is planned yet
             held       = Object.values(ledger?.holding ?? {}).some(entry => entry.status === 'admitted' && entry.wake.role === 'rotation') ||
                 mergeLineOf(Object.values(state?.snapshot?.rows ?? {}), {now: time}).size > 0,
-            heldRoute  = held ? await routeMap() : null,
-            absentees  = heldRoute?.absent ?? null,
-            darks      = heldRoute?.dark ?? null,
-            args       = {state, ledger, deliveries, ...(absentees ? {absentSeats: absentees} : {}), ...(darks ? {darkSeats: darks} : {}), ...(roster !== undefined ? {rotationSeats: roster} : {})};
+            heldRoute    = held ? await routeMap() : null,
+            absentees    = heldRoute?.absent ?? null,
+            presenceMap  = heldRoute?.seatPresence ?? null,
+            args         = {state, ledger, deliveries, ...(absentees ? {absentSeats: absentees} : {}), ...(presenceMap ? {seatPresence: presenceMap} : {}), ...(roster !== undefined ? {rotationSeats: roster} : {})};
         let plan = planOpenWorkWakes({...args, now: time, quiet: !activation}), expired = 0;
 
         // A newly proven certification survives a later route timeout; this write admits no send.
@@ -453,11 +461,11 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
 
         if (plan.wakes.length) {
             if (isEnabled() !== true) return {admitted: 0, disabled: true};
-            const {map, exhausted, absent, dark, families} = await routeMap(), preparedAt = now();
+            const {map, exhausted, absent, seatPresence, families} = await routeMap(), preparedAt = now();
             if (isEnabled() !== true) return {admitted: 0, disabled: true};
             expired = plan.wakes.filter(wake => !freshWake(wake, state, preparedAt)).length;
             if (!freshObservation(state, preparedAt)) return {admitted: 0, expired};
-            plan = planOpenWorkWakes({...args, now: preparedAt, quiet: !activation, exhaustedUntil: exhausted, absentSeats: absent, darkSeats: dark, seatFamilies: families,
+            plan = planOpenWorkWakes({...args, now: preparedAt, quiet: !activation, exhaustedUntil: exhausted, absentSeats: absent, seatPresence, seatFamilies: families,
                 routeOf: seat => map && Object.hasOwn(map, seat) ? 'unreachable' : 'unknown'})
         }
 
@@ -619,7 +627,7 @@ export function wireFleetOpenWorkWakes({registry, admitWake, readPresence, readD
             readUndeliverable: async () => undeliverableOf(await answer()),
             readExhausted    : async () => exhaustedUntilOf(await answer(), (now ?? Date.now)()),
             readAbsent       : async () => absentOf(await answer()),
-            readDark         : async () => darkOf(await answer()),
+            readSeatPresence : async () => rotationPresenceOf(await answer()),
             readFamilies     : async () => familiesOf(await answer())
         } : {}),
         admitWake, readDelivery, now, gateOf, isEnabled, rotationSeats, log

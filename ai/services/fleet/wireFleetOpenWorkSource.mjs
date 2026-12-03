@@ -17,16 +17,16 @@
  * seat owes the pulse no coverage. That one read per pulse also supplies the identity rows.
  */
 
-import fs                                                       from 'fs';
-import path                                                     from 'path';
-import AiConfig                                                 from '../../config.mjs';
-import boundRosterRead                                          from './boundRosterRead.mjs';
-import FleetControlBridge                                       from './FleetControlBridge.mjs';
-import {createFleetOpenWorkSource}                              from './fleetOpenWorkSource.mjs';
-import {createOpenWorkProducer}                                 from './openWorkProducer.mjs';
-import {participationOf, presenceIdentityForAgent}              from './fleetPresenceStateAdapter.mjs';
-import {attachCredentialRefusal, classifyHttpCredentialRefusal} from './seatGitIdentity.mjs';
-import {writeFileAtomicSync}                                    from '../shared/atomicFileWrite.mjs';
+import fs                                                           from 'fs';
+import path                                                         from 'path';
+import AiConfig                                                     from '../../config.mjs';
+import boundRosterRead                                              from './boundRosterRead.mjs';
+import FleetControlBridge                                           from './FleetControlBridge.mjs';
+import {createFleetOpenWorkSource}                                  from './fleetOpenWorkSource.mjs';
+import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
+import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
+import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
+import {writeFileAtomicSync}                                        from '../shared/atomicFileWrite.mjs';
 
 /** @summary The existing pulse cadence; measured quota evidence determines whether it fits each issuer. */
 const PULSE_MS = 60 * 1000;
@@ -95,17 +95,28 @@ export function absentOf(presence) {
 }
 
 /**
- * @summary The seats the Fleet's verbose presence answer reports as `dark`, including dark seats whose wake route
- * reads `reachable`. Empty when unreadable. Rotation wake planning prefers non-dark seats ahead of dark-but-reachable
- * seats, and dark-but-reachable seats ahead of absent seats.
- * @param {Object|null} presence A verbose `who_is_online` payload: `{agents: [{identity, state}]}`.
- * @returns {String[]}
+ * @summary Each seat's rotation-relevant presence tier from the Fleet's verbose `who_is_online` payload:
+ * - `'active'` for `online` or `idle` seats,
+ * - `'reachable'` for `dark` seats whose wake route reads `reachable` (cold-wakeable),
+ * - `'inactive'` for every other known presence row (including `dark` non-`reachable`, `neverConnected`, and `benched`).
+ * Returns `null` when the payload holds no rows carrying a valid {@link PRESENCE_STATES} verdict so callers preserve
+ * the existing fallback when presence is unavailable.
+ * @param {Object|null} presence A verbose `who_is_online` payload: `{agents: [{identity, state, wake: {state}}]}`.
+ * @returns {Object<String, 'active'|'reachable'|'inactive'>|null}
  */
-export function darkOf(presence) {
-    const rows = Array.isArray(presence?.agents) ? presence.agents : [];
+export function rotationPresenceOf(presence) {
+    const rows = Array.isArray(presence?.agents)
+        ? presence.agents.filter(row => typeof row?.identity === 'string' && PRESENCE_STATES.includes(row.state))
+        : [];
 
-    return rows.filter(row => typeof row?.identity === 'string' && row.state === 'dark')
-        .map(row => row.identity)
+    if (!rows.length) return null;
+
+    return Object.fromEntries(rows.map(row => [
+        row.identity,
+        row.state === 'online' || row.state === 'idle' ? 'active'
+            : row.state === 'dark' && row.wake?.state === 'reachable' ? 'reachable'
+                : 'inactive'
+    ]))
 }
 
 /**

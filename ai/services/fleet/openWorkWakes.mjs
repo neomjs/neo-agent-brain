@@ -147,20 +147,22 @@ function wakeOf(row, seat, role, kind, episode, holder = null, ciRepair = null) 
  *     wake. Absence is inferred, so it orders the rotation's pick rather than blocking it: such a seat is picked only
  *     when no other seat qualifies, and an admitted slot moves on from it once one does. Held work ignores it, except
  *     that an absent author's PR holds no place in the merge line ({@link mergeLineOf}).
- * @param {String[]|null} [options.darkSeats=null] Native seats whose presence reads `dark`, including dark seats whose
- *     wake route reads `reachable`. Rotation prefers active (non-dark, non-absent) seats ahead of dark-but-reachable
- *     seats, and dark-but-reachable seats ahead of absent seats, while preserving non-same-lab priority over same-lab
- *     fallback so sleeping seats with working wake receivers still wake when no active seat qualifies.
+ * @param {Object<String, 'active'|'reachable'|'inactive'>|null} [options.seatPresence=null] Known rotation presence tiers
+ *     from verbose `who_is_online` (`rotationPresenceOf`): `'active'` (`online` / `idle`), `'reachable'` (`dark` with a
+ *     reachable wake receiver), and `'inactive'` (`dark` non-`reachable`, `neverConnected`, `benched`). When present,
+ *     rotation prioritizes `'active'` seats ahead of `'reachable'` cold wakes, and keeps both ahead of `'inactive'` /
+ *     absent seats while preserving non-same-lab priority over same-lab fallback. `null` preserves the existing fallback.
  * @param {Boolean} [options.quiet=false] Baseline the observed actions without admitting sends.
  * @param {Object<String, {state: String, at: String|null}>|null} [options.deliveries=null] Delivery verdicts of admitted
- *     holder and rotation wakes, by the message id their slot recorded (`projectMessageDelivery`). Only `delivered`
- *     can certify silence ({@link HOLDER_SILENT_MS} for holders, {@link ROTATION_SILENT_MS} for rotation slots); any
- *     other verdict, or none, escalates or hands off nothing.
+ *     holder and ownerless rotation wakes, by the message id their slot recorded (`projectMessageDelivery`). Only
+ *     `delivered` can certify silence ({@link HOLDER_SILENT_MS} for holders, {@link ROTATION_SILENT_MS} for ownerless
+ *     rotation slots); any other verdict, or none, escalates or hands off nothing. Named-holder escalations keep
+ *     absence-only handoff.
  * @param {Object<String,String>|null} [options.seatFamilies=null] Native seat to its model family, read with the route
  *     map. Without it no approval of a named outside PR counts, so a round that plans one reads it and plans again.
  * @returns {{wakes: Object[], ledger: Object|null}} Inputs are never mutated.
  */
-export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown', rotationSeats, exhaustedUntil = null, absentSeats = null, darkSeats = null, quiet = false, deliveries = null, seatFamilies = null}) {
+export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown', rotationSeats, exhaustedUntil = null, absentSeats = null, seatPresence = null, quiet = false, deliveries = null, seatFamilies = null}) {
     const
         wakes   = [],
         holding = Object.fromEntries(Object.entries(ledger?.holding ?? {}).map(([key, entry]) =>
@@ -188,7 +190,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
         rotationRoute = seat => exhaustedUntil && Object.hasOwn(exhaustedUntil, seat) && exhaustedUntil[seat] > now
             ? 'unreachable' : routeOf(seat),
         absent        = new Set(Array.isArray(absentSeats) ? absentSeats : []),
-        dark          = new Set(Array.isArray(darkSeats) ? darkSeats : []),
+        hasPresence   = Boolean(seatPresence && typeof seatPresence === 'object' && !Array.isArray(seatPresence) && Object.keys(seatPresence).length > 0),
         // An admitted wake the receiver recorded `delivered` at least `thresholdMs` ago
         silent        = ({messageId}, thresholdMs = HOLDER_SILENT_MS) => {
             const verdict = deliveries && typeof messageId === 'string' && Object.hasOwn(deliveries, messageId) ? deliveries[messageId] : null;
@@ -199,11 +201,11 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
 
     /**
      * Holds one rotation-routed slot: an outside PR's action, or an escalation naming the holder it never picks.
-     * An admitted slot stays admitted until its seat reads absent or stays silent past {@link ROTATION_SILENT_MS} after
-     * a confirmed delivery, the plane took its wake, and an unwoken seat qualifies; a quiet round baselines. A pick
-     * without an eligible seat stays pending, under a placeholder recipient that is never the holder. A slot that
-     * leaves a seat after a failed submission counts that seat as woken: the plane may have taken the wake before its
-     * answer was lost.
+     * An admitted slot stays admitted until its seat reads absent — or, for ownerless rotation slots without a named
+     * holder, stays silent past {@link ROTATION_SILENT_MS} after a confirmed delivery — the plane took its wake, and an
+     * unwoken seat qualifies; a quiet round baselines. A pick without an eligible seat stays pending, under a
+     * placeholder recipient that is never the holder. A slot that leaves a seat after a failed submission counts that
+     * seat as woken: the plane may have taken the wake before its answer was lost.
      */
     const rotate = (row, kind, holder = null) => {
         const
@@ -233,13 +235,13 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             // A seat of a lab the PR names never picks it while another seat answers
             sameLab = labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [],
             route   = quiet ? () => 'unknown' : rotationRoute,
-            active  = quiet ? route : seat => absent.has(seat) || dark.has(seat) ? 'unreachable' : rotationRoute(seat),
-            present = quiet ? route : seat => absent.has(seat) ? 'unreachable' : rotationRoute(seat),
+            active  = quiet ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active') ? 'unreachable' : rotationRoute(seat),
+            present = quiet ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active' && seatPresence[seat] !== 'reachable') ? 'unreachable' : rotationRoute(seat),
             keep    = holder ? [holder] : [],
             // The seats this slot handed on from: a wake to one again would only repeat its first receipt
             woken   = prior?.handedFrom ?? [],
             // Prefer non-same-lab active seats, then non-same-lab dark-but-reachable seats (preserving cold wakes
-            // ahead of same-lab fallback), then same-lab present seats, then the full roster only when every seat is absent
+            // ahead of same-lab fallback), then same-lab present seats, then the full roster only when none qualifies
             pickTier     = (byRoute, skip = woken, excludeLabs = sameLab) =>
                 pickRotationSeat(row, kind, roster, byRoute, [...keep, ...skip, ...excludeLabs]),
             pickPresent  = (skip = woken) =>
@@ -261,10 +263,11 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
 
         current.add(slot);
         if (prior?.status === 'admitted') {
-            // Only a wake the plane took hands on: a spent slot has no receipt, so its count stays the last word
+            // Only a wake the plane took hands on: a spent slot has no receipt, so its count stays the last word.
+            // Delivery-certified silence handoff applies only to ownerless rotation; named-holder escalations keep absence-only handoff.
             const
                 handedFrom = [...woken, prior.wake.to],
-                next       = !quiet && prior.messageId && (absent.has(prior.wake.to) || silent(prior, ROTATION_SILENT_MS))
+                next       = !quiet && prior.messageId && (absent.has(prior.wake.to) || !holder && silent(prior, ROTATION_SILENT_MS))
                     ? pickPresent(handedFrom) : null;
 
             if (next) {

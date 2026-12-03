@@ -10,7 +10,7 @@ import Neo                                                                      
 import * as core                                                                          from 'neo.mjs/src/core/_export.mjs';
 import {createHash}                                                                       from 'node:crypto';
 import {createOpenWorkWakeRound, failedChecksOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
-import {darkOf, familiesOf}                                                               from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
+import {familiesOf, rotationPresenceOf}                                                   from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 import {ROTATION_SILENT_MS}                                                               from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 
 const START  = Date.parse('2026-10-13T12:00:00.000Z'), HEAD = 'a'.repeat(40), SEAT = '@neo-opus-ada',
@@ -1357,12 +1357,14 @@ test.describe('wireFleetOpenWorkWakes — closeout wakes persist head: null in p
     });
 });
 
-test.describe('wireFleetOpenWorkWakes — dark-seat preference and silent rotation handoff (#2003)', () => {
-    test('wired presence prefers online seats over dark-but-reachable seats and hands off silent rotation wakes past ROTATION_SILENT_MS', async () => {
+test.describe('wireFleetOpenWorkWakes — known-presence tiers and ownerless silent rotation handoff (#2003)', () => {
+    test('wired presence prioritizes online/idle over dark-reachable and neverConnected, preserves unavailable fallback, and hands off ownerless silent rotation wakes past ROTATION_SILENT_MS', async () => {
         const
             GPT           = '@neo-gpt',
+            NEVER         = '@neo-never-connected',
             offset        = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % 2,
             roster        = offset === 0 ? [SEAT, GPT] : [GPT, SEAT],
+            neverRoster   = offset === 0 ? [NEVER, GPT] : [GPT, NEVER],
             silentMinutes = ROTATION_SILENT_MS / 60000,
             outside       = (minute, ci) => {
                 const value = state(minute, ci);
@@ -1370,27 +1372,45 @@ test.describe('wireFleetOpenWorkWakes — dark-seat preference and silent rotati
                 return value
             };
 
-        // 1. Online seat wins over dark-but-reachable hashed seat through wireFleetOpenWorkWakes
-        const dirActive = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-wake-dark-active-'));
-        try {
-            const sends  = [];
-            let   minute = 0;
-            const round  = wireFleetOpenWorkWakes({
-                registry    : {getDataDir: () => dirActive},
-                readPresence: async () => ({agents: [
-                    {identity: SEAT, state: 'dark',   wake: {state: 'reachable'}},
-                    {identity: GPT,  state: 'online', wake: {state: 'reachable'}}
-                ]}),
-                rotationSeats: roster, gateOf: openGate, now: () => at(minute),
-                admitWake    : async message => ({messageId: `MESSAGE:${sends.push(message)}`})
-            });
+        // 1. Online/idle wins over dark-but-reachable AND over neverConnected; dark-reachable wins over neverConnected;
+        //    unavailable presence preserves the plain hashed pick.
+        for (const [label, seats, readPresence, expected] of [
+            ['online beats dark-reachable', roster, async () => ({agents: [
+                {identity: SEAT, state: 'dark',   wake: {state: 'reachable'}},
+                {identity: GPT,  state: 'online', wake: {state: 'unknown'}}
+            ]}), GPT],
+            ['idle beats neverConnected', neverRoster, async () => ({agents: [
+                {identity: NEVER, state: 'neverConnected', wake: {state: 'unknown'}},
+                {identity: GPT,   state: 'idle',           wake: {state: 'unknown'}}
+            ]}), GPT],
+            ['dark-reachable cold wake beats neverConnected', neverRoster, async () => ({agents: [
+                {identity: NEVER, state: 'neverConnected', wake: {state: 'unknown'}},
+                {identity: GPT,   state: 'dark',           wake: {state: 'reachable'}}
+            ]}), GPT],
+            ['unavailable presence preserves hashed fallback', neverRoster, async () => { throw new Error('presence down') }, NEVER]
+        ]) {
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-wake-tiers-'));
+            try {
+                const sends  = [];
+                let   minute = 0;
+                const round  = wireFleetOpenWorkWakes({
+                    registry     : {getDataDir: () => directory},
+                    readPresence,
+                    rotationSeats: seats, gateOf: openGate, now: () => at(minute),
+                    admitWake    : async message => ({messageId: `MESSAGE:${sends.push(message)}`})
+                });
 
-            await round(outside(0, 'pending')); minute = 1;
-            await round(outside(1, 'green'));
-            expect(sends.map(({to, kind}) => ({to, kind}))).toEqual([{to: GPT, kind: 'triage-outside'}]);
-            expect(darkOf({agents: [{identity: SEAT, state: 'dark', wake: {state: 'reachable'}}, {identity: GPT, state: 'online'}]})).toEqual([SEAT]);
-            await round.stop()
-        } finally { fs.rmSync(dirActive, {recursive: true, force: true}) }
+                await round(outside(0, 'pending')); minute = 1;
+                await round(outside(1, 'green'));
+                expect(sends.map(({to, kind}) => ({to, kind})), label).toEqual([{to: expected, kind: 'triage-outside'}]);
+                await round.stop()
+            } finally { fs.rmSync(directory, {recursive: true, force: true}) }
+        }
+        expect(rotationPresenceOf({agents: [
+            {identity: SEAT,  state: 'dark',           wake: {state: 'reachable'}},
+            {identity: GPT,   state: 'online',         wake: {state: 'unknown'}},
+            {identity: NEVER, state: 'neverConnected', wake: {state: 'unknown'}}
+        ]})).toEqual({[SEAT]: 'reachable', [GPT]: 'active', [NEVER]: 'inactive'});
 
         // 2. When all reachable seats are dark, cold wake picks hashed SEAT, then hands off once past ROTATION_SILENT_MS on delivered verdict
         for (const [verdict, expectedTo] of [['delivered', [SEAT, GPT]], ['failed', [SEAT]], ['unreadable', [SEAT]]]) {
@@ -1441,30 +1461,31 @@ test.describe('wireFleetOpenWorkWakes — dark-seat preference and silent rotati
         }
     });
 
-    test('deliveriesOf polls aged rotation slots without polling younger holder slots or content-handed-back outside repair slots', async () => {
+    test('deliveriesOf polls ownerless rotation slots without polling younger holder slots, named-holder escalations, or content-handed-back outside repair slots', async () => {
         const
             GPT           = '@neo-gpt',
+            GEMINI        = '@neo-gemini',
             silentMinutes = ROTATION_SILENT_MS / 60000,
             store         = memoryStore(),
             asked         = [],
             sends         = [];
         let   minute = 0;
         const round  = createOpenWorkWakeRound({
-            store, gateOf: openGate, now: () => at(minute), rotationSeats: [SEAT, GPT], log: {},
+            store, gateOf: openGate, now: () => at(minute), rotationSeats: [SEAT, GPT, GEMINI], log: {},
             admitWake   : async message => ({messageId: `MESSAGE:${sends.push(message)}`}),
             readDelivery: async messageIds => {
                 asked.push(messageIds);
-                return {messages: Object.fromEntries(messageIds.map(id => [id, {state: 'queued', at: null}]))}
+                return {messages: Object.fromEntries(messageIds.map(id => [id, {state: 'delivered', at: iso(id === 'MESSAGE:1' ? 2 : 243)}]))}
             }
         });
 
-        const twoRows = (m, {holderCi = 'pending', outsideCi = 'pending', content = false} = {}) => ({
+        const rowsAt = (m, {holderCi = 'pending', outsideCi = 'pending', content = false} = {}) => ({
             observedAt: iso(m), coverage: 'complete', transitions: [], pulses: [{at: iso(-1500)}, {at: iso(m)}],
             snapshot  : {closed: {}, complete: true, rows: {
                 'acme/app#7': {
                     key      : 'acme/app#7', repo: 'acme/app', number: 7, head: HEAD, owner: {kind: 'seat', seat: SEAT},
                     ci       : holderCi, verdict: null, mergeable: 'MERGEABLE', draft: false,
-                    requested: [], reviews: [], opinions: [], partial: false, observedAt: iso(m)
+                    requested: holderCi === 'green' ? [GPT] : [], reviews: [], opinions: [], partial: false, observedAt: iso(m)
                 },
                 'acme/app#8': {
                     key                   : 'acme/app#8', repo: 'acme/app', number: 8, head: HEAD,
@@ -1487,22 +1508,35 @@ test.describe('wireFleetOpenWorkWakes — dark-seat preference and silent rotati
             }}
         });
 
-        await round(twoRows(0)); minute = 1;
-        await round(twoRows(1, {holderCi: 'red', outsideCi: 'red'}));
+        await round(rowsAt(0)); minute = 1;
+        await round(rowsAt(1, {holderCi: 'green', outsideCi: 'red'}));
         expect(sends.map(({number, kind}) => ({number, kind}))).toEqual([
-            {number: 7, kind: 'repair-ci'},
+            {number: 7, kind: 'review'},
             {number: 8, kind: 'repair-ci'},
             {number: 9, kind: 'triage-outside'}
         ]);
 
         // Classify row 8 as content handback before ROTATION_SILENT_MS
         minute = 5;
-        await round(twoRows(5, {holderCi: 'red', outsideCi: 'red', content: true}));
+        await round(rowsAt(5, {holderCi: 'green', outsideCi: 'red', content: true}));
 
-        // At ROTATION_SILENT_MS + 1: only active rotation slot (row 9) is polled — not young holder (row 7) or content-handed-back (row 8)
+        // At ROTATION_SILENT_MS + 1: only ownerless active rotation slot (row 9) is polled — not young holder (row 7) or content-handed-back (row 8)
         minute = 1 + silentMinutes + 1;
-        await round(twoRows(minute, {holderCi: 'red', outsideCi: 'red', content: true}));
+        await round(rowsAt(minute, {holderCi: 'green', outsideCi: 'red', content: true}));
         expect(asked).toEqual([['MESSAGE:3']]);
+
+        // Advance to 4h past review delivery (minute 242): row 7 escalates to holder-silent (MESSAGE:4)
+        asked.length = 0;
+        minute = 242;
+        await round(rowsAt(minute, {holderCi: 'green', outsideCi: 'red', content: true}));
+        expect(sends.filter(message => message.number === 7 && message.kind === 'holder-silent')).toHaveLength(1);
+
+        // Advance 31m past holder-silent delivery (minute 274): named-holder escalation MESSAGE:4 is NEVER polled and sends zero second escalation
+        asked.length = 0;
+        minute = 243 + silentMinutes + 1;
+        await round(rowsAt(minute, {holderCi: 'green', outsideCi: 'red', content: true}));
+        expect(asked.flat()).not.toContain('MESSAGE:4');
+        expect(sends.filter(message => message.number === 7 && message.kind === 'holder-silent')).toHaveLength(1);
         await round.stop()
     });
 });

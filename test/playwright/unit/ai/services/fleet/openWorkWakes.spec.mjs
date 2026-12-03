@@ -1827,52 +1827,98 @@ test.describe('openWorkWakes — a parent\'s last sub closing wakes each steward
     });
 });
 
-test.describe('openWorkWakes — dark-seat preference and delivery-certified rotation silence handoff (#2003)', () => {
-    test('rotation prefers active seats over dark-but-reachable seats, keeps cold wakes ahead of absent and same-lab fallback', () => {
+test.describe('openWorkWakes — known-presence rotation tiers and ownerless silence handoff (#2003)', () => {
+    test('rotation prioritizes online/idle seats, retains dark-reachable cold wakes ahead of neverConnected/absent and same-lab fallback, and preserves unavailable-presence fallback', () => {
         const
             GEMINI                 = '@neo-gemini',
+            NEVER                  = '@neo-never-connected',
             roster                 = [ADA, GPT, GEMINI],
             outside                = {kind: 'outside', seat: null, login: 'contributor'},
             offset                 = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % roster.length,
             [first, second, third] = [0, 1, 2].map(step => roster[(offset + step) % roster.length]),
-            fresh                  = () => {
+            fresh                  = (seats = roster) => {
                 const run = journey();
-                run.step(0, [{owner: outside, ci: 'pending'}], {}, {rotationSeats: roster});
+                run.step(0, [{owner: outside, ci: 'pending'}], {}, {rotationSeats: seats});
                 return run
             };
 
-        // Active seat beats dark-but-reachable hashed seat, and dark-but-reachable beats absent
+        // Active (online/idle) beats dark-but-reachable hashed seat and absent
         expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
-            rotationSeats: roster, darkSeats: [first, third], absentSeats: [third]
+            rotationSeats: roster,
+            seatPresence : {[first]: 'reachable', [second]: 'active', [third]: 'inactive'},
+            absentSeats  : [third]
         }).wakes.map(({to, kind}) => ({to, kind}))).toEqual([{to: second, kind: 'triage-outside'}]);
 
-        // When no active seat qualifies, dark-but-reachable still wakes ahead of absent seats
+        // When no active seat qualifies, dark-but-reachable cold wake beats absent seats
         expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
-            rotationSeats: roster, darkSeats: roster, absentSeats: [second, third]
+            rotationSeats: roster,
+            seatPresence : {[first]: 'reachable', [second]: 'inactive', [third]: 'inactive'},
+            absentSeats  : [second, third]
         }).wakes.map(wake => wake.to)).toEqual([first]);
+
+        // Registered neverConnected seat (inactive) yields to online/idle AND to dark-reachable cold wake,
+        // and still falls back cleanly when neither tier qualifies or when presence is unavailable
+        const
+            neverRoster = [NEVER, ADA, GPT],
+            neverOffset = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % neverRoster.length,
+            hashedNever = neverRoster[neverOffset],
+            // Arrange roster so the plain hash lands on NEVER
+            ordered     = neverOffset === 0 ? [NEVER, ADA, GPT] : neverOffset === 1 ? [ADA, NEVER, GPT] : [ADA, GPT, NEVER];
+        expect(hashedNever).toBeDefined();
+
+        // Active (online/idle) beats neverConnected even when hash lands on neverConnected
+        expect(fresh(ordered).step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: ordered,
+            seatPresence : {[NEVER]: 'inactive', [ADA]: 'active', [GPT]: 'reachable'}
+        }).wakes.map(wake => wake.to)).toEqual([ADA]);
+
+        // Dark-but-reachable cold wake beats neverConnected when no online/idle seat qualifies
+        expect(fresh(ordered).step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: ordered,
+            seatPresence : {[NEVER]: 'inactive', [ADA]: 'inactive', [GPT]: 'reachable'},
+            absentSeats  : [ADA]
+        }).wakes.map(wake => wake.to)).toEqual([GPT]);
+
+        // When neither active nor dark-reachable qualifies, fallback picks from the reachable roster
+        expect(fresh(ordered).step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: ordered,
+            seatPresence : {[NEVER]: 'inactive', [ADA]: 'inactive', [GPT]: 'inactive'},
+            absentSeats  : [ADA, GPT]
+        }).wakes.map(wake => wake.to)).toEqual([NEVER]);
+
+        // When presence is unavailable (null), existing plain hash fallback stands
+        expect(fresh(ordered).step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: ordered,
+            seatPresence : null
+        }).wakes.map(wake => wake.to)).toEqual([NEVER]);
 
         // When every non-same-lab seat is dark-but-reachable and only same-lab is online, non-same-lab cold wake still wins
         const
             families   = {[ADA]: 'claude', [GEMINI]: 'gemini', [GPT]: 'gpt'},
             namedGpt   = {owner: outside, ci: 'green', disclosedFamilies: ['gpt']},
             coldNonLab = fresh().step(1, [namedGpt], {}, {
-                rotationSeats: roster, seatFamilies: families, darkSeats: [ADA, GEMINI], absentSeats: []
+                rotationSeats: roster, seatFamilies: families,
+                seatPresence : {[ADA]: 'reachable', [GEMINI]: 'reachable', [GPT]: 'active'}
             });
         expect([ADA, GEMINI]).toContain(coldNonLab.wakes[0]?.to);
 
-        // When every non-same-lab seat is absent, an online same-lab seat still serves as the fallback
+        // When every non-same-lab seat is absent/inactive, an online same-lab seat serves as the fallback
         const absentNonLab = fresh().step(1, [namedGpt], {}, {
-            rotationSeats: roster, seatFamilies: families, darkSeats: [ADA, GEMINI], absentSeats: [ADA, GEMINI]
+            rotationSeats: roster, seatFamilies: families,
+            seatPresence : {[ADA]: 'inactive', [GEMINI]: 'inactive', [GPT]: 'active'},
+            absentSeats  : [ADA, GEMINI]
         });
         expect(absentNonLab.wakes.map(wake => wake.to)).toEqual([GPT]);
 
         // When every seat is absent, the hashed seat is still picked as before
         expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
-            rotationSeats: roster, darkSeats: roster, absentSeats: roster
+            rotationSeats: roster,
+            seatPresence : {[first]: 'inactive', [second]: 'inactive', [third]: 'inactive'},
+            absentSeats  : roster
         }).wakes.map(wake => wake.to)).toEqual([first])
     });
 
-    test('admitted rotation slots hand off once on delivery-certified silence without looping or altering holder silence', () => {
+    test('admitted ownerless rotation slots hand off once on delivery-certified silence without looping or changing named-holder escalations', () => {
         const
             GEMINI                 = '@neo-gemini',
             roster                 = [ADA, GPT, GEMINI],
@@ -1881,10 +1927,11 @@ test.describe('openWorkWakes — dark-seat preference and delivery-certified rot
             [first, second, third] = [0, 1, 2].map(step => roster[(offset + step) % roster.length]),
             silentMinutes          = ROTATION_SILENT_MS / 60000,
             run                    = journey(),
-            slot                   = () => Object.values(run.ledger().holding)[0];
+            slot                   = () => Object.values(run.ledger().holding)[0],
+            allCold                = Object.fromEntries(roster.map(seat => [seat, 'reachable']));
 
         run.step(0, [{owner: outside, ci: 'pending'}], {}, {rotationSeats: roster});
-        const [initial] = run.step(1, [{owner: outside, ci: 'green'}], {}, {rotationSeats: roster, darkSeats: roster}).wakes;
+        const [initial] = run.step(1, [{owner: outside, ci: 'green'}], {}, {rotationSeats: roster, seatPresence: allCold}).wakes;
         expect(initial.to).toBe(first);
         Object.assign(slot(), {messageId: 'MESSAGE:rot-1', attempts: 2});
 
@@ -1902,9 +1949,11 @@ test.describe('openWorkWakes — dark-seat preference and delivery-certified rot
             rotationSeats: roster, quiet: true, deliveries: {'MESSAGE:rot-1': {state: 'delivered', at: iso(1)}}
         }).wakes).toEqual([]);
 
-        // Confirmed delivery past ROTATION_SILENT_MS hands off, preferring an active unwoken seat over a dark seat
+        // Confirmed delivery past ROTATION_SILENT_MS hands off, preferring an active unwoken seat over a dark-reachable seat
         const handoff1 = run.step(1 + silentMinutes + 3, [{owner: outside, ci: 'green'}], {}, {
-            rotationSeats: roster, darkSeats: [first, second], deliveries: {'MESSAGE:rot-1': {state: 'delivered', at: iso(1)}}
+            rotationSeats: roster,
+            seatPresence : {[first]: 'reachable', [second]: 'reachable', [third]: 'active'},
+            deliveries   : {'MESSAGE:rot-1': {state: 'delivered', at: iso(1)}}
         });
         expect(handoff1.wakes.map(({to, kind, episode}) => ({to, kind, episode})))
             .toEqual([{to: third, kind: 'triage-outside', episode: initial.episode}]);
@@ -1920,7 +1969,9 @@ test.describe('openWorkWakes — dark-seat preference and delivery-certified rot
 
         // Past second delivery's ROTATION_SILENT_MS, hands off to the last unwoken seat (even if dark+reachable)
         const handoff2 = run.step(delivered2 + silentMinutes, [{owner: outside, ci: 'green'}], {}, {
-            rotationSeats: roster, darkSeats: [second], deliveries: {'MESSAGE:rot-2': {state: 'delivered', at: iso(delivered2)}}
+            rotationSeats: roster,
+            seatPresence : {[first]: 'reachable', [second]: 'reachable', [third]: 'active'},
+            deliveries   : {'MESSAGE:rot-2': {state: 'delivered', at: iso(delivered2)}}
         });
         expect(handoff2.wakes.map(({to, episode}) => ({to, episode}))).toEqual([{to: second, episode: initial.episode}]);
         expect(slot()).toMatchObject({status: 'admitted', wake: {to: second}, handedFrom: [first, third]});
@@ -1940,6 +1991,49 @@ test.describe('openWorkWakes — dark-seat preference and delivery-certified rot
         Object.values(held.ledger().holding)[0].messageId = 'MESSAGE:holder-1';
         expect(held.step(1 + silentMinutes + 10, [{ci: 'red'}], {}, {
             rotationSeats: roster, deliveries: {'MESSAGE:holder-1': {state: 'delivered', at: iso(1)}}
-        }).wakes).toEqual([])
+        }).wakes).toEqual([]);
+
+        // Named-holder escalation (holder-silent) does NOT re-escalate on 30-minute delivery silence while both seats stay present,
+        // while absence-based handoff of that escalation remains intact
+        const
+            reviewRow = {ci: 'green', requested: [GPT]},
+            escRoster = [ADA, GPT, GEMINI],
+            escRun    = journey();
+        escRun.step(0, [{ci: 'pending'}], {}, {rotationSeats: escRoster});
+        const [reviewWake] = escRun.step(1, [reviewRow], {}, {rotationSeats: escRoster}).wakes;
+        expect(reviewWake).toMatchObject({to: GPT, role: 'reviewer', kind: 'review'});
+        Object.values(escRun.ledger().holding)[0].messageId = 'MESSAGE:review-1';
+
+        const [escWake] = escRun.step(242, [reviewRow], {}, {
+            rotationSeats: escRoster,
+            deliveries   : {'MESSAGE:review-1': {state: 'delivered', at: iso(2)}}
+        }).wakes;
+        expect(escWake).toMatchObject({role: 'rotation', kind: 'holder-silent', holder: GPT});
+        const escEntry = Object.values(escRun.ledger().holding).find(entry => entry.wake.kind === 'holder-silent');
+        escEntry.messageId = 'MESSAGE:esc-1';
+
+        // 30+ minutes after holder-silent delivery with review still open and both seats present: zero further wakes
+        expect(escRun.step(243 + silentMinutes, [reviewRow], {}, {
+            rotationSeats: escRoster,
+            deliveries   : {
+                'MESSAGE:review-1': {state: 'delivered', at: iso(2)},
+                'MESSAGE:esc-1'   : {state: 'delivered', at: iso(243)}
+            }
+        }).wakes).toEqual([]);
+
+        // Absence-based handoff for the named-holder escalation still moves it to the other present seat
+        const escHandoff = escRun.step(244 + silentMinutes, [reviewRow], {}, {
+            rotationSeats: escRoster,
+            absentSeats  : [escWake.to],
+            deliveries   : {
+                'MESSAGE:review-1': {state: 'delivered', at: iso(2)},
+                'MESSAGE:esc-1'   : {state: 'delivered', at: iso(243)}
+            }
+        });
+        expect(escHandoff.wakes.map(({kind, holder, to}) => ({kind, holder, to}))).toEqual([{
+            kind  : 'holder-silent',
+            holder: GPT,
+            to    : escWake.to === ADA ? GEMINI : ADA
+        }])
     });
 });
