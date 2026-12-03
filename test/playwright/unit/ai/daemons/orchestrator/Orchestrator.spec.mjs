@@ -36,7 +36,9 @@ import {createBootIdentityReadSource}               from '../../../../../../ai/s
 import {BOOT_FRESHNESS_CLASS}                       from '../../../../../../ai/daemons/orchestrator/services/bootIdentityFreshness.mjs';
 import {
     beginProviderActivity,
-    ensureProviderActivitySchema
+    ensureProviderActivitySchema,
+    PROVIDER_ACTIVITY_PRODUCER_TTL_MS,
+    touchProviderActivityProducer
 } from '../../../../../../ai/services/shared/providerActivityLedger.mjs';
 import {
     DISK_PRESSURE_DEFECT_TAGGED_CONCEPTS,
@@ -1098,6 +1100,75 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
                 queueDisposition: 'not-applicable'
             });
 
+            expect(orchestrator.isOllamaResidualRestartStillAdmitted()).toBe(false);
+        } finally {
+            db.close();
+        }
+    });
+
+    test('residual restart gate admits dead-producer-only rows while failing closed on unknown-liveness rows (#45)', () => {
+        const orchestrator = createTestOrchestrator({kbSyncEnabled: false});
+        const db           = new Database(':memory:');
+        const now          = Date.now();
+
+        ensureProviderActivitySchema(db);
+        orchestrator.db = db;
+        orchestrator.providerActivityTelemetryEnabledReader = () => true;
+        orchestrator.providerActivityStatusReader = () => ({status: 'ok'});
+
+        try {
+            // 1. Dead-producer-only row: stale heartbeat (> TTL), young relative to reap deadline.
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'dead-kb-epoch',
+                service      : 'knowledge-base',
+                now          : now - PROVIDER_ACTIVITY_PRODUCER_TTL_MS - 10_000
+            });
+            beginProviderActivity(db, {
+                service         : 'knowledge-base',
+                operationStage  : 'kb-tenant-ingestion-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                model           : 'qwen3-embedding:latest',
+                priority        : 'batch',
+                enqueuedAt      : now - (PROVIDER_ACTIVITY_PRODUCER_TTL_MS + 10_000),
+                startedAt       : now - (PROVIDER_ACTIVITY_PRODUCER_TTL_MS + 9_000),
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'dead-kb-epoch'
+            });
+
+            const deadOnlyProjection = orchestrator.readProviderActivityProjection({
+                sinceTs   : 0,
+                limit     : 50,
+                observedAt: now
+            });
+
+            expect(deadOnlyProjection.totalInFlight).toBe(0);
+            expect(deadOnlyProjection.unknownLivenessInFlight).toBe(0);
+            expect(orchestrator.isOllamaResidualRestartStillAdmitted()).toBe(true);
+            expect(db.prepare('SELECT COUNT(*) AS count FROM provider_activity_log').get().count).toBe(1);
+
+            // 2. Adding an unknown-liveness row (orphan epoch missing from provider_activity_producers) fails closed.
+            beginProviderActivity(db, {
+                service         : 'memory-core',
+                operationStage  : 'mc-wal-drain-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                model           : 'qwen3-embedding:latest',
+                priority        : 'batch',
+                enqueuedAt      : now - 1_000,
+                startedAt       : now - 900,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'orphan-epoch-missing-heartbeat'
+            });
+
+            const unknownProjection = orchestrator.readProviderActivityProjection({
+                sinceTs   : 0,
+                limit     : 50,
+                observedAt: now
+            });
+
+            expect(unknownProjection.totalInFlight).toBe(1);
+            expect(unknownProjection.unknownLivenessInFlight).toBe(1);
             expect(orchestrator.isOllamaResidualRestartStillAdmitted()).toBe(false);
         } finally {
             db.close();

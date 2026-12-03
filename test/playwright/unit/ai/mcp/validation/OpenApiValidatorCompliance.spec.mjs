@@ -735,6 +735,7 @@ test.describe('OpenApiValidator: strict-client JSON-Schema compliance', () => {
             'nativeAdmission',
             'totalActivities',
             'totalInFlight',
+            'unknownLivenessInFlight',
             'totalReaped',
             'reaped',
             'reapedThisRead',

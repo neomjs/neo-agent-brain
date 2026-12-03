@@ -116,7 +116,11 @@ import {
 import {acquireAuthorityLease, authorityLeaseFilename} from './authorityLease.mjs';
 import {FileLeaseLostError}                            from '../shared/fileLease.mjs';
 import {writeBootIdentityFact}                         from './services/bootIdentityFactStore.mjs';
-import {getProviderActivityMetrics}                    from '../../services/shared/providerActivityLedger.mjs';
+import {
+    ensureProviderActivitySchema,
+    getProviderActivityMetrics,
+    PROVIDER_ACTIVITY_PRODUCER_TTL_MS
+} from '../../services/shared/providerActivityLedger.mjs';
 import {inspectProviderActivityStatus}                 from '../../services/shared/providerActivityStatusStore.mjs';
 import {
     inspectHeavyMaintenanceLeaseSync,
@@ -769,10 +773,12 @@ export class Orchestrator extends Base {
         let projection;
 
         try {
+            ensureProviderActivitySchema(db);
             projection = getProviderActivityMetrics(db, {
                 limit,
-                now    : observedAt,
+                now                  : observedAt,
                 sinceTs,
+                producerLivenessTtlMs: PROVIDER_ACTIVITY_PRODUCER_TTL_MS,
                 // Reap-on-read bounds, read at this use site because the shared ledger must not
                 // import AiConfig. Same values the Memory Core recorder injects: the widest deadline
                 // per role class this reader can cite. Unknown classes are never reaped — the ledger

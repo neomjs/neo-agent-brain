@@ -18,8 +18,10 @@ import {
     ensureProviderActivitySchema,
     getProviderActivityMetrics,
     PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS,
+    PROVIDER_ACTIVITY_PRODUCER_TTL_MS,
     refineProviderActivity,
-    startProviderActivity
+    startProviderActivity,
+    startProviderActivityHeartbeat
 }                            from '../shared/providerActivityLedger.mjs';
 import {
     createProviderActivityStatusWriter,
@@ -122,6 +124,7 @@ function emptyProviderActivity(status) {
         nativeAdmission           : {},
         totalActivities           : 0,
         totalInFlight             : 0,
+        unknownLivenessInFlight   : 0,
         totalRecentCompletions    : 0,
         totalReaped               : 0,
         inFlightTruncated         : false,
@@ -172,6 +175,18 @@ class MemoryCoreRecorderService extends Base {
          * @protected
          */
         db: null,
+        /**
+         * @member {String|null} producerEpoch=null
+         * @summary Process-scoped producer epoch stamped on provider activity rows.
+         * @protected
+         */
+        producerEpoch: null,
+        /**
+         * @member {Object|null} providerActivityHeartbeat=null
+         * @summary Periodic heartbeat handle keeping this process's producer epoch live.
+         * @protected
+         */
+        providerActivityHeartbeat: null,
         /**
          * @member {Object|null} providerActivityStatusWriter=null
          * @summary Recorder-owned atomic failure-status sidecar writer.
@@ -251,6 +266,8 @@ class MemoryCoreRecorderService extends Base {
             }
 
             this.ensureSchema();
+            this.stopProviderActivityHeartbeat();
+            this.ensureProviderActivityHeartbeat();
             this.startBlockProbe();
             await this.providerActivityStatusWriter.publishSuccess(Date.now());
             logger.info('[MemoryCoreRecorderService] Connected to Memory Core mc_tool_call_log.');
@@ -584,6 +601,45 @@ class MemoryCoreRecorderService extends Base {
     }
 
     /**
+     * @summary Starts the provider-activity producer heartbeat when a database is open.
+     * @returns {void}
+     */
+    ensureProviderActivityHeartbeat() {
+        if (!this.db) return;
+
+        if (!this.providerActivityHeartbeat || this.providerActivityHeartbeatDb !== this.db) {
+            this.stopProviderActivityHeartbeat();
+            this.providerActivityHeartbeatDb = this.db;
+            this.providerActivityHeartbeat   = startProviderActivityHeartbeat(this.db, {
+                service: 'memory-core'
+            });
+            this.producerEpoch = this.providerActivityHeartbeat.producerEpoch;
+        }
+    }
+
+    /**
+     * @summary Stops and clears the active provider-activity producer heartbeat.
+     * @returns {void}
+     */
+    stopProviderActivityHeartbeat() {
+        this.providerActivityHeartbeat?.stop();
+        this.providerActivityHeartbeat   = null;
+        this.providerActivityHeartbeatDb = null;
+        this.producerEpoch               = null;
+    }
+
+    /**
+     * @summary Stops the producer heartbeat and event-loop block probe on destruction.
+     * @param {...*} args
+     * @returns {void}
+     */
+    destroy(...args) {
+        this.stopProviderActivityHeartbeat();
+        this.blockProbe?.stop();
+        super.destroy(...args);
+    }
+
+    /**
      * @summary Persists one bounded provider admission boundary in the shared telemetry artifact.
      * @param {Object} entry Provider activity descriptor.
      * @returns {String|null}
@@ -596,7 +652,13 @@ class MemoryCoreRecorderService extends Base {
         }
 
         try {
-            return beginProviderActivity(this.db, entry);
+            this.ensureProviderActivityHeartbeat();
+            this.providerActivityHeartbeat?.touch();
+
+            return beginProviderActivity(this.db, {
+                ...entry,
+                producerEpoch: entry.producerEpoch !== undefined ? entry.producerEpoch : this.producerEpoch
+            });
         } catch (error) {
             this.providerActivityStatusWriter?.publishFailure(Date.now());
             logger.warn('[MemoryCoreRecorderService] Failed to persist provider admission telemetry:', error.message);
@@ -619,6 +681,7 @@ class MemoryCoreRecorderService extends Base {
 
         try {
             startProviderActivity(this.db, activityId, startedAt);
+            this.providerActivityHeartbeat?.touch();
         } catch (error) {
             this.providerActivityStatusWriter?.publishFailure(Date.now());
             logger.warn('[MemoryCoreRecorderService] Failed to persist provider-start telemetry:', error.message);
@@ -661,6 +724,7 @@ class MemoryCoreRecorderService extends Base {
 
         try {
             completeProviderActivity(this.db, activityId, outcome);
+            this.providerActivityHeartbeat?.touch();
             this.providerActivityStatusWriter?.publishSuccess(Date.now());
         } catch (error) {
             this.providerActivityStatusWriter?.publishFailure(Date.now());
@@ -841,7 +905,8 @@ class MemoryCoreRecorderService extends Base {
                 activityDeadlineMs: {
                     chat     : config.sessionSummaryTimeoutMs,
                     embedding: config.ollama.embeddingTimeoutMs
-                }
+                },
+                producerLivenessTtlMs: PROVIDER_ACTIVITY_PRODUCER_TTL_MS
             });
         } catch (error) {
             logger.warn('[MemoryCoreRecorderService] Failed to read provider activity telemetry:', error.message);

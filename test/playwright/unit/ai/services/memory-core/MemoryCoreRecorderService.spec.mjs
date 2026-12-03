@@ -108,6 +108,7 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
         MemoryCoreRecorderService.db.exec('DELETE FROM mc_tool_call_log;');
         MemoryCoreRecorderService.db.exec('DELETE FROM mc_event_loop_block;');
         MemoryCoreRecorderService.db.exec('DELETE FROM provider_activity_log;');
+        MemoryCoreRecorderService.db.exec('DELETE FROM provider_activity_producers;');
         MemoryCoreRecorderService.db.exec('DELETE FROM embedding_identity_log;');
         MemoryCoreRecorderService.db.exec('DELETE FROM embedding_identity_state;');
         ensureEmbeddingIdentitySchema(MemoryCoreRecorderService.db, {
@@ -118,6 +119,7 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
     test.afterAll(async () => {
         await kbStatusWriter?.flush();
         await MemoryCoreRecorderService?.flushProviderActivityStatus();
+        MemoryCoreRecorderService?.stopProviderActivityHeartbeat?.();
 
         if (MemoryCoreRecorderService?.db) {
             try { MemoryCoreRecorderService.db.close(); } catch (e) {}
@@ -457,9 +459,10 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
             'reembedRatio'
         ]);
         expect(metrics.providerActivity).toMatchObject({
-            status         : 'ok',
-            totalActivities: 3,
-            totalInFlight  : 1
+            status                 : 'ok',
+            totalActivities        : 3,
+            totalInFlight          : 1,
+            unknownLivenessInFlight: 0
         });
         expect(metrics.providerActivity.inFlight).toEqual([
             expect.objectContaining({activityId: inFlightId, operationStage: 'kb-query-embedding'})
@@ -856,6 +859,7 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
                 nativeAdmission           : {},
                 totalActivities           : 0,
                 totalInFlight             : 0,
+                unknownLivenessInFlight   : 0,
                 totalRecentCompletions    : 0,
                 totalReaped               : 0,
                 inFlightTruncated         : false,
@@ -936,6 +940,7 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
                 nativeAdmission           : {},
                 totalActivities           : 0,
                 totalInFlight             : 0,
+                unknownLivenessInFlight   : 0,
                 totalRecentCompletions    : 0,
                 totalReaped               : 0,
                 inFlightTruncated         : false,
@@ -1201,5 +1206,61 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
             expect(metrics.walDrain.counts).toBeNull();
             expect(metrics.walDrain.reason).toContain('receipt exploded');
         });
+    });
+
+    test('stamps producerEpoch on activities, refreshes producer heartbeat, and applies liveness TTL on metrics (#45)', () => {
+        const now    = Date.now();
+        const liveId = MemoryCoreRecorderService.beginProviderActivity({
+            service         : 'memory-core',
+            operationStage  : 'mc-wal-drain-embedding',
+            role            : 'embedding',
+            provider        : 'ollama',
+            model           : 'qwen3-embedding:latest',
+            priority        : 'batch',
+            enqueuedAt      : now - 500,
+            queueDisposition: 'neo-queued'
+        });
+
+        expect(MemoryCoreRecorderService.producerEpoch).toBeTruthy();
+
+        const liveRow = MemoryCoreRecorderService.db.prepare(
+            'SELECT producer_epoch FROM provider_activity_log WHERE activity_id = ?'
+        ).get(liveId);
+        expect(liveRow.producer_epoch).toBe(MemoryCoreRecorderService.producerEpoch);
+
+        // Dead producer row (stale heartbeat > 35s TTL, young relative to reap deadline).
+        MemoryCoreRecorderService.db.prepare(`
+            INSERT INTO provider_activity_producers (producer_epoch, service, started_at, last_seen_at)
+            VALUES (?, 'knowledge-base', ?, ?)
+        `).run('dead-kb-epoch', now - 120_000, now - 60_000);
+
+        beginProviderActivity(MemoryCoreRecorderService.db, {
+            service         : 'knowledge-base',
+            operationStage  : 'kb-query-embedding',
+            role            : 'embedding',
+            provider        : 'ollama',
+            enqueuedAt      : now - 60_000,
+            startedAt       : now - 59_000,
+            queueDisposition: 'neo-queued',
+            producerEpoch   : 'dead-kb-epoch'
+        });
+
+        // Unknown-liveness row (missing producer row) must fail closed.
+        const orphanId = beginProviderActivity(MemoryCoreRecorderService.db, {
+            service         : 'knowledge-base',
+            operationStage  : 'kb-query-embedding',
+            role            : 'embedding',
+            provider        : 'ollama',
+            enqueuedAt      : now - 1_000,
+            startedAt       : now - 900,
+            queueDisposition: 'neo-queued',
+            producerEpoch   : 'missing-orphan-epoch'
+        });
+
+        const metrics = MemoryCoreRecorderService.getMemoryCoreToolMetrics({sinceMs: 120_000, limit: 10});
+
+        expect(metrics.providerActivity.totalInFlight).toBe(2);
+        expect(metrics.providerActivity.unknownLivenessInFlight).toBe(1);
+        expect(metrics.providerActivity.inFlight.map(r => r.activityId).sort()).toEqual([liveId, orphanId].sort());
     });
 });
