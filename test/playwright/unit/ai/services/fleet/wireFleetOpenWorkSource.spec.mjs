@@ -19,10 +19,12 @@ import path           from 'path';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 import {
+    absentOf,
     createGithubGraphqlQuery,
     fileStore,
     githubSlugsOf,
     parseGithubTokenExpiration,
+    rotationPresenceOf,
     seatIdentities,
     seatReaders,
     wireFleetOpenWorkSource
@@ -767,5 +769,36 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
             }
             fs.rmSync(dataDir, {recursive: true, force: true})
         }
+    });
+
+    test('rotationPresenceOf classifies known PRESENCE_STATES into active/reachable/inactive and returns null when presence is unavailable', () => {
+        const presence = {
+            agents: [
+                {identity: '@neo-gemini-julia', state: 'online',         wake: {state: 'unknown'}},
+                {identity: '@neo-gpt-sophie',   state: 'idle',           wake: {state: 'reachable'}},
+                {identity: '@neo-opus-ada',     state: 'dark',           wake: {state: 'reachable'}},
+                {identity: '@neo-opus-grace',   state: 'dark',           wake: {state: 'unknown'}},
+                {identity: '@neo-opus-vega',    state: 'dark',           wake: {state: 'undeliverable'}},
+                {identity: '@neo-kimi-iris',    state: 'benched',        wake: {state: 'unknown'}},
+                {identity: '@neo-new-seat',     state: 'neverConnected', wake: {state: 'unknown'}},
+                {state: 'dark', wake: {state: 'reachable'}}
+            ]
+        };
+
+        expect(rotationPresenceOf(presence)).toEqual({
+            '@neo-gemini-julia': 'active',
+            '@neo-gpt-sophie'  : 'active',
+            '@neo-opus-ada'    : 'reachable',
+            '@neo-opus-grace'  : 'inactive',
+            '@neo-opus-vega'   : 'inactive',
+            '@neo-kimi-iris'   : 'inactive',
+            '@neo-new-seat'    : 'inactive'
+        });
+        expect(absentOf(presence)).toEqual(['@neo-opus-grace', '@neo-opus-vega']);
+        expect(rotationPresenceOf(null)).toBeNull();
+        expect(rotationPresenceOf({})).toBeNull();
+        expect(rotationPresenceOf({agents: []})).toBeNull();
+        expect(rotationPresenceOf({agents: [{identity: '@neo-opus-ada', wake: {state: 'reachable'}}]})).toBeNull();
+        expect(absentOf(null)).toEqual([])
     });
 });
