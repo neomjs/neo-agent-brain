@@ -360,9 +360,27 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 triage     = current.has(triageSlot) ? holding[triageSlot] : null;
 
             if (triage?.status === 'admitted' && native(triage.wake.to)) {
+                const coveredEpisode = responder.episode;
+
                 responder = responderOf(row, {held, since: triage.wake.episode});
 
-                if (!responder) return;
+                if (!responder) {
+                    if (existing && (existing.status === 'admitted' || existing.status === 'baseline') &&
+                        Date.parse(coveredEpisode) <= Date.parse(existing.wake.episode)) {
+                        const slot = existing.wake.role === 'rotation'
+                            ? rotationSlot(row, existing.wake.kind)
+                            : JSON.stringify([row.repo, row.number, row.head, existing.wake.to, existing.wake.kind]);
+
+                        current.add(slot);
+                        if (existing.wake.head !== row.head) {
+                            holding[slot] = {
+                                ...existing,
+                                wake: wakeOf(row, existing.wake.to, existing.wake.role, existing.wake.kind, existing.wake.episode)
+                            }
+                        }
+                    }
+                    return
+                }
 
                 role = 'reviewer';
                 ids  = [triage.wake.to]
