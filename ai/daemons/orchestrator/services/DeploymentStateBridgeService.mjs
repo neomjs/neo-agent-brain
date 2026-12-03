@@ -180,7 +180,8 @@ import {
 import {
     buildTenantRepoSyncTrigger,
     classifyEmbeddingRecoveryState,
-    isRepoDue
+    isRepoDue,
+    tenantRepoKey
 } from '../scheduling/tenantRepoSync.mjs';
 import {
     classifyTenantRepoCheckpoint,
@@ -2734,7 +2735,7 @@ export class DeploymentStateBridgeService extends Base {
             repo,
             observedAt,
             taskState,
-            persistedRepoState: persistedRevisions[createTenantRepoLabel(repo)] || null,
+            persistedRepoState: persistedRevisions[tenantRepoKey(repo)] || null,
             revisionStateAvailable,
             globalCadenceMs   : scheduler.globalCadenceMs,
             jitterRatio       : scheduler.jitterRatio,
@@ -3585,7 +3586,7 @@ function annotateEmbeddingProbeSweepDisagreement({
         if (isTenantRepoDisabled(repo)) return false;
 
         const checkpoint = normalizeTenantRepoCheckpointState(
-            persistedRevisions[createTenantRepoLabel(repo)] || null
+            persistedRevisions[tenantRepoKey(repo)] || null
         );
         const lastErrorAt = checkpoint?.lastErrorAt;
 
@@ -3906,12 +3907,8 @@ function isLatestTaskOutcomeFailure(taskState) {
     return Number.isFinite(errorAt) && (!Number.isFinite(successAt) || errorAt >= successAt);
 }
 
-function createTenantRepoLabel(repo) {
-    return `${repo.tenantId}/${repo.repoSlug}`;
-}
-
 function hashTenantRepoIdentity(value) {
-    return hashValue(createTenantRepoLabel(value));
+    return hashValue(tenantRepoKey(value));
 }
 
 function hashValue(value) {

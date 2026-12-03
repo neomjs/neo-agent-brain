@@ -59,6 +59,7 @@ import {
     resolveMinimumBackoffCapMs,
     resolveRepoBaseCadenceMs,
     resolveUnknownRepoSelectorFailure,
+    tenantRepoKey,
     YIELD_CAUSE_LEASE,
     YIELD_CAUSE_SLICE
 } from '../scheduling/tenantRepoSync.mjs';
@@ -299,17 +300,6 @@ function hashTenantRepoAccessConfig(repo) {
         cloneUrl     : repo.cloneUrl,
         credentialRef: normalizeTenantRepoCredentialRef(repo.credentialRef)
     })).digest('hex');
-}
-
-/**
- * @summary Returns the stable internal key for one effective tenant repository. The access-readiness cache and the
- * persisted revisions manifest are both keyed by it.
- * @param {Object} repo Effective tenant-repo entry.
- * @returns {String}
- * @private
- */
-function createTenantRepoAccessKey(repo) {
-    return `${repo.tenantId}/${repo.repoSlug}`;
 }
 
 /**
@@ -1002,7 +992,7 @@ class TenantRepoSyncService extends Base {
      * @returns {{status: String, code: String, checkedAt: String}|null}
      */
     getTenantRepoAccessReadiness(repo = {}, {observedAt = Date.now()} = {}) {
-        const entry = this.accessReadinessCache.get(createTenantRepoAccessKey(repo));
+        const entry = this.accessReadinessCache.get(tenantRepoKey(repo));
 
         if (!entry) {
             return null;
@@ -1376,7 +1366,7 @@ class TenantRepoSyncService extends Base {
         assertConcurrencyLimit(concurrencyLimit);
 
         const enabledRepos = repos.filter(repo => !isTenantRepoDisabled(repo));
-        const activeKeys   = new Set(enabledRepos.map(createTenantRepoAccessKey));
+        const activeKeys   = new Set(enabledRepos.map(tenantRepoKey));
 
         for (const key of this.accessReadinessCache.keys()) {
             if (!activeKeys.has(key)) {
@@ -1416,7 +1406,7 @@ class TenantRepoSyncService extends Base {
      */
     async refreshTenantRepoAccessReadinessEntry({repo, gitMirror, writeLog, globalCadenceMs}) {
         const
-            key        = createTenantRepoAccessKey(repo),
+            key        = tenantRepoKey(repo),
             checkedAt  = new Date().toISOString(),
             maxAgeMs   = getAccessReadinessMaxAgeMs(repo, globalCadenceMs),
             nextExpiry = Date.now() + maxAgeMs;
@@ -1545,7 +1535,7 @@ class TenantRepoSyncService extends Base {
         globalCadenceMs = AiConfig.data.orchestrator.intervals.tenantRepoSyncMs
     } = {}) {
         const
-            key       = createTenantRepoAccessKey(repo),
+            key       = tenantRepoKey(repo),
             previous  = this.accessReadinessCache.get(key) || {},
             checkedAt = new Date().toISOString(),
             maxAgeMs  = getAccessReadinessMaxAgeMs(repo, globalCadenceMs),
@@ -2209,7 +2199,7 @@ class TenantRepoSyncService extends Base {
         // An episode gets one bypass: a consumed generation whose outcome repeated proves the canary
         // passes while the batch does not, so from then on only the ordinary backoff retries the repo.
         const
-            configuredRepoLabels    = new Set(repos.map(createTenantRepoAccessKey)),
+            configuredRepoLabels    = new Set(repos.map(tenantRepoKey)),
             awaitingRecoveryEntries = onlyRepoSlugs
                 ? []
                 : Object.entries(persistedRevisions)
@@ -2438,7 +2428,7 @@ class TenantRepoSyncService extends Base {
         if (seedBootstrap && !onlyRepoSlugs) {
             const sweepStartedMs = Date.now();
             for (const repo of repos) {
-                const repoLabel = createTenantRepoAccessKey(repo);
+                const repoLabel = tenantRepoKey(repo);
                 if (!persistedRevisions[repoLabel]) {
                     const baseCadenceMs = (Number.isFinite(repo.cadenceMs) && repo.cadenceMs > 0)
                         ? repo.cadenceMs
@@ -2473,7 +2463,7 @@ class TenantRepoSyncService extends Base {
             const dueLegacyRepos      = repos
                 .map(repo => {
                     const
-                        repoLabel  = createTenantRepoAccessKey(repo),
+                        repoLabel  = tenantRepoKey(repo),
                         priorState = persistedRevisions[repoLabel] || null,
                         dueState   = isRepoDue({
                             repo,
@@ -2510,7 +2500,7 @@ class TenantRepoSyncService extends Base {
 
         const syncRepo = async (repo) => {
             const
-                repoLabel            = createTenantRepoAccessKey(repo),
+                repoLabel            = tenantRepoKey(repo),
                 priorState           = persistedRevisions[repoLabel] || null,
                 checkpointStatus     = classifyTenantRepoCheckpoint(priorState),
                 revalidationRequired = requiresTenantRepoCheckpointRevalidation(
@@ -3542,10 +3532,10 @@ class TenantRepoSyncService extends Base {
         // prioritized migration work.
         const
             admittedRevalidationRepos = repos.filter(repo =>
-                revalidationAdmissionLabels.has(createTenantRepoAccessKey(repo))
+                revalidationAdmissionLabels.has(tenantRepoKey(repo))
             ),
             remainingRepos = repos.filter(repo =>
-                !revalidationAdmissionLabels.has(createTenantRepoAccessKey(repo))
+                !revalidationAdmissionLabels.has(tenantRepoKey(repo))
             );
 
         await Promise.all(admittedRevalidationRepos.map(syncRepo));
@@ -4116,7 +4106,7 @@ class TenantRepoSyncService extends Base {
 
         for (const repo of targetRepos) {
             // The sweep's own key: under the bare slug the manifest holds nothing a sweep wrote.
-            const key                  = createTenantRepoAccessKey(repo),
+            const key                  = tenantRepoKey(repo),
                   {repoSlug, tenantId} = repo,
                   state                = revisions[key],
                   streak               = state?.consecutiveFailures ?? 0;
