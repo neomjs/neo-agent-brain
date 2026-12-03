@@ -134,13 +134,13 @@ const repairBody = `# PR Review Follow-Up — exceptional verdicts only
 * **Source-coordinate falsifiers:** ai/services/github-workflow/PullRequestService.mjs:1
 * **What survives:** the source qualification and prior accepted changes.
 ### 📊 Metrics Delta
-* **[ARCH_ALIGNMENT]**: unchanged
-* **[CONTENT_COMPLETENESS]**: unchanged
-* **[EXECUTION_QUALITY]**: unchanged
-* **[PRODUCTIVITY]**: unchanged
-* **[IMPACT]**: unchanged
-* **[COMPLEXITY]**: unchanged
-* **[EFFORT_PROFILE]**: unchanged
+* **[ARCH_ALIGNMENT]**: 80 - unchanged from the prior review
+* **[CONTENT_COMPLETENESS]**: 80 - unchanged from the prior review
+* **[EXECUTION_QUALITY]**: 80 - unchanged from the prior review
+* **[PRODUCTIVITY]**: 75 - unchanged from the prior review
+* **[IMPACT]**: 60 - unchanged from the prior review
+* **[COMPLEXITY]**: 40 - unchanged from the prior review
+* **[EFFORT_PROFILE]**: Quick Win - unchanged from the prior review
 ### 📋 Required Actions
 - [ ] repair the newly introduced family charging defect`;
 
