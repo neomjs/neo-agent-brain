@@ -355,12 +355,9 @@ test.describe('antigravityUpdate', () => {
                     buildVersion: '2.30.0'
                 })
             },
-            materializeGeneration: ({root: r, family, sourceBundle, source}) =>
+            materializeGeneration: options =>
                 materializeHarnessGeneration({
-                    root : r,
-                    family,
-                    sourceBundle,
-                    source,
+                    ...options,
                     seams: {
                         copyBundle    : (src, target) => fs.cpSync(src, target, {recursive: true}),
                         readBundleInfo: () => ({
@@ -417,7 +414,7 @@ test.describe('antigravityUpdate', () => {
                 },
             extractArchive       : () => { extractCalled = true },
             materializeGeneration: async () => { materializeCalled = true }
-        })).rejects.toMatchObject({code: 'sha512-mismatch'});
+        })).rejects.toMatchObject({code: 'digest-mismatch'});
 
         expect(extractCalled).toBe(false);
         expect(materializeCalled).toBe(false);
@@ -504,5 +501,74 @@ test.describe('antigravityUpdate', () => {
         expect(compareDottedVersions('2.30.0', '2.29.1')).toBe(1);
         expect(compareDottedVersions('2.29.1', '2.29.1')).toBe(0);
         expect(compareDottedVersions('2.28.9', '2.29.1')).toBe(-1)
+    });
+
+    test('binds manifest version to bundle shortVersion through real admission: matching is admitted, mismatching is refused and selection stays', async () => {
+        const acquireOverSeed = async ({seeded, advertised, actual}) => {
+            const
+                storeRoot = path.join(root, `version-bind-${advertised}-${actual}`),
+                installed = makeAntigravityBundle(path.join(storeRoot, 'installed'), {shortVersion: seeded, buildVersion: seeded}),
+                bytes     = Buffer.from(`antigravity-${actual}-zip`),
+                sha512    = createHash('sha512').update(bytes).digest('base64'),
+                yaml      = buildManifestYaml({version: advertised, sha512, size: bytes.length}),
+                admission = options => materializeHarnessGeneration({
+                    ...options,
+                    seams: {
+                        copyBundle    : (src, target) => fs.cpSync(src, target, {recursive: true}),
+                        readBundleInfo: bundle => {
+                            const plist = path.join(bundle, 'Contents', 'Info.plist');
+                            return {
+                                bundleId    : readFakePlistKey(plist, 'CFBundleIdentifier'),
+                                shortVersion: readFakePlistKey(plist, 'CFBundleShortVersionString'),
+                                buildVersion: readFakePlistKey(plist, 'CFBundleVersion'),
+                                executable  : 'Antigravity'
+                            }
+                        },
+                        inspectSignature: bundle => ({
+                            verified: true,
+                            teamId  : 'EQHXZ8M8AV',
+                            cdhash  : createHash('sha256').update(readFakePlistKey(path.join(bundle, 'Contents', 'Info.plist'), 'CFBundleShortVersionString')).digest('hex')
+                        }),
+                        assessGatekeeper: () => true,
+                        probe           : async () => ({available: true, reason: null})
+                    }
+                });
+
+            await admission({root: storeRoot, family: 'antigravity', sourceBundle: installed});
+
+            let   downloads = 0;
+            const fetchImpl = async url => {
+                if (url === MANIFEST_URL) return {ok: true, status: 200, text: async () => yaml};
+                if (url === ARCHIVE_URL) {
+                    downloads++;
+                    return new Response(bytes, {status: 200})
+                }
+                throw new Error(`unexpected URL ${url}`)
+            };
+
+            const runAcquire = () => acquireAntigravityUpdate({
+                root                 : storeRoot,
+                appBundle            : installed,
+                fetchImpl,
+                architecture         : 'arm64',
+                readPlistKey         : readFakePlistKey,
+                extractArchive       : (_archivePath, destinationDir) => makeAntigravityBundle(destinationDir, {shortVersion: actual, buildVersion: actual}),
+                materializeGeneration: admission
+            });
+
+            return {first: await runAcquire(), second: await runAcquire(), storeRoot, getDownloads: () => downloads}
+        };
+
+        const mismatch = await acquireOverSeed({seeded: '2.29.1', advertised: '2.30.0', actual: '2.28.0'});
+        expect(mismatch.first).toMatchObject({status: 'rejected', reason: 'bundle-version-mismatch'});
+        expect(selectHarnessGeneration({root: mismatch.storeRoot, family: 'antigravity'}).shortVersion).toBe('2.29.1');
+        expect(mismatch.second).toMatchObject({status: 'already-rejected', reason: 'bundle-version-mismatch'});
+        expect(mismatch.getDownloads()).toBe(1);
+
+        const match = await acquireOverSeed({seeded: '2.29.1', advertised: '2.30.0', actual: '2.30.0'});
+        expect(match.first).toMatchObject({status: 'admitted', generation: {admitted: true}});
+        expect(selectHarnessGeneration({root: match.storeRoot, family: 'antigravity'}).shortVersion).toBe('2.30.0');
+        expect(match.second).toMatchObject({status: 'up-to-date'});
+        expect(match.getDownloads()).toBe(1)
     });
 });

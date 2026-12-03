@@ -1,13 +1,16 @@
-import {spawnSync}                                       from 'node:child_process';
-import {createHash, createPublicKey, randomUUID, verify} from 'node:crypto';
-import nodeFs                                            from 'node:fs';
-import {createRequire}                                   from 'node:module';
-import path                                              from 'node:path';
-import {Readable, Transform}                             from 'node:stream';
-import {pipeline}                                        from 'node:stream/promises';
-import {fileURLToPath}                                   from 'node:url';
+import {spawnSync}               from 'node:child_process';
+import {createPublicKey, verify} from 'node:crypto';
+import nodeFs                    from 'node:fs';
+import {createRequire}           from 'node:module';
+import path                      from 'node:path';
 import {
-    materializeHarnessGeneration,
+    acquireHarnessArchive,
+    compareDottedVersions,
+    getRejectedHarnessReason,
+    harnessAdmitterId,
+    serializeHarnessAcquisition
+} from './acquireHarnessArchive.mjs';
+import {
     readHarnessGenerationLedger,
     selectHarnessGeneration
 } from './harnessGeneration.mjs';
@@ -16,52 +19,26 @@ import {
  * @module ai/services/fleet/codexDesktopUpdate
  * @summary Acquires Codex Desktop (`ChatGPT.app`) releases from OpenAI's Sparkle appcast,
  * verifies the downloaded archive's Ed25519 signature against the bundle's `SUPublicEDKey`
- * before extraction, and hands the extracted `ChatGPT.app` bundle to
- * {@link materializeHarnessGeneration} for immutable generation admission.
+ * before extraction through {@link acquireHarnessArchive}, and admits the extracted `.app`
+ * into the Fleet harness generation store.
  */
 
 // Electron virtualizes app.asar as a directory; reading ASAR headers requires physical bytes.
 const bundleFs = process.versions.electron ? createRequire(import.meta.url)('original-fs') : nodeFs;
 
 const
-    ACQUIRE_PREFIX      = '.acquire-',
     CODEX_BUNDLE_ID     = 'com.openai.codex',
     CODEX_FAMILY        = 'codex-desktop',
-    CODEX_APP_NAME      = 'ChatGPT.app',
     ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex'),
     PLIST_BUDDY         = '/usr/libexec/PlistBuddy',
     SW_VERS             = '/usr/bin/sw_vers',
-    MODULE_DIR          = path.dirname(fileURLToPath(import.meta.url)),
-    acquireChains       = new Map(),
-    inProcessRejections = new Map();
+    ADMITTER_FILES      = ['harnessGeneration.mjs', 'manageCodexDesktopRuntime.mjs', 'acquireHarnessArchive.mjs', 'codexDesktopUpdate.mjs'];
 
-let cachedHostSystemVersion,
-    cachedDefaultAdmitterId;
+let cachedHostSystemVersion;
 
 /** @summary Creates a named refusal Error with a stable `code` property. */
 function refusal(code, detail = '') {
     return Object.assign(new Error(`codexDesktopUpdate: ${code}${detail ? ` — ${detail}` : ''}`), {code});
-}
-
-/**
- * @summary Computes the SHA-256 fingerprint of the active Codex admission & probe modules so an
- * in-process `already-rejected` guard automatically expires whenever the admitting code changes.
- * @returns {String}
- */
-function defaultAdmitterId() {
-    if (cachedDefaultAdmitterId) return cachedDefaultAdmitterId;
-
-    const hash = createHash('sha256');
-    for (const file of ['harnessGeneration.mjs', 'manageCodexDesktopRuntime.mjs', 'codexDesktopUpdate.mjs']) {
-        try {
-            hash.update(bundleFs.readFileSync(path.join(MODULE_DIR, file)));
-        } catch {
-            hash.update(file);
-        }
-    }
-
-    cachedDefaultAdmitterId = hash.digest('hex');
-    return cachedDefaultAdmitterId;
 }
 
 /**
@@ -254,26 +231,6 @@ function extractXmlAttribute(attributes, attrName) {
     return match ? match[2].trim() : null;
 }
 
-/**
- * @summary Compares two dotted numeric version strings (`14.2.1` vs `13.0`).
- * @param {String} left
- * @param {String} right
- * @returns {Number} `1` if `left > right`, `-1` if `left < right`, `0` if equal.
- */
-function compareDottedVersions(left, right) {
-    const
-        a = String(left ?? '').split(/[^0-9]+/).filter(Boolean).map(Number),
-        b = String(right ?? '').split(/[^0-9]+/).filter(Boolean).map(Number),
-        n = Math.max(a.length, b.length);
-
-    for (let i = 0; i < n; i++) {
-        const av = a[i] ?? 0, bv = b[i] ?? 0;
-        if (av !== bv) return av > bv ? 1 : -1;
-    }
-
-    return 0;
-}
-
 /** @summary Compares two `buildVersion` strings newest-first (numeric when digits-only, else dotted numeric). */
 function compareBuildVersionsDesc(left, right) {
     if (/^\d+$/.test(left) && /^\d+$/.test(right)) {
@@ -454,51 +411,16 @@ async function defaultFetchAppcast(feedUrl) {
     return response.text();
 }
 
-/** @summary Default streaming HTTPS archive downloader with bounded byte-length guard. */
-async function defaultDownloadArchive({url, destination, expectedLength, fsImpl = bundleFs}) {
-    const response = await fetch(url);
-    if (!response.ok || !response.body) {
-        throw refusal('archive-download-failed', `HTTP ${response.status}`);
-    }
-
-    let   bytes   = 0;
-    const limiter = new Transform({
-        transform(chunk, _encoding, callback) {
-            bytes += chunk.length;
-            if (Number.isSafeInteger(expectedLength) && expectedLength > 0 && bytes > expectedLength) {
-                callback(refusal('archive-length-mismatch', 'response-exceeds-expected-length'));
-                return;
-            }
-            callback(null, chunk);
-        }
-    });
-
-    const writer = fsImpl.createWriteStream(destination, {mode: 0o600});
-    await pipeline(Readable.fromWeb(response.body), limiter, writer);
-}
-
-/** @summary Default macOS `.zip` extractor using `/usr/bin/ditto -x -k`. */
-function defaultExtractArchive({archivePath, extractDir}) {
-    const res = spawnSync('/usr/bin/ditto', ['-x', '-k', archivePath, extractDir], {
-        encoding : 'utf8',
-        maxBuffer: 1024 * 1024,
-        timeout  : 10 * 60 * 1000
-    });
-    if (res.status !== 0) {
-        throw refusal('archive-extract-failed', (res.stderr ?? '').trim());
-    }
-}
-
 /**
  * @summary Checks the Codex Desktop Sparkle appcast for a newer release, verifies its Ed25519
- * signature against `SUPublicEDKey` before extraction, and admits the extracted `ChatGPT.app`
- * into the Fleet harness generation store via {@link materializeHarnessGeneration}.
+ * signature against `SUPublicEDKey` before extraction via {@link acquireHarnessArchive}, and
+ * admits the extracted `ChatGPT.app` into the Fleet harness generation store.
  * @param {Object} options
  * @param {String} options.root Absolute store root for harness generations.
  * @param {String} [options.appBundle='/Applications/ChatGPT.app'] Fallback Codex `.app` bundle when no generation is selected yet.
  * @param {Boolean} [options.checkOnly=false] When `true`, parses the appcast and reports availability without downloading.
  * @param {Boolean} [options.retryRejected=false] When `false`, skips re-downloading a build already rejected by the current admitter identity in this process.
- * @param {Object} [options.seams] Injectable test seams (`fsImpl`, `readConfig`, `fetchAppcast`, `downloadArchive`, `extractArchive`, `materialize`, `select`, `readLedger`, `admitterId`, `hostSystemVersion`).
+ * @param {Object} [options.seams] Injectable test seams (`fsImpl`, `readConfig`, `fetchAppcast`, `fetchImpl`, `extractArchive`, `materialize`, `select`, `readLedger`, `admitterId`, `hostSystemVersion`).
  * @returns {Promise<{status: String, admitted: Boolean, candidate: Object, selected: Object|null, generation: Object|null, reason: String|null}>}
  */
 export function acquireCodexDesktopUpdate(options = {}) {
@@ -507,13 +429,7 @@ export function acquireCodexDesktopUpdate(options = {}) {
         return Promise.reject(refusal('root-must-be-absolute', String(root)));
     }
 
-    const
-        familyDir = path.join(root, CODEX_FAMILY),
-        key       = `${familyDir}\0`,
-        next      = (acquireChains.get(key) ?? Promise.resolve()).then(() => runAcquireCodexDesktopUpdate(options));
-
-    acquireChains.set(key, next.catch(() => {}));
-    return next;
+    return serializeHarnessAcquisition({root, family: CODEX_FAMILY}, () => runAcquireCodexDesktopUpdate(options));
 }
 
 /** @summary One serialized acquisition run for `codex-desktop`; see {@link acquireCodexDesktopUpdate}. */
@@ -528,14 +444,10 @@ async function runAcquireCodexDesktopUpdate({
         fsImpl            = seams.fsImpl ?? bundleFs,
         readConfig        = seams.readConfig ?? (bundle => readCodexSparkleConfig({appBundle: bundle, fsImpl})),
         fetchAppcast      = seams.fetchAppcast ?? defaultFetchAppcast,
-        downloadArchive   = seams.downloadArchive ?? (args => defaultDownloadArchive({...args, fsImpl})),
-        extractArchive    = seams.extractArchive ?? defaultExtractArchive,
-        materialize       = seams.materialize ?? materializeHarnessGeneration,
         select            = seams.select ?? selectHarnessGeneration,
         readLedger        = seams.readLedger ?? readHarnessGenerationLedger,
-        admitterId        = seams.admitterId ?? defaultAdmitterId(),
-        hostSystemVersion = seams.hostSystemVersion !== undefined ? seams.hostSystemVersion : defaultHostSystemVersion(),
-        familyDir         = path.join(root, CODEX_FAMILY);
+        admitterId        = seams.admitterId ?? harnessAdmitterId(ADMITTER_FILES),
+        hostSystemVersion = seams.hostSystemVersion !== undefined ? seams.hostSystemVersion : defaultHostSystemVersion();
 
     const
         selected        = select({root, family: CODEX_FAMILY}),
@@ -561,11 +473,13 @@ async function runAcquireCodexDesktopUpdate({
         };
     }
 
-    const rejectionKey = `${path.resolve(root)}\0${candidate.shortVersion}\0${candidate.buildVersion}\0${admitterId}`;
+    const
+        CODEX_LEGACY_STAGING_PREFIX = '.acquire-',
+        rejectionId                 = `${candidate.shortVersion}\0${candidate.buildVersion}`;
 
     if (!retryRejected) {
-        const inProcessReason = inProcessRejections.get(rejectionKey);
-        const ledgerMatch     = [...ledger.rejected]
+        const inProcessReason = getRejectedHarnessReason({root, family: CODEX_FAMILY, rejectionId, admitterId});
+        const ledgerMatch     = [...(ledger.rejected ?? [])]
             .reverse()
             .find(entry =>
                 entry.shortVersion === candidate.shortVersion &&
@@ -597,113 +511,62 @@ async function runAcquireCodexDesktopUpdate({
         };
     }
 
-    fsImpl.mkdirSync(familyDir, {recursive: true, mode: 0o700});
-
-    for (const entry of fsImpl.readdirSync(familyDir)) {
-        if (entry.startsWith(ACQUIRE_PREFIX)) {
-            fsImpl.rmSync(path.join(familyDir, entry), {recursive: true, force: true});
-        }
-    }
-
-    const
-        stagingDir  = path.join(familyDir, ACQUIRE_PREFIX + randomUUID()),
-        archivePath = path.join(stagingDir, 'codex-update.zip'),
-        extractDir  = path.join(stagingDir, 'extracted');
-
-    fsImpl.mkdirSync(extractDir, {recursive: true, mode: 0o700});
+    let outcome;
 
     try {
-        try {
-            await downloadArchive({
-                url           : candidate.archiveUrl,
-                destination   : archivePath,
-                expectedLength: candidate.length
-            });
-        } catch {
-            return {
-                status    : 'rejected',
-                admitted  : false,
-                candidate,
-                selected,
-                generation: null,
-                reason    : 'archive-download-failed'
-            };
-        }
-
-        const signatureCheck = verifySparkleEdSignature({
-            archivePath,
-            edSignature: candidate.edSignature,
-            publicKey  : config.publicKey,
-            length     : candidate.length,
-            fsImpl
-        });
-
-        if (!signatureCheck.verified) {
-            return {
-                status    : 'rejected',
-                admitted  : false,
-                candidate,
-                selected,
-                generation: null,
-                reason    : signatureCheck.reason
-            };
-        }
-
-        try {
-            await extractArchive({archivePath, extractDir});
-        } catch {
-            return {
-                status    : 'rejected',
-                admitted  : false,
-                candidate,
-                selected,
-                generation: null,
-                reason    : 'archive-extract-failed'
-            };
-        }
-
-        const extractedBundle = path.join(extractDir, CODEX_APP_NAME);
-
-        let hasExtractedBundle = false;
-        try {
-            hasExtractedBundle = fsImpl.statSync(extractedBundle).isDirectory();
-        } catch {
-            hasExtractedBundle = false;
-        }
-
-        if (!hasExtractedBundle) {
-            return {
-                status    : 'rejected',
-                admitted  : false,
-                candidate,
-                selected,
-                generation: null,
-                reason    : 'extracted-bundle-missing'
-            };
-        }
-
-        const generation = await materialize({
+        outcome = await acquireHarnessArchive({
             root,
-            family      : CODEX_FAMILY,
-            sourceBundle: extractedBundle,
-            source      : candidate.archiveUrl
+            family               : CODEX_FAMILY,
+            version              : candidate.shortVersion,
+            rejectionId,
+            archiveUrl           : candidate.archiveUrl,
+            expectedSize         : candidate.length,
+            admitterId,
+            retryRejected,
+            legacyStagingPrefixes: [CODEX_LEGACY_STAGING_PREFIX],
+            fsImpl,
+            ...(seams.fetchImpl      && {fetchImpl            : seams.fetchImpl}),
+            ...(seams.extractArchive && {extractArchive       : seams.extractArchive}),
+            ...(seams.materialize    && {materializeGeneration: seams.materialize}),
+            verifyArchive: ({archivePath}) => {
+                const check = verifySparkleEdSignature({
+                    archivePath,
+                    edSignature: candidate.edSignature,
+                    publicKey  : config.publicKey,
+                    length     : candidate.length,
+                    fsImpl
+                });
+                if (!check.verified) throw refusal(check.reason)
+            }
         });
-
-        if (!generation.admitted) {
-            inProcessRejections.set(rejectionKey, generation.reason ?? 'rejected');
-        } else {
-            inProcessRejections.delete(rejectionKey);
-        }
-
+    } catch (error) {
         return {
-            status  : generation.admitted ? 'admitted' : 'rejected',
-            admitted: generation.admitted,
+            status    : 'rejected',
+            admitted  : false,
             candidate,
-            selected: select({root, family: CODEX_FAMILY}),
-            generation,
-            reason  : generation.reason
+            selected,
+            generation: null,
+            reason    : error?.code ?? 'archive-acquire-failed'
         };
-    } finally {
-        fsImpl.rmSync(stagingDir, {recursive: true, force: true});
     }
+
+    if (outcome.status === 'already-rejected') {
+        return {
+            status    : 'already-rejected',
+            admitted  : false,
+            candidate,
+            selected,
+            generation: null,
+            reason    : outcome.reason
+        };
+    }
+
+    return {
+        status    : outcome.status,
+        admitted  : Boolean(outcome.generation?.admitted),
+        candidate,
+        selected  : select({root, family: CODEX_FAMILY}),
+        generation: outcome.generation,
+        reason    : outcome.reason
+    };
 }

@@ -301,7 +301,7 @@ test.describe('codexDesktopUpdate', () => {
             checkOnly: true,
             seams    : {
                 ...baseSeams,
-                downloadArchive: async () => { downloaded++; }
+                fetchImpl: async () => { downloaded++; return new Response(archivePayload, {status: 200}); }
             }
         });
         expect(checkResult.status).toBe('update-available');
@@ -314,10 +314,8 @@ test.describe('codexDesktopUpdate', () => {
             root,
             seams: {
                 ...baseSeams,
-                downloadArchive: async ({destination}) => {
-                    fs.writeFileSync(destination, Buffer.from('corrupted-zip-payload-same-len!'));
-                },
-                extractArchive : async () => { extracted++; }
+                fetchImpl     : async () => new Response(Buffer.from('corrupted-zip-payload-same-len!'), {status: 200}),
+                extractArchive: async () => { extracted++; }
             }
         });
         expect(tamperedResult).toMatchObject({
@@ -332,16 +330,14 @@ test.describe('codexDesktopUpdate', () => {
             root,
             seams: {
                 ...baseSeams,
-                downloadArchive: async ({destination}) => {
-                    fs.writeFileSync(destination, archivePayload);
-                },
-                extractArchive : async ({extractDir}) => {
+                fetchImpl     : async () => new Response(archivePayload, {status: 200}),
+                extractArchive: async (_archivePath, extractDir) => {
                     extracted++;
                     const extractedMain = path.join(extractDir, 'ChatGPT.app', 'Contents', 'MacOS', 'ChatGPT');
                     fs.mkdirSync(path.dirname(extractedMain), {recursive: true});
                     fs.writeFileSync(extractedMain, '#!/bin/sh\n', {mode: 0o755});
                 },
-                materialize    : options => materializeHarnessGeneration({
+                materialize   : options => materializeHarnessGeneration({
                     ...options,
                     seams: makeMaterializeSeams({shortVersion: '26.1110.10000', buildVersion: '26000', cdhash: 'b'.repeat(64)})
                 })
@@ -355,7 +351,7 @@ test.describe('codexDesktopUpdate', () => {
             shortVersion: '26.1110.10000',
             buildVersion: '26000'
         });
-        expect(fs.readdirSync(path.join(root, 'codex-desktop')).filter(entry => entry.startsWith('.acquire-'))).toEqual([]);
+        expect(fs.readdirSync(path.join(root, 'codex-desktop')).filter(entry => entry.startsWith('.update-staging-'))).toEqual([]);
 
         // 4. Subsequent check for the same build short-circuits with up-to-date and zero downloads.
         downloaded = 0;
@@ -363,7 +359,7 @@ test.describe('codexDesktopUpdate', () => {
             root,
             seams: {
                 ...baseSeams,
-                downloadArchive: async () => { downloaded++; }
+                fetchImpl: async () => { downloaded++; return new Response(archivePayload, {status: 200}); }
             }
         });
         expect(upToDateResult.status).toBe('up-to-date');
@@ -382,15 +378,15 @@ test.describe('codexDesktopUpdate', () => {
             root,
             seams: {
                 ...baseSeams,
-                admitterId     : 'probe-pre-1533',
-                fetchAppcast   : async () => brokenXml,
-                downloadArchive: async ({destination}) => fs.writeFileSync(destination, archivePayload),
-                extractArchive : async ({extractDir}) => {
+                admitterId    : 'probe-pre-1533',
+                fetchAppcast  : async () => brokenXml,
+                fetchImpl     : async () => new Response(archivePayload, {status: 200}),
+                extractArchive: async (_archivePath, extractDir) => {
                     const extractedMain = path.join(extractDir, 'ChatGPT.app', 'Contents', 'MacOS', 'ChatGPT');
                     fs.mkdirSync(path.dirname(extractedMain), {recursive: true});
                     fs.writeFileSync(extractedMain, '#!/bin/sh\n', {mode: 0o755});
                 },
-                materialize    : options => materializeHarnessGeneration({
+                materialize   : options => materializeHarnessGeneration({
                     ...options,
                     seams: makeMaterializeSeams({
                         shortVersion: '26.1120.1',
@@ -413,9 +409,9 @@ test.describe('codexDesktopUpdate', () => {
             root,
             seams: {
                 ...baseSeams,
-                admitterId     : 'probe-pre-1533',
-                fetchAppcast   : async () => brokenXml,
-                downloadArchive: async () => { downloaded++; }
+                admitterId  : 'probe-pre-1533',
+                fetchAppcast: async () => brokenXml,
+                fetchImpl   : async () => { downloaded++; return new Response(archivePayload, {status: 200}); }
             }
         });
         expect(skippedSameAdmitter).toMatchObject({
@@ -425,24 +421,24 @@ test.describe('codexDesktopUpdate', () => {
         });
         expect(downloaded).toBe(0);
 
-        // Once the admitting code changes (probe-post-1533), the prior rejection in ledger.rejected
-        // does not block retrying and admitting build 27000.
+        // Once the admitting code changes (probe-post-1533), the prior rejection does not block
+        // retrying and admitting build 27000.
         const recoveredAfterFix = await acquireCodexDesktopUpdate({
             root,
             seams: {
                 ...baseSeams,
-                admitterId     : 'probe-post-1533',
-                fetchAppcast   : async () => brokenXml,
-                downloadArchive: async ({destination}) => {
+                admitterId  : 'probe-post-1533',
+                fetchAppcast: async () => brokenXml,
+                fetchImpl   : async () => {
                     downloaded++;
-                    fs.writeFileSync(destination, archivePayload);
+                    return new Response(archivePayload, {status: 200});
                 },
-                extractArchive : async ({extractDir}) => {
+                extractArchive: async (_archivePath, extractDir) => {
                     const extractedMain = path.join(extractDir, 'ChatGPT.app', 'Contents', 'MacOS', 'ChatGPT');
                     fs.mkdirSync(path.dirname(extractedMain), {recursive: true});
                     fs.writeFileSync(extractedMain, '#!/bin/sh\n', {mode: 0o755});
                 },
-                materialize    : options => materializeHarnessGeneration({
+                materialize   : options => materializeHarnessGeneration({
                     ...options,
                     seams: makeMaterializeSeams({
                         shortVersion: '26.1120.1',
@@ -459,5 +455,230 @@ test.describe('codexDesktopUpdate', () => {
             admitted: true
         });
         expect(downloaded).toBe(1);
+    });
+
+    test('binds appcast shortVersion to bundle shortVersion through real admission: matching is admitted, mismatching is refused and selection stays', async () => {
+        const keys = makeEd25519Keys();
+
+        const acquireOverSeed = async ({seeded, advertised, actual, cdhash}) => {
+            const
+                storeRoot     = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-version-bind-')),
+                initialBundle = makeCodexBundle(roots, {publicKey: keys.publicKeyBase64, shortVersion: seeded, buildVersion: '25894'}),
+                payload       = Buffer.from(`codex-${actual}-zip-payload`),
+                appcastXml    = makeAppcastXml({
+                    shortVersion: advertised,
+                    buildVersion: '26000',
+                    length      : payload.length,
+                    edSignature : keys.signBytes(payload)
+                });
+
+            roots.push(storeRoot);
+
+            await materializeHarnessGeneration({
+                root        : storeRoot,
+                family      : 'codex-desktop',
+                sourceBundle: initialBundle,
+                seams       : makeMaterializeSeams({shortVersion: seeded, buildVersion: '25894', cdhash: 'a'.repeat(64)})
+            });
+
+            let   downloads  = 0;
+            const runAcquire = () => acquireCodexDesktopUpdate({
+                root : storeRoot,
+                seams: {
+                    readConfig    : () => ({
+                        bundleId    : CODEX_BUNDLE_ID,
+                        shortVersion: seeded,
+                        buildVersion: '25894',
+                        feedUrl     : FEED_URL,
+                        publicKey   : keys.publicKeyBase64
+                    }),
+                    fetchAppcast: async () => appcastXml,
+                    fetchImpl   : async () => {
+                        downloads++;
+                        return new Response(payload, {status: 200});
+                    },
+                    extractArchive: async (_archivePath, extractDir) => {
+                        const extractedMain = path.join(extractDir, 'ChatGPT.app', 'Contents', 'MacOS', 'ChatGPT');
+                        fs.mkdirSync(path.dirname(extractedMain), {recursive: true});
+                        fs.writeFileSync(extractedMain, '#!/bin/sh\n', {mode: 0o755});
+                    },
+                    materialize   : options => materializeHarnessGeneration({
+                        ...options,
+                        seams: makeMaterializeSeams({shortVersion: actual, buildVersion: '26000', cdhash})
+                    })
+                }
+            });
+
+            return {first: await runAcquire(), second: await runAcquire(), storeRoot, getDownloads: () => downloads};
+        };
+
+        const mismatch = await acquireOverSeed({seeded: '26.1103.60933', advertised: '26.1110.10000', actual: '26.1100.1', cdhash: 'd'.repeat(64)});
+        expect(mismatch.first).toMatchObject({status: 'rejected', admitted: false, reason: 'bundle-version-mismatch'});
+        expect(selectHarnessGeneration({root: mismatch.storeRoot, family: 'codex-desktop'}).shortVersion).toBe('26.1103.60933');
+        expect(mismatch.second).toMatchObject({status: 'already-rejected', admitted: false, reason: 'bundle-version-mismatch'});
+        expect(mismatch.getDownloads()).toBe(1);
+
+        const match = await acquireOverSeed({seeded: '26.1103.60933', advertised: '26.1110.10000', actual: '26.1110.10000', cdhash: 'e'.repeat(64)});
+        expect(match.first).toMatchObject({status: 'admitted', admitted: true});
+        expect(selectHarnessGeneration({root: match.storeRoot, family: 'codex-desktop'}).shortVersion).toBe('26.1110.10000');
+        expect(match.second).toMatchObject({status: 'up-to-date', admitted: false});
+        expect(match.getDownloads()).toBe(1);
+    });
+
+    test('scopes rejection memo to exact feed build (including checkOnly) while keeping expectedShortVersion bound to shortVersion', async () => {
+        const
+            keys          = makeEd25519Keys(),
+            initialBundle = makeCodexBundle(roots, {publicKey: keys.publicKeyBase64, shortVersion: '26.1103.60933', buildVersion: '25894'}),
+            payload       = Buffer.from('codex-26.1110.10000-same-short-build-payload'),
+            signature     = keys.signBytes(payload),
+            xml26000      = makeAppcastXml({shortVersion: '26.1110.10000', buildVersion: '26000', length: payload.length, edSignature: signature}),
+            xml26001      = makeAppcastXml({shortVersion: '26.1110.10000', buildVersion: '26001', length: payload.length, edSignature: signature}),
+            readConfig    = () => ({
+                bundleId    : CODEX_BUNDLE_ID,
+                shortVersion: '26.1103.60933',
+                buildVersion: '25894',
+                feedUrl     : FEED_URL,
+                publicKey   : keys.publicKeyBase64
+            }),
+            extractApp    = async (_archivePath, extractDir) => {
+                const extractedMain = path.join(extractDir, 'ChatGPT.app', 'Contents', 'MacOS', 'ChatGPT');
+                fs.mkdirSync(path.dirname(extractedMain), {recursive: true});
+                fs.writeFileSync(extractedMain, '#!/bin/sh\n', {mode: 0o755});
+            };
+
+        await materializeHarnessGeneration({
+            root,
+            family      : 'codex-desktop',
+            sourceBundle: initialBundle,
+            seams       : makeMaterializeSeams({shortVersion: '26.1103.60933', buildVersion: '25894', cdhash: 'a'.repeat(64)})
+        });
+
+        // Reject build 26000 under admitter-build-test.
+        const rejected26000 = await acquireCodexDesktopUpdate({
+            root,
+            seams: {
+                readConfig,
+                admitterId    : 'admitter-build-test',
+                fetchAppcast  : async () => xml26000,
+                fetchImpl     : async () => new Response(payload, {status: 200}),
+                extractArchive: extractApp,
+                materialize   : options => materializeHarnessGeneration({
+                    ...options,
+                    seams: makeMaterializeSeams({
+                        shortVersion: '26.1110.10000',
+                        buildVersion: '26000',
+                        cdhash      : 'b'.repeat(64),
+                        available   : false,
+                        reason      : 'probe-failed-26000'
+                    })
+                })
+            }
+        });
+        expect(rejected26000).toMatchObject({status: 'rejected', admitted: false, reason: 'probe-refused:probe-failed-26000'});
+
+        // checkOnly on rejected build 26000 reports already-rejected without fetching.
+        let   downloads     = 0;
+        const checkRejected = await acquireCodexDesktopUpdate({
+            root,
+            checkOnly: true,
+            seams    : {
+                readConfig,
+                admitterId  : 'admitter-build-test',
+                fetchAppcast: async () => xml26000,
+                fetchImpl   : async () => { downloads++; return new Response(payload, {status: 200}); }
+            }
+        });
+        expect(checkRejected).toMatchObject({status: 'already-rejected', admitted: false, reason: 'probe-refused:probe-failed-26000'});
+        expect(downloads).toBe(0);
+
+        // A new build (26001) sharing the same shortVersion still verifies and admits under the same admitter,
+        // with expectedShortVersion bound to candidate.shortVersion (not buildVersion).
+        const observedExpectedShortVersions = [];
+        const admitted26001                 = await acquireCodexDesktopUpdate({
+            root,
+            seams: {
+                readConfig,
+                admitterId    : 'admitter-build-test',
+                fetchAppcast  : async () => xml26001,
+                fetchImpl     : async () => { downloads++; return new Response(payload, {status: 200}); },
+                extractArchive: extractApp,
+                materialize   : options => {
+                    observedExpectedShortVersions.push(options.expectedShortVersion);
+                    return materializeHarnessGeneration({
+                        ...options,
+                        seams: makeMaterializeSeams({
+                            shortVersion: '26.1110.10000',
+                            buildVersion: '26001',
+                            cdhash      : 'c'.repeat(64),
+                            available   : true,
+                            reason      : null
+                        })
+                    });
+                }
+            }
+        });
+        expect(admitted26001).toMatchObject({status: 'admitted', admitted: true});
+        expect(downloads).toBe(1);
+        expect(observedExpectedShortVersions).toEqual(['26.1110.10000']);
+        expect(selectHarnessGeneration({root, family: 'codex-desktop'})).toMatchObject({
+            shortVersion: '26.1110.10000',
+            buildVersion: '26001'
+        });
+    });
+
+    test('sweeps both legacy .acquire-* and shared .update-staging-* directories while preserving unrelated generation directories', async () => {
+        const
+            keys          = makeEd25519Keys(),
+            familyDir     = path.join(root, 'codex-desktop'),
+            legacyStaging = path.join(familyDir, '.acquire-killed-before-migration'),
+            sharedStaging = path.join(familyDir, '.update-staging-killed-after-migration'),
+            unrelatedGen  = path.join(familyDir, 'keep-unrelated-generation'),
+            payload       = Buffer.from('codex-staging-cleanup-archive'),
+            appcastXml    = makeAppcastXml({
+                shortVersion: '26.1115.10000',
+                buildVersion: '26100',
+                length      : payload.length,
+                edSignature : keys.signBytes(payload)
+            });
+
+        fs.mkdirSync(legacyStaging, {recursive: true});
+        fs.writeFileSync(path.join(legacyStaging, 'codex-update.zip'), 'partial');
+        fs.mkdirSync(sharedStaging, {recursive: true});
+        fs.writeFileSync(path.join(sharedStaging, 'update.zip'), 'partial');
+        fs.mkdirSync(unrelatedGen, {recursive: true});
+        fs.writeFileSync(path.join(unrelatedGen, 'marker.txt'), 'keep');
+
+        const result = await acquireCodexDesktopUpdate({
+            root,
+            seams: {
+                readConfig    : () => ({
+                    bundleId    : CODEX_BUNDLE_ID,
+                    shortVersion: '26.1103.60933',
+                    buildVersion: '25894',
+                    feedUrl     : FEED_URL,
+                    publicKey   : keys.publicKeyBase64
+                }),
+                fetchAppcast  : async () => appcastXml,
+                fetchImpl     : async () => new Response(payload, {status: 200}),
+                extractArchive: async (_archivePath, extractDir) => {
+                    expect(fs.existsSync(legacyStaging), 'legacy .acquire-* staging is swept').toBe(false);
+                    expect(fs.existsSync(sharedStaging), 'shared .update-staging-* staging is swept').toBe(false);
+                    expect(fs.existsSync(unrelatedGen), 'unrelated generation directory survives').toBe(true);
+                    const extractedMain = path.join(extractDir, 'ChatGPT.app', 'Contents', 'MacOS', 'ChatGPT');
+                    fs.mkdirSync(path.dirname(extractedMain), {recursive: true});
+                    fs.writeFileSync(extractedMain, '#!/bin/sh\n', {mode: 0o755});
+                },
+                materialize   : options => materializeHarnessGeneration({
+                    ...options,
+                    seams: makeMaterializeSeams({shortVersion: '26.1115.10000', buildVersion: '26100', cdhash: 'f'.repeat(64)})
+                })
+            }
+        });
+
+        expect(result).toMatchObject({status: 'admitted', admitted: true});
+        expect(fs.existsSync(legacyStaging)).toBe(false);
+        expect(fs.existsSync(sharedStaging)).toBe(false);
+        expect(fs.existsSync(unrelatedGen)).toBe(true);
+        expect(fs.readdirSync(familyDir).some(entry => entry.startsWith('.acquire-') || entry.startsWith('.update-staging-'))).toBe(false);
     });
 });

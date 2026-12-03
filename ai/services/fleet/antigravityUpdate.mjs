@@ -1,25 +1,28 @@
-import {spawnSync}                               from 'node:child_process';
-import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
-import nodeFs                                    from 'node:fs';
-import {createRequire}                           from 'node:module';
-import path                                      from 'node:path';
-import {Readable, Transform}                     from 'node:stream';
-import {pipeline}                                from 'node:stream/promises';
-import {fileURLToPath}                           from 'node:url';
+import {spawnSync}                   from 'node:child_process';
+import {createHash, timingSafeEqual} from 'node:crypto';
+import nodeFs                        from 'node:fs';
+import {createRequire}               from 'node:module';
+import path                          from 'node:path';
+import {
+    acquireHarnessArchive,
+    compareDottedVersions,
+    harnessAdmitterId,
+    serializeHarnessAcquisition
+} from './acquireHarnessArchive.mjs';
 import {
     HARNESS_GENERATION_FAMILIES,
     isBindingRejection,
-    materializeHarnessGeneration,
     readHarnessGenerationLedger,
     selectHarnessGeneration
 } from './harnessGeneration.mjs';
 
+export {compareDottedVersions};
+
 /**
  * @module ai/services/fleet/antigravityUpdate
  * @summary Acquires Antigravity (`Antigravity.app`) updates from its `electron-updater` feed
- * (`Contents/Resources/app-update.yml` -> `latest-${arch}-mac.yml`), verifies the archive's
- * byte length and SHA-512 digest against the manifest BEFORE extracting, and hands the
- * extracted `.app` bundle to `materializeHarnessGeneration` (`family: 'antigravity'`).
+ * (`Contents/Resources/app-update.yml` -> `latest-${arch}-mac.yml`) and hands the verified
+ * archive to {@link acquireHarnessArchive} (`family: 'antigravity'`).
  */
 
 // Physical fs reader so Electron's ASAR virtualization never intercepts bundle inspection.
@@ -27,18 +30,13 @@ const fs = process.versions.electron ? createRequire(import.meta.url)('original-
 
 const
     PLIST_BUDDY                    = '/usr/libexec/PlistBuddy',
-    DITTO                          = '/usr/bin/ditto',
     ANTIGRAVITY_FAMILY             = 'antigravity',
     ANTIGRAVITY_BUNDLE_ID          = HARNESS_GENERATION_FAMILIES[ANTIGRAVITY_FAMILY].bundleId,
     DEFAULT_ANTIGRAVITY_APP_BUNDLE = '/Applications/Antigravity.app',
     MAX_MANIFEST_BYTES             = 1024 * 1024,
     MAX_ARCHIVE_BYTES              = 1024 * 1024 * 1024,
     SHA512_BYTE_LENGTH             = 64,
-    MODULE_DIR                     = path.dirname(fileURLToPath(import.meta.url)),
-    acquireChains                  = new Map(),
-    inProcessRejections            = new Map();
-
-let cachedDefaultAdmitterId;
+    ADMITTER_FILES                 = ['harnessGeneration.mjs', 'probeAntigravityRuntime.mjs', 'acquireHarnessArchive.mjs', 'antigravityUpdate.mjs'];
 
 /**
  * @summary Construct a deterministic refusal Error with `.code`.
@@ -48,27 +46,6 @@ let cachedDefaultAdmitterId;
  */
 function refusal(code, detail = '') {
     return Object.assign(new Error(`antigravityUpdate: ${code}${detail ? ` — ${detail}` : ''}`), {code})
-}
-
-/**
- * @summary Computes the SHA-256 fingerprint of the active Antigravity admission & probe modules
- * so an in-process `already-rejected` guard automatically expires when the admitting code changes.
- * @returns {String}
- */
-function defaultAdmitterId() {
-    if (cachedDefaultAdmitterId) return cachedDefaultAdmitterId;
-
-    const hash = createHash('sha256');
-    for (const file of ['harnessGeneration.mjs', 'probeAntigravityRuntime.mjs', 'antigravityUpdate.mjs']) {
-        try {
-            hash.update(fs.readFileSync(path.join(MODULE_DIR, file)))
-        } catch {
-            hash.update(file)
-        }
-    }
-
-    cachedDefaultAdmitterId = hash.digest('hex');
-    return cachedDefaultAdmitterId
 }
 
 /**
@@ -87,22 +64,6 @@ function defaultReadPlistKey(plistPath, key) {
         throw refusal('plist-key-unavailable', `${key} in ${plistPath}`)
     }
     return (result.stdout ?? '').trim()
-}
-
-/**
- * @summary Extract a `.zip` archive into `destinationDir` using macOS `/usr/bin/ditto -x -k`.
- * @param {String} archivePath
- * @param {String} destinationDir
- */
-function defaultExtractZipArchive(archivePath, destinationDir) {
-    const result = spawnSync(DITTO, ['-x', '-k', archivePath, destinationDir], {
-        encoding : 'utf8',
-        maxBuffer: 1024 * 1024,
-        timeout  : 5 * 60 * 1000
-    });
-    if (result.error || result.status !== 0) {
-        throw refusal('archive-extract-failed', (result.stderr || result.error?.message || '').trim())
-    }
 }
 
 /**
@@ -382,107 +343,6 @@ export function verifyAntigravityArchive(archiveBuffer, {expectedSha512, expecte
 }
 
 /**
- * @summary Stream a fetched archive response to `destination` through a bounded byte-length
- * limiter and incremental SHA-512 hash, verifying both exact byte length and `timingSafeEqual`
- * SHA-512 digest before extraction.
- * @param {Object} options
- * @param {Object} options.response Fetch `Response` carrying `body` (Web `ReadableStream` or iterable) or `arrayBuffer()`.
- * @param {String} options.destination Absolute path where the archive bytes are streamed.
- * @param {String} options.expectedSha512 Base64-encoded SHA-512 digest from `latest-${arch}-mac.yml`.
- * @param {Number|null} [options.expectedSize=null] Expected byte length from `latest-${arch}-mac.yml`.
- * @param {Object} [options.fsImpl]
- * @returns {Promise<{verified: Boolean, sha512: String, byteLength: Number}>}
- */
-async function streamAndVerifyAntigravityArchive({
-    response,
-    destination,
-    expectedSha512,
-    expectedSize = null,
-    fsImpl = fs
-}) {
-    if (expectedSize !== null && expectedSize !== undefined) {
-        if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
-            throw refusal('manifest-size-invalid', String(expectedSize))
-        }
-        if (expectedSize > MAX_ARCHIVE_BYTES) {
-            throw refusal('archive-too-large', String(expectedSize))
-        }
-    }
-
-    const
-        expectedDigest = decodeSha512Base64(expectedSha512),
-        maxAllowed     = expectedSize ?? MAX_ARCHIVE_BYTES,
-        hash           = createHash('sha512');
-
-    let sourceStream;
-    if (response?.body && typeof response.body.getReader === 'function') {
-        sourceStream = Readable.fromWeb(response.body)
-    } else if (response?.body && (typeof response.body[Symbol.asyncIterator] === 'function' || typeof response.body.pipe === 'function')) {
-        sourceStream = Readable.from(response.body)
-    } else if (typeof response?.arrayBuffer === 'function') {
-        sourceStream = Readable.from([Buffer.from(await response.arrayBuffer())])
-    } else {
-        throw refusal('archive-fetch-failed', 'missing response body')
-    }
-
-    let   byteLength = 0;
-    const limiter    = new Transform({
-        transform(chunk, _encoding, callback) {
-            byteLength += chunk.length;
-            if (byteLength > maxAllowed) {
-                const code   = expectedSize !== null && expectedSize !== undefined ? 'archive-size-mismatch' : 'archive-too-large';
-                const detail = expectedSize !== null && expectedSize !== undefined
-                    ? `expected ${expectedSize}, exceeded at ${byteLength}`
-                    : String(byteLength);
-                callback(refusal(code, detail));
-                return
-            }
-            hash.update(chunk);
-            callback(null, chunk)
-        }
-    });
-
-    await pipeline(sourceStream, limiter, fsImpl.createWriteStream(destination, {mode: 0o600}));
-
-    if (byteLength === 0) {
-        throw refusal('archive-empty')
-    }
-    if (expectedSize !== null && expectedSize !== undefined && byteLength !== expectedSize) {
-        throw refusal('archive-size-mismatch', `expected ${expectedSize}, got ${byteLength}`)
-    }
-
-    const actualDigest = hash.digest();
-    if (!timingSafeEqual(actualDigest, expectedDigest)) {
-        throw refusal('sha512-mismatch')
-    }
-
-    return {
-        verified: true,
-        sha512  : actualDigest.toString('base64'),
-        byteLength
-    }
-}
-
-/**
- * @summary Compare two dotted numeric version strings (`2.29.1` vs `2.28.0`).
- * @param {String} left
- * @param {String} right
- * @returns {Number} `1` if `left > right`, `-1` if `left < right`, `0` if equal.
- */
-export function compareDottedVersions(left, right) {
-    const
-        a = String(left ?? '').split(/[^0-9]+/).filter(Boolean).map(Number),
-        b = String(right ?? '').split(/[^0-9]+/).filter(Boolean).map(Number),
-        n = Math.max(a.length, b.length);
-
-    for (let i = 0; i < n; i++) {
-        const av = a[i] ?? 0, bv = b[i] ?? 0;
-        if (av !== bv) return av > bv ? 1 : -1
-    }
-    return 0
-}
-
-/**
  * @summary Check Antigravity's `electron-updater` feed for a newer build than the currently admitted
  * or installed `Antigravity.app` bundle.
  * @param {Object} [options]
@@ -549,172 +409,61 @@ export async function checkAntigravityUpdate({
 }
 
 /**
- * @summary Locate the single `.app` bundle inside an extracted staging directory.
- * @param {String} directory
- * @param {Object} fsImpl
- * @returns {String}
- */
-function findExtractedAppBundle(directory, fsImpl) {
-    const
-        entries = fsImpl.readdirSync(directory, {withFileTypes: true}),
-        apps    = entries.filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && entry.name.endsWith('.app'));
-
-    if (apps.length !== 1) {
-        throw refusal('extracted-bundle-ambiguous', `found ${apps.length} .app bundles in staging`)
-    }
-    return path.join(directory, apps[0].name)
-}
-
-/**
  * @summary Fetch, SHA-512-verify, extract, and admit a new Antigravity build from its `electron-updater`
- * feed into the Fleet harness generation store.
+ * feed into the Fleet harness generation store via {@link acquireHarnessArchive}.
  *
  * Security & operational invariants:
  * 1. If the feed's candidate version is already admitted (or not newer than `currentVersion` unless `force: true`),
  *    returns `{status: 'up-to-date'}` without downloading the archive. A version whose project binding was refused
  *    while a proven build bound returns `{status: 'already-rejected', reason: 'binding-refused'}` instead, for good.
- * 2. If the candidate version was already rejected by the current `admitterId` in this process (unless `retryRejected: true`),
- *    returns `{status: 'already-rejected'}` without re-downloading, while automatically expiring when the admitting code changes.
- * 3. The archive bytes are verified against both `candidate.size` and `candidate.sha512` BEFORE writing or extracting.
- * 4. Extraction runs inside a temporary directory under `<root>/antigravity/.update-staging-<uuid>` that is always
- *    removed in `finally`, and the extracted `.app` is handed to `materializeHarnessGeneration`.
+ * 2. Runs for one store never overlap (`serializeHarnessAcquisition`), and the shared pipeline verifies size and
+ *    SHA-512 before extraction, passes `candidate.version` as `expectedShortVersion`, and always cleans staging.
  *
  * @param {Object} options
  * @param {String} options.root Absolute directory for the harness generation store.
  * @param {String} [options.appBundle='/Applications/Antigravity.app'] The installed bundle. Its `app-update.yml`
  * names the feed only until `root` holds a selected generation, whose copy names it from then on.
- * @param {Function} [options.fetchImpl=globalThis.fetch]
- * @param {Object} [options.fsImpl]
- * @param {String} [options.architecture=process.arch]
- * @param {Function} [options.readPlistKey]
- * @param {Function} [options.readLedger]
- * @param {Function} [options.extractArchive] Injectable `(archivePath, destinationDir) => void` seam.
- * @param {Function} [options.materializeGeneration] Injectable `materializeHarnessGeneration` seam.
- * @param {String} [options.admitterId] Injectable admitter fingerprint for rejection-skip scoping.
- * @param {Boolean} [options.retryRejected=false] When `false`, skips a build already rejected by the current `admitterId`.
  * @param {Boolean} [options.force=false] When true, downloads and admits even if `updateAvailable` is false.
+ * @param {Boolean} [options.retryRejected=false] When `false`, skips a build already rejected by the current `admitterId`.
+ * @param {String} [options.admitterId] Injectable admitter fingerprint for rejection-skip scoping.
+ * @param {Object} [options.seams] Remaining options forwarded to {@link checkAntigravityUpdate} and
+ * {@link acquireHarnessArchive} (`fetchImpl`, `fsImpl`, `architecture`, `readPlistKey`, `readLedger`,
+ * `maxBytes`, `extractArchive`, `materializeGeneration`).
  * @returns {Promise<{status: 'up-to-date'|'already-rejected'|'admitted'|'rejected', check: Object,
  *                    generation: Object|null, reason?: String|null, verification?: Object}>}
  */
-export function acquireAntigravityUpdate(options = {}) {
-    const root = options?.root;
+export function acquireAntigravityUpdate({root, appBundle = DEFAULT_ANTIGRAVITY_APP_BUNDLE, force = false, retryRejected = false, admitterId, ...seams} = {}) {
     if (typeof root !== 'string' || !path.isAbsolute(root)) {
         return Promise.reject(refusal('invalid-root', 'root must be an absolute path'))
     }
 
-    const
-        familyRoot = path.join(root, ANTIGRAVITY_FAMILY),
-        key        = `${familyRoot}\0`,
-        next       = (acquireChains.get(key) ?? Promise.resolve()).then(() => runAcquireAntigravityUpdate(options));
+    return serializeHarnessAcquisition({root, family: ANTIGRAVITY_FAMILY}, async () => {
+        const check = await checkAntigravityUpdate({...seams, root, appBundle});
 
-    acquireChains.set(key, next.catch(() => {}));
-    return next
-}
-
-/** @summary One serialized acquisition run for `antigravity`; see {@link acquireAntigravityUpdate}. */
-async function runAcquireAntigravityUpdate({
-    root,
-    appBundle = DEFAULT_ANTIGRAVITY_APP_BUNDLE,
-    fetchImpl = globalThis.fetch,
-    fsImpl = fs,
-    architecture = process.arch,
-    readPlistKey = defaultReadPlistKey,
-    readLedger = readHarnessGenerationLedger,
-    extractArchive = defaultExtractZipArchive,
-    materializeGeneration = materializeHarnessGeneration,
-    admitterId = defaultAdmitterId(),
-    retryRejected = false,
-    force = false
-} = {}) {
-    const check = await checkAntigravityUpdate({
-        root,
-        appBundle,
-        fetchImpl,
-        fsImpl,
-        architecture,
-        readPlistKey,
-        readLedger
-    });
-
-    if (!force && check.alreadyRejected) {
-        return {status: 'already-rejected', check, generation: null, reason: 'binding-refused'}
-    }
-
-    if (!force && (!check.updateAvailable || check.alreadyAdmitted)) {
-        return {status: 'up-to-date', check, generation: null}
-    }
-
-    const
-        {candidate}  = check,
-        rejectionKey = `${path.resolve(root)}\0${candidate.version}\0${admitterId}`;
-
-    if (!retryRejected) {
-        const priorReason = inProcessRejections.get(rejectionKey);
-        if (priorReason) {
-            return {
-                status    : 'already-rejected',
-                check,
-                generation: null,
-                reason    : priorReason
-            }
+        if (!force && check.alreadyRejected) {
+            return {status: 'already-rejected', check, generation: null, reason: 'binding-refused'}
         }
-    }
 
-    const response = await fetchImpl(candidate.archiveUrl);
-
-    if (!response?.ok) {
-        throw refusal('archive-fetch-failed', `HTTP ${response?.status ?? 'unknown'}`)
-    }
-
-    const
-        familyRoot  = path.join(root, ANTIGRAVITY_FAMILY),
-        stagingRoot = path.join(familyRoot, `.update-staging-${randomUUID()}`),
-        archivePath = path.join(stagingRoot, 'update.zip'),
-        extractDir  = path.join(stagingRoot, 'extracted');
-
-    fsImpl.mkdirSync(familyRoot, {recursive: true, mode: 0o700});
-
-    // A run its process was killed in leaves its staging behind. Runs are serialized, so none is live.
-    for (const entry of fsImpl.readdirSync(familyRoot)) {
-        if (entry.startsWith('.update-staging-')) fsImpl.rmSync(path.join(familyRoot, entry), {recursive: true, force: true})
-    }
-
-    fsImpl.mkdirSync(extractDir, {recursive: true, mode: 0o700});
-
-    try {
-        const verification = await streamAndVerifyAntigravityArchive({
-            response,
-            destination   : archivePath,
-            expectedSha512: candidate.sha512,
-            expectedSize  : candidate.size,
-            fsImpl
-        });
-
-        extractArchive(archivePath, extractDir);
-
-        const
-            extractedBundle = findExtractedAppBundle(extractDir, fsImpl),
-            admission       = await materializeGeneration({
-                root,
-                family      : ANTIGRAVITY_FAMILY,
-                sourceBundle: extractedBundle,
-                source      : candidate.archiveUrl
-            });
-
-        if (!admission.admitted) {
-            inProcessRejections.set(rejectionKey, admission.reason ?? 'rejected')
-        } else {
-            inProcessRejections.delete(rejectionKey)
+        if (!force && (!check.updateAvailable || check.alreadyAdmitted)) {
+            return {status: 'up-to-date', check, generation: null}
         }
+
+        const {candidate} = check;
 
         return {
-            status    : admission.admitted ? 'admitted' : 'rejected',
             check,
-            generation: admission,
-            reason    : admission.reason ?? null,
-            verification
+            ...await acquireHarnessArchive({
+                ...seams,
+                root,
+                family        : ANTIGRAVITY_FAMILY,
+                version       : candidate.version,
+                archiveUrl    : candidate.archiveUrl,
+                algorithm     : 'sha512',
+                expectedDigest: decodeSha512Base64(candidate.sha512),
+                expectedSize  : candidate.size,
+                admitterId    : admitterId ?? harnessAdmitterId(ADMITTER_FILES),
+                retryRejected
+            })
         }
-    } finally {
-        fsImpl.rmSync(stagingRoot, {recursive: true, force: true})
-    }
+    })
 }

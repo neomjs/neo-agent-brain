@@ -108,6 +108,82 @@ test.describe('acquireHarnessArchive', () => {
         expect(fs.readdirSync(path.join(root, 'claude-desktop'))).toEqual([])
     });
 
+    test('runs verifyArchive before extraction, refuses without extracting or admitting when it throws, and requires at least one verifier', async () => {
+        const
+            bytes    = Buffer.from('signed vendor archive'),
+            observed = [],
+            admitted = [];
+
+        const okResult = await acquireHarnessArchive({
+            root,
+            family       : 'codex-desktop',
+            version      : '2.1.0',
+            archiveUrl   : ARCHIVE_URL,
+            expectedSize : bytes.length,
+            admitterId   : 'admitter-v1',
+            fetchImpl    : archiveFetch(bytes),
+            verifyArchive: async ({archivePath, byteLength, digest}) => {
+                observed.push({step: 'verify', byteLength, digest, matches: fs.readFileSync(archivePath).equals(bytes)});
+            },
+            extractArchive: (_archivePath, destinationDir) => {
+                observed.push({step: 'extract'});
+                makeApps(destinationDir, ['ChatGPT.app'])
+            },
+            materializeGeneration: async options => {
+                admitted.push(options);
+                return {admitted: true, id: 'b'.repeat(64), appBundle: null, binaryPath: null, reason: null}
+            }
+        });
+
+        expect(okResult).toMatchObject({status: 'admitted', verification: {byteLength: bytes.length, digest: null}});
+        expect(observed).toEqual([
+            {step: 'verify', byteLength: bytes.length, digest: null, matches: true},
+            {step: 'extract'}
+        ]);
+        expect(admitted).toHaveLength(1);
+        expect(fs.readdirSync(path.join(root, 'codex-desktop'))).toEqual([]);
+
+        const reached = [];
+        await expect(acquireHarnessArchive({
+            root,
+            family       : 'codex-desktop',
+            version      : '2.2.0',
+            archiveUrl   : ARCHIVE_URL,
+            expectedSize : bytes.length,
+            admitterId   : 'admitter-v1',
+            fetchImpl    : archiveFetch(bytes),
+            verifyArchive: () => {
+                throw Object.assign(new Error('bad signature'), {code: 'sparkle-signature-invalid'})
+            },
+            extractArchive       : () => reached.push('extract'),
+            materializeGeneration: async () => reached.push('materialize')
+        })).rejects.toMatchObject({code: 'sparkle-signature-invalid'});
+
+        expect(reached).toEqual([]);
+        expect(fs.readdirSync(path.join(root, 'codex-desktop'))).toEqual([]);
+
+        const unverifiedFetch = archiveFetch(bytes);
+        await expect(acquireHarnessArchive({
+            root,
+            family    : 'codex-desktop',
+            version   : '2.3.0',
+            archiveUrl: ARCHIVE_URL,
+            admitterId: 'admitter-v1',
+            fetchImpl : unverifiedFetch
+        })).rejects.toMatchObject({code: 'verification-required'});
+        expect(unverifiedFetch.downloads).toBe(0);
+
+        const bothObserved = [];
+        const bothResult   = await run(bytes, {
+            version              : '2.4.0',
+            verifyArchive        : ({byteLength, digest}) => bothObserved.push({byteLength, digest}),
+            extractArchive       : (_archivePath, destinationDir) => makeApps(destinationDir, ['App.app']),
+            materializeGeneration: async () => ({admitted: true, id: 'c'.repeat(64), appBundle: null, binaryPath: null, reason: null})
+        });
+        expect(bothResult).toMatchObject({status: 'admitted', verification: {byteLength: bytes.length, digest: createHash('sha256').update(bytes).digest('hex')}});
+        expect(bothObserved).toEqual([{byteLength: bytes.length, digest: createHash('sha256').update(bytes).digest('hex')}])
+    });
+
     test('an extraction holding no .app or two refuses and admits nothing', async () => {
         const bytes = Buffer.from('an archive'), admitted = [];
 
