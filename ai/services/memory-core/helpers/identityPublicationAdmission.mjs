@@ -145,7 +145,7 @@ function load(db, target, authority) {
     const planeRow = rows.find(row => row.id === planeId);
     if (!planeRow) {
         requireState(rows.every(row => row.id === lineageId || row.id === foundingId));
-        return {state: null, founding, subjects: new Map(), members: new Map(), declarations: new Map(), corrections: new Map()};
+        return {state: null, founding, receipts: new Map(), subjects: new Map(), members: new Map(), declarations: new Map(), corrections: new Map()};
     }
     const state = decode(planeRow, LABELS.plane);
     requireState(exact(state, ['version', 'planeId', 'revision', 'baseline', 'memberCount', 'subjectCount', 'declarationCount', 'correctionCount']) &&
@@ -283,7 +283,7 @@ function load(db, target, authority) {
         requireState(counter && ['membershipRevision', 'admissionRevision', 'lastBoundary']
             .every(key => subject[key] === counter[key]));
     }
-    return {state, founding, subjects, members, declarations, corrections};
+    return {state, founding, receipts, subjects, members, declarations, corrections};
 }
 
 /** @summary Constructs one new stable-subject counter record, independent of login and seat-key changes. */
@@ -443,20 +443,38 @@ export function admitIdentityPublication(db, token, {bootText, target, clock = D
  * Returned per-subject source objects feed identityFamilyProjection; legacy single-head hydration
  * cannot represent simultaneous seats or fully retired incarnations. Founding-only subjects and the
  * complete retained seed join the same observation, with separate founding revision and provenance.
- * Service composition owns caller authentication. No read repairs, reserves or clears source history.
+ * The adjoining publication observation carries only completely validated baseline/receipt evidence,
+ * never permission to publish. Service composition owns caller authentication. No read repairs,
+ * reserves or clears source history, and an absent baseline remains unavailable to family readers.
  * @param {Object} db Explicit physical connection, with no active caller transaction.
  * @param {Object} options Trusted bootText and independently resolved plane/root target.
+ * @param {String} [options.operationId] Bounded receipt selector; issuer and authority remain source-owned.
  * @returns {Object} Detached frozen complete snapshot or an explicit unavailable result.
  */
-export function readIdentityPublicationSnapshot(db, {bootText, target} = {}) {
+export function readIdentityPublicationSnapshot(db, {bootText, target, operationId} = {}) {
+    if (operationId !== undefined && !isIdentityPublicationIdentifier(operationId)) {
+        return refusal('unavailable', 'publication-operation-selector-invalid');
+    }
     if (!db?.open) return refusal('unavailable', 'publication-graph-unavailable');
     if (db.inTransaction) return refusal('unavailable', 'publication-transaction-in-progress');
     try {
         return db.transaction(() => {
             const authority = readIdentityPublicationAuthorityInTransaction(db, bootText, target);
             if (authority.state !== 'bound') return refusal('unavailable', authority.code ?? 'publication-lineage-unbound');
-            const {state, founding, subjects, members, declarations, corrections} = load(db, target, authority);
-            if (!state) return refusal('unavailable', 'membership-unknown');
+            const {state, founding, receipts, subjects, members, declarations, corrections} = load(db, target, authority);
+
+            const selected = operationId === undefined ? null : [...receipts.values()].find(value => value.operationId === operationId);
+
+            const publicationObservation = {
+                version: 1, target: {...target}, revision: state?.revision ?? 0, baseline: state ? 'present' : 'absent',
+                lineage: {issuer: authority.issuer, reservation: {...authority.reservation}, head: authority.head,
+                    fingerprint: authority.fingerprint},
+                founding: {revision: founding.revision, digest: founding.seed.digest},
+                receipt : operationId === undefined ? {state: 'not-requested'} : selected
+                    ? {state: 'found', operationId, digest: selected.digest, result: selected.result}
+                    : {state: 'not-found', operationId}
+            };
+            if (!state) return refusal('unavailable', 'membership-unknown', {publicationObservation});
             const completeSubjects = new Map(subjects);
             for (const entry of founding.seed.entries) {
                 const id = familySubjectStateKey({planeId: target.planeId, subject: entry.subject});
@@ -482,7 +500,7 @@ export function readIdentityPublicationSnapshot(db, {bootText, target} = {}) {
                             admissionId, targetAdmissionId: value.targetAdmissionId, operatorPrincipal: value.operatorPrincipal,
                             revision: value.admission.revision, family: value.family, model: value.model}))}};
             });
-            return freeze({state: 'available', snapshot: {version: 1, target: {...target}, revision: state.revision,
+            return freeze({state: 'available', publicationObservation, snapshot: {version: 1, target: {...target}, revision: state.revision,
                 founding     : founding.seed, foundingRevision: founding.revision, foundingProvenance: founding.provenance,
                 baselineSince: state.baseline.admittedAt, counts: {subjects: completeSubjects.size,
                     admittedSubjects: state.subjectCount, memberships: state.memberCount,

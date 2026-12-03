@@ -283,6 +283,38 @@ admission revision and the founding digest/provenance as distinct coordinates; t
 does not claim to hash all admitted history. Lineage reports the original attempt, issuer and consumed
 fingerprint without provisioning or repairing state.
 
+### Publisher observations
+
+`get_identity_publication_snapshot` accepts an optional canonical `operationId` selector. Its
+`publicationObservation` is read in the same protected transaction as the family snapshot: target,
+publication revision, baseline presence, consumed lineage, founding revision/digest and the selected
+original receipt. An unselected read reports `not-requested`; a complete read without that operation
+reports `not-found`; a found operation carries its stored logical digest and exact original result.
+
+Before the baseline, a complete lineage-and-founding-only census can report `baseline: absent` at
+revision zero. Family state still returns `unavailable` / `membership-unknown`. Missing founding,
+orphan records or edges, incomplete receipts, a restore fence or an unreadable transaction supply no
+positive observation. Generic unavailability is never an absence certificate.
+
+The bound client's `readPublicationObservation({operationId, expectedLineage})` uses the existing
+registered read. It captures the independently held lineage before asynchronous proof, validates the
+exact target and lineage, and checks the observation against any accompanying family snapshot. Its
+ordinary `readSnapshot()` retains the family contract and stays unavailable before a baseline.
+
+The publisher compares the returned digest with its retained canonical intent before accepting a
+recovered receipt. A baseline-absent or not-found observation does not replace intact original-run
+history, a complete Fleet census, or fresh authority to issue/re-sign. Expired delivery and lost
+authority therefore need no signing bypass to read an already-accepted result. A lineage mismatch
+requires original-run reconciliation; malformed or fenced evidence follows the source remedies below.
+
+The [physical-owner controls](../../test/playwright/unit/ai/services/memory-core/helpers/identityPublicationAdmission.spec.mjs)
+retain the rejected reconstruction strategy: different baseline operation IDs, and different valid
+confirmation reason bytes, can yield identical family projections but different receipt identities or
+digests. The tests exercise the complete census and WAL read boundary; the
+[registered composition](../../test/playwright/unit/ai/mcp/server/memory-core/IdentityPublicationComposition.spec.mjs)
+recovers the original receipt after the signed HTTP carrier expires. These disposable source witnesses
+do not establish live provisioning or installed publisher acceptance.
+
 `publication-not-provisioned` calls for the trusted provisioning path; `publication-trust-unavailable`
 means the reservation has not consumed its matching public trust. `membership-unknown` requires the
 publisher's complete admitted baseline. `founding-source-conflict` requires reviewed reconciliation,

@@ -9,7 +9,7 @@ import {admitIdentityPublication, readIdentityPublicationSnapshot} from '../../.
 import {buildFamilyProjection, buildSubjectFamilyProjection, familyAt, familiesDuring}
     from '../../../../../../../ai/graph/identityFamilyProjection.mjs';
 import {compileFoundingFamilySeed}                                                                            from '../../../../../../../ai/graph/identityFoundingSeed.mjs';
-import {identityFamilyComparisonKey}                                                                          from '../../../../../../../ai/services/shared/identityPublicationOperation.mjs';
+import {identityFamilyComparisonKey, validateIdentityPublicationOperation}                                    from '../../../../../../../ai/services/shared/identityPublicationOperation.mjs';
 import {installIdentityFoundingSource}                                                                        from '../../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
 import {consumeIdentityPublicationBoot}                                                                       from '../../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
 import {fenceIdentityPublication}                                                                             from '../../../../../../../ai/services/memory-core/helpers/identityPublicationFence.mjs';
@@ -113,6 +113,132 @@ test('missing baseline is unavailable, but an explicitly admitted empty census i
     expect(properties(familyPlaneStateKey(target)).memberCount).toBe(0);
     expect(submit(operation('bind', 'first', binding(), 0), 110).state).toBe('accepted');
 });
+
+test('publication observation proves complete baseline absence without making family history available', () => {
+    const before = snapshot(), lineage = properties(familyLineageKey(target)), founding = properties(familyFoundingKey(target));
+    const read   = publication();
+    expect(read).toEqual({state: 'unavailable', code: 'membership-unknown', publicationObservation: {
+        version : 1, target, revision: 0, baseline: 'absent',
+        lineage : {issuer: lineage.issuer, reservation: lineage.reservation, head: lineage.head, fingerprint: lineage.fingerprint},
+        founding: {revision: 1, digest: founding.seed.digest}, receipt: {state: 'not-requested'}
+    }});
+    expect(readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId: 'not-dispatched'}).publicationObservation.receipt)
+        .toEqual({state: 'not-found', operationId: 'not-dispatched'});
+    expect(Object.isFrozen(read.publicationObservation.lineage.reservation)).toBe(true);
+    expect(snapshot()).toEqual(before);
+});
+
+test('publication observation reads exact original receipts for all six kinds at one current revision', () => {
+    const operations = [], receipts = [];
+    const admit      = (value, at) => {
+        const result = submit(value, at);
+        expect(result.state).toBe('accepted');
+        operations.push(value); receipts.push(result.receipt);
+        return result.receipt;
+    };
+    admit(baseline(), 100);
+    admit(operation('bind', 'bind-second', binding('seat-b', 'inc-b')), 110);
+    const first = admit(declaration('first-confirmation', binding(), 2), 120);
+    admit(declaration('first-correction', binding(), 2, 1, {kind: 'correct', targetAdmissionId: first.admissionId,
+        reason: 'Correct the retained declaration', family: 'claude'}), 125);
+    admit(operation('rekey', 'rename-first', binding(), 2, {expectedAdmissionRevision: 2, newSeatId: 'renamed'}), 130);
+    admit(operation('retire', 'retire-first', binding('renamed'), 3, {expectedAdmissionRevision: 2, effectiveAt: 135,
+        removal: {operationId: 'managed-removal', completedAt: 135, outcome: 'removed'}}), 140);
+    const before = snapshot(), plain = publication();
+    expect(plain.publicationObservation).toMatchObject({revision: 6, baseline: 'present', receipt: {state: 'not-requested'}});
+    for (const [index, value] of operations.entries()) {
+        const read = readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId: value.operationId});
+        expect(read.snapshot).toEqual(plain.snapshot);
+        expect(read.publicationObservation).toMatchObject({revision: read.snapshot.revision, baseline: 'present',
+            receipt: {state: 'found', operationId: value.operationId,
+                digest: validateIdentityPublicationOperation(value).digest, result: receipts[index]}});
+        expect(Object.keys(read.publicationObservation.receipt).sort()).toEqual(['digest', 'operationId', 'result', 'state']);
+        expect(Object.isFrozen(read.publicationObservation.receipt.result.bindingIds)).toBe(true);
+    }
+    expect(readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId: 'never-admitted'}).publicationObservation.receipt)
+        .toEqual({state: 'not-found', operationId: 'never-admitted'});
+    expect(snapshot()).toEqual(before);
+});
+
+test('publication observation refuses invalid operation selectors without changing storage', () => {
+    submit(baseline());
+    const before = snapshot();
+    for (const operationId of [null, '', ' padded', 'line\nbreak', 'x'.repeat(255), 1, {}, ['baseline-a']]) {
+        expect(readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId}))
+            .toEqual({state: 'unavailable', code: 'publication-operation-selector-invalid'});
+    }
+    for (const operationId of ['__proto__', 'x'.repeat(254)]) {
+        expect(readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId}).publicationObservation.receipt)
+            .toEqual({state: 'not-found', operationId});
+    }
+    expect(snapshot()).toEqual(before);
+});
+
+test('publication observation recovers the original receipt after expiry and a later owner confirmation', () => {
+    submit(baseline());
+    const original = declaration('lost-ack'), accepted = submit(original, 110);
+    expect(accepted.state).toBe('accepted');
+    expect(submit(declaration('new-owner', binding(), 1, 1, {operatorPrincipal: 'owner-b', family: 'claude'}), 120).state)
+        .toBe('accepted');
+    const before = snapshot();
+    expect(admitIdentityPublication(db, token(original, 110), {bootText: boot, target, clock: () => 300110}).code)
+        .toBe('outside-validity');
+    const read = readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId: original.operationId});
+    expect(read.publicationObservation.receipt).toEqual({state: 'found', operationId: original.operationId,
+        digest: validateIdentityPublicationOperation(original).digest, result: accepted.receipt});
+    expect(read.publicationObservation.receipt.digest)
+        .not.toBe(validateIdentityPublicationOperation({...original, unattestedReason: 'Changed retained intent'}).digest);
+    expect(snapshot()).toEqual(before);
+});
+
+for (const mode of ['missing founding', 'orphan node', 'orphan edge', 'fenced', 'untrusted', 'wrong target', 'outer transaction', 'no graph']) {
+    test('publication observation never proves absence over ' + mode, () => {
+        if (mode === 'missing founding') db.prepare('DELETE FROM Nodes WHERE id = ?').run(familyFoundingKey(target));
+        if (mode === 'orphan node') db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)')
+            .run('orphan', stringifyCanonicalJson({id: 'orphan', label: 'IDENTITY_FAMILY_MEMBERSHIP', properties: {}}));
+        if (mode === 'orphan edge') {
+            const edge = {id: 'identity-family-orphan', source: familyFoundingKey(target), target: familyLineageKey(target),
+                type: 'IDENTITY_FAMILY_UNKNOWN', properties: {}};
+            db.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)')
+                .run(edge.id, edge.source, edge.target, edge.type, stringifyCanonicalJson(edge));
+        }
+        if (mode === 'fenced') db.transaction(() => fenceIdentityPublication(db,
+            {...target, operation: 'fixture-restore', source: 'fixture', at: 100})).immediate();
+        const before = snapshot();
+        const read   = () => readIdentityPublicationSnapshot(mode === 'no graph' ? null : db, {
+            bootText: mode === 'untrusted' ? stringifyCanonicalJson(reserve) : boot,
+            target  : mode === 'wrong target' ? {...target, dataRoot: '/another'} : target, operationId: 'not-found'
+        });
+        const result = mode === 'outer transaction' ? db.transaction(read).immediate() : read();
+        expect(result.state).toBe('unavailable');
+        expect(result).not.toHaveProperty('publicationObservation');
+        expect(snapshot()).toEqual(before);
+    });
+}
+
+for (const mode of ['missing receipt', 'wrong digest', 'orphan receipt']) {
+    test('publication observation refuses ' + mode + ' even when a different receipt is selected', () => {
+        submit(baseline());
+        const first = submit(declaration('selected'), 110);
+        expect(first.state).toBe('accepted');
+        const row = db.prepare("SELECT id, data FROM Nodes WHERE json_extract(data, '$.label') = 'IDENTITY_FAMILY_RECEIPT' AND json_extract(data, '$.properties.operationId') = 'baseline-a'").get();
+        if (mode === 'missing receipt') db.prepare('DELETE FROM Nodes WHERE id = ?').run(row.id);
+        if (mode === 'wrong digest') {
+            const node = JSON.parse(row.data);
+            node.properties.digest = 'a'.repeat(64);
+            db.prepare('UPDATE Nodes SET data = ? WHERE id = ?').run(stringifyCanonicalJson(node), row.id);
+        }
+        if (mode === 'orphan receipt') db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)')
+            .run('orphan-receipt', stringifyCanonicalJson({id: 'orphan-receipt', label: 'IDENTITY_FAMILY_RECEIPT', properties: {}}));
+        const before = snapshot();
+        for (const operationId of ['selected', 'not-found']) {
+            const result = readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId});
+            expect(result.state).toBe('unavailable');
+            expect(result).not.toHaveProperty('publicationObservation');
+        }
+        expect(snapshot()).toEqual(before);
+    });
+}
 
 test('actual admitted snapshots drive both founding correction directions and the later remaining cutoff', () => {
     const a       = binding(), b = binding('seat-b', 'inc-b');
@@ -707,14 +833,16 @@ test('a WAL commit between authority and population reads cannot tear a physical
                 }
                 return originalPrepare(sql);
             };
-            const read = readIdentityPublicationSnapshot(connection, {bootText: boot, target});
+            const read = readIdentityPublicationSnapshot(connection, {bootText: boot, target, operationId: 'second'});
             expect(committed).toBe(true);
             expect(read.snapshot.revision).toBe(2);
+            expect(read.publicationObservation).toMatchObject({revision: 2, receipt: {state: 'not-found', operationId: 'second'}});
             expect(read.snapshot.subjects[0].source.declarations).toHaveLength(1);
             expect(familyAt(buildFamilyProjection(read.snapshot.subjects[0].source), 125).family).toBe('gpt');
             connection.prepare = originalPrepare;
-            const next = readIdentityPublicationSnapshot(connection, {bootText: boot, target});
+            const next = readIdentityPublicationSnapshot(connection, {bootText: boot, target, operationId: 'second'});
             expect(next.snapshot.revision).toBe(3);
+            expect(next.publicationObservation).toMatchObject({revision: 3, receipt: {state: 'found', operationId: 'second', result: {revision: 3}}});
             expect(familyAt(buildFamilyProjection(next.snapshot.subjects[0].source), 125).family).toBe('claude');
         } finally { connection.prepare = originalPrepare; writer.close(); }
     });
@@ -745,9 +873,37 @@ test('process loss after commit but before delivery preserves the original retry
         const reopened = new Database(file);
         try {
             const before = reopened.prepare('SELECT * FROM Nodes ORDER BY id').all();
+            expect(admitIdentityPublication(reopened, token(value, 110), {bootText: boot, target, clock: () => 300110}).code)
+                .toBe('outside-validity');
+            const observed = readIdentityPublicationSnapshot(reopened, {bootText: boot, target, operationId: value.operationId});
+            expect(observed.publicationObservation.receipt).toMatchObject({state: 'found',
+                digest: validateIdentityPublicationOperation(value).digest,
+                result: {revision: 2, admittedAt: 120, operationId: 'lost-ack'}});
+            expect(reopened.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(before);
             const replay = admitIdentityPublication(reopened, token(value, 130), {bootText: boot, target, clock: () => 130});
             expect(replay).toMatchObject({state: 'idempotent', receipt: {revision: 2, admittedAt: 120, operationId: 'lost-ack'}});
             expect(reopened.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(before);
         } finally { reopened.close(); }
+    });
+});
+
+test('publication observation distinguishes logical operations whose family projections are identical', async () => {
+    await withWalFixture(async ({connection}) => {
+        const original = baseline(undefined, 'original-baseline'), different = baseline(undefined, 'different-baseline');
+        expect(submit(original).state).toBe('accepted');
+        expect(admitIdentityPublication(connection, token(different), {bootText: boot, target, clock: () => 100}).state).toBe('accepted');
+        const other = () => readIdentityPublicationSnapshot(connection, {bootText: boot, target, operationId: original.operationId});
+        expect(publication().snapshot).toEqual(other().snapshot);
+        expect(readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId: original.operationId}).publicationObservation.receipt.state)
+            .toBe('found');
+        expect(other().publicationObservation.receipt).toEqual({state: 'not-found', operationId: original.operationId});
+        const act = declaration('same-confirmation'), changed = {...act, unattestedReason: 'Different retained intent'};
+        expect(submit(act, 110).state).toBe('accepted');
+        expect(admitIdentityPublication(connection, token(changed, 110), {bootText: boot, target, clock: () => 110}).state).toBe('accepted');
+        const first  = readIdentityPublicationSnapshot(db, {bootText: boot, target, operationId: act.operationId});
+        const second = readIdentityPublicationSnapshot(connection, {bootText: boot, target, operationId: act.operationId});
+        expect(first.snapshot).toEqual(second.snapshot);
+        expect(first.publicationObservation.receipt.result.admissionId).toBe(second.publicationObservation.receipt.result.admissionId);
+        expect(first.publicationObservation.receipt.digest).not.toBe(second.publicationObservation.receipt.digest);
     });
 });
