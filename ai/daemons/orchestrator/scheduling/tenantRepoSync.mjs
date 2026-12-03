@@ -7,6 +7,17 @@ import {
 } from '../services/TenantRepoSyncErrors.mjs';
 
 /**
+ * @summary Returns the stable key shared by the tenant-repo revision manifest and access-readiness cache.
+ * @param {Object} repo Effective tenant repository.
+ * @param {String} repo.tenantId Tenant identifier.
+ * @param {String} repo.repoSlug Repository slug.
+ * @returns {String}
+ */
+export function tenantRepoKey({tenantId, repoSlug}) {
+    return `${tenantId}/${repoSlug}`;
+}
+
+/**
  * @summary Refuses an operator selector naming any repo the config does not hold.
  *
  * ANY unknown slug refuses, never only an all-unknown set. The distinction is the whole reason this

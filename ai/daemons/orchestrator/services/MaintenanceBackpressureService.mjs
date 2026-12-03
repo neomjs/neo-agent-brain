@@ -15,7 +15,7 @@ import {
     listActiveWaitersSync,
     registerWaiterSync
 } from './heavyMaintenanceWaiterLedger.mjs';
-import {hasCleanPartialResume} from '../scheduling/tenantRepoSync.mjs';
+import {hasCleanPartialResume, tenantRepoKey} from '../scheduling/tenantRepoSync.mjs';
 
 /**
  * @summary Whether a repo's checkpoint entry still owes its first ingest: no committed revision and
@@ -71,7 +71,7 @@ async function resolveConfiguredTenantRepoLabels() {
 
     return (resolved?.tenantRepos || [])
         .filter(repo => repo?.tenantId && repo?.repoSlug && !isTenantRepoDisabled(repo))
-        .map(repo => `${repo.tenantId}/${repo.repoSlug}`);
+        .map(tenantRepoKey);
 }
 
 export const DEFAULT_HEAVY_MAINTENANCE_TASK_NAMES = Object.freeze([
@@ -830,7 +830,7 @@ export class MaintenanceBackpressureService extends Base {
      * {@link #acquireLeaseAndExecute}: the same ledger and the same {@link findWaiterToYieldTo}
      * rule (rank gate, then the starvation bound), read for the would-be winner. The admission gate
      * can only make a winner abstain, and the pipeline dispatches one candidate per poll, so a
-     * waiter that never wins selection never runs (#504); naming it here is what gets it
+     * waiter that never wins selection never runs. Naming it here gets it
      * dispatched. Only a waiter that is itself a surviving candidate this poll is named; one that
      * is not due, is running, or conflicts stays with the admission gate's record.
      *

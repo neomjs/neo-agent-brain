@@ -11,8 +11,13 @@ import {
     isRepoDue,
     isStarvedOrderInverted,
     resolveMinimumBackoffCapMs,
-    resolveRepoBaseCadenceMs
+    resolveRepoBaseCadenceMs,
+    tenantRepoKey
 } from '../../../../../../../ai/daemons/orchestrator/scheduling/tenantRepoSync.mjs';
+
+test('tenantRepoKey preserves the persisted tenant and repository format', () => {
+    expect(tenantRepoKey({tenantId: 'tenant-a', repoSlug: 'org/repo'})).toBe('tenant-a/org/repo');
+});
 
 test.describe('tenantRepoSync trigger (#11790)', () => {
     test('returns null when disabled', () => {
@@ -591,7 +596,7 @@ test.describe('isBackoffMarginCollapsed (#17386)', () => {
     });
 
     test('the remedy number is the predicate\'s own threshold, not a second computation of it', () => {
-        // RA-3's root cause: the WARN previously said "raise ABOVE base + floor(base * ratio)" while the
+        // The warning previously said "raise ABOVE base + floor(base * ratio)" while the
         // predicate and the leaf docblock both said "at least". Two statements of one remedy, and the
         // untested one was wrong. `resolveMinimumBackoffCapMs` exists so the message prints the value the
         // predicate compares against — this arm is what makes them provably the same number.
@@ -612,7 +617,7 @@ test.describe('isBackoffMarginCollapsed (#17386)', () => {
     });
 
     test('resolveRepoBaseCadenceMs is the ONE site both the scheduler and the guard resolve the base from', () => {
-        // RA-4: the docblock claimed the check "cannot drift from the behaviour it describes" while the
+        // The old docblock claimed the check "cannot drift from the behaviour it describes" while the
         // base-cadence fallback was restated at the call site. Now shared — and this arm is what makes
         // the claim checkable rather than a promise.
         expect(resolveRepoBaseCadenceMs({repo: {cadenceMs: 5000}, globalCadenceMs: HALF_HOUR})).toBe(5000);
