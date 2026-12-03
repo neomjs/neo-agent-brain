@@ -95,6 +95,20 @@ export function absentOf(presence) {
 }
 
 /**
+ * @summary The seats the Fleet's verbose presence answer reports as `dark`, including dark seats whose wake route
+ * reads `reachable`. Empty when unreadable. Rotation wake planning prefers non-dark seats ahead of dark-but-reachable
+ * seats, and dark-but-reachable seats ahead of absent seats.
+ * @param {Object|null} presence A verbose `who_is_online` payload: `{agents: [{identity, state}]}`.
+ * @returns {String[]}
+ */
+export function darkOf(presence) {
+    const rows = Array.isArray(presence?.agents) ? presence.agents : [];
+
+    return rows.filter(row => typeof row?.identity === 'string' && row.state === 'dark')
+        .map(row => row.identity)
+}
+
+/**
  * @summary The GitHub repositories the seats work on: each working repository and other repository
  * without a non-GitHub `forge`.
  * @param {Object[]} definitions

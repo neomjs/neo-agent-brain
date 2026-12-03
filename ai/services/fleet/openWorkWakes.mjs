@@ -46,6 +46,9 @@ import {OPEN_WORK_QUERY_COSTS}                                                  
 /** @summary How long a holder's delivered wake may stay unanswered before its holder reads silent. */
 export const HOLDER_SILENT_MS = 4 * 60 * 60 * 1000;
 
+/** @summary How long an admitted rotation wake may stay unanswered after delivery before handing off to another seat. */
+export const ROTATION_SILENT_MS = 30 * 60 * 1000;
+
 /**
  * @summary The kinds that only inform their holder: the next step waits on someone else, so there is nothing a
  * rotation seat could take over. They wake a reachable holder once and never escalate.
@@ -144,15 +147,20 @@ function wakeOf(row, seat, role, kind, episode, holder = null, ciRepair = null) 
  *     wake. Absence is inferred, so it orders the rotation's pick rather than blocking it: such a seat is picked only
  *     when no other seat qualifies, and an admitted slot moves on from it once one does. Held work ignores it, except
  *     that an absent author's PR holds no place in the merge line ({@link mergeLineOf}).
+ * @param {String[]|null} [options.darkSeats=null] Native seats whose presence reads `dark`, including dark seats whose
+ *     wake route reads `reachable`. Rotation prefers active (non-dark, non-absent) seats ahead of dark-but-reachable
+ *     seats, and dark-but-reachable seats ahead of absent seats, while preserving non-same-lab priority over same-lab
+ *     fallback so sleeping seats with working wake receivers still wake when no active seat qualifies.
  * @param {Boolean} [options.quiet=false] Baseline the observed actions without admitting sends.
  * @param {Object<String, {state: String, at: String|null}>|null} [options.deliveries=null] Delivery verdicts of admitted
- *     holder wakes, by the message id their slot recorded (`projectMessageDelivery`). Only `delivered` can make a holder
- *     silent; any other verdict, or none, escalates nothing.
+ *     holder and rotation wakes, by the message id their slot recorded (`projectMessageDelivery`). Only `delivered`
+ *     can certify silence ({@link HOLDER_SILENT_MS} for holders, {@link ROTATION_SILENT_MS} for rotation slots); any
+ *     other verdict, or none, escalates or hands off nothing.
  * @param {Object<String,String>|null} [options.seatFamilies=null] Native seat to its model family, read with the route
  *     map. Without it no approval of a named outside PR counts, so a round that plans one reads it and plans again.
  * @returns {{wakes: Object[], ledger: Object|null}} Inputs are never mutated.
  */
-export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown', rotationSeats, exhaustedUntil = null, absentSeats = null, quiet = false, deliveries = null, seatFamilies = null}) {
+export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown', rotationSeats, exhaustedUntil = null, absentSeats = null, darkSeats = null, quiet = false, deliveries = null, seatFamilies = null}) {
     const
         wakes   = [],
         holding = Object.fromEntries(Object.entries(ledger?.holding ?? {}).map(([key, entry]) =>
@@ -180,20 +188,22 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
         rotationRoute = seat => exhaustedUntil && Object.hasOwn(exhaustedUntil, seat) && exhaustedUntil[seat] > now
             ? 'unreachable' : routeOf(seat),
         absent        = new Set(Array.isArray(absentSeats) ? absentSeats : []),
-        // An admitted holder wake the receiver recorded `delivered` at least HOLDER_SILENT_MS ago
-        silent        = ({messageId}) => {
+        dark          = new Set(Array.isArray(darkSeats) ? darkSeats : []),
+        // An admitted wake the receiver recorded `delivered` at least `thresholdMs` ago
+        silent        = ({messageId}, thresholdMs = HOLDER_SILENT_MS) => {
             const verdict = deliveries && typeof messageId === 'string' && Object.hasOwn(deliveries, messageId) ? deliveries[messageId] : null;
 
-            return verdict?.state === 'delivered' && now - Date.parse(verdict.at) >= HOLDER_SILENT_MS
+            return verdict?.state === 'delivered' && now - Date.parse(verdict.at) >= thresholdMs
         },
         rotationSlot  = (row, kind, holder) => JSON.stringify([row.repo, row.number, row.head, 'rotation', kind, ...(holder ? [holder] : [])]);
 
     /**
      * Holds one rotation-routed slot: an outside PR's action, or an escalation naming the holder it never picks.
-     * An admitted slot stays admitted until its seat reads absent, the plane took its wake and an unwoken seat qualifies;
-     * a quiet round baselines. A pick without an eligible seat stays pending, under a placeholder recipient that is
-     * never the holder. A slot that leaves a seat after a failed submission counts that seat as woken: the plane may
-     * have taken the wake before its answer was lost.
+     * An admitted slot stays admitted until its seat reads absent or stays silent past {@link ROTATION_SILENT_MS} after
+     * a confirmed delivery, the plane took its wake, and an unwoken seat qualifies; a quiet round baselines. A pick
+     * without an eligible seat stays pending, under a placeholder recipient that is never the holder. A slot that
+     * leaves a seat after a failed submission counts that seat as woken: the plane may have taken the wake before its
+     * answer was lost.
      */
     const rotate = (row, kind, holder = null) => {
         const
@@ -223,13 +233,22 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             // A seat of a lab the PR names never picks it while another seat answers
             sameLab = labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [],
             route   = quiet ? () => 'unknown' : rotationRoute,
+            active  = quiet ? route : seat => absent.has(seat) || dark.has(seat) ? 'unreachable' : rotationRoute(seat),
             present = quiet ? route : seat => absent.has(seat) ? 'unreachable' : rotationRoute(seat),
             keep    = holder ? [holder] : [],
             // The seats this slot handed on from: a wake to one again would only repeat its first receipt
             woken   = prior?.handedFrom ?? [],
-            // Nobody of another lab answers: the whole roster picks, so the PR is never left unrouted
-            pick    = (byRoute, skip = woken) => pickRotationSeat(row, kind, roster, byRoute, [...keep, ...skip, ...sameLab]) ??
-                (sameLab.length ? pickRotationSeat(row, kind, roster, byRoute, [...keep, ...skip]) : null),
+            // Prefer non-same-lab active seats, then non-same-lab dark-but-reachable seats (preserving cold wakes
+            // ahead of same-lab fallback), then same-lab present seats, then the full roster only when every seat is absent
+            pickTier     = (byRoute, skip = woken, excludeLabs = sameLab) =>
+                pickRotationSeat(row, kind, roster, byRoute, [...keep, ...skip, ...excludeLabs]),
+            pickPresent  = (skip = woken) =>
+                pickTier(active, skip) ??
+                pickTier(present, skip) ??
+                (sameLab.length ? pickTier(active, skip, []) ?? pickTier(present, skip, []) : null),
+            pickFallback = (skip = woken) =>
+                pickTier(route, skip) ??
+                (sameLab.length ? pickTier(route, skip, []) : null),
             // A re-pick keeps the slot's failed submissions counted, so a failing escalation stays bounded
             hold    = (seat, status) => {
                 const handedFrom = prior?.attempts && prior.wake.to !== seat && !woken.includes(prior.wake.to) ? [...woken, prior.wake.to] : woken;
@@ -245,7 +264,8 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             // Only a wake the plane took hands on: a spent slot has no receipt, so its count stays the last word
             const
                 handedFrom = [...woken, prior.wake.to],
-                next       = !quiet && absent.has(prior.wake.to) && prior.messageId ? pick(present, handedFrom) : null;
+                next       = !quiet && prior.messageId && (absent.has(prior.wake.to) || silent(prior, ROTATION_SILENT_MS))
+                    ? pickPresent(handedFrom) : null;
 
             if (next) {
                 // A new recipient is a new wake, so its submissions count afresh
@@ -255,7 +275,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             return;
         }
 
-        const seat = pick(present) ?? pick(route);
+        const seat = pickPresent() ?? pickFallback();
 
         if (seat && !quiet) {
             wakes.push(hold(seat, 'admitted').wake)

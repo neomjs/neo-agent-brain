@@ -1,6 +1,6 @@
-import {expect, test}                                    from '@playwright/test';
-import {createHash}                                      from 'node:crypto';
-import {pickRotationSeat, planOpenWorkWakes, wakeGateOf} from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {expect, test}                                                        from '@playwright/test';
+import {createHash}                                                          from 'node:crypto';
+import {pickRotationSeat, planOpenWorkWakes, ROTATION_SILENT_MS, wakeGateOf} from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {
     OPEN_WORK_QUERY_COSTS,
     OPEN_WORK_OUTSIDE_SNAPSHOT,
@@ -1824,5 +1824,122 @@ test.describe('openWorkWakes — a parent\'s last sub closing wakes each steward
         const quietStep = quietRun.step(1, [], {transitions: [closeout(1)]}, {quiet: true});
         expect(quietStep.wakes).toEqual([]);
         expect(quietStep.ledger.pendingMerges).toEqual({});
+    });
+});
+
+test.describe('openWorkWakes — dark-seat preference and delivery-certified rotation silence handoff (#2003)', () => {
+    test('rotation prefers active seats over dark-but-reachable seats, keeps cold wakes ahead of absent and same-lab fallback', () => {
+        const
+            GEMINI                 = '@neo-gemini',
+            roster                 = [ADA, GPT, GEMINI],
+            outside                = {kind: 'outside', seat: null, login: 'contributor'},
+            offset                 = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % roster.length,
+            [first, second, third] = [0, 1, 2].map(step => roster[(offset + step) % roster.length]),
+            fresh                  = () => {
+                const run = journey();
+                run.step(0, [{owner: outside, ci: 'pending'}], {}, {rotationSeats: roster});
+                return run
+            };
+
+        // Active seat beats dark-but-reachable hashed seat, and dark-but-reachable beats absent
+        expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, darkSeats: [first, third], absentSeats: [third]
+        }).wakes.map(({to, kind}) => ({to, kind}))).toEqual([{to: second, kind: 'triage-outside'}]);
+
+        // When no active seat qualifies, dark-but-reachable still wakes ahead of absent seats
+        expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, darkSeats: roster, absentSeats: [second, third]
+        }).wakes.map(wake => wake.to)).toEqual([first]);
+
+        // When every non-same-lab seat is dark-but-reachable and only same-lab is online, non-same-lab cold wake still wins
+        const
+            families   = {[ADA]: 'claude', [GEMINI]: 'gemini', [GPT]: 'gpt'},
+            namedGpt   = {owner: outside, ci: 'green', disclosedFamilies: ['gpt']},
+            coldNonLab = fresh().step(1, [namedGpt], {}, {
+                rotationSeats: roster, seatFamilies: families, darkSeats: [ADA, GEMINI], absentSeats: []
+            });
+        expect([ADA, GEMINI]).toContain(coldNonLab.wakes[0]?.to);
+
+        // When every non-same-lab seat is absent, an online same-lab seat still serves as the fallback
+        const absentNonLab = fresh().step(1, [namedGpt], {}, {
+            rotationSeats: roster, seatFamilies: families, darkSeats: [ADA, GEMINI], absentSeats: [ADA, GEMINI]
+        });
+        expect(absentNonLab.wakes.map(wake => wake.to)).toEqual([GPT]);
+
+        // When every seat is absent, the hashed seat is still picked as before
+        expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, darkSeats: roster, absentSeats: roster
+        }).wakes.map(wake => wake.to)).toEqual([first])
+    });
+
+    test('admitted rotation slots hand off once on delivery-certified silence without looping or altering holder silence', () => {
+        const
+            GEMINI                 = '@neo-gemini',
+            roster                 = [ADA, GPT, GEMINI],
+            outside                = {kind: 'outside', seat: null, login: 'contributor'},
+            offset                 = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % roster.length,
+            [first, second, third] = [0, 1, 2].map(step => roster[(offset + step) % roster.length]),
+            silentMinutes          = ROTATION_SILENT_MS / 60000,
+            run                    = journey(),
+            slot                   = () => Object.values(run.ledger().holding)[0];
+
+        run.step(0, [{owner: outside, ci: 'pending'}], {}, {rotationSeats: roster});
+        const [initial] = run.step(1, [{owner: outside, ci: 'green'}], {}, {rotationSeats: roster, darkSeats: roster}).wakes;
+        expect(initial.to).toBe(first);
+        Object.assign(slot(), {messageId: 'MESSAGE:rot-1', attempts: 2});
+
+        // Young delivery, non-delivered verdict, missing verdict, or quiet round produce zero handoff
+        expect(run.step(1 + silentMinutes - 1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, deliveries: {'MESSAGE:rot-1': {state: 'delivered', at: iso(1)}}
+        }).wakes).toEqual([]);
+        expect(run.step(1 + silentMinutes, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, deliveries: {'MESSAGE:rot-1': {state: 'failed', at: iso(1)}}
+        }).wakes).toEqual([]);
+        expect(run.step(1 + silentMinutes + 1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, deliveries: {}
+        }).wakes).toEqual([]);
+        expect(run.step(1 + silentMinutes + 2, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, quiet: true, deliveries: {'MESSAGE:rot-1': {state: 'delivered', at: iso(1)}}
+        }).wakes).toEqual([]);
+
+        // Confirmed delivery past ROTATION_SILENT_MS hands off, preferring an active unwoken seat over a dark seat
+        const handoff1 = run.step(1 + silentMinutes + 3, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, darkSeats: [first, second], deliveries: {'MESSAGE:rot-1': {state: 'delivered', at: iso(1)}}
+        });
+        expect(handoff1.wakes.map(({to, kind, episode}) => ({to, kind, episode})))
+            .toEqual([{to: third, kind: 'triage-outside', episode: initial.episode}]);
+        expect(slot()).toMatchObject({status: 'admitted', handedFrom: [first]});
+        expect(slot()).not.toHaveProperty('attempts');
+
+        // Next seat receives its own full ROTATION_SILENT_MS window measured from its own delivery timestamp
+        Object.assign(slot(), {messageId: 'MESSAGE:rot-2'});
+        const delivered2 = 1 + silentMinutes + 4;
+        expect(run.step(delivered2 + silentMinutes - 1, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, deliveries: {'MESSAGE:rot-2': {state: 'delivered', at: iso(delivered2)}}
+        }).wakes).toEqual([]);
+
+        // Past second delivery's ROTATION_SILENT_MS, hands off to the last unwoken seat (even if dark+reachable)
+        const handoff2 = run.step(delivered2 + silentMinutes, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, darkSeats: [second], deliveries: {'MESSAGE:rot-2': {state: 'delivered', at: iso(delivered2)}}
+        });
+        expect(handoff2.wakes.map(({to, episode}) => ({to, episode}))).toEqual([{to: second, episode: initial.episode}]);
+        expect(slot()).toMatchObject({status: 'admitted', wake: {to: second}, handedFrom: [first, third]});
+
+        // Once every eligible seat is in handedFrom, silence produces zero duplicate wakes or re-pick loops
+        Object.assign(slot(), {messageId: 'MESSAGE:rot-3'});
+        const delivered3 = delivered2 + silentMinutes + 1;
+        expect(run.step(delivered3 + silentMinutes + 10, [{owner: outside, ci: 'green'}], {}, {
+            rotationSeats: roster, deliveries: {'MESSAGE:rot-3': {state: 'delivered', at: iso(delivered3)}}
+        }).wakes).toEqual([]);
+        expect(slot()).toMatchObject({status: 'admitted', wake: {to: second}, handedFrom: [first, third]});
+
+        // Existing holder wakes still wait for HOLDER_SILENT_MS (4h), never escalating at ROTATION_SILENT_MS
+        const held = journey();
+        held.step(0, [{ci: 'pending'}], {}, {rotationSeats: roster});
+        held.step(1, [{ci: 'red'}], {}, {rotationSeats: roster});
+        Object.values(held.ledger().holding)[0].messageId = 'MESSAGE:holder-1';
+        expect(held.step(1 + silentMinutes + 10, [{ci: 'red'}], {}, {
+            rotationSeats: roster, deliveries: {'MESSAGE:holder-1': {state: 'delivered', at: iso(1)}}
+        }).wakes).toEqual([])
     });
 });
