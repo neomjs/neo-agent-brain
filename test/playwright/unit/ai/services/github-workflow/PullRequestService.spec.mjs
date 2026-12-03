@@ -1405,38 +1405,29 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
 
     test.describe('competingPullRequests on shared close targets', () => {
         const makeDeps = ({body, competingByIssue = {}, competingError = null}) => {
-            const
-                snap  = pullRequest({body}),
-                snaps = [snap, snap];
-            let queryCall = 0,
-                restCall  = 0;
+            const snap = pullRequest({body});
+            const deps = dependencies({snapshots: [snap, snap]});
 
             return {
-                now  : () => new Date('2026-07-29T08:00:00.000Z'),
+                ...deps,
                 query: async (document, variables) => {
-                    queryCall++;
-
-                    if (document.includes('closedByPullRequestsReferences')) {
-                        if (competingError) {
-                            throw competingError;
-                        }
-
-                        return competingByIssue[variables.issueNumber] ?? {
-                            repository: {
-                                issue: {
-                                    closedByPullRequestsReferences: {
-                                        pageInfo: {hasNextPage: false},
-                                        nodes   : []
-                                    }
-                                }
-                            }
-                        };
+                    if (!document.includes('closedByPullRequestsReferences')) {
+                        return deps.query(document, variables);
                     }
 
-                    return {repository: {pullRequest: snaps[Math.min(queryCall - 1, snaps.length - 1)]}};
-                },
-                rest : async () => RULES,
-                calls: () => ({queryCall, restCall})
+                    if (competingError) throw competingError;
+
+                    return competingByIssue[variables.issueNumber] ?? {
+                        repository: {
+                            issue: {
+                                closedByPullRequestsReferences: {
+                                    pageInfo: {hasNextPage: false},
+                                    nodes   : []
+                                }
+                            }
+                        }
+                    };
+                }
             };
         };
 
@@ -1494,6 +1485,14 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
             expect(summary.competingPullRequests).toEqual(expected);
             expect(full.verdict).toBe('merge-ready-observed');
             expect(full.marker).toMatch(/^\[merge-eligible]/);
+
+            const noFamilySource = await project({
+                ...makeDeps({body, competingByIssue}),
+                readFamilySource: async () => ({state: 'unavailable', code: 'family-source-unconfigured'})
+            });
+            expect(noFamilySource.competingPullRequests).toEqual(expected);
+            expect(noFamilySource.verdict).toBe('unavailable');
+            expect(noFamilySource.marker).toBeUndefined();
         });
 
         test('returns an empty list with no close target or no other open PRs, and unknown when the read fails or truncates (AC-2)', async () => {
