@@ -69,6 +69,37 @@ test.describe('Neo.ai.graph.queries.Traversal', () => {
         expect(pathIds).toEqual(['A', 'B', 'E']);
     });
 
+    test('getPaths should honor maxDepth: 0 without falling back to the default', async () => {
+        // 0 is falsy, so `config.maxDepth || 3` would incorrectly expand to depth 3.
+        let results = getPaths(db, 'A', { maxDepth: 0 });
+        expect(results.map(n => n.id)).toEqual(['A']);
+    });
+
+    test('getPaths should default maxDepth to 3 when omitted or undefined', async () => {
+        let omitted = getPaths(db, 'A').map(n => n.id).sort();
+        let explicit = getPaths(db, 'A', { maxDepth: undefined }).map(n => n.id).sort();
+        let depthThree = getPaths(db, 'A', { maxDepth: 3 }).map(n => n.id).sort();
+
+        expect(omitted).toEqual(depthThree);
+        expect(explicit).toEqual(depthThree);
+        // Depth 0–3 from A reaches A, B, C, D, E (F is isolated)
+        expect(omitted).toEqual(['A', 'B', 'C', 'D', 'E']);
+    });
+
+    test('getPaths with maxDepth: 0 still applies matchPredicate without expanding', async () => {
+        let miss = getPaths(db, 'A', {
+            maxDepth      : 0,
+            matchPredicate: (node) => node.properties.type === 'Microservice'
+        });
+        expect(miss).toEqual([]);
+
+        let hit = getPaths(db, 'E', {
+            maxDepth      : 0,
+            matchPredicate: (node) => node.properties.type === 'Microservice'
+        });
+        expect(hit.map(n => n.id)).toEqual(['E']);
+    });
+
     test('getPaths should correctly handle matchPredicate lambda filtering', async () => {
         // Find only nodes marked as Microservice
         let results = getPaths(db, 'A', {
