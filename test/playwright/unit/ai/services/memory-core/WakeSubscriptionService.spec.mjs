@@ -3352,12 +3352,12 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
               T0ms = new Date(T0).getTime(),
               iso  = ms => new Date(ms).toISOString();
 
-        function seedAgent(id, {participationStatus = 'active', family = 'claude', githubLogin = id, ...extra} = {}) {
+        function seedAgent(id, {accountType = 'agent', participationStatus = 'active', family = 'claude', githubLogin = id, ...extra} = {}) {
             GraphService.upsertNode({
                 id,
                 type      : 'AgentIdentity',
                 name      : id,
-                properties: {participationStatus, family, displayName: id, githubLogin, ...extra}
+                properties: {accountType, participationStatus, family, displayName: id, githubLogin, ...extra}
             });
         }
 
@@ -3495,8 +3495,8 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
 
         test('a row without a displayName takes the stored name, as an auto-provisioned identity has none (#1772)', async () => {
-            GraphService.upsertNode({id: '@neo-provisioned-named', type: 'AgentIdentity', name: 'Nova', properties: {participationStatus: 'active'}});
-            GraphService.upsertNode({id: '@neo-provisioned-bare',  type: 'AgentIdentity', properties: {participationStatus: 'active'}});
+            GraphService.upsertNode({id: '@neo-provisioned-named', type: 'AgentIdentity', name: 'Nova', properties: {accountType: 'agent', participationStatus: 'active'}});
+            GraphService.upsertNode({id: '@neo-provisioned-bare',  type: 'AgentIdentity', properties: {accountType: 'agent', participationStatus: 'active'}});
             seedAgent('@neo-rostered-named', {displayName: 'Rosa'});
 
             const
@@ -4129,6 +4129,33 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             expect(result.idle).not.toContain('@neo-t-dark');
             expect(result.idle).not.toContain('@neo-t-never');
             expect(result.summary).toContain(`${result.online.length} online`);
+        });
+
+        test('excludes AgentIdentity nodes without a member accountType while retaining agents, people, and benched agents', async () => {
+            seedAgent('@neo-member-agent', {accountType: 'agent'});
+            seedActivity('@neo-member-agent', {timestamp: iso(T0ms - 2 * 60 * 1000)});
+            seedAgent('@neo-member-human', {accountType: 'human'});
+            seedAgent('@neo-member-benched', {accountType: 'agent', participationStatus: 'operator_benched'});
+            GraphService.upsertNode({id: '@fixture-no-account-type', type: 'AgentIdentity', name: '@fixture-no-account-type', properties: {}});
+            seedActivity('@fixture-no-account-type', {timestamp: iso(T0ms - 2 * 60 * 1000)});
+            GraphService.upsertNode({id: '@fixture-sentinel', type: 'AgentIdentity', name: '@fixture-sentinel', properties: {accountType: 'sentinel'}});
+
+            const terse      = await WakeSubscriptionService.whoIsOnline({now: new Date(T0)}),
+                  allListed  = [...terse.online, ...terse.idle, ...terse.dark, ...terse.benched, ...terse.neverConnected],
+                  verbose    = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)}),
+                  verboseIds = verbose.agents.map(agent => agent.identity);
+
+            expect(terse.online).toContain('@neo-member-agent');
+            expect(terse.neverConnected).toContain('@neo-member-human');
+            expect(terse.benched).toContain('@neo-member-benched');
+            expect(allListed).not.toContain('@fixture-no-account-type');
+            expect(allListed).not.toContain('@fixture-sentinel');
+
+            expect(verboseIds).toContain('@neo-member-agent');
+            expect(verboseIds).toContain('@neo-member-human');
+            expect(verboseIds).toContain('@neo-member-benched');
+            expect(verboseIds).not.toContain('@fixture-no-account-type');
+            expect(verboseIds).not.toContain('@fixture-sentinel');
         });
 
         test('verbose:true returns the full per-agent projection + signalStatus (no terse summary)', async () => {

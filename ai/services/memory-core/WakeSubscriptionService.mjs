@@ -16,6 +16,7 @@ import {buildWakeDigest, getHighestWakePriority}                                
 import {holdsWakes, SESSION_ROTATE_TRIGGER}                                                     from '../../daemons/wake/sessionRotation.mjs';
 import {getActiveSessionRotateRoutes, readSunsetReceipt}                                        from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
+import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
 import {resolveResidentFamilyById}                                                              from '../graph/agentFamilyResolution.mjs';
 import {PRESENCE_STATES}                                                                        from '../fleet/fleetPresenceStateAdapter.mjs';
 import {deriveReviewLoad, REVIEW_LOAD_TRAIL_HORIZON_MS}                                         from './helpers/reviewLoadProjection.mjs';
@@ -1267,12 +1268,13 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Reads live `AgentIdentity` nodes for the liveness projection (authoritative,
+     * @summary Reads live member `AgentIdentity` nodes for the liveness projection (authoritative,
      * runtime-mutable `participationStatus`), optionally filtered by model family. Uses the same
      * `json_extract($.label)` SQLite pattern as the presence reads so the projection reflects the
-     * durable node row, not a possibly-stripped in-memory cache stub.
+     * durable node row, not a possibly-stripped in-memory cache stub, and applies
+     * {@link isMemberIdentityNode} so nodes without a member `accountType` are excluded.
      * @param {String} [family] Optional model-family filter.
-     * @returns {Object[]} Parsed AgentIdentity node objects.
+     * @returns {Object[]} Parsed member AgentIdentity node objects.
      * @protected
      */
     _listAgentIdentityNodes(family) {
@@ -1293,6 +1295,8 @@ class WakeSubscriptionService extends Base {
                 logger.warn(`[WakeSubscription] who_is_online: skipped unparseable AgentIdentity row: ${error.message}`);
                 continue;
             }
+
+            if (!isMemberIdentityNode(node)) continue;
 
             // Era-chain-first for rostered residents (the identity trail owns the family fact);
             // the node's flat family/modelFamily properties remain the fallback for

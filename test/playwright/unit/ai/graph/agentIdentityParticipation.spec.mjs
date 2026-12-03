@@ -2,6 +2,7 @@ import {test, expect} from '@playwright/test';
 import Database       from 'better-sqlite3';
 import {
     agentIdentitiesOf,
+    isMemberIdentityNode,
     memberLoginsOf,
     participationByIdentity,
     readAgentIdentityNodes
@@ -70,6 +71,8 @@ test.describe('ai/graph/agentIdentityParticipation', () => {
             {id: '@fixture-leftover', properties: {}}
         ];
 
+        expect(nodes.map(isMemberIdentityNode)).toEqual([true, true, false]);
+        expect(isMemberIdentityNode({id: '@sentinel', properties: {accountType: 'sentinel'}})).toBe(false);
         expect(agentIdentitiesOf(nodes)).toEqual(['@their-agent']);
         expect(memberLoginsOf(nodes)).toEqual(['their-agent', 'owner-login']);
         expect(memberLoginsOf(nodes, {formerLogins: true})).toEqual(['their-agent', 'their-old-handle', 'owner-login'])
