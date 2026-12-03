@@ -835,7 +835,7 @@ async function readCompetingPullRequests({owner, repo, prNumber, closeTargets, q
                 data       = await query(GET_ISSUE_COMPETING_PULL_REQUESTS, {owner, repo, issueNumber}),
                 connection = data?.repository?.issue?.closedByPullRequestsReferences;
 
-            if (!connection || !Array.isArray(connection.nodes) || connection.pageInfo?.hasNextPage === true) {
+            if (!connection || !Array.isArray(connection.nodes) || connection.pageInfo?.hasNextPage !== false) {
                 failed = true;
                 audit.push({
                     source : 'github-graphql:competing-pull-requests',

@@ -1480,6 +1480,24 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
             }));
             expect(missingIssue.competingPullRequests).toBe('unknown');
 
+            const missingPageInfo = await project(makeDeps({
+                body,
+                competingByIssue: {20782: {repository: {issue: {closedByPullRequestsReferences: {nodes: []}}}}}
+            }));
+            expect(missingPageInfo.competingPullRequests).toBe('unknown');
+            expect(missingPageInfo.audit).toContainEqual(expect.objectContaining({
+                source : 'github-graphql:competing-pull-requests',
+                issue  : 20782,
+                outcome: 'failed',
+                reason : 'unreadable'
+            }));
+
+            const malformedPageInfo = await project(makeDeps({
+                body,
+                competingByIssue: {20782: {repository: {issue: {closedByPullRequestsReferences: {pageInfo: {}, nodes: []}}}}}
+            }));
+            expect(malformedPageInfo.competingPullRequests).toBe('unknown');
+
             const truncated = await project(makeDeps({
                 body,
                 competingByIssue: {
