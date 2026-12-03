@@ -29,6 +29,7 @@ import {
     buildPullRequestsWithBeliefQuery,
     FETCH_PULL_REQUESTS,
     GET_CONVERSATION,
+    GET_ISSUE_COMPETING_PULL_REQUESTS,
     GET_MERGE_READINESS
 } from './queries/pullRequestQueries.mjs';
 import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}
@@ -593,6 +594,7 @@ function normalizeMergeReadinessSnapshot(pullRequest) {
         // only the declared author login points the drift signal at what matters: a change to the
         // declared author invalidates the read, a typo fix in the description does not.
         authorSelfIdLogin: parseSelfIdLogin(pullRequest.body ?? '') ?? null,
+        closeTargets     : [...new Set(collectPrCloseTargets(pullRequest.body ?? ''))].sort((a, b) => a - b),
         // An outside author's family is the one the pull request names, so the snapshot keeps
         // GitHub's association and the DERIVED families, never the body or the commit messages.
         // Commits past the read may name more families, so a read that did not reach the end says so.
@@ -805,6 +807,110 @@ function createMergeReadinessFailure({
 }
 
 /**
+ * @summary Reads open sibling pull requests closing any of the same close-target issues, sorted by creation time.
+ *
+ * Returns an empty list when no close target is declared or no other open pull request closes it, and returns
+ * `'unknown'` (never an empty list) if any close-target lookup fails, returns malformed data, or truncates.
+ * @param {Object}   options
+ * @param {String}   options.owner        Repository owner.
+ * @param {String}   options.repo         Repository name.
+ * @param {Number}   options.prNumber     Current pull request number (excluded from the result).
+ * @param {Number[]} options.closeTargets Deduplicated close-target issue numbers.
+ * @param {Function} options.query        GraphQL query runner.
+ * @returns {Promise<{value: Array<{number: Number, author: String|null, createdAt: String, isDraft: Boolean}>|'unknown', audit: Object[]}>}
+ */
+async function readCompetingPullRequests({owner, repo, prNumber, closeTargets, query}) {
+    if (!closeTargets.length) {
+        return {value: [], audit: []};
+    }
+
+    const
+        byNumber = new Map(),
+        audit    = [];
+    let failed = false;
+
+    for (const issueNumber of closeTargets) {
+        try {
+            const
+                data       = await query(GET_ISSUE_COMPETING_PULL_REQUESTS, {owner, repo, issueNumber}),
+                connection = data?.repository?.issue?.closedByPullRequestsReferences;
+
+            if (!connection || !Array.isArray(connection.nodes) || connection.pageInfo?.hasNextPage === true) {
+                failed = true;
+                audit.push({
+                    source : 'github-graphql:competing-pull-requests',
+                    issue  : issueNumber,
+                    outcome: 'failed',
+                    reason : connection?.pageInfo?.hasNextPage === true ? 'truncated' : 'unreadable'
+                });
+                continue;
+            }
+
+            let malformed = false;
+
+            for (const node of connection.nodes) {
+                if (!node || typeof node !== 'object') {
+                    malformed = true;
+                    break;
+                }
+
+                if (node.number === prNumber || (node.state && node.state !== 'OPEN')) {
+                    continue;
+                }
+
+                if (!Number.isInteger(node.number) || node.number < 1 || typeof node.createdAt !== 'string' || !node.createdAt) {
+                    malformed = true;
+                    break;
+                }
+
+                if (!byNumber.has(node.number)) {
+                    byNumber.set(node.number, {
+                        number   : node.number,
+                        author   : node.author?.login ?? null,
+                        createdAt: node.createdAt,
+                        isDraft  : Boolean(node.isDraft)
+                    });
+                }
+            }
+
+            if (malformed) {
+                failed = true;
+                audit.push({
+                    source : 'github-graphql:competing-pull-requests',
+                    issue  : issueNumber,
+                    outcome: 'failed',
+                    reason : 'malformed'
+                });
+            } else {
+                audit.push({
+                    source : 'github-graphql:competing-pull-requests',
+                    issue  : issueNumber,
+                    outcome: 'read'
+                });
+            }
+        } catch (error) {
+            failed = true;
+            audit.push({
+                source : 'github-graphql:competing-pull-requests',
+                issue  : issueNumber,
+                outcome: 'failed',
+                message: error.message
+            });
+        }
+    }
+
+    if (failed) {
+        return {value: 'unknown', audit};
+    }
+
+    const competing = [...byNumber.values()].sort(
+        (a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number
+    );
+
+    return {value: competing, audit};
+}
+
+/**
  * @summary Folds the merge-readiness reply's per-check lists into one entry per emitted check.
  *
  * `emittedContexts`, `contextStates[].emissions` and `emittedOnly` carry the same check nodes, a
@@ -952,8 +1058,15 @@ async function buildMergeReadinessProjection({
         });
     }
 
-    const snapshot          = finalSnapshot;
-    const requiredContexts  = finalRequiredContexts;
+    const snapshot         = finalSnapshot;
+    const requiredContexts = finalRequiredContexts;
+    const competing        = await readCompetingPullRequests({
+        owner,
+        repo,
+        prNumber,
+        closeTargets: snapshot.closeTargets,
+        query
+    });
     const comparison        = compareRequiredAndEmittedContexts(requiredContexts, snapshot.checks.nodes);
     const reviewSourceReady = snapshot.reviewRequests.available &&
         !snapshot.reviewRequests.hasNextPage &&
@@ -1121,16 +1234,17 @@ async function buildMergeReadinessProjection({
     const observationId = digestValue(observationCore);
     const result        = {
         ...observationCore,
-        projection      : MERGE_READINESS_PROJECTION,
+        projection           : MERGE_READINESS_PROJECTION,
         observationId,
-        mergeStateStatus: snapshot.mergeStateStatus,
-        reviewDecision  : snapshot.reviewDecision,
-        reviewRequests  : reviewRequests ?? null,
-        emittedContexts : snapshot.checks.nodes,
-        emittedOnly     : comparison.emittedOnly,
+        mergeStateStatus     : snapshot.mergeStateStatus,
+        reviewDecision       : snapshot.reviewDecision,
+        reviewRequests       : reviewRequests ?? null,
+        competingPullRequests: competing.value,
+        emittedContexts      : snapshot.checks.nodes,
+        emittedOnly          : comparison.emittedOnly,
         checksGreen,
         checksVerdict,
-        verdict         : sourceMergeReady ? 'merge-ready-observed' : 'not-merge-ready',
+        verdict              : sourceMergeReady ? 'merge-ready-observed' : 'not-merge-ready',
         certification,
         // Artifact truth leads; instrument truth follows as an independent clause. An unbound
         // certifier is equally unbound on a perfect and a broken PR, so it cannot rewrite the
@@ -1156,6 +1270,7 @@ async function buildMergeReadinessProjection({
         advisories: predicate.advisories.map(message => ({code: 'APPROVAL_ANCHOR_STALE', message})),
         audit     : [
             ...audit,
+            ...competing.audit,
             {source: 'validateMergeReady', call: 1, outcome: sourceMergeReady ? 'positive' : 'negative'},
             {
                 source : 'memory-core-identity',

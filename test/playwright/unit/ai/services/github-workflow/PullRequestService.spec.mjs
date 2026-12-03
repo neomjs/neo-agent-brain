@@ -1345,6 +1345,174 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         expect(checks.marker).toBeUndefined();
         expect(reviewers.marker).toBeUndefined();
     });
+
+    test.describe('competingPullRequests on shared close targets', () => {
+        const makeDeps = ({body, competingByIssue = {}, competingError = null}) => {
+            const
+                snap  = pullRequest({body}),
+                snaps = [snap, snap];
+            let queryCall = 0,
+                restCall  = 0;
+
+            return {
+                now  : () => new Date('2026-07-29T08:00:00.000Z'),
+                query: async (document, variables) => {
+                    queryCall++;
+
+                    if (document.includes('closedByPullRequestsReferences')) {
+                        if (competingError) {
+                            throw competingError;
+                        }
+
+                        return competingByIssue[variables.issueNumber] ?? {
+                            repository: {
+                                issue: {
+                                    closedByPullRequestsReferences: {
+                                        pageInfo: {hasNextPage: false},
+                                        nodes   : []
+                                    }
+                                }
+                            }
+                        };
+                    }
+
+                    return {repository: {pullRequest: snaps[Math.min(queryCall - 1, snaps.length - 1)]}};
+                },
+                rest : async () => RULES,
+                calls: () => ({queryCall, restCall})
+            };
+        };
+
+        test('lists other open PRs closing the same issue in creation order without blocking readiness (AC-1)', async () => {
+            const {GET_ISSUE_COMPETING_PULL_REQUESTS} = await import(
+                '../../../../../../ai/services/github-workflow/queries/pullRequestQueries.mjs'
+            );
+
+            expect(GET_ISSUE_COMPETING_PULL_REQUESTS).toContain('closedByPullRequestsReferences(first: 20, includeClosedPrs: false)');
+
+            const body             = 'Resolves #20782\nResolves #20790\n\nAuthored by Vega (Claude Opus 5, Claude Code).';
+            const competingByIssue = {
+                20782: {
+                    repository: {
+                        issue: {
+                            closedByPullRequestsReferences: {
+                                pageInfo: {hasNextPage: false},
+                                nodes   : [
+                                    {number: 20789, state: 'OPEN',   isDraft: true,  createdAt: '2026-11-11T17:17:00Z', author: {login: 'later-author'}},
+                                    {number: 16029, state: 'OPEN',   isDraft: false, createdAt: '2026-11-11T17:00:00Z', author: {login: 'neo-opus-vega'}},
+                                    {number: 20784, state: 'OPEN',   isDraft: false, createdAt: '2026-11-11T16:54:00Z', author: {login: 'earlier-author'}},
+                                    {number: 20780, state: 'CLOSED', isDraft: false, createdAt: '2026-11-11T15:00:00Z', author: {login: 'closed-author'}}
+                                ]
+                            }
+                        }
+                    }
+                },
+                20790: {
+                    repository: {
+                        issue: {
+                            closedByPullRequestsReferences: {
+                                pageInfo: {hasNextPage: false},
+                                nodes   : [
+                                    {number: 20784, state: 'OPEN', isDraft: false, createdAt: '2026-11-11T16:54:00Z', author: {login: 'earlier-author'}}
+                                ]
+                            }
+                        }
+                    }
+                }
+            };
+
+            const full    = await project(makeDeps({body, competingByIssue}));
+            const summary = await PullRequestService.getConversation({
+                pr_number        : 16029,
+                projection       : 'merge-readiness',
+                identityAssertion: IDENTITY
+            }, makeDeps({body, competingByIssue}));
+
+            const expected = [
+                {number: 20784, author: 'earlier-author', createdAt: '2026-11-11T16:54:00Z', isDraft: false},
+                {number: 20789, author: 'later-author',   createdAt: '2026-11-11T17:17:00Z', isDraft: true}
+            ];
+
+            expect(full.competingPullRequests).toEqual(expected);
+            expect(summary.competingPullRequests).toEqual(expected);
+            expect(full.verdict).toBe('merge-ready-observed');
+            expect(full.marker).toMatch(/^\[merge-eligible]/);
+        });
+
+        test('returns an empty list with no close target or no other open PRs, and unknown when the read fails or truncates (AC-2)', async () => {
+            const noTargetDeps = makeDeps({body: 'Authored by Vega (Claude Opus 5, Claude Code).'});
+            const noTarget     = await project(noTargetDeps);
+
+            expect(noTarget.competingPullRequests).toEqual([]);
+            expect(noTargetDeps.calls().queryCall).toBe(2);
+
+            const body     = 'Resolves #20782\n\nAuthored by Vega (Claude Opus 5, Claude Code).';
+            const onlySelf = await project(makeDeps({
+                body,
+                competingByIssue: {
+                    20782: {
+                        repository: {
+                            issue: {
+                                closedByPullRequestsReferences: {
+                                    pageInfo: {hasNextPage: false},
+                                    nodes   : [{number: 16029, state: 'OPEN', isDraft: false, createdAt: '2026-11-11T17:00:00Z', author: {login: 'neo-opus-vega'}}]
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+
+            expect(onlySelf.competingPullRequests).toEqual([]);
+
+            const threw = await project(makeDeps({body, competingError: new Error('rate limited')}));
+            expect(threw.competingPullRequests).toBe('unknown');
+            expect(threw.verdict).toBe('merge-ready-observed');
+            expect(threw.audit).toContainEqual(expect.objectContaining({
+                source : 'github-graphql:competing-pull-requests',
+                issue  : 20782,
+                outcome: 'failed'
+            }));
+
+            const missingIssue = await project(makeDeps({
+                body,
+                competingByIssue: {20782: {repository: {issue: null}}}
+            }));
+            expect(missingIssue.competingPullRequests).toBe('unknown');
+
+            const truncated = await project(makeDeps({
+                body,
+                competingByIssue: {
+                    20782: {
+                        repository: {
+                            issue: {
+                                closedByPullRequestsReferences: {
+                                    pageInfo: {hasNextPage: true},
+                                    nodes   : [{number: 20784, state: 'OPEN', isDraft: false, createdAt: '2026-11-11T16:54:00Z', author: {login: 'earlier-author'}}]
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+            expect(truncated.competingPullRequests).toBe('unknown');
+            expect(truncated.audit).toContainEqual(expect.objectContaining({
+                source : 'github-graphql:competing-pull-requests',
+                issue  : 20782,
+                outcome: 'failed',
+                reason : 'truncated'
+            }));
+        });
+
+        test('get_conversation tool handbook names competingPullRequests and its unknown fallback (AC-3)', () => {
+            const specPath = path.resolve(process.cwd(), 'ai/mcp/server/github-workflow/openapi.yaml');
+            const doc      = yaml.load(fs.readFileSync(specPath, 'utf8'));
+            const desc     = doc.paths['/pull-requests/{pr_number}/conversation'].get.description;
+
+            expect(desc).toContain('competingPullRequests');
+            expect(desc).toContain('unknown');
+        });
+    });
 });
 
 import {test, expect}    from '@playwright/test';
