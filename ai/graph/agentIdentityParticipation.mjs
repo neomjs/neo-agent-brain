@@ -58,6 +58,16 @@ export function agentIdentitiesOf(nodes) {
 }
 
 /**
+ * @summary Whether an AgentIdentity node records a member account type (`agent` or `human`). A node with no
+ * `accountType` or a non-member class (e.g. a sentinel or test-fixture stub) is not a member.
+ * @param {Object} node An AgentIdentity `{id, properties}` record.
+ * @returns {Boolean}
+ */
+export function isMemberIdentityNode(node) {
+    return MEMBER_ACCOUNT_TYPES.has(node?.properties?.accountType)
+}
+
+/**
  * @summary The bare GitHub logins of the plane's members, its agents and its people, as their nodes record them:
  * `githubLogin`, else the node id, which a signed-in principal's node is keyed by. With `formerLogins`, every
  * earlier login a node keeps is included too.
@@ -68,7 +78,7 @@ export function agentIdentitiesOf(nodes) {
  */
 export function memberLoginsOf(nodes, {formerLogins = false} = {}) {
     return [...new Set(nodes
-        .filter(node => MEMBER_ACCOUNT_TYPES.has(node.properties?.accountType))
+        .filter(isMemberIdentityNode)
         .flatMap(node => [node.properties.githubLogin ?? node.id, ...(formerLogins ? node.properties.formerLogins ?? [] : [])])
         .filter(login => typeof login === 'string' && login)
         .map(login => login.replace(/^@/, '')))]
