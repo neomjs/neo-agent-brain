@@ -30,8 +30,10 @@
  *
  * An owed reply to an outside comment is planned beside the holder, under its own slot, and escalates as a holder's
  * wake does. Its episode is the owed turn's time, so the slot starts over when a member answers and a later outside
- * turn is owed. An untouched outside PR's triage covers every turn before it; a later turn goes to the seat that
- * triaged it.
+ * turn is owed. An active `triage-outside` slot covers every turn before it and pins later turns to the seat it woke;
+ * without one (e.g. `approve-runs`, pending CI, outside `repair-ci`, or an unowned PR), an untouched reply rides the
+ * rotation under an episode-bound slot that baselines first observations and carries across head pushes without
+ * double-waking.
  *
  * An outside PR that names a model is never handed by the rotation to a seat of a lab it names (operator ruling,
  * 2026-11-14); a seat whose family is unknown stays eligible. When no other seat answers, the whole roster picks, so
@@ -200,17 +202,21 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
         rotationSlot  = (row, kind, holder) => JSON.stringify([row.repo, row.number, row.head, 'rotation', kind, ...(holder ? [holder] : [])]);
 
     /**
-     * Holds one rotation-routed slot: an outside PR's action, or an escalation naming the holder it never picks.
-     * An admitted slot stays admitted until its seat reads absent — or, for ownerless rotation slots without a named
-     * holder, stays silent past {@link ROTATION_SILENT_MS} after a confirmed delivery — the plane took its wake, and an
-     * unwoken seat qualifies; a quiet round baselines. A pick without an eligible seat stays pending, under a
-     * placeholder recipient that is never the holder. A slot that leaves a seat after a failed submission counts that
-     * seat as woken: the plane may have taken the wake before its answer was lost.
+     * Holds one rotation-routed slot: an outside PR's action, an episode-bound rotation reply, or an escalation naming
+     * the holder it never picks. An admitted slot stays admitted until its seat reads absent — or, for ownerless
+     * rotation slots without a named holder, stays silent past {@link ROTATION_SILENT_MS} after a confirmed delivery —
+     * the plane took its wake, and an unwoken seat qualifies; a quiet round baselines. When an explicit `episode` is
+     * supplied (e.g. `respond-comment`), the slot resets on episode change, carries across head pushes while the
+     * episode is unchanged, and keeps a baselined episode quiet until a new episode opens.
      */
-    const rotate = (row, kind, holder = null) => {
+    const rotate = (row, kind, holder = null, {episode: explicitEpisode = null, baseline: rowBaseline = false} = {}) => {
         const
-            slot            = rotationSlot(row, kind, holder),
-            previous        = holding[slot],
+            slot     = rotationSlot(row, kind, holder),
+            previous = explicitEpisode && holding[slot]?.wake?.episode !== explicitEpisode ? undefined : holding[slot],
+            settled  = explicitEpisode && !previous
+                ? Object.values(holding).find(({wake}) =>
+                    wake.pr === row.key && wake.role === 'rotation' && wake.kind === kind && wake.episode === explicitEpisode)
+                : undefined,
             outsideRepair   = kind === 'repair-ci' && row.owner?.kind === 'outside',
             evidence        = outsideRepair ? ciRepairEvidenceOf(row) : null,
             classification  = outsideRepair ? activeCiRepairClassification(row) : null,
@@ -220,39 +226,41 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             renewed         = outsideRepair && previous && knownKey &&
                 (hasRepairRecord && knownKey !== previousKey || knownKey === previousKey &&
                     previous.ciRepairDisposition === 'content' && classification?.kind === 'mechanical'),
-            prior   = renewed ? undefined : previous,
-            episode = prior?.wake?.episode ?? state.observedAt,
-            lastKey = outsideRepair ? knownKey ?? previousKey : null,
-            disposition = classification?.kind ?? (knownKey && knownKey !== previousKey ? null : prior?.ciRepairDisposition),
-            repairRecord = outsideRepair ? {
+            carried         = settled ? {...settled, wake: wakeOf(row, settled.wake.to, 'rotation', kind, explicitEpisode, holder, null)} : undefined,
+            prior           = renewed ? undefined : previous ?? carried,
+            episode         = explicitEpisode ?? prior?.wake?.episode ?? state.observedAt,
+            holdBaseline    = explicitEpisode ? rowBaseline : quiet,
+            lastKey         = outsideRepair ? knownKey ?? previousKey : null,
+            disposition     = classification?.kind ?? (knownKey && knownKey !== previousKey ? null : prior?.ciRepairDisposition),
+            repairRecord    = outsideRepair ? {
                 ...(lastKey ? {ciRepairEvidenceKey: lastKey} : {}),
                 ...(lastKey && disposition ? {ciRepairDisposition: disposition} : {})
             } : {},
             incompleteReads = outsideRepair ? ciIncompleteReadsOf(row) : [],
-            ciRepair = outsideRepair ? {evidenceKey: knownKey, kind: classification?.kind === 'mechanical' ? 'mechanical' : 'unclassified',
+            ciRepair        = outsideRepair ? {evidenceKey: knownKey, kind: classification?.kind === 'mechanical' ? 'mechanical' : 'unclassified',
                 ...(incompleteReads.length ? {incompleteReads} : {})} : null,
-            labs    = labsOf(row),
+            labs            = labsOf(row),
             // A seat of a lab the PR names never picks it while another seat answers
-            sameLab = labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [],
-            route   = quiet ? () => 'unknown' : rotationRoute,
-            active  = quiet ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active') ? 'unreachable' : rotationRoute(seat),
-            present = quiet ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active' && seatPresence[seat] !== 'reachable') ? 'unreachable' : rotationRoute(seat),
-            keep    = holder ? [holder] : [],
+            sameLab         = labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [],
+            route           = holdBaseline ? () => 'unknown' : rotationRoute,
+            active          = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active') ? 'unreachable' : rotationRoute(seat),
+            present         = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active' && seatPresence[seat] !== 'reachable') ? 'unreachable' : rotationRoute(seat),
+            keep            = holder ? [holder] : [],
             // The seats this slot handed on from: a wake to one again would only repeat its first receipt
-            woken   = prior?.handedFrom ?? [],
+            woken           = prior?.handedFrom ?? [],
             // Prefer non-same-lab active seats, then non-same-lab dark-but-reachable seats (preserving cold wakes
             // ahead of same-lab fallback), then same-lab present seats, then the full roster only when none qualifies
-            pickTier     = (byRoute, skip = woken, excludeLabs = sameLab) =>
+            pickTier        = (byRoute, skip = woken, excludeLabs = sameLab) =>
                 pickRotationSeat(row, kind, roster, byRoute, [...keep, ...skip, ...excludeLabs]),
-            pickPresent  = (skip = woken) =>
+            pickPresent     = (skip = woken) =>
                 pickTier(active, skip) ??
                 pickTier(present, skip) ??
                 (sameLab.length ? pickTier(active, skip, []) ?? pickTier(present, skip, []) : null),
-            pickFallback = (skip = woken) =>
+            pickFallback    = (skip = woken) =>
                 pickTier(route, skip) ??
                 (sameLab.length ? pickTier(route, skip, []) : null),
             // A re-pick keeps the slot's failed submissions counted, so a failing escalation stays bounded
-            hold    = (seat, status) => {
+            hold            = (seat, status) => {
                 const handedFrom = prior?.attempts && prior.wake.to !== seat && !woken.includes(prior.wake.to) ? [...woken, prior.wake.to] : woken;
 
                 return holding[slot] = {wake: wakeOf(row, seat, 'rotation', kind, episode, holder, ciRepair), status,
@@ -275,15 +283,21 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 holding[slot] = {wake: wakeOf(row, next, 'rotation', kind, episode, holder, ciRepair), status: 'admitted', ...repairRecord, handedFrom};
                 wakes.push(holding[slot].wake)
             } else if (outsideRepair) holding[slot] = {...prior, ...repairRecord};
+            else if (carried) holding[slot] = prior;
+            return;
+        }
+
+        if (explicitEpisode && prior?.status === 'baseline') {
+            if (carried) holding[slot] = prior;
             return;
         }
 
         const seat = pickPresent() ?? pickFallback();
 
-        if (seat && !quiet) {
+        if (seat && !holdBaseline) {
             wakes.push(hold(seat, 'admitted').wake)
         } else {
-            hold(seat ?? [prior?.wake?.to, ...roster, '@rotation'].find(item => item && item !== holder), quiet ? 'baseline' : 'pending')
+            hold(seat ?? [prior?.wake?.to, ...roster, '@rotation'].find(item => item && item !== holder), holdBaseline ? 'baseline' : 'pending')
         }
     };
 
@@ -324,12 +338,15 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
     };
 
     /**
-     * Holds the reply an outside comment is owed. Nobody engaged means an untouched outside PR: its admitted triage
-     * covers the turns before it, and a later turn goes to the seat the triage woke. The episode already held stays
-     * the episode while no member turn after it shows, so a conversation page that slides mints no second reply.
+     * Holds the reply an outside comment is owed. When no seat is engaged yet, an active `triage-outside` slot covers
+     * turns up to its episode and pins later turns to its seat; without an active triage slot, an existing seat-held
+     * reply stays held across holder transitions (avoiding drops or duplicate wakes) and an uncovered comment rides the
+     * rotation bound to `responder.episode`.
      */
     const respond = (row, rowBaseline) => {
-        const held = Object.values(holding).find(({wake}) => wake.pr === row.key && wake.kind === 'respond-comment')?.wake.episode ?? null;
+        const
+            existing = Object.values(holding).find(({wake}) => wake.pr === row.key && wake.kind === 'respond-comment') ?? null,
+            held     = existing?.wake.episode ?? null;
 
         let responder = responderOf(row, {held});
 
@@ -338,14 +355,25 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
         let {role, ids} = responder;
 
         if (role === 'rotation') {
-            const triage = holding[JSON.stringify([row.repo, row.number, row.head, 'rotation', 'triage-outside'])];
+            const
+                triageSlot = rotationSlot(row, 'triage-outside'),
+                triage     = current.has(triageSlot) ? holding[triageSlot] : null;
 
-            responder = triage?.status === 'admitted' && native(triage.wake.to) ? responderOf(row, {held, since: triage.wake.episode}) : null;
+            if (triage?.status === 'admitted' && native(triage.wake.to)) {
+                responder = responderOf(row, {held, since: triage.wake.episode});
 
-            if (!responder) return;
+                if (!responder) return;
 
-            role = 'reviewer';
-            ids  = [triage.wake.to]
+                role = 'reviewer';
+                ids  = [triage.wake.to]
+            } else if (existing && existing.wake.role !== 'rotation' && native(existing.wake.to) &&
+                Date.parse(responder.episode) <= Date.parse(existing.wake.episode)) {
+                holdSeat(row, existing.wake.to, existing.wake.role, responder.kind, rowBaseline, existing.wake.episode);
+                return
+            } else {
+                rotate(row, responder.kind, null, {episode: responder.episode, baseline: rowBaseline});
+                return
+            }
         }
 
         for (const seat of ids.filter(native)) holdSeat(row, seat, role, responder.kind, rowBaseline, responder.episode)
@@ -392,26 +420,20 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             }
         }
 
-        if (!incomplete) respond(row, rowBaseline);
-
         if (holder.role === 'rotation' && REASONS[holder.kind]) {
-            rotate(row, holder.kind);
-            continue
-        }
+            rotate(row, holder.kind)
+        } else if (holder.role === 'author' && row.owner?.kind === 'unowned' && REASONS[holder.kind] && !NOTICE_KINDS.has(holder.kind)) {
+            // The author owes the action, and no seat is the author: once per head, like any rotation action
+            rotate(row, 'unowned')
+        } else if (REASONS[holder.kind]) {
+            const seats = holder.role === 'reviewer' ||
+                holder.role === 'author' && row.owner?.kind === 'seat'
+                ? holder.ids.filter(native) : [];
 
-        // The author owes the action, and no seat is the author: once per head, like any rotation action
-        if (holder.role === 'author' && row.owner?.kind === 'unowned' && REASONS[holder.kind] && !NOTICE_KINDS.has(holder.kind)) {
-            rotate(row, 'unowned');
-            continue
-        }
-
-        const seats = holder.role === 'reviewer' ||
-            holder.role === 'author' && row.owner?.kind === 'seat'
-            ? holder.ids.filter(native) : [];
-
-        if (REASONS[holder.kind]) {
             for (const seat of seats) holdSeat(row, seat, holder.role, holder.kind, rowBaseline)
         }
+
+        if (!incomplete) respond(row, rowBaseline)
     }
 
     for (const transition of state.transitions ?? []) {

@@ -1540,3 +1540,66 @@ test.describe('wireFleetOpenWorkWakes — known-presence tiers and ownerless sil
         await round.stop()
     });
 });
+
+test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slots', () => {
+    test('persisted rotation respond-comment slots pass validateLedger across restarts and open fresh episodes after replies', async () => {
+        const
+            GPT       = '@neo-gpt',
+            directory = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-open-work-respond-')),
+            sends     = [],
+            said      = (m, by = 'login:contributor', member = false) => ({at: iso(m), by, member}),
+            outside   = (m, turns) => ({
+                observedAt: iso(m), coverage: 'complete', transitions: [], pulses: [{at: iso(-1500)}, {at: iso(m)}],
+                snapshot  : {closed: {}, complete: true, rows: {
+                    'acme/app#7': {
+                        key      : 'acme/app#7', repo: 'acme/app', number: 7, head: HEAD,
+                        owner    : {kind: 'outside', seat: null, login: 'contributor'},
+                        ci       : 'red', runApproval: 'action_required', verdict: null, mergeable: 'MERGEABLE', draft: false,
+                        requested: [], reviews: [], opinions: [], turns, partial: false, observedAt: iso(m)
+                    }
+                }}
+            });
+        let minute = 0;
+
+        try {
+            const wire = () => wireFleetOpenWorkWakes({
+                registry     : {getDataDir: () => directory},
+                rotationSeats: [SEAT, GPT], gateOf: openGate, now: () => at(minute),
+                admitWake    : async message => ({messageId: `MESSAGE:${sends.push(message)}`}),
+                log          : {}
+            });
+
+            let round = wire();
+            await round(outside(0, []));
+            minute = 1;
+            await round(outside(1, [said(1)]));
+
+            const firstReplies = sends.filter(message => message.kind === 'respond-comment');
+            expect(firstReplies).toHaveLength(1);
+            expect(firstReplies[0]).toMatchObject({kind: 'respond-comment', episode: iso(1)});
+
+            const persisted = JSON.parse(fs.readFileSync(path.join(directory, 'open-work-wakes.json'), 'utf8'));
+            const slotKey   = JSON.stringify(['acme/app', 7, HEAD, 'rotation', 'respond-comment']);
+            expect(persisted.holding[slotKey]).toMatchObject({
+                status   : 'admitted',
+                messageId: expect.stringMatching(/^MESSAGE:/),
+                wake     : {role: 'rotation', kind: 'respond-comment', episode: iso(1)}
+            });
+
+            // Restart from persisted ledger: validateLedger accepts the rotation respond-comment slot and sends no duplicate
+            await round.stop();
+            round = wire();
+            minute = 2;
+            await round(outside(2, [said(1)]));
+            expect(sends.filter(message => message.kind === 'respond-comment')).toHaveLength(1);
+
+            // Non-seat member replies, then contributor posts again: new episode wakes cleanly
+            minute = 3;
+            await round(outside(3, [said(1), said(3, 'login:tobiu', true)]));
+            minute = 4;
+            await round(outside(4, [said(1), said(3, 'login:tobiu', true), said(4)]));
+            expect(sends.filter(message => message.kind === 'respond-comment').map(message => message.episode)).toEqual([iso(1), iso(4)]);
+            await round.stop()
+        } finally { fs.rmSync(directory, {recursive: true, force: true}) }
+    });
+});
