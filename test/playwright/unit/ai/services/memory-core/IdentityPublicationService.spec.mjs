@@ -92,6 +92,10 @@ test('boot composition preserves signed bytes, physical refusal and coherent fou
             assert.equal((await service.start()).state, 'bound');
             assert.equal((await service.start()).state, 'bound');
             assert.equal(service.getIdentityPublicationLineage().reservation.originRunId, reserved.reservation.originRunId);
+            const absent = service.getIdentityPublicationSnapshot({operationId: 'baseline'});
+            assert.equal(absent.code, 'membership-unknown');
+            assert.equal(absent.publicationObservation.baseline, 'absent');
+            assert.deepEqual(absent.publicationObservation.receipt, {state: 'not-found', operationId: 'baseline'});
             const now = Date.now();
             const operation = {kind: 'baseline', operationId: 'baseline', effectiveAt: now,
                 expectedPlaneRevision: 0, bindings: []};
@@ -103,7 +107,7 @@ test('boot composition preserves signed bytes, physical refusal and coherent fou
             assert.equal(boundary.admit(token).body.state, 'accepted');
             assert.equal(receivedToken, token);
             assert.equal(boundary.admit(token).body.state, 'idempotent');
-            const read = service.getIdentityPublicationSnapshot({target: {planeId: 'forged'}, clock: () => 0});
+            const read = service.getIdentityPublicationSnapshot({operationId: 'baseline', target: {planeId: 'forged'}, clock: () => 0});
             assert.equal(read.state, 'available');
             assert.deepEqual(read.snapshot.target, target);
             assert.equal(read.snapshot.counts.subjects, 1);
@@ -111,6 +115,9 @@ test('boot composition preserves signed bytes, physical refusal and coherent fou
             assert.deepEqual(read.snapshot.founding, seed);
             assert.equal(read.snapshot.foundingRevision, 1);
             assert.equal(read.snapshot.foundingProvenance.sourceRevision, 'fixture-reviewed-source');
+            assert.equal(read.publicationObservation.receipt.state, 'found');
+            assert.equal(read.publicationObservation.receipt.result.operationId, 'baseline');
+            assert.equal(service.getIdentityPublicationSnapshot({operationId: null}).code, 'publication-operation-selector-invalid');
             const retainedSource = read.snapshot.foundingProvenance;
             assert.deepEqual(service.getFoundingIdentities(founder), ['@founder']);
             assert.deepEqual(service.getFoundingIdentities({...founder, providerUserId: 'newcomer'}), []);

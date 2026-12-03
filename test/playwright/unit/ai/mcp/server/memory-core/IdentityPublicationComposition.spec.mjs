@@ -27,7 +27,9 @@ function compositionScript(root, scenario) {
         await import('neo.mjs/src/core/_export.mjs');
         const RequestContextService = (await import(url('ai/mcp/server/shared/services/RequestContextService.mjs'))).default;
         const {stringifyCanonicalJson: canonical} = await import(url('ai/services/shared/canonicalJson.mjs'));
-        const {IDENTITY_PUBLICATION_LIMITS: caps} = await import(url('ai/services/shared/identityPublicationOperation.mjs'));
+        const {IDENTITY_PUBLICATION_LIMITS: caps, validateIdentityPublicationOperation} = await import(url('ai/services/shared/identityPublicationOperation.mjs'));
+        const {familyLineageHead} = await import(url('ai/services/shared/identityPublicationKeys.mjs'));
+        const {compileIdentityPublicationBoot} = await import(url('ai/services/memory-core/helpers/identityPublicationBoot.mjs'));
         const {IDENTITY_PUBLICATION_MAX_COMPACT_BYTES} = await import(url('ai/services/shared/identityPublicationSignature.mjs'));
         const {compileFoundingFamilySeed} = await import(url('ai/graph/identityFoundingSeed.mjs'));
         const {consumeIdentityPublicationBoot, readIdentityPublicationLineage} = await import(url('ai/services/memory-core/helpers/identityPublicationLineage.mjs'));
@@ -47,6 +49,9 @@ function compositionScript(root, scenario) {
             attemptId: 'fixture-attempt', kid: capacity ? maximumId : 'fixture-key', originRunId: '123e4567-e89b-42d3-a456-426614174000'}, trust: null};
         const reserveText = canonical(reserve), boundText = canonical({...reserve,
             trust: [{kid: reserve.reservation.kid, publicKey: key.publicKey.export({type: 'spki', format: 'der'}).toString('base64url')}]});
+        const expectedLineage = {issuer: reserve.issuer, reservation: {...reserve.reservation},
+            fingerprint: compileIdentityPublicationBoot(boundText, target).descriptor.trust[0].fingerprint};
+        expectedLineage.head = familyLineageHead({planeId: target.planeId, ...expectedLineage});
         const seedFor = family => compileFoundingFamilySeed({identities: [{id: '@founder', type: 'AgentIdentity',
             properties: {accountType: 'agent', modelFamily: family}}], subjects: [{identityKey: '@founder',
             subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: 'founder'}}]});
@@ -315,7 +320,7 @@ function compositionScript(root, scenario) {
                 assert.deepEqual(bytes(), retained);
                 qualified = createIdentityPublicationClient({baseUrl: 'http://127.0.0.1:' + transport.httpServer.address().port + '/mcp',
                     credential: 'fixture-pat', expectedIdentity: '@fixture-operator', expectedTarget: target});
-                assert.deepEqual(await qualified.readSnapshot(), result);
+                assert.deepEqual(await qualified.readSnapshot(), {state: 'available', snapshot: result.snapshot});
             } else {
                 await boot(reserveText);
                 assert.equal(planeAssertions, 1, 'coherent provisioned placement reaches the existing assertion');
@@ -330,7 +335,17 @@ function compositionScript(root, scenario) {
                 await boot(boundText, foundingText);
                 await connect();
                 assert.equal((await read('get_identity_publication_lineage')).structuredContent.state, 'bound');
-                assert.equal((await read('get_identity_publication_snapshot')).structuredContent.code, 'membership-unknown');
+                const bootstrap = (await read('get_identity_publication_snapshot', {operationId: baseline.operationId})).structuredContent;
+                assert.equal(bootstrap.code, 'membership-unknown');
+                assert.equal(bootstrap.publicationObservation.baseline, 'absent');
+                assert.equal(bootstrap.publicationObservation.revision, 0);
+                assert.deepEqual(bootstrap.publicationObservation.lineage, expectedLineage);
+                const clientOptions = {baseUrl: 'http://127.0.0.1:' + transport.httpServer.address().port + '/mcp',
+                    credential: 'fixture-pat', expectedIdentity: '@fixture-operator', expectedTarget: target};
+                qualified = createIdentityPublicationClient(clientOptions);
+                assert.deepEqual(await qualified.readSnapshot(), {state: 'unavailable', code: 'membership-unknown'});
+                assert.deepEqual(await qualified.readPublicationObservation({expectedLineage, operationId: baseline.operationId}),
+                    {state: 'available', publicationObservation: bootstrap.publicationObservation});
                 const before = bytes();
                 assert.equal((await post('ordinary-pat-is-not-a-publication')).status, 401);
                 for (const patch of [{audience: 'wrong'}, {purpose: 'bridge'}, {clock: 0}, {target},
@@ -340,23 +355,46 @@ function compositionScript(root, scenario) {
                 assert.equal(accepted.status, 201); assert.equal(accepted.body.state, 'accepted');
                 assert.equal(receivedToken, compact);
                 assert.equal((await post(compact)).body.state, 'idempotent');
+                const receiptRead = await read('get_identity_publication_snapshot', {operationId: baseline.operationId});
+                assert.equal(receiptRead.isError, false, 'registered read accepts the bounded operation selector');
+                assert.deepEqual(receiptRead.structuredContent.publicationObservation.receipt.result, accepted.body.receipt);
+                assert.equal(receiptRead.structuredContent.publicationObservation.receipt.state, 'found');
+                assert.equal(receiptRead.structuredContent.publicationObservation.receipt.digest, validateIdentityPublicationOperation(baseline).digest);
+                const afterAdmission = bytes();
+                const expiredAt = Date.now() + 300001;
+                try {
+                    Date.now = () => expiredAt;
+                    const expired = await post(compact);
+                    assert.equal(expired.status, 401, 'an expired carrier cannot replay its retained receipt');
+                    assert.equal(expired.body.error.code, 'outside-validity');
+                    const recovered = await qualified.readPublicationObservation({expectedLineage, operationId: baseline.operationId});
+                    assert.equal(recovered.state, 'available');
+                    assert.deepEqual(recovered.publicationObservation.receipt, receiptRead.structuredContent.publicationObservation.receipt);
+                    const missing = await qualified.readPublicationObservation({expectedLineage, operationId: 'never-dispatched'});
+                    assert.deepEqual(missing.publicationObservation.receipt, {state: 'not-found', operationId: 'never-dispatched'});
+                    assert.deepEqual(bytes(), afterAdmission, 'qualified reconciliation performs no admission or repair');
+                } finally {Date.now = actualNow;}
                 const snapshot = (await read('get_identity_publication_snapshot')).structuredContent;
                 assert.equal(snapshot.state, 'available'); assert.deepEqual(snapshot.snapshot.target, target);
                 assert.deepEqual(snapshot.snapshot.founding, seed); assert.equal(snapshot.snapshot.counts.subjects, 1);
                 assert.equal(snapshot.snapshot.counts.admittedSubjects, 0);
-                const clientOptions = {baseUrl: 'http://127.0.0.1:' + transport.httpServer.address().port + '/mcp',
-                    credential: 'fixture-pat', expectedIdentity: '@fixture-operator', expectedTarget: target};
-                qualified = createIdentityPublicationClient(clientOptions);
                 assert.deepEqual(await qualified.connect(), {state: 'bound'});
-                assert.deepEqual(await qualified.readSnapshot(), snapshot);
+                assert.deepEqual(await qualified.readSnapshot(), {state: 'available', snapshot: snapshot.snapshot});
                 const wrongPlane = createIdentityPublicationClient({...clientOptions, expectedTarget: {...target, dataRoot: target.dataRoot + '/wrong'}});
                 try {assert.equal((await wrongPlane.connect()).state, 'unavailable');}
                 finally {await wrongPlane.close(); wrongPlane.destroy();}
                 const retained = bytes();
-                for (const args of [{target: {planeId: 'wrong'}}, {clock: 0}, {bootText: reserveText}]) {
+                for (const args of [{target: {planeId: 'wrong'}}, {clock: 0}, {bootText: reserveText}, {issuer: 'other'}]) {
                     assert.equal((await read('get_identity_publication_snapshot', args)).isError, true);
                     assert.equal((await read('get_identity_publication_lineage', args)).isError, true);
                 }
+                for (const operationId of [null, '', 'x'.repeat(255)]) {
+                    const refused = await read('get_identity_publication_snapshot', {operationId});
+                    assert.ok(refused.isError || refused.structuredContent?.state === 'unavailable' &&
+                        refused.structuredContent.code === 'publication-operation-selector-invalid', JSON.stringify({operationId, refused}));
+                }
+                assert.equal((await read('get_identity_publication_snapshot', {operationId: ' padded '})).structuredContent.code,
+                    'publication-operation-selector-invalid');
                 assert.deepEqual(bytes(), retained);
                 await boot(boundText, canonical({sourceRevision: 'new-reference-same-seed', seed}));
                 await connect();
@@ -384,6 +422,9 @@ function compositionScript(root, scenario) {
                 const fenced = bytes();
                 assert.equal((await post(compact)).body.code, 'publication-restore-fenced');
                 assert.equal((await read('get_identity_publication_snapshot')).structuredContent.code, 'publication-restore-fenced');
+                qualified = createIdentityPublicationClient({...clientOptions,
+                    baseUrl: 'http://127.0.0.1:' + transport.httpServer.address().port + '/mcp'});
+                assert.equal((await qualified.readPublicationObservation({expectedLineage, operationId: baseline.operationId})).state, 'unavailable');
                 assert.equal((await read('get_identity_publication_lineage')).structuredContent.state, 'fenced');
                 assert.deepEqual(bytes(), fenced);
                 assert.ok(installs > 0);

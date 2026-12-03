@@ -4,7 +4,9 @@ import 'neo.mjs/src/core/_export.mjs';
 import {setup} from '../../../../setup.mjs';
 import IdentityPublicationClient, {createIdentityPublicationClient, validateIdentityPublicationSnapshot}
     from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
-import {familyMembershipKey}       from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import * as publicationClient from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
+import {familyAdmissionKey, familyLineageHead, familyMembershipKey}
+    from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 
 setup();
@@ -20,12 +22,12 @@ function snapshot() {
     const founding = structuredClone(compileFoundingFamilySeed({identities: [{id: '@founder', type: 'AgentIdentity',
         properties: {accountType: 'agent', modelFamily: 'gpt'}}], subjects: [{identityKey: '@founder', subject: founder}]}));
     return {version: 1, target: {...target}, revision: 2, baselineSince: 100, founding, foundingRevision: 1,
-        foundingProvenance: {sourceRevision: 'reviewed-source', installedAt: 90, issuer: 'issuer-a', lineageHead: 'identity-family-lineage-head-' + 'a'.repeat(64)},
+        foundingProvenance: {sourceRevision: 'reviewed-source', installedAt: 90, issuer: 'issuer-a', lineageHead: expectedLineage().head},
         counts            : {subjects: 2, admittedSubjects: 1, memberships: 1, declarations: 1, corrections: 0},
         subjects          : [{subject: {...subject}, membershipRevision: 1, admissionRevision: 1,
             bindings: [{bindingId, binding: structuredClone(binding), currentSeatId: 'seat-a'}],
             source  : {baselineSince: 100, revision: 2, memberships: [{bindingId, since: 100, until: null}],
-                declarations: [{admissionId: 'declaration-a', bindingId, operatorPrincipal: 'operator-a', since: 110,
+                declarations: [{admissionId: familyAdmissionKey({planeId: target.planeId, issuer: 'issuer-a', operationId: 'operation-a', kind: 'confirm'}), bindingId, operatorPrincipal: 'operator-a', since: 110,
                     revision: 2, family: 'gpt', model: null}], corrections: []}},
         {subject: {...founder}, membershipRevision: 0, admissionRevision: 0, bindings: [],
             source: {baselineSince: 100, revision: 2, memberships: [], declarations: [], corrections: []}}]};
@@ -45,7 +47,7 @@ function fixture({identities = [identity], targets = [target], response = () => 
                         const plane = targets[Math.min(ordinal, targets.length - 1)];
                         if (name === 'healthcheck') await probe?.();
                         return {structuredContent: name === 'list_permissions' ? {identity: identities[Math.min(ordinal, identities.length - 1)]} :
-                            name === 'healthcheck' ? {plane: {id: plane.planeId, dataRoot: plane.dataRoot}} : await response({ordinal})};
+                            name === 'healthcheck' ? {plane: {id: plane.planeId, dataRoot: plane.dataRoot}} : await response({ordinal, name, args})};
                     }},
                 transport: {async terminateSession() {session.terminated++;}}
             };
@@ -184,3 +186,267 @@ for (const code of ['publication-boot-unavailable', 'founding-source-conflict', 
         finally {await client.close(); client.destroy();}
     });
 }
+
+/** @summary Holds the independently provisioned bound lineage without adopting the response's identity. */
+function expectedLineage() {
+    const lineage = {issuer: 'issuer-a', reservation: {attemptId: 'attempt-a', kid: 'key-a',
+        originRunId: '11111111-1111-4111-8111-111111111111'}, fingerprint: 'sha256:' + 'a'.repeat(64)};
+    return {...lineage, head: familyLineageHead({planeId: target.planeId, ...lineage})};
+}
+
+/** @summary Produces the closed observation beside the existing snapshot response. */
+function publicationObservation({revision = 0, operationId, kind} = {}) {
+    const receipt = operationId === undefined ? {state: 'not-requested'} : {state: 'not-found', operationId};
+    if (kind) {
+        receipt.state = 'found'; receipt.digest = 'b'.repeat(64);
+        receipt.result = {operationId, kind, revision: kind === 'baseline' ? 1 : 2, admittedAt: kind === 'confirm' ? 110 : 100,
+            membershipRevision: kind === 'baseline' ? null : 1, admissionRevision: ['confirm', 'correct'].includes(kind) ? 1 : kind === 'baseline' ? null : 0,
+            bindingIds        : [bindingId], admissionId: ['confirm', 'correct'].includes(kind)
+                ? familyAdmissionKey({planeId: target.planeId, issuer: 'issuer-a', operationId, kind}) : null};
+    }
+    return {version: 1, target: {...target}, revision, baseline: revision === 0 ? 'absent' : 'present',
+        lineage: expectedLineage(), founding: {revision: 1, digest: snapshot().founding.digest}, receipt};
+}
+
+test('observes proven baseline absence without upgrading the ordinary family snapshot', async () => {
+    const value = publicationObservation(), {client, calls} = fixture({response: () =>
+        ({state: 'unavailable', code: 'membership-unknown', publicationObservation: value})});
+    try {
+        expect(await client.readPublicationObservation({expectedLineage: expectedLineage()}))
+            .toEqual({state: 'available', publicationObservation: value});
+        expect(await client.readSnapshot()).toEqual({state: 'unavailable', code: 'membership-unknown'});
+        expect(calls.map(call => call.name)).toEqual(['connect', 'list_permissions', 'healthcheck',
+            'get_identity_publication_snapshot', 'get_identity_publication_snapshot']);
+        expect(calls.at(-1).args).toEqual({});
+    } finally {await client.close(); client.destroy();}
+});
+
+test('observes a selected original receipt through the existing registered snapshot read', async () => {
+    const value           = publicationObservation({revision: 2, operationId: 'operation-a', kind: 'confirm'}),
+          {client, calls} = fixture({response: () => ({state: 'available', snapshot: snapshot(), publicationObservation: value})});
+    try {
+        const result = await client.readPublicationObservation({operationId: 'operation-a', expectedLineage: expectedLineage()});
+        expect(result).toEqual({state: 'available', publicationObservation: value});
+        expect(calls.at(-1)).toMatchObject({name: 'get_identity_publication_snapshot', args: {operationId: 'operation-a'}});
+        expect(result.publicationObservation).not.toBe(value);
+        expect(Object.isFrozen(result.publicationObservation.receipt.result.bindingIds)).toBe(true);
+    } finally {await client.close(); client.destroy();}
+});
+
+test('links a correction receipt to its original declaration binding', async () => {
+    const operationId = 'operation-correction';
+    const observation = publicationObservation({revision: 3, operationId, kind: 'correct'});
+    const sourceSnapshot = snapshot();
+    const admitted = sourceSnapshot.subjects[0];
+
+    Object.assign(observation.receipt.result, {revision: 3, admittedAt: 120, admissionRevision: 2});
+    sourceSnapshot.revision = 3;
+    sourceSnapshot.counts.corrections = 1;
+    sourceSnapshot.subjects.forEach(subject => {subject.source.revision = 3;});
+    admitted.admissionRevision = 2;
+    admitted.source.corrections.push({admissionId: observation.receipt.result.admissionId,
+        targetAdmissionId: admitted.source.declarations[0].admissionId, operatorPrincipal: 'operator-a', revision: 3,
+        family: 'claude', model: null});
+
+    const {client} = fixture({response: () => ({state: 'available', snapshot: sourceSnapshot, publicationObservation: observation})});
+    try {
+        expect(await client.readPublicationObservation({operationId, expectedLineage: expectedLineage()}))
+            .toEqual({state: 'available', publicationObservation: observation});
+    } finally {await client.close(); client.destroy();}
+});
+
+for (const [label, corrupt] of [
+    ['binding absent from the complete snapshot', response => {
+        response.publicationObservation.receipt.result.bindingIds = ['identity-family-membership-' + '0'.repeat(64)];
+    }],
+    ['admission absent from the complete snapshot', response => {
+        response.snapshot.subjects[0].source.declarations[0].admissionId = 'other-admission';
+    }]
+]) test('refuses a selected receipt with ' + label, async () => {
+    const response = {state: 'available', snapshot: snapshot(),
+        publicationObservation: publicationObservation({revision: 2, operationId: 'operation-a', kind: 'confirm'})};
+    corrupt(response);
+    expect(validateIdentityPublicationSnapshot(response.snapshot, target).valid).toBe(true);
+    expect(publicationClient.validateIdentityPublicationObservation(response.publicationObservation, target,
+        {operationId: 'operation-a', expectedLineage: expectedLineage()}).valid).toBe(true);
+    const {client} = fixture({response: () => response});
+    try {
+        expect(await client.readPublicationObservation({operationId: 'operation-a', expectedLineage: expectedLineage()}))
+            .toEqual({state: 'unavailable', code: 'family-publication-observation-invalid'});
+    } finally {await client.close(); client.destroy();}
+});
+
+test('requires independently held lineage and a valid selector before allocating a session', async () => {
+    for (const options of [{}, {expectedLineage: null}, {expectedLineage: {...expectedLineage(), head: 'forged'}},
+        {expectedLineage: expectedLineage(), operationId: ''},
+        {expectedLineage: expectedLineage(), operationId: 'é'.repeat(128)}]) {
+        const {client, calls} = fixture();
+        try {
+            expect(await client.readPublicationObservation(options)).toEqual({state: 'unavailable', code: 'family-publication-observation-invalid'});
+            expect(calls).toEqual([]);
+        } finally {await client.close(); client.destroy();}
+    }
+});
+
+for (const kind of ['baseline', 'bind', 'retire', 'rekey', 'confirm', 'correct']) {
+    test('validates the exact original ' + kind + ' receipt', () => {
+        const value = publicationObservation({revision: 3, operationId: 'operation-a', kind});
+        expect(publicationClient.validateIdentityPublicationObservation(value, target,
+            {operationId: 'operation-a', expectedLineage: expectedLineage()})).toEqual({valid: true, publicationObservation: value});
+    });
+}
+
+for (const [label, corrupt] of [
+    ['unknown root field', value => {value.current = true;}],
+    ['inherited lineage', value => {value.lineage = Object.create(value.lineage);}],
+    ['unsupported version', value => {value.version = 2;}],
+    ['absent positive revision', value => {value.baseline = 'absent';}],
+    ['present zero revision', value => {value.revision = 0;}],
+    ['negative zero', value => {value.revision = -0; value.baseline = 'absent';}],
+    ['missing founding', value => {delete value.founding;}],
+    ['founding revision', value => {value.founding.revision = 2;}],
+    ['founding digest', value => {value.founding.digest = 'a'.repeat(64);}],
+    ['reserve-only lineage', value => {value.lineage.fingerprint = null;}],
+    ['lineage unknown field', value => {value.lineage.publicKey = 'untrusted';}],
+    ['original run grammar', value => {value.lineage.reservation.originRunId = 'run-a';}],
+    ['lineage head', value => {value.lineage.head = 'identity-family-lineage-head-' + '0'.repeat(64);}],
+    ['wrong selected operation', value => {value.receipt.operationId = 'other';}],
+    ['unsolicited not-requested state', value => {value.receipt = {state: 'not-requested'};}],
+    ['unknown receipt field', value => {value.receipt.secret = 'untrusted';}],
+    ['logical digest', value => {value.receipt.digest = 'sha256:' + 'b'.repeat(64);}],
+    ['result operation', value => {value.receipt.result.operationId = 'other';}],
+    ['unknown operation kind', value => {value.receipt.result.kind = 'unknown';}],
+    ['future receipt revision', value => {value.receipt.result.revision = 4;}],
+    ['nonbaseline revision one', value => {value.receipt.result.revision = 1;}],
+    ['future subject counter', value => {value.receipt.result.membershipRevision = 3;}],
+    ['missing result field', value => {delete value.receipt.result.admittedAt;}],
+    ['nonfinite Date boundary', value => {value.receipt.result.admittedAt = Number.MAX_SAFE_INTEGER;}],
+    ['empty nonbaseline binding', value => {value.receipt.result.bindingIds = [];}],
+    ['duplicate binding', value => {value.receipt.result.bindingIds.push(bindingId);}],
+    ['noncanonical binding id', value => {value.receipt.result.bindingIds = ['foreign'];}],
+    ['declaration id', value => {value.receipt.result.admissionId = 'foreign';}],
+    ['zero declaration counter', value => {value.receipt.result.admissionRevision = 0;}]
+]) test('rejects malformed publication observation: ' + label, () => {
+    const value = publicationObservation({revision: 3, operationId: 'operation-a', kind: 'confirm'}); corrupt(value);
+    expect(publicationClient.validateIdentityPublicationObservation(value, target,
+        {operationId: 'operation-a', expectedLineage: expectedLineage()}))
+        .toEqual({valid: false, code: 'family-publication-observation-invalid'});
+});
+
+test('binds every held lineage field and target rather than adopting a well-formed foreign source', () => {
+    for (const change of [value => {value.issuer = 'foreign';}, value => {value.reservation.attemptId = 'foreign';},
+        value => {value.reservation.kid = 'foreign';}, value => {value.reservation.originRunId = '22222222-2222-4222-8222-222222222222';},
+        value => {value.fingerprint = 'sha256:' + 'f'.repeat(64);}]) {
+        const value = publicationObservation(); change(value.lineage);
+        value.lineage.head = familyLineageHead({planeId: target.planeId, ...value.lineage});
+        expect(publicationClient.validateIdentityPublicationObservation(value, target, {expectedLineage: expectedLineage()}))
+            .toEqual({valid: false, code: 'family-publication-observation-lineage-mismatch'});
+    }
+    const value = publicationObservation(); value.target.dataRoot = '/foreign';
+    expect(publicationClient.validateIdentityPublicationObservation(value, target, {expectedLineage: expectedLineage()}))
+        .toEqual({valid: false, code: 'family-publication-observation-target-mismatch'});
+});
+
+test('supports explicit not-found only for the selected operation and an empty admitted baseline', () => {
+    const absent = publicationObservation({operationId: 'operation-a'});
+    expect(publicationClient.validateIdentityPublicationObservation(absent, target,
+        {operationId: 'operation-a', expectedLineage: expectedLineage()})).toEqual({valid: true, publicationObservation: absent});
+    expect(publicationClient.validateIdentityPublicationObservation(absent, target, {expectedLineage: expectedLineage()}).valid).toBe(false);
+    const empty = publicationObservation({revision: 1, operationId: 'operation-a', kind: 'baseline'});
+    empty.receipt.result.bindingIds = [];
+    expect(publicationClient.validateIdentityPublicationObservation(empty, target,
+        {operationId: 'operation-a', expectedLineage: expectedLineage()})).toEqual({valid: true, publicationObservation: empty});
+});
+
+test('reconnect re-proves identity and plane before repeating the selected observation', async () => {
+    const value = publicationObservation({operationId: 'operation-a'});
+    for (const options of [{}, {identities: [identity, '@other']}, {targets: [target, {...target, dataRoot: '/other'}]}]) {
+        const {client, calls} = fixture({...options, response: ({ordinal}) => {
+            if (ordinal === 0) throw Object.assign(new Error('Session invalid'), {code: 404});
+            return {state: 'unavailable', code: 'membership-unknown', publicationObservation: value};
+        }});
+        try {
+            const result = await client.readPublicationObservation({operationId: 'operation-a', expectedLineage: expectedLineage()});
+            expect(result.state).toBe(Object.keys(options).length ? 'unavailable' : 'available');
+            expect(calls.filter(call => call.name === 'get_identity_publication_snapshot').map(call => call.args))
+                .toEqual(Array(Object.keys(options).length ? 1 : 2).fill({operationId: 'operation-a'}));
+            expect(calls.filter(call => call.name === 'list_permissions')).toHaveLength(2);
+        } finally {await client.close(); client.destroy();}
+    }
+});
+
+test('does not turn negative or malformed source responses into publication authority', async () => {
+    const value = publicationObservation();
+    for (const response of [{state: 'unavailable', code: 'publication-restore-fenced', publicationObservation: value},
+        {state: 'unavailable', code: 'arbitrary secret diagnostic', publicationObservation: value},
+        {state: 'unavailable', code: 'membership-unknown'}, {state: 'available', publicationObservation: value},
+        {state: 'unavailable', code: 'membership-unknown', snapshot: snapshot(), publicationObservation: value}]) {
+        const {client} = fixture({response: () => response});
+        try {
+            const result = await client.readPublicationObservation({expectedLineage: expectedLineage()});
+            expect(result.state).toBe('unavailable');
+            expect(JSON.stringify(result)).not.toContain('arbitrary secret');
+        } finally {await client.close(); client.destroy();}
+    }
+});
+
+test('captures held input before proof and fences observation reads after close', async () => {
+    let entered, release;
+    const reached = new Promise(resolve => {entered = resolve;}), pending = new Promise(resolve => {release = resolve;});
+    const held    = expectedLineage(), value = publicationObservation(), {client} = fixture({probe: async () => {entered(); await pending;},
+        response: () => ({state: 'unavailable', code: 'membership-unknown', publicationObservation: value})});
+    const reading = client.readPublicationObservation({expectedLineage: held});
+    await reached; held.issuer = 'changed-during-proof'; release();
+    try {
+        expect((await reading).state).toBe('available');
+        await client.close();
+        expect(await client.readPublicationObservation({expectedLineage: expectedLineage()}))
+            .toEqual({state: 'unavailable', code: 'family-source-closed'});
+    } finally {release(); await client.close(); client.destroy();}
+});
+
+for (const [label, corrupt] of [
+    ['snapshot revision', value => {value.publicationObservation.revision++;}],
+    ['snapshot target', value => {value.snapshot.target.dataRoot = '/other';}],
+    ['founding revision', value => {value.snapshot.foundingRevision = 2;}],
+    ['founding digest', value => {value.publicationObservation.founding.digest = 'sha256:' + 'c'.repeat(64);}],
+    ['founding issuer', value => {value.snapshot.foundingProvenance.issuer = 'other';}],
+    ['founding lineage', value => {value.snapshot.foundingProvenance.lineageHead = 'identity-family-lineage-head-' + '0'.repeat(64);}],
+    ['missing observation', value => {delete value.publicationObservation;}]
+]) test('refuses a mixed physical response: ' + label, async () => {
+    const response = {state: 'available', snapshot: snapshot(), publicationObservation: publicationObservation({revision: 2})};
+    corrupt(response);
+    const {client} = fixture({response: () => response});
+    try {
+        expect(await client.readPublicationObservation({expectedLineage: expectedLineage()}))
+            .toEqual({state: 'unavailable', code: 'family-publication-observation-invalid'});
+    } finally {await client.close(); client.destroy();}
+});
+
+test('observes baseline admission on the next read without caching the prior absence', async () => {
+    let   response        = {state: 'unavailable', code: 'membership-unknown', publicationObservation: publicationObservation()};
+    const {client, calls} = fixture({response: () => response});
+    try {
+        const first = await client.readPublicationObservation({expectedLineage: expectedLineage()});
+        response = {state: 'available', snapshot: snapshot(), publicationObservation: publicationObservation({revision: 2})};
+        const second = await client.readPublicationObservation({expectedLineage: expectedLineage()});
+        expect(first).toMatchObject({state: 'available', publicationObservation: {revision: 0, baseline: 'absent'}});
+        expect(second).toMatchObject({state: 'available', publicationObservation: {revision: 2, baseline: 'present'}});
+        expect(calls.filter(call => call.name === 'connect')).toHaveLength(1);
+        expect(calls.filter(call => call.name === 'get_identity_publication_snapshot')).toHaveLength(2);
+    } finally {await client.close(); client.destroy();}
+});
+
+test('closing a publication observation during proof prevents a late tool read', async () => {
+    let entered, release;
+    const reached                   = new Promise(resolve => {entered = resolve;}), pending = new Promise(resolve => {release = resolve;});
+    const {client, calls, sessions} = fixture({probe: async () => {entered(); await pending;}});
+    const reading                   = client.readPublicationObservation({expectedLineage: expectedLineage()});
+    await reached;
+    try {
+        const closing = client.close(); release(); await closing;
+        expect(await reading).toEqual({state: 'unavailable', code: 'family-source-closed'});
+        expect(calls.some(call => call.name === 'get_identity_publication_snapshot')).toBe(false);
+        expect(sessions[0]).toMatchObject({closed: 1, terminated: 1});
+    } finally {release(); await client.close(); client.destroy();}
+});

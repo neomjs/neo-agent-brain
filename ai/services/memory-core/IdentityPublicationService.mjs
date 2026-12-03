@@ -122,13 +122,16 @@ class IdentityPublicationService extends Base {
 
     /**
      * @summary Reads one physical founding/history observation; callers cannot select target or trust.
-     * Admission revision and founding digest/provenance retain their distinct meanings.
+     * An optional operation selector returns its retained receipt beside the same protected observation.
+     * @param {Object} [options] Read selector only; publication authority stays in this boot generation.
+     * @param {String} [options.operationId] Exact logical operation identifier to observe.
      * @returns {Object} Complete available snapshot or named unavailability from its owner.
      */
-    getIdentityPublicationSnapshot() {
+    getIdentityPublicationSnapshot({operationId} = {}) {
         if (this.#generation && this.#bootFailure) return {state: 'unavailable', code: this.#bootFailure};
         return this.#generation ? GraphService.readIdentityPublicationSnapshot({
-            bootText: this.#generation.bootText, target: this.#generation.target
+            bootText: this.#generation.bootText, target: this.#generation.target,
+            ...(operationId === undefined ? {} : {operationId})
         }) : this.#unprovisioned();
     }
 

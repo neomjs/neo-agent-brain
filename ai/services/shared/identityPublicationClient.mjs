@@ -1,8 +1,9 @@
 import Base                                                                                         from 'neo.mjs/src/core/Base.mjs';
 import {createPlaneMailboxClient}                                                                   from '../fleet/planeMailboxClient.mjs';
 import {normalizeAgentIdentity, normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint}           from '../fleet/mcpWireParsing.mjs';
+import {isSetupRunId}                                                                               from '../fleet/setupRunRecord.mjs';
 import {stringifyCanonicalJson}                                                                     from './canonicalJson.mjs';
-import {familyMembershipKey, familySubjectStateKey}                                                 from './identityPublicationKeys.mjs';
+import {familyAdmissionKey, familyLineageHead, familyMembershipKey, familySubjectStateKey}          from './identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationBinding, isIdentityPublicationIdentifier} from './identityPublicationOperation.mjs';
 import {buildFamilyProjection}                                                                      from '../../graph/identityFamilyProjection.mjs';
 import {validateFoundingFamilySeed}                                                                 from '../../graph/identityFoundingSeed.mjs';
@@ -130,6 +131,100 @@ export function validateIdentityPublicationSnapshot(value, expectedTarget) {
     }
 }
 
+/** @summary Checks the consumed boot lineage, including its exact original-run reservation and derived head. */
+function observationLineage(value, planeId) {
+    if (!exact(value, ['issuer', 'reservation', 'head', 'fingerprint']) ||
+        !exact(value.reservation, ['attemptId', 'kid', 'originRunId']) ||
+        !isIdentityPublicationIdentifier(value.issuer) || !isIdentityPublicationIdentifier(value.reservation.kid) ||
+        !isSetupRunId(value.reservation.originRunId) || typeof value.reservation.attemptId !== 'string' ||
+        !value.reservation.attemptId || value.reservation.attemptId.trim() !== value.reservation.attemptId ||
+        /[\u0000-\u001f\u007f]/u.test(value.reservation.attemptId) ||
+        typeof value.fingerprint !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(value.fingerprint)) return false;
+    return value.head === familyLineageHead({planeId, ...value});
+}
+
+/** @summary Captures independently held read inputs before any asynchronous session proof. */
+function observationRequest(options, target) {
+    const detached = JSON.parse(stringifyCanonicalJson(options));
+    if (!target || !exact(detached, Object.hasOwn(detached, 'operationId') ? ['operationId', 'expectedLineage'] : ['expectedLineage']) ||
+        !observationLineage(detached.expectedLineage, target.planeId) ||
+        Object.hasOwn(detached, 'operationId') && !isIdentityPublicationIdentifier(detached.operationId)) throw new Error('Invalid observation request.');
+    return detached;
+}
+
+/** @summary Validates an original stored receipt without treating it as current membership or retry permission. */
+function observationReceipt(receipt, {operationId}, observation) {
+    if (operationId === undefined) return exact(receipt, ['state']) && receipt.state === 'not-requested';
+    if (receipt?.operationId !== operationId) return false;
+    if (receipt.state === 'not-found') return exact(receipt, ['state', 'operationId']);
+    if (!exact(receipt, ['state', 'operationId', 'digest', 'result']) || receipt.state !== 'found' ||
+        typeof receipt.digest !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.digest)) return false;
+    const result = receipt.result, declaration = ['confirm', 'correct'].includes(result?.kind);
+    if (!exact(result, ['operationId', 'kind', 'revision', 'admittedAt', 'membershipRevision', 'admissionRevision', 'bindingIds', 'admissionId']) ||
+        result.operationId !== operationId || !['baseline', 'bind', 'retire', 'rekey', 'confirm', 'correct'].includes(result.kind) ||
+        !integer(result.revision) || result.revision < 1 || result.revision > observation.revision || !time(result.admittedAt) ||
+        !Array.isArray(result.bindingIds) || result.bindingIds.length > IDENTITY_PUBLICATION_LIMITS.baselineBindings ||
+        result.bindingIds.some(id => typeof id !== 'string' || !/^identity-family-membership-[a-f0-9]{64}$/.test(id)) ||
+        new Set(result.bindingIds).size !== result.bindingIds.length) return false;
+    if (result.kind === 'baseline' ? result.revision !== 1 || result.membershipRevision !== null || result.admissionRevision !== null :
+        result.revision <= 1 || result.bindingIds.length !== 1 || !integer(result.membershipRevision) || result.membershipRevision < 1 ||
+        !integer(result.admissionRevision) || result.membershipRevision + result.admissionRevision > result.revision) return false;
+    return declaration ? result.admissionRevision > 0 && result.admissionId === familyAdmissionKey({
+        planeId: observation.target.planeId, issuer: observation.lineage.issuer, operationId, kind: result.kind}) : result.admissionId === null;
+}
+
+/** @summary Confirms that a found receipt refers to bindings and admission history in the same snapshot. */
+function receiptMatchesSnapshot(receipt, snapshot) {
+    if (receipt.state !== 'found') return true;
+
+    const {admissionId, bindingIds, kind, revision} = receipt.result;
+    const admittedBindings = new Set(snapshot.subjects.flatMap(({bindings}) => bindings.map(({bindingId}) => bindingId)));
+
+    if (!bindingIds.every(bindingId => admittedBindings.has(bindingId))) return false;
+    if (admissionId === null) return true;
+
+    return snapshot.subjects.some(({source}) => {
+        const admissions = kind === 'confirm' ? source.declarations : source.corrections;
+        const admission  = admissions.find(item => item.admissionId === admissionId && item.revision === revision);
+
+        if (!admission) return false;
+        if (kind === 'confirm') return admission.bindingId === bindingIds[0];
+
+        return source.declarations.some(item => item.admissionId === admission.targetAdmissionId && item.bindingId === bindingIds[0]);
+    });
+}
+
+/**
+ * @summary Validates one closed publication observation against held target, lineage and operation selection.
+ * The authenticated physical owner supplies completeness; a valid observation grants no mint, replay or
+ * publication permission. The caller must compare its retained logical digest and original-run custody.
+ * @param {Object} value Remote publication observation.
+ * @param {Object} expectedTarget Independently bound planeId/dataRoot.
+ * @param {Object} options Required expectedLineage and optional operationId.
+ * @returns {Object} Detached frozen publicationObservation or a bounded invalid result.
+ */
+export function validateIdentityPublicationObservation(value, expectedTarget, options) {
+    try {
+        const canonical = stringifyCanonicalJson(value), target = normalizeExpectedPlaneTarget(expectedTarget),
+              request   = observationRequest(options, target);
+        if (!exact(value, ['version', 'target', 'revision', 'baseline', 'lineage', 'founding', 'receipt']) || value.version !== 1 ||
+            !exact(value.target, ['planeId', 'dataRoot']) || !integer(value.revision) ||
+            value.baseline !== (value.revision === 0 ? 'absent' : 'present') ||
+            !exact(value.founding, ['revision', 'digest']) || value.founding.revision !== 1 ||
+            typeof value.founding.digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(value.founding.digest)) throw new Error();
+        if (value.target.planeId !== target.planeId || value.target.dataRoot !== target.dataRoot) {
+            return {valid: false, code: 'family-publication-observation-target-mismatch'};
+        }
+        if (!observationLineage(value.lineage, target.planeId) || !observationReceipt(value.receipt, request, value)) throw new Error();
+        if (stringifyCanonicalJson(value.lineage) !== stringifyCanonicalJson(request.expectedLineage)) {
+            return {valid: false, code: 'family-publication-observation-lineage-mismatch'};
+        }
+        return {valid: true, publicationObservation: freeze(JSON.parse(canonical))};
+    } catch {
+        return {valid: false, code: 'family-publication-observation-invalid'};
+    }
+}
+
 
 /**
  * @summary Owns one explicitly bound, read-only Memory Core connection and its terminal close barrier.
@@ -211,6 +306,48 @@ class IdentityPublicationClient extends Base {
                 ? result.code : 'family-source-unavailable');
             const checked = validateIdentityPublicationSnapshot(result.snapshot, this.expectedTarget);
             return checked.valid ? Object.freeze({state: 'available', snapshot: checked.snapshot}) : unavailable(checked.code);
+        } catch (error) {
+            return unavailable(this.closed || this.isDestroying || this.isDestroyed ? 'family-source-closed' :
+                ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(code =>
+                    error?.code === code || error?.planeBlockerCode === code) ?? 'family-source-unavailable');
+        }
+    }
+
+    /**
+     * @summary Reads publication position and an optional original receipt using the existing snapshot tool.
+     * The independently held lineage is captured before proof/reconnect. Before a baseline exists this
+     * method can observe revision zero; readSnapshot still withholds family authority in that state.
+     * @param {Object} options Required expectedLineage {issuer,reservation,head,fingerprint}; optional operationId.
+     * @returns {Promise<Object>} Available publicationObservation or bounded source unavailability.
+     */
+    async readPublicationObservation(options) {
+        if (this.closed || this.isDestroying || this.isDestroyed) return unavailable('family-source-closed');
+        const target = normalizeExpectedPlaneTarget(this.expectedTarget);
+        let request;
+        try {request = observationRequest(options, target);} catch {return unavailable('family-publication-observation-invalid');}
+        const state = await this.connect();
+        if (state.state !== 'bound') return state;
+        try {
+            const result = await this.planeClient.callTool('get_identity_publication_snapshot',
+                request.operationId === undefined ? {} : {operationId: request.operationId});
+            if (this.closed || this.isDestroying || this.isDestroyed) return unavailable('family-source-closed');
+            const absent = result?.state === 'unavailable' && result.code === 'membership-unknown';
+            if (result?.state !== 'available' && !absent) return unavailable(result?.state === 'unavailable' && SOURCE_REFUSALS.has(result.code)
+                ? result.code : 'family-source-unavailable');
+            const checked = validateIdentityPublicationObservation(result.publicationObservation, target, request);
+            if (!checked.valid) return unavailable(checked.code);
+            const observation = checked.publicationObservation;
+            if (absent) {
+                if (observation.baseline !== 'absent' || Object.hasOwn(result, 'snapshot')) return unavailable('family-publication-observation-invalid');
+            } else {
+                const snapshot = validateIdentityPublicationSnapshot(result.snapshot, target);
+                if (!snapshot.valid || observation.baseline !== 'present' || snapshot.snapshot.revision !== observation.revision ||
+                    snapshot.snapshot.foundingRevision !== observation.founding.revision || snapshot.snapshot.founding.digest !== observation.founding.digest ||
+                    snapshot.snapshot.foundingProvenance.issuer !== observation.lineage.issuer ||
+                    snapshot.snapshot.foundingProvenance.lineageHead !== observation.lineage.head ||
+                    !receiptMatchesSnapshot(observation.receipt, snapshot.snapshot)) return unavailable('family-publication-observation-invalid');
+            }
+            return Object.freeze({state: 'available', publicationObservation: observation});
         } catch (error) {
             return unavailable(this.closed || this.isDestroying || this.isDestroyed ? 'family-source-closed' :
                 ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(code =>

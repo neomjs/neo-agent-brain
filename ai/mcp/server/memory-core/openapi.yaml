@@ -163,13 +163,13 @@ x-neo-exact-tool-profiles:
 paths:
   /identity/family-snapshot:
     post:
-      summary: "Read protected founding and admitted family history; use when making family decisions bound to this plane."
+      summary: "Read protected family history and receipts; use for family decisions or publisher reconciliation."
       operationId: get_identity_publication_snapshot
       x-neo-tool-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
-      description: "Returns one coherent physical observation with admission revision and founding digest/provenance. Missing, malformed or fenced authority returns explicit unavailability. Callers cannot select trust, target or time."
+      description: "Returns coherent family history plus qualified baseline/receipt observations. An optional operationId selects its original receipt and logical digest. Missing, malformed or fenced authority stays unavailable. Callers cannot select issuer, trust, target or time; read evidence grants no issuance authority."
       tags: [Graph]
       requestBody:
         required: false
@@ -178,7 +178,12 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              properties: {}
+              properties:
+                operationId:
+                  type: string
+                  minLength: 1
+                  maxLength: 254
+                  description: "Exact logical operation identifier. The owner enforces the canonical 256-byte encoded JSON-string limit; no trimming, controls or coercion. Omit for an unselected read."
       responses:
         '200':
           description: Complete protected observation or named unavailability.
@@ -193,6 +198,8 @@ paths:
                     enum: [available, unavailable]
                   code:
                     type: string
+                  publicationObservation:
+                    $ref: '#/components/schemas/IdentityPublicationObservation'
                   snapshot:
                     type: object
                     required: [version, target, revision, founding, foundingRevision, foundingProvenance, baselineSince, counts, subjects]
@@ -4126,6 +4133,82 @@ paths:
 
 components:
   schemas:
+    IdentityPublicationObservation:
+      type: object
+      additionalProperties: false
+      required: [version, target, revision, baseline, lineage, founding, receipt]
+      properties:
+        version: {type: integer, enum: [1]}
+        target:
+          type: object
+          additionalProperties: false
+          required: [planeId, dataRoot]
+          properties:
+            planeId: {type: string}
+            dataRoot: {type: string}
+        revision: {type: integer, minimum: 0}
+        baseline: {type: string, enum: [absent, present]}
+        lineage:
+          type: object
+          additionalProperties: false
+          required: [issuer, reservation, head, fingerprint]
+          properties:
+            issuer: {type: string}
+            reservation:
+              type: object
+              additionalProperties: false
+              required: [attemptId, kid, originRunId]
+              properties:
+                attemptId: {type: string}
+                kid: {type: string}
+                originRunId: {type: string}
+            head: {type: string, pattern: '^identity-family-lineage-head-[a-f0-9]{64}$'}
+            fingerprint: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+        founding:
+          type: object
+          additionalProperties: false
+          required: [revision, digest]
+          properties:
+            revision: {type: integer, enum: [1]}
+            digest: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+        receipt:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [state]
+              properties:
+                state: {type: string, enum: [not-requested]}
+            - type: object
+              additionalProperties: false
+              required: [state, operationId]
+              properties:
+                state: {type: string, enum: [not-found]}
+                operationId: {type: string}
+            - type: object
+              additionalProperties: false
+              required: [state, operationId, digest, result]
+              properties:
+                state: {type: string, enum: [found]}
+                operationId: {type: string}
+                digest: {type: string, pattern: '^[a-f0-9]{64}$'}
+                result:
+                  type: object
+                  additionalProperties: false
+                  required: [operationId, kind, revision, admittedAt, membershipRevision, admissionRevision, bindingIds, admissionId]
+                  properties:
+                    operationId: {type: string}
+                    kind: {type: string, enum: [baseline, bind, retire, rekey, confirm, correct]}
+                    revision: {type: integer, minimum: 1}
+                    admittedAt: {type: integer, minimum: 0}
+                    membershipRevision: {type: integer, minimum: 0, nullable: true}
+                    admissionRevision: {type: integer, minimum: 0, nullable: true}
+                    bindingIds:
+                      type: array
+                      maxItems: 128
+                      uniqueItems: true
+                      items: {type: string}
+                    admissionId: {type: string, nullable: true}
+
     SaveNlTransactionRequest:
       type: object
       required:

@@ -547,9 +547,9 @@ class GraphService extends Base {
     }
 
     /**
-     * @summary Reads the complete committed founding and admitted populations without Store authority.
-     * @param {Object} options Trusted public boot configuration and independently resolved target.
-     * @returns {Object} Detached physical snapshot or unavailability.
+     * @summary Reads complete protected history and an optional retained operation receipt without Store authority.
+     * @param {Object} options Trusted boot/target plus an optional canonical operationId selector.
+     * @returns {Object} Detached physical observation or unavailability; never permission to issue or re-sign.
      */
     readIdentityPublicationSnapshot(options) {
         if (this.db?.isExecutingTransaction) {
