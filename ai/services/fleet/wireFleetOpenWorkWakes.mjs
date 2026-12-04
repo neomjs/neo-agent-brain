@@ -459,7 +459,14 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
             await persist(withCertification(stored))
         }
 
-        if (plan.wakes.length) {
+        const needsOutsideFamilies = Object.values(state?.snapshot?.rows ?? []).some(row =>
+            row?.owner?.kind === 'outside' &&
+            ((Array.isArray(row.disclosedFamilies) && row.disclosedFamilies.length > 0) ||
+                (Array.isArray(row.outsideRepair?.repairSeats) && row.outsideRepair.repairSeats.length > 0)) &&
+            (row.opinions ?? []).some(opinion => opinion?.onHead && opinion.state === 'APPROVED')
+        );
+
+        if (plan.wakes.length || needsOutsideFamilies) {
             if (isEnabled() !== true) return {admitted: 0, disabled: true};
             const {map, exhausted, absent, seatPresence, families} = await routeMap(), preparedAt = now();
             if (isEnabled() !== true) return {admitted: 0, disabled: true};

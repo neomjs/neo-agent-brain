@@ -40,6 +40,7 @@
  * the PR is never left unrouted; that seat's arrival check sees the lab and hands the approval on.
  */
 import {createHash}                                                                                                                                      from 'node:crypto';
+import {resolveOutsideAuthorContext}                                                                                                                     from '../graph/outsideCommitRepair.mjs';
 import {openWorkFreshness}                                                                                                                               from './openWorkFreshness.mjs';
 import {activeCiRepairClassification, ciRepairEvidenceOf, decidableRow, holderOf, incompleteRow, isEligibleOutsidePullRequest, mergeLineOf, responderOf} from './openWorkHolder.mjs';
 import {isOpenWorkCiIncompleteReads, OPEN_WORK_WAKE_REASONS as REASONS, unblockedEpisodeOf}                                                              from './openWorkWakeMessage.mjs';
@@ -92,17 +93,6 @@ function hasIdentity(row) {
     return typeof row?.repo === 'string' && row.repo.length > 0 &&
         Number.isInteger(row.number) && row.number > 0 &&
         row.key === `${row.repo}#${row.number}` && typeof row.head === 'string' && row.head.length > 0
-}
-
-/**
- * @summary The model families an outside row names, or null.
- * @param {Object} row
- * @returns {String[]|null}
- * @private
- */
-function labsOf(row) {
-    return row?.owner?.kind === 'outside' && Array.isArray(row.disclosedFamilies) && row.disclosedFamilies.length
-        ? row.disclosedFamilies : null
 }
 
 /** @summary Copies normalized coverage diagnostics; legacy rows get no invented specific missing read. */
@@ -239,13 +229,20 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             incompleteReads = outsideRepair ? ciIncompleteReadsOf(row) : [],
             ciRepair        = outsideRepair ? {evidenceKey: knownKey, kind: classification?.kind === 'mechanical' ? 'mechanical' : 'unclassified',
                 ...(incompleteReads.length ? {incompleteReads} : {})} : null,
-            labs            = labsOf(row),
-            // A seat of a lab the PR names never picks it while another seat answers
-            sameLab         = labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [],
+            outsideContext  = row?.owner?.kind === 'outside'
+                ? resolveOutsideAuthorContext({disclosedFamilies: row.disclosedFamilies, head: row.head, outsideRepair: row.outsideRepair, seatFamilies})
+                : null,
+            labs            = outsideContext?.authorFamilies.length ? outsideContext.authorFamilies : null,
+            repairSeats     = kind === 'review' && outsideContext ? outsideContext.repairSeats : [],
+            // A seat of a lab the PR names (or a content-repairing seat for review) never picks it while another seat answers
+            sameLab         = [...new Set([
+                ...repairSeats,
+                ...(labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [])
+            ])],
             route           = holdBaseline ? () => 'unknown' : rotationRoute,
             active          = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active') ? 'unreachable' : rotationRoute(seat),
             present         = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active' && seatPresence[seat] !== 'reachable') ? 'unreachable' : rotationRoute(seat),
-            keep            = holder ? [holder] : [],
+            keep            = [...(holder ? [holder] : []), ...repairSeats],
             // The seats this slot handed on from: a wake to one again would only repeat its first receipt
             woken           = prior?.handedFrom ?? [],
             // Prefer non-same-lab active seats, then non-same-lab dark-but-reachable seats (preserving cold wakes

@@ -1,5 +1,6 @@
 import {expect, test}                       from '@playwright/test';
 import {holderOf, mergeLineOf, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {completeOutsideRepair}                from '../../helpers/outsideRepairFixtures.mjs';
 
 const CI_HEAD          = 'a'.repeat(40), CI_KEY = '1'.repeat(64);
 const ciEvidence       = (extra = {}) => ({head: CI_HEAD, key: CI_KEY, failedChecks: ['unit'], ...extra});
@@ -13,8 +14,14 @@ const
     // an approval or change request is both the reviewer's latest review and their latest opinion
     judged  = (state, onHead=true) => ({reviews: [review(state, onHead)], opinions: [review(state, onHead)]}),
     // a fully read row: every issue the PR closes was read, and none is blocked
-    row     = overrides => ({ci: 'green', verdict: null, mergeable: 'MERGEABLE', draft: false, owner: seat, requested: [], reviews: [], opinions: [],
-        blockedTargets: [], targetsComplete: true, ...overrides});
+    row     = overrides => {
+        const merged = {head: CI_HEAD, ci: 'green', verdict: null, mergeable: 'MERGEABLE', draft: false, owner: seat, requested: [], reviews: [], opinions: [],
+            blockedTargets: [], targetsComplete: true, ...overrides};
+        if (merged.owner?.kind === 'outside' && !Object.hasOwn(overrides ?? {}, 'outsideRepair')) {
+            merged.outsideRepair = completeOutsideRepair(merged.head ?? CI_HEAD);
+        }
+        return merged;
+    };
 
 test.describe('openWorkHolder — the shared holder and next-action kind, first match wins (#761)', () => {
     test('an eligible outside PR routes to rotation for triage-outside when finished and untouched, or approve-runs when runs await approval (#1008)', () => {
@@ -306,7 +313,32 @@ test.describe('openWorkHolder — an outside PR that names a model needs an appr
         });
 
         expect(holderOf(pr, {seatFamilies: families})).toEqual({role: 'reviewer', kind: 'review', ids: [GPT]})
-    })
+    });
+
+    test('undisclosed outside PR with repairing seat excludes that seat (even unknown family) and routes to rotation/review (#1765)', () => {
+        const
+            NEW_SEAT = '@neo-new-seat',
+            repair   = (seats, extra = {}) => completeOutsideRepair(CI_HEAD, {repairSeats: seats, repairAuthorIds: seats, ...extra}),
+            plain    = overrides => row({owner: outside, disclosedFamilies: [], ...overrides});
+
+        // Repairing seat's own on-head approval MUST route to rotation/review even when family is unknown
+        expect(holderOf(plain({outsideRepair: repair([NEW_SEAT]), ...approved(NEW_SEAT)}), {seatFamilies: {...families, [NEW_SEAT]: 'unknown'}})).toEqual(review);
+        // Same-family peer of repairing seat MUST route to rotation/review
+        expect(holderOf(plain({outsideRepair: repair([CLAUDE]), ...approved('@neo-opus-ada')}), {seatFamilies: {...families, '@neo-opus-ada': 'claude'}})).toEqual(review);
+        // Prior-head cross-family approval (onHead: false) MUST NOT certify merge; routes Round-2 re-review to the prior reviewer
+        expect(holderOf(plain({
+            outsideRepair: repair([CLAUDE]),
+            reviews      : [{reviewer: GPT, state: 'APPROVED', onHead: false}],
+            opinions     : [{reviewer: GPT, state: 'APPROVED', onHead: false}]
+        }), {seatFamilies: families})).toEqual({role: 'reviewer', kind: 'review', ids: [GPT]});
+        // Different-family peer approves on current head -> operator/merge
+        expect(holderOf(plain({outsideRepair: repair([CLAUDE]), ...approved(GPT)}), {seatFamilies: families})).toEqual(merge);
+        // Unavailable or stale-head repair evidence fails closed -> unknown
+        expect(holderOf(plain({outsideRepair: {state: 'unavailable', head: CI_HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: 'repair-diff-unavailable'}, ...approved(GPT)}), {seatFamilies: families}))
+            .toEqual({role: 'unknown', kind: null, ids: []});
+        expect(holderOf(plain({outsideRepair: repair([], {head: 'b'.repeat(40)}), ...approved(GPT)}), {seatFamilies: families}))
+            .toEqual({role: 'unknown', kind: null, ids: []});
+    });
 });
 
 test.describe('openWorkHolder — a close target still blocked holds the merge for its author (#1768)', () => {
@@ -509,6 +541,9 @@ test.describe('openWorkHolder — scoped outside CI ownership', () => {
         expect(holderOf(outsideRed({ci: 'green', reviews: [], ciRepairRead, ciRepairClassification: ciClassification('mechanical')})))
             .toEqual({role: 'rotation', kind: 'triage-outside', ids: []});
         expect(holderOf(outsideRed({head: undefined, reviews: [], ciRepairEvidence: null,
+            ciRepairRead: {...ciRepairRead, head: undefined, touch: {...touch, head: undefined}}})))
+            .toEqual({role: 'rotation', kind: 'repair-ci', ids: []});
+        expect(holderOf(outsideRed({reviews: [], ciRepairEvidence: null,
             ciRepairRead: {...ciRepairRead, head: undefined, touch: {...touch, head: undefined}}})))
             .toEqual({role: 'rotation', kind: 'triage-outside', ids: []});
         for (const patch of [{head: 'stale'}, {maintainer: 'login:outside'}, {source: {...source, prId: 'FOREIGN'}},

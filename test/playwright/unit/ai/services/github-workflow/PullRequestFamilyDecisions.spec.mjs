@@ -5,6 +5,7 @@ import {setup}                           from '../../../../setup.mjs';
 import {createIdentityPublicationClient} from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
 import {compileFoundingFamilySeed}       from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {familyMembershipKey}             from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {outsideCommitMessages}           from '../../helpers/outsideRepairFixtures.mjs';
 
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'PullRequestFamilyDecisionsTest'}});
 
@@ -376,21 +377,136 @@ test.describe('PullRequestService admitted family decision boundary', () => {
     }
 
     test('complete empty outside disclosure stays available in both batch and readiness', async () => {
-        const pr = {...pullRequest(), body: '', authorAssociation: 'CONTRIBUTOR',
-            author: {__typename: 'User', databaseId: 99, login: 'outside'}};
+        const outsideAuthor = {__typename: 'User', databaseId: 99, login: 'outside'};
+        const pr            = {...pullRequest(), body: '', authorAssociation: 'CONTRIBUTOR',
+            author        : outsideAuthor,
+            commitMessages: outsideCommitMessages({
+                head    : HEAD,
+                author  : outsideAuthor,
+                messages: [''],
+                date    : '2026-07-29T02:00:00.000Z'
+            })};
         const {client, calls} = sourceFixture({response: () => ({state: 'available',
             snapshot: familySnapshot({reviewerSwitched: true})})});
-        const deps = {query: async () => ({viewer, repository: {pullRequest: pr, pullRequests: {nodes: [pr]}}}),
-            rest: async () => [], source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
-            now : () => new Date(at(8)), readFamilySource: () => client.readSnapshot()};
+        const restCalls = [];
+        const deps      = {query: async () => ({viewer, repository: {pullRequest: pr, pullRequests: {nodes: [pr]}}}),
+            rest  : async (method, path) => { restCalls.push({method, path}); return []; },
+            source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
+            now   : () => new Date(at(8)), readFamilySource: () => client.readSnapshot()};
         try {
             const batch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, deps);
             expect(batch[0].familyVerdict).toMatchObject({qualified: true, outside: true,
                 disclosureTruncated: false, authorFamilies: [], approvingFamilies: ['gemini']});
+            expect(restCalls).toEqual([]);
             const readiness = await service.getConversation({pr_number: 1512,
                 projection: 'merge-readiness', identityAssertion}, deps);
             expect(readiness.verdict).toBe('merge-ready-observed');
+            expect(restCalls.filter(entry => !entry.path.includes('/rules/branches/'))).toEqual([]);
             expect(calls.filter(name => name === 'get_identity_publication_snapshot')).toHaveLength(2);
+        } finally {await client.close(); client.destroy();}
+    });
+
+    test('listFamilyReviewSummaries applies content-repair author exclusion, strict mechanical exemption, and on-head approval checks', async () => {
+        const outsideAuthor = {__typename: 'User', databaseId: 99, login: 'outside'};
+        const gptMaintainer = {__typename: 'User', databaseId: 20, login: 'neo-opus-vega'};
+        const OID_1         = '1'.repeat(40), BASE = '0'.repeat(40);
+        const mechReceipt   = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: HEAD, previousHead: OID_1, operation: 'mechanical'})} -->`;
+        const {client}      = sourceFixture({response: () => ({state: 'available', snapshot: familySnapshot({reviewerSwitched: true})})});
+
+        const runSummary = async ({repairActor, patch, comments = [], reviewCommitOid = HEAD}) => {
+            const node = {
+                ...pullRequest(), body: '', baseRefOid: BASE, authorAssociation: 'CONTRIBUTOR', author: outsideAuthor,
+                reviews       : {nodes: [{state: 'APPROVED', author: reviewer, submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: reviewCommitOid}}], pageInfo: {hasPreviousPage: false}},
+                comments      : {nodes: comments, pageInfo: {hasPreviousPage: false}},
+                commitMessages: outsideCommitMessages({
+                    messages: [
+                        {oid: OID_1, message: 'feat: outside', parents: [BASE], author: outsideAuthor, committer: outsideAuthor, date: '2026-07-29T02:00:00.000Z'},
+                        {oid: HEAD, message: 'fix: follow-up', parents: [OID_1], author: repairActor, committer: repairActor, date: '2026-07-29T06:30:00.000Z'}
+                    ]
+                })
+            };
+            const batch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, {
+                query: async () => ({viewer, repository: {pullRequests: {nodes: [node]}}}),
+                rest : async (method, path) => {
+                    expect(method).toBe('GET');
+                    if (path === `/repos/neomjs/neo/commits/${HEAD}`) return {files: [{filename: 'src/a.mjs', status: 'modified', patch}]};
+                    throw new Error('unexpected REST ' + path);
+                },
+                source          : {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
+                now             : () => new Date(at(8)),
+                readFamilySource: () => client.readSnapshot()
+            });
+            return batch[0].familyVerdict;
+        };
+
+        try {
+            const receiptComment = [{authorAssociation: 'MEMBER', author: reviewer, createdAt: '2026-07-29T06:35:00.000Z', body: mechReceipt}];
+            expect(await runSummary({repairActor: reviewer, patch: '@@ -1 +1 @@\n-a\n+b'}))
+                .toMatchObject({qualified: true, outside: true, authorFamilies: ['gemini'], repairAuthorIds: ['30'], excludedApprovers: ['neo-gpt-emmy'], crossFamily: false});
+            expect(await runSummary({repairActor: reviewer, patch: '@@ -1 +1 @@\n-const a = 1;\r\n+const a = 1;', comments: receiptComment}))
+                .toMatchObject({qualified: true, outside: true, authorFamilies: [], repairAuthorIds: [], excludedApprovers: [], approvingFamilies: ['gemini'], crossFamily: null});
+            expect(await runSummary({repairActor: reviewer, patch: '@@ -1 +1 @@\n-const a = 1;  \n+const a = 1;', comments: receiptComment}))
+                .toMatchObject({qualified: true, authorFamilies: ['gemini'], repairAuthorIds: ['30'], excludedApprovers: ['neo-gpt-emmy'], crossFamily: false});
+            expect(await runSummary({repairActor: gptMaintainer, patch: '@@ -1 +1 @@\n-a\n+b', reviewCommitOid: OID_1}))
+                .toMatchObject({qualified: true, authorFamilies: ['gpt'], approvingFamilies: [], staleApprovers: ['neo-gpt-emmy'], crossFamily: false});
+        } finally {await client.close(); client.destroy();}
+    });
+
+    test('truncated outside PR comments enrich mechanical receipts via REST and fail closed when REST fails', async () => {
+        const {FETCH_FAMILY_REVIEW_SUMMARIES} = await import('../../../../../../ai/services/github-workflow/queries/pullRequestQueries.mjs');
+        expect(FETCH_FAMILY_REVIEW_SUMMARIES).toMatch(/comments\(last:\s*100\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}/);
+
+        const outsideAuthor = {__typename: 'User', databaseId: 99, login: 'outside'};
+        const OID_1         = '1'.repeat(40), BASE = '0'.repeat(40);
+        const mechReceipt   = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: HEAD, previousHead: OID_1, operation: 'mechanical'})} -->`;
+        const {client}      = sourceFixture({response: () => ({state: 'available', snapshot: familySnapshot({reviewerSwitched: true})})});
+        const truncatedNode = {
+            ...pullRequest(), body: '', baseRefOid: BASE, authorAssociation: 'CONTRIBUTOR', author: outsideAuthor,
+            reviews       : {nodes: [{state: 'APPROVED', author: reviewer, submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: HEAD}}], pageInfo: {hasPreviousPage: false}},
+            comments      : {nodes: [], pageInfo: {hasPreviousPage: true}},
+            commitMessages: outsideCommitMessages({
+                messages: [
+                    {oid: OID_1, message: 'feat: outside', parents: [BASE], author: outsideAuthor, committer: outsideAuthor, date: '2026-07-29T02:00:00.000Z'},
+                    {oid: HEAD, message: 'chore: eol', parents: [OID_1], author: reviewer, committer: reviewer, date: '2026-07-29T06:30:00.000Z'}
+                ]
+            })
+        };
+
+        try {
+            const deps = commentRest => ({
+                query: async () => ({viewer, repository: {pullRequest: truncatedNode, pullRequests: {nodes: [truncatedNode]}}}),
+                rest : async (method, path) => {
+                    if (path.includes('/rules/branches/')) return [];
+                    if (path === `/repos/neomjs/neo/commits/${HEAD}`) return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\r\n+a'}]};
+                    if (path === '/repos/neomjs/neo/issues/1512/comments?per_page=100&page=1') return commentRest();
+                    throw new Error('unexpected REST ' + path);
+                },
+                source          : {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
+                now             : () => new Date(at(8)),
+                readFamilySource: () => client.readSnapshot()
+            });
+            const okRest = () => [{
+                node_id           : 'IC_1',
+                html_url          : 'https://github.com/neomjs/neo/pull/1512#issuecomment-1',
+                author_association: 'MEMBER',
+                created_at        : '2026-07-29T06:35:00.000Z',
+                updated_at        : '2026-07-29T06:35:00.000Z',
+                body              : mechReceipt,
+                user              : {id: 30, login: 'neo-gpt-emmy', type: 'User'}
+            }];
+
+            const batch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, deps(okRest));
+            expect(batch[0].familyVerdict).toMatchObject({qualified: true, outside: true, repairAuthorIds: [], excludedApprovers: [], approvingFamilies: ['gemini'], crossFamily: null});
+
+            const readiness = await service.getConversation({pr_number: 1512, projection: 'merge-readiness', identityAssertion}, deps(okRest));
+            expect(readiness.familyVerdict).toMatchObject({qualified: true, outside: true, repairAuthorIds: [], excludedApprovers: [], approvingFamilies: ['gemini'], crossFamily: null});
+
+            const failedBatch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, deps(() => { throw new Error('boom'); }));
+            expect(failedBatch[0].familyVerdict).toMatchObject({qualified: false, repairEvidenceUnavailable: true, code: 'repair-receipt-comments-truncated'});
+
+            const failedReadiness = await service.getConversation({pr_number: 1512, projection: 'merge-readiness', identityAssertion}, deps(() => { throw new Error('boom'); }));
+            expect(failedReadiness.verdict).toBe('unavailable');
+            expect(failedReadiness.blockers.some(blocker => blocker.code === 'repair-receipt-comments-truncated')).toBe(true);
         } finally {await client.close(); client.destroy();}
     });
 

@@ -12,6 +12,7 @@ import * as queryDocuments                            from '../../../../../../ai
 import {
     OPEN_WORK_CLOSEOUT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_SNAPSHOT, OPEN_WORK_TERMINAL, OPEN_WORK_UNBLOCKED, openWorkQueryCost
 } from '../../../../../../ai/services/github-workflow/queries/openWorkQueries.mjs';
+import {outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const identities = {
     byLogin: login => ({'neo-opus-ada': '@neo-opus-ada', 'neo-gpt': '@neo-gpt'})[login] ?? null,
@@ -486,7 +487,7 @@ test.describe('openWorkProducer — each seat reads its own work with its own PA
         const outside = calls.find(call => call.kind === 'outside').document;
         expect(outside).toMatch(/\bcontexts\s*\(/);
         expect(outside.match(/\bcomments\s*\(/g)).toHaveLength(1);
-        expect(outside).toMatch(/comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*id\s+url\s+body\s+updatedAt\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+Node\s*\{\s*id\s*\}\s+login\s*\}/);
+        expect(outside).toMatch(/comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*id\s+url\s+body\s+updatedAt\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+Node\s*\{\s*id\s*\}\s+\.\.\.\s+on\s+User\s*\{\s*databaseId\s*\}\s+login\s*\}/);
         expect(outside).not.toBe(queryDocuments.OPEN_WORK_SNAPSHOT);
         expect(outside).toBe(queryDocuments.OPEN_WORK_OUTSIDE_SNAPSHOT);
     });
@@ -1605,10 +1606,10 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
             make  = start => createOpenWorkProducer({readers: ada(stub.query), repos: async () => ['acme/app'], identities, now: clock(start), store});
 
         store.saved = {
-            snapshot   : {rows: {}, closed: {}, complete: true, missed: []},
-            observedAt : '2026-10-02T10:00:00.000Z',
-            coverage   : 'complete',
-            readers    : {
+            snapshot  : {rows: {}, closed: {}, complete: true, missed: []},
+            observedAt: '2026-10-02T10:00:00.000Z',
+            coverage  : 'complete',
+            readers   : {
                 'neo-opus-ada': {watermark: '2026-10-02T09:50:00.000Z', window: null},
                 'stale-seat'  : {watermark: '2026-09-25T00:00:00.000Z', window: null}
             },
@@ -1635,7 +1636,7 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
         expect(planned.wakes).toEqual([]);
         ledger = planned.ledger;
 
-        const nextPulse = await make('2026-10-02T10:01:00Z').pulse();
+        const nextPulse     = await make('2026-10-02T10:01:00Z').pulse();
         const closeoutCalls = stub.calls.filter(call => call.kind === 'closeout');
         expect(closeoutCalls).toHaveLength(1);
         expect(closeoutCalls[0].search).toContain('closed:2026-10-02T09:51:00Z..2026-10-02T10:02:00Z');
@@ -1643,5 +1644,173 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
         expect(planned.wakes.map(({to, number, kind, episode}) => ({to, number, kind, episode}))).toEqual([
             {to: '@neo-opus-ada', number: 771, kind: 'closeout', episode: '2026-10-02T10:01:30Z'}
         ]);
+    });
+
+    test('producer REST enrichment incurs zero REST calls on opener-only outside PRs and excludes content-repairing seats end-to-end (#1765 AC-5)', async () => {
+        const
+            OID_1     = '1'.repeat(40),
+            HEAD      = '2'.repeat(40),
+            BASE      = 'b'.repeat(40),
+            OPENER    = {__typename: 'User', databaseId: 99, login: 'contributor'},
+            ADA       = {__typename: 'User', databaseId: 201, login: 'neo-opus-ada'},
+            restCalls = [],
+            outsidePr = ({number, commits, approver = ADA}) => ({
+                number,
+                headRefOid              : HEAD,
+                baseRefOid              : BASE,
+                reviewDecision          : 'APPROVED',
+                mergeable               : 'MERGEABLE',
+                isDraft                 : false,
+                authorAssociation       : 'CONTRIBUTOR',
+                body                    : 'Plain outside PR.',
+                author                  : OPENER,
+                repository              : {nameWithOwner: 'acme/app'},
+                reviewRequests          : {pageInfo: {hasNextPage: false}, nodes: []},
+                latestReviews           : {pageInfo: {hasNextPage: false}, nodes: [{state: 'APPROVED', author: approver, commit: {oid: HEAD}}]},
+                latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: [{submittedAt: '2026-10-14T09:50:00Z', state: 'APPROVED', author: approver, commit: {oid: HEAD}}]},
+                comments                : {pageInfo: {hasPreviousPage: false}, nodes: []},
+                commitMessages          : outsideCommitMessages({messages: commits}),
+                commits                 : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}, checkSuites: {pageInfo: {hasPreviousPage: false}, nodes: []}}}]}
+            });
+
+        // 1. Untouched opener-only outside PR -> 0 REST calls, passes approval
+        const untouchedStub = github({
+            open   : [[]],
+            outside: [[outsidePr({
+                number : 301,
+                commits: [{commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}}]
+            })]]
+        });
+        const untouchedProducer = createOpenWorkProducer({
+            readers: async () => [{seat: '@neo-opus-ada', login: 'neo-opus-ada', query: untouchedStub.query, rest: async path => { restCalls.push(path); return {}; }}],
+            repos  : async () => ['acme/app'],
+            identities,
+            now    : () => new Date('2026-10-14T10:00:00Z')
+        });
+        const untouchedPulse = await untouchedProducer.pulse();
+        expect(restCalls).toEqual([]);
+        expect(untouchedPulse.snapshot.rows['acme/app#301'].outsideRepair).toMatchObject({state: 'complete', repairSeats: [], repairAuthorIds: []});
+
+        // 2. Non-opener content repair -> REST /commits/<HEAD> classifies content, holderOf routes to rotation/review (never operator/merge)
+        const repairedStub = github({
+            open   : [[]],
+            outside: [[outsidePr({
+                number : 302,
+                commits: [
+                    {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}},
+                    {commit: {oid: HEAD,  message: 'fix: semantic tweak', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}, committer: {user: ADA}}}
+                ]
+            })]]
+        });
+        const repairedProducer = createOpenWorkProducer({
+            readers: async () => [{
+                seat : '@neo-opus-ada',
+                login: 'neo-opus-ada',
+                query: repairedStub.query,
+                rest : async path => {
+                    restCalls.push(path);
+                    if (path === `/repos/acme/app/commits/${HEAD}`) {
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b'}]};
+                    }
+                    throw new Error('unexpected REST ' + path);
+                }
+            }],
+            repos: async () => ['acme/app'],
+            identities,
+            now  : () => new Date('2026-10-14T10:00:00Z')
+        });
+        const repairedPulse = await repairedProducer.pulse();
+        expect(restCalls).toEqual([`/repos/acme/app/commits/${HEAD}`]);
+        const row302 = repairedPulse.snapshot.rows['acme/app#302'];
+        expect(row302.outsideRepair).toMatchObject({state: 'complete', head: HEAD, repairSeats: ['@neo-opus-ada'], repairAuthorIds: ['201']});
+
+        const wakes = planOpenWorkWakes({
+            state        : repairedPulse,
+            ledger       : {pulse: '2026-10-14T09:59:00Z', holding: {}, pendingMerges: {}, baselines: {}},
+            now          : Date.parse('2026-10-14T10:00:00Z'),
+            rotationSeats: ['@neo-opus-ada', '@neo-gpt'],
+            seatFamilies : {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'},
+            routeOf      : () => 'reachable'
+        });
+        expect(wakes.wakes.map(({to, kind}) => ({to, kind}))).toEqual([{to: '@neo-gpt', kind: 'review'}]);
+
+        // 3. Truncated GraphQL comments(last: 10) window with mechanical receipt in older REST comments ->
+        // paginates REST issue comments, resolves outsideRepair as complete with repairAuthorIds: [],
+        // and accepts same-family on-head approval without raising a second-review wake
+        restCalls.length = 0;
+        const mechReceiptBody = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: HEAD, previousHead: OID_1, operation: 'mechanical'})} -->`;
+        const truncatedPrStub = github({
+            open   : [[]],
+            outside: [[{
+                ...outsidePr({
+                    number : 303,
+                    commits: [
+                        {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}},
+                        {commit: {oid: HEAD,  message: 'chore: normalize EOL', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}, committer: {user: ADA}}}
+                    ]
+                }),
+                comments: {pageInfo: {hasPreviousPage: true}, nodes: []}
+            }]]
+        });
+        const truncatedRestProducer = createOpenWorkProducer({
+            readers: async () => [{
+                seat : '@neo-opus-ada',
+                login: 'neo-opus-ada',
+                query: truncatedPrStub.query,
+                rest : async path => {
+                    restCalls.push(path);
+                    if (path === `/repos/acme/app/commits/${HEAD}`) {
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\r\n+a'}]};
+                    }
+                    if (path === '/repos/acme/app/issues/303/comments?per_page=100&page=1') {
+                        return [{
+                            node_id           : 'IC_1',
+                            html_url          : 'https://github.com/acme/app/pull/303#issuecomment-1',
+                            author_association: 'MEMBER',
+                            created_at        : '2026-10-14T09:30:00Z',
+                            updated_at        : '2026-10-14T09:30:00Z',
+                            body              : mechReceiptBody,
+                            user              : {id: 201, login: 'neo-opus-ada', type: 'User'}
+                        }];
+                    }
+                    throw new Error('unexpected REST ' + path);
+                }
+            }],
+            repos: async () => ['acme/app'],
+            identities,
+            now  : () => new Date('2026-10-14T10:00:00Z')
+        });
+        const truncatedRestPulse = await truncatedRestProducer.pulse();
+        expect(restCalls.slice().sort()).toEqual([
+            `/repos/acme/app/commits/${HEAD}`,
+            '/repos/acme/app/issues/303/comments?per_page=100&page=1'
+        ]);
+        const row303 = truncatedRestPulse.snapshot.rows['acme/app#303'];
+        expect(row303.outsideRepair).toMatchObject({state: 'complete', head: HEAD, repairSeats: [], repairAuthorIds: []});
+        expect(openWorkQueryCost(OPEN_WORK_OUTSIDE_SNAPSHOT).formulaCost).toBe(6);
+
+        // 4. Truncated GraphQL comments where REST issue-comment pagination fails -> fail closed
+        const failedRestProducer = createOpenWorkProducer({
+            readers: async () => [{
+                seat : '@neo-opus-ada',
+                login: 'neo-opus-ada',
+                query: truncatedPrStub.query,
+                rest : async path => {
+                    if (path === `/repos/acme/app/commits/${HEAD}`) {
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\r\n+a'}]};
+                    }
+                    if (path === '/repos/acme/app/issues/303/comments?per_page=100&page=1') {
+                        throw new Error('REST rate limit');
+                    }
+                    throw new Error('unexpected REST ' + path);
+                }
+            }],
+            repos: async () => ['acme/app'],
+            identities,
+            now  : () => new Date('2026-10-14T10:00:00Z')
+        });
+        const failedRestPulse = await failedRestProducer.pulse();
+        expect(failedRestPulse.snapshot.rows['acme/app#303'].outsideRepair)
+            .toMatchObject({state: 'unavailable', code: 'repair-receipt-comments-truncated', repairAuthorIds: []});
     });
 });

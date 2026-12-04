@@ -2,6 +2,7 @@ import {expect, test}              from '@playwright/test';
 import {createFleetOpenWorkSource} from '../../../../../../ai/services/fleet/fleetOpenWorkSource.mjs';
 import {openWorkFreshness}         from '../../../../../../ai/services/fleet/openWorkFreshness.mjs';
 import {normalizePullRequest}      from '../../../../../../ai/services/fleet/openWorkReducer.mjs';
+import {completeOutsideRepair}     from '../../helpers/outsideRepairFixtures.mjs';
 
 const
     OBSERVED = '2026-10-02T10:00:00.000Z',
@@ -56,9 +57,10 @@ test.describe('fleetOpenWorkSource — each seat\'s open work under the producer
 
     test('awaitingMerge lists every row the operator holds, whoever owns it; a PR no seat owns is in no seat\'s lists (#779)', () => {
         const
-            approval = {reviewer: '@neo-gpt', state: 'APPROVED', onHead: true},
-            approved = (number, owner) => ({...row(number), ci: 'green', verdict: 'APPROVED', owner, requested: [], reviews: [approval], opinions: [approval]}),
-            read     = source(state({}, [
+            approval      = {reviewer: '@neo-gpt', state: 'APPROVED', onHead: true},
+            approved      = (number, owner) => ({...row(number), ci: 'green', verdict: 'APPROVED', owner, requested: [], reviews: [approval], opinions: [approval],
+                ...(owner?.kind === 'outside' ? {outsideRepair: completeOutsideRepair('a1')} : {})}),
+            read          = source(state({}, [
                 approved(1, {kind: 'seat', seat: '@neo-opus-ada'}),
                 approved(2, {kind: 'outside', seat: null, login: 'contributor'}),
                 approved(3, {kind: 'unowned', seat: null, login: 'neo-gpt'}),
@@ -75,6 +77,7 @@ test.describe('fleetOpenWorkSource — each seat\'s open work under the producer
         const
             approval = {reviewer: '@neo-gpt', state: 'APPROVED', onHead: true},
             named    = {...row(5), ci: 'green', verdict: 'APPROVED', owner: {kind: 'outside', seat: null, login: 'contributor'},
+                outsideRepair: completeOutsideRepair('a1'),
                 disclosedFamilies: ['claude'], requested: [], reviews: [approval], opinions: [approval]},
             read     = seatFamilies => createFleetOpenWorkSource({producer: {getState: () => state({}, [named])}, now: at(1), seatFamilies})
                 .readOpenWork().awaitingMerge.map(({number, holder}) => [number, holder.role]);
@@ -282,7 +285,8 @@ test.describe('fleetOpenWorkSource — each seat\'s open work under the producer
     test('projects mergeability transitions on an already-requested unapproved review while preserving the reviewer list (#1899)', () => {
         const
             seatRow = mergeable => ({...row(11), ci: 'green', verdict: null, mergeable, requested: ['@neo-gpt'], reviews: [], opinions: [], partial: false}),
-            outRow  = mergeable => ({...seatRow(12), key: 'acme/app#12', number: 12, mergeable, owner: {kind: 'outside', seat: null, login: 'contributor'}}),
+            outRow  = mergeable => ({...seatRow(12), key: 'acme/app#12', number: 12, mergeable, owner: {kind: 'outside', seat: null, login: 'contributor'},
+                outsideRepair: completeOutsideRepair('a1')}),
             holders = mergeable => {
                 const read = source(state({}, [seatRow(mergeable), outRow(mergeable)])).readOpenWork();
                 return {

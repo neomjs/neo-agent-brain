@@ -31,6 +31,11 @@ import {
     OPEN_WORK_SNAPSHOT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_TERMINAL, OPEN_WORK_CLOSEOUT, OPEN_WORK_UNBLOCKED, openWorkQueryCost
 } from '../github-workflow/queries/openWorkQueries.mjs';
 import {
+    enrichOutsideAssistanceReceipts,
+    enrichPullRequestOutsideCommits,
+    extractPullRequestCommits
+} from '../github-workflow/outsideRepairEvidence.mjs';
+import {
     normalizePullRequest, normalizeTerminal, normalizeCloseout, normalizeUnblocked, reduceOpenWork
 } from './openWorkReducer.mjs';
 import {redactReadFailure}                                  from './redactReadFailure.mjs';
@@ -548,7 +553,7 @@ export function createOpenWorkProducer({
                 ? (closeoutResume ? closeoutMark.window : {scope, since: closeoutMark.watermark, until: at, cursor: null})
                 : null,
             closeoutProgress = {required: !!closeoutWindow, complete: !closeoutWindow, rows: 0};
-        let closeoutRead     = {nodes: [], complete: !closeoutWindow, cursor: closeoutWindow?.cursor ?? null};
+        let closeoutRead = {nodes: [], complete: !closeoutWindow, cursor: closeoutWindow?.cursor ?? null};
 
         // one search across every repository, so the reading PAT pays one search a pulse, not one per repository
         if (outsideReader?.query) {
@@ -586,10 +591,51 @@ export function createOpenWorkProducer({
                 .map(seat => seat.login)
                 .filter(Boolean))],
             searches         = {seatLogins, authoredLogins, outsideComplete: outside.complete, missedReviewers, ...(terminalIncompleteLogins.length ? {terminalIncompleteLogins} : {})},
+            enrichedOutside  = await Promise.all(outsideNodes.map(async node => {
+                const
+                    repoSlug = node?.repository?.nameWithOwner,
+                    parts    = typeof repoSlug === 'string' ? repoSlug.split('/') : [],
+                    parsed   = extractPullRequestCommits(node?.commitMessages);
+
+                if (parts.length !== 2) return {...node, _extractedCommits: parsed};
+                const mode                                = node?.author?.databaseId ? 'admitted' : 'legacy';
+                const [enrichedCommits, enrichedReceipts] = await Promise.all([
+                    enrichPullRequestOutsideCommits({
+                        authorAssociation: node?.authorAssociation,
+                        baseRefOid       : node?.baseRefOid ?? null,
+                        commits          : parsed.commits,
+                        commitsComplete  : parsed.commitsComplete,
+                        mode,
+                        opener           : node?.author,
+                        owner            : parts[0],
+                        repo             : parts[1],
+                        rest             : outsideReader?.rest ?? null
+                    }),
+                    enrichOutsideAssistanceReceipts({
+                        authorAssociation: node?.authorAssociation,
+                        comments         : node?.comments?.nodes ?? [],
+                        commentsTruncated: node?.comments?.pageInfo?.hasPreviousPage === true,
+                        commits          : parsed.commits,
+                        commitsComplete  : parsed.commitsComplete,
+                        mode,
+                        number           : node?.number ?? null,
+                        opener           : node?.author,
+                        owner            : parts[0],
+                        repo             : parts[1],
+                        rest             : outsideReader?.rest ?? null
+                    })
+                ]);
+                return {
+                    ...node,
+                    _extractedCommits           : {...parsed, commits: enrichedCommits},
+                    _assistanceReceipts         : enrichedReceipts.assistanceReceipts,
+                    _assistanceReceiptsTruncated: enrichedReceipts.assistanceReceiptsTruncated
+                };
+            })),
             byKey            = rows => [...new Map(rows.map(row => [row.key, row])).values()],
             rows             = byKey([
                 ...answered.flatMap(read => read.nodes.map(node => normalizePullRequest(node, identities, {apiBase: read.apiBase}))),
-                ...outsideNodes.map(node => normalizePullRequest(node, identities, {apiBase: outsideReader?.apiBase}))
+                ...enrichedOutside.map(node => normalizePullRequest(node, identities, {apiBase: outsideReader?.apiBase}))
             ]),
             terminal         = {rows: byKey(answered.flatMap(read => read.ended.nodes).map(node => normalizeTerminal(node, identities))), complete: !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.ended.complete)},
             complete         = !unread.some(owes) && !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.complete),
@@ -635,8 +681,8 @@ export function createOpenWorkProducer({
 
         return finish({
             snapshot   : {
-                rows    : next.rows,
-                closed  : next.closed,
+                rows  : next.rows,
+                closed: next.closed,
                 ...(next.closeouts ? {closeouts: next.closeouts} : {}),
                 ...(next.openSubs ? {openSubs: next.openSubs} : {}),
                 complete: next.complete,

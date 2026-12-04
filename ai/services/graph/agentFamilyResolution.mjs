@@ -2,6 +2,12 @@ import {buildHydrationIndex} from '../../graph/identityHydration.mjs';
 import {migrateResident}     from '../../graph/identityRootsMigration.mjs';
 import {IDENTITIES}          from '../../graph/identityRoots.mjs';
 import {disclosedFamiliesOf} from './disclosedModelFamilies.mjs';
+import {
+    applyOutsideRepairVerdict,
+    evaluateOutsideRepairCommits,
+    partitionOutsideApprovals,
+    resolveOutsideCrossFamilyBoolean
+} from './outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/graph/agentFamilyResolution
@@ -562,32 +568,102 @@ export function hasCrossFamilyReview(pr, agentFamilies = getCoreSwarmAgentFamili
  */
 export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentFamilies(), options = {}) {
     const
+        resolveAliasLogin = (login, lower = false) => {
+            const bare = String(login ?? '').replace(/^@/, '').trim();
+            if (!bare) return null;
+            const resolved = resolveAgentIdentityAlias(bare.toLowerCase())?.githubLogin ?? bare;
+            return lower ? resolved.replace(/^@/, '').toLowerCase() : resolved;
+        },
         // A caller that already resolved the canonical author passes it directly; everyone else
         // keeps the body-parsing path. Same precedence either way — the self-id wins over the opener.
-        rostered       = (pr?.authorFamily ?? resolveAuthorFamily(pr, agentFamilies, options)) ?? null,
-        outside        = !rostered && typeof pr?.authorAssociation === 'string' && !MEMBER_ASSOCIATIONS.has(pr.authorAssociation),
-        authorFamilies = rostered ? [rostered] : outside ? pr.disclosedFamilies ?? disclosedFamiliesOf(pr) : [],
-        unreadCommits  = outside && Boolean(pr?.disclosureTruncated),
-        reviews        = Array.isArray(pr?.reviews) ? pr.reviews : [],
-        approvals      = reviews.filter(review => review?.state === 'APPROVED'),
-        resolved       = approvals.map(review => resolveReviewerFamily(review, agentFamilies)),
-
+        rostered          = (pr?.authorFamily ?? resolveAuthorFamily(pr, agentFamilies, options)) ?? null,
+        outside           = !rostered && typeof pr?.authorAssociation === 'string' && !MEMBER_ASSOCIATIONS.has(pr.authorAssociation),
+        disclosedFamilies = outside ? (pr.disclosedFamilies ?? disclosedFamiliesOf(pr)) : [],
+        unreadCommits     = outside && Boolean(pr?.disclosureTruncated),
+        repair            = outside ? evaluateOutsideRepairCommits({
+            assistanceReceipts         : pr?.assistanceReceipts ?? [],
+            assistanceReceiptsTruncated: Boolean(pr?.assistanceReceiptsTruncated),
+            commits                    : pr?.commits,
+            commitsComplete            : pr?.commitsComplete === true,
+            commitsTotalCount          : pr?.commitsTotalCount ?? null,
+            headRefOid                 : pr?.headRefOid ?? null,
+            mode                       : 'legacy',
+            opener                     : pr?.author,
+            sameActor                  : (a, b) => {
+                const ca = resolveAliasLogin(a?.login, true), cb = resolveAliasLogin(b?.login, true);
+                return Boolean(ca && cb && ca === cb);
+            },
+            resolveActorIdentity: actor => {
+                const mappedLogin = resolveAliasLogin(actor?.login);
+                const res         = resolveReviewerFamily(
+                    {author: mappedLogin ? {...actor, login: mappedLogin} : actor},
+                    agentFamilies
+                );
+                return {
+                    classified: res.classified,
+                    code      : res.classified ? null : 'repair-author-family-unclassified',
+                    family    : res.family,
+                    id        : resolveAliasLogin(actor?.login, true),
+                    login     : mappedLogin ?? actor?.login ?? null
+                };
+            }
+        }) : null,
+        {
+            authorFamilies           : outsideAuthorFamilies,
+            repairAuthorFamilies,
+            repairAuthorIds,
+            repairAuthorLogins,
+            repairEvidenceCode,
+            repairEvidenceUnavailable
+        } = outside ? applyOutsideRepairVerdict(repair, disclosedFamilies) : {
+            authorFamilies           : [],
+            repairAuthorFamilies     : [],
+            repairAuthorIds          : [],
+            repairAuthorLogins       : [],
+            repairEvidenceCode       : null,
+            repairEvidenceUnavailable: false
+        },
+        authorFamilies                                                    = rostered ? [rostered] : outside ? outsideAuthorFamilies : [],
+        approvals                                                         = (Array.isArray(pr?.reviews) ? pr.reviews : []).filter(review => review?.state === 'APPROVED'),
+        {eligible, excludedApprovers, requireCurrentHead, staleApprovers} = partitionOutsideApprovals(approvals, {
+            outside,
+            headRefOid: pr?.headRefOid ?? null,
+            repairAuthorIds,
+            getId     : review => resolveAliasLogin(review?.author?.login, true),
+            getLogin  : review => review?.author?.login
+        }),
+        resolved              = eligible.map(review => {
+            const mappedLogin = resolveAliasLogin(review?.author?.login);
+            return resolveReviewerFamily(
+                mappedLogin ? {...review, author: {...review.author, login: mappedLogin}} : review,
+                agentFamilies
+            );
+        }),
         // `UNKNOWN_FAMILY` participates as an ordinary family value — see its declaration for the
-        // operator ruling and the trade behind it. Deliberately NOT filtered out: an earlier cut of
-        // this function treated it as unresolved, which was the honest-but-costly reading and is not
-        // the one the swarm chose.
+        // operator ruling and the trade behind it.
         approvingFamilies     = [...new Set(resolved.filter(item => item.classified).map(item => item.family))],
-        unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean);
-
-    const crossFamily = authorFamilies.length === 0
-        ? null
-        : approvingFamilies.some(family => !authorFamilies.includes(family));
+        unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean),
+        crossFamily           = resolveOutsideCrossFamilyBoolean({
+            eligibleCount : eligible.length,
+            approvalsCount: approvals.length,
+            requireCurrentHead,
+            authorFamilies,
+            approvingFamilies,
+            repairAuthorIds
+        });
 
     return {
         authorFamily       : authorFamilies.join(', ') || null,
         authorFamilies,
         outside,
         disclosureTruncated: unreadCommits,
+        repairAuthorIds,
+        repairAuthorLogins,
+        repairAuthorFamilies,
+        repairEvidenceUnavailable,
+        repairEvidenceCode,
+        excludedApprovers,
+        staleApprovers,
         approvingFamilies,
         unclassifiedApprovers,
         approvalsTruncated : Boolean(pr?.approvalsTruncated),
@@ -603,10 +679,12 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         // with its own message. No author family short-circuits before any of it: comparing against
         // nothing would make every classified approver look cross-family.
         //
-        // Unread commits mirror it: one of them may name an approver's family, so they degrade a
-        // positive. A negative stands, since more named families only exclude more approvers.
-        crossFamily: authorFamilies.length === 0 || (crossFamily === false && Boolean(pr?.approvalsTruncated)) ||
-            (crossFamily === true && unreadCommits)
+        // Unread commits and unavailable repair commit evidence mirror it: an unread commit or
+        // repair diff may add an author family or exclude an approver, so they degrade any non-false
+        // result. A known same-family miss (`false`) stands, since more excluded families/seats can
+        // never rescue an already-excluded approval.
+        crossFamily: (crossFamily === false && Boolean(pr?.approvalsTruncated)) ||
+            (crossFamily !== false && (unreadCommits || repairEvidenceUnavailable))
             ? null
             : crossFamily
     }

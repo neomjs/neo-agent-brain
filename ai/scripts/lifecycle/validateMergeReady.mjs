@@ -115,9 +115,12 @@ export function validateMergeReady(pr = {}) {
     // Only a read of every commit shows that it names none. Every other `null` is reported as its own
     // blocker so the reader can see WHY it could not be certified, instead of being silently folded
     // into either boolean.
-    const unreadCommits = crossFamilyVerdict?.outside === true && crossFamilyVerdict.disclosureTruncated === true,
-          namesNoModel  = crossFamilyVerdict?.outside === true && !crossFamilyVerdict.authorFamilies?.length && !unreadCommits,
-          authorOf      = crossFamilyVerdict?.authorLogin ? ` for '${crossFamilyVerdict.authorLogin}'` : '';
+    const unreadCommits           = crossFamilyVerdict?.outside === true && crossFamilyVerdict.disclosureTruncated === true,
+          repairEvidenceUnavailable = crossFamilyVerdict?.outside === true && crossFamilyVerdict.repairEvidenceUnavailable === true,
+          hasRepairAuthors        = crossFamilyVerdict?.outside === true && Boolean(crossFamilyVerdict.repairAuthorIds?.length),
+          namesNoModel            = crossFamilyVerdict?.outside === true && !crossFamilyVerdict.authorFamilies?.length &&
+              !unreadCommits && !repairEvidenceUnavailable && !hasRepairAuthors,
+          authorOf                = crossFamilyVerdict?.authorLogin ? ` for '${crossFamilyVerdict.authorLogin}'` : '';
 
     if (crossFamilyVerdict === undefined) {
         blockers.push('crossFamilyVerdict was not resolved — cannot certify the cross-family review mandate; failing closed.');
@@ -128,11 +131,17 @@ export function validateMergeReady(pr = {}) {
         advisories.push(`cross-family: the outside pull request${authorOf} names no model, so an approval from any family counts.`);
     } else if (crossFamilyVerdict?.crossFamily === null && unreadCommits) {
         blockers.push(`cross-family mandate could not be evaluated${authorOf}: the outside pull request has more commits than one read covers, so not every model it names is known. Confirm them before merging.`);
+    } else if (crossFamilyVerdict?.crossFamily === null && repairEvidenceUnavailable) {
+        blockers.push(`cross-family mandate could not be evaluated${authorOf}: outside PR commit/repair evidence is unavailable (${crossFamilyVerdict.repairEvidenceCode || crossFamilyVerdict.code || 'repair-commit-history-unavailable'}). Confirm contributing commits before merging.`);
     } else if (crossFamilyVerdict?.crossFamily === null) {
         blockers.push(`cross-family mandate could not be evaluated${authorOf}: the author's family did not resolve, or the approval window was truncated before a cross-family approval. Confirm it before merging.`);
     } else if (crossFamilyVerdict?.crossFamily === false) {
         const author = crossFamilyVerdict.outside
-            ? `the outside pull request names '${crossFamilyVerdict.authorFamily}'`
+            ? (crossFamilyVerdict.authorFamily
+                ? `the outside pull request names '${crossFamilyVerdict.authorFamily}'`
+                : crossFamilyVerdict.staleApprovers?.length && !crossFamilyVerdict.excludedApprovers?.length
+                    ? `the outside pull request has only prior-head approval(s) [${crossFamilyVerdict.staleApprovers.join(', ')}] not anchored to the current head`
+                    : `the outside pull request has excluded repair author(s) [${(crossFamilyVerdict.excludedApprovers || crossFamilyVerdict.repairAuthorLogins || []).join(', ') || 'maintainer'}]`)
             : `author family '${crossFamilyVerdict.authorFamily}'`;
 
         blockers.push(`cross-family review mandate unsatisfied: ${author}, approving families [${(crossFamilyVerdict.approvingFamilies || []).join(', ') || 'none'}]. pull-request-workflow.md §6.1 requires at least one APPROVED review from a different model family; GitHub's reviewDecision cannot express this, so an APPROVED badge is not evidence of it.`);

@@ -1,6 +1,7 @@
 import {setup}                     from '../../../../setup.mjs';
 import {createHash}                from 'node:crypto';
 import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const appName                    = 'PullRequestServiceTest';
 const skipCiGitHubAuth           = !!process.env.NEO_TEST_SKIP_CI;
@@ -532,10 +533,13 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         author        : authorLogin === null ? null : {login: authorLogin},
         authorAssociation,
         body,
-        commitMessages: {
-            pageInfo: {hasNextPage: commitsHasNextPage},
-            nodes   : commitMessages.map(message => ({commit: {message}}))
-        },
+        commitMessages: outsideCommitMessages({
+            head       : headRefOid,
+            author     : authorLogin === null ? null : fixtureActor(authorLogin),
+            messages   : commitMessages,
+            hasNextPage: commitsHasNextPage,
+            date       : '2026-07-28T01:00:00.000Z'
+        }),
         reviewRequests: {
             pageInfo: {hasNextPage: reviewHasNextPage, endCursor: null},
             nodes   : reviewers.map(login => ({
@@ -885,7 +889,81 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
 
             expect(crossFamily(result).some(entry => entry.includes('could not be evaluated'))).toBe(true);
             expect(result.predicate.advisories.some(entry => entry.includes('names no model'))).toBe(false)
-        })
+        });
+
+        test('outside PR repair commits hit REST only for non-opener commits and enforce content repair, merge disjointness, committer identity, and on-head approval parity', async () => {
+            const OID_1      = '1'.repeat(40), BASE = 'b'.repeat(40), MERGE_BASE = '0'.repeat(40);
+            const commitNode = (oid, authorLogin, committerUser, parentOids, message = 'fix: adjust') => ({
+                commit: {
+                    oid, message, committedDate: '2026-07-29T01:00:00.000Z', authoredDate: '2026-07-29T01:00:00.000Z',
+                    parents  : {totalCount: parentOids.length, nodes: parentOids.map(p => ({oid: p}))},
+                    author   : {user: fixtureActor(authorLogin)},
+                    committer: {user: committerUser}
+                }
+            });
+            const runWithCommits = async ({commits, approver = 'neo-opus-vega', reviewCommitOid = HEAD, restHandler}) => {
+                const pr = {
+                    ...outside({approver, body: 'Resolves #1\n\nPlain PR.',
+                        reviews: [{state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: reviewCommitOid}, author: {login: approver}}]}),
+                    baseRefOid    : BASE,
+                    commitMessages: {totalCount: commits.length, pageInfo: {hasNextPage: false}, nodes: commits}
+                };
+                const restPaths = [];
+                const result    = await project({
+                    ...dependencies({snapshots: [pr, pr]}),
+                    rest: async (method, path) => {
+                        restPaths.push({method, path});
+                        return path.includes('/rules/branches/') ? RULES : restHandler(method, path);
+                    }
+                });
+                return {result, restPaths};
+            };
+            const mergeRest = (branchFile, baseFile) => mockMergeRest({
+                base        : BASE,
+                head        : HEAD,
+                branchHead  : OID_1,
+                mergeBase   : MERGE_BASE,
+                branchFile,
+                baseFile,
+                assertMethod: method => expect(method).toBe('GET')
+            });
+
+            // 1. Opener-only outside PR incurs zero commit/compare/tree REST calls
+            const untouched = await runWithCommits({
+                commits    : [commitNode(HEAD, 'outside-dev', fixtureActor('outside-dev'), [BASE], 'feat: opener')],
+                restHandler: () => { throw new Error('must not call commit REST'); }
+            });
+            expect(untouched.result.predicate.strictMergeReady).toBe(true);
+            expect(untouched.restPaths.filter(e => !e.path.includes('/rules/branches/'))).toEqual([]);
+
+            // 2. Maintainer content repair blocks repairing seat, same family, and stale prior-head approval; on-head cross-family passes
+            const openerCommit   = commitNode(OID_1, 'outside-dev', fixtureActor('outside-dev'), [BASE], 'feat: opener');
+            const contentCommits = [openerCommit, commitNode(HEAD, 'neo-opus-vega', fixtureActor('neo-opus-vega'), [OID_1])];
+            const contentRest    = (method, path) => {
+                expect(method).toBe('GET');
+                if (path === `/repos/neomjs/neo/commits/${HEAD}`) return {files: [{filename: 'src/app.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b'}]};
+                throw new Error('unexpected REST path ' + path);
+            };
+            const sameSeat = await runWithCommits({commits: contentCommits, approver: 'neo-opus-vega', restHandler: contentRest});
+            expect(sameSeat.result.predicate.strictMergeReady).toBe(false);
+            expect(sameSeat.restPaths.some(e => e.path === `/repos/neomjs/neo/commits/${HEAD}`)).toBe(true);
+            expect((await runWithCommits({commits: contentCommits, approver: 'neo-opus-ada', restHandler: contentRest})).result.predicate.strictMergeReady).toBe(false);
+            expect((await runWithCommits({commits: contentCommits, approver: 'neo-gpt-emmy', reviewCommitOid: OID_1, restHandler: contentRest})).result.predicate.strictMergeReady).toBe(false);
+            expect((await runWithCommits({commits: contentCommits, approver: 'neo-gpt-emmy', reviewCommitOid: HEAD, restHandler: contentRest})).result.predicate.strictMergeReady).toBe(true);
+
+            // 3. Disjoint base-only merge adds no family; overlapping -X theirs merge counts as content
+            const mergeCommits = [openerCommit, commitNode(HEAD, 'neo-opus-vega', fixtureActor('neo-opus-vega'), [OID_1, BASE], "Merge branch 'dev'")];
+            expect((await runWithCommits({commits: mergeCommits, approver: 'neo-opus-vega', restHandler: mergeRest('src/feature.mjs', 'README.md')})).result.predicate.strictMergeReady).toBe(true);
+            expect((await runWithCommits({commits: mergeCommits, approver: 'neo-opus-vega', restHandler: mergeRest('src/shared.mjs', 'src/shared.mjs')})).result.predicate.strictMergeReady).toBe(false);
+
+            // 4. Unlinked committer ({user: null}) fails closed without REST calls
+            const unlinked = await runWithCommits({
+                commits    : [commitNode(HEAD, 'outside-dev', null, [BASE], 'feat: spoofed')],
+                restHandler: () => { throw new Error('must not call commit REST'); }
+            });
+            expect(unlinked.result.predicate.strictMergeReady).toBe(false);
+            expect(unlinked.result.blockers.some(entry => entry.code === 'repair-commit-identity-unavailable')).toBe(true);
+        });
     });
 
     /**
@@ -968,7 +1046,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
 
     test('the query reads what an outside author\'s family comes from: association and every commit message', () => {
         expect(GET_MERGE_READINESS).toContain('authorAssociation');
-        expect(GET_MERGE_READINESS).toMatch(/commitMessages: commits\(first: 100\) \{\s*pageInfo \{\s*hasNextPage\s*\}\s*nodes \{\s*commit \{\s*message/)
+        expect(GET_MERGE_READINESS).toMatch(/commitMessages: commits\(first: 100\) \{\s*totalCount\s*pageInfo \{\s*hasNextPage\s*\}\s*nodes \{\s*commit \{\s*oid\s*message/)
     });
 
     test('#17373: certification availability stays named but cannot change artifact merge eligibility', async () => {
@@ -2212,7 +2290,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         }
     });
     const graphqlError = type => {
-        const error         = new Error(`GitHub GraphQL error: ${type}`);
+        const error = new Error(`GitHub GraphQL error: ${type}`);
         error.graphqlErrors = [{type}];
 
         return error;

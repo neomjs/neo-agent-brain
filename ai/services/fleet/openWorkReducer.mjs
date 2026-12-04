@@ -20,6 +20,11 @@
  */
 
 import {disclosedFamiliesOf}                                                  from '../graph/disclosedModelFamilies.mjs';
+import {
+    collectAssistancePushRecords,
+    evaluateOutsideRepairCommits
+}                                                                             from '../graph/outsideCommitRepair.mjs';
+import {extractPullRequestCommits}                                            from '../github-workflow/outsideRepairEvidence.mjs';
 import {normalizeReviewRecords, retainReviewWitnesses}                        from './openWorkReviewRecords.mjs';
 import {normalizeCiRepair, retainCiRepairClassification, retainCiRepairTouch} from './openWorkCiRepair.mjs';
 
@@ -371,7 +376,11 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         // each reviewer's latest review (a comment included), and their standing approval or change request, with
         // when it was given: the merge line orders approved PRs by it
         reviewed        = reviews.nodes.map(judged),
-        opined          = opinions.nodes.map(item => ({...judged(item), at: item?.submittedAt ?? null})),
+        opined          = opinions.nodes.map(item => {
+            const reviewerId = item?.author?.__typename === 'User' && item?.author?.databaseId !== undefined && item?.author?.databaseId !== null
+                ? String(item.author.databaseId) : null;
+            return {...judged(item), at: item?.submittedAt ?? null, ...(reviewerId ? {reviewerId} : {})};
+        }),
         // the conversation's latest comments and submitted reviews, oldest first
         turns           = [...connectionOf(node.comments).nodes.map(item => turnOf(item, item?.createdAt, identities)),
             ...connectionOf(node.reviews).nodes.map(item => turnOf(item, item?.submittedAt, identities))]
@@ -384,7 +393,52 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         blockedTargets   = targets.nodes.filter(issue => targetOf(issue) && issue.issueDependenciesSummary.blockedBy > 0).map(targetOf).sort(),
         runApproval      = suites.nodes.some(suite => suite?.conclusion === 'ACTION_REQUIRED' && !isInformativeReviewSuite(suite))
             ? 'action_required' : null,
-        ciRepair         = outside ? normalizeCiRepair(node, identities, {apiBase}) : null;
+        ciRepair         = outside ? normalizeCiRepair(node, identities, {apiBase}) : null,
+        outsideRepair    = outside ? (() => {
+            const
+                extracted          = node._extractedCommits ?? extractPullRequestCommits(node.commitMessages),
+                commits            = Array.isArray(node._enrichedCommits) ? node._enrichedCommits : extracted.commits,
+                assistanceReceipts = Array.isArray(node._assistanceReceipts)
+                    ? node._assistanceReceipts
+                    : collectAssistancePushRecords(connectionOf(node.comments).nodes),
+                assistanceReceiptsTruncated = typeof node._assistanceReceiptsTruncated === 'boolean'
+                    ? node._assistanceReceiptsTruncated
+                    : Boolean(node.comments?.pageInfo?.hasPreviousPage),
+                hasAdmittedIds              = Boolean(node.author?.__typename === 'User' && node.author?.databaseId),
+                evaluated                   = evaluateOutsideRepairCommits({
+                    assistanceReceipts,
+                    assistanceReceiptsTruncated,
+                    commits,
+                    commitsComplete     : extracted.commitsComplete,
+                    commitsTotalCount   : extracted.commitsTotalCount,
+                    headRefOid          : head,
+                    mode                : hasAdmittedIds ? 'admitted' : 'legacy',
+                    opener              : node.author,
+                    resolveActorIdentity: actor => {
+                        const seat = actor?.login ? identities?.byLogin?.(actor.login) : null;
+                        if (!seat) {
+                            return {classified: false, code: 'repair-author-seat-unknown', family: null};
+                        }
+                        return {
+                            classified: true,
+                            code      : null,
+                            family    : 'seat-pending',
+                            id        : actor.databaseId ?? seat,
+                            login     : actor.login,
+                            seat
+                        };
+                    }
+                });
+
+            return {
+                code                : evaluated.code,
+                head,
+                repairAuthorFamilies: [],
+                repairAuthorIds     : [...evaluated.repairAuthorIds],
+                repairSeats         : [...evaluated.repairSeats],
+                state               : evaluated.state
+            };
+        })() : null;
 
     return {
         key              : `${repo}#${node.number}`,
@@ -408,6 +462,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
             body          : node.body ?? '',
             commitMessages: messages.nodes.map(item => item?.commit?.message)
         }) : [],
+        ...(outside ? {outsideRepair} : {}),
         requested    : requested.filter(Boolean).sort(),
         reviews      : reviewed.filter(review => review.reviewer),
         opinions     : opined.filter(opinion => opinion.reviewer),

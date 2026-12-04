@@ -114,6 +114,22 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
         expect(identities.byName('Euclid')).toBeNull()
     });
 
+    test('seatIdentities.byLogin resolves known former aliases bounded to registry/plane seats (#1765 AC-4)', () => {
+        const aliasDefs = [
+            ...definitions,
+            {id: 'julia', githubUsername: 'neo-gemini-julia', metadata: {repo: {repoSlug: 'acme/app', cloneUrl: 'https://github.com/acme/app.git'}}}
+        ];
+        const identities = seatIdentities(() => aliasDefs, () => [
+            {identity: '@neo-fable-mnemosyne', name: 'Mnemosyne', formerLogins: ['neo-fable']}
+        ]);
+
+        expect(identities.byLogin('neo-gemini-pro')).toBe('@neo-gemini-julia');
+        expect(identities.byLogin('NEO-GEMINI-3-1-PRO')).toBe('@neo-gemini-julia');
+        expect(identities.byLogin('neo-fable')).toBe('@neo-fable-mnemosyne');
+        // Unregistered former alias stays null (never invents an unrostered seat)
+        expect(identities.byLogin('neo-gpt')).toBeNull();
+    });
+
     test('a name two identities carry resolves only to the one the author is, in either row order (#1772)', () => {
         const rows = [{identity: '@neo-auto-nova', name: 'Nova'}, {identity: '@neo-rostered-nova', name: 'Nova'}];
 
