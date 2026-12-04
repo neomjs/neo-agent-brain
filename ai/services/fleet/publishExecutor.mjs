@@ -25,7 +25,8 @@
  * `ai/services/fleet/fleetCustodyStore.mjs` and `ai/services/fleet/socialPlatformClient.mjs`.
  */
 
-import crypto from 'node:crypto';
+import crypto                                 from 'node:crypto';
+import {createAdmittedIdentityFamilyResolver} from '../graph/admittedFamilyResolution.mjs';
 import {
     PUBLISH_LOCK_TIMEZONE,
     computePublishRevisionDigest,
@@ -351,15 +352,65 @@ async function findPublishedRecordByProviderId(mailbox, providerId) {
 }
 
 /**
+ * @summary Builds a coherent admitted-family resolver for outbound content publication checks.
+ * Both `resolvePair(requester, reviewer)` and single-identity calls read a fresh qualified
+ * MC family observation (`{state, snapshot, subjectBindings}`), never falling back to static
+ * rosters, mutable logins, or flat graph properties.
+ * @param {Object} [options={}]
+ * @param {Function} [options.readFamilySource] Returns a qualified MC snapshot+subjectBindings observation.
+ * @param {Function} [options.now] Clock function returning epoch milliseconds.
+ * @returns {Function} `(identityId, {observedAt}?) => Promise<String|null>` with `.resolvePair(a, b, {observedAt}?)`.
+ */
+export function createAdmittedPublishFamilyResolver({
+    readFamilySource = () => ({state: 'unavailable', code: 'family-source-uninitialized'}),
+    now              = () => Date.now()
+} = {}) {
+    const acquireResolver = async observedAt => {
+        const at = observedAt ?? now();
+        if (typeof readFamilySource !== 'function') {
+            return createAdmittedIdentityFamilyResolver({
+                source    : {state: 'unavailable', code: 'family-source-uninitialized'},
+                observedAt: at
+            });
+        }
+        try {
+            const source = await readFamilySource();
+            return createAdmittedIdentityFamilyResolver({source, observedAt: at});
+        } catch (error) {
+            const code = typeof error?.code === 'string' && error.code ? error.code : 'family-source-unavailable';
+            return createAdmittedIdentityFamilyResolver({
+                source    : {state: 'unavailable', code},
+                observedAt: at
+            });
+        }
+    };
+
+    const resolveIdentityFamily = async (identityId, {observedAt} = {}) => {
+        const resolver = await acquireResolver(observedAt);
+        const result   = resolver.classifyIdentity(identityId);
+        return result.classified ? result.family : null;
+    };
+
+    resolveIdentityFamily.resolvePair = async (requester, reviewerFrom, {observedAt} = {}) => {
+        const resolver = await acquireResolver(observedAt);
+        return resolver.classifyPair(requester, reviewerFrom);
+    };
+
+    return resolveIdentityFamily;
+}
+
+/**
  * @summary Verifies that a `requestPublish` revision satisfies the publish-time switch state for
  * `(peer, channel)` and that any attached approval or cross-family attestation matches `revisionDigest`.
- * @param {Object}   params
- * @param {String}   params.switchState
- * @param {Object}   params.currentRevision
- * @param {String}   params.revisionDigest
- * @param {String}   params.requester
- * @param {Object}   params.mailbox
- * @param {Function} params.resolveIdentityFamily
+ * @param {Object}        params
+ * @param {String}        params.switchState
+ * @param {Object}        params.currentRevision
+ * @param {String}        params.revisionDigest
+ * @param {String}        params.requester
+ * @param {Object}        params.mailbox
+ * @param {Function}      params.resolveIdentityFamily
+ * @param {Function|null} [params.readFamilySource=null]
+ * @param {Number}        [params.nowMs=Date.now()]
  * @returns {Promise<{ok: Boolean, code?: String, reason?: String}>}
  */
 async function evaluateSwitchAndApproval({
@@ -368,7 +419,9 @@ async function evaluateSwitchAndApproval({
     revisionDigest,
     requester,
     mailbox,
-    resolveIdentityFamily
+    resolveIdentityFamily,
+    readFamilySource = null,
+    nowMs            = Date.now()
 }) {
     if (!Object.hasOwn(SWITCH_STATE_RANK, switchState)) {
         return {
@@ -473,15 +526,49 @@ async function evaluateSwitchAndApproval({
             };
         }
 
-        const requesterFamily = await resolveIdentityFamily(requester),
-              reviewerFamily  = await resolveIdentityFamily(reviewerFrom);
+        const pairResolver = typeof resolveIdentityFamily?.resolvePair === 'function'
+            ? resolveIdentityFamily
+            : typeof readFamilySource === 'function'
+                ? createAdmittedPublishFamilyResolver({readFamilySource, now: () => nowMs})
+                : null;
 
-        if (!requesterFamily || !reviewerFamily || requesterFamily === reviewerFamily) {
-            return {
-                ok    : false,
-                code  : REFUSAL_CODES.attestation,
-                reason: `${REFUSAL_CODES.attestation} — reviewer family '${String(reviewerFamily)}' is not a distinct model family from '${String(requesterFamily)}'`
-            };
+        if (pairResolver) {
+            const pair = await pairResolver.resolvePair(requester, reviewerFrom, {observedAt: nowMs});
+
+            if (pair.sourceState !== 'available') {
+                return {
+                    ok    : false,
+                    code  : REFUSAL_CODES.attestation,
+                    reason: `${REFUSAL_CODES.attestation} — admitted family source is unavailable (${pair.code})`
+                };
+            }
+
+            if (!pair.first?.classified || !pair.second?.classified) {
+                return {
+                    ok    : false,
+                    code  : REFUSAL_CODES.attestation,
+                    reason: `${REFUSAL_CODES.attestation} — cannot verify cross-family independence between '${requester}' (${pair.first?.state ?? 'unavailable'}/${pair.first?.code ?? 'unknown'}) and '${reviewerFrom}' (${pair.second?.state ?? 'unavailable'}/${pair.second?.code ?? 'unknown'})`
+                };
+            }
+
+            if (!pair.distinct) {
+                return {
+                    ok    : false,
+                    code  : REFUSAL_CODES.attestation,
+                    reason: `${REFUSAL_CODES.attestation} — reviewer family '${String(pair.second.family)}' is not a distinct model family from '${String(pair.first.family)}'`
+                };
+            }
+        } else {
+            const requesterFamily = await resolveIdentityFamily(requester),
+                  reviewerFamily  = await resolveIdentityFamily(reviewerFrom);
+
+            if (!requesterFamily || !reviewerFamily || requesterFamily === reviewerFamily) {
+                return {
+                    ok    : false,
+                    code  : REFUSAL_CODES.attestation,
+                    reason: `${REFUSAL_CODES.attestation} — reviewer family '${String(reviewerFamily)}' is not a distinct model family from '${String(requesterFamily)}'`
+                };
+            }
         }
 
         // Accept attestation ONLY through the review message's structured `revisionDigest`
@@ -928,8 +1015,13 @@ export function createPublishExecutor(config = {}) {
                   switchStore           = callOptions.switchStore ?? defaultSwitchStore,
                   platform              = callOptions.platform ?? defaultPlatform,
                   mediaReader           = callOptions.mediaReader ?? config.mediaReader,
-                  resolveIdentityFamily = callOptions.resolveIdentityFamily ?? config.resolveIdentityFamily ?? (async () => null),
-                  nowMs                 = (callOptions.now ?? now)();
+                  readFamilySource      = callOptions.readFamilySource ?? config.readFamilySource ?? null,
+                  nowMs                 = (callOptions.now ?? now)(),
+                  resolveIdentityFamily = callOptions.resolveIdentityFamily
+                      ?? config.resolveIdentityFamily
+                      ?? (typeof readFamilySource === 'function'
+                          ? createAdmittedPublishFamilyResolver({readFamilySource, now: () => nowMs})
+                          : createAdmittedPublishFamilyResolver({now: () => nowMs}));
 
             if (typeof requestId !== 'string' || !requestId.startsWith('MESSAGE:')) {
                 return {
@@ -1213,7 +1305,9 @@ export function createPublishExecutor(config = {}) {
                 revisionDigest,
                 requester,
                 mailbox,
-                resolveIdentityFamily
+                resolveIdentityFamily,
+                readFamilySource,
+                nowMs
             });
 
             if (!switchCheck.ok) {

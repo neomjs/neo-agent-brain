@@ -3,6 +3,7 @@ import fs                                                                       
 import path                                                                                     from 'path';
 import Base                                                                                     from 'neo.mjs/src/core/Base.mjs';
 import GraphService                                                                             from './GraphService.mjs';
+import IdentityPublicationService                                                               from './IdentityPublicationService.mjs';
 import AiConfig                                                                                 from '../../mcp/server/memory-core/config.mjs';
 import {getAuthValidationStaleness}                                                             from '../../mcp/server/shared/services/AuthService.mjs';
 import RequestContextService, {normalizeUserId}                                                 from '../../mcp/server/shared/services/RequestContextService.mjs';
@@ -17,7 +18,7 @@ import {holdsWakes, SESSION_ROTATE_TRIGGER}                                     
 import {getActiveSessionRotateRoutes, readSunsetReceipt}                                        from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
-import {resolveResidentFamilyById}                                                              from '../graph/agentFamilyResolution.mjs';
+import {createAdmittedIdentityFamilyResolver}                                                   from '../graph/admittedFamilyResolution.mjs';
 import {PRESENCE_STATES}                                                                        from '../fleet/fleetPresenceStateAdapter.mjs';
 import {deriveReviewLoad, REVIEW_LOAD_TRAIL_HORIZON_MS}                                         from './helpers/reviewLoadProjection.mjs';
 import {
@@ -129,6 +130,24 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     wakeDeliveryReadFn = null
+
+    /**
+     * Qualified admitted-family snapshot reader seam; `null` reads from {@link IdentityPublicationService}.
+     * @member {Function|null} familySourceReader=null
+     * @protected
+     */
+    familySourceReader = null
+
+    /**
+     * @summary Reads one coherent admitted-family observation from the qualified MC source.
+     * @returns {Object} Qualified `{state, snapshot, subjectBindings}` or bounded unavailability.
+     * @protected
+     */
+    _readFamilySource() {
+        return typeof this.familySourceReader === 'function'
+            ? this.familySourceReader()
+            : IdentityPublicationService.getIdentityPublicationSnapshot();
+    }
 
     /**
      * `SESSION_ROTATE` carries no wake: its route admits only the `session/rotate` envelope that opens a
@@ -843,7 +862,19 @@ class WakeSubscriptionService extends Base {
      */
     async whoIsOnline({family, verbose = false, now = new Date()} = {}) {
         const nowMs             = this._coerceDate(now).getTime(),
-              validationByLogin = new Map(),
+              familyResolver    = createAdmittedIdentityFamilyResolver({
+                  source    : this._readFamilySource(),
+                  observedAt: nowMs
+              });
+
+        if (family && familyResolver.sourceState !== 'available') {
+            throw Object.assign(
+                new Error(`Cannot filter who_is_online by family '${family}': admitted family source is unavailable (${familyResolver.code}).`),
+                {code: familyResolver.code}
+            );
+        }
+
+        const validationByLogin = new Map(),
               generatedAt       = new Date(nowMs).toISOString(),
               operatorPresence  = OperatorPresenceService.getOperatorPresence(nowMs),
               reviewTrail       = this._readReviewLifecycleLoad(nowMs),
@@ -859,8 +890,8 @@ class WakeSubscriptionService extends Base {
             login && validationByLogin.set(login, entry)
         }
 
-        const projected = this._listAgentIdentityNodes(family)
-            .map(node => this._projectAgentLiveness(node, nowMs, validationByLogin));
+        const projected = this._listAgentIdentityNodes(family, familyResolver)
+            .map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver));
 
         if (verbose) {
             // Read here, not in the row projection: the terse answer never pays for it.
@@ -1269,15 +1300,29 @@ class WakeSubscriptionService extends Base {
 
     /**
      * @summary Reads live member `AgentIdentity` nodes for the liveness projection (authoritative,
-     * runtime-mutable `participationStatus`), optionally filtered by model family. Uses the same
+     * runtime-mutable `participationStatus`), optionally filtered by current admitted model family
+     * from one coherent qualified observation + protected `SubjectBinding`. Uses the same
      * `json_extract($.label)` SQLite pattern as the presence reads so the projection reflects the
      * durable node row, not a possibly-stripped in-memory cache stub, and applies
      * {@link isMemberIdentityNode} so nodes without a member `accountType` are excluded.
      * @param {String} [family] Optional model-family filter.
+     * @param {Object} [familyResolver] Prebuilt coherent {@link createAdmittedIdentityFamilyResolver}.
      * @returns {Object[]} Parsed member AgentIdentity node objects.
      * @protected
      */
-    _listAgentIdentityNodes(family) {
+    _listAgentIdentityNodes(family, familyResolver = null) {
+        const resolver = familyResolver ?? createAdmittedIdentityFamilyResolver({
+            source    : this._readFamilySource(),
+            observedAt: Date.now()
+        });
+
+        if (family && resolver.sourceState !== 'available') {
+            throw Object.assign(
+                new Error(`Cannot filter who_is_online by family '${family}': admitted family source is unavailable (${resolver.code}).`),
+                {code: resolver.code}
+            );
+        }
+
         const sqlite = GraphService.db?.storage?.db;
         if (!sqlite) return [];
 
@@ -1298,11 +1343,10 @@ class WakeSubscriptionService extends Base {
 
             if (!isMemberIdentityNode(node)) continue;
 
-            // Era-chain-first for rostered residents (the identity trail owns the family fact);
-            // the node's flat family/modelFamily properties remain the fallback for
-            // runtime-provisioned identities that exist only in the graph (retirement-gated read).
-            const nodeFamily = resolveResidentFamilyById(node.id) ?? node.properties?.family ?? node.properties?.modelFamily ?? null;
-            if (family && nodeFamily !== family) continue;
+            if (family) {
+                const classification = resolver.classifyIdentity(node.id);
+                if (!classification.classified || classification.family !== family) continue;
+            }
             nodes.push(node);
         }
 
@@ -1317,17 +1361,19 @@ class WakeSubscriptionService extends Base {
      * @param {Number} nowMs Clock epoch ms.
      * @param {Map<String, Object>} [validationByLogin] Live auth-staleness snapshot keyed by
      *   normalized GitHub login.
+     * @param {Object|null} [familyResolver] Coherent {@link createAdmittedIdentityFamilyResolver} for this call.
      * @returns {Object} `{identity, name, family, participationStatus, online, reason, signals}` plus
      *   `{validationState, since}` only when this identity is currently admitted from stale validation.
      *   `signals` carries the node's own participation words, `statusReason` and `participationSince`, so a
      *   consumer can show the operator's reason rather than this row's generic one.
      * @protected
      */
-    _projectAgentLiveness(node, nowMs, validationByLogin=new Map()) {
+    _projectAgentLiveness(node, nowMs, validationByLogin=new Map(), familyResolver=null) {
         const props               = node.properties || {},
               identity            = node.id,
               name                = props.displayName || props.name || node.id,
-              family              = resolveResidentFamilyById(node.id) ?? props.family ?? props.modelFamily ?? null,
+              classification      = familyResolver ? familyResolver.classifyIdentity(identity) : null,
+              family              = classification?.classified ? classification.family : null,
               participationStatus = props.participationStatus || 'active',
               signals             = {participationStatus, statusReason: props.statusReason ?? null, participationSince: props.since ?? null, activityRecency: null},
               validation          = validationByLogin.get(normalizeGithubLogin(props.githubLogin ?? identity)),

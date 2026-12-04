@@ -33,6 +33,53 @@ import {createHostWhoIsOnlineReader}       from '../../../../../../ai/services/f
 import {readFleetPresenceSnapshot}         from '../../../../../../ai/services/fleet/fleetPresenceStateAdapter.mjs';
 import {createFleetWakeRoutesSource}       from '../../../../../../ai/services/fleet/fleetWakeRoutesSource.mjs';
 import {createPlaneWakeObservationsReader} from '../../../../../../ai/services/fleet/planeWakeIdentitiesReader.mjs';
+import {compileFoundingFamilySeed}         from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {familyMembershipKey}               from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+
+function buildAdmittedFamilySource(entries = []) {
+    const target      = {planeId: 'wake-service-fixture', dataRoot: '/fixture/wake-service'};
+    const withSubject = entries.map((entry, index) => ({
+        ...entry,
+        subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: String(entry.providerUserId ?? (8000 + index))}
+    }));
+    const founding = compileFoundingFamilySeed({
+        identities: withSubject.map(entry => ({id: entry.id, type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: entry.family}})),
+        subjects  : withSubject.map(entry => ({identityKey: entry.id, subject: entry.subject}))
+    });
+    const revision = 1 + withSubject.length;
+    const subjects = withSubject.map((entry, index) => {
+        const binding   = {subject: {...entry.subject, providerUsername: entry.id.replace(/^@/, '')}, seatId: `seat-${entry.subject.providerUserId}`, incarnation: `inc-${entry.subject.providerUserId}`};
+        const bindingId = familyMembershipKey({planeId: target.planeId, ...binding});
+        return {
+            subject           : entry.subject,
+            membershipRevision: 1,
+            admissionRevision : 1,
+            bindings          : [{bindingId, binding, currentSeatId: binding.seatId}],
+            source            : {
+                baselineSince: 10,
+                revision,
+                memberships : [{bindingId, since: 10, until: null}],
+                declarations: [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
+                corrections : []
+            }
+        };
+    });
+    return {
+        state          : 'available',
+        subjectBindings: withSubject.map(entry => ({identityId: entry.id, subject: entry.subject, formerBaseUrls: []})),
+        snapshot       : {
+            version           : 1,
+            target,
+            revision,
+            baselineSince     : 10,
+            founding,
+            foundingRevision  : 1,
+            foundingProvenance: {sourceRevision: 'reviewed-fixture', installedAt: 1, issuer: 'fixture-fleet', lineageHead: 'identity-family-lineage-head-' + 'a'.repeat(64)},
+            counts            : {subjects: subjects.length, admittedSubjects: subjects.length, memberships: subjects.length, declarations: subjects.length, corrections: 0},
+            subjects
+        }
+    };
+}
 
 // The per-machine receiver address a real boot envelope supplies. No committed file can hold it,
 // which is why bootstrap derives the transport but must be GIVEN the address.
@@ -96,6 +143,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         // sibling specs in the same worker, so cross-singleton state must be reset).
         WakeSubscriptionService.subscriptionCache.clear();
         WakeSubscriptionService.liveCursor = 0;
+        WakeSubscriptionService.familySourceReader = null;
         CoalescingEngineService.configure(AiConfig.orchestrator.wakeDispatch);
         WebhookDeliveryService.configure(AiConfig.orchestrator.wakeDispatch);
 
@@ -112,6 +160,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
     test.afterEach(async () => {
         WakeSubscriptionService.subscriptionCache.clear();
         WakeSubscriptionService.liveCursor = 0;
+        WakeSubscriptionService.familySourceReader = null;
     });
 
     function insertDurableSubscription({
@@ -3468,30 +3517,53 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             }
         });
 
-        test('#14750 rostered residents project + filter era-chain-first: a spoofed flat family neither reports nor routes', async () => {
-            // A rostered resident's graph node carries a WRONG flat family. Both the family
-            // FILTER and the liveness PROJECTION must read through the identity trail, so the
-            // true family finds it, the spoofed family does not, and the report tells the truth.
-            seedAgent('@neo-gemini-julia', {family: 'spoofed-fam'});
+        test('#14750 rostered residents project + filter via admitted family source: a spoofed flat family neither reports nor routes', async () => {
+            WakeSubscriptionService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-gemini-julia', family: 'gemini', providerUserId: '8101'}
+            ]);
 
-            const trueFamily = await WakeSubscriptionService.whoIsOnline({family: 'gemini', verbose: true, now: new Date(T0)});
-            const entry      = trueFamily.agents.find(a => a.identity === '@neo-gemini-julia');
+            try {
+                seedAgent('@neo-gemini-julia', {family: 'spoofed-fam'});
 
-            expect(entry).toBeTruthy();
-            expect(entry.family).toBe('gemini');
+                const trueFamily = await WakeSubscriptionService.whoIsOnline({family: 'gemini', verbose: true, now: new Date(T0)});
+                const entry      = trueFamily.agents.find(a => a.identity === '@neo-gemini-julia');
 
-            const spoofFamily = await WakeSubscriptionService.whoIsOnline({family: 'spoofed-fam', verbose: true, now: new Date(T0)});
-            expect(spoofFamily.agents.find(a => a.identity === '@neo-gemini-julia')).toBeUndefined();
+                expect(entry).toBeTruthy();
+                expect(entry.family).toBe('gemini');
+
+                const spoofFamily = await WakeSubscriptionService.whoIsOnline({family: 'spoofed-fam', verbose: true, now: new Date(T0)});
+                expect(spoofFamily.agents.find(a => a.identity === '@neo-gemini-julia')).toBeUndefined();
+            } finally {
+                WakeSubscriptionService.familySourceReader = null;
+            }
         });
 
-        test('#14750 runtime-provisioned identities (unrostered) keep filtering via the flat node property — the retirement witness', async () => {
+        test('#14750 / #1513 unbound flat family never qualifies or projects, and family-filtered whoIsOnline fails closed when source is unavailable', async () => {
             seedAgent('@runtime-provisioned-w', {family: 'provisioned-fam'});
 
-            const {agents} = await WakeSubscriptionService.whoIsOnline({family: 'provisioned-fam', verbose: true, now: new Date(T0)});
-            const entry    = agents.find(a => a.identity === '@runtime-provisioned-w');
+            try {
+                // Available source that does NOT bind @runtime-provisioned-w: flat family never matches or projects
+                WakeSubscriptionService.familySourceReader = () => buildAdmittedFamilySource([
+                    {id: '@alice', family: 'gpt', providerUserId: '8102'}
+                ]);
 
-            expect(entry).toBeTruthy();
-            expect(entry.family).toBe('provisioned-fam');
+                const filtered = await WakeSubscriptionService.whoIsOnline({family: 'provisioned-fam', verbose: true, now: new Date(T0)});
+                expect(filtered.agents.find(a => a.identity === '@runtime-provisioned-w')).toBeUndefined();
+
+                const unfiltered = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
+                const row        = unfiltered.agents.find(a => a.identity === '@runtime-provisioned-w');
+                expect(row).toBeTruthy();
+                expect(row.family).toBeNull();
+
+                // Unavailable family source must fail closed by code rather than falling back to flat node properties
+                WakeSubscriptionService.familySourceReader = () => ({state: 'unavailable', code: 'publication-restore-fenced'});
+
+                await expect(
+                    WakeSubscriptionService.whoIsOnline({family: 'provisioned-fam', verbose: true, now: new Date(T0)})
+                ).rejects.toMatchObject({code: 'publication-restore-fenced'});
+            } finally {
+                WakeSubscriptionService.familySourceReader = null;
+            }
         });
 
         test('a row without a displayName takes the stored name, as an auto-provisioned identity has none (#1772)', async () => {
@@ -4188,14 +4260,23 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
 
         test('family filter narrows the roster (verbose)', async () => {
-            seedAgent('@neo-claude-x', {family: 'claude'});
-            seedAgent('@neo-gpt-x',    {family: 'gpt'});
+            WakeSubscriptionService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-claude-x', family: 'claude', providerUserId: '8201'},
+                {id: '@neo-gpt-x',    family: 'gpt',    providerUserId: '8202'}
+            ]);
 
-            const {agents} = await WakeSubscriptionService.whoIsOnline({family: 'gpt', verbose: true, now: new Date(T0)});
-            const ids      = agents.map(a => a.identity);
+            try {
+                seedAgent('@neo-claude-x', {family: 'claude'});
+                seedAgent('@neo-gpt-x',    {family: 'gpt'});
 
-            expect(ids).toContain('@neo-gpt-x');
-            expect(ids).not.toContain('@neo-claude-x');
+                const {agents} = await WakeSubscriptionService.whoIsOnline({family: 'gpt', verbose: true, now: new Date(T0)});
+                const ids      = agents.map(a => a.identity);
+
+                expect(ids).toContain('@neo-gpt-x');
+                expect(ids).not.toContain('@neo-claude-x');
+            } finally {
+                WakeSubscriptionService.familySourceReader = null;
+            }
         });
 
         test('callable through the MCP callTool dispatch — terse default (registration + openapi)', async () => {

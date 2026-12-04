@@ -4,9 +4,11 @@
  *
  * Tier-2 substrate changes that graduate under a benched-family liveness gap
  * carry an `## Unresolved Liveness` entry plus a revalidation trigger. When
- * the benched family reactivates in `ai/graph/identityRoots.mjs`, this sweep
- * identifies affected artifacts and posts a notification inviting retroactive
- * signal review.
+ * a benched family reactivates, this sweep resolves the family's current
+ * `AgentIdentity` notification targets from Memory Core's qualified admitted
+ * family snapshot + protected `SubjectBinding` relation (with zero static
+ * `identityRoots.mjs` or flat-property fallback), identifies affected artifacts
+ * and posts a notification inviting retroactive signal review.
  *
  * The script notifies only. Reconciliation remains human/peer-judgment-driven
  * rather than auto-reopening artifacts.
@@ -15,20 +17,25 @@
  *   node ai/scripts/lifecycle/revalidationSweep.mjs --family <name> [--since ISO] [--until ISO] [--dry-run|--apply]
  *   npm run ai:revalidation-sweep -- --family gemini --dry-run
  *
- * `--since` defaults to `IDENTITIES[family].properties.since` when present.
+ * `--since` defaults to the family representative's live `participationSince` when present.
  * `--until` defaults to "now". Default mode is dry-run; pass `--apply` to post.
  *
  * @see learn/agentos/tooling/Tier2RevalidationSweep.md           — operator runbook
- * @see ai/graph/identityRoots.mjs                        — participationStatus source-of-truth
+ * @see learn/agentos/IdentitySchema.md                           — admitted family source & remedies
  * @see .agents/skills/ideation-sandbox/references/ideation-sandbox-workflow.md §6.5 — invocation discipline
  * @see .agents/skills/ideation-sandbox/audits/consensus-mandate.md §quorum-rule — Tier-2 rule background
  */
 
-import { execFileSync }              from 'child_process';
-import { Command }                   from 'commander';
-import { IDENTITIES }                from '../../graph/identityRoots.mjs';
-import { resolveResidentFamilyById } from '../../services/graph/agentFamilyResolution.mjs';
-import { isEntryModule }             from '../../services/shared/isEntryModule.mjs';
+import { execFileSync }                        from 'child_process';
+import { Command }                             from 'commander';
+import { createAdmittedIdentityFamilyResolver } from '../../services/graph/admittedFamilyResolution.mjs';
+import {
+    normalizeAgentIdentity,
+    normalizeSeatPlaneTarget,
+    normalizeSecureMcpEndpoint,
+    planeMcpResources
+} from '../../services/fleet/mcpWireParsing.mjs';
+import { isEntryModule } from '../../services/shared/isEntryModule.mjs';
 
 export const SWEEP_VERSION = '1.0.0';
 
@@ -56,7 +63,7 @@ export function createProgram() {
         )
         .option(
             '--since <ISO>',
-            'Bench start. Defaults to IDENTITIES[family].properties.since.'
+            'Bench start. Defaults to the representative identity participationSince.'
         )
         .option(
             '--until <ISO>',
@@ -106,23 +113,199 @@ export function parseArgs(argv) {
 }
 
 /**
- * @summary Resolve the AgentIdentity notification targets for a model family.
+ * @summary Acquires one qualified admitted-family snapshot and the live member participation rows
+ * from the explicitly bound remote Memory Core plane (`AiConfig.seat.{planeBase,planeBearer,planeTarget}`),
+ * closing and destroying the transient client before returning. Missing configuration, viewer/target
+ * mismatch, or source unavailability returns explicit unavailability — never a static-root fallback.
+ * @param {Object} [options={}]
+ * @param {String|null} [options.planeBase=null] Explicit plane base URL (defaults to `AiConfig.seat.planeBase`).
+ * @param {String|null} [options.planeBearer=null] Explicit plane bearer (defaults to `AiConfig.seat.planeBearer`).
+ * @param {Array|Object|null} [options.planeTarget=null] Explicit `[planeId, dataRoot]` target (defaults to `AiConfig.seat.planeTarget`).
+ * @param {String|null} [options.expectedIdentity=null] Explicit authenticated viewer identity.
+ * @param {Function|null} [options.createClient=null] Client constructor seam (defaults to `createIdentityPublicationClient`).
+ * @param {Function|null} [options.resolveViewer=null] Viewer claim seam (defaults to `resolveFleetViewerClaim`).
+ * @param {Function|null} [options.readMembers=null] Optional member-rows reader seam over the proven client.
+ * @returns {Promise<{source: Object, members: Object[]|null}>}
+ */
+export async function acquireRevalidationFamilyContext({
+    planeBase        = null,
+    planeBearer      = null,
+    planeTarget      = null,
+    expectedIdentity = null,
+    createClient     = null,
+    resolveViewer    = null,
+    readMembers      = null
+} = {}) {
+    let resolvedBase     = planeBase,
+        resolvedBearer   = planeBearer,
+        resolvedTarget   = planeTarget,
+        resolvedIdentity = expectedIdentity,
+        clientFactory    = createClient;
+
+    if (resolvedBase === null || resolvedBearer === null || resolvedTarget === null || !clientFactory) {
+        await import('neo.mjs/src/Neo.mjs');
+        await import('neo.mjs/src/core/_export.mjs');
+        await import('neo.mjs/src/manager/Instance.mjs');
+        if (resolvedBase === null || resolvedBearer === null || resolvedTarget === null) {
+            const {default: AiConfig} = await import('../../config.mjs');
+            if (resolvedBase === null)   resolvedBase   = AiConfig.seat.planeBase;
+            if (resolvedBearer === null) resolvedBearer = AiConfig.seat.planeBearer;
+            if (resolvedTarget === null) resolvedTarget = AiConfig.seat.planeTarget;
+        }
+        if (!clientFactory) {
+            ({createIdentityPublicationClient: clientFactory} = await import('../../services/shared/identityPublicationClient.mjs'));
+        }
+    }
+
+    if (!resolvedIdentity) {
+        const viewerResolver = resolveViewer ?? (await import('../../services/fleet/fleetLaunchContract.mjs')).resolveFleetViewerClaim;
+        try {
+            const claim = await viewerResolver();
+            resolvedIdentity = claim?.agentIdentityNodeId ?? claim?.identity ?? null;
+        } catch {
+            resolvedIdentity = null;
+        }
+    }
+
+    const endpoint = normalizeSecureMcpEndpoint(resolvedBase),
+          target   = normalizeSeatPlaneTarget(resolvedTarget),
+          identity = normalizeAgentIdentity(resolvedIdentity),
+          bearer   = typeof resolvedBearer === 'string' ? resolvedBearer.trim() : '';
+
+    if (!endpoint || !target || !identity || !bearer) {
+        return Object.freeze({
+            source : Object.freeze({state: 'unavailable', code: 'family-source-configuration-unavailable'}),
+            members: null
+        });
+    }
+
+    const client = clientFactory({
+        baseUrl         : planeMcpResources(endpoint)['memory-core'].url,
+        credential      : bearer,
+        expectedIdentity: identity,
+        expectedTarget  : target
+    });
+
+    try {
+        await client.ready?.();
+        const source = typeof client.readRoutingSnapshot === 'function'
+            ? await client.readRoutingSnapshot()
+            : await client.readSnapshot();
+        if (source?.state !== 'available') {
+            return Object.freeze({source, members: null});
+        }
+        const presence = typeof readMembers === 'function'
+            ? await readMembers(client)
+            : await client.planeClient?.callTool?.('who_is_online', {verbose: true});
+
+        if (!Array.isArray(presence?.agents)) {
+            return Object.freeze({
+                source : Object.freeze({state: 'unavailable', code: 'member-population-unavailable'}),
+                members: null
+            });
+        }
+
+        const members = presence.agents.map(agent => ({
+            id        : agent.identity,
+            type      : 'AgentIdentity',
+            properties: {
+                participationStatus: agent.participationStatus || 'active',
+                since              : agent.signals?.participationSince ?? agent.since ?? null
+            }
+        }));
+
+        return Object.freeze({source, members});
+    } catch (error) {
+        const code = ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(
+            candidate => error?.code === candidate || error?.planeBlockerCode === candidate
+        ) ?? 'family-source-unavailable';
+        return Object.freeze({
+            source : Object.freeze({state: 'unavailable', code}),
+            members: null
+        });
+    } finally {
+        try {await client.close?.();} finally {client.destroy?.();}
+    }
+}
+
+/**
+ * @summary Normalizes one member identity row from either `who_is_online` verbose projection or a
+ * graph `AgentIdentity` node record into `{id, type, properties}`.
+ * @param {Object} row
+ * @returns {Object|null}
+ */
+function normalizeMemberIdentity(row) {
+    if (!row || typeof row !== 'object') return null;
+    const id = typeof row.id === 'string' && row.id ? row.id : typeof row.identity === 'string' && row.identity ? row.identity : null;
+    if (!id) return null;
+    if (row.type && row.type !== 'AgentIdentity') return null;
+    if (row.properties?.accountType && row.properties.accountType !== 'agent') return null;
+
+    return {
+        id,
+        type      : 'AgentIdentity',
+        properties: {
+            ...(row.properties || {}),
+            participationStatus: row.properties?.participationStatus ?? row.participationStatus ?? 'active',
+            since              : row.properties?.since ?? row.signals?.participationSince ?? row.since ?? null
+        }
+    };
+}
+
+/**
+ * @summary Resolve the AgentIdentity notification targets for a model family from one coherent
+ * qualified admitted-family observation and live member population.
  *
  * Multiple same-family identities make model-family membership one-to-many.
  * Revalidation stays family-keyed, but notification fan-out targets every active
  * same-family identity so §6.4 aggregation can collect one family signal without
- * suppressing same-family DEFERRED / VETO pressure.
+ * suppressing same-family DEFERRED / VETO pressure. Unavailability fails closed by code
+ * instead of falling back to `identityRoots.mjs` or flat node properties.
+ * @param {String} family Exact admitted model-family name.
+ * @param {Object} [context={}]
+ * @param {Object} [context.source] Qualified MC observation `{state, snapshot, subjectBindings}` or unavailability.
+ * @param {Object[]} [context.members] Live member identity rows `{id, properties: {participationStatus, since}}`.
+ * @param {Number|String|Date} [context.observedAt=Date.now()] Evaluation instant.
+ * @returns {Object[]} Matching `AgentIdentity` notification targets.
  */
-export function resolveIdentitiesForFamily(family) {
-    // Era-chain-first family match ({@link resolveResidentFamilyById}); the resolver's flat
-    // fallback covers the retirement witness populations, keeping membership identical pre/post.
-    const matches = IDENTITIES.filter(node =>
-        node.type === 'AgentIdentity' &&
-        resolveResidentFamilyById(node.id) === family
-    );
+export function resolveIdentitiesForFamily(family, {source = null, members = null, observedAt = Date.now()} = {}) {
+    const resolver = createAdmittedIdentityFamilyResolver({
+        source    : source ?? {state: 'unavailable', code: 'family-source-uninitialized'},
+        observedAt
+    });
+
+    if (resolver.sourceState !== 'available') {
+        throw Object.assign(
+            new Error(`Cannot resolve revalidation targets for family=${family}: admitted family source is unavailable (${resolver.code}).`),
+            {code: resolver.code}
+        );
+    }
+
+    if (!Array.isArray(members)) {
+        throw Object.assign(
+            new Error(`Cannot resolve revalidation targets for family=${family}: member population is unavailable (member-population-unavailable).`),
+            {code: 'member-population-unavailable'}
+        );
+    }
+
+    const matches = [];
+    for (const raw of members) {
+        const node = normalizeMemberIdentity(raw);
+        if (!node) continue;
+        const classified = resolver.classifyIdentity(node.id);
+        if (classified.classified && classified.family === family) {
+            matches.push({
+                ...node,
+                properties: {
+                    ...node.properties,
+                    modelFamily: classified.family
+                }
+            });
+        }
+    }
 
     if (matches.length === 0) {
-        throw new Error(`No AgentIdentity with modelFamily=${family} in identityRoots.mjs`);
+        throw new Error(`No AgentIdentity with admitted modelFamily=${family}`);
     }
 
     const activeMatches = matches.filter(node => node.properties?.participationStatus === 'active');
@@ -142,13 +325,14 @@ export function resolveIdentitiesForFamily(family) {
 }
 
 /**
- * @summary Resolve a stable family representative for legacy callers that need
- *   one identity record rather than the full same-family notification target
- *   set. For multi-active families this returns the first active identity in
- *   `identityRoots.mjs` order; use `resolveIdentitiesForFamily()` for routing.
+ * @summary Resolve a stable family representative for callers that need one identity record
+ * rather than the full same-family notification target set.
+ * @param {String} family Exact admitted model-family name.
+ * @param {Object} [context={}] Qualified `{source, members, observedAt}` context.
+ * @returns {Object} First matching active (or sole inactive) `AgentIdentity` target.
  */
-export function resolveIdentityForFamily(family) {
-    return resolveIdentitiesForFamily(family)[0];
+export function resolveIdentityForFamily(family, context = {}) {
+    return resolveIdentitiesForFamily(family, context)[0];
 }
 
 /**
@@ -224,16 +408,24 @@ export const defaultIo = {
 
 export async function revalidationSweep({
     family,
-    since      = null,
-    until      = null,
-    dryRun     = true,
-    repo       = 'neomjs/neo',
-    sweepAt    = new Date().toISOString(),
-    io         = defaultIo
+    since                = null,
+    until                = null,
+    dryRun               = true,
+    repo                 = 'neomjs/neo',
+    sweepAt              = new Date().toISOString(),
+    io                   = defaultIo,
+    familySource         = undefined,
+    members              = undefined,
+    acquireFamilyContext = null
 } = {}) {
     if (!family) throw new Error('revalidationSweep requires --family');
 
-    const identities     = resolveIdentitiesForFamily(family);
+    const observedAt = Number.isFinite(Date.parse(sweepAt)) ? Date.parse(sweepAt) : Date.now();
+    const context    = (familySource !== undefined || members !== undefined)
+        ? {source: familySource, members}
+        : await (acquireFamilyContext ?? acquireRevalidationFamilyContext)();
+
+    const identities     = resolveIdentitiesForFamily(family, {...context, observedAt});
     const representative = identities[0];
     const identityLogins = identities.map(identity => identity.id);
     const resolvedSince  = since || representative.properties.since;

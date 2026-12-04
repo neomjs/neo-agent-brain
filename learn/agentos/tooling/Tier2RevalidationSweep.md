@@ -4,7 +4,9 @@
 
 ## When to invoke
 
-After updating `ai/graph/identityRoots.mjs` to flip a family's `participationStatus` from `operator_benched` or `temporarily_unreachable` → `active`, run this sweep to identify Tier-2 graduated substrate (Issues, Epics, PRs) that landed during the bench window with the now-reactivated family named in their `## Unresolved Liveness` section.
+After updating a family's live `participationStatus` on the bound plane from `operator_benched` or `temporarily_unreachable` → `active`, run this sweep to identify Tier-2 graduated substrate (Issues, Epics, PRs) that landed during the bench window with the now-reactivated family named in their `## Unresolved Liveness` section.
+
+Notification targets are resolved from Memory Core's qualified admitted family snapshot + protected `SubjectBinding` relation (`IdentityPublicationClient` via `NEO_SEAT_PLANE_BASE`, `NEO_MCP_REMOTE_TOKEN`, `NEO_SEAT_PLANE_TARGET` and the authenticated viewer) joined with live member participation (`who_is_online`). The sweep has no static `identityRoots.mjs` fallback: missing configuration, target/viewer mismatch, or an unavailable family/member source fails closed with a named code (see [IdentitySchema.md — Routing and publication remedies](../IdentitySchema.md#routing-and-publication-remedies)).
 
 The sweep posts a notification comment on each matched artifact inviting the reactivated family to post a retroactive `[GRADUATION_APPROVED]` / `[GRADUATION_DEFERRED]` / `[GRADUATION_ABSTAIN]` signal. The reconciliation work itself is human/peer-judgment-driven — the sweep is the discoverability surface, not the resolver.
 
@@ -45,7 +47,7 @@ npm run ai:revalidation-sweep -- --family gemini \
     --apply
 ```
 
-When `--since` is omitted, it falls back to `IDENTITIES[family].properties.since` in `ai/graph/identityRoots.mjs`. When `--until` is omitted, it defaults to "now".
+When `--since` is omitted, it falls back to the family representative's live `participationSince` from the bound plane's `AgentIdentity` node. When `--until` is omitted, it defaults to "now".
 
 ## What gets matched
 

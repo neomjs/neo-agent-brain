@@ -5,6 +5,7 @@ import logger                                         from '../../mcp/server/mem
 import RequestContextService, {normalizeUserId}       from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {canonicalizeTaggedConceptIds}                 from '../graph/conceptSpineCanonicalization.mjs';
 import GraphService, {isRlsVisible, resolveRlsUserId} from './GraphService.mjs';
+import IdentityPublicationService                     from './IdentityPublicationService.mjs';
 import MemoryCoreRecorderService                      from './MemoryCoreRecorderService.mjs';
 import PermissionService                              from './PermissionService.mjs';
 import SourceRegistryService                          from './SourceRegistryService.mjs';
@@ -46,10 +47,8 @@ import {IDENTITIES}                   from '../../graph/identityRoots.mjs';
 import {SYSTEM_SENDER}                from '../../graph/mailboxRoots.mjs';
 import {normalizeAgentIdentityNodeId} from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {SQLITE_IN_CLAUSE_BATCH_SIZE}  from '../../graph/storage/constants.mjs';
-import {
-    resolveAgentIdentityAlias,
-    resolveResidentFamilyById
-} from '../graph/agentFamilyResolution.mjs';
+import {resolveAgentIdentityAlias}            from '../graph/agentFamilyResolution.mjs';
+import {createAdmittedIdentityFamilyResolver} from '../graph/admittedFamilyResolution.mjs';
 import {getMissingMemoryWalLeaves} from './helpers/memoryWalStore.mjs';
 import {isSubjectSelectionActive}  from './helpers/subjectBinding.mjs';
 import {writerStamp}               from '../../daemons/wake/sunsetReceipt.mjs';
@@ -446,7 +445,9 @@ function resolveAndVerifyPublishAttestation({
     expectedRevisionDigest,
     revisionNumber,
     authorIdentity,
-    timestamp = new Date().toISOString()
+    timestamp = new Date().toISOString(),
+    readFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot(),
+    observedAt = Date.parse(timestamp)
 }) {
     if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) {
         throw refuseRequestPublish('refused: attestation', 'attestation must be an object containing {reviewerMessageId, revisionDigest}.');
@@ -495,18 +496,31 @@ function resolveAndVerifyPublishAttestation({
     }
 
     const
-        reviewerNode   = db.nodes?.get(reviewerFrom),
-        authorNode     = db.nodes?.get(authorIdentity),
-        reviewerFamily = resolveResidentFamilyById(reviewerFrom) ?? getRecordProperties(reviewerNode).modelFamily ?? null,
-        authorFamily   = resolveResidentFamilyById(authorIdentity) ?? getRecordProperties(authorNode).modelFamily ?? null;
+        resolver = createAdmittedIdentityFamilyResolver({source: readFamilySource(), observedAt}),
+        pair     = resolver.classifyPair(authorIdentity, reviewerFrom);
 
-    if (!reviewerFamily || !authorFamily) {
-        throw refuseRequestPublish('refused: attestation', `Cannot verify cross-family independence between author '${authorIdentity}' (family=${authorFamily}) and reviewer '${reviewerFrom}' (family=${reviewerFamily}).`);
+    if (resolver.sourceState !== 'available') {
+        throw refuseRequestPublish(
+            'refused: attestation',
+            `Cannot verify cross-family independence between author '${authorIdentity}' and reviewer '${reviewerFrom}': admitted family source is unavailable (${resolver.code}).`
+        );
     }
 
-    if (reviewerFamily === authorFamily) {
-        throw refuseRequestPublish('refused: same-family', `Reviewer '${reviewerFrom}' belongs to the same model family ('${reviewerFamily}') as author '${authorIdentity}'. Cross-family review requires a distinct model family.`);
+    if (!pair.first.classified || !pair.second.classified) {
+        throw refuseRequestPublish(
+            'refused: attestation',
+            `Cannot verify cross-family independence between author '${authorIdentity}' (state=${pair.first.state}, code=${pair.first.code}) and reviewer '${reviewerFrom}' (state=${pair.second.state}, code=${pair.second.code}).`
+        );
     }
+
+    if (!pair.distinct) {
+        throw refuseRequestPublish(
+            'refused: same-family',
+            `Reviewer '${reviewerFrom}' belongs to the same model family ('${pair.second.family}') as author '${authorIdentity}'. Cross-family review requires a distinct model family.`
+        );
+    }
+
+    const reviewerFamily = pair.second.family;
 
     const
         reviewerProps = getRecordProperties(reviewerMessageNode),
@@ -775,25 +789,36 @@ function hasGraphNode(db, id) {
  *   a former spelling without a node of its own no longer redirects. Before that, a former-login
  *   alias resolves first, as it always has.
  * - Targets that already match a registered graph node ID pass through.
- * - `AGENT:<family>/<model>` patterns resolve to the single AgentIdentity node whose model
- *   family matches `'<family>'` and `accountType === 'agent'` when the match is unambiguous;
- *   reject when zero or more-than-one candidate matches. The family fact reads era-chain-first
- *   (`resolveResidentFamilyById` — the identity trail's hydration projection) for rostered
- *   residents; the node's flat `properties.modelFamily` remains the fallback for
- *   runtime-provisioned identities that exist only in the graph (a retirement-gated read).
+ * - `AGENT:<family>/<model>` patterns resolve to the single AgentIdentity node whose current
+ *   admitted family (from one coherent MC family snapshot joined through the protected
+ *   `SubjectBinding` relation) matches `'<family>'` and `accountType === 'agent'` when the match is
+ *   unambiguous; reject when zero or more-than-one candidate matches, and fail closed by code when
+ *   the admitted family source is unavailable. No static roster or flat-property fallback exists.
  * - All other unresolvable forms reject with a clear error naming both the original
  *   and normalized values.
  *
  * @param {String} normalizedTo Result of `normalizeMailboxTarget`.
  * @param {*} originalTo The raw `to` value as supplied by the caller (pre-normalize).
  *   Needed for alias-resolve on `AGENT:<family>/<model>` patterns and for error messaging.
+ * @param {Object} [db] Graph database facade.
+ * @param {Object} [options]
+ * @param {Function} [options.readFamilySource] Qualified MC family observation reader.
+ * @param {Number} [options.observedAt=Date.now()] Evaluation timestamp.
  * @returns {String} A canonical target guaranteed to resolve to an existing graph node
  *   OR the `'AGENT:*'` broadcast sentinel OR a `role:` / `human:` prefixed target.
  * @throws {Error} When the target neither matches a registered AgentIdentity node nor
- *   resolves unambiguously via known alias patterns.
+ *   resolves unambiguously via known alias patterns, or when the admitted family source is unavailable.
  * @private
  */
-function validateMailboxTarget(normalizedTo, originalTo, db = GraphService.requireDb('MailboxService.validateMailboxTarget')) {
+function validateMailboxTarget(
+    normalizedTo,
+    originalTo,
+    db = GraphService.requireDb('MailboxService.validateMailboxTarget'),
+    {
+        readFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot(),
+        observedAt       = Date.now()
+    } = {}
+) {
     if (!normalizedTo || typeof normalizedTo !== 'string') {
         throw new Error(`Cannot send message: 'to' is required and must be a non-empty string. Received: ${JSON.stringify(originalTo)}.`);
     }
@@ -827,28 +852,46 @@ function validateMailboxTarget(normalizedTo, originalTo, db = GraphService.requi
     }
     if (exists) return normalizedTo;
 
-    // Attempt alias resolution: AGENT:<family>/<model> → AgentIdentity with matching model
-    // family. Looks at the ORIGINAL caller-supplied value to preserve the `AGENT:` prefix that
-    // normalize already stripped. The family fact reads era-chain-first for rostered residents;
-    // the node's flat property covers runtime-provisioned identities only (retirement-gated).
+    // Attempt alias resolution: AGENT:<family>/<model> → AgentIdentity whose current admitted
+    // family matches `<family>` from one coherent qualified observation + protected SubjectBinding.
+    // Looks at the ORIGINAL caller-supplied value to preserve the `AGENT:` prefix that normalize
+    // already stripped. Never falls back to identityRoots or flat node family properties.
     if (typeof originalTo === 'string' && originalTo.startsWith('AGENT:') && originalTo !== 'AGENT:*') {
         const aliasPart = originalTo.slice('AGENT:'.length);
         const slashIdx  = aliasPart.indexOf('/');
         const family    = slashIdx >= 0 ? aliasPart.slice(0, slashIdx) : aliasPart;
 
         if (family) {
-            const candidates = (db?.nodes?.items || [])
-                .map(node => {
-                    const label = getRecordField(node, 'label');
-                    const props = getRecordProperties(node);
-                    if (label !== 'AgentIdentity') return null;
-                    if (props.accountType !== 'agent') return null;
+            const resolver = createAdmittedIdentityFamilyResolver({source: readFamilySource(), observedAt});
+            if (resolver.sourceState !== 'available') {
+                throw Object.assign(
+                    new Error(`Cannot resolve family alias '${originalTo}': admitted family source is unavailable (${resolver.code}).`),
+                    {code: resolver.code}
+                );
+            }
 
-                    const nodeId = getRecordField(node, 'id');
-                    if ((resolveResidentFamilyById(nodeId) ?? props.modelFamily) !== family) return null;
-                    return nodeId;
-                })
-                .filter(Boolean);
+            const identityNodes = db?.storage?.db?.open
+                ? readAgentIdentityNodes(db.storage.db)
+                : (db?.nodes?.items || []);
+            const seen       = new Set();
+            const candidates = [];
+
+            for (const node of identityNodes) {
+                const label = getRecordField(node, 'label');
+                const props = getRecordProperties(node);
+                if (label !== 'AgentIdentity') continue;
+                if (props.accountType !== 'agent') continue;
+
+                const nodeId = getRecordField(node, 'id');
+                if (!nodeId || seen.has(nodeId)) continue;
+                seen.add(nodeId);
+
+                const classified = resolver.classifyIdentity(nodeId);
+                if (classified.classified && classified.family === family) {
+                    candidates.push(nodeId);
+                }
+            }
+            candidates.sort();
 
             if (candidates.length === 1) return candidates[0];
             if (candidates.length > 1) {
@@ -3422,6 +3465,25 @@ class MailboxService extends Base {
     _now = () => Date.now();
 
     /**
+     * Qualified admitted-family snapshot reader seam; `null` reads from {@link IdentityPublicationService}.
+     * Never exposed on MCP/wire arguments.
+     * @type {Function|null}
+     * @protected
+     */
+    familySourceReader = null;
+
+    /**
+     * @summary Reads one coherent admitted-family observation from the qualified MC source.
+     * @returns {Object} Qualified `{state, snapshot, subjectBindings}` or bounded unavailability.
+     * @protected
+     */
+    _readFamilySource() {
+        return typeof this.familySourceReader === 'function'
+            ? this.familySourceReader()
+            : IdentityPublicationService.getIdentityPublicationSnapshot();
+    }
+
+    /**
      * The longest `task.fallback` a sender may state: a plan for an unanswered Task in a sentence or two.
      * @type {Number}
      */
@@ -3452,7 +3514,10 @@ class MailboxService extends Base {
      */
     isReachableTarget(to) {
         try {
-            return !!validateMailboxTarget(normalizeMailboxTarget(to), to);
+            return !!validateMailboxTarget(normalizeMailboxTarget(to), to, GraphService.requireDb('MailboxService.validateMailboxTarget'), {
+                readFamilySource: () => this._readFamilySource(),
+                observedAt      : this._now()
+            });
         } catch (e) {
             return false;
         }
@@ -3652,11 +3717,16 @@ class MailboxService extends Base {
         to = normalizeMailboxTarget(to, sentBy);
         const postNormalizeTo = to; // diagnostic payload captures normalized target
 
+        const nowMs = this._now();
+
         // Reject or resolve invalid `to:` values BEFORE handing them to `GraphService.linkNodes`.
         // Alias-format mistakes must fail loudly instead of producing orphan messages invisible
         // to their intended recipient.
         try {
-            to = validateMailboxTarget(to, preNormalizeTo, db);
+            to = validateMailboxTarget(to, preNormalizeTo, db, {
+                readFamilySource: () => this._readFamilySource(),
+                observedAt      : nowMs
+            });
         } catch (err) {
             if (isRequestPublish) {
                 throw refuseRequestPublish('refused: recipient', err.message);
@@ -3668,7 +3738,6 @@ class MailboxService extends Base {
             resolvedRecipientAlias = recipientAlias && to === recipientAlias.id ? recipientAlias : null;
 
         const messageId = plannedMessageId ?? `MESSAGE:${crypto.randomUUID()}`;
-        const nowMs     = this._now();
         const timestamp = new Date(nowMs).toISOString();
 
         const isRoleOrHuman = to.startsWith('role:') || to.startsWith('human:');
@@ -3740,7 +3809,9 @@ class MailboxService extends Base {
                     expectedRevisionDigest: validated.revisionDigest,
                     revisionNumber        : 1,
                     authorIdentity        : sentBy,
-                    timestamp
+                    timestamp,
+                    readFamilySource      : () => this._readFamilySource(),
+                    observedAt            : nowMs
                 });
             }
 
@@ -6494,7 +6565,9 @@ class MailboxService extends Base {
             expectedRevisionDigest: currentRevision.revisionDigest,
             revisionNumber        : currentRevision.revisionNumber,
             authorIdentity        : originator,
-            timestamp
+            timestamp,
+            readFamilySource      : () => this._readFamilySource(),
+            observedAt            : nowMs
         });
 
         const updatedRevision = {
