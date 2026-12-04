@@ -22,7 +22,7 @@ import {createPlaneWitnessClient}                                    from '../..
 import {inspectPreservedPublicationEnv, performEffects, provisionPublicationInSetup} from '../../../../../../ai/services/fleet/setupOrchestration.mjs';
 import {
     RECEIPT_OUTCOMES, RETIRE_REASONS, createSetupRecord, describeRecordProblem,
-    findReceipt, retireCurrentProof, setupRecordPath, withClass9, withReceipt
+    findReceipt, retireCurrentProof, setupRecordPath, withClass9, withClass9Failure, withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
 import {consumeIdentityPublicationBoot, readIdentityPublicationLineage, verifyIdentityPublicationInTransaction} from '../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
 import {fenceIdentityPublication} from '../../../../../../ai/services/memory-core/helpers/identityPublicationFence.mjs';
@@ -1033,6 +1033,51 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             expect(events.filter(e => e.event === 'dispatch')).toHaveLength(1);
             expect(bootEvents).toHaveLength(1);
             expect(bootEvents[0].custodySha256).toBe(createHash('sha256').update(await fs.readFile(custodyPath)).digest('hex'));
+        });
+    });
+
+    test('saveAttempt preserves existing class9.failure across retries until boundResult clears failure', async () => {
+        await withFixture(async fixture => {
+            const
+                priorFailure   = {state: 'conflict', code: 'lineage-conflict', reason: 'prior failure', failedAt: '2026-12-04T06:00:00.000Z'},
+                failedRecord   = withClass9Failure(fixture.record, priorFailure),
+                diskSnapshots  = [];
+
+            await persistSetupRecord(fixture.recordPath, failedRecord, fixture.host);
+
+            const instrumentedHost = createHost({
+                fsModule: {
+                    ...fixture.host.fsModule,
+                    rename: async (src, dst) => {
+                        await fixture.host.fsModule.rename(src, dst);
+                        if (path.resolve(dst) === path.resolve(fixture.recordPath)) {
+                            diskSnapshots.push(JSON.parse(await fs.readFile(fixture.recordPath, 'utf8')));
+                        }
+                    }
+                },
+                platform: fixture.host.platform,
+                uid     : fixture.host.uid,
+                now     : fixture.host.now,
+                run     : fixture.host.run
+            });
+
+            const res = await fixture.runProvision({
+                record: failedRecord,
+                host  : instrumentedHost
+            });
+
+            expect(res.state).toBe('bound');
+            expect(res.record.class9.failure).toBeUndefined();
+
+            const inFlightSnapshots = diskSnapshots.filter(snap => snap.class9?.current && snap.class9.current.consume?.outcome !== 'consumed');
+            expect(inFlightSnapshots.length).toBeGreaterThan(0);
+            for (const snap of inFlightSnapshots) {
+                expect(snap.class9.failure).toEqual(priorFailure);
+            }
+
+            const finalDisk = JSON.parse(await fs.readFile(fixture.recordPath, 'utf8'));
+            expect(finalDisk.class9.current.consume.outcome).toBe('consumed');
+            expect(finalDisk.class9.failure).toBeUndefined();
         });
     });
 });

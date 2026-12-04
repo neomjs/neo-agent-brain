@@ -512,6 +512,28 @@ function evaluateDone(step, read, {steps, record, bound, observers, observedAt})
         );
     }
 
+    if (bound && record?.class9?.current && record.class9.current.consume?.outcome !== 'consumed') {
+        const
+            current      = record.class9.current,
+            value        = read.ok ? (read.value ?? {}) : {},
+            at           = value.at ? `witnessed at ${value.at}; ` : '',
+            failedStage  = [current.reserve, current.generate, current.consume].find(stage => stage?.outcome === 'failed'),
+            pendingStage = current.consume
+                ? `consume (${current.consume.outcome ?? 'dispatched'})`
+                : current.generate
+                    ? `generate (${current.generate.outcome ?? 'dispatched'})`
+                    : `reserve (${current.reserve?.outcome ?? 'dispatched'})`;
+
+        return status(
+            step,
+            failedStage ? STEP_STATUSES.failed : STEP_STATUSES.reconcileRequired,
+            failedStage
+                ? `${at}family publication trust provisioning failed at ${pendingStage} (${failedStage.failureCode ?? 'unknown'})`
+                : `${at}family publication trust provisioning interrupted before bound completion at ${pendingStage}`,
+            {observedAt, ...(value.at ? {witnessedAt: value.at} : {})}
+        );
+    }
+
     if (!read.ok) {
         return status(step, STEP_STATUSES.unknown, read.reason, {observedAt});
     }

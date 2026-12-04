@@ -70,6 +70,7 @@ const reservationsEqual = (left, right) => hasExactKeys(left, RESERVATION_KEYS) 
 
 const readClass9Section = record => ({
     current: record?.class9?.current ? structuredClone(record.class9.current) : null,
+    ...(record?.class9?.failure ? {failure: structuredClone(record.class9.failure)} : {}),
     retired: Array.isArray(record?.class9?.retired) ? structuredClone(record.class9.retired) : []
 });
 
@@ -576,6 +577,10 @@ export async function provisionFamilyPublicationTrust({
                         const sync = await applyPhase({phase: 'bind', bootJson: boundBootJson, custody, expectedHead: initial.lineage.head, mismatchCode: 'bound-sync-witness-mismatch', failFallback: 'publication-sync-failed'});
                         if (!sync.ok) return sync.result;
                     }
+                    if (section.failure) {
+                        delete section.failure;
+                        await saveAttempt();
+                    }
                     return boundResult(boundBootJson, custody, initial.lineage.head, reconciled);
                 }
 
@@ -658,6 +663,7 @@ export async function provisionFamilyPublicationTrust({
             if (finalCustody.state !== 'valid') return stop(finalCustody.code);
 
             attempt.consume = {...attempt.consume, consumedAt: stamp(), failureCode: null, outcome: 'consumed', witnessedFingerprint: bindObs.witness.lineage.fingerprint, witnessedHead: bindObs.witness.lineage.head};
+            delete section.failure;
             await saveAttempt();
             return boundResult(boundBootJson, finalCustody, bindObs.witness.lineage.head, false);
         });

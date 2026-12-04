@@ -18,6 +18,8 @@ import {
     describeBinding,
     resumeTarget,
     retireCurrentProof,
+    withClass9,
+    withClass9Failure,
     withConsent,
     withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
@@ -639,5 +641,57 @@ test.describe('firstRunRecipe', () => {
         expect(byId(conflictEval.steps)['start-wake-receiver'].status).toBe(STEP_STATUSES.failed);
         expect(conflictEval.terminal.status).toBe(STEP_STATUSES.failed);
         expect(exitCodeFor(conflictEval)).toBe(1);
+    });
+
+    test('in-flight or failed class9 publication provisioning gates terminal done and exitCodeFor until consume reaches consumed', async () => {
+        const
+            base         = fullRecord(targetA, {desktopWake: 'declined'}),
+            observers    = {...greenObservers(), wakeReceiver: async () => { throw new Error('must not be called when declined') }},
+            retryFailure = withClass9Failure(
+                withClass9(base, {
+                    current: {attemptId: 'attempt-1', consume: null, generate: null, reserve: {outcome: 'dispatched'}},
+                    retired: []
+                }),
+                {state: 'conflict', code: 'lineage-conflict', reason: 'lineage-conflict stopped provisioning', failedAt: 't'}
+            ),
+            failedEval   = await evaluateRecipe({target: targetA, record: retryFailure, observers, presets, now: () => NOW});
+
+        expect(failedEval.terminal.status).toBe(STEP_STATUSES.failed);
+        expect(failedEval.terminal.reason).toContain('lineage-conflict');
+        expect(exitCodeFor(failedEval)).toBe(1);
+
+        for (const current of [
+            {attemptId: 'attempt-res', consume: null, generate: null, reserve: {outcome: 'dispatched'}},
+            {attemptId: 'attempt-gen', consume: null, generate: {outcome: 'dispatched'}, reserve: {outcome: 'witnessed'}},
+            {attemptId: 'attempt-con', consume: {outcome: 'dispatched'}, generate: {outcome: 'staged'}, reserve: {outcome: 'witnessed'}}
+        ]) {
+            const
+                inFlightRec  = withClass9(base, {current, retired: []}),
+                inFlightEval = await evaluateRecipe({target: targetA, record: inFlightRec, observers, presets, now: () => NOW});
+
+            expect(inFlightEval.terminal.status, current.attemptId).toBe(STEP_STATUSES.reconcileRequired);
+            expect(exitCodeFor(inFlightEval), current.attemptId).toBe(1);
+        }
+
+        const
+            failedStageRec  = withClass9(base, {
+                current: {attemptId: 'attempt-stage-fail', consume: null, generate: null, reserve: {outcome: 'failed', failureCode: 'reserve-apply-failed'}},
+                retired: []
+            }),
+            failedStageEval = await evaluateRecipe({target: targetA, record: failedStageRec, observers, presets, now: () => NOW});
+
+        expect(failedStageEval.terminal.status).toBe(STEP_STATUSES.failed);
+        expect(failedStageEval.terminal.reason).toContain('reserve-apply-failed');
+        expect(exitCodeFor(failedStageEval)).toBe(1);
+
+        const
+            boundRec  = withClass9(base, {
+                current: {attemptId: 'attempt-bound', consume: {outcome: 'consumed'}, generate: {outcome: 'staged'}, reserve: {outcome: 'witnessed'}},
+                retired: []
+            }),
+            boundEval = await evaluateRecipe({target: targetA, record: boundRec, observers, presets, now: () => NOW});
+
+        expect(boundEval.terminal.status).toBe(STEP_STATUSES.ok);
+        expect(exitCodeFor(boundEval)).toBe(0);
     });
 });
