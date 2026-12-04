@@ -235,7 +235,17 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
     }
 
     const journal = {
+        issuer,
+        target: Object.freeze({...target}),
         readBaseline,
+
+        /** @summary Returns a detached snapshot of all retained journal entries in queue order. */
+        listEntries() {
+            return transact(entries => Object.freeze(entries.map(entry => Object.freeze({
+                ...describe(entry),
+                queue: entry.queue
+            }))));
+        },
 
         /** @summary Retains a new baseline only after a qualified absence and the registry owner's final capture. */
         async prepareBaseline({expectedLineage, capture}) {

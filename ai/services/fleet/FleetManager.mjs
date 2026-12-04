@@ -1292,13 +1292,35 @@ class FleetManager extends Base {
      * existed and was deregistered).
      */
     async removeAgent(agentId) {
+        const
+            registry = this.getLifecycleService().getRegistry(),
+            managed  = typeof registry.beginAgentRemoval === 'function' && typeof registry.completeAgentRemoval === 'function',
+            pending  = managed ? registry.beginAgentRemoval(agentId) : null;
+
         const stopped = await this.stopAgent(agentId);
 
         if (stopped.cleanupUnresolved) {
             throw new Error(`FleetManager.removeAgent: cleanup failed for agent '${agentId}'; refusing to deregister an agent with ambiguous residual processes.`);
         }
 
-        return this.getLifecycleService().getRegistry().removeAgent(agentId);
+        if (pending) {
+            const retired = registry.completeAgentRemoval({
+                cleanupUnresolved: false,
+                completedAt      : Date.now(),
+                incarnation      : pending.incarnation,
+                outcome          : 'removed',
+                removalId        : pending.removalId,
+                seatId           : agentId
+            });
+
+            if (retired.state !== 'retired') {
+                throw new Error(`FleetManager.removeAgent: managed removal completion refused for agent '${agentId}' (${retired.code}).`);
+            }
+
+            return {success: retired.success, id: retired.id};
+        }
+
+        return registry.removeAgent(agentId);
     }
 
     /**
