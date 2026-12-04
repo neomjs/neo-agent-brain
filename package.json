@@ -60,7 +60,7 @@
         "agent-preflight": "node ./ai/scripts/agent-preflight.mjs",
         "ai:analyze-nl-telemetry": "node ./ai/scripts/diagnostics/analyzeNlTelemetry.mjs",
         "ai:audit-discussion-lifecycle": "node ./ai/scripts/diagnostics/audit-discussion-lifecycle.mjs",
-        "ai:check-file-sizes": "node ./node_modules/neo.mjs/buildScripts/util/check-file-sizes.mjs --repo-root . --roots ai,src --baseline ai/scripts/lint/file-size-baseline.json",
+        "ai:check-file-sizes": "node ./node_modules/neo.mjs/buildScripts/util/check-file-sizes.mjs --repo-root . --roots ai,src --baseline .github/file-size-baseline.json",
         "ai:check-retired-primitives": "node ./ai/scripts/diagnostics/check-retired-primitives.mjs",
         "ai:code-index": "node ./ai/scripts/diagnostics/codeIndex.mjs",
         "ai:kb-push-client": "node ./ai/scripts/maintenance/kbPushClient.mjs",
