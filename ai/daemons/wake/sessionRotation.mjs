@@ -431,8 +431,9 @@ export function isReceiptOpen(read) {
  *
  * Every wake delivered after a receipt starts a full-context turn in a session that has ended, and
  * that turn can only refuse. Held, the wakes stay unread and reach the fresh session, which inherits
- * the seat's watermark. The window bounds the hold: a rotation that never completes releases the
- * wakes to the old session rather than leaving the seat unreachable.
+ * the seat's watermark. A rotation the receiver's record shows ended closes its receipt on the lane's
+ * next run; otherwise the window bounds the hold, so a rotation that never completes releases the wakes
+ * to the old session rather than leaving the seat unreachable.
  *
  * @param {Object} options
  * @param {Object|null} options.read `readSunsetReceipt`'s answer.

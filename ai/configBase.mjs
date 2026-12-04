@@ -2208,8 +2208,9 @@ class ConfigBase extends ConfigProvider {
                      * The plane holds the seat's wakes for at most this long, and a rotation still open
                      * past it is recorded `incomplete`, with one defect note. The receiver types a rotation
                      * at the host's first opening (unlocked, and untouched for 3 s) before this window ends
-                     * (the envelope's `holdUntil`), or never. So a rotation open this long has failed, and
-                     * the window bounds the hold on a seat whose rotation failed on the host.
+                     * (the envelope's `holdUntil`), or never. So a rotation open this long has failed. A
+                     * failure the receiver's records show closes the receipt earlier; the window
+                     * bounds the hold where they show none.
                      * @type {Number}
                      */
                     windowMs     : leaf(3 * HOUR_MS, 'NEO_SESSION_ROTATION_WINDOW_MS', 'number'),

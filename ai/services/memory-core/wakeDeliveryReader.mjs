@@ -26,7 +26,8 @@ import path     from 'path';
 import aiConfig from '../../mcp/server/memory-core/config.mjs';
 import {
     RETIRED_INDEX_FILE,
-    TERMINAL_STATES
+    TERMINAL_STATES,
+    getWakeRecordKey
 } from '../../daemons/wake/receiverState.mjs';
 import {
     projectMessageDelivery,
@@ -51,6 +52,28 @@ const RECEIVER_UNKNOWN = Object.freeze({state: 'unknown'});
  * @type {Map<String, {held: Map<String, Object>, reading: Promise<Object>|null, listings: Number, retired: {stamp: String|null, byId: Map<String, Object[]>}|null, retiredReading: {after: Number, promise: Promise<Map|null>}|null}>}
  */
 const directories = new Map();
+
+/**
+ * @summary Reads the receiver's one record for an event on a subscription, by the receiver's own key.
+ * @param {Object} options
+ * @param {String} options.subscriptionId
+ * @param {String} options.eventId
+ * @param {String} [options.recordsDir] Records directory; tests isolate through it. Defaults to the
+ * `fleet.wakeReceiverRecordsDir` leaf.
+ * @returns {Promise<Object|null>} The record; `null` when no records are declared here or none has the key.
+ */
+export async function readWakeRecord({subscriptionId, eventId, recordsDir}) {
+    const directory = recordsDir ?? aiConfig.fleet.wakeReceiverRecordsDir;
+
+    if (!directory) return null;
+
+    try {
+        return JSON.parse(await fs.readFile(path.join(directory, `${getWakeRecordKey({subscriptionId, eventId})}.json`), 'utf8'))
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error
+    }
+}
 
 /**
  * @summary Reads every dispatch record and projects one delivery verdict per subscription.

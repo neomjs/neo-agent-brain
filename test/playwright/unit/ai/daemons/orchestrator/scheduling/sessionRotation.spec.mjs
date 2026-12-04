@@ -41,8 +41,12 @@ import {
     rotationEventId
 } from '../../../../../../../ai/daemons/wake/sessionRotation.mjs';
 import {createWakeReceiver} from '../../../../../../../ai/daemons/wake/receiver.mjs';
-import {WakeReceiverState}  from '../../../../../../../ai/daemons/wake/receiverState.mjs';
-import {parseDefectNote}    from '../../../../../../../ai/services/memory-core/helpers/defectObservationFold.mjs';
+import {
+    WakeReceiverState,
+    getWakeRecordKey
+} from '../../../../../../../ai/daemons/wake/receiverState.mjs';
+import {readWakeRecord}  from '../../../../../../../ai/services/memory-core/wakeDeliveryReader.mjs';
+import {parseDefectNote} from '../../../../../../../ai/services/memory-core/helpers/defectObservationFold.mjs';
 
 /**
  * @summary Unit coverage for the `session-rotation` lane: a seat's sunset handover becomes
@@ -517,6 +521,37 @@ test.describe('session-rotation lane (#1383)', () => {
 
         expect(next.outcome).toEqual({requested: 0, completed: 0, refused: 0, incomplete: 0, waiting: 0});
         expect(next.notes).toEqual([])
+    });
+
+    test('#1871 AC-1: the receiver\'s own failed record, read from its records directory, closes the receipt', async () => {
+        const db       = createGraph(),
+              stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rotation-records-')),
+              state    = new WakeReceiverState({stateDir}),
+              eventId  = rotationEventId('MESSAGE:receipt'),
+              key      = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId});
+
+        try {
+            await state.init();
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId, envelope: {eventId, eventType: SESSION_ROTATE_EVENT_TYPE}, route: {id: 'WAKE_SUB:rotate'}});
+            await state.transition(key, 'pending', 'dispatching');
+            await state.transition(key, 'dispatching', 'failed', {outcomeReason: 'execution error: Target app lost frontmost status before prompt clear (-2700)', dispatchFinishedAt: at(8)});
+
+            insertRoute(db);
+            insertSelfMessage(db, 'MESSAGE:receipt', 10, {sessionRotation: {state: 'requested', eventId, subscriptionId: 'WAKE_SUB:rotate', requestedAt: at(9), deliveredAt: at(9)}});
+
+            const recordsDir = path.join(stateDir, 'records'),
+                  {outcome}  = await runLane(db, {readRotationRecord: query => readWakeRecord({...query, recordsDir})});
+
+            expect(outcome.incomplete).toBe(1);
+            expect(rotationOf(db, 'MESSAGE:receipt')).toMatchObject({
+                state: 'incomplete', reason: 'receiver-failed', receiverReason: 'execution error: Target app lost frontmost status before prompt clear (-2700)'
+            });
+            // another subscription's key and an undeclared directory read nothing
+            expect(await readWakeRecord({subscriptionId: 'WAKE_SUB:other', eventId, recordsDir})).toBeNull();
+            expect(await readWakeRecord({subscriptionId: 'WAKE_SUB:rotate', eventId, recordsDir: ''})).toBeNull()
+        } finally {
+            await fs.rm(stateDir, {recursive: true, force: true})
+        }
     });
 
     test('#1871: skipped and unknown close the receipt as failed does', async () => {
