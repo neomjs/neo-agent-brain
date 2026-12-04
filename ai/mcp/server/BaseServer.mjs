@@ -12,6 +12,7 @@ import {
 import Tier1ConfigBase, {PLANE_MEMBER_PATHS as TIER1_PLANE_MEMBER_PATHS} from '../../configBase.mjs';
 import HeapObservationReporterService                                    from './shared/services/HeapObservationReporterService.mjs';
 import ResolvedConfigReporterService                                     from './shared/services/ResolvedConfigReporterService.mjs';
+import {assertSupportedTransportValue}                                   from './shared/helpers/transportValidation.mjs';
 
 // The durable-root reference for the plane fail-closed check: THIS checkout's ANCHOR plane root.
 // The anchor computation reads no env by construction, so this reference cannot drift with the
@@ -828,30 +829,63 @@ class BaseServer extends Base {
     }
 
     /**
+     * @summary Override: transport modes supported by this MCP server.
+     * Defaults to `['stdio', 'streamable-http']` for dual-transport servers; servers that
+     * retire `stdio` override to return `['streamable-http']`.
+     * @returns {Array<String>}
+     * @protected
+     */
+    getSupportedTransports() {
+        return ['stdio', 'streamable-http'];
+    }
+
+    /**
+     * @summary Override: optional migration guidance appended when `stdio` is retired on this server.
+     * @returns {String}
+     * @protected
+     */
+    getRetiredStdioHint() {
+        return '';
+    }
+
+    /**
+     * @summary Validates the resolved transport against {@link getSupportedTransports()}.
+     * Closes the custom `config.mjs` overlay route that bypasses `metadata.parse`.
+     * @returns {String} The validated transport string.
+     * @throws {Error} With `code: 'UNSUPPORTED_TRANSPORT'`.
+     * @protected
+     */
+    assertSupportedTransport() {
+        const metadata            = this.getServerMetadata();
+        const transport           = !this.aiConfig ? 'stdio' : this.aiConfig.transport;
+        const supportedTransports = typeof this.getSupportedTransports === 'function'
+            ? this.getSupportedTransports()
+            : ['stdio', 'streamable-http'];
+        const retiredStdioHint    = typeof this.getRetiredStdioHint === 'function'
+            ? this.getRetiredStdioHint()
+            : '';
+
+        return assertSupportedTransportValue({
+            transport,
+            serverName: metadata.name,
+            supportedTransports,
+            retiredStdioHint
+        });
+    }
+
+    /**
      * @summary Connects the configured server transport through an exhaustive, fail-closed selector.
-     * Configured servers accept exactly `stdio` and `streamable-http`; config-less local-only
-     * servers retain the BaseServer stdio topology. Streamable HTTP delegates to the shared
-     * `TransportService` for Express + per-request session lifecycle.
+     * Configured servers accept `getSupportedTransports()` (default `stdio` and `streamable-http`);
+     * config-less local-only servers retain the BaseServer stdio topology. Streamable HTTP delegates
+     * to the shared `TransportService` for Express + per-request session lifecycle.
      * @returns {Promise<void>}
      * @protected
      */
     async connectTransport() {
         const metadata  = this.getServerMetadata();
-        const transport = !this.aiConfig ? 'stdio' : this.aiConfig.transport;
-
-        if (transport === 'sse') {
-            throw new Error(
-                `[${metadata.name}] Server transport "sse" was renamed to "streamable-http". ` +
-                'Update the configured transport value before restarting the MCP server.'
-            );
-        }
-
-        if (transport !== 'stdio' && transport !== 'streamable-http') {
-            throw new Error(
-                `[${metadata.name}] Unsupported server transport "${transport}". ` +
-                'Expected "stdio" or "streamable-http".'
-            );
-        }
+        const transport = (typeof this.assertSupportedTransport === 'function'
+            ? this.assertSupportedTransport
+            : BaseServer.prototype.assertSupportedTransport).call(this);
 
         const identityPublication = this.createIdentityPublicationBoundary();
 
@@ -1006,6 +1040,7 @@ class BaseServer extends Base {
      */
     async boot() {
         await this.loadCustomConfig();
+        this.assertSupportedTransport();
         await this.beforeMcpServerInit();
 
         this.mcpServer = this.createMcpServer();

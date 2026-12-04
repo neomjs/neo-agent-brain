@@ -2,8 +2,9 @@ import os                                  from 'os';
 import path                                from 'path';
 import ConfigProvider, {leaf}              from '../../../ConfigProvider.mjs';
 import {fileURLToPath}                     from 'url';
-import {resolvePlaneDataRoot}              from '../../../planeConfig.mjs';
-import {decodeIdentityPublicationBootJson} from '../../../services/memory-core/helpers/identityPublicationBoot.mjs';
+import {resolvePlaneDataRoot}                 from '../../../planeConfig.mjs';
+import {decodeIdentityPublicationBootJson}    from '../../../services/memory-core/helpers/identityPublicationBoot.mjs';
+import {createStreamableHttpTransportParser}  from '../shared/helpers/transportValidation.mjs';
 
 /** @summary Parses atomic canonical public boot data without echoing malformed input or resolving it twice. */
 function parseIdentityPublicationBootEnv(envVarName, {env = process.env} = {}) {
@@ -53,6 +54,11 @@ function parseMemorySharingPolicy(envVarName, {env = process.env} = {}) {
     }
     throw new Error(`[Config] Invalid ${envVarName} value: "${rawValue}". Must be one of: legacy, private, team`);
 }
+
+const parseTransport = createStreamableHttpTransportParser({
+    serverName      : 'neo-memory-core',
+    retiredStdioHint: 'Use the standalone `npx neo-memory-core` package for local stdio.'
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -133,10 +139,11 @@ class ConfigBase extends ConfigProvider {
              */
             identityPublicationFounding: leaf(null, 'NEO_IDENTITY_PUBLICATION_FOUNDING', 'string', {parse: parseIdentityPublicationBootEnv}),
             /**
-             * Server transport protocol. Supported values are exactly `stdio` and `streamable-http`.
+             * Server transport protocol. Full-plane Memory Core supports only `streamable-http`
+             * (`stdio` is retired in favor of the standalone `npx neo-memory-core` package).
              * @type {string}
              */
-            transport: leaf('stdio', 'NEO_TRANSPORT', 'string'),
+            transport: leaf('streamable-http', 'NEO_TRANSPORT', 'string', {parse: parseTransport}),
             /**
              * Port the MCP server's Streamable HTTP transport listens on (only used when
              * `transport === 'streamable-http'`).

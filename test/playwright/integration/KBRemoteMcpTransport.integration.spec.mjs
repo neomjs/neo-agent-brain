@@ -1,6 +1,5 @@
 import {test, expect}         from '@playwright/test';
-import {Client}               from '@modelcontextprotocol/sdk/client/index.js';
-import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {spawn}                from 'node:child_process';
 import path                   from 'node:path';
 import {fileURLToPath}        from 'node:url';
 import {callJsonTool, createIdentityClient, getReadiness} from './fixtures/mcpClient.mjs';
@@ -48,36 +47,32 @@ test.describe('KB Remote MCP Transport (#11644)', () => {
         }
     });
 
-    test('validates KB stdio transport tool surface', async () => {
-        const transport = new StdioClientTransport({
-            command: 'node',
-            args   : [SERVER_PATH],
-            env    : {
-                ...process.env,
-                NEO_AUTO_SYNC             : 'false',
-                NEO_KB_AUTO_START_DATABASE: 'false',
-                NEO_TRANSPORT             : 'stdio'
-            }
+    test('refuses retired stdio transport and exits non-zero with UNSUPPORTED_TRANSPORT', async () => {
+        const result = await new Promise((resolve, reject) => {
+            const child = spawn('node', [SERVER_PATH], {
+                env: {
+                    ...process.env,
+                    NEO_TRANSPORT: 'stdio'
+                },
+                stdio: ['ignore', 'pipe', 'pipe']
+            });
+
+            let stdout = '';
+            let stderr = '';
+
+            child.stdout.on('data', chunk => {
+                stdout += chunk.toString();
+            });
+            child.stderr.on('data', chunk => {
+                stderr += chunk.toString();
+            });
+            child.on('error', reject);
+            child.on('close', (code, signal) => resolve({code, signal, stdout, stderr}));
         });
 
-        const client = new Client({
-            name   : 'neo-integration-kb-stdio',
-            version: '1.0.0'
-        }, {
-            capabilities: {}
-        });
-
-        try {
-            await client.connect(transport);
-
-            const {tools} = await client.listTools();
-            const names   = tools.map(tool => tool.name);
-
-            expect(names).toContain('healthcheck');
-            expect(names).toContain('query_documents');
-            expect(names).toContain('list_documents');
-        } finally {
-            await transport.close();
-        }
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain('UNSUPPORTED_TRANSPORT');
+        expect(result.stderr).toMatch(/Transport "stdio" is retired/);
+        expect(result.stdout).toBe('');
     });
 });
