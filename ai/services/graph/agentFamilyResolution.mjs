@@ -1,8 +1,8 @@
-import {buildHydrationIndex}          from '../../graph/identityHydration.mjs';
-import {migrateResident}              from '../../graph/identityRootsMigration.mjs';
-import {IDENTITIES}                   from '../../graph/identityRoots.mjs';
-import {disclosedFamiliesOf}          from './disclosedModelFamilies.mjs';
-import {evaluateOutsideRepairCommits} from './outsideCommitRepair.mjs';
+import {buildHydrationIndex}                                     from '../../graph/identityHydration.mjs';
+import {migrateResident}                                         from '../../graph/identityRootsMigration.mjs';
+import {IDENTITIES}                                              from '../../graph/identityRoots.mjs';
+import {disclosedFamiliesOf}                                     from './disclosedModelFamilies.mjs';
+import {evaluateOutsideRepairCommits, partitionOutsideApprovals} from './outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/graph/agentFamilyResolution
@@ -589,24 +589,24 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
 
     if (outside) {
         const repair = evaluateOutsideRepairCommits({
-            assistanceReceipts  : pr?.assistanceReceipts ?? [],
-            commits             : pr?.commits,
-            commitsComplete     : pr?.commitsComplete === true,
-            commitsTotalCount   : pr?.commitsTotalCount ?? null,
-            headRefOid          : pr?.headRefOid ?? null,
-            mode                : 'legacy',
-            opener              : pr?.author,
-            sameActor           : (a, b) => {
+            assistanceReceipts: pr?.assistanceReceipts ?? [],
+            commits           : pr?.commits,
+            commitsComplete   : pr?.commitsComplete === true,
+            commitsTotalCount : pr?.commitsTotalCount ?? null,
+            headRefOid        : pr?.headRefOid ?? null,
+            mode              : 'legacy',
+            opener            : pr?.author,
+            sameActor         : (a, b) => {
                 const ca = canonicalLogin(a?.login), cb = canonicalLogin(b?.login);
                 return Boolean(ca && cb && ca === cb);
             },
             resolveActorIdentity: actor => {
                 const mappedLogin = aliasMappedLogin(actor?.login);
-                const res = resolveReviewerFamily(
+                const res         = resolveReviewerFamily(
                     {author: mappedLogin ? {...actor, login: mappedLogin} : actor},
                     agentFamilies
                 );
-                const id  = canonicalLogin(actor?.login);
+                const id = canonicalLogin(actor?.login);
                 return {
                     classified: res.classified,
                     code      : res.classified ? null : 'repair-author-family-unclassified',
@@ -627,37 +627,15 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
     }
 
     const
-        authorFamilies = rostered
-            ? [rostered]
-            : outside
-                ? [...new Set([...disclosedFamilies, ...repairAuthorFamilies])].sort()
-                : [],
-        approvalCommitOid = review => {
-            const oid = review?.commit?.oid ?? review?.oid ?? null;
-            return typeof oid === 'string' && oid.trim() ? oid.trim().toLowerCase() : null;
-        },
-        headOid           = typeof pr?.headRefOid === 'string' && pr.headRefOid.trim() ? pr.headRefOid.trim().toLowerCase() : null,
-        reviews           = Array.isArray(pr?.reviews) ? pr.reviews : [],
-        approvals         = reviews.filter(review => review?.state === 'APPROVED'),
-        requireCurrentHead = outside && Boolean(headOid) &&
-            (repairAuthorIds.length > 0 || approvals.some(review => Boolean(approvalCommitOid(review)))),
-        excludedIdSet     = new Set(repairAuthorIds),
-        excluded          = [],
-        stale             = [],
-        eligible          = [];
-
-    for (const review of approvals) {
-        const reviewerId = canonicalLogin(review?.author?.login);
-        if (reviewerId && excludedIdSet.has(reviewerId)) {
-            excluded.push(review?.author?.login);
-        } else if (requireCurrentHead && approvalCommitOid(review) !== headOid) {
-            stale.push(review?.author?.login);
-        } else {
-            eligible.push(review);
-        }
-    }
-
-    const
+        authorFamilies                                                    = rostered ? [rostered] : outside ? [...new Set([...disclosedFamilies, ...repairAuthorFamilies])].sort() : [],
+        approvals                                                         = (Array.isArray(pr?.reviews) ? pr.reviews : []).filter(review => review?.state === 'APPROVED'),
+        {eligible, excludedApprovers, requireCurrentHead, staleApprovers} = partitionOutsideApprovals(approvals, {
+            outside,
+            headRefOid: pr?.headRefOid ?? null,
+            repairAuthorIds,
+            getId     : review => canonicalLogin(review?.author?.login),
+            getLogin  : review => review?.author?.login
+        }),
         resolved              = eligible.map(review => {
             const mappedLogin = aliasMappedLogin(review?.author?.login);
             return resolveReviewerFamily(
@@ -666,32 +644,21 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
             );
         }),
         // `UNKNOWN_FAMILY` participates as an ordinary family value — see its declaration for the
-        // operator ruling and the trade behind it. Deliberately NOT filtered out: an earlier cut of
-        // this function treated it as unresolved, which was the honest-but-costly reading and is not
-        // the one the swarm chose.
+        // operator ruling and the trade behind it.
         approvingFamilies     = [...new Set(resolved.filter(item => item.classified).map(item => item.family))],
-        unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean),
-        excludedApprovers     = [...new Set(excluded.filter(Boolean))].sort(),
-        staleApprovers        = [...new Set(stale.filter(Boolean))].sort();
+        unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean);
 
-    let crossFamily;
-    if (eligible.length === 0 && (approvals.length > 0 && requireCurrentHead || repairAuthorIds.length > 0)) {
-        crossFamily = false;
-    } else if (authorFamilies.length === 0 && repairAuthorIds.length === 0) {
-        crossFamily = null;
-    } else if (eligible.length === 0) {
-        crossFamily = false;
-    } else if (authorFamilies.length === 0) {
-        crossFamily = approvingFamilies.length > 0;
-    } else {
-        crossFamily = approvingFamilies.some(family => !authorFamilies.includes(family));
-    }
+    const crossFamily = eligible.length === 0
+        ? (approvals.length > 0 && requireCurrentHead || repairAuthorIds.length > 0 || authorFamilies.length > 0 ? false : null)
+        : authorFamilies.length > 0
+            ? approvingFamilies.some(family => !authorFamilies.includes(family))
+            : repairAuthorIds.length > 0 ? approvingFamilies.length > 0 : null;
 
     return {
-        authorFamily             : authorFamilies.join(', ') || null,
+        authorFamily       : authorFamilies.join(', ') || null,
         authorFamilies,
         outside,
-        disclosureTruncated      : unreadCommits,
+        disclosureTruncated: unreadCommits,
         repairAuthorIds,
         repairAuthorLogins,
         repairAuthorFamilies,
@@ -701,7 +668,7 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         staleApprovers,
         approvingFamilies,
         unclassifiedApprovers,
-        approvalsTruncated       : Boolean(pr?.approvalsTruncated),
+        approvalsTruncated : Boolean(pr?.approvalsTruncated),
         // A POSITIVE witness is decisive; a NEGATIVE over a truncated window is not a negative.
         //
         // The approvals connection is bounded (`reviews(last: 100)`), so a qualifying older approval

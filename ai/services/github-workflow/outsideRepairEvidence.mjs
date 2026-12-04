@@ -1,4 +1,4 @@
-import {isGitHubWebFlow, normalizeCommitActor} from '../graph/outsideCommitRepair.mjs';
+import {isGitHubWebFlow, normalizeCommitActor, sameCommitActor} from '../graph/outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/github-workflow/outsideRepairEvidence
@@ -11,6 +11,12 @@ const
     COMMIT_OID_RE    = /^[a-f0-9]{40}$/i,
     REST_FILES_LIMIT = 300;
 
+const lowerOid = value => typeof value === 'string' && COMMIT_OID_RE.test(value) ? value.toLowerCase() : null;
+
+const filePathsOf = files => new Set(
+    files.flatMap(file => [file?.filename, file?.previous_filename].filter(name => typeof name === 'string' && name.length > 0))
+);
+
 /**
  * @summary Normalizes one GraphQL PullRequestCommit node into the shared pure commit shape.
  * @param {Object|null} node
@@ -21,13 +27,8 @@ export function normalizeGraphqlCommitNode(node) {
     if (!commit || typeof commit !== 'object') return null;
 
     const
-        oid           = typeof commit.oid === 'string' && COMMIT_OID_RE.test(commit.oid) ? commit.oid.toLowerCase() : null,
         parentsConn   = commit.parents,
-        parentNodes   = Array.isArray(parentsConn?.nodes) ? parentsConn.nodes : [],
-        parentOids    = parentNodes
-            .map(parent => typeof parent?.oid === 'string' && COMMIT_OID_RE.test(parent.oid) ? parent.oid.toLowerCase() : null)
-            .filter(Boolean),
-        parentCount   = Number.isSafeInteger(parentsConn?.totalCount) ? parentsConn.totalCount : null,
+        parentOids    = (Array.isArray(parentsConn?.nodes) ? parentsConn.nodes : []).map(p => lowerOid(p?.oid)).filter(Boolean),
         authorActor   = commit.author?.user !== undefined ? commit.author.user : commit.author,
         committerUser = commit.committer?.user !== undefined ? commit.committer.user : commit.committer;
 
@@ -37,11 +38,11 @@ export function normalizeGraphqlCommitNode(node) {
         committedDate: typeof commit.committedDate === 'string' ? commit.committedDate : null,
         committer    : Object.hasOwn(commit, 'committer') ? normalizeCommitActor(committerUser) : null,
         ...(commit.diffEvidence ? {diffEvidence: commit.diffEvidence} : {}),
-        message      : typeof commit.message === 'string' ? commit.message : null,
-        oid,
-        parents      : {
+        message: typeof commit.message === 'string' ? commit.message : null,
+        oid    : lowerOid(commit.oid),
+        parents: {
             oids      : parentOids,
-            totalCount: parentCount
+            totalCount: Number.isSafeInteger(parentsConn?.totalCount) ? parentsConn.totalCount : null
         }
     };
 }
@@ -57,19 +58,18 @@ export function extractPullRequestCommits(connection) {
         return {commits: null, commitsComplete: false, commitsTotalCount: null};
     }
     const
-        hasNextPage       = connection.pageInfo?.hasNextPage,
         commitsTotalCount = Number.isSafeInteger(connection.totalCount) ? connection.totalCount : null,
         commits           = connection.nodes.map(normalizeGraphqlCommitNode).filter(Boolean),
-        allNodesValid     = commits.length === connection.nodes.length,
-        countMatches      = commitsTotalCount === null || commitsTotalCount === commits.length,
-        commitsComplete   = hasNextPage === false && allNodesValid && countMatches;
+        commitsComplete   = connection.pageInfo?.hasNextPage === false &&
+            commits.length === connection.nodes.length &&
+            (commitsTotalCount === null || commitsTotalCount === commits.length);
 
     return {commits, commitsComplete, commitsTotalCount};
 }
 
 /**
- * @summary Checks whether a commit has any non-opener author or non-`web-flow` committer that
- * requires REST diff evidence for classification.
+ * @summary Checks whether a commit has any non-opener author or non-`web-flow` committer requiring
+ * REST diff evidence for classification.
  * @param {Object} commit
  * @param {Object} opener Normalized opener actor.
  * @param {'admitted'|'legacy'} [mode='admitted']
@@ -77,23 +77,99 @@ export function extractPullRequestCommits(connection) {
  */
 export function commitHasNonOpenerActor(commit, opener, mode = 'admitted') {
     const
-        normOpener  = normalizeCommitActor(opener),
-        author      = normalizeCommitActor(commit?.author),
-        committer   = commit?.committer ? normalizeCommitActor(commit.committer) : null,
-        same        = (a, b) => mode === 'admitted'
-            ? Boolean(a?.databaseId && b?.databaseId && a.databaseId === b.databaseId)
-            : Boolean(a?.login && b?.login && a.login.toLowerCase() === b.login.toLowerCase()),
-        hasAuthorId = mode === 'admitted' ? Boolean(author.databaseId) : Boolean(author.login);
+        hasId      = actor => mode === 'admitted' ? Boolean(actor?.databaseId) : Boolean(actor?.login),
+        normOpener = normalizeCommitActor(opener),
+        author     = normalizeCommitActor(commit?.author),
+        committer  = commit?.committer ? normalizeCommitActor(commit.committer) : null;
 
-    if (!hasAuthorId) return false;
-    if (!same(author, normOpener)) return true;
+    if (!hasId(author)) return false;
+    if (!sameCommitActor(author, normOpener, mode)) return true;
+    return Boolean(committer && !isGitHubWebFlow(committer) && hasId(committer) && !sameCommitActor(committer, normOpener, mode));
+}
 
-    if (committer && !isGitHubWebFlow(committer)) {
-        const hasCommitterId = mode === 'admitted' ? Boolean(committer.databaseId) : Boolean(committer.login);
-        if (hasCommitterId && !same(committer, normOpener)) return true;
+async function enrichMergeCommit(commit, {owner, repo, baseRefOid, rest}) {
+    const [p1, p2]           = commit.parents.oids;
+    let   baseParentVerified = false;
+    const mergeFail          = code => ({complete: true, merge: {baseParentVerified, code, filesComplete: false}});
+
+    try {
+        if (lowerOid(baseRefOid)) {
+            const baseCompare = await rest(`/repos/${owner}/${repo}/compare/${baseRefOid}...${p2}`);
+            baseParentVerified = baseCompare?.status === 'behind' || baseCompare?.status === 'identical';
+        }
+
+        const mergeCompare = await rest(`/repos/${owner}/${repo}/compare/${p1}...${commit.oid}`);
+        if (!Array.isArray(mergeCompare?.files)) return {code: 'repair-merge-compare-unreadable', complete: false};
+        if (mergeCompare.files.length >= REST_FILES_LIMIT) return mergeFail('repair-merge-diff-truncated');
+
+        const parentCompare = await rest(`/repos/${owner}/${repo}/compare/${p1}...${p2}`);
+        const mergeBase     = lowerOid(parentCompare?.merge_base_commit?.sha);
+        if (!mergeBase) return mergeFail('repair-merge-base-unreadable');
+
+        const [branchCompare, baseDiffCompare] = await Promise.all([
+            rest(`/repos/${owner}/${repo}/compare/${mergeBase}...${p1}`),
+            rest(`/repos/${owner}/${repo}/compare/${mergeBase}...${p2}`)
+        ]);
+        if (!Array.isArray(branchCompare?.files) || !Array.isArray(baseDiffCompare?.files)) return mergeFail('repair-merge-ancestry-unreadable');
+        if (branchCompare.files.length >= REST_FILES_LIMIT || baseDiffCompare.files.length >= REST_FILES_LIMIT) return mergeFail('repair-merge-diff-truncated');
+
+        const
+            branchFiles               = filePathsOf(branchCompare.files),
+            baseFiles                 = filePathsOf(baseDiffCompare.files),
+            mergeFiles                = filePathsOf(mergeCompare.files),
+            disjointFromBranchChanges = [...baseFiles].every(f => !branchFiles.has(f)) && [...mergeFiles].every(f => !branchFiles.has(f)),
+            matchesBaseDeltaExactly   = mergeFiles.size === baseFiles.size && [...baseFiles].every(f => mergeFiles.has(f));
+
+        let everyChangedFileMatchesBaseParent = mergeCompare.files.length === 0, filesComplete = true;
+        if (mergeCompare.files.length > 0) {
+            const p2Tree = await rest(`/repos/${owner}/${repo}/git/trees/${p2}?recursive=1`);
+            if (!Array.isArray(p2Tree?.tree) || p2Tree.truncated === true) {
+                filesComplete = false;
+            } else {
+                const p2Blobs = new Map(
+                    p2Tree.tree.filter(e => e?.type === 'blob' && typeof e.path === 'string' && typeof e.sha === 'string').map(e => [e.path, e.sha])
+                );
+                everyChangedFileMatchesBaseParent = mergeCompare.files.every(file =>
+                    typeof file?.filename === 'string' && (file.status === 'removed'
+                        ? !p2Blobs.has(file.filename)
+                        : typeof file.sha === 'string' && p2Blobs.get(file.filename) === file.sha)
+                );
+            }
+        }
+
+        return {
+            complete: true,
+            merge   : {
+                baseParentVerified,
+                code: filesComplete ? null : 'repair-merge-tree-truncated',
+                disjointFromBranchChanges,
+                everyChangedFileMatchesBaseParent,
+                filesComplete,
+                matchesBaseDeltaExactly
+            }
+        };
+    } catch {
+        return {code: 'repair-diff-fetch-failed', complete: false};
     }
+}
 
-    return false;
+async function enrichSingleCommit(commit, {owner, repo, rest}) {
+    try {
+        const detail = await rest(`/repos/${owner}/${repo}/commits/${commit.oid}`);
+        if (!Array.isArray(detail?.files)) return {code: 'repair-commit-detail-unreadable', complete: false};
+        return {
+            complete     : true,
+            filesComplete: detail.files.length < REST_FILES_LIMIT,
+            files        : detail.files.map(file => ({
+                filename      : typeof file?.filename === 'string' ? file.filename : null,
+                patch         : typeof file?.patch === 'string' ? file.patch : null,
+                patchTruncated: !file?.patch && Number(file?.changes) > 0,
+                status        : typeof file?.status === 'string' ? file.status : null
+            }))
+        };
+    } catch {
+        return {code: 'repair-diff-fetch-failed', complete: false};
+    }
 }
 
 /**
@@ -101,24 +177,9 @@ export function commitHasNonOpenerActor(commit, opener, mode = 'admitted') {
  * evidence. Commits already carrying `diffEvidence` or authored solely by the opener incur zero
  * REST calls. Any REST error or API truncation marks `diffEvidence.complete = false` (fail-closed).
  * @param {Object} options
- * @param {String} options.owner Repository owner.
- * @param {String} options.repo Repository name.
- * @param {String|null} options.baseRefOid PR base commit OID for merge-parent ancestry checks.
- * @param {Array<Object>|null} options.commits Normalized commits from {@link extractPullRequestCommits}.
- * @param {Object} options.opener Normalized PR opener actor.
- * @param {Function|null} options.rest Authenticated GitHub REST reader `(path) => Promise<Object>`.
- * @param {'admitted'|'legacy'} [options.mode='admitted']
  * @returns {Promise<Array<Object>|null>}
  */
-export async function enrichOutsideCommitsWithDiffEvidence({
-    owner,
-    repo,
-    baseRefOid = null,
-    commits,
-    opener,
-    rest,
-    mode = 'admitted'
-} = {}) {
+export async function enrichOutsideCommitsWithDiffEvidence({owner, repo, baseRefOid = null, commits, opener, rest, mode = 'admitted'} = {}) {
     if (!Array.isArray(commits) || commits.length === 0) return commits ?? null;
 
     const result = [];
@@ -127,183 +188,15 @@ export async function enrichOutsideCommitsWithDiffEvidence({
             result.push(commit);
             continue;
         }
-
         if (typeof rest !== 'function' || !owner || !repo || !commit?.oid) {
             result.push({...commit, diffEvidence: {code: 'repair-diff-transport-unavailable', complete: false}});
             continue;
         }
-
-        const
-            parentCount = commit.parents?.totalCount,
-            parentOids  = Array.isArray(commit.parents?.oids) ? commit.parents.oids : [];
-
-        if (parentCount === 2 && parentOids.length === 2) {
-            const [p1, p2] = parentOids;
-            try {
-                let baseParentVerified = false;
-                if (typeof baseRefOid === 'string' && COMMIT_OID_RE.test(baseRefOid)) {
-                    const baseCompare = await rest(`/repos/${owner}/${repo}/compare/${baseRefOid}...${p2}`);
-                    baseParentVerified = baseCompare?.status === 'behind' || baseCompare?.status === 'identical';
-                }
-
-                const mergeCompare = await rest(`/repos/${owner}/${repo}/compare/${p1}...${commit.oid}`);
-                if (!mergeCompare || !Array.isArray(mergeCompare.files)) {
-                    result.push({...commit, diffEvidence: {code: 'repair-merge-compare-unreadable', complete: false}});
-                    continue;
-                }
-                if (mergeCompare.files.length >= REST_FILES_LIMIT) {
-                    result.push({
-                        ...commit,
-                        diffEvidence: {
-                            complete: true,
-                            merge   : {
-                                baseParentVerified,
-                                code         : 'repair-merge-diff-truncated',
-                                filesComplete: false
-                            }
-                        }
-                    });
-                    continue;
-                }
-
-                const parentCompare = await rest(`/repos/${owner}/${repo}/compare/${p1}...${p2}`);
-                const mergeBase     = typeof parentCompare?.merge_base_commit?.sha === 'string' &&
-                    COMMIT_OID_RE.test(parentCompare.merge_base_commit.sha)
-                    ? parentCompare.merge_base_commit.sha.toLowerCase()
-                    : null;
-
-                if (!mergeBase) {
-                    result.push({
-                        ...commit,
-                        diffEvidence: {
-                            complete: true,
-                            merge   : {
-                                baseParentVerified,
-                                code         : 'repair-merge-base-unreadable',
-                                filesComplete: false
-                            }
-                        }
-                    });
-                    continue;
-                }
-
-                const [branchCompare, baseDiffCompare] = await Promise.all([
-                    rest(`/repos/${owner}/${repo}/compare/${mergeBase}...${p1}`),
-                    rest(`/repos/${owner}/${repo}/compare/${mergeBase}...${p2}`)
-                ]);
-
-                if (!branchCompare || !Array.isArray(branchCompare.files) ||
-                    !baseDiffCompare || !Array.isArray(baseDiffCompare.files)) {
-                    result.push({
-                        ...commit,
-                        diffEvidence: {
-                            complete: true,
-                            merge   : {
-                                baseParentVerified,
-                                code         : 'repair-merge-ancestry-unreadable',
-                                filesComplete: false
-                            }
-                        }
-                    });
-                    continue;
-                }
-
-                if (branchCompare.files.length >= REST_FILES_LIMIT || baseDiffCompare.files.length >= REST_FILES_LIMIT) {
-                    result.push({
-                        ...commit,
-                        diffEvidence: {
-                            complete: true,
-                            merge   : {
-                                baseParentVerified,
-                                code         : 'repair-merge-diff-truncated',
-                                filesComplete: false
-                            }
-                        }
-                    });
-                    continue;
-                }
-
-                const filePathsOf = files => new Set(
-                    files.flatMap(file => [file?.filename, file?.previous_filename].filter(name => typeof name === 'string' && name.length > 0))
-                );
-                const
-                    branchFiles               = filePathsOf(branchCompare.files),
-                    baseFiles                 = filePathsOf(baseDiffCompare.files),
-                    mergeFiles                = filePathsOf(mergeCompare.files),
-                    disjointFromBranchChanges = [...baseFiles].every(file => !branchFiles.has(file)) &&
-                        [...mergeFiles].every(file => !branchFiles.has(file)),
-                    matchesBaseDeltaExactly   = mergeFiles.size === baseFiles.size &&
-                        [...baseFiles].every(file => mergeFiles.has(file));
-
-                let everyChangedFileMatchesBaseParent = false;
-                let filesComplete                     = true;
-
-                if (mergeCompare.files.length === 0) {
-                    everyChangedFileMatchesBaseParent = true;
-                } else {
-                    const p2Tree = await rest(`/repos/${owner}/${repo}/git/trees/${p2}?recursive=1`);
-                    if (!p2Tree || !Array.isArray(p2Tree.tree) || p2Tree.truncated === true) {
-                        filesComplete = false;
-                    } else {
-                        const p2Blobs = new Map(
-                            p2Tree.tree
-                                .filter(entry => entry?.type === 'blob' && typeof entry.path === 'string' && typeof entry.sha === 'string')
-                                .map(entry => [entry.path, entry.sha])
-                        );
-                        everyChangedFileMatchesBaseParent = mergeCompare.files.every(file => {
-                            if (!file || typeof file.filename !== 'string') return false;
-                            if (file.status === 'removed') return !p2Blobs.has(file.filename);
-                            return typeof file.sha === 'string' && p2Blobs.get(file.filename) === file.sha;
-                        });
-                    }
-                }
-
-                result.push({
-                    ...commit,
-                    diffEvidence: {
-                        complete: true,
-                        merge   : {
-                            baseParentVerified,
-                            code: filesComplete ? null : 'repair-merge-tree-truncated',
-                            disjointFromBranchChanges,
-                            everyChangedFileMatchesBaseParent,
-                            filesComplete,
-                            matchesBaseDeltaExactly
-                        }
-                    }
-                });
-            } catch {
-                result.push({...commit, diffEvidence: {code: 'repair-diff-fetch-failed', complete: false}});
-            }
-            continue;
-        }
-
-        try {
-            const detail = await rest(`/repos/${owner}/${repo}/commits/${commit.oid}`);
-            if (!detail || !Array.isArray(detail.files)) {
-                result.push({...commit, diffEvidence: {code: 'repair-commit-detail-unreadable', complete: false}});
-                continue;
-            }
-            const
-                filesComplete = detail.files.length < REST_FILES_LIMIT,
-                files         = detail.files.map(file => ({
-                    filename      : typeof file?.filename === 'string' ? file.filename : null,
-                    patch         : typeof file?.patch === 'string' ? file.patch : null,
-                    patchTruncated: !file?.patch && Number(file?.changes) > 0,
-                    status        : typeof file?.status === 'string' ? file.status : null
-                }));
-
-            result.push({
-                ...commit,
-                diffEvidence: {
-                    complete: true,
-                    files,
-                    filesComplete
-                }
-            });
-        } catch {
-            result.push({...commit, diffEvidence: {code: 'repair-diff-fetch-failed', complete: false}});
-        }
+        const isTwoParentMerge = commit.parents?.totalCount === 2 && commit.parents?.oids?.length === 2;
+        const diffEvidence     = isTwoParentMerge
+            ? await enrichMergeCommit(commit, {owner, repo, baseRefOid, rest})
+            : await enrichSingleCommit(commit, {owner, repo, rest});
+        result.push({...commit, diffEvidence});
     }
 
     return result;

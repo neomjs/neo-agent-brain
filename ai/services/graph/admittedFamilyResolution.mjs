@@ -3,7 +3,7 @@ import {validateFoundingFamilySeed}                                from '../../g
 import {stringifyCanonicalJson}                                    from '../shared/canonicalJson.mjs';
 import {isIdentityPublicationFamily, isIdentityPublicationSubject} from '../shared/identityPublicationOperation.mjs';
 import {disclosedFamiliesOf}                                       from './disclosedModelFamilies.mjs';
-import {evaluateOutsideRepairCommits}                              from './outsideCommitRepair.mjs';
+import {evaluateOutsideRepairCommits, partitionOutsideApprovals}   from './outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/graph/admittedFamilyResolution
@@ -104,7 +104,7 @@ function buildSnapshotProjections(rawSnapshot) {
  * @returns {Map<String, Object>} Detached bindings keyed by exact `identityId`.
  */
 function indexSubjectBindings(rawBindings) {
-    const bindings   = JSON.parse(stringifyCanonicalJson(rawBindings));
+    const bindings = JSON.parse(stringifyCanonicalJson(rawBindings));
     if (!Array.isArray(bindings)) throw new Error('Malformed subject bindings.');
     const byIdentity = new Map(), seenSubjects = new Set();
 
@@ -214,15 +214,15 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
         const outside = !openerProjection && !selfProjection && typeof pr.authorAssociation === 'string' &&
             !MEMBER_ASSOCIATIONS.has(pr.authorAssociation);
         const result = {...metadata, qualified: false, authorFamily: null, authorFamilies: [], outside,
-            authorLogin            : selfProjection ? selfId.replace(/^@/, '') : opener.login,
-            disclosureTruncated    : outside && Boolean(pr.disclosureTruncated), approvingFamilies: [],
-            excludedApprovers      : [],
-            repairAuthorIds        : [],
-            repairAuthorLogins     : [],
-            repairAuthorFamilies   : [],
+            authorLogin              : selfProjection ? selfId.replace(/^@/, '') : opener.login,
+            disclosureTruncated      : outside && Boolean(pr.disclosureTruncated), approvingFamilies: [],
+            excludedApprovers        : [],
+            repairAuthorIds          : [],
+            repairAuthorLogins       : [],
+            repairAuthorFamilies     : [],
             repairEvidenceUnavailable: false,
-            staleApprovers         : [],
-            unclassifiedApprovers  : [], approvalsTruncated: Boolean(pr.approvalsTruncated), crossFamily: null};
+            staleApprovers           : [],
+            unclassifiedApprovers    : [], approvalsTruncated: Boolean(pr.approvalsTruncated), crossFamily: null};
         const refuse = code => freeze({...result, code});
         if (metadata.sourceState !== 'available') return freeze(result);
         if (!opener.databaseId) return refuse('family-actor-unbound');
@@ -281,30 +281,21 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
             !review || !['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state))) {
             return refuse('approval-history-unavailable');
         }
-        const approvalCommitOid = review => {
-            const oid = review?.commit?.oid ?? review?.oid ?? null;
-            return typeof oid === 'string' && oid.trim() ? oid.trim().toLowerCase() : null;
-        };
         const approvals = pr.reviews.filter(review => review?.state === 'APPROVED')
-            .map(review => ({...classifyReviewer(review), commitOid: approvalCommitOid(review)}));
+            .map(review => ({...classifyReviewer(review), commit: review?.commit, oid: review?.oid}));
         if (approvals.length === 0) {
             return result.approvalsTruncated ? refuse('approval-history-unavailable') :
                 freeze({...result, qualified: true, code: null, crossFamily: false});
         }
-        const excludedIds = new Set(result.repairAuthorIds);
-        const headOid = typeof pr.headRefOid === 'string' && pr.headRefOid.trim() ? pr.headRefOid.trim().toLowerCase() : null;
-        const requireCurrentHead = outside && Boolean(headOid) &&
-            (result.repairAuthorIds.length > 0 || approvals.some(review => Boolean(review.commitOid)));
-        const excludedApprovals = approvals.filter(review => review.databaseId && excludedIds.has(review.databaseId));
-        const nonRepairApprovals = approvals.filter(review => !(review.databaseId && excludedIds.has(review.databaseId)));
-        const staleApprovals = requireCurrentHead
-            ? nonRepairApprovals.filter(review => review.commitOid !== headOid)
-            : [];
-        const eligibleApprovals = requireCurrentHead
-            ? nonRepairApprovals.filter(review => review.commitOid === headOid)
-            : nonRepairApprovals;
-        result.excludedApprovers = [...new Set(excludedApprovals.map(review => review.login).filter(Boolean))].sort();
-        result.staleApprovers    = [...new Set(staleApprovals.map(review => review.login).filter(Boolean))].sort();
+        const {eligible: eligibleApprovals, excludedApprovers, staleApprovers} = partitionOutsideApprovals(approvals, {
+            outside        : outside,
+            headRefOid     : pr.headRefOid ?? null,
+            repairAuthorIds: result.repairAuthorIds,
+            getId          : review => review.databaseId,
+            getLogin       : review => review.login
+        });
+        result.excludedApprovers = excludedApprovers;
+        result.staleApprovers    = staleApprovers;
         if (eligibleApprovals.length === 0) {
             return result.approvalsTruncated ? refuse('approval-history-unavailable') :
                 freeze({...result, qualified: true, code: null, crossFamily: false});
@@ -368,7 +359,7 @@ export function createAdmittedIdentityFamilyResolver({source, observedAt = Date.
 
     /** @summary Classifies one `AgentIdentity` id at an instant no later than this observation. */
     const classifyIdentity = (identityId, at = observationTime) => {
-        const time = timestamp(at);
+        const time     = timestamp(at);
         let   resolved = {state: 'unavailable', family: null}, code = metadata.code;
 
         if (metadata.sourceState === 'available') {

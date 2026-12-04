@@ -1,16 +1,11 @@
 /**
  * @module ai/services/graph/outsideCommitRepair
- * @summary Browser-safe, pure outside-PR commit-repair classification and approval-eligibility
- * contract shared by `admittedFamilyResolution`, `agentFamilyResolution`, `PullRequestService`,
- * and Fleet's `openWorkHolder` / `openWorkReducer` / `openWorkWakes`.
+ * @summary Pure outside-PR commit-repair classification and approval-eligibility contract shared by
+ * `admittedFamilyResolution`, `agentFamilyResolution`, `PullRequestService`, and Fleet `openWork*`.
  *
- * Enforces outside-PR maintainer-repair approval eligibility:
- * - A seat that pushes a content repair cannot approve that PR, and its canonical family joins the
- *   PR's author-family union for cross-family coverage.
- * - Base-only merges without semantic conflict choices and verified mechanical hygiene/metadata
- *   add no author family; semantic conflict resolution in a merge commit remains content.
- * - Neither a commit title nor a public marker alone grants benign classification; actual diff
- *   and git topology evidence are required, and missing/truncated/unbound evidence fails closed.
+ * Enforces outside-PR repair eligibility: a seat that pushes a content repair cannot approve that PR and its family joins
+ * the PR's author-family union; base-only merges without semantic choices and verified mechanical
+ * hygiene add no family; missing, truncated, or unbound evidence fails closed.
  */
 
 const
@@ -19,20 +14,14 @@ const
     ASSISTANCE_MARKER    = 'neo-assistance:',
     MEMBER_ASSOCIATIONS  = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']),
     GITHUB_WEB_FLOW_ID   = '19864447',
-    GITHUB_WEB_FLOW_NAME = 'web-flow';
+    GITHUB_WEB_FLOW_NAME = 'web-flow',
+    BASE_RECEIPT_KEYS    = ['kind', 'head', 'previousHead', 'operation'],
+    CONTENT_RECEIPT_KEYS = [...BASE_RECEIPT_KEYS, 'offerCommentId', 'consentCommentId'];
 
-/** @summary Freezes nested plain records/arrays owned by this module without mutating inputs. */
-function freeze(value) {
-    if (value && typeof value === 'object') {
-        Object.values(value).forEach(freeze);
-        Object.freeze(value);
-    }
-    return value;
-}
-
-/** @summary Checks a closed plain record with exact own enumerable keys. */
-const exact = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
+const hasExactKeys = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+const lowerOid = value => typeof value === 'string' && COMMIT_OID_RE.test(value) ? value.toLowerCase() : null;
 
 /**
  * @summary Normalizes a GitHub Actor / CommitUser.user record to `{login, __typename, databaseId}`.
@@ -42,20 +31,26 @@ const exact = (value, keys) => Boolean(value) && typeof value === 'object' && !A
  */
 export function normalizeCommitActor(actor) {
     const
-        type  = typeof actor?.__typename === 'string' ? actor.__typename : null,
-        raw   = actor?.databaseId,
-        id    = typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0
-            ? String(raw)
-            : typeof raw === 'string' && POSITIVE_DECIMAL_RE.test(raw)
-                ? raw
-                : null,
+        type = typeof actor?.__typename === 'string' ? actor.__typename : null,
+        raw  = actor?.databaseId,
+        id   = typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? String(raw)
+            : typeof raw === 'string' && POSITIVE_DECIMAL_RE.test(raw) ? raw : null,
         login = typeof actor?.login === 'string' && actor.login.trim() ? actor.login.trim() : null;
 
-    return Object.freeze({
-        __typename: type,
-        databaseId: type === 'User' ? id : null,
-        login
-    });
+    return Object.freeze({__typename: type, databaseId: type === 'User' ? id : null, login});
+}
+
+/**
+ * @summary Compares two normalized actors under `admitted` (immutable `databaseId`) or `legacy` (login) mode.
+ * @param {Object|null|undefined} a
+ * @param {Object|null|undefined} b
+ * @param {'admitted'|'legacy'} [mode='admitted']
+ * @returns {Boolean}
+ */
+export function sameCommitActor(a, b, mode = 'admitted') {
+    return mode === 'admitted'
+        ? Boolean(a?.databaseId && b?.databaseId && a.databaseId === b.databaseId)
+        : Boolean(a?.login && b?.login && a.login.toLowerCase() === b.login.toLowerCase());
 }
 
 /**
@@ -66,19 +61,18 @@ export function normalizeCommitActor(actor) {
  */
 export function isGitHubWebFlow(actor) {
     if (!actor || typeof actor !== 'object') return false;
-    const normalized = normalizeCommitActor(actor);
-    if (normalized.databaseId !== null) {
-        return normalized.databaseId === GITHUB_WEB_FLOW_ID && normalized.login === GITHUB_WEB_FLOW_NAME;
+    const norm = normalizeCommitActor(actor);
+    if (norm.databaseId !== null) {
+        return norm.databaseId === GITHUB_WEB_FLOW_ID && norm.login === GITHUB_WEB_FLOW_NAME;
     }
-    return normalized.login === GITHUB_WEB_FLOW_NAME && (normalized.__typename === null || normalized.__typename === 'User');
+    return norm.login === GITHUB_WEB_FLOW_NAME && (norm.__typename === null || norm.__typename === 'User');
 }
 
 /**
  * @summary Parses one standalone `<!-- neo-assistance:v1 {...} -->` push receipt outside fenced code
- * blocks and blockquotes, requiring a verified member `User` author. Copied, malformed, or duplicate
- * markers return `null`.
+ * blocks and blockquotes, requiring a verified member author. Copied, malformed, or duplicate markers return `null`.
  * @param {Object|null|undefined} comment `{body, authorAssociation, author}`
- * @returns {Readonly<{kind: 'push', head: String, previousHead: String, operation: String, offerCommentId: Number|null, consentCommentId: Number|null, author: Object}>|null}
+ * @returns {Readonly<Object>|null}
  */
 export function parseAssistancePushRecord(comment) {
     const body = comment?.body;
@@ -96,45 +90,33 @@ export function parseAssistancePushRecord(comment) {
             continue;
         }
         const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-        if (opening) {
-            fence = opening;
-            continue;
-        }
-        if (htmlComment) {
-            if (line.includes('-->')) htmlComment = false;
-            continue;
-        }
+        if (opening) { fence = opening; continue; }
+        if (htmlComment) { if (line.includes('-->')) htmlComment = false; continue; }
         if (/^\s*>/.test(line)) continue;
 
         const match = /^<!-- neo-assistance:v1 (\{.*\}) -->$/.exec(line);
         if (match) {
             try {
-                const parsed = JSON.parse(match[1]);
-                if (parsed?.kind !== 'push') return null;
                 const
-                    hasContentIds = exact(parsed, ['kind', 'head', 'previousHead', 'operation', 'offerCommentId', 'consentCommentId']),
-                    hasBaseFields = exact(parsed, ['kind', 'head', 'previousHead', 'operation']);
+                    parsed        = JSON.parse(match[1]),
+                    hasContentIds = hasExactKeys(parsed, CONTENT_RECEIPT_KEYS),
+                    head          = lowerOid(parsed?.head),
+                    previousHead  = lowerOid(parsed?.previousHead),
+                    operation     = typeof parsed?.operation === 'string' ? parsed.operation.trim() : '';
 
-                if (!hasContentIds && !hasBaseFields) return null;
-                if (typeof parsed.head !== 'string' || !COMMIT_OID_RE.test(parsed.head)) return null;
-                if (typeof parsed.previousHead !== 'string' || !COMMIT_OID_RE.test(parsed.previousHead)) return null;
-                if (typeof parsed.operation !== 'string' || !parsed.operation.trim()) return null;
+                if (parsed?.kind !== 'push' || (!hasContentIds && !hasExactKeys(parsed, BASE_RECEIPT_KEYS))) return null;
+                if (!head || !previousHead || !operation) return null;
+                if (hasContentIds && (!Number.isSafeInteger(parsed.offerCommentId) || parsed.offerCommentId < 1 ||
+                    !Number.isSafeInteger(parsed.consentCommentId) || parsed.consentCommentId < 1)) return null;
 
-                if (hasContentIds) {
-                    if (!Number.isSafeInteger(parsed.offerCommentId) || parsed.offerCommentId < 1 ||
-                        !Number.isSafeInteger(parsed.consentCommentId) || parsed.consentCommentId < 1) {
-                        return null;
-                    }
-                }
-
-                return freeze({
+                return Object.freeze({
                     author,
                     consentCommentId: hasContentIds ? parsed.consentCommentId : null,
-                    head            : parsed.head.toLowerCase(),
+                    head,
                     kind            : 'push',
                     offerCommentId  : hasContentIds ? parsed.offerCommentId : null,
-                    operation       : parsed.operation.trim(),
-                    previousHead    : parsed.previousHead.toLowerCase()
+                    operation,
+                    previousHead
                 });
             } catch {
                 return null;
@@ -152,67 +134,35 @@ export function parseAssistancePushRecord(comment) {
  * @returns {ReadonlyArray<Object>}
  */
 export function collectAssistancePushRecords(comments = []) {
-    if (!Array.isArray(comments)) return Object.freeze([]);
-    return freeze(comments.map(parseAssistancePushRecord).filter(Boolean));
+    return Object.freeze(Array.isArray(comments) ? comments.map(parseAssistancePushRecord).filter(Boolean) : []);
 }
 
 /**
- * @summary Verifies that a unified diff patch performs ONLY mechanical line-ending (`CRLF`↔`LF`)
- * or final EOF newline normalization — zero trailing-whitespace edits, zero semantic token edits,
- * line insertions, or line deletions.
+ * @summary Verifies that a unified diff patch performs ONLY `CRLF`↔`LF` or EOF newline normalization.
  * @param {String} patch
  * @returns {Boolean}
  */
 export function isMechanicalOnlyPatch(patch) {
-    if (typeof patch !== 'string' || !patch.length) return false;
-    if (/^Binary files /m.test(patch)) return false;
+    if (typeof patch !== 'string' || !patch.length || /^Binary files /m.test(patch)) return false;
 
-    const
-        lines      = patch.split('\n'),
-        normalize  = line => line.replace(/\r$/, '');
-
-    let sawHunk = false, sawChange = false, i = 0;
+    const lines   = patch.split('\n');
+    let   sawHunk = false, sawChange = false, i = 0;
 
     while (i < lines.length) {
         const line = lines[i];
+        if (line.startsWith('@@')) { sawHunk = true; i++; continue; }
+        if (!sawHunk || line === '' || line.startsWith(' ') || line.startsWith('---') || line.startsWith('+++')) { i++; continue; }
+        if (line.startsWith('\\ No newline at end of file')) { sawChange = true; i++; continue; }
+        if (!line.startsWith('-') && !line.startsWith('+')) return false;
 
-        if (line.startsWith('@@')) {
-            sawHunk = true;
-            i++;
-            continue;
+        const removed = [], added = [];
+        while (i < lines.length && (lines[i].startsWith('-') || lines[i].startsWith('+') || lines[i].startsWith('\\ No newline at end of file'))) {
+            const cur = lines[i++];
+            if (cur.startsWith('\\')) sawChange = true;
+            else (cur.startsWith('-') ? removed : added).push(cur.slice(1).replace(/\r$/, ''));
         }
-        if (!sawHunk || line.startsWith(' ') || line === '' || line.startsWith('\\ No newline at end of file')) {
-            if (line.startsWith('\\ No newline at end of file')) sawChange = true;
-            i++;
-            continue;
-        }
-        if (line.startsWith('---') || line.startsWith('+++')) {
-            i++;
-            continue;
-        }
-
-        if (line.startsWith('-') || line.startsWith('+')) {
-            const removed = [], added = [];
-            while (i < lines.length && (lines[i].startsWith('-') || lines[i].startsWith('+') || lines[i].startsWith('\\ No newline at end of file'))) {
-                const current = lines[i];
-                if (current.startsWith('\\ No newline at end of file')) {
-                    sawChange = true;
-                } else if (current.startsWith('-')) {
-                    removed.push(current.slice(1));
-                } else if (current.startsWith('+')) {
-                    added.push(current.slice(1));
-                }
-                i++;
-            }
-            if (removed.length !== added.length) return false;
-            for (let j = 0; j < removed.length; j++) {
-                if (normalize(removed[j]) !== normalize(added[j])) return false;
-            }
-            sawChange = true;
-            continue;
-        }
-
-        return false;
+        if (removed.length !== added.length || removed.some((text, idx) => text !== added[idx])) return false;
+        sawChange = true;
     }
 
     return sawHunk && sawChange;
@@ -229,95 +179,66 @@ export function isMechanicalOnlyPatch(patch) {
  * @returns {Readonly<{classification: 'base-only-merge'|'mechanical'|'content'|'unavailable', code: String|null}>}
  */
 export function classifyRepairCommit(commit, {assistanceReceipts = [], nonOpenerActors = null, actorsEqual = null} = {}) {
-    const oid = typeof commit?.oid === 'string' && COMMIT_OID_RE.test(commit.oid) ? commit.oid.toLowerCase() : null;
-    if (!oid) return freeze({classification: 'unavailable', code: 'repair-commit-oid-invalid'});
+    const
+        out = (classification, code = null) => Object.freeze({classification, code}),
+        oid = lowerOid(commit?.oid);
+
+    if (!oid) return out('unavailable', 'repair-commit-oid-invalid');
 
     const matchingReceipts = Array.isArray(assistanceReceipts)
-        ? assistanceReceipts.filter(receipt => receipt?.kind === 'push' && receipt?.head?.toLowerCase() === oid)
+        ? assistanceReceipts.filter(r => r?.kind === 'push' && r?.head?.toLowerCase() === oid)
         : [];
 
-    // An explicit public `content-repair` push receipt always marks content regardless of diff size.
-    if (matchingReceipts.some(receipt => receipt.operation === 'content-repair')) {
-        return freeze({classification: 'content', code: null});
-    }
+    if (matchingReceipts.some(r => r.operation === 'content-repair')) return out('content');
 
     const diffEvidence = commit?.diffEvidence;
     if (!diffEvidence || typeof diffEvidence !== 'object' || diffEvidence.complete !== true) {
-        return freeze({
-            classification: 'unavailable',
-            code          : typeof diffEvidence?.code === 'string' && diffEvidence.code ? diffEvidence.code : 'repair-diff-unavailable'
-        });
+        return out('unavailable', typeof diffEvidence?.code === 'string' && diffEvidence.code ? diffEvidence.code : 'repair-diff-unavailable');
     }
 
     const
         parentCount = commit?.parents?.totalCount,
         parentOids  = Array.isArray(commit?.parents?.oids) ? commit.parents.oids : [];
 
-    // 1. Verified contribution-preserving base-only merge: exact 2-parent merge where parent[1] is
-    // verified on base AND either exact clean 3-way tree match OR every file changed against
-    // parent[0] matches parent[1] verbatim with zero overlap against contributor branch changes
-    // since merge-base and exact equality to base's delta (excluding -X theirs / -s ours choices).
+    // 1. Contribution-preserving base-only merge: exact 2-parent merge on verified base with no conflict choices.
     if (parentCount === 2 && parentOids.length === 2) {
         const merge = diffEvidence.merge;
-        if (!merge || typeof merge !== 'object') {
-            return freeze({classification: 'unavailable', code: 'repair-merge-diff-unavailable'});
-        }
+        if (!merge || typeof merge !== 'object') return out('unavailable', 'repair-merge-diff-unavailable');
         if (merge.filesComplete !== true && merge.cleanThreeWayTreeMatch !== true) {
-            return freeze({classification: 'unavailable', code: merge.code ?? 'repair-merge-diff-truncated'});
+            return out('unavailable', merge.code ?? 'repair-merge-diff-truncated');
         }
-        if (merge.baseParentVerified === true &&
-            (merge.cleanThreeWayTreeMatch === true ||
-                (merge.everyChangedFileMatchesBaseParent === true &&
-                    merge.disjointFromBranchChanges === true &&
-                    merge.matchesBaseDeltaExactly === true))) {
-            return freeze({classification: 'base-only-merge', code: null});
-        }
-        // Merge commit with semantic conflict resolution, parent selection over contributor/base changes,
-        // extra edits, or non-base parent remains content.
-        return freeze({classification: 'content', code: null});
+        const cleanBaseMerge = merge.baseParentVerified === true && (
+            merge.cleanThreeWayTreeMatch === true ||
+            (merge.everyChangedFileMatchesBaseParent === true && merge.disjointFromBranchChanges === true && merge.matchesBaseDeltaExactly === true)
+        );
+        return out(cleanBaseMerge ? 'base-only-merge' : 'content');
     }
 
-    // 2. Verified mechanical hygiene / metadata: requires BOTH verified mechanical-only diff AND
-    // an operation-bound public mechanical push receipt matching this commit's head, exact parent
-    // previousHead, and pushing actor (marker alone never overrides semantic changes).
+    // 2. Verified mechanical hygiene: requires BOTH mechanical-only diff AND operation/parent/actor-bound receipt.
     const
-        sameActorFn = typeof actorsEqual === 'function'
-            ? actorsEqual
-            : (a, b) => Boolean(
-                (a?.databaseId && b?.databaseId && a.databaseId === b.databaseId) ||
-                (a?.login && b?.login && a.login.toLowerCase() === b.login.toLowerCase())
-            ),
+        sameFn        = typeof actorsEqual === 'function' ? actorsEqual
+            : (a, b) => sameCommitActor(a, b, 'admitted') || sameCommitActor(a, b, 'legacy'),
         fallbackActor = commit?.committer && !isGitHubWebFlow(commit.committer) ? commit.committer : commit?.author,
-        pushingActors = Array.isArray(nonOpenerActors) && nonOpenerActors.length > 0
-            ? nonOpenerActors
-            : [fallbackActor].map(normalizeCommitActor).filter(actor => actor.databaseId || actor.login),
-        parentHead = parentCount === 1 && parentOids.length === 1 && typeof parentOids[0] === 'string'
-            ? parentOids[0].toLowerCase()
-            : null,
-        hasBoundMechanicalReceipt = Boolean(parentHead && pushingActors.length > 0) &&
-            matchingReceipts.some(receipt => {
-                const receiptAuthor = normalizeCommitActor(receipt.author);
-                return receipt.operation === 'mechanical' &&
-                    receipt.previousHead?.toLowerCase() === parentHead &&
-                    pushingActors.every(actor => sameActorFn(receiptAuthor, actor));
-            });
+        pushingActors = Array.isArray(nonOpenerActors) && nonOpenerActors.length > 0 ? nonOpenerActors
+            : [fallbackActor].map(normalizeCommitActor).filter(a => a.databaseId || a.login),
+        parentHead    = parentCount === 1 && parentOids.length === 1 ? lowerOid(parentOids[0]) : null,
+        boundReceipt  = Boolean(parentHead && pushingActors.length > 0) && matchingReceipts.some(r => {
+            const receiptAuthor = normalizeCommitActor(r.author);
+            return r.operation === 'mechanical' && r.previousHead?.toLowerCase() === parentHead &&
+                pushingActors.every(actor => sameFn(receiptAuthor, actor));
+        });
 
-    if (hasBoundMechanicalReceipt) {
+    if (boundReceipt) {
         if (diffEvidence.filesComplete !== true || !Array.isArray(diffEvidence.files)) {
-            return freeze({classification: 'unavailable', code: 'repair-diff-truncated'});
+            return out('unavailable', 'repair-diff-truncated');
         }
         const allMechanical = diffEvidence.files.length === 0 || diffEvidence.files.every(file =>
-            file &&
-            file.status === 'modified' &&
-            file.patchTruncated !== true &&
-            isMechanicalOnlyPatch(file.patch)
+            file?.status === 'modified' && file.patchTruncated !== true && isMechanicalOnlyPatch(file.patch)
         );
-        if (allMechanical) {
-            return freeze({classification: 'mechanical', code: null});
-        }
+        if (allMechanical) return out('mechanical');
     }
 
-    return freeze({classification: 'content', code: null});
+    return out('content');
 }
 
 /**
@@ -325,16 +246,7 @@ export function classifyRepairCommit(commit, {assistanceReceipts = [], nonOpener
  * authors and their canonical families. Fails closed on missing/truncated commit history, head
  * mismatch, missing commit identities, unreadable diffs, or unclassified repair-author families.
  * @param {Object} options
- * @param {Object} options.opener Normalized PR opener `{login, __typename, databaseId}`.
- * @param {String|null} [options.headRefOid=null] Expected current head commit OID.
- * @param {Array<Object>|null} options.commits Complete ordered commit records.
- * @param {Boolean} options.commitsComplete Whether the commit list read reached the end without truncation.
- * @param {Number|null} [options.commitsTotalCount=null] Reported GitHub `commits.totalCount` when available.
- * @param {Array<Object>} [options.assistanceReceipts=[]] Verified `neo-assistance:v1` push receipts.
- * @param {'admitted'|'legacy'} [options.mode='admitted'] Identity comparison mode.
- * @param {Function} options.resolveActorIdentity `(actor, commit) => {classified, family, id, login, seat?, code?}`.
- * @param {Function} [options.sameActor] Optional custom actor equality comparator.
- * @returns {Readonly<{state: 'complete'|'unavailable', code: String|null, repairAuthorIds: String[], repairAuthorLogins: String[], repairSeats: String[], repairAuthorFamilies: String[], commitCount: Number, contentRepairCommitOids: String[]}>}
+ * @returns {Readonly<Object>}
  */
 export function evaluateOutsideRepairCommits({
     opener,
@@ -347,97 +259,66 @@ export function evaluateOutsideRepairCommits({
     resolveActorIdentity,
     sameActor = null
 } = {}) {
-    const empty = (state, code = null) => freeze({
+    const empty = (state, code = null) => Object.freeze({
         code,
         commitCount            : Array.isArray(commits) ? commits.length : 0,
-        contentRepairCommitOids: [],
-        repairAuthorFamilies   : [],
-        repairAuthorIds        : [],
-        repairAuthorLogins     : [],
-        repairSeats            : [],
+        contentRepairCommitOids: Object.freeze([]),
+        repairAuthorFamilies   : Object.freeze([]),
+        repairAuthorIds        : Object.freeze([]),
+        repairAuthorLogins     : Object.freeze([]),
+        repairSeats            : Object.freeze([]),
         state
     });
 
     if (!Array.isArray(commits) || commitsComplete !== true || commits.length === 0) {
         return empty('unavailable', 'repair-commit-history-unavailable');
     }
-    if (commitsTotalCount !== null && commitsTotalCount !== undefined) {
-        if (!Number.isSafeInteger(commitsTotalCount) || commitsTotalCount !== commits.length) {
-            return empty('unavailable', 'repair-commit-history-truncated');
-        }
+    if (commitsTotalCount !== null && commitsTotalCount !== undefined &&
+        (!Number.isSafeInteger(commitsTotalCount) || commitsTotalCount !== commits.length)) {
+        return empty('unavailable', 'repair-commit-history-truncated');
     }
-
-    const normalizedOpener = normalizeCommitActor(opener);
-    if (mode === 'admitted' ? !normalizedOpener.databaseId : !normalizedOpener.login) {
-        return empty('unavailable', 'repair-opener-identity-unavailable');
-    }
-
-    if (typeof headRefOid === 'string' && headRefOid.length > 0) {
-        const lastOid = commits.at(-1)?.oid;
-        if (typeof lastOid !== 'string' || lastOid.toLowerCase() !== headRefOid.toLowerCase()) {
-            return empty('unavailable', 'repair-commit-head-mismatch');
-        }
-    }
-
-    const actorsEqual = typeof sameActor === 'function'
-        ? sameActor
-        : (a, b) => mode === 'admitted'
-            ? Boolean(a?.databaseId && b?.databaseId && a.databaseId === b.databaseId)
-            : Boolean(a?.login && b?.login && a.login.toLowerCase() === b.login.toLowerCase());
 
     const
-        repairIds        = new Set(),
-        repairLogins     = new Set(),
-        repairSeats      = new Set(),
-        repairFamilies   = new Set(),
-        contentOids      = [];
+        hasId      = actor => mode === 'admitted' ? Boolean(actor?.databaseId) : Boolean(actor?.login),
+        normOpener = normalizeCommitActor(opener);
+
+    if (!hasId(normOpener)) return empty('unavailable', 'repair-opener-identity-unavailable');
+    if (typeof headRefOid === 'string' && headRefOid.length > 0 &&
+        commits.at(-1)?.oid?.toLowerCase() !== headRefOid.toLowerCase()) {
+        return empty('unavailable', 'repair-commit-head-mismatch');
+    }
+
+    const
+        actorsEqual = typeof sameActor === 'function' ? sameActor : (a, b) => sameCommitActor(a, b, mode),
+        repairIds   = new Set(), repairLogins = new Set(), repairSeats = new Set(), repairFamilies = new Set(),
+        contentOids = [];
 
     for (const commit of commits) {
-        const oid = typeof commit?.oid === 'string' && COMMIT_OID_RE.test(commit.oid) ? commit.oid.toLowerCase() : null;
+        const oid = lowerOid(commit?.oid);
         if (!oid) return empty('unavailable', 'repair-commit-oid-invalid');
 
         const
             author    = normalizeCommitActor(commit?.author),
             committer = commit?.committer ? normalizeCommitActor(commit.committer) : null;
 
-        if (mode === 'admitted' ? !author.databaseId : !author.login) {
-            return empty('unavailable', 'repair-commit-identity-unavailable');
-        }
-        if (!committer) {
-            return empty('unavailable', 'repair-commit-identity-unavailable');
-        }
+        if (!hasId(author) || !committer) return empty('unavailable', 'repair-commit-identity-unavailable');
 
         const candidates = [author];
         if (!isGitHubWebFlow(committer)) {
-            if (mode === 'admitted' ? !committer.databaseId : !committer.login) {
-                return empty('unavailable', 'repair-commit-identity-unavailable');
-            }
-            if (!actorsEqual(committer, author)) {
-                candidates.push(committer);
-            }
+            if (!hasId(committer)) return empty('unavailable', 'repair-commit-identity-unavailable');
+            if (!actorsEqual(committer, author)) candidates.push(committer);
         }
 
-        const nonOpener = candidates.filter(actor => !actorsEqual(actor, normalizedOpener));
+        const nonOpener = candidates.filter(actor => !actorsEqual(actor, normOpener));
         if (nonOpener.length === 0) continue;
 
-        const classified = classifyRepairCommit(commit, {
-            actorsEqual,
-            assistanceReceipts,
-            nonOpenerActors: nonOpener
-        });
-        if (classified.classification === 'unavailable') {
-            return empty('unavailable', classified.code);
-        }
-        if (classified.classification === 'base-only-merge' || classified.classification === 'mechanical') {
-            continue;
-        }
+        const classified = classifyRepairCommit(commit, {actorsEqual, assistanceReceipts, nonOpenerActors: nonOpener});
+        if (classified.classification === 'unavailable') return empty('unavailable', classified.code);
+        if (classified.classification !== 'content') continue;
 
         contentOids.push(oid);
         for (const actor of nonOpener) {
-            if (typeof resolveActorIdentity !== 'function') {
-                return empty('unavailable', 'repair-author-family-unclassified');
-            }
-            const resolved = resolveActorIdentity(actor, commit);
+            const resolved = typeof resolveActorIdentity === 'function' ? resolveActorIdentity(actor, commit) : null;
             if (!resolved || resolved.classified !== true || typeof resolved.family !== 'string' || !resolved.family) {
                 return empty('unavailable', resolved?.code ?? 'repair-author-family-unclassified');
             }
@@ -448,30 +329,69 @@ export function evaluateOutsideRepairCommits({
         }
     }
 
-    return freeze({
+    return Object.freeze({
         code                   : null,
         commitCount            : commits.length,
-        contentRepairCommitOids: contentOids,
-        repairAuthorFamilies   : [...repairFamilies].sort(),
-        repairAuthorIds        : [...repairIds].sort(),
-        repairAuthorLogins     : [...repairLogins].sort(),
-        repairSeats            : [...repairSeats].sort(),
+        contentRepairCommitOids: Object.freeze(contentOids),
+        repairAuthorFamilies   : Object.freeze([...repairFamilies].sort()),
+        repairAuthorIds        : Object.freeze([...repairIds].sort()),
+        repairAuthorLogins     : Object.freeze([...repairLogins].sort()),
+        repairSeats            : Object.freeze([...repairSeats].sort()),
         state                  : 'complete'
     });
 }
 
 /**
+ * @summary Partitions `APPROVED` reviews into excluded (content-repairing seat), stale (off-head on
+ * an outside PR requiring current-head coverage), and eligible approvals. Shared by both admitted
+ * and legacy verdict resolvers.
+ * @param {Array<Object>} approvals
+ * @param {Object} options
+ * @returns {{eligible: Object[], excludedApprovers: String[], staleApprovers: String[], requireCurrentHead: Boolean}}
+ */
+export function partitionOutsideApprovals(approvals, {
+    outside = false,
+    headRefOid = null,
+    repairAuthorIds = [],
+    getId,
+    getLogin,
+    getCommitOid = review => {
+        const oid = review?.commit?.oid ?? review?.oid ?? null;
+        return typeof oid === 'string' && oid.trim() ? oid.trim().toLowerCase() : null;
+    }
+} = {}) {
+    const
+        headOid            = typeof headRefOid === 'string' && headRefOid.trim() ? headRefOid.trim().toLowerCase() : null,
+        requireCurrentHead = outside && Boolean(headOid) &&
+            (repairAuthorIds.length > 0 || approvals.some(review => Boolean(getCommitOid(review)))),
+        excludedSet        = new Set(repairAuthorIds),
+        excluded           = [], stale = [], eligible = [];
+
+    for (const review of approvals) {
+        const id = getId(review);
+        if (id && excludedSet.has(id)) {
+            excluded.push(getLogin(review));
+        } else if (requireCurrentHead && getCommitOid(review) !== headOid) {
+            stale.push(getLogin(review));
+        } else {
+            eligible.push(review);
+        }
+    }
+
+    return {
+        eligible,
+        excludedApprovers: [...new Set(excluded.filter(Boolean))].sort(),
+        requireCurrentHead,
+        staleApprovers   : [...new Set(stale.filter(Boolean))].sort()
+    };
+}
+
+/**
  * @summary Shared browser-safe outside-PR approval eligibility predicate used by Fleet's
- * `openWorkHolder` and `openWorkWakes`, applying the exact same author-family union, repairing-seat
+ * `openWorkHolder` and `openWorkWakes`, applying the same author-family union, repairing-seat
  * exclusion, and fail-closed evidence rule as `admittedFamilyResolution#resolveVerdict`.
  * @param {Object} options
- * @param {Boolean} options.eligible Whether the row is an eligible outside PR.
- * @param {String|null} options.head Current PR head SHA.
- * @param {String[]} [options.disclosedFamilies=[]] Disclosed model families from PR body + commits.
- * @param {Object|null} [options.outsideRepair=null] Producer-projected repair-author summary for `head`.
- * @param {Object<String, String>|null} [options.seatFamilies=null] Seat-to-family map from plane reads.
- * @param {Array<Object>} [options.opinions=[]] Standing review opinions (`{reviewer, reviewerId?, state, onHead}`).
- * @returns {Readonly<{authorFamilies: String[], repairSeats: String[], repairAuthorIds: String[], evidenceComplete: Boolean, evidenceCode: String|null, named: Boolean, counts: Function, approved: Boolean}>}
+ * @returns {Readonly<Object>}
  */
 export function resolveOutsideApprovalEligibility({
     eligible = false,
@@ -481,101 +401,82 @@ export function resolveOutsideApprovalEligibility({
     seatFamilies = null,
     opinions = []
 } = {}) {
-    const safeOpinions = Array.isArray(opinions) ? opinions : [];
+    const
+        safeOpinions = Array.isArray(opinions) ? opinions : [],
+        makeResult   = ({approved, authorFamilies = [], counts, evidenceCode = null, evidenceComplete = true, named = false, repairAuthorIds = [], repairEvidenceMissing = false, repairSeats = []}) =>
+            Object.freeze({
+                approved,
+                authorFamilies : Object.freeze(authorFamilies),
+                counts,
+                evidenceCode,
+                evidenceComplete,
+                named,
+                repairAuthorIds: Object.freeze(repairAuthorIds),
+                repairEvidenceMissing,
+                repairSeats    : Object.freeze(repairSeats)
+            });
 
     if (!eligible) {
-        const counts = () => true;
-        return Object.freeze({
-            approved             : safeOpinions.some(opinion => opinion?.onHead && opinion.state === 'APPROVED'),
-            authorFamilies       : Object.freeze([]),
-            counts,
-            evidenceCode         : null,
-            evidenceComplete     : true,
-            named                : false,
-            repairAuthorIds      : Object.freeze([]),
-            repairEvidenceMissing: false,
-            repairSeats          : Object.freeze([])
+        return makeResult({
+            approved: safeOpinions.some(o => o?.onHead && o.state === 'APPROVED'),
+            counts  : () => true
         });
     }
 
     const
-        validDisclosed = Array.isArray(disclosedFamilies) && disclosedFamilies.every(family => typeof family === 'string' && family.length > 0),
+        validDisclosed = Array.isArray(disclosedFamilies) && disclosedFamilies.every(f => typeof f === 'string' && f.length > 0),
         repairValid    = Boolean(
-            outsideRepair &&
-            typeof outsideRepair === 'object' &&
-            !Array.isArray(outsideRepair) &&
-            outsideRepair.state === 'complete' &&
-            typeof head === 'string' && head.length > 0 &&
-            outsideRepair.head === head &&
-            Array.isArray(outsideRepair.repairSeats) &&
-            Array.isArray(outsideRepair.repairAuthorIds) &&
-            Array.isArray(outsideRepair.repairAuthorFamilies)
+            outsideRepair && typeof outsideRepair === 'object' && !Array.isArray(outsideRepair) &&
+            outsideRepair.state === 'complete' && typeof head === 'string' && head.length > 0 &&
+            outsideRepair.head === head && Array.isArray(outsideRepair.repairAuthorFamilies) &&
+            Array.isArray(outsideRepair.repairSeats) && Array.isArray(outsideRepair.repairAuthorIds)
         );
 
     if (!validDisclosed || !repairValid) {
-        const
-            code   = !validDisclosed ? 'author-disclosure-unavailable' : (outsideRepair?.code ?? 'repair-evidence-unavailable'),
-            counts = () => false;
-
-        return Object.freeze({
-            approved             : false,
-            authorFamilies       : Object.freeze([]),
-            counts,
-            evidenceCode         : code,
-            evidenceComplete     : false,
-            named                : false,
-            repairAuthorIds      : Object.freeze([]),
-            repairEvidenceMissing: true,
-            repairSeats          : Object.freeze([])
-        });
+        const evidenceCode = !validDisclosed ? 'author-disclosure-unavailable'
+            : outsideRepair && typeof outsideRepair.code === 'string' && outsideRepair.code ? outsideRepair.code
+                : outsideRepair?.head && head && outsideRepair.head !== head ? 'repair-commit-head-mismatch'
+                    : 'repair-commit-history-unavailable';
+        return makeResult({approved: false, counts: () => false, evidenceCode, evidenceComplete: false, repairEvidenceMissing: true});
     }
 
     const
-        repairSeats     = [...new Set(outsideRepair.repairSeats.filter(seat => typeof seat === 'string' && seat.length > 0))].sort(),
-        repairAuthorIds = [...new Set(outsideRepair.repairAuthorIds.filter(id => typeof id === 'string' && id.length > 0))].sort(),
-        families        = new Set([...disclosedFamilies, ...outsideRepair.repairAuthorFamilies.filter(f => typeof f === 'string' && f.length > 0)]);
+        clean           = list => [...new Set(list.filter(item => typeof item === 'string' && item.length > 0))].sort(),
+        repairSeats     = clean(outsideRepair.repairSeats),
+        repairAuthorIds = clean(outsideRepair.repairAuthorIds),
+        families        = new Set([...disclosedFamilies, ...clean(outsideRepair.repairAuthorFamilies)]);
 
-    // When producer emitted canonical repair seats without pre-resolved families, resolve each through seatFamilies
-    // and fail closed if any content-repairing seat's family cannot be resolved.
     let missingRepairFamily = false;
     if (repairSeats.length > 0 && outsideRepair.repairAuthorFamilies.length === 0) {
         for (const seat of repairSeats) {
             const family = seatFamilies?.[seat];
-            if (typeof family === 'string' && family.length > 0) {
-                families.add(family);
-            } else {
-                missingRepairFamily = true;
-            }
+            if (typeof family === 'string' && family.length > 0) families.add(family);
+            else missingRepairFamily = true;
         }
     }
 
     const
         authorFamilies   = [...families].sort(),
-        named            = authorFamilies.length > 0 || repairSeats.length > 0 || repairAuthorIds.length > 0,
         evidenceComplete = !missingRepairFamily,
         counts           = opinion => {
             if (!evidenceComplete) return false;
             const
                 reviewer   = typeof opinion === 'string' ? opinion : opinion?.reviewer,
                 reviewerId = typeof opinion === 'object' && opinion ? opinion.reviewerId : null;
-
-            if (reviewer && repairSeats.includes(reviewer)) return false;
-            if (reviewerId && repairAuthorIds.includes(String(reviewerId))) return false;
+            if ((reviewer && repairSeats.includes(reviewer)) || (reviewerId && repairAuthorIds.includes(String(reviewerId)))) return false;
             if (authorFamilies.length === 0) return true;
             const approverFamily = reviewer && typeof seatFamilies?.[reviewer] === 'string' ? seatFamilies[reviewer] : null;
             return Boolean(approverFamily && !authorFamilies.includes(approverFamily));
-        },
-        approved = safeOpinions.some(opinion => opinion?.onHead && opinion.state === 'APPROVED' && counts(opinion));
+        };
 
-    return Object.freeze({
-        approved,
-        authorFamilies       : Object.freeze(authorFamilies),
+    return makeResult({
+        approved    : safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && counts(o)),
+        authorFamilies,
         counts,
-        evidenceCode         : evidenceComplete ? null : 'repair-author-family-unclassified',
+        evidenceCode: evidenceComplete ? null : 'repair-author-family-unclassified',
         evidenceComplete,
-        named,
-        repairAuthorIds      : Object.freeze(repairAuthorIds),
-        repairEvidenceMissing: false,
-        repairSeats          : Object.freeze(repairSeats)
+        named       : authorFamilies.length > 0 || repairSeats.length > 0 || repairAuthorIds.length > 0,
+        repairAuthorIds,
+        repairSeats
     });
 }
