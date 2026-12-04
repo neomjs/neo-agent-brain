@@ -35,15 +35,12 @@ import {writeFileAtomicSync}                     from '../../services/shared/ato
 import memoryCoreConfig                          from '../../mcp/server/memory-core/config.mjs';
 import {assertConfigFresh}                       from '../../scripts/setup/initServerConfigs.mjs';
 import {buildWakeDigest, getHighestWakePriority} from './wakeDigestBuilder.mjs';
-import {withOutboxLock}                          from './outboxLock.mjs';
 import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK}       from '../shared/daemonExit.mjs';
 import nodeCrypto                                from 'node:crypto';
 
 import fs                             from 'fs-extra';
-import os                             from 'os';
 import path                           from 'path';
 import {fileURLToPath}                from 'url';
-import { spawn, execSync, spawnSync } from 'child_process';
 import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -60,15 +57,9 @@ import {
     getActiveHarnessPresence,
     isHarnessPresenceFresh
 } from './queries.mjs';
-import {
-    applyHarnessMetadataDefaults
-} from '../../scripts/lifecycle/harnessRouting.mjs';
 import {normalizeAgentIdentityNodeId}                    from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {participationByIdentity, readAgentIdentityNodes} from '../../graph/agentIdentityParticipation.mjs';
-import {
-    getDefaultInstanceTarget,
-    resolveGuiInstancePid
-} from './instanceResolver.mjs';
+import {readProcessCommand}                              from './instanceResolver.mjs';
 import {
     HEARTBEAT_PULSE_ENTITY_TYPE,
     match,
@@ -85,7 +76,7 @@ import {
     isHeavyDeltaPoll,
     shouldDeferFlush
 } from './flushDeferPolicy.mjs';
-import {openCodePromptRefusal, processAutomationIdLines} from './localWakeAdapters.mjs';
+import {dispatchLocalWake} from './localWakeAdapters.mjs';
 import {
     claimUnwokenMessages,
     clampWatermark,
@@ -106,11 +97,6 @@ let DELIVERY_FAILURE_STATE_FILE;
 let   terminalDeliveryFailures           = {};
 let   terminalDeliveryFailuresNeedRepair = false;
 const LOG_RETENTION_DAYS                 = 30;
-const CODEX_APP_SERVER_ADAPTER           = 'codex-app-server';
-const OPENCODE_SERVER_ADAPTER            = 'opencode-server';
-const OPENCODE_REBIND_SETTLE_MS          = 50;
-const KIMI_SERVER_ADAPTER                = 'kimi-server';
-const KIMI_PULL_BRIDGE_ADAPTER           = 'kimi-pull-bridge';
 const CODEX_TURN_START_PROOF_TIMEOUT_MS  = Number(process.env.WAKE_CODEX_TURN_START_PROOF_TIMEOUT_MS) || 45000;
 const CODEX_TURN_START_PROOF_POLL_MS     = Number(process.env.WAKE_CODEX_TURN_START_PROOF_POLL_MS) || 1000;
 const CODEX_WAKE_SUBMIT_NONCE_PREFIX     = 'NEO_WAKE_SUBMIT_NONCE:';
@@ -432,17 +418,16 @@ async function enforceSingleton() {
                 }
 
                 if (isAlive) {
-                    try {
-                        // Use ps -p to verify the PID hasn't been recycled by a non-daemon process
-                        const cmd = execSync(`ps -p ${oldPid} -o command=`).toString().trim();
+                    const cmd = await readProcessCommand(oldPid);
+                    if (cmd !== null) {
                         if (cmd.includes('daemons/wake/daemon.mjs')) {
                             writeLog('INFO', `[Wake Daemon] Found existing instance (PID: ${oldPid}). Sending SIGTERM...`);
                             process.kill(oldPid, 'SIGTERM');
                         } else {
                             writeLog('INFO', `[Wake Daemon] Stale PID file found. PID ${oldPid} used by a different process. Proceeding.`);
-                            isAlive = false; // We won't wait for it to exit
+                            isAlive = false;
                         }
-                    } catch (psErr) {
+                    } else {
                         writeLog('INFO', `[Wake Daemon] Could not verify process name. Sending SIGTERM to PID ${oldPid} to be safe...`);
                         process.kill(oldPid, 'SIGTERM');
                     }
@@ -1092,677 +1077,6 @@ async function flushSubscription(subId) {
 }
 
 /**
- * Promisified spawn wrapper for injection-safe execution
- */
-function spawnAsync(command, args) {
-    return new Promise((resolve, reject) => {
-        const child      = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-        let   stderrData = '';
-        child.stderr.on('data', (data) => {
-            stderrData += data.toString();
-        });
-        child.on('close', code => {
-            if (code === 0) resolve();
-            else {
-                const errorMsg = stderrData.trim() ? `${command} exited with code ${code}. Stderr: ${stderrData.trim()}` : `${command} exited with code ${code}`;
-                reject(new Error(errorMsg));
-            }
-        });
-        child.on('error', reject);
-    });
-}
-
-/**
- * @summary Dispatches a Codex wake digest through the native Codex app-server control plane.
- *
- * This is the explicit wake-daemon route for subscriptions configured as
- * `codex-app-server`. It intentionally does not fall back to `osascript`; a route
- * explicitly configured as `codex-app-server` must fail visibly instead of
- * recreating the GUI-focus delivery path.
- *
- * `send-message-v2` command success proves app-server acceptance/injection only.
- * The Codex prompt-submission / turn-start boundary remains a wake-prompt landing
- * matrix requirement and needs live app evidence until a submit-capable app-server
- * command is available.
- *
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {String} digest Wake digest body.
- * @param {String} [evidenceLabel=''] Formatted wake scenario / route evidence for validation logs.
- * @returns {Promise<void>}
- */
-async function deliverViaCodexAppServer(subscription, digest, evidenceLabel = '') {
-    const meta    = subscription.properties?.harnessTargetMetadata || {};
-    const appName = meta.appName;
-
-    if (appName !== 'Codex') {
-        throw new Error(`codex-app-server requires harnessTargetMetadata.appName='Codex' (received '${appName || ''}')`);
-    }
-
-    await spawnAsync(AiConfig.fleet.harnessBinaries.codex, ['debug', 'app-server', 'send-message-v2', digest]);
-    writeLog('INFO', `[Wake Daemon] Dispatched ${subscription.id} via codex-app-server send-message-v2${evidenceLabel}`);
-}
-
-/**
- * @summary Dispatches a wake digest into a live OpenCode session through the seat's embedded
- * HTTP server (`POST /session/:id/prompt_async` — async, non-interactive, 204 fire-and-forget).
- *
- * Explicit route for subscriptions configured as `opencode-server`. It intentionally does not
- * fall back to `osascript`/tmux; a route explicitly configured as `opencode-server` must fail
- * visibly instead of recreating the GUI-focus delivery path (codex-app-server parity).
- *
- * **First-boot envelope contract** (what an OpenCode seat's self-registration must provide):
- * the seat side writes a JSON envelope, refreshed per session, carrying
- * `{hostname, port, sessionId, projectId, directory, username, password, updatedAt}` — the embedded
- * server's coordinates (a random localhost port per boot), the live `sessionId`, and the
- * basic-auth credentials the seat was spawned with (`OPENCODE_SERVER_USERNAME` /
- * `OPENCODE_SERVER_PASSWORD`). Default location `~/.local/share/opencode/wake-envelope.json`
- * (mode 0600), overridable via `harnessTargetMetadata.envelopePath`. The daemon re-reads the
- * envelope on every delivery, so port/session rotation needs no graph write.
- * A connection refusal authorizes at most one re-read within the same adapter invocation, and only
- * when `sessionId + projectId + directory` remain byte-identical; changed authority fails closed.
- *
- * **Two producers, one contract** — the envelope shape above is the canonical node:
- * 1. the boot hook emitted by the seat-config generator
- *    (`ai/services/fleet/generateOpenCodeSeatConfig.mjs`) — run by the seat's supervisor once
- *    the bound port is known; the reliable writer on OpenCode desktop, whose plugin loader
- *    can silently fail its dependency install. Anti-retarget is structural: only the
- *    supervisor, never a child session, runs the hook.
- * 2. `ai/services/fleet/opencodeWakeEnvelopePlugin.mjs` — the event-driven writer for
- *    TUI/CLI sessions where it loads (its child-session retarget guard stays authoritative
- *    there). Both producers write the IDENTICAL shape for the same session, so
- *    last-writer-wins is a no-op; a third producer must update this contract, never drift it.
- *    The shape is declared once as `OPENCODE_SEAT_ENVELOPE_FIELDS` (`localWakeAdapters.mjs`), and
- *    `opencodeSeatEnvelopeParity.spec.mjs` runs both producers' real output through the reader.
- *
- * Probe evidence (2026-07-18, seat `@neo-kimi-phoebe`, OpenCode desktop 1.18.3): embedded
- * server on a random localhost port, basic auth accepted from the seat's spawn env, and a
- * live `prompt_async` injection into the seat's own running session (HTTP 204, wake text
- * landed as a session message).
- *
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {String} digest Wake digest body.
- * @param {String} [evidenceLabel=''] Formatted wake scenario / route evidence for validation logs.
- * @param {AbortSignal|null} [abortSignal=null] Shared attempt-bound signal from the delivery owner.
- * @returns {Promise<void>}
- */
-async function deliverViaOpencodeServer(subscription, digest, evidenceLabel = '', abortSignal = null) {
-    const
-        meta         = subscription.properties?.harnessTargetMetadata || {},
-        envelopePath = meta.envelopePath || path.join(os.homedir(), '.local', 'share', 'opencode', 'wake-envelope.json'),
-        first        = await readOpenCodeWakeEnvelope(envelopePath);
-
-    try {
-        await postOpenCodeDigest(first, digest, abortSignal);
-    } catch (error) {
-        if (!isConnectionRefused(error) || abortSignal?.aborted) throw error;
-
-        // A refusal proves only that the old coordinates are dead. Give the authoritative atomic
-        // writer one bounded settle beat, then re-read exactly once. Session/project/directory are
-        // immutable authority; only loopback coordinates + credentials may rotate.
-        writeLog('WARN', `[Wake Daemon] OpenCode route for ${subscription.id} refused its stored coordinates; re-reading the authoritative envelope once.`);
-        await wait(OPENCODE_REBIND_SETTLE_MS);
-
-        const rebound = await readOpenCodeWakeEnvelope(envelopePath);
-
-        if (rebound.sessionId !== first.sessionId ||
-            rebound.projectId !== first.projectId ||
-            rebound.directory !== first.directory
-        ) {
-            throw new Error('opencode-server authority tuple changed during coordinate rebind; refusing session retarget');
-        }
-
-        if (rebound.hostname === first.hostname &&
-            rebound.port === first.port &&
-            rebound.username === first.username &&
-            rebound.password === first.password
-        ) {
-            const unchanged = new Error('opencode-server coordinates did not change after connection refusal');
-            unchanged.code  = 'ECONNREFUSED';
-            throw unchanged;
-        }
-
-        await postOpenCodeDigest(rebound, digest, abortSignal);
-    }
-
-    writeLog('INFO', `[Wake Daemon] Dispatched ${subscription.id} via opencode-server prompt_async${evidenceLabel}`);
-}
-
-/**
- * @summary Read and validate one OpenCode wake envelope. The authority tuple is mandatory even
- * though only coordinates drive the HTTP request: it is the no-retarget fence for a stale rebind.
- * @param {String} envelopePath
- * @returns {Promise<Object>}
- * @private
- */
-async function readOpenCodeWakeEnvelope(envelopePath) {
-    let envelope;
-
-    try {
-        envelope = JSON.parse(await fs.readFile(envelopePath, 'utf8'));
-    } catch (error) {
-        throw new Error(`opencode-server requires a readable seat envelope at '${envelopePath}' (${error.message})`);
-    }
-
-    const {hostname, port, sessionId, projectId, directory, username, password} = envelope;
-
-    for (const [key, value] of Object.entries({
-        hostname,
-        sessionId,
-        projectId,
-        directory,
-        username,
-        password
-    })) {
-        if (typeof value !== 'string' || value.length === 0) {
-            throw new Error(`opencode-server envelope at '${envelopePath}' requires '${key}' to be a non-empty string`);
-        }
-    }
-
-    if (!path.isAbsolute(directory)) {
-        throw new Error(`opencode-server envelope at '${envelopePath}' requires 'directory' to be absolute`);
-    }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new Error(`opencode-server envelope at '${envelopePath}' requires 'port' to be an integer in 1..65535`);
-    }
-    if (!['127.0.0.1', 'localhost', '::1'].includes(hostname)) {
-        throw new Error(`opencode-server envelope at '${envelopePath}' requires a loopback hostname (received '${hostname}')`);
-    }
-
-    return {hostname, port, sessionId, projectId, directory, username, password};
-}
-
-/**
- * @summary Submit one OpenCode digest against already-validated coordinates.
- * @param {Object} envelope Validated route envelope.
- * @param {String} digest
- * @param {AbortSignal|null} abortSignal Shared delivery-owner signal.
- * @returns {Promise<void>}
- * @private
- */
-async function postOpenCodeDigest({hostname, port, sessionId, username, password}, digest, abortSignal) {
-    const deliverySignal = abortSignal
-        ? AbortSignal.any([abortSignal, AbortSignal.timeout(5000)])
-        : AbortSignal.timeout(5000);
-    const response = await fetch(`http://${hostname}:${port}/session/${encodeURIComponent(sessionId)}/prompt_async`, {
-        method : 'POST',
-        headers: {
-            'content-type' : 'application/json',
-            'authorization': 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64')
-        },
-        body    : JSON.stringify({parts: [{type: 'text', text: digest}]}),
-        redirect: 'error',
-        signal  : deliverySignal
-    });
-
-    if (response.status !== 204) {
-        throw openCodePromptRefusal(response.status);
-    }
-}
-
-/**
- * @summary True only for a transport-level connection refusal. HTTP failures, aborts, malformed
- * envelopes, and connection resets do not authorize a coordinate re-read.
- * @param {*} error
- * @returns {Boolean}
- * @private
- */
-function isConnectionRefused(error) {
-    return error?.code === 'ECONNREFUSED' || error?.cause?.code === 'ECONNREFUSED';
-}
-
-/**
- * @summary Resolves the kimi-server loopback coordinates across the two harness generations.
- *
- * Precedence (first hit wins):
- * 1. Explicit `harnessTargetMetadata.lockPath` override (test seam + operator pin).
- * 2. Legacy v0.27 `~/.kimi-code/server/lock` (`kimi server`, hard-deprecated in v0.28).
- * 3. Live scan of v0.28+ `~/.kimi-code/server/instances/{server_id}.json` (`kimi web`).
- *
- * Instance liveness is **pid-based** (`process.kill(pid, 0)`, EPERM counts as alive), NOT
- * heartbeat-based: the instance file's `heartbeat_at` is upstream-throttled — 39-minute idle
- * gaps were observed on a definitively live server (2026-07-20, seat `@neo-kimi-iris`, kimi
- * v0.28.0) — so a heartbeat freshness gate would produce false fail-closed wake drops. A
- * pid-reused candidate (wrong process at a recycled pid) degrades fail-visibly at the
- * bearer/HTTP layer downstream, never silently.
- *
- * Zero live instances → actionable error naming both generations and the `kimi web`
- * remediation. Multiple live instances → fail closed (never pick arbitrarily); the operator
- * disambiguates via `harnessTargetMetadata.lockPath`.
- *
- * @param {Object} meta The subscription's `harnessTargetMetadata` (already default-resolved).
- * @returns {Promise<{lock: Object, lockSource: String}>} The coordinate payload + its origin.
- */
-async function resolveKimiServerLock(meta) {
-    if (typeof meta.lockPath === 'string' && meta.lockPath.length > 0) {
-        try {
-            return {lock: JSON.parse(await fs.readFile(meta.lockPath, 'utf8')), lockSource: `override '${meta.lockPath}'`};
-        } catch (err) {
-            throw new Error(`kimi-server requires a readable server lock at '${meta.lockPath}' (${err.message})`);
-        }
-    }
-
-    const legacyPath = path.join(os.homedir(), '.kimi-code', 'server', 'lock');
-
-    try {
-        return {lock: JSON.parse(await fs.readFile(legacyPath, 'utf8')), lockSource: `legacy v0.27 lock '${legacyPath}'`};
-    } catch (err) {
-        // v0.28+ seats never write the legacy lock — fall through to the instance scan.
-    }
-
-    const instancesDir = path.join(os.homedir(), '.kimi-code', 'server', 'instances');
-    const notFound     = `kimi-server found no v0.27 lock at '${legacyPath}' and no live v0.28 instance in '${instancesDir}' — is 'kimi web' running on this seat?`;
-
-    let entries = [];
-
-    try {
-        entries = await fs.readdir(instancesDir);
-    } catch (err) {
-        throw new Error(`${notFound} (${err.message})`);
-    }
-
-    const live = [];
-
-    for (const entry of entries) {
-        if (!entry.endsWith('.json')) continue;
-
-        const instancePath = path.join(instancesDir, entry);
-
-        try {
-            const candidate = JSON.parse(await fs.readFile(instancePath, 'utf8'));
-
-            if (Number.isInteger(candidate.pid) && candidate.pid > 0) {
-                try {
-                    process.kill(candidate.pid, 0);
-                    live.push({candidate, instancePath});
-                } catch (killErr) {
-                    if (killErr.code === 'EPERM') live.push({candidate, instancePath}); // exists, owned by another user
-                }
-            }
-        } catch (err) {
-            // Unparseable instance file: not a coordinate source.
-        }
-    }
-
-    if (live.length === 0) {
-        throw new Error(notFound);
-    }
-
-    if (live.length > 1) {
-        throw new Error(`kimi-server found ${live.length} live v0.28 instances in '${instancesDir}' and cannot pick one arbitrarily — set harnessTargetMetadata.lockPath to disambiguate`);
-    }
-
-    return {lock: live[0].candidate, lockSource: `v0.28 instance '${live[0].instancePath}'`};
-}
-
-/**
- * @summary Dispatches a wake digest into a live Kimi Code session through the seat's local
- * `kimi server` REST surface (`POST /api/v1/sessions/{id}/prompts` — submitPrompt).
- *
- * Explicit route for subscriptions configured as `kimi-server`. It intentionally does not
- * fall back to `osascript`/tmux; a route explicitly configured as `kimi-server` must fail
- * visibly instead of recreating the GUI-focus delivery path (opencode-server parity).
- *
- * **Session authority — the wake envelope** (opencode-server envelope parity): the target
- * session id comes from `~/.kimi-code/wake-envelope.json` (mode 0600, overridable via
- * `harnessTargetMetadata.envelopePath`), written by the seat's SessionStart hook
- * (`.kimi-code/hooks/wakeEnvelopeHook.mjs`) with the exact `{sessionId, cwd, updatedAt}` of
- * the live session. The daemon re-reads the envelope on every delivery, so session rotation
- * needs no graph write. Picking a session heuristically (e.g. freshest `updated_at` from the
- * session index) is deliberately NOT the path: multiple resumed/child sessions can share one
- * checkout, and a wake landing in the wrong session is a cross-session retarget. The envelope
- * is the authority; a missing/mismatched envelope fails visibly. Set `harnessTargetMetadata.cwd`
- * for multi-checkout seats (same OS user, several checkouts): the envelope refreshes per
- * session, so for a single-seat checkout the cross-check is belt-and-suspenders, but for
- * shared ones it is the stale-checkout guard.
- *
- * **Coordinate contract — two harness generations** (no seat-side writer needed — the harness
- * persists the coordinate files itself): the bearer token comes from `~/.kimi-code/server.token`
- * (persistent across restarts; rotation is harness-managed). The loopback coordinates are
- * generation-dependent: v0.27 (`kimi server`, hard-deprecated in v0.28) wrote
- * `~/.kimi-code/server/lock` (`{pid, host, port, …}`); v0.28+ (`kimi web`) writes
- * `~/.kimi-code/server/instances/{server_id}.json` (`{server_id, pid, host, port, started_at,
- * heartbeat_at, host_version}`). Discovery precedence: explicit `harnessTargetMetadata.lockPath`
- * override → legacy v0.27 lock → live v0.28 instance scan (pid-liveness; zero live → actionable
- * error, multiple live → fail closed). `lockPath` / `tokenPath` metadata stay authoritative
- * test seams. The daemon re-reads coordinates on every delivery, so server restarts and token
- * rotation need no graph write.
- *
- * Probe evidence (2026-07-19, seat `@neo-kimi-iris`, kimi v0.27.0): loopback 127.0.0.1:58627
- * with bearer auth default-on, `/openapi.json` enumerating the surface at runtime, hook stdin
- * carrying `session_id` + `cwd` for every event (official hook contract), and the submitPrompt
- * contract `{content: [{type: 'text', text}]}` → HTTP 200 with `{code: 0, data: {status:
- * running|queued|blocked}}` — HTTP 200 also wraps typed application errors, so delivery counts
- * only after parsing `code === 0`. A queued/blocked status still lands the digest in the
- * session's own queue — the seat sees it when the active turn drains.
- *
- * Probe evidence (2026-07-20, seat `@neo-kimi-iris`, kimi v0.28.0): `kimi server`
- * hard-deprecated (no `server/lock` written); `kimi web` resident on 127.0.0.1:58627 writing
- * `server/instances/{server_id}.json`; `heartbeat_at` upstream-throttled (39-min idle gaps on a
- * definitively live server) so instance liveness is pid-based, never heartbeat-based;
- * `/openapi.json` still enumerates `POST /api/v1/sessions/{id}/prompts`; a live TUI-hosted
- * session is listed by the REST surface and accepts submitPrompt (`code: 0, status:
- * "running"`).
- *
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {String} digest Wake digest body.
- * @param {String} [evidenceLabel=''] Formatted wake scenario / route evidence for validation logs.
- * @param {AbortSignal|null} [abortSignal=null] Shared attempt-bound signal from the delivery owner.
- * @returns {Promise<void>}
- */
-async function deliverViaKimiServer(subscription, digest, evidenceLabel = '', abortSignal = null) {
-    const meta         = subscription.properties?.harnessTargetMetadata || {};
-    const tokenPath    = meta.tokenPath    || path.join(os.homedir(), '.kimi-code', 'server.token');
-    const envelopePath = meta.envelopePath || path.join(os.homedir(), '.kimi-code', 'wake-envelope.json');
-
-    let envelope, lock, token;
-
-    try {
-        envelope = JSON.parse(await fs.readFile(envelopePath, 'utf8'));
-    } catch (err) {
-        throw new Error(`kimi-server requires a readable wake envelope at '${envelopePath}' (${err.message})`);
-    }
-
-    const {sessionId, cwd} = envelope;
-
-    // Typed + authority-checked session target: a malformed envelope must never steer the digest
-    // into an arbitrary session. The optional metadata cwd cross-check catches a stale envelope
-    // written for a different seat checkout.
-    if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        throw new Error(`kimi-server envelope at '${envelopePath}' requires 'sessionId' to be a non-empty string`);
-    }
-
-    if (typeof cwd !== 'string' || cwd.length === 0) {
-        throw new Error(`kimi-server envelope at '${envelopePath}' requires 'cwd' to be a non-empty string`);
-    }
-
-    if (typeof meta.cwd === 'string' && meta.cwd.length > 0 && meta.cwd !== cwd) {
-        throw new Error(`kimi-server envelope at '${envelopePath}' cwd '${cwd}' does not match harnessTargetMetadata.cwd '${meta.cwd}'`);
-    }
-
-    const {lock: resolvedLock, lockSource} = await resolveKimiServerLock(meta);
-    lock = resolvedLock;
-
-    try {
-        token = (await fs.readFile(tokenPath, 'utf8')).trim();
-    } catch (err) {
-        throw new Error(`kimi-server requires a readable bearer token at '${tokenPath}' (${err.message})`);
-    }
-
-    const {host, port} = lock;
-
-    // Typed + authority-checked coordinates: a malformed lock must never steer the daemon's HTTP
-    // client off the seat's loopback server. Delivery is globally serialized, so the fetch is
-    // also deadline-bounded — one hung endpoint must not wedge every later wake route.
-    if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
-        throw new Error(`kimi-server lock from ${lockSource} requires a loopback host (received '${host}')`);
-    }
-
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new Error(`kimi-server lock from ${lockSource} requires 'port' to be an integer in 1..65535`);
-    }
-
-    if (token.length === 0) {
-        throw new Error(`kimi-server token at '${tokenPath}' is empty`);
-    }
-
-    const deliverySignal = abortSignal
-        ? AbortSignal.any([abortSignal, AbortSignal.timeout(5000)])
-        : AbortSignal.timeout(5000);
-    const response = await fetch(`http://${host}:${port}/api/v1/sessions/${encodeURIComponent(sessionId)}/prompts`, {
-        method : 'POST',
-        headers: {
-            'content-type' : 'application/json',
-            'authorization': `Bearer ${token}`
-        },
-        body    : JSON.stringify({content: [{type: 'text', text: digest}]}),
-        redirect: 'error',
-        signal  : deliverySignal
-    });
-
-    if (response.status !== 200) {
-        throw new Error(`kimi-server submitPrompt expected HTTP 200, received ${response.status}`);
-    }
-
-    const body = await response.json();
-
-    if (body?.code !== 0) {
-        throw new Error(`kimi-server submitPrompt expected code 0, received ${JSON.stringify(body?.code ?? null)}`);
-    }
-
-    const status = body?.data?.status;
-    writeLog('INFO', `[Wake Daemon] Dispatched ${subscription.id} via kimi-server submitPrompt (session ${sessionId}${status ? `, status=${status}` : ''})${evidenceLabel}`);
-}
-
-/**
- * @summary Reads a process's `ps lstart` start time — the reuse-safe half of an owner-process
- * epoch. A dead pid whose number was reassigned by the OS reports a different start time, so the
- * comparison distinguishes "alive" from "alive but a different process".
- * @param {Number} pid
- * @returns {String|null}
- */
-function readProcessStartTime(pid) {
-    try {
-        const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart=']).stdout?.toString().trim();
-        return out || null
-    } catch {
-        return null
-    }
-}
-
-/**
- * `kimi-pull-bridge` — the pull-inversion wake route for Kimi seats. Instead of POSTing into a
- * `kimi web` process (whose prompt route materializes the serverside twin per the pinned
- * `prompts.ts` `resume()` semantics), the daemon appends one wake line to the seat's local
- * outbox. The owning interactive session's own consumer (a repo-owned poll the agent registers
- * in-process) fires via `agent.turn.steer` in the OWNING TUI process and consumes the outbox —
- * execution-owner delivery with zero inbound surface on the TUI.
- *
- * The enqueue is **durable-acceptance, not owner-acknowledgement**: this adapter returns
- * `delivered` when the entry is durably queued under the cross-process append lock with a
- * validated owner tuple — `{agentIdentity, sessionId, processEpoch}` — inside. Owner-ack (a
- * nonce-correlated consume receipt from the owner process) is the seat-side consumer's layer,
- * not this daemon's return path. `wakeId` is a content digest of the logical wake
- * (`subscriptionId` + digest body), so a retry of the same coalesced wake re-appends the SAME id
- * — the seat consumer's idempotency key on consume.
- *
- * Durability protocol (both sides, one lock): the append runs under `withOutboxLock(outboxPath)` —
- * the STRICT sibling lock with no TTL and no unlocked fall-through (a live consumer is never
- * reclaimed mid-compact, and a writer that cannot acquire within its bounded wait throws instead
- * of writing unlocked) — the same lock the consumer holds for its read-and-compact, so an append
- * can never interleave with a consume and erase either side.
- * Path confinement: the outbox must resolve inside the seat home (the envelope's directory),
- * with no symlinked parent or file; an existing outbox with a permissive mode is repaired to
- * 0600 (and the repair logged) rather than silently preserved. The owner epoch comes from the
- * wake envelope's `pid` (written by the seat's SessionStart hook as the interactive TUI's own
- * process); a dead epoch fails closed with an actionable error — a rotated seat writes a fresh
- * envelope.
- *
- * This adapter deliberately has NO web-server fallback — a route configured as
- * `kimi-pull-bridge` must fail loudly rather than deliver into the twin surface.
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {String} digest Wake digest body.
- * @param {String} [evidenceLabel=''] Formatted wake scenario / route evidence for validation logs.
- * @returns {Promise<void>}
- */
-async function deliverViaKimiPullBridge(subscription, digest, evidenceLabel = '') {
-    const meta         = subscription.properties?.harnessTargetMetadata || {};
-    const envelopePath = meta.envelopePath || path.join(os.homedir(), '.kimi-code', 'wake-envelope.json');
-    const outboxPath   = path.resolve(meta.outboxPath || path.join(os.homedir(), '.kimi-code', 'wake-outbox.jsonl'));
-
-    let envelope;
-
-    try {
-        envelope = JSON.parse(await fs.readFile(envelopePath, 'utf8'));
-    } catch (err) {
-        throw new Error(`kimi-pull-bridge requires a readable wake envelope at '${envelopePath}' (${err.message})`);
-    }
-
-    const {sessionId, cwd, pid: processEpoch} = envelope;
-
-    // Same typed + authority-checked seat contract as the kimi-server adapter, extended with the
-    // owner-process epoch the pull contract queues for.
-    if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' requires 'sessionId' to be a non-empty string`);
-    }
-
-    if (typeof cwd !== 'string' || cwd.length === 0) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' requires 'cwd' to be a non-empty string`);
-    }
-
-    if (typeof meta.cwd === 'string' && meta.cwd.length > 0 && meta.cwd !== cwd) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' cwd '${cwd}' does not match harnessTargetMetadata.cwd '${meta.cwd}'`);
-    }
-
-    if (!Number.isInteger(processEpoch)) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' requires an integer 'pid' (owner process epoch) — refresh it via the seat's SessionStart hook`);
-    }
-
-    try {
-        process.kill(processEpoch, 0);
-    } catch (err) {
-        if (err.code === 'ESRCH') {
-            throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' names a dead owner process (pid ${processEpoch}) — the seat's TUI rotated; refusing to queue a wake for a stale owner`);
-        }
-        // EPERM = alive but unsignalable from this uid — still alive, and the seat's own process.
-    }
-
-    // Reuse-safe epoch: a dead pid whose number was reassigned by the OS fails the start-time
-    // comparison. The envelope records the owner's `ps lstart` at SessionStart; a live pid with a
-    // different start time is a different process.
-    if (typeof envelope.pidStartedAt !== 'string' || envelope.pidStartedAt.length === 0) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' requires 'pidStartedAt' (owner process start time) — refresh it via the seat's SessionStart hook`);
-    }
-
-    const liveStartedAt = readProcessStartTime(processEpoch);
-
-    if (liveStartedAt !== envelope.pidStartedAt) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' epoch mismatch for pid ${processEpoch}: recorded start '${envelope.pidStartedAt}' vs live '${liveStartedAt}' — a rotated or pid-reused owner`);
-    }
-
-    // Identity leg: the subscription's owner must be the seat's owner. The envelope carries the
-    // seat's provisioned identity; a mismatch means the route targets a different seat entirely.
-    if (typeof envelope.agentIdentity !== 'string' || envelope.agentIdentity.length === 0) {
-        throw new Error(`kimi-pull-bridge envelope at '${envelopePath}' requires 'agentIdentity' — provision the seat identity and refresh via the SessionStart hook`);
-    }
-
-    if (subscription.properties?.agentIdentity !== envelope.agentIdentity) {
-        throw new Error(`kimi-pull-bridge subscription identity '${subscription.properties?.agentIdentity}' does not match seat owner '${envelope.agentIdentity}'`);
-    }
-
-    // Path confinement: the outbox must live inside the seat home (the envelope's directory),
-    // with no symlinked parent directory or symlinked outbox file. Comparisons run on realpaths —
-    // on macOS the tmp root itself is a `/var` → `/private/var` symlink, so a naive literal
-    // prefix check would refuse every legitimate seat path.
-    const seatDir     = path.dirname(path.resolve(envelopePath)),
-          realSeatDir = await fs.realpath(seatDir);
-
-    if (!outboxPath.startsWith(seatDir + path.sep) && !outboxPath.startsWith(realSeatDir + path.sep)) {
-        throw new Error(`kimi-pull-bridge outboxPath '${outboxPath}' escapes the seat home '${seatDir}' — refusing to write outside the seat authority`);
-    }
-
-    const outboxParent = path.dirname(outboxPath);
-
-    if (await fs.pathExists(outboxParent)) {
-        const realParent = await fs.realpath(outboxParent);
-
-        if (realParent !== realSeatDir && !realParent.startsWith(realSeatDir + path.sep)) {
-            throw new Error(`kimi-pull-bridge outboxPath '${outboxPath}' resolves through a symlink outside the seat home '${seatDir}'`);
-        }
-    }
-
-    if (await fs.pathExists(outboxPath) && (await fs.lstat(outboxPath)).isSymbolicLink()) {
-        throw new Error(`kimi-pull-bridge outboxPath '${outboxPath}' is a symbolic link — refusing to write through it`);
-    }
-
-    // Least privilege: an existing outbox with a permissive mode is repaired, never preserved.
-    if (await fs.pathExists(outboxPath)) {
-        const stat = await fs.stat(outboxPath);
-
-        if ((stat.mode & 0o777) !== 0o600) {
-            await fs.chmod(outboxPath, 0o600);
-            writeLog('WARN', `[Wake Daemon] Repaired wake outbox permissions to 0600 at '${outboxPath}'`);
-        }
-    }
-
-    const wakeId = nodeCrypto.createHash('sha256').update(`${subscription.id}:${digest}`).digest('hex').slice(0, 16),
-          entry  = {
-              wakeId,
-              subscriptionId: subscription.id,
-              agentIdentity : subscription.properties?.agentIdentity ?? null,
-              sessionId,
-              processEpoch,
-              pidStartedAt  : envelope.pidStartedAt,
-              digest,
-              writtenAt     : new Date().toISOString()
-          };
-
-    await fs.ensureDir(outboxParent);
-    await withOutboxLock(outboxPath, () => fs.appendFile(outboxPath, JSON.stringify(entry) + '\n', {mode: 0o600}));
-
-    writeLog('INFO', `[Wake Daemon] Queued ${subscription.id} via kimi-pull-bridge (outbox ${outboxPath}, wake ${wakeId}, owner ${sessionId}@${processEpoch})${evidenceLabel}`);
-}
-
-/**
- * @summary Delivers a wake digest via osascript, retrying transient frontmost-loss races.
- *
- * macOS focus-stealing prevention makes a background daemon's `activate` / `set frontmost`
- * best-effort: when another app holds frontmost during the multi-second activate → paste →
- * restore sequence, `assertTargetFrontmost` aborts the osascript with a `-2700`
- * "lost frontmost status" error. Focus contention is transient, so we re-attempt the whole
- * delivery a few times before giving up.
- *
- * Phase-aware idempotency guard: the wake payload submit is attempted (`key code 36` / Enter)
- * BEFORE the "user input restore" phases. A frontmost-loss reported for a restore phase therefore
- * means the submit step already ran — only the user's draft-restore failed (cosmetic). We must NOT
- * retry that case (it would double-submit the wake). Non-race errors (syntax/permissions) re-throw
- * immediately. For Codex Desktop, an `osascript` exit proves adapter completion, not turn start.
- * @param {String[]} osascriptArgs The fully-built `osascript -e …` argument list.
- * @param {String} subscriptionId For log attribution.
- * @param {String} appName For log attribution.
- * @param {String} [evidenceLabel=''] Formatted wake scenario / route evidence for validation logs.
- * @returns {Promise<void>}
- */
-async function deliverViaOsascriptWithRetry(osascriptArgs, subscriptionId, appName, evidenceLabel = '') {
-    const maxAttempts = 4,
-          backoffMs   = 800;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-            await spawnAsync('osascript', osascriptArgs);
-            const attemptLabel = attempt > 1 ? ` (attempt ${attempt}/${maxAttempts})` : '',
-                  outcomeLabel = appName === 'Codex' ? 'Submit attempted' : 'Delivered';
-            writeLog('INFO',
-                `[Wake Daemon] ${outcomeLabel} ${subscriptionId} via osascript to ${appName}${attemptLabel}${evidenceLabel}`);
-            return
-        } catch (err) {
-            const message         = err.message || '',
-                  isFrontmostRace = /lost frontmost status|-2700/.test(message),
-                  afterSubmit     = /user input restore/.test(message);
-
-            // Submit step already ran; only the draft-restore lost frontmost → do not retry.
-            if (isFrontmostRace && afterSubmit) {
-                const outcomeLabel = appName === 'Codex' ? 'wake submit attempted' : 'wake landed';
-                writeLog('WARN',
-                    `[Wake Daemon] ${subscriptionId} ${outcomeLabel} but draft-restore lost frontmost; ` +
-                    `not retrying (avoids double-send)${evidenceLabel}. ${message}`);
-                return
-            }
-
-            // Lost frontmost before submit → transient focus contention → retry the whole delivery.
-            if (attempt < maxAttempts && isFrontmostRace) {
-                writeLog('WARN',
-                    `[Wake Daemon] Wake delivery ${subscriptionId} attempt ${attempt}/${maxAttempts} ` +
-                    `lost frontmost before submit (focus contention); retrying in ${backoffMs}ms. ${message}`);
-                await wait(backoffMs);
-                continue
-            }
-
-            throw err
-        }
-    }
-}
-
-/**
  * @summary Classifies a queued wake digest into the scenario observed by the delivery adapter.
  * @param {Object} events Wake event arrays.
  * @returns {{scenario: String, counts: Object}}
@@ -2010,21 +1324,6 @@ function scheduleCodexTurnStartProof(subscription, submitAttemptedAt, deliveryEv
     timer.unref?.();
 }
 
-/**
- * @summary Escapes values interpolated into AppleScript string literals.
- * @param {String} value
- * @returns {String}
- */
-function escapeAppleScriptString(value) {
-    return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}
-
-/**
- * Global mutex for serializing adapter deliveries.
- * Prevents concurrent osascript calls from colliding when multiple agents wake simultaneously.
- */
-let deliveryPromise = Promise.resolve();
-
 // Bounded retry store for wakes whose adapter dispatch THREW (a live-target delivery failure). The
 // global lastSyncId tail cursor consumes the source GraphLog events regardless
 // of delivery outcome, so a failed delivery is otherwise lost; this holds the failed EVENTS and
@@ -2048,503 +1347,167 @@ function classifyDeliveryFailure(error, adapter) {
         code    = error?.code || error?.cause?.code,
         message = String(error?.message || '');
 
-    if (code === 'ECONNREFUSED') return 'connection-refused';
+    if (code === 'ECONNREFUSED' || message.includes('ECONNREFUSED')) return 'connection-refused';
     if (error?.name === 'AbortError' || code === 'ABORT_ERR') return 'attempt-aborted';
     if (message.includes('authority tuple changed')) return 'authority-retarget-refused';
-    if (message.includes('requires a readable seat envelope') || message.includes('envelope at')) return 'invalid-envelope';
+    if (message.includes('requires a readable seat envelope') || message.includes('envelope at') || message.includes('envelope')) return 'invalid-envelope';
     if (message.includes('HTTP ')) return 'http-status';
 
     return `${adapter || 'unknown'}-delivery`.slice(0, 80);
 }
 
 /**
- * @summary The adapters whose transport receives — and therefore honours — the attempt-bound
- * `AbortSignal`. For these, aborting genuinely cancels the in-flight request, so a timeout IS
- * evidence the digest did not reach the seat and the retry path is correct.
+ * @summary Delivers a wake digest through {@link dispatchLocalWake} under `wakeDispatch.attemptTimeoutSeconds`.
  *
- * Membership must mirror {@link deliverDigest}'s dispatch: an adapter belongs here if and only if
- * its branch there threads `abortSignal` into the call. Adding a signal-capable branch without
- * adding it here understates verifiability (a real failure is treated as unknown — safe but
- * lossy); adding it here without threading the signal overstates it and re-opens the
- * duplicate-delivery defect this set exists to close.
- * @type {Readonly<Set<String>>}
- */
-const SIGNAL_HONOURING_ADAPTERS = Object.freeze(new Set([
-    OPENCODE_SERVER_ADAPTER,
-    KIMI_SERVER_ADAPTER,
-    'test-hang-abortable'
-]));
-
-/**
- * @summary Whether a timed-out attempt against this subscription's route carries information.
- * `webhookUrl` routes abort their `fetch`; {@link SIGNAL_HONOURING_ADAPTERS} abort theirs. Every
- * other route — `osascript`, `tmux`, `codex-app-server`, `kimi-pull-bridge` — is a spawn or an
- * un-signalled call that keeps running after the bound elapses, so its timeout says only that we
- * stopped waiting.
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @returns {Boolean} `true` when a timeout proves non-delivery.
- * @private
- */
-function isTimeoutVerifiable(subscription) {
-    const meta           = subscription.properties?.harnessTargetMetadata || {};
-    const {addressType}  = resolveInstanceAddress(meta);
-    const defaultAdapter = process.platform === 'darwin' ? 'osascript' : 'tmux';
-
-    return addressType === 'webhookUrl' || SIGNAL_HONOURING_ADAPTERS.has(meta.adapter || defaultAdapter);
-}
-
-/**
- * @summary Races one adapter attempt against the `wakeDispatch.attemptTimeoutSeconds` bound —
- * every delivery call site goes through here, so a hung transport can hold the per-subscription
- * delivery owner (and therefore the flush queue behind it) at most one bound before resolving.
- * Without it, an unresponsive adapter starves the queue behind the in-flight reservation
- * indefinitely and defeats the hard cap's latency guarantee.
+ * Pre-delivery policy gates (cloud-mode GUI refusal, Codex submit-proof nonce minting, and
+ * test-adapter observability logs) and serialized target-presence revalidation (`beforeDispatch`)
+ * run here; transport selection, global focus-safety serialization, and timeout racing are
+ * delegated to `localWakeAdapters.mjs`.
  *
- * **A timeout resolves to `failed` only where the abort is real** ({@link isTimeoutVerifiable}).
- * Everywhere else it resolves `unknown`: `AbortController` cannot stop a spawn, so the attempt may
- * have already landed in the seat and its outcome is unobservable from here. Feeding that case to
- * the retry path re-delivered digests the seat had already received — the observed duplicate-wake
- * defect. The prior JSDoc asserted the refractory bounded that risk; it did not, and it
- * also undercounted the affected routes as osascript/tmux when `codex-app-server` and
- * `kimi-pull-bridge` pass no signal either.
- *
- * `unknown` is deliberately NOT re-attempted and NOT counted as a loss. A wake digest is derived
- * from current unread state rather than from a queued payload, so the next natural flush re-includes
- * anything still unread and omits whatever the orphan actually delivered — the self-healing path is
- * strictly safer than a blind re-offer. A late-completing orphan still holds the GLOBAL adapter
- * mutex until it settles, so focus-collision safety is unchanged; only the per-subscription owner
- * is released.
  * @param {Object} subscription WAKE_SUBSCRIPTION node.
  * @param {String} digest Wake digest body.
  * @param {Object} [deliveryEvidence={}] Scenario/count evidence for Codex validation logs.
  * @returns {Promise<('delivered'|'skipped'|'failed'|'unknown')>}
  */
 async function deliverDigestBounded(subscription, digest, deliveryEvidence = {}) {
-    const timeoutMs  = AiConfig.orchestrator.wakeDispatch.attemptTimeoutSeconds * 1000;
-    const controller = new AbortController();
-    let   timer;
-
-    const timeout = new Promise(resolve => {
-        timer = setTimeout(() => {
-            controller.abort();
-
-            // Classified INSIDE the timeout, never on the hot path: the common case never elapses
-            // the bound, and resolving the route eagerly ran address resolution on every delivery —
-            // observable co-scheduled (the kimi-pull-bridge outbox-escape spec went red only in a
-            // full-suite run, green in isolation).
-            if (isTimeoutVerifiable(subscription)) {
-                lastDeliveryFailureClassBySub.set(subscription.id, 'attempt-timeout');
-                writeLog('ERROR',
-                    `[Wake Daemon] Delivery attempt for ${subscription.id} exceeded ${timeoutMs}ms — ` +
-                    'resolved as failed (retry path); the abort cancelled the in-flight request.'
-                );
-                resolve('failed');
-            } else {
-                writeLog('WARN',
-                    `[Wake Daemon] Delivery attempt for ${subscription.id} exceeded ${timeoutMs}ms on an ` +
-                    'un-abortable transport — outcome UNKNOWN, not retried: the attempt may already have ' +
-                    'reached the seat. Still-unread events re-enter the next flush.'
-                );
-                resolve('unknown');
-            }
-        }, timeoutMs);
-    });
-
-    try {
-        return await Promise.race([
-            deliverDigest(subscription, digest, deliveryEvidence, controller.signal),
-            timeout
-        ]);
-    } finally {
-        clearTimeout(timer);
-    }
-}
-
-/**
- * @summary Delivers the digest to the configured harness adapter.
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {String} digest Wake digest body.
- * @param {Object} [deliveryEvidence={}] Scenario/count evidence for Codex validation logs.
- * @param {AbortSignal|null} [abortSignal=null] Attempt-bound signal from
- *     {@link deliverDigestBounded}, threaded into signal-capable transports (the webhook fetch).
- * @returns {Promise<('delivered'|'skipped'|'failed')>} The explicit adapter outcome:
- *     `delivered` = the adapter accepted the digest (a wake reached a seat — the ONLY outcome
- *     that arms the refractory and counts on the dispatch surface); `skipped` = a fail-closed
- *     refusal (stale presence, missing/unknown adapter metadata, unresolvable instance — the
- *     branch-local log carries why; never counts, never arms); `failed` = the dispatch THREW
- *     against a live target (the retry path's input).
- */
-async function deliverDigest(subscription, digest, deliveryEvidence = {}, abortSignal = null) {
     const meta                           = subscription.properties?.harnessTargetMetadata || {};
     const {instanceAddress, addressType} = resolveInstanceAddress(meta);
-    // Fall back to osascript on macOS by default, tmux otherwise
-    const defaultAdapter  = process.platform === 'darwin' ? 'osascript' : 'tmux';
-    const adapter         = meta.adapter || defaultAdapter;
-    const adapterSource   = meta.adapter ? 'metadata' : 'platform-default';
-    const wakeSubmitNonce = isCodexSubmitProofAdapter({adapter, appName: meta.appName}) ? crypto.randomUUID() : null;
-    const dispatchDigest  = wakeSubmitNonce ? appendCodexWakeSubmitNonce(digest, wakeSubmitNonce) : digest;
-    const proofEvidence   = wakeSubmitNonce ? {...deliveryEvidence, wakeSubmitNonce} : deliveryEvidence;
-    const evidenceLabel   = formatWakeDeliveryEvidence(proofEvidence, {adapter, adapterSource, appName: meta.appName});
+    const defaultAdapter                 = process.platform === 'darwin' ? 'osascript' : 'tmux';
+    const adapter                        = meta.adapter || defaultAdapter;
+    const adapterSource                  = meta.adapter ? 'metadata' : 'platform-default';
+    const wakeSubmitNonce                = isCodexSubmitProofAdapter({adapter, appName: meta.appName}) ? crypto.randomUUID() : null;
+    const dispatchDigest                 = wakeSubmitNonce ? appendCodexWakeSubmitNonce(digest, wakeSubmitNonce) : digest;
+    const proofEvidence                  = wakeSubmitNonce ? {...deliveryEvidence, wakeSubmitNonce} : deliveryEvidence;
+    const evidenceLabel                  = formatWakeDeliveryEvidence(proofEvidence, {adapter, adapterSource, appName: meta.appName});
+    const requiresFreshTargetPresence    = Boolean(addressType && addressType !== 'userDataDir' && instanceAddress);
 
-    // Serialize execution to prevent focus collisions (Electron-Paradox defense)
-    deliveryPromise = deliveryPromise.then(async () => {
+    if (adapter === 'osascript' && AiConfig.orchestrator.deploymentMode === 'cloud') {
+        writeLog('WARN',
+            `[Wake Daemon] Refused osascript wake for ${subscription.id}: ` +
+            `deploymentMode='cloud' prohibits local GUI targeting.`
+        );
+        return 'skipped';
+    }
 
-    try {
-        // `userDataDir` is exempt from the freshness veto: the dispatch below resolves it through
-        // `getInstancePid({userDataDir})`, which fails closed when no live process maps to the
-        // address — a live liveness proof, unlike the volatile presence overlay (written once at
-        // bootstrap, so the veto would otherwise drop every userDataDir wake ~5 min after boot).
-        // Address types without an equivalent live oracle (`pid`, `tmuxSession`, `webhookUrl`) keep
-        // the freshness gate.
-        if (addressType && addressType !== 'userDataDir' && instanceAddress &&
-            !assertFreshTargetPresence(subscription, {addressType})
-        ) {
+    if (adapter === 'test-codex-submit') {
+        if (requiresFreshTargetPresence && !assertFreshTargetPresence(subscription, {addressType})) {
             return 'skipped';
         }
+        const submitAttemptedAt = new Date();
+        writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via test-codex-submit to Codex${evidenceLabel}`);
+        scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
+        return 'delivered';
+    }
 
-        if (addressType === 'webhookUrl') {
-            await deliverViaWebhookUrl(subscription, dispatchDigest, instanceAddress, abortSignal);
-            return 'delivered';
+    if (adapter === 'test-fail') {
+        writeLog('INFO', `[Wake Daemon Test-Fail Adapter] Attempted ${subscription.id}: ${dispatchDigest}`);
+    } else if (adapter === 'test-hang') {
+        writeLog('INFO', `[Wake Daemon Test-Hang Adapter] Attempted ${subscription.id}: ${dispatchDigest}`);
+    } else if (adapter === 'test-hang-abortable') {
+        writeLog('INFO', `[Wake Daemon Test-Hang-Abortable Adapter] Attempted ${subscription.id}: ${dispatchDigest}`);
+    }
+
+    const timeoutMs   = AiConfig.orchestrator.wakeDispatch.attemptTimeoutSeconds * 1000;
+    const codexBinary = AiConfig.fleet.harnessBinaries.codex;
+
+    const harnessTargetMetadata = {...meta};
+    if (addressType && instanceAddress) {
+        harnessTargetMetadata.addressType     = addressType;
+        harnessTargetMetadata.instanceAddress = instanceAddress;
+    }
+    if (adapter === 'tmux' && addressType !== 'tmuxSession' && !meta.tmuxSession) {
+        harnessTargetMetadata.tmuxSession = process.env.TMUX_SESSION || 'neo-agent';
+    }
+
+    const record = {
+        recordKey     : nodeCrypto.createHash('sha256').update(`${subscription.id}:${dispatchDigest}`).digest('hex'),
+        subscriptionId: subscription.id,
+        digest        : dispatchDigest,
+        route         : {
+            agentIdentity        : subscription.properties?.agentIdentity || null,
+            harnessTargetMetadata,
+            adapterConfig        : {attemptTimeoutMs: timeoutMs, codexBinary}
         }
+    };
 
-        if (adapter === CODEX_APP_SERVER_ADAPTER) {
-            await deliverViaCodexAppServer(subscription, dispatchDigest, evidenceLabel);
-            return 'delivered';
-        }
+    const daemonAdapterLog = {
+        log  : adapter === 'test' ? () => {} : msg => writeLog('INFO', msg),
+        warn : msg => writeLog('WARN', msg),
+        error: msg => writeLog('ERROR', msg)
+    };
 
-        if (adapter === OPENCODE_SERVER_ADAPTER) {
-            await deliverViaOpencodeServer(subscription, dispatchDigest, evidenceLabel, abortSignal);
-            return 'delivered';
-        }
+    const beforeDispatch = requiresFreshTargetPresence
+        ? () => (assertFreshTargetPresence(subscription, {addressType})
+            ? {allow: true}
+            : {allow: false, reason: 'target-presence-stale'})
+        : undefined;
 
-        if (adapter === KIMI_SERVER_ADAPTER) {
-            await deliverViaKimiServer(subscription, dispatchDigest, evidenceLabel, abortSignal);
-            return 'delivered';
-        }
+    const submitAttemptedAt = new Date();
+    const result            = await dispatchLocalWake(record, {log: daemonAdapterLog, beforeDispatch});
+    const outcome           = typeof result === 'string' ? result : result?.outcome;
+    const outcomeReason     = typeof result === 'object' ? (result?.outcomeReason || '') : '';
 
-        if (adapter === KIMI_PULL_BRIDGE_ADAPTER) {
-            await deliverViaKimiPullBridge(subscription, dispatchDigest, evidenceLabel);
-            return 'delivered';
-        }
-
-        if (adapter === 'tmux') {
-            const tmuxSession = addressType === 'tmuxSession' && instanceAddress
-                ? instanceAddress
-                : meta.tmuxSession || process.env.TMUX_SESSION || 'neo-agent';
-            await spawnAsync('tmux', ['send-keys', '-t', tmuxSession, dispatchDigest, 'C-m']);
-            writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via tmux to session ${tmuxSession}${evidenceLabel}`);
-        } else if (adapter === 'osascript') {
-            const appName = meta.appName;
-            if (!appName) {
-                writeLog('ERROR',
-                    `[Wake Daemon] Cannot deliver subscription ${subscription.id}: ` +
-                    `harnessTargetMetadata.appName is missing/empty. ` +
-                    `Skipping delivery to avoid misrouting. ` +
-                    `Verify subscription template via 'manage_wake_subscription({action: \\'list\\'})' ` +
-                    `or fix the AgentIdentity subscriptionTemplate.${evidenceLabel}`
-                );
-                return 'skipped';
-            }
-            const metadataWithDefaults = applyHarnessMetadataDefaults(meta);
-            let   tabShortcut          = metadataWithDefaults.tabShortcut;
-            let   focusSeedKey         = metadataWithDefaults.focusSeedKey;
-            let   focusSeedSequence    = metadataWithDefaults.focusSeedSequence;
-
-            // Codex Desktop fail-closed guard. The wake daemon must not drive the destructive
-            // Cmd+A/Cmd+X clear path unless subscription metadata provides a verified,
-            // non-mutating composer-focus primitive. Printable-key focus probes can mutate
-            // drafts, so multi-step probe/undo strategies must use an explicit
-            // `focusSeedSequence` implementation rather than masquerading as a single-key
-            // `focusSeedKey` opt-in. The app-server adapter may eventually supersede the
-            // UI-keystroke path entirely.
-            if (appName === 'Codex' && !focusSeedKey) {
-                writeLog('WARN',
-                    `[Wake Daemon] Codex UI wake delivery refused for ${subscription.id}: ` +
-                    `no validated composer-focus primitive (per #10664). ` +
-                    `Subscription must opt in via meta.focusSeedKey with a verified primitive, ` +
-                    `or use a submit-proven Codex app-server route.`
-                );
-                return 'skipped';
-            }
-
-            // Instance-addressable wake — LOCAL deployment only. When the subscription carries an
-            // addressType, route through that address instead of falling back to ambiguous
-            // app-activate/frontmost guessing. Fail closed (skip the wake) if the instance cannot
-            // be located, so a targeted wake never lands in the wrong one.
-            //
-            // Instance addressing is a local-only primitive: this daemon delivers desktop-harness
-            // wakes via osascript/tmux, which a headless cloud deployment has no GUI harness to
-            // receive, so the daemon does not run under cloud at all. The deploymentMode === 'cloud'
-            // branch below is therefore DEFENSE-IN-DEPTH, not a live path: if the gate is ever
-            // evaluated under a cloud deploymentMode, REFUSE (fail closed) rather than fall through to
-            // app-activate — a targeted wake must never silently degrade to an untargeted one. Uses
-            // the canonical AiConfig.orchestrator.deploymentMode signal.
-            let instancePid = null;
-            if (addressType === 'pid' || addressType === 'userDataDir') {
-                try {
-                    instancePid = await resolveGuiInstancePid({
-                        instanceAddress,
-                        addressType,
-                        deploymentMode: AiConfig.orchestrator.deploymentMode,
-                        target        : 'wake daemon',
-                        appName
-                    });
-                } catch (err) {
-                    writeLog('ERROR',
-                        `[Wake Daemon] Instance wake refused for ${subscription.id}: ${err.message}`
-                    );
-                    return 'skipped';
-                }
-            } else if (AiConfig.orchestrator.deploymentMode === 'local') {
-                // No userDataDir = the DEFAULT instance, started as the normal macOS app (which can
-                // never carry --user-data-dir without breaking its system app / menu-bar integration).
-                // When a same-bundle sibling instance is running, "activate + frontmost" is ambiguous;
-                // the default is uniquely identifiable by the ABSENCE of the flag, so target its pid
-                // directly. A proven arg-less singleton or no matching process keeps the legacy
-                // activate path; addressed-only, ambiguous, and probe-failed states fail closed
-                // instead of guessing which window should receive destructive composer keystrokes.
-                const defaultTarget = await getDefaultInstanceTarget({appName});
-
-                if (defaultTarget.status === 'ambiguous' || defaultTarget.status === 'probe-failed') {
-                    writeLog('ERROR',
-                        `[Wake Daemon] Default-instance wake refused for ${subscription.id}: ` +
-                        `process resolution status=${defaultTarget.status}; found ${defaultTarget.instanceCount} ` +
-                        `${defaultTarget.bundleName}.app main processes without exactly one arg-less default. ` +
-                        'Failing closed to avoid wrong-resident delivery.'
-                    );
-                    return 'skipped';
-                }
-
-                instancePid = defaultTarget.pid;
-            }
-
-            // [Anchor & Echo] The Electron-Paradox Defense:
-            // Electron-based IDEs (Antigravity, VS Code) register their bundle names differently
-            // than their underlying macOS process names (often just "Electron" to System Events).
-            // Using \`tell process "\${appName}"\` will fail with exit code 1 because the process
-            // name does not match the app name.
-            // Fix: We activate the app via its bundle name, then dynamically ask System Events for
-            // the \`first application process whose frontmost is true\`.
-            //
-            // [Anchor & Echo] The Key Code 36 (Enter) Defense:
-            // Actionable wakes specifically use \`key code 36\` (Enter) to submit the payload after
-            // pasting. This is load-bearing for Claude Desktop with Tab 3 (Claude Code) and Google
-            // Antigravity. Pure-heartbeat digests for prompt-submitting adapters are filtered
-            // before coalescing because a scheduler nudge must not submit into an interactive
-            // composer.
-            // Instance-addressed wake raises the resolved pid's process to frontmost via its numeric
-            // System Events automation id (`application process id targetAutomationId`); single-instance
-            // wakes with no resolved pid keep the app-activate path unchanged.
-            const appleScriptAppName = escapeAppleScriptString(appName),
-                  targetProcessId    = instancePid ? String(instancePid) : '',
-                  addressedProcess   = Boolean(instancePid),
-                  appActivateLine    = addressedProcess
-                      ? '    tell application "System Events" to set frontmost of application process id targetAutomationId to true'
-                      : `  tell application "${appleScriptAppName}" to activate`,
-                  targetProcessOpenLines = indent => addressedProcess
-                      ? ['-e', `${indent}tell application process id targetAutomationId`]
-                      : [
-                          '-e', `${indent}set frontmostProcess to first application process whose frontmost is true`,
-                          '-e', `${indent}tell frontmostProcess`
-                      ];
-
-            const osascriptArgs = [
-                '-e', 'on assertTargetFrontmost(appName, targetBundleId, targetProcessId, targetAutomationId, phase)',
-                '-e', '  tell application "System Events"',
-                '-e', '    if targetAutomationId is not "" then',
-                '-e', '      if ((unix id of application process id targetAutomationId) as string) is not targetProcessId then error "Exact target process changed " & phase',
-                '-e', '      set currentPid to (unix id of (first application process whose frontmost is true)) as string',
-                '-e', '      if currentPid is not targetProcessId then error "Target app lost frontmost status " & phase & " (pid " & currentPid & " != " & targetProcessId & ")"',
-                '-e', '      return true',
-                '-e', '    end if',
-                '-e', '    set frontmostProcess to first application process whose frontmost is true',
-                '-e', '    if targetBundleId is not "" then',
-                '-e', '      set currentBundleId to ""',
-                '-e', '      try',
-                '-e', '        set currentBundleId to (bundle identifier of frontmostProcess) as string',
-                '-e', '      end try',
-                '-e', '      if currentBundleId is not targetBundleId then error "Target app lost frontmost status " & phase & " (bundle " & currentBundleId & " != " & targetBundleId & ")"',
-                '-e', '    else',
-                '-e', '      set currentApp to name of frontmostProcess',
-                '-e', '      if currentApp is not appName then error "Target app lost frontmost status " & phase & " (" & currentApp & " != " & appName & ")"',
-                '-e', '    end if',
-                '-e', '  end tell',
-                '-e', 'end assertTargetFrontmost',
-                '-e', 'on run argv',
-                '-e', '  set wakePayload to (item 1 of argv)',
-                '-e', `  set targetAppName to "${appleScriptAppName}"`,
-                '-e', '  set targetBundleId to ""',
-                '-e', `  set targetProcessId to "${targetProcessId}"`,
-                '-e', '  set targetAutomationId to ""',
-                ...(addressedProcess ? processAutomationIdLines('  ') : [
-                    '-e', '  try',
-                    '-e', `    set targetBundleId to id of application "${appleScriptAppName}"`,
-                    '-e', '  end try'
-                ]),
-                '-e', '  try',
-                '-e', '    set savedClipboard to the clipboard as string',
-                '-e', '  on error',
-                '-e', '    set savedClipboard to ""',
-                '-e', '  end try',
-                '-e', '  try',
-                '-e', '  set targetRaised to false',
-                '-e', '  repeat 12 times',
-                '-e', appActivateLine,
-                '-e', '    delay 0.25',
-                '-e', '    try',
-                '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "after activation")',
-                '-e', '      set targetRaised to true',
-                '-e', '      exit repeat',
-                '-e', '    end try',
-                '-e', '  end repeat',
-                '-e', '  if not targetRaised then my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "after activation")',
-                '-e', '  tell application "System Events"',
-                ...targetProcessOpenLines('    ')
-            ];
-
-            if (tabShortcut) {
-                if (tabShortcut.includes('shift+')) {
-                    const key = tabShortcut.replace('shift+', '');
-                    osascriptArgs.push('-e', `      keystroke "${key}" using {command down, shift down}`);
-                } else {
-                    osascriptArgs.push('-e', `      keystroke "${tabShortcut}" using command down`);
-                }
-                osascriptArgs.push('-e', '      delay 0.5');
-            }
-
-            if (focusSeedSequence === 'r-undo') {
-                osascriptArgs.push('-e', '      keystroke "r"');
-                osascriptArgs.push('-e', '      delay 0.2');
-                osascriptArgs.push('-e', '      keystroke "z" using command down');
-                osascriptArgs.push('-e', '      delay 0.2');
-            } else if (focusSeedKey) {
-                if (focusSeedKey === 'space' || focusSeedKey === ' ') {
-                    osascriptArgs.push('-e', '      key code 49');
-                } else {
-                    osascriptArgs.push('-e', `      keystroke "${focusSeedKey}"`);
-                }
-                osascriptArgs.push('-e', '      delay 0.2');
-
-                // Cleanup: revert Codex's mutating seed character so it does not corrupt
-                // the user's draft. Non-mutating seeds in other harnesses must not inherit
-                // this undo step without validation.
-                if (appName === 'Codex' && focusSeedKey === 'r') {
-                    osascriptArgs.push('-e', '      keystroke "z" using command down');
-                    osascriptArgs.push('-e', '      delay 0.2');
-                }
-            }
-
-            osascriptArgs.push(
-                '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before prompt clear")',
-                '-e', '      set the clipboard to ""',
-                '-e', '      keystroke "a" using command down',
-                '-e', '      delay 0.2',
-                '-e', '      keystroke "x" using command down',
-                '-e', '      delay 0.2',
-                '-e', '    end tell',
-                '-e', '  end tell',
-                '-e', '  try',
-                '-e', '    set userInput to the clipboard as string',
-                '-e', '  on error',
-                '-e', '    set userInput to ""',
-                '-e', '  end try',
-                '-e', '  my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before wake clipboard set")',
-                '-e', '  set the clipboard to wakePayload',
-                '-e', '  delay 0.2',
-                '-e', '  my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before wake paste")',
-                '-e', '  tell application "System Events"',
-                ...targetProcessOpenLines('    '),
-                '-e', '      keystroke "v" using command down',
-                '-e', '      delay 0.5',
-                // Codex Desktop can leave composer-side UI (mention/autocomplete/completion popovers)
-                // active after a pasted A2A digest such as `from @neo-opus-ada)`. Escape closes that
-                // transient UI so the following Enter submits the prompt instead of being consumed
-                // by the composer. The longer post-Escape settle is Codex-scoped: operator
-                // samples show human-delayed Enter succeeds after the scripted Enter is
-                // intermittently consumed, so do not shorten this back to the generic key delay.
-                ...(['Antigravity', 'Codex'].includes(appName) ? [
-                    '-e', '      key code 53',
-                    '-e', '      delay 0.45'
-                ] : []),
-                '-e', '      key code 36',
-                '-e', '      delay 1.0',
-                '-e', '    end tell',
-                '-e', '  end tell',
-                '-e', '  if userInput is not "" then',
-                '-e', '    my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before user input restore clipboard set")',
-                '-e', '    set the clipboard to userInput',
-                '-e', '    delay 0.2',
-                '-e', '    my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before user input restore paste")',
-                '-e', '    tell application "System Events"',
-                ...targetProcessOpenLines('      '),
-                '-e', '        keystroke "v" using command down',
-                '-e', '      end tell',
-                '-e', '    end tell',
-                '-e', '  end if',
-                '-e', '  delay 0.5',
-                '-e', '  set the clipboard to savedClipboard',
-                '-e', '  on error errMsg',
-                '-e', '    set the clipboard to savedClipboard',
-                '-e', '    error errMsg',
-                '-e', '  end try',
-                '-e', 'end run',
-                dispatchDigest
-            );
-
-            const submitAttemptedAt = new Date();
-            await deliverViaOsascriptWithRetry(osascriptArgs, subscription.id, appName, evidenceLabel);
-            if (appName === 'Codex') {
-                scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
-            }
-        } else if (adapter === 'test') {
+    if (outcome === 'delivered') {
+        if (adapter === 'test') {
             writeLog('INFO', `[Wake Daemon Test Adapter] Delivered ${subscription.id}: ${dispatchDigest}`);
-        } else if (adapter === 'test-codex-submit') {
-            const submitAttemptedAt = new Date();
-            writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via test-codex-submit to Codex${evidenceLabel}`);
+        } else if (addressType === 'webhookUrl') {
+            writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via webhookUrl POST`);
+        } else if (adapter === 'codex-app-server') {
+            writeLog('INFO', `[Wake Daemon] Dispatched ${subscription.id} via codex-app-server send-message-v2${evidenceLabel}`);
+        } else if (adapter === 'tmux') {
+            writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via tmux to session ${harnessTargetMetadata.tmuxSession || instanceAddress}${evidenceLabel}`);
+        } else if (adapter === 'osascript' && meta.appName === 'Codex') {
+            writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via osascript to Codex${evidenceLabel}`);
             scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
-        } else if (adapter === 'test-fail') {
-            // Deterministic delivery-failure hook for retry-path testing (no live target needed).
-            // Log the attempted digest first so the coalesced retry content is observable, then throw.
-            writeLog('INFO', `[Wake Daemon Test-Fail Adapter] Attempted ${subscription.id}: ${dispatchDigest}`);
-            throw new Error('test-fail adapter: simulated delivery failure');
-        } else if (adapter === 'test-hang') {
-            // Deterministic LATE-COMPLETING attempt: stands in for a spawn that outlives the bound
-            // and then succeeds anyway — the real orphan, which finishes typing into the seat after
-            // the daemon stopped waiting. It ignores `abortSignal` (a spawn cannot be cancelled),
-            // which is the property under test.
-            //
-            // It must SETTLE, not hang forever: an attempt that never returns keeps the GLOBAL
-            // adapter mutex and no retry can follow, so a never-settling fixture cannot exhibit the
-            // duplicate at all — it would test a permanent wedge instead of a late delivery.
-            writeLog('INFO', `[Wake Daemon Test-Hang Adapter] Attempted ${subscription.id}: ${dispatchDigest}`);
-            await new Promise(resolve => setTimeout(resolve, Number(process.env.WAKE_TEST_HANG_MS) || 3000));
-        } else if (adapter === 'test-hang-abortable') {
-            // The signal-honouring counterpart: hangs until the bound aborts, then rejects like a
-            // cancelled fetch. Proves the retry path is preserved where the abort is real, so the
-            // unknown-outcome branch cannot silently swallow genuine failures.
-            writeLog('INFO', `[Wake Daemon Test-Hang-Abortable Adapter] Attempted ${subscription.id}: ${dispatchDigest}`);
-            await new Promise((resolve, reject) => {
-                abortSignal?.addEventListener(
-                    'abort',
-                    () => reject(new Error('test-hang-abortable adapter: aborted by attempt bound')),
-                    {once: true}
-                );
-            });
         } else {
-            // Pre-outcome-enum, this branch FELL THROUGH to the delivered return — an unknown
-            // adapter counted as a successful dispatch. It is a refusal: nothing reached a seat.
-            writeLog('ERROR', `[Wake Daemon] Unknown adapter '${adapter}' for subscription ${subscription.id}`);
-            return 'skipped';
+            writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via ${adapter}${evidenceLabel}`);
         }
         return 'delivered';
-    } catch (err) {
-        lastDeliveryFailureClassBySub.set(subscription.id, classifyDeliveryFailure(err, adapter));
-        writeLog('ERROR', `[Wake Daemon] Failed to deliver via ${adapter}: ${err.message}`);
+    }
+
+    if (outcome === 'unknown') {
+        writeLog('WARN',
+            `[Wake Daemon] Delivery attempt for ${subscription.id} exceeded ${timeoutMs}ms on an ` +
+            'un-abortable transport — outcome UNKNOWN, not retried: the attempt may already have ' +
+            'reached the seat. Still-unread events re-enter the next flush.'
+        );
+        return 'unknown';
+    }
+
+    if (outcome === 'skipped') {
+        if (outcomeReason === 'target-presence-stale') {
+            // assertFreshTargetPresence already logged the targeted refusal warning inside beforeDispatch.
+        } else if (outcomeReason.startsWith('unknown-adapter:')) {
+            writeLog('ERROR', `[Wake Daemon] Unknown adapter '${adapter}' for subscription ${subscription.id}`);
+        } else if (outcomeReason === 'osascript-unsupported-app:undefined' || (adapter === 'osascript' && !meta.appName)) {
+            writeLog('ERROR', `[Wake Daemon] Cannot deliver subscription ${subscription.id}: harnessTargetMetadata.appName is missing/empty. Skipping delivery.${evidenceLabel}`);
+        } else if (outcomeReason === 'codex-focus-seed-missing') {
+            writeLog('WARN', `[Wake Daemon] Codex UI wake delivery refused for ${subscription.id}: no validated composer-focus primitive (codex-focus-seed-missing).`);
+        } else {
+            writeLog('WARN', `[Wake Daemon] Skipped delivery for ${subscription.id} via ${adapter}: ${outcomeReason}${evidenceLabel}`);
+        }
+        return 'skipped';
+    }
+
+    if (outcome === 'deferred') {
+        lastDeliveryFailureClassBySub.set(subscription.id, 'deferred');
+        writeLog('WARN', `[Wake Daemon] Deferred delivery for ${subscription.id} via ${adapter}: ${outcomeReason}${evidenceLabel}`);
         return 'failed';
     }
-    });
 
-    return deliveryPromise;
+    if (!outcomeReason && adapter !== 'test-fail') {
+        lastDeliveryFailureClassBySub.set(subscription.id, 'attempt-timeout');
+        writeLog('ERROR',
+            `[Wake Daemon] Delivery attempt for ${subscription.id} exceeded ${timeoutMs}ms — ` +
+            'resolved as failed (retry path); the abort cancelled the in-flight request.'
+        );
+    } else {
+        const reason = outcomeReason || 'test-fail adapter: simulated delivery failure';
+        lastDeliveryFailureClassBySub.set(subscription.id, classifyDeliveryFailure({message: reason}, adapter));
+        writeLog('ERROR', `[Wake Daemon] Failed to deliver via ${adapter}: ${reason}`);
+    }
+
+    return 'failed';
 }
 
 /**
@@ -2793,46 +1756,6 @@ function assertFreshTargetPresence(subscription, {addressType}) {
         `Failing closed; recipient will pick up the unread event on next turn.`
     );
     return false;
-}
-
-/**
- * @summary Posts a wake digest to a wake-dispatchable webhook address.
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {String} digest Wake digest body.
- * @param {String} webhookUrl Target webhook URL.
- * @returns {Promise<void>}
- */
-async function deliverViaWebhookUrl(subscription, digest, webhookUrl, abortSignal = null) {
-    let url;
-    try {
-        url = new URL(webhookUrl);
-    } catch (error) {
-        writeLog('ERROR',
-            `[Wake Daemon] Webhook wake refused for ${subscription.id}: ` +
-            `invalid webhookUrl instanceAddress. Failing closed.`
-        );
-        return;
-    }
-
-    const response = await fetch(url, {
-        method : 'POST',
-        headers: {
-            'content-type': 'application/json'
-        },
-        body: JSON.stringify({
-            subscriptionId: subscription.id,
-            digest
-        }),
-        // The attempt-bound signal: a hung POST aborts when the delivery owner's timeout fires,
-        // so no orphaned request outlives the timed-out attempt on this transport.
-        ...(abortSignal ? {signal: abortSignal} : {})
-    });
-
-    if (!response.ok) {
-        throw new Error(`webhookUrl POST failed with HTTP ${response.status}`);
-    }
-
-    writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via webhookUrl POST`);
 }
 
 /**

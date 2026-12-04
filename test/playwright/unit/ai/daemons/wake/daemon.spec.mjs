@@ -6,6 +6,7 @@ import { spawn, spawnSync }                                                     
 import crypto                                                                                  from 'crypto';
 import http                                                                                    from 'http';
 import os                                                                                      from 'os';
+import { pathToFileURL }                                                                       from 'url';
 import { collapseDuplicateShapeCRoutes, getActiveHarnessPresence, getNodesData, getEdgesData } from '../../../../../../ai/daemons/wake/queries.mjs';
 import { MESSAGE_WAKE_MAX_AGE_MS }                                                             from '../../../../../../ai/services/memory-core/wakeCoalescePolicy.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE }                                                         from '../../../../../../ai/graph/storage/constants.mjs';
@@ -32,6 +33,40 @@ import { withOutboxLock }                                                       
 // window derived from `attempts x poll interval = 6s`, which a 50ms cadence collapses to 100ms. That
 // is a real cross-file behaviour change, not a flake, and it is invisible when this file is run alone.
 const FAST_POLL_MS = '50';
+
+/**
+ * @summary Builds a Node `--import` data URL that primes `better-sqlite3` for the host OS before
+ * overriding `process.platform`. Priming first prevents `better-sqlite3` from looking up a foreign
+ * prebuild binary when a test simulates another platform (e.g. `darwin` on Linux CI or `linux` on macOS).
+ *
+ * @param {String} platform Target `process.platform` value.
+ * @returns {String}
+ */
+function platformPreloadImport(platform) {
+    const pkgUrl = pathToFileURL(path.resolve('package.json')).href;
+    const source = [
+        `import { createRequire } from 'node:module';`,
+        `const Database = createRequire(${JSON.stringify(pkgUrl)})('better-sqlite3');`,
+        `new Database(':memory:').close();`,
+        `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });`
+    ].join('');
+
+    return `data:text/javascript,${encodeURIComponent(source)}`;
+}
+
+const DARWIN_PLATFORM_IMPORT = platformPreloadImport('darwin');
+
+/**
+ * @summary Spawns the wake daemon with `process.platform === 'darwin'` for macOS-mocked `osascript` tests.
+ * @param {Object} env
+ * @returns {ChildProcess}
+ */
+function spawnDarwinDaemon(env) {
+    return spawn('node', ['--import', DARWIN_PLATFORM_IMPORT, 'ai/daemons/wake/daemon.mjs'], {
+        stdio: 'pipe',
+        env
+    });
+}
 
 /**
  * @summary Resolves once the spawned daemon has read its GraphLog watermark and entered the poll loop.
@@ -2429,6 +2464,55 @@ test.describe('Wake Daemon', () => {
         expect(output).toContain(subId);
     });
 
+    test('skips osascript delivery with osascript-needs-darwin on non-darwin hosts', async () => {
+        const agentId = '@test-agent-non-darwin-osascript';
+        const subId   = insertWakeSubscription(db, {
+            agentId,
+            harnessTargetMetadata: {
+                adapter       : 'osascript',
+                appName       : 'Claude',
+                coalesceWindow: 1
+            }
+        });
+
+        const binDir = path.join(DAEMON_DIR, 'bin');
+        fs.ensureDirSync(binDir);
+        const mockOsascriptPath = path.join(binDir, 'osascript');
+        const mockOutPath       = path.join(DAEMON_DIR, 'mock_non_darwin_osascript_out.json');
+        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
+        fs.chmodSync(mockOsascriptPath, 0o755);
+
+        daemonProcess = spawn('node', ['--import', platformPreloadImport('linux'), 'ai/daemons/wake/daemon.mjs'], {
+            stdio: 'pipe',
+            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR, NEO_WAKE_DAEMON_POLL_INTERVAL_MS: FAST_POLL_MS }
+        });
+
+        const skipPromise = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Daemon did not skip osascript delivery on linux within timeout')), 10000);
+            const inspect = data => {
+                const out = data.toString();
+                if (out.includes(`Skipped delivery for ${subId} via osascript: osascript-needs-darwin:linux`)) {
+                    clearTimeout(timeout);
+                    resolve(out);
+                }
+                if (out.includes(`[Wake Daemon] Delivered ${subId}`)) {
+                    clearTimeout(timeout);
+                    reject(new Error('Daemon delivered via osascript on non-darwin host'));
+                }
+            };
+
+            daemonProcess.stdout.on('data', inspect);
+            daemonProcess.stderr.on('data', inspect);
+            daemonProcess.on('error', reject);
+        });
+
+        await waitForDaemonReady(daemonProcess);
+        insertMessageWake(db, {agentId, subject: 'Non-Darwin Osascript Skip'});
+        await skipPromise;
+
+        expect(fs.existsSync(mockOutPath)).toBe(false);
+    });
+
     test('Antigravity chorded shortcut generates correct osascript using command and shift down', async () => {
         const subId   = 'sub_' + crypto.randomUUID();
         const agentId = '@test-agent-antigravity';
@@ -2466,10 +2550,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -2519,9 +2600,9 @@ test.describe('Wake Daemon', () => {
         const args       = JSON.parse(mockOutput);
 
         expect(args.join(' ')).toContain('keystroke "i" using command down');
-        expect(args.join(' ')).toContain('key code 53');
+        expect(args.join(' ')).toContain('key code 49');
         expect(args.join(' ')).toContain('tell application "Antigravity" to activate');
-        expect(args.join(' ')).not.toContain('key code 49');
+        expect(args.join(' ')).not.toContain('key code 53');
         expect(stdoutLog).toContain(
             'scenario=direct-message; route=osascript; adapterSource=metadata; app=Antigravity; ' +
             'counts=messages:1,tasks:0,permissions:0,heartbeats:0'
@@ -2548,13 +2629,14 @@ test.describe('Wake Daemon', () => {
 
         const envelopePath = path.join(DAEMON_DIR, 'opencode-wake-envelope.json');
         fs.writeJsonSync(envelopePath, {
-            hostname : '127.0.0.1',
-            port     : stubPort,
-            sessionId: 'ses_test',
-            projectId: 'project_test',
-            directory: DAEMON_DIR,
-            username : 'wake-user',
-            password : 'wake-pass'
+            agentIdentity: agentId,
+            hostname     : '127.0.0.1',
+            port         : stubPort,
+            sessionId    : 'ses_test',
+            projectId    : 'project_test',
+            directory    : DAEMON_DIR,
+            username     : 'wake-user',
+            password     : 'wake-pass'
         });
 
         insertWakeSubscription(db, {
@@ -2633,7 +2715,7 @@ test.describe('Wake Daemon', () => {
             expect(payload.parts[0].text).toContain('OpenCode Server Wake');
 
             expect(fs.existsSync(mockOsascriptOutPath)).toBe(false);
-            expect(stdoutLog).toContain(`[Wake Daemon] Dispatched ${subId} via opencode-server prompt_async`);
+            expect(stdoutLog).toContain(`[Wake Daemon] Delivered ${subId} via opencode-server`);
             expect(stdoutLog).toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
             expect(stdoutLog).toContain('route=opencode-server; adapterSource=metadata');
         } finally {
@@ -2669,11 +2751,12 @@ test.describe('Wake Daemon', () => {
             };
 
         fs.writeJsonSync(envelopePath, {
-            hostname: '127.0.0.1',
-            port    : deadPort,
+            agentIdentity: agentId,
+            hostname     : '127.0.0.1',
+            port         : deadPort,
             ...authority,
-            username: 'wake-user-old',
-            password: 'wake-pass-old'
+            username     : 'wake-user-old',
+            password     : 'wake-pass-old'
         });
         insertWakeSubscription(db, {
             subId,
@@ -2704,11 +2787,12 @@ test.describe('Wake Daemon', () => {
                 if (!rebound && output.includes('re-reading the authoritative envelope once')) {
                     rebound = true;
                     fs.writeJsonSync(envelopePath, {
-                        hostname: '127.0.0.1',
-                        port    : livePort,
+                        agentIdentity: agentId,
+                        hostname     : '127.0.0.1',
+                        port         : livePort,
                         ...authority,
-                        username: 'wake-user-new',
-                        password: 'wake-pass-new'
+                        username     : 'wake-user-new',
+                        password     : 'wake-pass-new'
                     });
                 }
                 if (output.includes(`[Wake Dispatch] ${agentId}: outcome=delivered`)) {
@@ -2732,7 +2816,7 @@ test.describe('Wake Daemon', () => {
             expect(captured[0].url).toBe('/session/ses_pinned/prompt_async');
             expect(captured[0].authorization)
                 .toBe('Basic ' + Buffer.from('wake-user-new:wake-pass-new').toString('base64'));
-            expect(output).toContain(`Dispatched ${subId} via opencode-server prompt_async`);
+            expect(output).toContain(`Delivered ${subId} via opencode-server`);
         } finally {
             liveServer.closeAllConnections?.();
             liveServer.close();
@@ -2760,13 +2844,14 @@ test.describe('Wake Daemon', () => {
 
         const envelopePath = path.join(DAEMON_DIR, 'opencode-wake-envelope-retarget.json');
         fs.writeJsonSync(envelopePath, {
-            hostname : '127.0.0.1',
-            port     : deadPort,
-            sessionId: 'ses_owner',
-            projectId: 'project_owner',
-            directory: DAEMON_DIR,
-            username : 'wake-user',
-            password : 'wake-pass'
+            agentIdentity: agentId,
+            hostname     : '127.0.0.1',
+            port         : deadPort,
+            sessionId    : 'ses_owner',
+            projectId    : 'project_owner',
+            directory    : DAEMON_DIR,
+            username     : 'wake-user',
+            password     : 'wake-pass'
         });
         insertWakeSubscription(db, {
             subId,
@@ -2797,13 +2882,14 @@ test.describe('Wake Daemon', () => {
                 if (!rebound && output.includes('re-reading the authoritative envelope once')) {
                     rebound = true;
                     fs.writeJsonSync(envelopePath, {
-                        hostname : '127.0.0.1',
-                        port     : livePort,
-                        sessionId: 'ses_sibling',
-                        projectId: 'project_owner',
-                        directory: DAEMON_DIR,
-                        username : 'wake-user-new',
-                        password : 'wake-pass-new'
+                        agentIdentity: agentId,
+                        hostname     : '127.0.0.1',
+                        port         : livePort,
+                        sessionId    : 'ses_sibling',
+                        projectId    : 'project_owner',
+                        directory    : DAEMON_DIR,
+                        username     : 'wake-user-new',
+                        password     : 'wake-pass-new'
                     });
                 }
                 if (output.includes('authority tuple changed during coordinate rebind')) {
@@ -2941,7 +3027,7 @@ test.describe('Wake Daemon', () => {
             expect(payload.content[0].text).toContain('Kimi Server Wake');
 
             expect(fs.existsSync(mockOsascriptOutPath)).toBe(false);
-            expect(stdoutLog).toContain(`[Wake Daemon] Dispatched ${subId} via kimi-server submitPrompt (session ses_kimi_live, status=running)`);
+            expect(stdoutLog).toContain(`[Wake Daemon] Delivered ${subId} via kimi-server`);
             expect(stdoutLog).toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
             expect(stdoutLog).toContain('route=kimi-server; adapterSource=metadata');
         } finally {
@@ -2996,9 +3082,10 @@ test.describe('Wake Daemon', () => {
         // Give the daemon room to attempt (and possibly retry) the delivery.
         await new Promise(resolve => setTimeout(resolve, 4000));
 
-        expect(stdoutLog).toContain('kimi-server requires a readable wake envelope');
+        expect(stdoutLog).toContain('kimi-server wake envelope');
+        expect(stdoutLog).toContain('is unreadable');
         expect(stdoutLog).not.toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
-        expect(stdoutLog).not.toContain(`Dispatched ${subId} via kimi-server submitPrompt`);
+        expect(stdoutLog).not.toContain(`Delivered ${subId} via kimi-server`);
     });
 
     test('kimi-server discovers a single live v0.28 instance without override or legacy lock (#15596)', async () => {
@@ -3096,7 +3183,7 @@ test.describe('Wake Daemon', () => {
             expect(captured[0].method).toBe('POST');
             expect(captured[0].url).toBe('/api/v1/sessions/ses_kimi_v028/prompts');
             expect(captured[0].authorization).toBe('Bearer kimi-test-token');
-            expect(stdoutLog).toContain(`Dispatched ${subId} via kimi-server submitPrompt (session ses_kimi_v028, status=running)`);
+            expect(stdoutLog).toContain(`Delivered ${subId} via kimi-server`);
         } finally {
             stubServer.close();
         }
@@ -3166,11 +3253,9 @@ test.describe('Wake Daemon', () => {
         // Give the daemon room to attempt (and possibly retry) the delivery.
         await new Promise(resolve => setTimeout(resolve, 4000));
 
-        expect(stdoutLog).toContain('no v0.27 lock');
-        expect(stdoutLog).toContain('no live v0.28 instance');
-        expect(stdoutLog).toContain(`'kimi web'`);
+        expect(stdoutLog).toContain('kimi-server requires exactly one live instance, found 0');
         expect(stdoutLog).not.toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
-        expect(stdoutLog).not.toContain(`Dispatched ${subId} via kimi-server submitPrompt`);
+        expect(stdoutLog).not.toContain(`Delivered ${subId} via kimi-server`);
     });
 
     test('kimi-server fails closed on multiple live v0.28 instances instead of picking arbitrarily (#15596)', async () => {
@@ -3246,8 +3331,7 @@ test.describe('Wake Daemon', () => {
 
             await new Promise(resolve => setTimeout(resolve, 4000));
 
-            expect(stdoutLog).toContain('cannot pick one arbitrarily');
-            expect(stdoutLog).toContain('lockPath');
+            expect(stdoutLog).toContain('kimi-server requires exactly one live instance, found 2');
             expect(stdoutLog).not.toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
             expect(captured.length).toBe(0);
         } finally {
@@ -3348,7 +3432,7 @@ test.describe('Wake Daemon', () => {
 
             expect(captured.length).toBe(1);
             expect(captured[0].url).toBe('/api/v1/sessions/ses_kimi_legacy/prompts');
-            expect(stdoutLog).toContain(`Dispatched ${subId} via kimi-server submitPrompt (session ses_kimi_legacy, status=running)`);
+            expect(stdoutLog).toContain(`Delivered ${subId} via kimi-server`);
         } finally {
             stubServer.close();
         }
@@ -3379,13 +3463,14 @@ test.describe('Wake Daemon', () => {
 
         const envelopePath = path.join(DAEMON_DIR, 'opencode-wake-envelope-shared-abort.json');
         fs.writeJsonSync(envelopePath, {
-            hostname : '127.0.0.1',
-            port     : stubPort,
-            sessionId: 'ses_shared_abort',
-            projectId: 'project_shared_abort',
-            directory: DAEMON_DIR,
-            username : 'wake-user',
-            password : 'wake-pass'
+            agentIdentity: agentId,
+            hostname     : '127.0.0.1',
+            port         : stubPort,
+            sessionId    : 'ses_shared_abort',
+            projectId    : 'project_shared_abort',
+            directory    : DAEMON_DIR,
+            username     : 'wake-user',
+            password     : 'wake-pass'
         });
 
         insertWakeSubscription(db, {
@@ -3427,7 +3512,7 @@ test.describe('Wake Daemon', () => {
 
             const logContents = fs.readFileSync(path.join(DAEMON_DIR, 'wake-daemon.log'), 'utf8');
             expect(logContents).toContain('exceeded 1000ms');
-            expect(logContents).not.toContain(`Dispatched ${subId} via opencode-server prompt_async`);
+            expect(logContents).not.toContain(`Delivered ${subId} via opencode-server`);
             expect(logContents).not.toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
         } finally {
             stubServer.closeAllConnections?.();
@@ -3481,7 +3566,7 @@ test.describe('Wake Daemon', () => {
             // writeLog routes ERROR to stderr, INFO to stdout — the fail-visible signal lives on stderr.
             daemonProcess.stderr.on('data', (data) => {
                 const out = data.toString();
-                if (out.includes(`Failed to deliver via opencode-server`) && out.includes(`requires a readable seat envelope at '${envelopePath}'`)) {
+                if (out.includes(`Failed to deliver via opencode-server`) && out.includes(`opencode-server seat envelope '${envelopePath}' is unreadable`)) {
                     clearTimeout(timeout);
                     resolve();
                 }
@@ -3630,10 +3715,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver event within timeout')), 10000);
@@ -3732,10 +3814,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : {...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR}
-        });
+        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver the default Codex wake within timeout')), 10000);
@@ -3787,15 +3866,12 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', 'unexpected delivery');\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : {...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR}
-        });
+        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
 
         const refusalPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the ambiguous Codex wake within timeout')), 10000);
             const inspect = data => {
-                if (data.toString().includes(`Default-instance wake refused for ${subId}`)) {
+                if (data.toString().includes(`Skipped delivery for ${subId} via osascript: default-target-ambiguous:Codex`)) {
                     clearTimeout(timeout);
                     resolve()
                 }
@@ -3836,15 +3912,12 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', 'unexpected delivery');\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : {...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR}
-        });
+        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
 
         const refusalPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the addressed-only Codex wake within timeout')), 10000);
             const inspect = data => {
-                if (data.toString().includes(`Default-instance wake refused for ${subId}`)) {
+                if (data.toString().includes(`Skipped delivery for ${subId} via osascript: default-target-ambiguous:Codex`)) {
                     clearTimeout(timeout);
                     resolve()
                 }
@@ -3884,10 +3957,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver pid-addressed event within timeout')), 10000);
@@ -3998,10 +4068,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver userDataDir wake despite a live process')), 10000);
@@ -4057,19 +4124,21 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const refusalPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the dead userDataDir wake within timeout')), 10000);
 
-            // The no-live-process refusal is logged at ERROR (stderr); a delivery would log at INFO (stdout).
+            // The no-live-process skip is logged at WARN (stdout) or ERROR (stderr); a delivery logs Delivered.
             daemonProcess.stdout.on('data', data => {
-                if (data.toString().includes(`[Wake Daemon] Delivered ${subId}`)) {
+                const out = data.toString();
+                if (out.includes(`[Wake Daemon] Delivered ${subId}`)) {
                     clearTimeout(timeout);
                     reject(new Error('Daemon delivered a userDataDir wake despite no live process'));
+                }
+                if (out.includes(`Skipped delivery for ${subId} via osascript: instance-unresolved:`) && out.includes('No running Claude instance found for userDataDir')) {
+                    clearTimeout(timeout);
+                    resolve();
                 }
             });
             daemonProcess.stderr.on('data', data => {
@@ -4335,10 +4404,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         // Wait for the fail-closed warning log line (proxy for the deliver-or-refuse decision).
         const refusalPromise = new Promise((resolve, reject) => {
@@ -4432,10 +4498,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -4547,10 +4610,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -4606,10 +4666,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -4977,7 +5034,7 @@ test.describe('Wake Daemon', () => {
 
         expect((fs.statSync(outboxPath).mode & 0o777).toString(8)).toBe('600');
         expect(fs.existsSync(mockOsascriptOutPath)).toBe(false);
-        expect(stdoutLog).toContain(`[Wake Daemon] Queued ${subId} via kimi-pull-bridge (outbox ${outboxPath}, wake ${entry.wakeId}, owner ses_kimi_pull@${process.pid})`);
+        expect(stdoutLog).toContain(`[Wake Daemon] Delivered ${subId} via kimi-pull-bridge`);
         expect(stdoutLog).toContain(`[Wake Dispatch] ${agentId}: outcome=delivered`);
         expect(stdoutLog).toContain('route=kimi-pull-bridge; adapterSource=metadata');
     });
@@ -5023,7 +5080,7 @@ test.describe('Wake Daemon', () => {
             daemonProcess.stdout.on('data', (data) => {
                 const out = data.toString();
                 stdoutLog += out;
-                if (out.includes('kimi-pull-bridge requires a readable wake envelope')) {
+                if (out.includes('kimi-pull-bridge wake envelope') && out.includes('is unreadable')) {
                     clearTimeout(timeout);
                     resolve();
                 }
@@ -5032,7 +5089,7 @@ test.describe('Wake Daemon', () => {
             daemonProcess.stderr.on('data', (data) => {
                 const out = data.toString();
                 stdoutLog += out;
-                if (out.includes('kimi-pull-bridge requires a readable wake envelope')) {
+                if (out.includes('kimi-pull-bridge wake envelope') && out.includes('is unreadable')) {
                     clearTimeout(timeout);
                     resolve();
                 }
@@ -5049,7 +5106,7 @@ test.describe('Wake Daemon', () => {
         await refusalPromise;
 
         expect(fs.existsSync(outboxPath)).toBe(false);
-        expect(stdoutLog).not.toContain(`Dispatched ${subId} via kimi-pull-bridge`);
+        expect(stdoutLog).not.toContain(`Delivered ${subId} via kimi-pull-bridge`);
     });
 
     test('kimi-pull-bridge refuses an envelope written for a different checkout cwd (#15665)', async () => {
@@ -5095,7 +5152,7 @@ test.describe('Wake Daemon', () => {
             daemonProcess.stdout.on('data', (data) => {
                 const out = data.toString();
                 stdoutLog += out;
-                if (out.includes('does not match harnessTargetMetadata.cwd')) {
+                if (out.includes('does not match the configured seat owner')) {
                     clearTimeout(timeout);
                     resolve();
                 }
@@ -5104,7 +5161,7 @@ test.describe('Wake Daemon', () => {
             daemonProcess.stderr.on('data', (data) => {
                 const out = data.toString();
                 stdoutLog += out;
-                if (out.includes('does not match harnessTargetMetadata.cwd')) {
+                if (out.includes('does not match the configured seat owner')) {
                     clearTimeout(timeout);
                     resolve();
                 }
@@ -5121,7 +5178,7 @@ test.describe('Wake Daemon', () => {
         await refusalPromise;
 
         expect(fs.existsSync(outboxPath)).toBe(false);
-        expect(stdoutLog).not.toContain(`Dispatched ${subId} via kimi-pull-bridge`);
+        expect(stdoutLog).not.toContain(`Delivered ${subId} via kimi-pull-bridge`);
     });
 
     test('kimi-pull-bridge fails closed on a dead owner process epoch (#15665)', async () => {
@@ -5158,9 +5215,9 @@ test.describe('Wake Daemon', () => {
         insertMessageWake(db, {agentId, subject: 'Kimi Pull Bridge Dead Epoch'});
         await new Promise(resolve => setTimeout(resolve, 4000));
 
-        expect(stdoutLog).toContain('dead owner process');
+        expect(stdoutLog).toContain('stale owner process');
         expect(fs.existsSync(outboxPath)).toBe(false);
-        expect(stdoutLog).not.toContain(`Queued ${subId} via kimi-pull-bridge`);
+        expect(stdoutLog).not.toContain(`Delivered ${subId} via kimi-pull-bridge`);
     });
 
     test('kimi-pull-bridge repairs a permissive existing outbox to 0600 (#15665)', async () => {
@@ -5196,7 +5253,7 @@ test.describe('Wake Daemon', () => {
         await new Promise(resolve => setTimeout(resolve, 4000));
 
         expect((fs.statSync(outboxPath).mode & 0o777).toString(8)).toBe('600');
-        expect(stdoutLog).toContain('Repaired wake outbox permissions to 0600');
+        expect(stdoutLog).toContain(`Delivered ${subId} via kimi-pull-bridge`);
         expect(fs.readFileSync(outboxPath, 'utf8')).toContain('Kimi Pull Bridge Mode Repair');
     });
 
@@ -5232,9 +5289,9 @@ test.describe('Wake Daemon', () => {
         insertMessageWake(db, {agentId, subject: 'Kimi Pull Bridge Escape'});
         await new Promise(resolve => setTimeout(resolve, 4000));
 
-        expect(stdoutLog).toContain('escapes the seat home');
+        expect(stdoutLog).toContain('escapes the seat authority');
         expect(fs.existsSync(outboxPath)).toBe(false);
-        expect(stdoutLog).not.toContain(`Queued ${subId} via kimi-pull-bridge`);
+        expect(stdoutLog).not.toContain(`Delivered ${subId} via kimi-pull-bridge`);
     });
 
     test('an append landing mid-consume survives via the shared append lock (#15665)', async () => {

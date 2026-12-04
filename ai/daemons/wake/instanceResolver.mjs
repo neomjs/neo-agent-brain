@@ -396,3 +396,24 @@ export async function getDefaultInstanceTarget({appName, exec = execFileAsync} =
 export async function getDefaultInstancePid(options = {}) {
     return (await getDefaultInstanceTarget(options)).pid;
 }
+
+/**
+ * @summary Reads the OS command line for a single process id via `ps`, returning `null` when unavailable.
+ * @param {Number} pid Positive integer process id.
+ * @param {Object} [options]
+ * @param {Function} [options.exec=execFileAsync] Injectable `(cmd, args) => Promise<{stdout}>` for tests.
+ * @returns {Promise<String|null>}
+ */
+export async function readProcessCommand(pid, {exec = execFileAsync} = {}) {
+    if (!Number.isInteger(pid) || pid <= 0) {
+        return null;
+    }
+
+    try {
+        const {stdout} = await exec('ps', ['-p', String(pid), '-o', 'command=']);
+        const command  = String(stdout || '').trim();
+        return command || null;
+    } catch {
+        return null;
+    }
+}

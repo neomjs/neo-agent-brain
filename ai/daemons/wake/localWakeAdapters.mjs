@@ -41,6 +41,16 @@ import {
 import {selectWakeDirective} from './wakeLaneDirective.mjs';
 
 const LOOPBACK_HOSTS     = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * @summary Returns true when a URL or envelope hostname resolves to a local loopback literal.
+ * @param {String} hostname
+ * @returns {Boolean}
+ * @private
+ */
+function isLoopbackHost(hostname) {
+    return LOOPBACK_HOSTS.has(String(hostname || '').toLowerCase().replace(/^\[|\]$/g, ''));
+}
 const ABORTABLE_ADAPTERS = new Set([
     'opencode-server',
     'kimi-server',
@@ -174,9 +184,9 @@ function formatPullRequestStateEcho(summary = {}) {
  * `unknown` for a non-abortable adapter while the underlying serialized promise settles; later
  * dispatches still remain queued behind that real completion.
  *
- * @param {Object} record Durable receiver record.
- * @param {Object} [dependencies] Injectable host effects for tests.
- * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'failed'|'skipped',outcomeReason:String}>}
+ * @param {Object} record Durable receiver record (optional pre-built `record.digest` overrides `formatLocalWakeDigest(record.envelope)`).
+ * @param {Object} [dependencies] Injectable host effects and optional serialized `beforeDispatch` gate.
+ * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'failed'|'skipped'|'deferred',outcomeReason:String}>}
  *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured. The receiver
  *   accepts either, so the reason channel is additive and no caller needs updating to keep working.
  *   A skip always names its cause ({@link skipped}).
@@ -189,8 +199,11 @@ export async function dispatchLocalWake(record, dependencies = {}) {
     const timeoutMs      = adapterConfig.attemptTimeoutMs;
     const controller     = new AbortController();
     const rotation       = isSessionRotation(record?.envelope);
-    // A rotation types its own first prompt; a wake types the formatted digest.
-    const digest    = rotation ? rotationPrompt(record.envelope) : formatLocalWakeDigest(record?.envelope);
+    // A rotation types its own first prompt; a caller-supplied digest preserves coalesced
+    // wording and submit nonces; otherwise format the Shape-B envelope.
+    const digest = rotation
+        ? rotationPrompt(record.envelope)
+        : (typeof record?.digest === 'string' ? record.digest : formatLocalWakeDigest(record?.envelope));
     const abortable = meta.addressType === 'webhookUrl' || ABORTABLE_ADAPTERS.has(adapter);
 
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -251,6 +264,13 @@ const skipped = outcomeReason => ({outcome: 'skipped', outcomeReason: outcomeRea
  * @private
  */
 async function performDispatch({adapter, adapterConfig, digest, meta, record, signal, dependencies}) {
+    if (typeof dependencies.beforeDispatch === 'function') {
+        const gate = await dependencies.beforeDispatch({adapter, meta, record});
+        if (gate === false || gate?.allow === false) {
+            return skipped(gate?.reason || 'before-dispatch-refused');
+        }
+    }
+
     const effects = {
         fetch           : globalThis.fetch,
         fs,
@@ -292,7 +312,7 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         return {outcome: 'failed', outcomeReason: `session-rotate-unsupported-adapter:${adapter}`}
     }
     if (meta.addressType === 'webhookUrl' && meta.instanceAddress) {
-        await deliverWebhook({digest, effects, meta, signal});
+        await deliverWebhook({digest, effects, meta, record, signal});
         return 'delivered';
     }
     if (adapter === 'codex-app-server') {
@@ -324,7 +344,7 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         return 'delivered';
     }
     if (adapter === 'webhook') {
-        await deliverWebhook({digest, effects, meta, signal});
+        await deliverWebhook({digest, effects, meta, record, signal});
         return 'delivered';
     }
     if (adapter === 'osascript') {
@@ -352,6 +372,7 @@ async function deliverOpenCode({digest, effects, meta, record, signal}) {
     } catch (error) {
         if (!isConnectionRefused(error) || signal.aborted) throw error;
 
+        effects.log.warn?.(`[Wake Receiver] opencode-server target refused connection for ${record.subscriptionId}; re-reading the authoritative envelope once.`);
         await new Promise(resolve => setTimeout(resolve, OPENCODE_REBIND_SETTLE_MS));
 
         const rebound = await readOpenCodeEnvelope(effects, envelopePath);
@@ -408,7 +429,7 @@ async function readOpenCodeEnvelope(effects, envelopePath) {
     }
     if (!path.isAbsolute(directory)) throw new Error('opencode-server envelope requires an absolute directory');
     if (!validPort(port)) throw new Error('opencode-server envelope requires a valid port');
-    if (!LOOPBACK_HOSTS.has(hostname)) throw new Error('opencode-server envelope requires loopback');
+    if (!isLoopbackHost(hostname)) throw new Error('opencode-server envelope requires loopback');
 
     return {agentIdentity, hostname, port, sessionId, projectId, directory, username, password};
 }
@@ -508,7 +529,7 @@ async function deliverKimiServer({digest, effects, meta, signal}) {
     const {host, port} = await resolveKimiCoordinates(effects, meta);
     const token        = String(await effects.fs.readFile(tokenPath, 'utf8')).trim();
 
-    if (!LOOPBACK_HOSTS.has(host) || !validPort(port) || token.length === 0) {
+    if (!isLoopbackHost(host) || !validPort(port) || token.length === 0) {
         throw new Error('kimi-server has invalid loopback coordinates or token');
     }
 
@@ -629,14 +650,15 @@ async function deliverKimiPullBridge({digest, effects, meta, record}) {
  * @summary Delivers through a configured loopback webhook adapter.
  * @private
  */
-async function deliverWebhook({digest, effects, meta, signal}) {
+async function deliverWebhook({digest, effects, meta, record, signal}) {
     const url = new URL(meta.instanceAddress || meta.url || '');
-    if (!LOOPBACK_HOSTS.has(url.hostname)) throw new Error('local webhook adapter requires loopback');
+    if (!isLoopbackHost(url.hostname)) throw new Error('local webhook adapter requires loopback');
 
+    const payload  = record?.subscriptionId ? {subscriptionId: record.subscriptionId, digest} : {digest};
     const response = await effects.fetch(url, {
         method : 'POST',
         headers: {'content-type': 'application/json'},
-        body   : JSON.stringify({digest}),
+        body   : JSON.stringify(payload),
         signal
     });
     if (!response.ok) throw new Error(`local webhook adapter failed with HTTP ${response.status}`);
