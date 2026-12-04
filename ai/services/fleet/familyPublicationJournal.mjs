@@ -8,7 +8,7 @@ import {validateIdentityPublicationObservation}               from '../shared/id
 import {familyIntentKey, familyMembershipKey, familyQueueKey} from '../shared/identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier, validateIdentityPublicationOperation}
     from '../shared/identityPublicationOperation.mjs';
-import {normalizeExpectedPlaneTarget}                                            from './mcpWireParsing.mjs';
+import {normalizeExpectedPlaneTarget}                         from './mcpWireParsing.mjs';
 
 /**
  * @module ai/services/fleet/familyPublicationJournal
@@ -286,6 +286,19 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
         /** @summary Reads the status and exact logical bytes retained for an original operation. */
         read(operationId) {
             return transact(entries => describe(find(entries, operationId)));
+        },
+
+        /** @summary Reads a retained manual declaration by `(principal, seatId, retryToken)`, or null if absent. */
+        readByIntent({principal, seatId, retryToken} = {}) {
+            if (!isIdentityPublicationIdentifier(principal) || !isIdentityPublicationIdentifier(seatId) ||
+                !isIdentityPublicationIdentifier(retryToken)) {
+                throw refused('invalid-retry-token');
+            }
+            const intentKey = familyIntentKey({planeId: target.planeId, principal, seatId, retryToken});
+            return transact(entries => {
+                const entry = entries.find(item => item.record.intentKey === intentKey);
+                return entry ? describe(entry) : null;
+            });
         },
 
         /** @summary Records dispatch once for the queue head, after the caller proves issuance authority. */
