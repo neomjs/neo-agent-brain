@@ -2,7 +2,7 @@ import crypto                                                         from 'cryp
 import fs                                                             from 'fs';
 import path                                                           from 'path';
 import {isDeepStrictEqual}                                            from 'node:util';
-import aiConfig                                                       from '../../config.mjs';
+import AiConfig                                                       from '../../config.mjs';
 import Base                                                           from 'neo.mjs/src/core/Base.mjs';
 import Observable                                                     from 'neo.mjs/src/core/Observable.mjs';
 import {HARNESS_TYPES}                                                from '../../../src/fleet/contract/harnessTypes.mjs';
@@ -597,7 +597,7 @@ class FleetRegistryService extends Base {
                 ...account,
                 // provider-login resolves via the AiConfig SSOT leaf when unset (no service-local
                 // default shadow); an explicit arg wins on creation.
-                modelProvider: modelProvider || aiConfig.modelProvider,
+                modelProvider: modelProvider || AiConfig.modelProvider,
                 metadata,
                 mcpServers   : matrix,
                 mcpTarget    : target,
@@ -1356,7 +1356,7 @@ class FleetRegistryService extends Base {
             lease.assertCurrent();
         }
 
-        const proved = await readSeatForgeSubject({agent: {...agent, ...account}, credential, fetchFn});
+        const proved  = await readSeatForgeSubject({agent: {...agent, ...account}, credential, fetchFn});
         const subject = normalizeStoredSubject(proved);
         if (!subject) return {state: 'unavailable', code: 'lifecycle-subject-unavailable'};
 
@@ -1367,9 +1367,9 @@ class FleetRegistryService extends Base {
         }
 
         const
-            incarnation         = current.bindingIncarnation,
-            nextAgents          = new Map(this.agents),
-            nextTransitions     = this.publicationTransitions.map(item =>
+            incarnation     = current.bindingIncarnation,
+            nextAgents      = new Map(this.agents),
+            nextTransitions = this.publicationTransitions.map(item =>
                 item.incarnation === incarnation && !item.subject ? {...item, subject} : item),
             nextPendingRemovals = this.pendingRemovals.map(item =>
                 item.incarnation === incarnation && !item.subject ? {...item, subject} : item);
@@ -1451,11 +1451,11 @@ class FleetRegistryService extends Base {
             nextAgents          = new Map(this.agents),
             nextPendingRemovals = this.pendingRemovals.filter(item => item.removalId !== pending.removalId),
             retireTransition    = {
-                effectiveAt        : Math.max(checked.completedAt, Date.now()),
-                id                 : pending.retireOperationId,
-                incarnation        : pending.incarnation,
-                kind               : 'retire',
-                removal            : {
+                effectiveAt: Math.max(checked.completedAt, Date.now()),
+                id         : pending.retireOperationId,
+                incarnation: pending.incarnation,
+                kind       : 'retire',
+                removal    : {
                     completedAt: checked.completedAt,
                     operationId: pending.removalId,
                     outcome    : 'removed'
@@ -2221,7 +2221,7 @@ class FleetRegistryService extends Base {
      * @private
      */
     getSigningKey({create = true} = {}) {
-        if (aiConfig.fleet.signingKey) return crypto.createPrivateKey(aiConfig.fleet.signingKey);
+        if (AiConfig.fleet.signingKey) return crypto.createPrivateKey(AiConfig.fleet.signingKey);
 
         const file = this.signingKeyPath();
         if (fs.existsSync(file)) return crypto.createPrivateKey(fs.readFileSync(file, 'utf8'));
@@ -2246,7 +2246,7 @@ class FleetRegistryService extends Base {
         if (key.asymmetricKeyType !== 'ed25519') throw new Error('Fleet Bridge signing authority must be Ed25519.');
         return {
             version        : 1,
-            source         : aiConfig.fleet.signingKey ? 'config' : 'registry-file',
+            source         : AiConfig.fleet.signingKey ? 'config' : 'registry-file',
             registryRoot   : fs.realpathSync(this.getDataDir()),
             publicKeySha256: crypto.createHash('sha256')
                 .update(crypto.createPublicKey(key).export({type: 'spki', format: 'der'})).digest('hex')
@@ -2274,7 +2274,7 @@ class FleetRegistryService extends Base {
      * @private
      */
     getDataDir() {
-        return this.dataDir || aiConfig.fleet.dataDir;
+        return this.dataDir || AiConfig.fleet.dataDir;
     }
 
     /**
@@ -2283,7 +2283,7 @@ class FleetRegistryService extends Base {
      * @returns {String}
      */
     getAgentsRoot() {
-        return this.agentsRoot || aiConfig.fleet.agentsRoot;
+        return this.agentsRoot || AiConfig.fleet.agentsRoot;
     }
 
     /** @returns {String} @private */
