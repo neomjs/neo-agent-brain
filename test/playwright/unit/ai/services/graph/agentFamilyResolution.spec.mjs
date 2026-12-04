@@ -505,5 +505,17 @@ test.describe('ai/services/graph/agentFamilyResolution — outside authors', () 
         }), aliasFamilies)).toMatchObject({repairEvidenceUnavailable: true, repairEvidenceCode: 'repair-commit-identity-unavailable', crossFamily: null});
         expect(resolveCrossFamilyVerdict({...aliasRepaired, headRefOid: OID_3, reviews: approvedOnHead(OID_3, 'seat-gpt')}, aliasFamilies))
             .toMatchObject({repairEvidenceUnavailable: true, repairEvidenceCode: 'repair-commit-head-mismatch', crossFamily: null});
+
+        const truncatedMechPr = outsidePr({
+            body                       : 'Plain outside PR.', headRefOid: OID_2, commitsTotalCount: 2,
+            assistanceReceiptsTruncated: true,
+            commits                    : [openerCommit, {oid: OID_2, author: {login: 'seat-gpt'}, committer: {login: 'seat-gpt'}, parents: {totalCount: 1, oids: [OID_1]},
+                diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-x\r\n+x'}]}}],
+            reviews: approvedOnHead(OID_2, 'seat-gpt')
+        });
+        expect(resolveCrossFamilyVerdict(truncatedMechPr, aliasFamilies))
+            .toMatchObject({repairEvidenceUnavailable: true, repairEvidenceCode: 'repair-receipt-comments-truncated', repairAuthorIds: [], crossFamily: null});
+        expect(resolveCrossFamilyVerdict({...aliasRepaired, assistanceReceiptsTruncated: true, reviews: approvedOnHead(OID_2, 'seat-gpt')}, aliasFamilies))
+            .toMatchObject({repairEvidenceUnavailable: false, repairAuthorIds: ['neo-gemini-julia'], crossFamily: true});
     });
 });

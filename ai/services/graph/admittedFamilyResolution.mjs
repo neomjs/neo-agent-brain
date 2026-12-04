@@ -228,14 +228,15 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
             }
             const
                 repair   = evaluateOutsideRepairCommits({
-                    assistanceReceipts  : pr.assistanceReceipts ?? [],
-                    commits             : pr.commits,
-                    commitsComplete     : pr.commitsComplete === true,
-                    commitsTotalCount   : pr.commitsTotalCount ?? null,
-                    headRefOid          : pr.headRefOid ?? null,
-                    mode                : 'admitted',
+                    assistanceReceipts         : pr.assistanceReceipts ?? [],
+                    assistanceReceiptsTruncated: Boolean(pr.assistanceReceiptsTruncated),
+                    commits                    : pr.commits,
+                    commitsComplete            : pr.commitsComplete === true,
+                    commitsTotalCount          : pr.commitsTotalCount ?? null,
+                    headRefOid                 : pr.headRefOid ?? null,
+                    mode                       : 'admitted',
                     opener,
-                    resolveActorIdentity: (actor, commit) => {
+                    resolveActorIdentity       : (actor, commit) => {
                         const commitTime = timestamp(commit?.committedDate ?? commit?.authoredDate);
                         const classified = classifyActor(actor, commitTime);
                         return {

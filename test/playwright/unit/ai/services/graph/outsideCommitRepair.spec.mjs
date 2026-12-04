@@ -12,6 +12,7 @@ import {
 } from '../../../../../../ai/services/graph/outsideCommitRepair.mjs';
 import {
     commitHasNonOpenerActor,
+    enrichOutsideAssistanceReceipts,
     enrichOutsideCommitsWithDiffEvidence,
     extractPullRequestCommits
 } from '../../../../../../ai/services/github-workflow/outsideRepairEvidence.mjs';
@@ -86,12 +87,21 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
     test('verifies mechanical-only patches strictly for EOL and EOF newline while rejecting trailing whitespace', () => {
         expect(isMechanicalOnlyPatch('@@ -1,2 +1,2 @@\n-const a = 1;\r\n+const a = 1;\n-const b = 2;\r\n+const b = 2;')).toBe(true);
         expect(isMechanicalOnlyPatch('@@ -1,1 +1,1 @@\n-const a = 1;\n\\ No newline at end of file\n+const a = 1;')).toBe(true);
+        expect(isMechanicalOnlyPatch('@@ -1,1 +1,1 @@\n----\n\\ No newline at end of file\n+---')).toBe(true);
+        expect(isMechanicalOnlyPatch('@@ -1,2 +1,2 @@\n-const a = 1;\r\n+const a = 1;\n const b = 2;\n\\ No newline at end of file')).toBe(true);
+        expect(isMechanicalOnlyPatch('diff --git a/x.md b/x.md\nindex 111..222 10064\n--- a/x.md\n+++ b/x.md\n@@ -1 +1 @@\n-a\r\n+a')).toBe(true);
 
         for (const semantic of [
             '@@ -1,1 +1,1 @@\n-line with hard break  \n+line with hard break',
             '@@ -1,1 +1,1 @@\n-const s = "abc   ";\n+const s = "abc";',
             '@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;',
             '@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 2;',
+            '@@ -1,1 +1,1 @@\n---old\n\\ No newline at end of file\n+++new',
+            '@@ -1,1 +1,1 @@\n---old\n+++new',
+            '@@ -1,1 +1,1 @@\n const a = 1;\n\\ No newline at end of file',
+            '@@ -1,1 +1,1 @@\n\\ No newline at end of file',
+            '@@ -1,2 +1,2 @@\n-a\r\n+a',
+            '@@ -1 +1 @@\n-a\r\n+a\n-b\r\n+b',
             'Binary files a/x.png and b/x.png differ',
             ''
         ]) {
@@ -121,6 +131,13 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
         expect(classifyRepairCommit(singleCommit(crlfPatch), {assistanceReceipts: [wrongActorReceipt]}).classification).toBe('content');
         expect(classifyRepairCommit(singleCommit(crlfPatch)).classification).toBe('content');
         expect(classifyRepairCommit(singleCommit('@@ -1 +1 @@\n-const x = 1;\n+const x = 2;'), {assistanceReceipts: [mechReceipt]}).classification).toBe('content');
+        expect(classifyRepairCommit(singleCommit('@@ -1,1 +1,1 @@\n---old\n\\ No newline at end of file\n+++new'), {assistanceReceipts: [mechReceipt]}).classification).toBe('content');
+        expect(classifyRepairCommit(singleCommit(crlfPatch), {assistanceReceiptsTruncated: true}))
+            .toEqual({classification: 'unavailable', code: 'repair-receipt-comments-truncated'});
+        expect(classifyRepairCommit(singleCommit('@@ -1 +1 @@\n-const x = 1;\n+const x = 2;'), {assistanceReceiptsTruncated: true}).classification)
+            .toBe('content');
+        expect(classifyRepairCommit(singleCommit(crlfPatch), {assistanceReceipts: [mechReceipt], assistanceReceiptsTruncated: true}).classification)
+            .toBe('mechanical');
         expect(classifyRepairCommit(singleCommit(null), {assistanceReceipts: [contentReceipt]}).classification).toBe('content');
         expect(classifyRepairCommit({oid: OID_2, author: ADA, committer: ADA, parents: {totalCount: 1, oids: [OID_1]}}))
             .toEqual({classification: 'unavailable', code: 'repair-diff-unavailable'});
@@ -210,6 +227,45 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
 
         const overlap = await enrichOutsideCommitsWithDiffEvidence({owner: 'neomjs', repo: 'neo', baseRefOid: BASE, commits: mergeNodes, opener: OPENER, rest: mockMergeRest({base: BASE, branchHead: OID_1, head: OID_2, mergeBase: MERGE_BASE, branchFile: 'shared.mjs', baseFile: 'shared.mjs'})});
         expect(classifyRepairCommit(overlap[1]).classification).toBe('content');
+
+        const mechBody   = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: OID_2, previousHead: OID_1, operation: 'mechanical'})} -->`;
+        const pagedCalls = [];
+        const paged      = await enrichOutsideAssistanceReceipts({
+            authorAssociation: 'CONTRIBUTOR',
+            commentsTruncated: true,
+            commits          : mergeNodes,
+            commitsComplete  : true,
+            number           : 77,
+            opener           : OPENER,
+            owner            : 'neomjs',
+            repo             : 'neo',
+            rest             : async path => {
+                pagedCalls.push(path);
+                if (path.endsWith('page=1')) {
+                    return Array.from({length: 100}, (_, idx) => ({id: idx + 1, body: 'chat', author_association: 'NONE', user: {id: 99, login: 'outside-dev', type: 'User'}}));
+                }
+                return [{id: 101, body: mechBody, author_association: 'MEMBER', user: {id: 201, login: 'neo-opus-ada', type: 'User'}}];
+            }
+        });
+        expect(pagedCalls).toEqual([
+            '/repos/neomjs/neo/issues/77/comments?per_page=100&page=1',
+            '/repos/neomjs/neo/issues/77/comments?per_page=100&page=2'
+        ]);
+        expect(paged.assistanceReceiptsTruncated).toBe(false);
+        expect(paged.assistanceReceipts).toHaveLength(1);
+
+        const capped = await enrichOutsideAssistanceReceipts({
+            authorAssociation: 'CONTRIBUTOR',
+            commentsTruncated: true,
+            commits          : mergeNodes,
+            commitsComplete  : true,
+            number           : 77,
+            opener           : OPENER,
+            owner            : 'neomjs',
+            repo             : 'neo',
+            rest             : async () => Array.from({length: 100}, () => ({body: 'chat', author_association: 'NONE', user: {id: 99, login: 'outside-dev', type: 'User'}}))
+        });
+        expect(capped.assistanceReceiptsTruncated).toBe(true);
     });
 
     test('outsideCommitRepair.mjs and openWorkHolder.mjs import zero Node-only modules for Fleet browser safety', () => {

@@ -1,7 +1,7 @@
-import {buildHydrationIndex}                                     from '../../graph/identityHydration.mjs';
-import {migrateResident}                                         from '../../graph/identityRootsMigration.mjs';
-import {IDENTITIES}                                              from '../../graph/identityRoots.mjs';
-import {disclosedFamiliesOf}                                     from './disclosedModelFamilies.mjs';
+import {buildHydrationIndex} from '../../graph/identityHydration.mjs';
+import {migrateResident}     from '../../graph/identityRootsMigration.mjs';
+import {IDENTITIES}          from '../../graph/identityRoots.mjs';
+import {disclosedFamiliesOf} from './disclosedModelFamilies.mjs';
 import {
     applyOutsideRepairVerdict,
     evaluateOutsideRepairCommits,
@@ -581,14 +581,15 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         disclosedFamilies = outside ? (pr.disclosedFamilies ?? disclosedFamiliesOf(pr)) : [],
         unreadCommits     = outside && Boolean(pr?.disclosureTruncated),
         repair            = outside ? evaluateOutsideRepairCommits({
-            assistanceReceipts: pr?.assistanceReceipts ?? [],
-            commits           : pr?.commits,
-            commitsComplete   : pr?.commitsComplete === true,
-            commitsTotalCount : pr?.commitsTotalCount ?? null,
-            headRefOid        : pr?.headRefOid ?? null,
-            mode              : 'legacy',
-            opener            : pr?.author,
-            sameActor         : (a, b) => {
+            assistanceReceipts         : pr?.assistanceReceipts ?? [],
+            assistanceReceiptsTruncated: Boolean(pr?.assistanceReceiptsTruncated),
+            commits                    : pr?.commits,
+            commitsComplete            : pr?.commitsComplete === true,
+            commitsTotalCount          : pr?.commitsTotalCount ?? null,
+            headRefOid                 : pr?.headRefOid ?? null,
+            mode                       : 'legacy',
+            opener                     : pr?.author,
+            sameActor                  : (a, b) => {
                 const ca = resolveAliasLogin(a?.login, true), cb = resolveAliasLogin(b?.login, true);
                 return Boolean(ca && cb && ca === cb);
             },
@@ -643,8 +644,8 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         approvingFamilies     = [...new Set(resolved.filter(item => item.classified).map(item => item.family))],
         unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean),
         crossFamily           = resolveOutsideCrossFamilyBoolean({
-            eligibleCount     : eligible.length,
-            approvalsCount    : approvals.length,
+            eligibleCount : eligible.length,
+            approvalsCount: approvals.length,
             requireCurrentHead,
             authorFamilies,
             approvingFamilies,

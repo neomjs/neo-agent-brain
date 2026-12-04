@@ -15,7 +15,8 @@ import {
 
 const
     MEMBER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']),
-    REST_FILES_LIMIT    = 300;
+    REST_FILES_LIMIT    = 300,
+    MAX_COMMENT_PAGES   = 10;
 
 const filePathsOf = files => new Set(
     files.flatMap(file => [file?.filename, file?.previous_filename].filter(name => typeof name === 'string' && name.length > 0))
@@ -88,24 +89,27 @@ export function hasCompleteReviewDisclosures(pr) {
 
 /**
  * @summary Extracts commit records, commit-disclosure completeness, disclosed model families, and
- * verified assistance push receipts from a PR GraphQL snapshot.
+ * verified assistance push receipts (plus truncation status) from a PR GraphQL snapshot.
  * @param {Object} pullRequest
  * @param {Array<Object>} [commentsNodes]
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeMessages=true]
  * @returns {Object}
  */
-export function extractOutsideSnapshotEvidence(pullRequest, commentsNodes = pullRequest?.comments?.nodes ?? []) {
+export function extractOutsideSnapshotEvidence(pullRequest, commentsNodes = pullRequest?.comments?.nodes ?? [], {includeMessages = true} = {}) {
     const
         commitExtraction = extractPullRequestCommits(pullRequest?.commitMessages),
         commitMessages   = (pullRequest?.commitMessages?.nodes || []).map(node => node?.commit?.message);
 
     return {
-        assistanceReceipts       : collectAssistancePushRecords(commentsNodes || []),
-        authorDisclosedFamilies  : disclosedFamiliesOf({body: pullRequest?.body ?? '', commitMessages}),
-        authorDisclosureTruncated: !hasCompleteReviewDisclosures(pullRequest),
-        commitMessages,
-        commitRecords            : commitExtraction.commits,
-        commitsComplete          : commitExtraction.commitsComplete,
-        commitsTotalCount        : commitExtraction.commitsTotalCount
+        assistanceReceipts         : collectAssistancePushRecords(commentsNodes || []),
+        assistanceReceiptsTruncated: pullRequest?.comments?.pageInfo?.hasPreviousPage === true,
+        authorDisclosedFamilies    : disclosedFamiliesOf({body: pullRequest?.body ?? '', commitMessages}),
+        authorDisclosureTruncated  : !hasCompleteReviewDisclosures(pullRequest),
+        ...(includeMessages ? {commitMessages} : {}),
+        commitRecords    : commitExtraction.commits,
+        commitsComplete  : commitExtraction.commitsComplete,
+        commitsTotalCount: commitExtraction.commitsTotalCount
     };
 }
 
@@ -257,6 +261,98 @@ export async function enrichPullRequestOutsideCommits({
 }
 
 /**
+ * @summary Normalizes one GitHub REST issue comment into the GraphQL comment shape expected by
+ * {@link collectAssistancePushRecords}.
+ * @param {Object} comment
+ * @returns {Object}
+ * @private
+ */
+function normalizeRestIssueComment(comment) {
+    return {
+        author: {
+            __typename: comment?.user?.type === 'Bot' ? 'Bot' : 'User',
+            databaseId: comment?.user?.id ?? null,
+            login     : comment?.user?.login ?? null
+        },
+        authorAssociation: comment?.author_association ?? null,
+        body             : comment?.body ?? '',
+        createdAt        : comment?.created_at ?? null,
+        id               : comment?.node_id ?? null,
+        updatedAt        : comment?.updated_at ?? null,
+        url              : comment?.html_url ?? null
+    };
+}
+
+/**
+ * @summary Enriches outside PR assistance receipts via paginated REST issue comments ONLY when a
+ * non-member PR has non-opener commits AND its GraphQL `comments(last: N)` window was truncated.
+ * Ordinary untouched or non-truncated PRs pay zero REST calls; incomplete or errored pagination
+ * fails closed with `assistanceReceiptsTruncated: true`.
+ * @param {Object} options
+ * @returns {Promise<{assistanceReceipts: ReadonlyArray<Object>, assistanceReceiptsTruncated: Boolean}>}
+ */
+export async function enrichOutsideAssistanceReceipts({
+    authorAssociation = null,
+    comments = [],
+    commentsTruncated = false,
+    commits,
+    commitsComplete = false,
+    fallbackReceipts = null,
+    mode = 'admitted',
+    number = null,
+    opener,
+    owner = null,
+    repo = null,
+    rest = null
+} = {}) {
+    const initialReceipts = Array.isArray(comments)
+        ? collectAssistancePushRecords(comments)
+        : Object.freeze(Array.isArray(fallbackReceipts) ? [...fallbackReceipts] : []);
+
+    if (MEMBER_ASSOCIATIONS.has(authorAssociation) || !commitsComplete || !commentsTruncated ||
+        !Array.isArray(commits) || !commits.some(c => commitHasNonOpenerActor(c, opener, mode))) {
+        return {
+            assistanceReceipts         : initialReceipts,
+            assistanceReceiptsTruncated: Boolean(commentsTruncated)
+        };
+    }
+
+    if (typeof rest !== 'function' || !owner || !repo || !Number.isSafeInteger(number) || number < 1) {
+        return {
+            assistanceReceipts         : initialReceipts,
+            assistanceReceiptsTruncated: true
+        };
+    }
+
+    const allComments = [];
+    try {
+        for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
+            const items = await rest(`/repos/${owner}/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+            if (!Array.isArray(items)) {
+                return {assistanceReceipts: initialReceipts, assistanceReceiptsTruncated: true};
+            }
+            for (const item of items) allComments.push(normalizeRestIssueComment(item));
+            if (items.length < 100) {
+                return {
+                    assistanceReceipts         : collectAssistancePushRecords(allComments),
+                    assistanceReceiptsTruncated: false
+                };
+            }
+        }
+    } catch {
+        return {
+            assistanceReceipts         : initialReceipts,
+            assistanceReceiptsTruncated: true
+        };
+    }
+
+    return {
+        assistanceReceipts         : initialReceipts,
+        assistanceReceiptsTruncated: true
+    };
+}
+
+/**
  * @summary Shapes one `FETCH_FAMILY_REVIEW_SUMMARIES` row with enriched outside repair commits and
  * extracted disclosure/receipt evidence for `createAdmittedFamilyResolver#resolveVerdict`.
  * @param {Object} row
@@ -265,31 +361,49 @@ export async function enrichPullRequestOutsideCommits({
  */
 export async function buildFamilyReviewSummaryPr(row, {owner, repo, rest} = {}) {
     const
-        evidence        = extractOutsideSnapshotEvidence(row),
-        enrichedCommits = await enrichPullRequestOutsideCommits({
-            authorAssociation: row.authorAssociation,
-            baseRefOid       : row.baseRefOid ?? null,
-            commits          : evidence.commitRecords,
-            commitsComplete  : evidence.commitsComplete,
-            mode             : 'admitted',
-            opener           : normalizeCommitActor(row.author),
-            owner,
-            repo,
-            rest             : typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null
-        });
+        evidence                            = extractOutsideSnapshotEvidence(row),
+        getRest                             = typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null,
+        opener                              = normalizeCommitActor(row.author),
+        [enrichedCommits, enrichedReceipts] = await Promise.all([
+            enrichPullRequestOutsideCommits({
+                authorAssociation: row.authorAssociation,
+                baseRefOid       : row.baseRefOid ?? null,
+                commits          : evidence.commitRecords,
+                commitsComplete  : evidence.commitsComplete,
+                mode             : 'admitted',
+                opener,
+                owner,
+                repo,
+                rest             : getRest
+            }),
+            enrichOutsideAssistanceReceipts({
+                authorAssociation: row.authorAssociation,
+                comments         : row.comments?.nodes ?? [],
+                commentsTruncated: evidence.assistanceReceiptsTruncated,
+                commits          : evidence.commitRecords,
+                commitsComplete  : evidence.commitsComplete,
+                mode             : 'admitted',
+                number           : row.number ?? null,
+                opener,
+                owner,
+                repo,
+                rest             : getRest
+            })
+        ]);
 
     return {
         ...row,
-        reviews            : row.reviews.nodes,
-        comments           : row.comments?.nodes ?? [],
-        assistanceReceipts : evidence.assistanceReceipts,
-        commits            : enrichedCommits,
-        commitsComplete    : evidence.commitsComplete,
-        commitsTotalCount  : evidence.commitsTotalCount,
-        reviewRequests     : (row.reviewRequests?.nodes ?? []).map(item => item.requestedReviewer),
-        commitMessages     : evidence.commitMessages,
-        disclosureTruncated: evidence.authorDisclosureTruncated,
-        approvalsTruncated : row.reviews.pageInfo?.hasPreviousPage !== false
+        reviews                    : row.reviews.nodes,
+        comments                   : row.comments?.nodes ?? [],
+        assistanceReceipts         : enrichedReceipts.assistanceReceipts,
+        assistanceReceiptsTruncated: enrichedReceipts.assistanceReceiptsTruncated,
+        commits                    : enrichedCommits,
+        commitsComplete            : evidence.commitsComplete,
+        commitsTotalCount          : evidence.commitsTotalCount,
+        reviewRequests             : (row.reviewRequests?.nodes ?? []).map(item => item.requestedReviewer),
+        commitMessages             : evidence.commitMessages,
+        disclosureTruncated        : evidence.authorDisclosureTruncated,
+        approvalsTruncated         : row.reviews.pageInfo?.hasPreviousPage !== false
     };
 }
 
@@ -301,32 +415,50 @@ export async function buildFamilyReviewSummaryPr(row, {owner, repo, rest} = {}) 
  */
 export async function resolveMergeReadinessCrossFamilyVerdict({familyResolver, snapshot, owner, repo, rest}) {
     if (!snapshot?.approvals?.available) return undefined;
-    const enrichedCommits = await enrichPullRequestOutsideCommits({
-        authorAssociation: snapshot.authorAssociation,
-        baseRefOid       : snapshot.baseRefOid,
-        commits          : snapshot.commitRecords,
-        commitsComplete  : snapshot.commitsComplete,
-        mode             : 'admitted',
-        opener           : snapshot.author,
-        owner,
-        repo,
-        rest             : typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null
-    });
+    const getRest                             = typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null;
+    const [enrichedCommits, enrichedReceipts] = await Promise.all([
+        enrichPullRequestOutsideCommits({
+            authorAssociation: snapshot.authorAssociation,
+            baseRefOid       : snapshot.baseRefOid,
+            commits          : snapshot.commitRecords,
+            commitsComplete  : snapshot.commitsComplete,
+            mode             : 'admitted',
+            opener           : snapshot.author,
+            owner,
+            repo,
+            rest             : getRest
+        }),
+        enrichOutsideAssistanceReceipts({
+            authorAssociation: snapshot.authorAssociation,
+            comments         : null,
+            commentsTruncated: snapshot.assistanceReceiptsTruncated === true,
+            commits          : snapshot.commitRecords,
+            commitsComplete  : snapshot.commitsComplete,
+            fallbackReceipts : snapshot.assistanceReceipts ?? [],
+            mode             : 'admitted',
+            number           : snapshot.number ?? null,
+            opener           : snapshot.author,
+            owner,
+            repo,
+            rest             : getRest
+        })
+    ]);
     return {
         ...familyResolver.resolveVerdict({
-            assistanceReceipts : snapshot.assistanceReceipts,
-            author             : snapshot.author,
-            commits            : enrichedCommits,
-            commitsComplete    : snapshot.commitsComplete,
-            commitsTotalCount  : snapshot.commitsTotalCount,
-            createdAt          : snapshot.createdAt,
-            headRefOid         : snapshot.headRefOid,
-            selfIdIdentityKey  : snapshot.authorSelfIdLogin,
-            authorAssociation  : snapshot.authorAssociation,
-            disclosedFamilies  : snapshot.authorDisclosedFamilies,
-            disclosureTruncated: snapshot.authorDisclosureTruncated,
-            approvalsTruncated : snapshot.approvals.hasPreviousPage,
-            reviews            : snapshot.approvals.nodes.map(node => ({...node, state: 'APPROVED'}))
+            assistanceReceipts         : enrichedReceipts.assistanceReceipts,
+            assistanceReceiptsTruncated: enrichedReceipts.assistanceReceiptsTruncated,
+            author                     : snapshot.author,
+            commits                    : enrichedCommits,
+            commitsComplete            : snapshot.commitsComplete,
+            commitsTotalCount          : snapshot.commitsTotalCount,
+            createdAt                  : snapshot.createdAt,
+            headRefOid                 : snapshot.headRefOid,
+            selfIdIdentityKey          : snapshot.authorSelfIdLogin,
+            authorAssociation          : snapshot.authorAssociation,
+            disclosedFamilies          : snapshot.authorDisclosedFamilies,
+            disclosureTruncated        : snapshot.authorDisclosureTruncated,
+            approvalsTruncated         : snapshot.approvals.hasPreviousPage,
+            reviews                    : snapshot.approvals.nodes.map(node => ({...node, state: 'APPROVED'}))
         }),
         authorLogin: snapshot.authorSelfIdLogin || snapshot.authorLogin
     };

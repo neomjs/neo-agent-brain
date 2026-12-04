@@ -9,7 +9,7 @@ import {
     reduceOpenWork
 } from '../../../../../../ai/services/fleet/openWorkReducer.mjs';
 import {OPEN_WORK_CLOSEOUT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_SNAPSHOT, openWorkQueryCost} from '../../../../../../ai/services/github-workflow/queries/openWorkQueries.mjs';
-import {outsideCommitMessages}                                                                from '../../helpers/outsideRepairFixtures.mjs';
+import {outsideCommitMessages}                                                                 from '../../helpers/outsideRepairFixtures.mjs';
 
 const identities = {
     byLogin: login => ({'neo-opus-ada': '@neo-opus-ada', 'neo-gpt': '@neo-gpt', 'neo-gpt-emmy': '@neo-gpt-emmy'})[login] ?? null,
@@ -1481,12 +1481,12 @@ test.describe('openWorkReducer — green rollup demotes to pending while a non-r
 test.describe('openWorkReducer — outside repair evidence projection (#1765)', () => {
     test('normalizePullRequest projects outsideRepair and reviewerId from enriched commits and fails closed on truncation', () => {
         const
-            OID_1  = '1'.repeat(40),
-            HEAD   = '2'.repeat(40),
-            BASE   = 'b'.repeat(40),
-            OPENER = {__typename: 'User', databaseId: 99, login: 'contributor'},
-            ADA    = {__typename: 'User', databaseId: 201, login: 'neo-opus-ada'},
-            GPT    = {__typename: 'User', databaseId: 101, login: 'neo-gpt'},
+            OID_1       = '1'.repeat(40),
+            HEAD        = '2'.repeat(40),
+            BASE        = 'b'.repeat(40),
+            OPENER      = {__typename: 'User', databaseId: 99, login: 'contributor'},
+            ADA         = {__typename: 'User', databaseId: 201, login: 'neo-opus-ada'},
+            GPT         = {__typename: 'User', databaseId: 101, login: 'neo-gpt'},
             baseOutside = (commitNodes, {hasNextPage = false, totalCount = commitNodes.length, enriched = null, reviewer = ADA, reviewCommitOid = HEAD} = {}) => ({
                 ...node({number: 99, head: HEAD, rollup: 'SUCCESS', verdict: 'APPROVED', reviewers: [], login: 'contributor', body: 'Plain PR.',
                     reviews: [{state: 'APPROVED', submittedAt: '2026-11-16T08:00:00Z', author: reviewer, commit: {oid: reviewCommitOid}}]}),
@@ -1533,5 +1533,26 @@ test.describe('openWorkReducer — outside repair evidence projection (#1765)', 
         ], {hasNextPage: true, totalCount: 2}), identities);
         expect(truncatedRow.outsideRepair).toMatchObject({state: 'unavailable', code: 'repair-commit-history-unavailable'});
         expect(holderOf(truncatedRow, {seatFamilies: {'@neo-opus-ada': 'claude'}})).toEqual({role: 'unknown', kind: null, ids: []});
+
+        // Truncated comment window on mechanical commit without visible receipt -> fail closed (never misclassify as content)
+        const truncatedReceiptRow = normalizePullRequest({
+            ...baseOutside(contentCommits, {
+                enriched: [
+                    {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+                    {oid: HEAD, author: ADA, committer: ADA, parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-x\r\n+x'}]}}
+                ]
+            }),
+            comments: {pageInfo: {hasPreviousPage: true}, nodes: []}
+        }, identities);
+        expect(truncatedReceiptRow.outsideRepair).toMatchObject({state: 'unavailable', code: 'repair-receipt-comments-truncated', repairAuthorIds: [], repairSeats: []});
+        expect(holderOf(truncatedReceiptRow, {seatFamilies: {'@neo-opus-ada': 'claude'}})).toEqual({role: 'unknown', kind: null, ids: []});
+
+        // Truncated comment window on genuine content commit -> still classifies as content
+        const truncatedContentRow = normalizePullRequest({
+            ...baseOutside(contentCommits, {enriched: enrichedContent, reviewer: GPT, reviewCommitOid: HEAD}),
+            comments: {pageInfo: {hasPreviousPage: true}, nodes: []}
+        }, identities);
+        expect(truncatedContentRow.outsideRepair).toMatchObject({state: 'complete', repairAuthorIds: ['201'], repairSeats: ['@neo-opus-ada']});
+        expect(holderOf(truncatedContentRow, {seatFamilies: {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'}})).toEqual({role: 'operator', kind: 'merge', ids: []});
     });
 });

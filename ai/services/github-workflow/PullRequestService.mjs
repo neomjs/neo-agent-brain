@@ -580,8 +580,6 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
     const emittedContexts   = selection.contexts
         .sort((a, b) => stableStringify(a).localeCompare(stableStringify(b)));
 
-    const outsideEvidence = extractOutsideSnapshotEvidence(pullRequest, commentsConnection?.nodes || []);
-
     return {
         number          : pullRequest.number,
         createdAt       : pullRequest.createdAt ?? null,
@@ -603,12 +601,7 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
         // GitHub's association and the DERIVED families, never the body or the commit messages.
         // Commits past the read may name more families, so a read that did not reach the end says so.
         authorAssociation        : pullRequest.authorAssociation ?? null,
-        authorDisclosedFamilies  : outsideEvidence.authorDisclosedFamilies,
-        authorDisclosureTruncated: outsideEvidence.authorDisclosureTruncated,
-        commitRecords            : outsideEvidence.commitRecords,
-        commitsComplete          : outsideEvidence.commitsComplete,
-        commitsTotalCount        : outsideEvidence.commitsTotalCount,
-        assistanceReceipts       : outsideEvidence.assistanceReceipts,
+        ...extractOutsideSnapshotEvidence(pullRequest, commentsConnection?.nodes || [], {includeMessages: false}),
         // DERIVED hold facts, never raw comment bodies. Same reasoning as `authorSelfIdLogin`: this
         // snapshot is compared by `stableStringify` across two reads, so carrying comment text would
         // make any peer's unrelated comment invalidate the observation. Only comments bearing a
@@ -1174,7 +1167,7 @@ async function buildMergeReadinessProjection({
     } catch {
         familySource = {state: 'unavailable', code: 'family-source-unavailable'};
     }
-    const familyResolver     = createAdmittedFamilyResolver({source: familySource,
+    const familyResolver = createAdmittedFamilyResolver({source: familySource,
         providerBaseUrl: source.providerBaseUrl, observedAt});
     const crossFamilyVerdict = await resolveMergeReadinessCrossFamilyVerdict({
         familyResolver, snapshot, owner, repo, rest

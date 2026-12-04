@@ -398,10 +398,16 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
             const
                 extracted          = node._extractedCommits ?? extractPullRequestCommits(node.commitMessages),
                 commits            = Array.isArray(node._enrichedCommits) ? node._enrichedCommits : extracted.commits,
-                assistanceReceipts = collectAssistancePushRecords(connectionOf(node.comments).nodes),
-                hasAdmittedIds     = Boolean(node.author?.__typename === 'User' && node.author?.databaseId),
-                evaluated          = evaluateOutsideRepairCommits({
+                assistanceReceipts = Array.isArray(node._assistanceReceipts)
+                    ? node._assistanceReceipts
+                    : collectAssistancePushRecords(connectionOf(node.comments).nodes),
+                assistanceReceiptsTruncated = typeof node._assistanceReceiptsTruncated === 'boolean'
+                    ? node._assistanceReceiptsTruncated
+                    : Boolean(node.comments?.pageInfo?.hasPreviousPage),
+                hasAdmittedIds              = Boolean(node.author?.__typename === 'User' && node.author?.databaseId),
+                evaluated                   = evaluateOutsideRepairCommits({
                     assistanceReceipts,
+                    assistanceReceiptsTruncated,
                     commits,
                     commitsComplete     : extracted.commitsComplete,
                     commitsTotalCount   : extracted.commitsTotalCount,

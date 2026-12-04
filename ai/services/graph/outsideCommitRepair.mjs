@@ -16,7 +16,10 @@ const
     GITHUB_WEB_FLOW_ID   = '19864447',
     GITHUB_WEB_FLOW_NAME = 'web-flow',
     BASE_RECEIPT_KEYS    = ['kind', 'head', 'previousHead', 'operation'],
-    CONTENT_RECEIPT_KEYS = [...BASE_RECEIPT_KEYS, 'offerCommentId', 'consentCommentId'];
+    CONTENT_RECEIPT_KEYS = [...BASE_RECEIPT_KEYS, 'offerCommentId', 'consentCommentId'],
+    HUNK_HEADER_RE       = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/,
+    NO_NEWLINE_MARKER    = '\\ No newline at end of file',
+    DIFF_PREAMBLE_RE     = /^(?:diff --git |index |--- |\+\+\+ |old mode |new mode |rename from |rename to |similarity index )/;
 
 export const hasExactKeys = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -138,7 +141,8 @@ export function collectAssistancePushRecords(comments = []) {
 }
 
 /**
- * @summary Verifies that a unified diff patch performs ONLY `CRLF`↔`LF` or EOF newline normalization.
+ * @summary Verifies via strict hunk-counted unified-diff parsing that a patch performs ONLY
+ * `CRLF`↔`LF` or EOF newline normalization, rejecting header-like hunk content and standalone EOF markers.
  * @param {String} patch
  * @returns {Boolean}
  */
@@ -146,25 +150,82 @@ export function isMechanicalOnlyPatch(patch) {
     if (typeof patch !== 'string' || !patch.length || /^Binary files /m.test(patch)) return false;
 
     const lines   = patch.split('\n');
-    let   sawHunk = false, sawChange = false, i = 0;
+    let   sawHunk = false, sawChange = false, inHunk = false, oldRem = 0, newRem = 0, i = 0;
 
     while (i < lines.length) {
         const line = lines[i];
-        if (line.startsWith('@@')) { sawHunk = true; i++; continue; }
-        if (!sawHunk || line === '' || line.startsWith(' ') || line.startsWith('---') || line.startsWith('+++')) { i++; continue; }
-        if (line.startsWith('\\ No newline at end of file')) { sawChange = true; i++; continue; }
-        if (!line.startsWith('-') && !line.startsWith('+')) return false;
 
-        const removed = [], added = [];
-        while (i < lines.length && (lines[i].startsWith('-') || lines[i].startsWith('+') || lines[i].startsWith('\\ No newline at end of file'))) {
-            const cur = lines[i++];
-            if (cur.startsWith('\\')) sawChange = true;
-            else (cur.startsWith('-') ? removed : added).push(cur.slice(1).replace(/\r$/, ''));
+        if (!inHunk) {
+            const match = HUNK_HEADER_RE.exec(line);
+            if (match) {
+                oldRem  = match[1] === undefined ? 1 : Number(match[1]);
+                newRem  = match[2] === undefined ? 1 : Number(match[2]);
+                sawHunk = true;
+                inHunk  = oldRem > 0 || newRem > 0;
+                i++;
+                continue;
+            }
+            if (line === '' || DIFF_PREAMBLE_RE.test(line)) {
+                i++;
+                continue;
+            }
+            return false;
         }
-        if (removed.length !== added.length || removed.some((text, idx) => text !== added[idx])) return false;
-        sawChange = true;
+
+        if (line.startsWith(' ')) {
+            oldRem--;
+            newRem--;
+            i++;
+            if (oldRem < 0 || newRem < 0) return false;
+            if (lines[i] === NO_NEWLINE_MARKER) i++;
+            if (oldRem === 0 && newRem === 0) inHunk = false;
+            continue;
+        }
+
+        if (line.startsWith('-') || line.startsWith('+')) {
+            const removed     = [], added = [];
+            let   blockSawEof = false;
+
+            while (i < lines.length) {
+                const cur = lines[i];
+                if (cur === NO_NEWLINE_MARKER) {
+                    blockSawEof = true;
+                    i++;
+                    continue;
+                }
+                if (cur.startsWith('-')) {
+                    if (oldRem === 0) return false;
+                    oldRem--;
+                    const raw = cur.slice(1);
+                    removed.push({raw, norm: raw.replace(/\r$/, '')});
+                    i++;
+                    continue;
+                }
+                if (cur.startsWith('+')) {
+                    if (newRem === 0) return false;
+                    newRem--;
+                    const raw = cur.slice(1);
+                    added.push({raw, norm: raw.replace(/\r$/, '')});
+                    i++;
+                    continue;
+                }
+                break;
+            }
+
+            if (removed.length === 0 || removed.length !== added.length ||
+                removed.some((r, idx) => r.norm !== added[idx].norm) ||
+                (!blockSawEof && !removed.some((r, idx) => r.raw !== added[idx].raw))) {
+                return false;
+            }
+            sawChange = true;
+            if (oldRem === 0 && newRem === 0) inHunk = false;
+            continue;
+        }
+
+        return false;
     }
 
+    if (inHunk && (oldRem !== 0 || newRem !== 0)) return false;
     return sawHunk && sawChange;
 }
 
@@ -174,11 +235,17 @@ export function isMechanicalOnlyPatch(patch) {
  * @param {Object} commit Normalized commit carrying `{oid, parents, diffEvidence}`.
  * @param {Object} [options]
  * @param {Array<Object>} [options.assistanceReceipts=[]] Verified `neo-assistance:v1` push receipts.
+ * @param {Boolean} [options.assistanceReceiptsTruncated=false] Whether PR comment pagination missed older receipts.
  * @param {Array<Object>|null} [options.nonOpenerActors=null] Non-opener pushing actors on `commit`.
  * @param {Function|null} [options.actorsEqual=null] Actor equality predicate matching the caller's identity mode.
  * @returns {Readonly<{classification: 'base-only-merge'|'mechanical'|'content'|'unavailable', code: String|null}>}
  */
-export function classifyRepairCommit(commit, {assistanceReceipts = [], nonOpenerActors = null, actorsEqual = null} = {}) {
+export function classifyRepairCommit(commit, {
+    assistanceReceipts = [],
+    assistanceReceiptsTruncated = false,
+    nonOpenerActors = null,
+    actorsEqual = null
+} = {}) {
     const
         out = (classification, code = null) => Object.freeze({classification, code}),
         oid = lowerOid(commit?.oid);
@@ -228,14 +295,18 @@ export function classifyRepairCommit(commit, {assistanceReceipts = [], nonOpener
                 pushingActors.every(actor => sameFn(receiptAuthor, actor));
         });
 
-    if (boundReceipt) {
+    if (boundReceipt || (assistanceReceiptsTruncated === true && Boolean(parentHead && pushingActors.length > 0))) {
         if (diffEvidence.filesComplete !== true || !Array.isArray(diffEvidence.files)) {
             return out('unavailable', 'repair-diff-truncated');
         }
         const allMechanical = diffEvidence.files.length === 0 || diffEvidence.files.every(file =>
             file?.status === 'modified' && file.patchTruncated !== true && isMechanicalOnlyPatch(file.patch)
         );
-        if (allMechanical) return out('mechanical');
+        if (allMechanical) {
+            return boundReceipt
+                ? out('mechanical')
+                : out('unavailable', 'repair-receipt-comments-truncated');
+        }
     }
 
     return out('content');
@@ -295,6 +366,7 @@ export function evaluateOutsideRepairCommits({
     commitsComplete,
     commitsTotalCount = null,
     assistanceReceipts = [],
+    assistanceReceiptsTruncated = false,
     mode = 'admitted',
     resolveActorIdentity,
     sameActor = null
@@ -341,7 +413,12 @@ export function evaluateOutsideRepairCommits({
         if (!valid) return empty('unavailable', code);
         if (nonOpener.length === 0) continue;
 
-        const classified = classifyRepairCommit(commit, {actorsEqual, assistanceReceipts, nonOpenerActors: nonOpener});
+        const classified = classifyRepairCommit(commit, {
+            actorsEqual,
+            assistanceReceipts,
+            assistanceReceiptsTruncated: Boolean(assistanceReceiptsTruncated),
+            nonOpenerActors            : nonOpener
+        });
         if (classified.classification === 'unavailable') return empty('unavailable', classified.code);
         if (classified.classification !== 'content') continue;
 

@@ -285,4 +285,14 @@ test('outside maintainer repair authors join authorFamilies, exclude repairing s
     expect(resolver.resolveVerdict({...unlinked, reviews: [review(1, 35, 'APPROVED', OID_1)]})).toMatchObject({qualified: false, repairEvidenceUnavailable: true, code: 'repair-commit-identity-unavailable'});
     expect(resolver.resolveVerdict({...repaired, headRefOid: OID_3, reviews: [review(1, 35, 'APPROVED', OID_3)]})).toMatchObject({qualified: false, repairEvidenceUnavailable: true, code: 'repair-commit-head-mismatch'});
     expect(resolver.resolveVerdict({...repaired, commitsComplete: false, reviews: [review(1, 35, 'APPROVED', OID_2)]})).toMatchObject({qualified: false, repairEvidenceUnavailable: true, code: 'repair-commit-history-unavailable'});
+
+    const truncatedMech = basePr([
+        openerC,
+        {oid: OID_2, author: actor(2), committer: actor(2), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_1]},
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-x\r\n+x'}]}}
+    ], OID_2, {assistanceReceiptsTruncated: true});
+    expect(resolver.resolveVerdict({...truncatedMech, reviews: [review(2, 35, 'APPROVED', OID_2)]}))
+        .toMatchObject({qualified: false, repairEvidenceUnavailable: true, code: 'repair-receipt-comments-truncated', repairAuthorIds: [], excludedApprovers: []});
+    expect(resolver.resolveVerdict({...repaired, assistanceReceiptsTruncated: true, reviews: [review(1, 35, 'APPROVED', OID_2)]}))
+        .toMatchObject({qualified: true, repairEvidenceUnavailable: false, repairAuthorIds: ['2'], crossFamily: true});
 });

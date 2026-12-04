@@ -309,7 +309,7 @@ export const FETCH_FAMILY_REVIEW_SUMMARIES = `
             pageInfo { hasPreviousPage }
             nodes { state submittedAt body commit { oid } author { __typename login ... on User { databaseId } } }
           }
-          comments(last: 100) { nodes { body createdAt authorAssociation author { __typename login ... on User { databaseId } } } }
+          comments(last: 100) { pageInfo { hasPreviousPage } nodes { body createdAt authorAssociation author { __typename login ... on User { databaseId } } } }
         }
       }
     }
