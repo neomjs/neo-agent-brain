@@ -1,9 +1,11 @@
 import {test, expect} from '@playwright/test';
+import fsExtra        from 'fs-extra';
 import fs             from 'node:fs';
 import fsPromises     from 'node:fs/promises';
 import os             from 'node:os';
 import path           from 'node:path';
 
+import {lifecycleGuardPath}                 from '../../../../../../ai/daemons/shared/lifecycleGuard.mjs';
 import {withFileMutex, withSyncTryFileLock} from '../../../../../../ai/services/shared/fileMutex.mjs';
 
 /**
@@ -353,5 +355,473 @@ test.describe('ai/services/shared/fileMutex', () => {
             busyReason: 'another holder is active',
             fn        : () => 'never'
         })).toEqual({ok: false, refused: 'busy', reason: 'another holder is active'})
+    });
+
+    test('release lifecycle guard serializes concurrent reclaim and aborts if evicted inside check-to-delete window', async () => {
+        // Part 1: live release guard blocks Writer B until Writer A finishes its check-to-unlink transition.
+        let clock = 1000;
+        let markInReleaseWindow;
+        let allowReleaseFinish;
+        const inReleaseWindow = new Promise(resolve => { markInReleaseWindow = resolve });
+        const releaseFinish   = new Promise(resolve => { allowReleaseFinish = resolve });
+
+        let releaseReadHooked = false;
+        const pauseOnReleaseReadFs = {
+            ...fsExtra,
+            async readFile(p, enc) {
+                const raw = await fsExtra.readFile(p, enc);
+
+                if (p === lockPath() && !releaseReadHooked) {
+                    releaseReadHooked = true;
+                    markInReleaseWindow();
+                    await releaseFinish
+                }
+
+                return raw
+            }
+        };
+
+        const writerAPromise = withFileMutex(targetPath, async () => 'a-done', {
+            pid    : 5555,
+            token  : 'token-a',
+            now    : () => clock,
+            ttlMs  : 50,
+            isAlive: () => true,
+            fs     : pauseOnReleaseReadFs,
+            sleep  : noSleep
+        });
+
+        await inReleaseWindow;
+
+        // Advance past ttlMs while Writer A sits inside the release guard between read and unlink.
+        clock = 2000;
+        let writerBEntered = false;
+        let writerBToken   = null;
+
+        const writerBPromise = withFileMutex(targetPath, async () => {
+            writerBEntered = true;
+            writerBToken   = JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token;
+            return 'b-done'
+        }, {
+            pid    : 5555,
+            token  : 'token-b',
+            now    : () => clock,
+            ttlMs  : 50,
+            isAlive: () => true,
+            sleep  : noSleep
+        });
+
+        await new Promise(resolve => setTimeout(resolve, 45));
+        expect(writerBEntered).toBe(false);
+        expect(JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token).toBe('token-a');
+
+        allowReleaseFinish();
+        expect(await writerAPromise).toEqual({result: 'a-done', locked: true});
+        expect(await writerBPromise).toEqual({result: 'b-done', locked: true});
+        expect(writerBEntered).toBe(true);
+        expect(writerBToken).toBe('token-b');
+        expect(fs.existsSync(lockPath())).toBe(false);
+
+        // Part 2: if Writer A's release guard IS evicted mid-window, verifyLifecycleGuardOwnership
+        // returns false and prevents Writer A from unlinking Writer B's replacement lock.
+        clock = 1000;
+        let markEvictionWindow;
+        let resumeEvictedA;
+        const evictionWindow = new Promise(resolve => { markEvictionWindow = resolve });
+        const resumeA        = new Promise(resolve => { resumeEvictedA = resolve });
+
+        let evictionHooked = false;
+        const pauseBeforeVerifyFs = {
+            ...fsExtra,
+            async readFile(p, enc) {
+                const raw = await fsExtra.readFile(p, enc);
+
+                if (p === lockPath() && !evictionHooked) {
+                    evictionHooked = true;
+                    markEvictionWindow();
+                    await resumeA
+                }
+
+                return raw
+            }
+        };
+
+        const evictedAPromise = withFileMutex(targetPath, async () => 'a-stalled', {
+            pid              : 5555,
+            token            : 'token-a-evict',
+            now              : () => clock,
+            ttlMs            : 50,
+            guardStaleAfterMs: 30,
+            isAlive          : () => true,
+            fs               : pauseBeforeVerifyFs,
+            sleep            : noSleep
+        });
+
+        await evictionWindow;
+
+        // Age the guard owner token past guardStaleAfterMs so Writer B steals the guard + replaces lockPath.
+        const guardDir   = lifecycleGuardPath(lockPath());
+        const ownerFiles = await fsPromises.readdir(guardDir);
+        const past       = new Date(Date.now() - 5000);
+
+        for (const name of ownerFiles) {
+            await fsPromises.utimes(path.join(guardDir, name), past, past)
+        }
+
+        clock = 2000;
+        let successorTokenAfterResume = null;
+
+        const successorResult = await withFileMutex(targetPath, async () => {
+            resumeEvictedA();
+            await evictedAPromise;
+            successorTokenAfterResume = JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token;
+            return 'b-survived'
+        }, {
+            pid              : 5555,
+            token            : 'token-b-evict',
+            now              : () => clock,
+            ttlMs            : 50,
+            guardStaleAfterMs: 30,
+            isAlive          : () => true,
+            sleep            : noSleep
+        });
+
+        expect(successorResult).toEqual({result: 'b-survived', locked: true});
+        expect(successorTokenAfterResume).toBe('token-b-evict');
+        expect(fs.existsSync(lockPath())).toBe(false)
+    });
+
+    test('stale-reclaim lifecycle guard fences replacement before and after ownership check', async () => {
+        // Part 1: replacement BEFORE guard re-read (peer acquires between initial read and guarded check).
+        const staleRaw     = JSON.stringify({pid: 9001, token: 'dead', startedAt: 1000});
+        const successorRaw = JSON.stringify({pid: 7777, token: 'live-successor', startedAt: 1000});
+
+        await fsPromises.writeFile(lockPath(), staleRaw, 'utf8');
+
+        let preGuardReads = 0;
+        let clock         = 2000;
+        const preGuardRaceFs = {
+            ...fsExtra,
+            async readFile(p, enc) {
+                const raw = await fsExtra.readFile(p, enc);
+
+                if (p === lockPath() && ++preGuardReads === 1) {
+                    await fsExtra.writeFile(lockPath(), successorRaw, 'utf8')
+                }
+
+                return raw
+            }
+        };
+
+        const preGuardOutcome = await withFileMutex(targetPath, async () => 'never', {
+            pid             : 1111,
+            now             : () => clock,
+            sleep           : async ms => { clock += ms },
+            isAlive         : pid => pid === 7777,
+            fs              : preGuardRaceFs,
+            acquireTimeoutMs: 30,
+            retryIntervalMs : 15,
+            onTimeout       : 'skip'
+        });
+
+        expect(preGuardOutcome).toEqual({result: undefined, locked: false});
+        expect(await fsPromises.readFile(lockPath(), 'utf8')).toBe(successorRaw);
+
+        // Part 2: live reclaim guard serializes a concurrent reclaimer inside check-to-delete window.
+        await fsPromises.writeFile(lockPath(), staleRaw, 'utf8');
+
+        let reclaimReads = 0;
+        let markInReclaimWindow;
+        let allowReclaimFinish;
+        let markAHoldingLock;
+        let allowARelease;
+        const inReclaimWindow = new Promise(resolve => { markInReclaimWindow = resolve });
+        const reclaimFinish   = new Promise(resolve => { allowReclaimFinish = resolve });
+        const aHoldingLock    = new Promise(resolve => { markAHoldingLock = resolve });
+        const aRelease        = new Promise(resolve => { allowARelease = resolve });
+
+        const serializeReclaimFs = {
+            ...fsExtra,
+            async readFile(p, enc) {
+                const raw = await fsExtra.readFile(p, enc);
+
+                // Second read is inside the reclaim lifecycle guard.
+                if (p === lockPath() && ++reclaimReads === 2) {
+                    markInReclaimWindow();
+                    await reclaimFinish
+                }
+
+                return raw
+            }
+        };
+
+        const reclaimerAPromise = withFileMutex(targetPath, async () => {
+            markAHoldingLock();
+            await aRelease;
+            return 'a-reclaimed'
+        }, {
+            pid    : 1111,
+            token  : 'reclaim-a',
+            now    : () => 2000,
+            isAlive: () => false,
+            fs     : serializeReclaimFs,
+            sleep  : noSleep
+        });
+
+        await inReclaimWindow;
+
+        let reclaimerBEntered = false;
+        let reclaimerBToken   = null;
+
+        const reclaimerBPromise = withFileMutex(targetPath, async () => {
+            reclaimerBEntered = true;
+            reclaimerBToken   = JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token;
+            return 'b-after-a'
+        }, {
+            pid    : 2222,
+            token  : 'reclaim-b',
+            now    : () => 2000,
+            isAlive: pid => pid === 1111,
+            sleep  : noSleep
+        });
+
+        await new Promise(resolve => setTimeout(resolve, 45));
+        expect(reclaimerBEntered).toBe(false);
+        expect(JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).pid).toBe(9001);
+
+        allowReclaimFinish();
+        await aHoldingLock;
+        expect(JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token).toBe('reclaim-a');
+
+        allowARelease();
+        expect(await reclaimerAPromise).toEqual({result: 'a-reclaimed', locked: true});
+        expect(await reclaimerBPromise).toEqual({result: 'b-after-a', locked: true});
+        expect(reclaimerBToken).toBe('reclaim-b');
+
+        // Part 3: if Writer A's reclaim guard is evicted inside the check-to-delete window and
+        // Writer B acquires the lock, Writer A sees verifyLifecycleGuardOwnership=false and backs off.
+        await fsPromises.writeFile(lockPath(), staleRaw, 'utf8');
+
+        let evictReclaimReads = 0;
+        let markEvictReclaimWindow;
+        let resumeEvictedReclaimA;
+        const evictReclaimWindow = new Promise(resolve => { markEvictReclaimWindow = resolve });
+        const resumeReclaimA     = new Promise(resolve => { resumeEvictedReclaimA = resolve });
+
+        const evictReclaimFs = {
+            ...fsExtra,
+            async readFile(p, enc) {
+                const raw = await fsExtra.readFile(p, enc);
+
+                if (p === lockPath() && ++evictReclaimReads === 2) {
+                    markEvictReclaimWindow();
+                    await resumeReclaimA
+                }
+
+                return raw
+            }
+        };
+
+        const evictedReclaimPromise = withFileMutex(targetPath, async () => 'never-a', {
+            pid              : 1111,
+            token            : 'reclaim-evict-a',
+            now              : () => 2000,
+            guardStaleAfterMs: 30,
+            isAlive          : pid => pid === 2222,
+            fs               : evictReclaimFs,
+            acquireTimeoutMs : 0,
+            onTimeout        : 'skip',
+            sleep            : noSleep
+        });
+
+        await evictReclaimWindow;
+
+        const reclaimGuardDir = lifecycleGuardPath(lockPath());
+        const guardOwners     = await fsPromises.readdir(reclaimGuardDir);
+        const past            = new Date(Date.now() - 5000);
+
+        for (const name of guardOwners) {
+            await fsPromises.utimes(path.join(reclaimGuardDir, name), past, past)
+        }
+
+        let bTokenSurvivedAResume = null;
+        const bResult = await withFileMutex(targetPath, async () => {
+            resumeEvictedReclaimA();
+            expect(await evictedReclaimPromise).toEqual({result: undefined, locked: false});
+            bTokenSurvivedAResume = JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token;
+            return 'b-kept-lock'
+        }, {
+            pid              : 2222,
+            token            : 'reclaim-evict-b',
+            now              : () => 2000,
+            guardStaleAfterMs: 30,
+            isAlive          : pid => pid === 2222,
+            sleep            : noSleep
+        });
+
+        expect(bResult).toEqual({result: 'b-kept-lock', locked: true});
+        expect(bTokenSurvivedAResume).toBe('reclaim-evict-b');
+        expect(fs.existsSync(lockPath())).toBe(false)
+    });
+
+    test('EACCES reading an existing lock waits out the retry loop under WAL policy and is never read under non-reclaiming policy', async () => {
+        await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, startedAt: 1000}), 'utf8');
+
+        // WAL-like policy (reclaimable + onClaimError/onTimeout: run-unlocked):
+        // must wait across the bounded retry loop instead of short-circuiting on attempt 1.
+        let walReadCalls  = 0;
+        let walSleepCalls = 0;
+        let clock         = 1000;
+        const walWarnings = [];
+
+        const unreadableExistingFs = {
+            ...fsPromises,
+            readFile: async () => {
+                walReadCalls += 1;
+                const e = new Error('permission denied reading lock');
+                e.code = 'EACCES';
+                throw e
+            }
+        };
+
+        const walOutcome = await withFileMutex(targetPath, async () => 'ran-after-wait', {
+            pid             : 1234,
+            now             : () => clock,
+            sleep           : async ms => {
+                walSleepCalls += 1;
+                clock += ms
+            },
+            fs              : unreadableExistingFs,
+            ttlMs           : 2000,
+            reclaimDeadPid  : true,
+            onCorrupt       : 'reclaim',
+            onClaimError    : 'run-unlocked',
+            onTimeout       : 'run-unlocked',
+            acquireTimeoutMs: 45,
+            retryIntervalMs : 15,
+            log             : (level, msg) => walWarnings.push({level, msg})
+        });
+
+        expect(walOutcome).toEqual({result: 'ran-after-wait', locked: false});
+        expect(walSleepCalls).toBe(3);
+        expect(walReadCalls).toBe(3);
+        expect(walWarnings).toEqual([]);
+
+        // Deployment-prescription policy (non-reclaiming):
+        // must never read the lockfile or enter lifecycleGuard on EEXIST, waiting out and skipping cleanly.
+        let deployReadCalls  = 0;
+        let deploySleepCalls = 0;
+        clock = 1000;
+
+        const deployFs = {
+            ...fsPromises,
+            readFile: async () => {
+                deployReadCalls += 1;
+                const e = new Error('should not inspect non-reclaimable lock');
+                e.code = 'EACCES';
+                throw e
+            }
+        };
+
+        const deployOutcome = await withFileMutex(targetPath, async () => 'never-runs', {
+            pid             : 1234,
+            now             : () => clock,
+            sleep           : async ms => {
+                deploySleepCalls += 1;
+                clock += ms
+            },
+            fs              : deployFs,
+            reclaimDeadPid  : false,
+            ttlMs           : null,
+            onCorrupt       : 'fail-closed',
+            onTimeout       : 'skip',
+            acquireTimeoutMs: 30,
+            retryIntervalMs : 15
+        });
+
+        expect(deployOutcome).toEqual({result: undefined, locked: false});
+        expect(deployReadCalls).toBe(0);
+        expect(deploySleepCalls).toBe(2)
+    });
+
+    test('withSyncTryFileLock propagates cleanup failures on success and preserves fn error on throw', () => {
+        const dataDir  = path.join(dir, 'sync-cleanup');
+        const syncLock = path.join(dataDir, 'service.lock');
+
+        // Case 1: closeSync throws EIO after fn() succeeds -> still attempts rmSync and propagates EIO.
+        let rmCallsAfterCloseErr = 0;
+        const closeFailFs = {
+            ...fs,
+            closeSync: () => {
+                const e = new Error('close EIO');
+                e.code = 'EIO';
+                throw e
+            },
+            rmSync: (...args) => {
+                rmCallsAfterCloseErr += 1;
+                return fs.rmSync(...args)
+            }
+        };
+
+        expect(() => withSyncTryFileLock({
+            dataDir,
+            lockPath  : syncLock,
+            busyReason: 'busy',
+            fs        : closeFailFs,
+            fn        : () => 'must-not-succeed'
+        })).toThrow('close EIO');
+        expect(rmCallsAfterCloseErr).toBe(1);
+        expect(fs.existsSync(syncLock)).toBe(false);
+
+        // Case 2: rmSync throws EIO after fn() succeeds -> propagates EIO.
+        const rmFailFs = {
+            ...fs,
+            rmSync: () => {
+                const e = new Error('rm EIO');
+                e.code = 'EIO';
+                throw e
+            }
+        };
+
+        expect(() => withSyncTryFileLock({
+            dataDir,
+            lockPath  : syncLock,
+            busyReason: 'busy',
+            fs        : rmFailFs,
+            fn        : () => 'must-not-succeed'
+        })).toThrow('rm EIO');
+        fs.rmSync(syncLock, {force: true});
+
+        // Case 3: fn() throws while closeSync and rmSync also fail -> both cleanups attempted, fn error preserved.
+        let closeCallsOnFnErr = 0;
+        let rmCallsOnFnErr    = 0;
+        const bothCleanupFailFs = {
+            ...fs,
+            closeSync: fd => {
+                closeCallsOnFnErr += 1;
+                fs.closeSync(fd);
+                const e = new Error('close cleanup failure');
+                e.code = 'EIO';
+                throw e
+            },
+            rmSync: (...args) => {
+                rmCallsOnFnErr += 1;
+                fs.rmSync(...args);
+                const e = new Error('rm cleanup failure');
+                e.code = 'EIO';
+                throw e
+            }
+        };
+
+        expect(() => withSyncTryFileLock({
+            dataDir,
+            lockPath  : syncLock,
+            busyReason: 'busy',
+            fs        : bothCleanupFailFs,
+            fn        : () => { throw new Error('primary fn boom') }
+        })).toThrow('primary fn boom');
+        expect(closeCallsOnFnErr).toBe(1);
+        expect(rmCallsOnFnErr).toBe(1);
+        expect(fs.existsSync(syncLock)).toBe(false)
     })
 });
