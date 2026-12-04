@@ -13,15 +13,17 @@ import {
     recordEmbeddingSubmissions as persistEmbeddingSubmissions
 }                            from '../shared/embeddingIdentityLedger.mjs';
 import {
+    attachRecorderProviderActivityHeartbeat,
     beginProviderActivity,
+    claimRecorderProducerSlot,
     completeProviderActivity,
+    detachRecorderProviderActivityHeartbeat,
     ensureProviderActivitySchema,
     getProviderActivityMetrics,
     PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS,
     PROVIDER_ACTIVITY_PRODUCER_TTL_MS,
     refineProviderActivity,
-    startProviderActivity,
-    startProviderActivityHeartbeat
+    startProviderActivity
 }                            from '../shared/providerActivityLedger.mjs';
 import {
     createProviderActivityStatusWriter,
@@ -177,13 +179,19 @@ class MemoryCoreRecorderService extends Base {
         db: null,
         /**
          * @member {String|null} producerEpoch=null
-         * @summary Process-scoped producer epoch stamped on provider activity rows.
+         * @summary Recorder-instance producer epoch minted per database lifecycle and stamped on provider activity rows.
          * @protected
          */
         producerEpoch: null,
         /**
+         * @member {String|null} producerSlotKey=null
+         * @summary Optional exclusive producer-slot identifier claimed by a singleton server transport.
+         * @protected
+         */
+        producerSlotKey: null,
+        /**
          * @member {Object|null} providerActivityHeartbeat=null
-         * @summary Periodic heartbeat handle keeping this process's producer epoch live.
+         * @summary Periodic heartbeat handle keeping this recorder's producer epoch live.
          * @protected
          */
         providerActivityHeartbeat: null,
@@ -605,16 +613,19 @@ class MemoryCoreRecorderService extends Base {
      * @returns {void}
      */
     ensureProviderActivityHeartbeat() {
-        if (!this.db) return;
+        attachRecorderProviderActivityHeartbeat(this, {
+            service       : 'memory-core',
+            onTouchFailure: () => this.providerActivityStatusWriter?.publishFailure(Date.now())
+        });
+    }
 
-        if (!this.providerActivityHeartbeat || this.providerActivityHeartbeatDb !== this.db) {
-            this.stopProviderActivityHeartbeat();
-            this.providerActivityHeartbeatDb = this.db;
-            this.providerActivityHeartbeat   = startProviderActivityHeartbeat(this.db, {
-                service: 'memory-core'
-            });
-            this.producerEpoch = this.providerActivityHeartbeat.producerEpoch;
-        }
+    /**
+     * @summary Claims an exclusive producer-slot key once this process owns that singleton slot.
+     * @param {String|null} producerKey Slot identifier finer than `service`.
+     * @returns {void}
+     */
+    claimProducerSlot(producerKey) {
+        claimRecorderProducerSlot(this, producerKey);
     }
 
     /**
@@ -622,10 +633,7 @@ class MemoryCoreRecorderService extends Base {
      * @returns {void}
      */
     stopProviderActivityHeartbeat() {
-        this.providerActivityHeartbeat?.stop();
-        this.providerActivityHeartbeat   = null;
-        this.providerActivityHeartbeatDb = null;
-        this.producerEpoch               = null;
+        detachRecorderProviderActivityHeartbeat(this);
     }
 
     /**

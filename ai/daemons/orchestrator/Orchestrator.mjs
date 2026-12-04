@@ -117,7 +117,6 @@ import {acquireAuthorityLease, authorityLeaseFilename} from './authorityLease.mj
 import {FileLeaseLostError}                            from '../shared/fileLease.mjs';
 import {writeBootIdentityFact}                         from './services/bootIdentityFactStore.mjs';
 import {
-    ensureProviderActivitySchema,
     getProviderActivityMetrics,
     PROVIDER_ACTIVITY_PRODUCER_TTL_MS
 } from '../../services/shared/providerActivityLedger.mjs';
@@ -773,7 +772,6 @@ export class Orchestrator extends Base {
         let projection;
 
         try {
-            ensureProviderActivitySchema(db);
             projection = getProviderActivityMetrics(db, {
                 limit,
                 now                  : observedAt,

@@ -32,6 +32,7 @@ import {
     refineProviderActivity,
     startProviderActivity,
     startProviderActivityHeartbeat,
+    stopProviderActivityProducer,
     touchProviderActivityProducer
 } from '../../../../../../ai/services/shared/providerActivityLedger.mjs';
 
@@ -651,6 +652,7 @@ test.describe('providerActivityLedger', () => {
 
                 modA.touchProviderActivityProducer(dbA, {
                     producerEpoch: 'epoch-A',
+                    producerKey  : 'mc-server:streamable-http:8002',
                     service      : 'memory-core',
                     now          : 1_000
                 });
@@ -669,6 +671,7 @@ test.describe('providerActivityLedger', () => {
 
                 modB.touchProviderActivityProducer(dbB, {
                     producerEpoch: 'epoch-B',
+                    producerKey  : 'mc-server:streamable-http:8002',
                     service      : 'memory-core',
                     now          : 50_000
                 });
@@ -713,9 +716,10 @@ test.describe('providerActivityLedger', () => {
             }
         });
 
-        test('AC-2: dead producer young row is excluded from all live demand projections while retained uncompleted', () => {
+        test('AC-2: dead producer rows proven gone by successor epoch or explicit stop record leave live demand while retained uncompleted', () => {
             touchProviderActivityProducer(db, {
-                producerEpoch: 'dead-epoch',
+                producerEpoch: 'dead-crash-epoch',
+                producerKey  : 'kb-server:streamable-http:8001',
                 service      : 'knowledge-base',
                 now          : 10_000
             });
@@ -726,7 +730,7 @@ test.describe('providerActivityLedger', () => {
                 provider        : 'ollama',
                 enqueuedAt      : 10_000,
                 queueDisposition: 'neo-queued',
-                producerEpoch   : 'dead-epoch'
+                producerEpoch   : 'dead-crash-epoch'
             });
             startProviderActivity(db, executingId, 10_100);
 
@@ -737,10 +741,39 @@ test.describe('providerActivityLedger', () => {
                 provider        : 'ollama',
                 enqueuedAt      : 10_200,
                 queueDisposition: 'neo-queued',
-                producerEpoch   : 'dead-epoch'
+                producerEpoch   : 'dead-crash-epoch'
             });
 
-            // 40s old << reap bound (300s * 4 = 1200s), > 35s liveness TTL.
+            // Successor boots on the same exclusive producer slot after crash.
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'successor-kb-epoch',
+                producerKey  : 'kb-server:streamable-http:8001',
+                service      : 'knowledge-base',
+                now          : 50_000
+            });
+
+            // Clean-shutdown producer writes its own stop record (even inside the 35s TTL window).
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'clean-stopped-epoch',
+                service      : 'knowledge-base',
+                now          : 45_000
+            });
+            const stoppedId = beginProviderActivity(db, {
+                service         : 'knowledge-base',
+                operationStage  : 'kb-query-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                enqueuedAt      : 45_000,
+                startedAt       : 45_100,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'clean-stopped-epoch'
+            });
+            stopProviderActivityProducer(db, {
+                producerEpoch: 'clean-stopped-epoch',
+                now          : 46_000
+            });
+
+            // 40s old << reap bound (300s * 4 = 1200s), > 35s liveness TTL with successor + stop proof.
             const metrics = getProviderActivityMetrics(db, {
                 sinceTs              : 0,
                 limit                : 50,
@@ -760,11 +793,154 @@ test.describe('providerActivityLedger', () => {
                 executing: 0,
                 waiting  : 0
             });
-            expect(metrics.aggregates[0]).toMatchObject({calls: 2, inFlight: 0});
+            expect(metrics.aggregates[0]).toMatchObject({calls: 3, inFlight: 0});
 
             const rows = db.prepare('SELECT activity_id, completed_at, reaped_at FROM provider_activity_log').all();
-            expect(rows.map(r => r.activity_id).sort()).toEqual([executingId, waitingId].sort());
+            expect(rows.map(r => r.activity_id).sort()).toEqual([executingId, waitingId, stoppedId].sort());
             expect(rows.every(r => r.completed_at === null && r.reaped_at === null)).toBe(true);
+        });
+
+        test('AC-7: host sleep (16 min quiet heartbeat with no successor or stop record) stays counted fail-closed as unknown', () => {
+            const t0      = 100_000,
+                  sleepMs = 16 * 60_000,
+                  readAt  = t0 + sleepMs;
+
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'sleeping-mc-epoch',
+                producerKey  : 'mc-server:streamable-http:8002',
+                service      : 'memory-core',
+                now          : t0
+            });
+            const sleepingId = beginProviderActivity(db, {
+                service         : 'memory-core',
+                operationStage  : 'mc-wal-drain-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                enqueuedAt      : t0,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'sleeping-mc-epoch'
+            });
+            startProviderActivity(db, sleepingId, t0);
+
+            // Read at T + 16 min (960s): heartbeat is stale (> 35s TTL), row is within 4 x 300s reap bound,
+            // and no successor or stop record exists -> must fail closed as unknown and stay counted.
+            const atWake = getProviderActivityMetrics(db, {
+                sinceTs              : 0,
+                limit                : 50,
+                now                  : readAt,
+                nativeAdmissionCaps  : {'memory-core::ollama': 2},
+                activityDeadlineMs   : {embedding: 300_000},
+                producerLivenessTtlMs: PROVIDER_ACTIVITY_PRODUCER_TTL_MS
+            });
+
+            expect(atWake.totalInFlight).toBe(1);
+            expect(atWake.unknownLivenessInFlight).toBe(1);
+            expect(atWake.reapedThisRead).toEqual({abandoned: 0, unsettled: 0});
+            expect(atWake.nativeAdmission['memory-core::ollama']).toEqual({
+                service  : 'memory-core',
+                provider : 'ollama',
+                cap      : 2,
+                executing: 1,
+                waiting  : 0
+            });
+            expect(atWake.inFlight.map(r => r.activityId)).toEqual([sleepingId]);
+
+            // Once the suspended producer wakes and refreshes its heartbeat, unknownLivenessInFlight clears.
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'sleeping-mc-epoch',
+                producerKey  : 'mc-server:streamable-http:8002',
+                service      : 'memory-core',
+                now          : readAt + 1_000
+            });
+            const afterRefresh = getProviderActivityMetrics(db, {
+                sinceTs              : 0,
+                limit                : 50,
+                now                  : readAt + 2_000,
+                nativeAdmissionCaps  : {'memory-core::ollama': 2},
+                activityDeadlineMs   : {embedding: 300_000},
+                producerLivenessTtlMs: PROVIDER_ACTIVITY_PRODUCER_TTL_MS
+            });
+
+            expect(afterRefresh.totalInFlight).toBe(1);
+            expect(afterRefresh.unknownLivenessInFlight).toBe(0);
+        });
+
+        test('AC-7: producer identity is finer than service so restarting one producer never kills concurrent siblings', () => {
+            const t0     = 10_000,
+                  readAt = 70_000;
+
+            // Server slot epoch A crashes; concurrent maintenance script (null key) and sibling daemon stall.
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'kb-server-old',
+                producerKey  : 'kb-server:streamable-http:8001',
+                service      : 'knowledge-base',
+                now          : t0
+            });
+            const serverOldId = beginProviderActivity(db, {
+                service         : 'knowledge-base',
+                operationStage  : 'kb-query-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                enqueuedAt      : t0,
+                startedAt       : t0 + 10,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'kb-server-old'
+            });
+
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'kb-script-epoch',
+                producerKey  : null,
+                service      : 'knowledge-base',
+                now          : t0
+            });
+            const scriptId = beginProviderActivity(db, {
+                service         : 'knowledge-base',
+                operationStage  : 'kb-tenant-ingestion-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                enqueuedAt      : t0,
+                startedAt       : t0 + 10,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'kb-script-epoch'
+            });
+
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'kb-gc-epoch',
+                producerKey  : 'kb-gc:worker',
+                service      : 'knowledge-base',
+                now          : t0
+            });
+            const gcId = beginProviderActivity(db, {
+                service         : 'knowledge-base',
+                operationStage  : 'kb-tenant-ingestion-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                enqueuedAt      : t0,
+                startedAt       : t0 + 10,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'kb-gc-epoch'
+            });
+
+            // Only kb-server restarts on its own exclusive slot.
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'kb-server-new',
+                producerKey  : 'kb-server:streamable-http:8001',
+                service      : 'knowledge-base',
+                now          : readAt
+            });
+
+            const metrics = getProviderActivityMetrics(db, {
+                sinceTs              : 0,
+                limit                : 50,
+                now                  : readAt,
+                nativeAdmissionCaps  : {'knowledge-base::ollama': 4},
+                producerLivenessTtlMs: PROVIDER_ACTIVITY_PRODUCER_TTL_MS
+            });
+
+            expect(metrics.totalInFlight).toBe(2);
+            expect(metrics.unknownLivenessInFlight).toBe(2);
+            expect(metrics.inFlight.map(r => r.activityId).sort()).toEqual([gcId, scriptId].sort());
+            expect(metrics.inFlight.map(r => r.activityId)).not.toContain(serverOldId);
         });
 
         test('AC-3 + AC-6: live slow producer with fresh heartbeat stays counted', () => {
@@ -907,8 +1083,11 @@ test.describe('providerActivityLedger', () => {
 
             ensureProviderActivitySchema(db);
 
-            const columns = db.prepare('PRAGMA table_info(provider_activity_log)').all().map(c => c.name);
+            const columns         = db.prepare('PRAGMA table_info(provider_activity_log)').all().map(c => c.name),
+                  producerColumns = db.prepare('PRAGMA table_info(provider_activity_producers)').all().map(c => c.name);
             expect(columns).toContain('producer_epoch');
+            expect(producerColumns).toContain('producer_key');
+            expect(producerColumns).toContain('stopped_at');
 
             const metrics = getProviderActivityMetrics(db, {
                 sinceTs              : 0,
@@ -922,25 +1101,33 @@ test.describe('providerActivityLedger', () => {
             expect(metrics.inFlight.map(r => r.activityId)).toEqual(['pre-epoch-row']);
         });
 
-        test('startProviderActivityHeartbeat registers immediately, ticks independently on interval, stops idempotently, and handles closed DB', async () => {
+        test('startProviderActivityHeartbeat registers, ticks, claims slot, reports touch failures, records stopped_at, and leaks no exit listeners', async () => {
             expect(PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS).toBe(10_000);
             expect(PROVIDER_ACTIVITY_PRODUCER_TTL_MS).toBe(35_000);
 
-            let   currentNow = 10_000;
-            const hb         = startProviderActivityHeartbeat(db, {
-                producerEpoch: 'hb-epoch',
-                service      : 'memory-core',
-                intervalMs   : 15,
-                now          : () => currentNow
+            const exitListenersBefore = process.listenerCount('exit');
+            let   currentNow          = 10_000,
+                  touchFailures       = 0;
+
+            const hb = startProviderActivityHeartbeat(db, {
+                producerEpoch : 'hb-epoch',
+                service       : 'memory-core',
+                intervalMs    : 15,
+                now           : () => currentNow,
+                onTouchFailure: () => { touchFailures++ }
             });
 
             try {
+                expect(process.listenerCount('exit')).toBe(exitListenersBefore + 1);
+
                 const firstRow = db.prepare('SELECT * FROM provider_activity_producers WHERE producer_epoch = ?').get('hb-epoch');
                 expect(firstRow).toEqual({
                     producer_epoch: 'hb-epoch',
+                    producer_key  : null,
                     service       : 'memory-core',
                     started_at    : 10_000,
-                    last_seen_at  : 10_000
+                    last_seen_at  : 10_000,
+                    stopped_at    : null
                 });
 
                 // Advance clock without any activity write and prove the interval timer updates last_seen_at.
@@ -950,17 +1137,48 @@ test.describe('providerActivityLedger', () => {
                 const tickedRow = db.prepare('SELECT * FROM provider_activity_producers WHERE producer_epoch = ?').get('hb-epoch');
                 expect(tickedRow.started_at).toBe(10_000);
                 expect(tickedRow.last_seen_at).toBe(14_000);
+                expect(tickedRow.stopped_at).toBeNull();
+
+                // Claim exclusive producer slot after start without resetting started_at.
+                currentNow = 16_000;
+                expect(hb.setProducerKey('mc-server:streamable-http:8002')).toBe(true);
+                expect(hb.getProducerKey()).toBe('mc-server:streamable-http:8002');
 
                 currentNow = 18_000;
                 expect(hb.touch()).toBe(true);
 
                 const updatedRow = db.prepare('SELECT * FROM provider_activity_producers WHERE producer_epoch = ?').get('hb-epoch');
-                expect(updatedRow.started_at).toBe(10_000);
-                expect(updatedRow.last_seen_at).toBe(18_000);
+                expect(updatedRow).toEqual({
+                    producer_epoch: 'hb-epoch',
+                    producer_key  : 'mc-server:streamable-http:8002',
+                    service       : 'memory-core',
+                    started_at    : 10_000,
+                    last_seen_at  : 18_000,
+                    stopped_at    : null
+                });
+
+                // Dropping the table triggers a write failure that surfaces through onTouchFailure.
+                const failingDb = {open: true, prepare() { throw new Error('SQLITE_BUSY'); }};
+                const failingHb = startProviderActivityHeartbeat(failingDb, {
+                    producerEpoch : 'failing-epoch',
+                    service       : 'memory-core',
+                    intervalMs    : 0,
+                    now           : () => currentNow,
+                    onTouchFailure: () => { touchFailures++ }
+                });
+                failingHb.stop();
+                expect(touchFailures).toBe(1);
             } finally {
+                currentNow = 20_000;
                 hb.stop();
                 hb.stop();
             }
+
+            expect(process.listenerCount('exit')).toBe(exitListenersBefore);
+
+            const stoppedRow = db.prepare('SELECT * FROM provider_activity_producers WHERE producer_epoch = ?').get('hb-epoch');
+            expect(stoppedRow.stopped_at).toBe(20_000);
+            expect(stoppedRow.last_seen_at).toBe(20_000);
 
             db.close();
             expect(hb.touch()).toBe(false);

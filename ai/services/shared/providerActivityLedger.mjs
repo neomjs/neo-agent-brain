@@ -33,7 +33,7 @@ export const PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS = 50;
 export const PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS = 10_000;
 
 /**
- * @summary Maximum heartbeat age before a producer epoch is classified dead by liveness readers.
+ * @summary Maximum heartbeat age before a producer epoch degrades from live to unknown, or to dead once a successor claims its slot.
  * @type {Number}
  */
 export const PROVIDER_ACTIVITY_PRODUCER_TTL_MS = 35_000;
@@ -80,14 +80,32 @@ export function getProviderActivityContext() {
     return providerActivityContext.getStore() || null;
 }
 
-const ACTIVITY_ROLES       = new Set(['chat', 'embedding', 'unknown']);
-const FAILURE_STAGES       = new Set(['provider', 'queue', 'unknown']);
-const PRIORITIES           = new Set(['batch', 'interactive', 'unknown']);
-const PROVIDERS            = new Set(['gemini', 'ollama', 'openAiCompatible', 'unknown']);
-const QUEUE_DISPOSITIONS   = new Set(['neo-queued', 'not-applicable', 'unknown']);
-const SERVICES             = new Set(['dream-pipeline', 'knowledge-base', 'memory-core', 'orchestrator', 'unknown']);
-const STAGES               = new Set(PROVIDER_ACTIVITY_STAGES);
-const MAX_MODEL_NAME_CHARS = 160;
+const ACTIVITY_ROLES         = new Set(['chat', 'embedding', 'unknown']);
+const FAILURE_STAGES         = new Set(['provider', 'queue', 'unknown']);
+const PRIORITIES             = new Set(['batch', 'interactive', 'unknown']);
+const PROVIDERS              = new Set(['gemini', 'ollama', 'openAiCompatible', 'unknown']);
+const QUEUE_DISPOSITIONS     = new Set(['neo-queued', 'not-applicable', 'unknown']);
+const SERVICES               = new Set(['dream-pipeline', 'knowledge-base', 'memory-core', 'orchestrator', 'unknown']);
+const STAGES                 = new Set(PROVIDER_ACTIVITY_STAGES);
+const MAX_MODEL_NAME_CHARS   = 160;
+const MAX_PRODUCER_KEY_CHARS = 160;
+
+/**
+ * @summary Normalizes one bounded exclusive producer-slot identifier, or returns `null` when absent/invalid.
+ * @param {*} value Candidate producer-slot identifier.
+ * @returns {String|null}
+ */
+function normalizeProducerKey(value) {
+    if (typeof value !== 'string') return null;
+
+    const trimmed = value.trim();
+
+    return trimmed
+        && trimmed.length <= MAX_PRODUCER_KEY_CHARS
+        && /^[A-Za-z0-9._:@/-]+$/.test(trimmed)
+        ? trimmed
+        : null;
+}
 
 /**
  * @summary Normalizes one value against a closed telemetry vocabulary.
@@ -163,9 +181,11 @@ export function ensureProviderActivitySchema(db) {
             ON provider_activity_log(operation_stage);
         CREATE TABLE IF NOT EXISTS provider_activity_producers (
             producer_epoch TEXT PRIMARY KEY,
+            producer_key   TEXT,
             service        TEXT NOT NULL,
             started_at     INTEGER NOT NULL,
-            last_seen_at   INTEGER NOT NULL
+            last_seen_at   INTEGER NOT NULL,
+            stopped_at     INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_provider_activity_producers_last_seen
             ON provider_activity_producers(last_seen_at);
@@ -185,9 +205,20 @@ export function ensureProviderActivitySchema(db) {
         db.exec(`ALTER TABLE provider_activity_log ADD COLUMN producer_epoch TEXT`);
     }
 
+    const producerColumns = db.prepare(`PRAGMA table_info(provider_activity_producers)`).all().map(column => column.name);
+
+    if (!producerColumns.includes('producer_key')) {
+        db.exec(`ALTER TABLE provider_activity_producers ADD COLUMN producer_key TEXT`);
+    }
+    if (!producerColumns.includes('stopped_at')) {
+        db.exec(`ALTER TABLE provider_activity_producers ADD COLUMN stopped_at INTEGER`);
+    }
+
     db.exec(`
         CREATE INDEX IF NOT EXISTS idx_provider_activity_producer_epoch
             ON provider_activity_log(producer_epoch);
+        CREATE INDEX IF NOT EXISTS idx_provider_activity_producers_key
+            ON provider_activity_producers(producer_key, last_seen_at);
     `);
 }
 
@@ -196,26 +227,56 @@ export function ensureProviderActivitySchema(db) {
  * @param {Object} db Open better-sqlite3 database.
  * @param {Object} [options]
  * @param {String} options.producerEpoch Non-empty producer epoch identifier.
+ * @param {String|null} [options.producerKey=null] Optional exclusive producer-slot identifier finer than `service`.
  * @param {String} [options.service='unknown'] Owning service identifier.
  * @param {Number} [options.now=Date.now()] Heartbeat timestamp in epoch ms.
  * @returns {void}
  */
-export function touchProviderActivityProducer(db, {producerEpoch, service = 'unknown', now = Date.now()} = {}) {
+export function touchProviderActivityProducer(db, {producerEpoch, producerKey = null, service = 'unknown', now = Date.now()} = {}) {
     const normalizedEpoch = typeof producerEpoch === 'string' ? producerEpoch.trim() : '';
 
     if (!db || !normalizedEpoch || !Number.isFinite(now)) return;
 
     db.prepare(`
         INSERT INTO provider_activity_producers (
-            producer_epoch, service, started_at, last_seen_at
+            producer_epoch, producer_key, service, started_at, last_seen_at, stopped_at
         ) VALUES (
-            @producerEpoch, @service, @now, @now
+            @producerEpoch, @producerKey, @service, @now, @now, NULL
         )
         ON CONFLICT(producer_epoch) DO UPDATE SET
+            producer_key = COALESCE(excluded.producer_key, producer_key),
             last_seen_at = MAX(last_seen_at, excluded.last_seen_at)
     `).run({
         producerEpoch: normalizedEpoch,
+        producerKey  : normalizeProducerKey(producerKey),
         service      : normalizeEnum(service, SERVICES),
+        now
+    });
+}
+
+/**
+ * @summary Records one producer epoch's own explicit stop boundary in SQLite.
+ *
+ * A suspended process (for example during host sleep) executes no code and cannot emit a stop
+ * record. Writing `stopped_at` therefore gives readers positive proof that this epoch has ended.
+ * @param {Object} db Open better-sqlite3 database.
+ * @param {Object} [options]
+ * @param {String} options.producerEpoch Non-empty producer epoch identifier.
+ * @param {Number} [options.now=Date.now()] Stop timestamp in epoch ms.
+ * @returns {void}
+ */
+export function stopProviderActivityProducer(db, {producerEpoch, now = Date.now()} = {}) {
+    const normalizedEpoch = typeof producerEpoch === 'string' ? producerEpoch.trim() : '';
+
+    if (!db || !normalizedEpoch || !Number.isFinite(now)) return;
+
+    db.prepare(`
+        UPDATE provider_activity_producers
+           SET stopped_at   = COALESCE(stopped_at, @now),
+               last_seen_at = MAX(last_seen_at, @now)
+         WHERE producer_epoch = @producerEpoch
+    `).run({
+        producerEpoch: normalizedEpoch,
         now
     });
 }
@@ -225,29 +286,59 @@ export function touchProviderActivityProducer(db, {producerEpoch, service = 'unk
  * @param {Object} db Open better-sqlite3 database.
  * @param {Object} [options]
  * @param {String} [options.producerEpoch=crypto.randomUUID()] Producer epoch identifier.
+ * @param {String|null} [options.producerKey=null] Optional exclusive producer-slot identifier finer than `service`.
  * @param {String} [options.service='unknown'] Owning service identifier.
  * @param {Number} [options.intervalMs=PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS] Heartbeat cadence.
  * @param {Function} [options.now=Date.now] Clock seam returning epoch ms.
- * @returns {{producerEpoch: String, touch: Function, stop: Function}}
+ * @param {Function|null} [options.onTouchFailure=null] Optional failure observer invoked when a heartbeat write throws.
+ * @param {Boolean} [options.registerExitHandler=true] When true, records `stopped_at` on clean Node process exit.
+ * @returns {{db: Object, producerEpoch: String, getProducerKey: Function, setProducerKey: Function, touch: Function, stop: Function}}
  */
 export function startProviderActivityHeartbeat(db, {
-    producerEpoch = crypto.randomUUID(),
-    service       = 'unknown',
-    intervalMs    = PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS,
-    now           = Date.now
+    producerEpoch       = crypto.randomUUID(),
+    producerKey         = null,
+    service             = 'unknown',
+    intervalMs          = PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS,
+    now                 = Date.now,
+    onTouchFailure      = null,
+    registerExitHandler = true
 } = {}) {
-    let timer = null;
+    let currentProducerKey = normalizeProducerKey(producerKey),
+        stopped            = false,
+        timer              = null;
 
-    const stop = () => {
+    const onExit = () => {
+        stop({recordStop: true});
+    };
+
+    const detachExit = () => {
+        if (registerExitHandler) {
+            process.off('exit', onExit);
+        }
+    };
+
+    const stop = ({recordStop = true, ts = now()} = {}) => {
         if (timer !== null) {
             clearInterval(timer);
             timer = null;
         }
+        detachExit();
+
+        if (stopped) return;
+        stopped = true;
+
+        if (recordStop && db && db.open !== false && typeof producerEpoch === 'string' && producerEpoch.trim() && Number.isFinite(ts)) {
+            try {
+                stopProviderActivityProducer(db, {producerEpoch, now: ts});
+            } catch {
+                // Best-effort teardown: clean shutdown must never throw from telemetry bookkeeping.
+            }
+        }
     };
 
     const touch = (ts = now()) => {
-        if (!db || db.open === false) {
-            stop();
+        if (stopped || !db || db.open === false) {
+            stop({recordStop: false});
             return false;
         }
         if (typeof producerEpoch !== 'string' || !producerEpoch.trim() || !Number.isFinite(ts)) {
@@ -255,21 +346,95 @@ export function startProviderActivityHeartbeat(db, {
         }
 
         try {
-            touchProviderActivityProducer(db, {producerEpoch, service, now: ts});
+            touchProviderActivityProducer(db, {
+                producerEpoch,
+                producerKey: currentProducerKey,
+                service,
+                now        : ts
+            });
             return true;
-        } catch {
+        } catch (error) {
+            try {
+                Promise.resolve(onTouchFailure?.(error)).catch(() => {});
+            } catch {
+                // Swallow observer failure so diagnostics never destabilize producers.
+            }
             return false;
         }
     };
 
+    const setProducerKey = (nextProducerKey, ts = now()) => {
+        currentProducerKey = normalizeProducerKey(nextProducerKey);
+        return touch(ts);
+    };
+
     touch();
+
+    if (registerExitHandler) {
+        process.once('exit', onExit);
+    }
 
     if (Number.isFinite(intervalMs) && intervalMs > 0) {
         timer = setInterval(() => touch(), intervalMs);
         timer.unref?.();
     }
 
-    return {producerEpoch, touch, stop};
+    return {
+        db,
+        producerEpoch,
+        getProducerKey: () => currentProducerKey,
+        setProducerKey,
+        touch,
+        stop
+    };
+}
+
+/**
+ * @summary Attaches or refreshes one recorder service's producer heartbeat for its active SQLite handle.
+ * @param {Object} recorder Recorder instance owning `db`, `producerEpoch`, `producerSlotKey`, and `providerActivityHeartbeat`.
+ * @param {Object} options
+ * @param {String} options.service Owning service identifier.
+ * @param {Function|null} [options.onTouchFailure=null] Optional heartbeat-write failure observer.
+ * @returns {void}
+ */
+export function attachRecorderProviderActivityHeartbeat(recorder, {service, onTouchFailure = null} = {}) {
+    if (!recorder?.db) return;
+
+    if (!recorder.providerActivityHeartbeat || recorder.providerActivityHeartbeat.db !== recorder.db) {
+        detachRecorderProviderActivityHeartbeat(recorder);
+        recorder.providerActivityHeartbeat = startProviderActivityHeartbeat(recorder.db, {
+            producerKey: recorder.producerSlotKey || null,
+            service,
+            onTouchFailure
+        });
+        recorder.producerEpoch = recorder.providerActivityHeartbeat.producerEpoch;
+    }
+}
+
+/**
+ * @summary Stops and detaches one recorder service's active producer heartbeat.
+ * @param {Object} recorder Recorder instance.
+ * @returns {void}
+ */
+export function detachRecorderProviderActivityHeartbeat(recorder) {
+    if (!recorder) return;
+
+    recorder.providerActivityHeartbeat?.stop();
+    recorder.providerActivityHeartbeat = null;
+    recorder.producerEpoch             = null;
+}
+
+/**
+ * @summary Claims an exclusive producer slot key on a recorder service once its process owns that slot.
+ * @param {Object} recorder Recorder instance.
+ * @param {String|null} producerKey Exclusive slot key finer than `service`, or `null` to clear.
+ * @returns {void}
+ */
+export function claimRecorderProducerSlot(recorder, producerKey) {
+    if (!recorder) return;
+
+    recorder.producerSlotKey = normalizeProducerKey(producerKey);
+    recorder.providerActivityHeartbeat?.setProducerKey(recorder.producerSlotKey);
 }
 
 /**
@@ -575,14 +740,18 @@ export function reapProviderActivity(db, {deadlineMsByRole = null, now = Date.no
  * reported as completions.
  *
  * When `producerLivenessTtlMs` is positive, uncompleted unreaped rows join `provider_activity_producers`
- * by `producer_epoch`: stale-heartbeat producers are excluded from live demand while retained in
- * `provider_activity_log`, and rows with missing/unknown epochs fail closed into live demand and
- * increment `unknownLivenessInFlight`.
+ * by `producer_epoch`: a producer is classified dead ONLY on positive evidence a suspended producer
+ * cannot produce — either its own explicit stop record (`stopped_at IS NOT NULL`) or a stale heartbeat
+ * (`now - last_seen_at > producerLivenessTtlMs`) superseded by a newer epoch for the same exclusive
+ * `producer_key`. Dead-producer rows leave live demand while staying retained in `provider_activity_log`.
+ * Stale heartbeats without positive proof of death (for example after host sleep, an event-loop stall,
+ * or failing heartbeat writes), missing/unregistered epochs, and reads without a liveness TTL all fail
+ * closed as unknown: they stay counted in live demand and increment `unknownLivenessInFlight`.
  * @param {Object} db Open better-sqlite3 database.
  * @param {Object} options Observer bounds.
  * @param {Object<String,Number>} [options.activityDeadlineMs=null] Role-class deadline map enabling reap-on-read.
  * @param {Number} [options.reapFactor=PROVIDER_ACTIVITY_REAP_FACTOR] Deadline multiplier for reap-on-read.
- * @param {Number|null} [options.producerLivenessTtlMs=null] Max producer heartbeat age before excluding rows from live demand.
+ * @param {Number|null} [options.producerLivenessTtlMs=null] Heartbeat freshness window; stale epochs without death proof fail closed as unknown.
  * @returns {Object}
  */
 export function getProviderActivityMetrics(db, {
@@ -605,8 +774,34 @@ export function getProviderActivityMetrics(db, {
             now,
             producerLivenessTtlMs: hasLivenessTtl ? producerLivenessTtlMs : 0
         },
-        unknownPredicate = '(@hasLivenessTtl = 0 OR a.producer_epoch IS NULL OR p.producer_epoch IS NULL)',
-        liveOrUnknownSql = `(@hasLivenessTtl = 0 OR a.producer_epoch IS NULL OR p.producer_epoch IS NULL OR (@now - p.last_seen_at) <= @producerLivenessTtlMs)`;
+        deadProducerPredicate = `(
+            p.producer_epoch IS NOT NULL
+            AND (
+                p.stopped_at IS NOT NULL
+                OR (
+                    (@now - p.last_seen_at) > @producerLivenessTtlMs
+                    AND p.producer_key IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                          FROM provider_activity_producers s
+                         WHERE s.producer_key   = p.producer_key
+                           AND s.producer_epoch != p.producer_epoch
+                           AND s.last_seen_at   > p.last_seen_at
+                    )
+                )
+            )
+        )`,
+        liveOrUnknownSql = `(@hasLivenessTtl = 0 OR NOT ${deadProducerPredicate})`,
+        unknownPredicate = `(
+            @hasLivenessTtl = 0
+            OR a.producer_epoch IS NULL
+            OR p.producer_epoch IS NULL
+            OR (
+                p.stopped_at IS NULL
+                AND (@now - p.last_seen_at) > @producerLivenessTtlMs
+                AND NOT ${deadProducerPredicate}
+            )
+        )`;
 
     const
         aggregates = db.prepare(`

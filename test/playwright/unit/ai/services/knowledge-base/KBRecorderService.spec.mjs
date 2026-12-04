@@ -112,10 +112,23 @@ test.describe('Neo.ai.services.knowledge-base.KBRecorderService', () => {
         });
         expect(KBRecorderService.producerEpoch).toBeTruthy();
         expect(KBRecorderService.db.prepare(
-            'SELECT service, last_seen_at FROM provider_activity_producers WHERE producer_epoch = ?'
+            'SELECT service, producer_key, last_seen_at, stopped_at FROM provider_activity_producers WHERE producer_epoch = ?'
         ).get(KBRecorderService.producerEpoch)).toMatchObject({
-            service: 'knowledge-base'
+            service     : 'knowledge-base',
+            producer_key: null,
+            stopped_at  : null
         });
+
+        KBRecorderService.claimProducerSlot('kb-server:streamable-http:8001');
+        try {
+            expect(KBRecorderService.db.prepare(
+                'SELECT producer_key FROM provider_activity_producers WHERE producer_epoch = ?'
+            ).get(KBRecorderService.producerEpoch)).toEqual({
+                producer_key: 'kb-server:streamable-http:8001'
+            });
+        } finally {
+            KBRecorderService.claimProducerSlot(null);
+        }
         expect(JSON.stringify(row)).not.toContain('must-not-persist');
     });
 

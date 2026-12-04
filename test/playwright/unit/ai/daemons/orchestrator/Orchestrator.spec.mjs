@@ -1106,7 +1106,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         }
     });
 
-    test('residual restart gate admits dead-producer-only rows while failing closed on unknown-liveness rows (#45)', () => {
+    test('residual restart gate admits proven-dead-only rows while failing closed on host-sleep stale and unknown rows (#45)', () => {
         const orchestrator = createTestOrchestrator({kbSyncEnabled: false});
         const db           = new Database(':memory:');
         const now          = Date.now();
@@ -1117,11 +1117,18 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         orchestrator.providerActivityStatusReader = () => ({status: 'ok'});
 
         try {
-            // 1. Dead-producer-only row: stale heartbeat (> TTL), young relative to reap deadline.
+            // 1. Dead-producer-only row: stale heartbeat (> TTL) + successor epoch on the same exclusive slot.
             touchProviderActivityProducer(db, {
                 producerEpoch: 'dead-kb-epoch',
+                producerKey  : 'kb-server:streamable-http:8001',
                 service      : 'knowledge-base',
                 now          : now - PROVIDER_ACTIVITY_PRODUCER_TTL_MS - 10_000
+            });
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'live-kb-successor',
+                producerKey  : 'kb-server:streamable-http:8001',
+                service      : 'knowledge-base',
+                now          : now - 1_000
             });
             beginProviderActivity(db, {
                 service         : 'knowledge-base',
@@ -1147,7 +1154,38 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
             expect(orchestrator.isOllamaResidualRestartStillAdmitted()).toBe(true);
             expect(db.prepare('SELECT COUNT(*) AS count FROM provider_activity_log').get().count).toBe(1);
 
-            // 2. Adding an unknown-liveness row (orphan epoch missing from provider_activity_producers) fails closed.
+            // 2. AC-7 host-sleep arm: heartbeat at T - 16 min, row started at T - 16 min, NO successor, NO stop record.
+            const sleepStart = now - 16 * 60_000;
+            touchProviderActivityProducer(db, {
+                producerEpoch: 'sleeping-mc-epoch',
+                producerKey  : 'mc-server:streamable-http:8002',
+                service      : 'memory-core',
+                now          : sleepStart
+            });
+            beginProviderActivity(db, {
+                service         : 'memory-core',
+                operationStage  : 'mc-wal-drain-embedding',
+                role            : 'embedding',
+                provider        : 'ollama',
+                model           : 'qwen3-embedding:latest',
+                priority        : 'batch',
+                enqueuedAt      : sleepStart,
+                startedAt       : sleepStart,
+                queueDisposition: 'neo-queued',
+                producerEpoch   : 'sleeping-mc-epoch'
+            });
+
+            const sleepingProjection = orchestrator.readProviderActivityProjection({
+                sinceTs   : 0,
+                limit     : 50,
+                observedAt: now
+            });
+
+            expect(sleepingProjection.totalInFlight).toBe(1);
+            expect(sleepingProjection.unknownLivenessInFlight).toBe(1);
+            expect(orchestrator.isOllamaResidualRestartStillAdmitted()).toBe(false);
+
+            // 3. Adding an unknown-liveness row (orphan epoch missing from provider_activity_producers) also fails closed.
             beginProviderActivity(db, {
                 service         : 'memory-core',
                 operationStage  : 'mc-wal-drain-embedding',
@@ -1167,8 +1205,8 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
                 observedAt: now
             });
 
-            expect(unknownProjection.totalInFlight).toBe(1);
-            expect(unknownProjection.unknownLivenessInFlight).toBe(1);
+            expect(unknownProjection.totalInFlight).toBe(2);
+            expect(unknownProjection.unknownLivenessInFlight).toBe(2);
             expect(orchestrator.isOllamaResidualRestartStillAdmitted()).toBe(false);
         } finally {
             db.close();
