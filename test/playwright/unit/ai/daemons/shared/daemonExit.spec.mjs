@@ -1,39 +1,22 @@
-import {expect, test}                      from '@playwright/test';
-import fs                                  from 'fs-extra';
-import path                                from 'path';
-import {fileURLToPath}                     from 'url';
+import {expect, test} from '@playwright/test';
+import {EventEmitter}   from 'node:events';
+import fs             from 'fs-extra';
+import path           from 'path';
+import {fileURLToPath} from 'url';
 import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK} from '../../../../../../ai/daemons/shared/daemonExit.mjs';
+import {installDaemonExitHandlers}         from '../../../../../../ai/daemons/shared/daemonSingleton.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../../');
 
 /**
- * @summary Coverage for the daemon exit-code contract.
+ * @summary Behavioral and delegation coverage for the daemon exit-code and handler contract.
  *
- * **The defect.** All four long-lived daemons routed `uncaughtException` into the same `cleanup()`
- * their signal handlers use, and it called a bare `process.exit()` — exit code **0**. A crash was
- * therefore reported to the container runtime as SUCCESS. A restart policy masks it, which is why it
- * survived: the loss is attribution, not availability.
- *
- * **Two instruments here, and they prove different things — do not read one as the other:**
- *
- * 1. The `DAEMON_EXIT_*` tests are **behavioural** over the contract module. They prove the codes are
- *    distinct and that success is `0`.
- * 2. The per-daemon tests are **STRUCTURAL** — they read source text and assert how the handlers are
- *    WIRED. They cannot prove what the process does at runtime. That limit is deliberate and stated
- *    rather than papered over: proving the runtime behaviour would mean spawning each daemon and
- *    inducing a real uncaught exception, which needs their config, PID locks and stores. The wiring
- *    IS the defect here — a bare `process.exit()` and a directly-registered listener — so a
- *    structural assertion has the right subject, but it is not a behavioural claim.
- *
- * **Retirement condition for the structural half:** if handler installation is ever extracted into an
- * injectable function taking an `exit` port, these become behavioural and the source-reading versions
- * should go.
- *
- * **The `SIGINT` trap these guard.** `process.on('SIGINT', cleanup)` invokes the listener with the
- * **signal name**, so a positional `cleanup(exitCode = 0)` wired directly would hand `'SIGTERM'` to
- * `process.exit`. Each registration must pass its code explicitly. A repair that only changed the
- * crash path and left `process.on('SIGTERM', cleanup)` in place would still be broken, and the
- * signal-path assertions below are what catch that.
+ * 1. Behavioral tests over `DAEMON_EXIT_*` constants and `installDaemonExitHandlers` using an
+ *    isolated `EventEmitter` and injected `exit` port (`SIGINT` → `0`, `SIGTERM` → `0`,
+ *    `uncaughtException` → `DAEMON_EXIT_CRASH`, `exit` → release-only, `onShutdown` ordering,
+ *    and double-signal idempotency).
+ * 2. Concise delegation checks verifying all four daemons delegate singleton locking and exit
+ *    handler installation to `../shared/daemonSingleton.mjs` with zero bare `process.exit()`.
  */
 
 const DAEMONS = [
@@ -44,9 +27,7 @@ const DAEMONS = [
 ];
 
 /**
- * Reads a daemon's source with comments removed, so an assertion about CODE cannot be satisfied — or
- * broken — by prose. The docblocks in these files quote `process.exit()` while explaining the defect;
- * without stripping, a "no bare exit" assertion would fail on its own explanation.
+ * @summary Reads a daemon source file with comments stripped so assertions evaluate executable code only.
  * @param {String} relativePath
  * @returns {String}
  */
@@ -58,62 +39,122 @@ function readCode(relativePath) {
 
 test.describe('daemon exit-code contract', () => {
     test('success and crash are DISTINCT codes, and success is 0', () => {
-        // Behavioural. `0` is not arbitrary — it is what a supervisor reads as a clean stop, so an
-        // operator-initiated shutdown must land here and a crash must not.
         expect(DAEMON_EXIT_OK).toBe(0);
         expect(DAEMON_EXIT_CRASH).not.toBe(DAEMON_EXIT_OK);
         expect(Number.isInteger(DAEMON_EXIT_CRASH)).toBe(true);
         expect(DAEMON_EXIT_CRASH).toBeGreaterThan(0);
     });
 
+    test('SIGINT exits with DAEMON_EXIT_OK and runs onShutdown before releasePidFile', () => {
+        const proc   = new EventEmitter();
+        const order  = [];
+        const exits  = [];
+
+        installDaemonExitHandlers({
+            processRef    : proc,
+            logPrefix     : '[Test Daemon]',
+            onShutdown    : () => order.push('shutdown'),
+            releasePidFile: () => order.push('release'),
+            exit          : code => exits.push(code)
+        });
+
+        proc.emit('SIGINT', 'SIGINT');
+
+        expect(order).toEqual(['shutdown', 'release']);
+        expect(exits).toEqual([DAEMON_EXIT_OK]);
+    });
+
+    test('SIGTERM exits with DAEMON_EXIT_OK and runs onShutdown before releasePidFile', () => {
+        const proc  = new EventEmitter();
+        const order = [];
+        const exits = [];
+
+        installDaemonExitHandlers({
+            processRef    : proc,
+            logPrefix     : '[Test Daemon]',
+            onShutdown    : () => order.push('shutdown'),
+            releasePidFile: () => order.push('release'),
+            exit          : code => exits.push(code)
+        });
+
+        proc.emit('SIGTERM', 'SIGTERM');
+
+        expect(order).toEqual(['shutdown', 'release']);
+        expect(exits).toEqual([DAEMON_EXIT_OK]);
+    });
+
+    test('uncaughtException logs ERROR, cleans up, and exits with DAEMON_EXIT_CRASH', () => {
+        const proc  = new EventEmitter();
+        const order = [];
+        const exits = [];
+        const logs  = [];
+
+        installDaemonExitHandlers({
+            processRef    : proc,
+            logPrefix     : '[Test Daemon]',
+            writeLog      : (level, message) => logs.push({level, message}),
+            onShutdown    : () => order.push('shutdown'),
+            releasePidFile: () => order.push('release'),
+            exit          : code => exits.push(code)
+        });
+
+        proc.emit('uncaughtException', new Error('boom'));
+
+        expect(order).toEqual(['shutdown', 'release']);
+        expect(exits).toEqual([DAEMON_EXIT_CRASH]);
+        expect(logs).toHaveLength(1);
+        expect(logs[0].level).toBe('ERROR');
+        expect(logs[0].message).toContain('[Test Daemon] Uncaught exception:');
+        expect(logs[0].message).toContain('boom');
+    });
+
+    test('exit event calls releasePidFile ONLY without calling exit()', () => {
+        const proc     = new EventEmitter();
+        let   released = 0;
+        const exits    = [];
+
+        installDaemonExitHandlers({
+            processRef    : proc,
+            logPrefix     : '[Test Daemon]',
+            releasePidFile: () => { released++; },
+            exit          : code => exits.push(code)
+        });
+
+        proc.emit('exit', DAEMON_EXIT_CRASH);
+
+        expect(released).toBe(1);
+        expect(exits).toEqual([]);
+    });
+
+    test('double-signal cleanup is idempotent and invokes exit once', () => {
+        const proc  = new EventEmitter();
+        const order = [];
+        const exits = [];
+
+        installDaemonExitHandlers({
+            processRef    : proc,
+            logPrefix     : '[Test Daemon]',
+            onShutdown    : () => order.push('shutdown'),
+            releasePidFile: () => order.push('release'),
+            exit          : code => exits.push(code)
+        });
+
+        proc.emit('SIGINT', 'SIGINT');
+        proc.emit('SIGTERM', 'SIGTERM');
+
+        expect(order).toEqual(['shutdown', 'release']);
+        expect(exits).toEqual([DAEMON_EXIT_OK]);
+    });
+
     for (const daemon of DAEMONS) {
-        test(`${daemon.key} — the crash path exits NON-ZERO`, () => {
+        test(`${daemon.key} — delegates singleton and exit handlers to ../shared/daemonSingleton.mjs without bare process.exit()`, () => {
             const code = readCode(daemon.file);
 
-            // Single-sourced, not a local literal. Four copies of an implicit convention is what
-            // produced this defect; a daemon that reintroduces its own constant fails here.
-            expect(code).toContain("from '../shared/daemonExit.mjs'");
-            expect(code).toMatch(/import\s*\{[^}]*DAEMON_EXIT_CRASH[^}]*\}/);
-
-            // The crash arm hands the failure code through.
-            expect(code).toMatch(/cleanup\(\s*DAEMON_EXIT_CRASH\s*\)/);
-        });
-
-        test(`${daemon.key} — the SIGNAL path still exits 0 (non-vacuity arm)`, () => {
-            const code = readCode(daemon.file);
-
-            // THE arm that makes this suite non-vacuous. Without it, a change setting every exit
-            // non-zero would satisfy the crash assertions above and make every graceful stop look
-            // like a crash — strictly worse than the defect, because it trains operators to ignore
-            // the signal we just built.
-            expect(code).toMatch(/process\.on\(\s*'SIGINT',\s*\(\)\s*=>\s*cleanup\(\s*DAEMON_EXIT_OK\s*\)/);
-            expect(code).toMatch(/process\.on\(\s*'SIGTERM',\s*\(\)\s*=>\s*cleanup\(\s*DAEMON_EXIT_OK\s*\)/);
-
-            // And the trap itself: a directly-registered listener receives the SIGNAL NAME as its
-            // first argument. This is the shape the fix removes, and it must not come back.
-            expect(code).not.toMatch(/process\.on\(\s*'SIGINT',\s*cleanup\s*\)/);
-            expect(code).not.toMatch(/process\.on\(\s*'SIGTERM',\s*cleanup\s*\)/);
-        });
-
-        test(`${daemon.key} — no bare process.exit() remains`, () => {
-            const code = readCode(daemon.file);
-
-            // A bare `process.exit()` is the original defect verbatim: it yields 0 regardless of why
-            // it was reached. Every exit in these files must now name its code.
+            expect(code).toContain("from '../shared/daemonSingleton.mjs'");
+            expect(code).toContain('enforceDaemonSingleton');
+            expect(code).toContain('installDaemonExitHandlers');
             expect(code).not.toMatch(/process\.exit\(\s*\)/);
+            expect(code).not.toMatch(/process\.on\(\s*'(SIGINT|SIGTERM|uncaughtException)'/);
         });
     }
-
-    test('the `exit` listener RELEASES without exiting, in every daemon', () => {
-        // A listener registered on `exit` that itself calls `process.exit(0)` can reset a non-zero
-        // code chosen by whatever triggered the exit — the same failure this ticket closes, arriving
-        // by a different door. Three daemons previously registered the whole of `cleanup` here; the
-        // orchestrator already registered release-only, and this asserts all four now agree.
-        for (const daemon of DAEMONS) {
-            const code = readCode(daemon.file);
-
-            expect(code, `${daemon.key} registers a release-only exit listener`)
-                .toMatch(/process\.on\(\s*'exit',\s*(removePidFile|releasePidFile)\s*\)/);
-        }
-    });
 });
