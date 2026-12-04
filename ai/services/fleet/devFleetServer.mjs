@@ -98,7 +98,8 @@ import {wireFleetGoldenPathSource}                                       from '.
 import {wireFleetGraphSceneSource}                                       from './wireFleetGraphSceneSource.mjs';
 import {wireFleetHarnessAcquisition}                                     from './wireFleetHarnessAcquisition.mjs';
 import {wireFleetMemoriesSource}                                         from './wireFleetMemoriesSource.mjs';
-import {fileStore, wireFleetOpenWorkSource}                              from './wireFleetOpenWorkSource.mjs';
+import {fileStore, seatReaders, wireFleetOpenWorkSource}                 from './wireFleetOpenWorkSource.mjs';
+import {createExternalIssueReplyRound}                                   from './externalIssueReplyWakes.mjs';
 import {wireFleetOpenWorkWakes}                                          from './wireFleetOpenWorkWakes.mjs';
 import {wireFleetOpenWorkCopy}                                           from './wireFleetOpenWorkCopy.mjs';
 import {wireFleetRecentTurnsSource}                                      from './wireFleetRecentTurnsSource.mjs';
@@ -912,10 +913,25 @@ async function boot() {
         // The same session publishes each pulse's projection to the plane, whose copy every seat's digest reads.
         const copyRound = planeClient ? wireFleetOpenWorkCopy({publish: args => planeClient.callTool('publish_open_work_copy', args)}) : null;
 
+        const externalIssueRound = wakeRound ? createExternalIssueReplyRound({
+            watchStore : fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-watches.json')),
+            cursorStore: fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-reply-cursors.json'), {fsync: true}),
+            readers    : seatReaders({
+                listDefinitions  : () => FleetRegistryService.listAgents(),
+                resolveCredential: id => FleetRegistryService.resolveCredential(id),
+                readPresence
+            }),
+            admitWake: observation => planeClient.callTool('admit_open_work_wake', observation),
+            isEnabled: () => AiConfig.fleet.openWorkWakes
+        }) : null;
+
         openWork = wireFleetOpenWorkSource({registry: FleetRegistryService, readPresence,
             onPulse: state => {
                 recordOpenWorkPulse(state);
-                return Promise.all([wakeRound?.(state), copyRound?.(state)])
+                const externalIssueRead = externalIssueRound?.().catch(() => {
+                    console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
+                });
+                return Promise.all([wakeRound?.(state), copyRound?.(state), externalIssueRead])
             }});
 
         // Nothing but the Fleet ever updates a seat's harness: it fetches and admits every opted-in family's

@@ -9,20 +9,21 @@ import {
 import {normalizePullRequest, normalizeTerminal, reduceOpenWork} from '../../../../../../ai/services/fleet/openWorkReducer.mjs';
 
 const
-    HEAD      = 'a'.repeat(40),
-    EVIDENCE  = 'b'.repeat(64),
-    SEAT      = '@neo-opus-ada',
-    HOLDER    = '@neo-gpt-euclid',
-    INSTANT   = '2026-11-11T19:53:00.285Z',
-    MERGE     = mergeEpisodeOf({repo: 'acme/app', number: 7, head: HEAD}, INSTANT),
-    open      = (overrides = {}) => ({repo: 'acme/app', number: 7, head: HEAD, kind: 'route-review', episode: INSTANT, to: SEAT, ...overrides}),
-    merge     = (overrides = {}) => open({kind: 'post-merge', episode: MERGE, ...overrides}),
-    unblocked = (overrides = {}) => open({kind: 'unblocked', unblocks: 'acme/app#12', episode: unblockedEpisodeOf(MERGE, 'acme/app#12'), ...overrides}),
-    closeout  = (overrides = {}) => open({head: null, kind: 'closeout', ...overrides}),
-    stranded  = (overrides = {}) => open({kind: 'holder-unreachable', holder: HOLDER, ...overrides}),
-    ESCALATED = ['holder-unreachable', 'holder-silent'],
-    valid     = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
-    refusals  = args => validateOpenWorkObservation(args).errors;
+    HEAD       = 'a'.repeat(40),
+    EVIDENCE   = 'b'.repeat(64),
+    SEAT       = '@neo-opus-ada',
+    HOLDER     = '@neo-gpt-euclid',
+    INSTANT    = '2026-11-11T19:53:00.285Z',
+    MERGE      = mergeEpisodeOf({repo: 'acme/app', number: 7, head: HEAD}, INSTANT),
+    open       = (overrides = {}) => ({repo: 'acme/app', number: 7, head: HEAD, kind: 'route-review', episode: INSTANT, to: SEAT, ...overrides}),
+    merge      = (overrides = {}) => open({kind: 'post-merge', episode: MERGE, ...overrides}),
+    unblocked  = (overrides = {}) => open({kind: 'unblocked', unblocks: 'acme/app#12', episode: unblockedEpisodeOf(MERGE, 'acme/app#12'), ...overrides}),
+    closeout   = (overrides = {}) => open({head: null, kind: 'closeout', ...overrides}),
+    issueReply = (overrides = {}) => open({head: null, kind: 'external-issue-reply', episode: 'issuecomment-7000000001', ...overrides}),
+    stranded   = (overrides = {}) => open({kind: 'holder-unreachable', holder: HOLDER, ...overrides}),
+    ESCALATED  = ['holder-unreachable', 'holder-silent'],
+    valid      = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
+    refusals   = args => validateOpenWorkObservation(args).errors;
 
 test.describe('openWorkWakeMessage — the plane admits tokens, never text (#1607)', () => {
     test('a well-formed observation passes for every kind, normalized', () => {
@@ -153,7 +154,7 @@ test.describe('openWorkWakeMessage — the plane admits tokens, never text (#160
         expect(validateOpenWorkObservation(open({kind: 'unowned'})).observation).not.toHaveProperty('holder')
     });
 
-    test('head is null if and only if kind is closeout; every other kind requires a 40-character OID (#1919)', () => {
+    test('issue wakes use a null head and pull-request wakes require a 40-character OID (#1919)', () => {
         expect(validateOpenWorkObservation(closeout())).toEqual({
             observation: {repo: 'acme/app', number: 7, head: null, kind: 'closeout', episode: INSTANT, to: SEAT, failedChecks: null},
             errors     : []
@@ -161,7 +162,7 @@ test.describe('openWorkWakeMessage — the plane admits tokens, never text (#160
         for (const head of [HEAD, 'a1', '', undefined]) {
             expect(refusals(closeout({head})), String(head)).toEqual(['head must be null for closeout'])
         }
-        for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS).filter(item => item !== 'closeout')) {
+        for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS).filter(item => !['closeout', 'external-issue-reply'].includes(item))) {
             expect(refusals({...valid(kind), head: null})[0], kind).toBe('head must be a full 40-character lowercase commit id')
         }
     });

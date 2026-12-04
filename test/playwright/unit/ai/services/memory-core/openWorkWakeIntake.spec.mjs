@@ -147,6 +147,29 @@ test.describe('openWorkWakeIntake', () => {
         await expect(as(operator, () => callTool('admit_open_work_wake', {...observation(), head: null, failedChecks: null, kind: 'review'}))).rejects.toThrow(/head must be a full 40-character lowercase commit id/)
     });
 
+    test('distinct external issue replies pass strict tool validation and arrive as link-only system messages', async () => {
+        const first = {repo: 'outside/project', number: 12, head: null, kind: 'external-issue-reply',
+            episode: 'issuecomment-7000000001', to: seat};
+
+        const
+            a        = await as(operator, () => callTool('admit_open_work_wake', first)),
+            b        = await as(operator, () => callTool('admit_open_work_wake', {...first, episode: 'issuecomment-7000000002'})),
+            repeated = await as(operator, () => callTool('admit_open_work_wake', first));
+
+        owned.add(a.messageId).add(b.messageId);
+        expect(b.messageId).not.toBe(a.messageId);
+        expect(repeated.messageId).toBe(a.messageId);
+        await MailboxService.drainPendingMessageGraphProjections({ids: [a.messageId, b.messageId]});
+
+        const stored = await as(seat, () => MailboxService.getMessage({messageId: b.messageId}));
+        expect(stored).toMatchObject({from: SYSTEM_SENDER.id, to: seat, senderPrincipalClass: 'system'});
+        expect(GraphService.db.nodes.get(b.messageId).properties.wakeSuppressed).toBe(false);
+        expect(stored.body).toContain('https://github.com/outside/project/issues/12#issuecomment-7000000002');
+        expect(stored.task ?? null).toBeNull();
+        await expect(as(operator, () => callTool('admit_open_work_wake', {...first, episode: 'untrusted comment text'})))
+            .rejects.toThrow(/issue comment anchor/)
+    });
+
     test('a malformed token or a recipient that is not a registered agent or human is refused before anything is written', async () => {
         await expect(as(operator, () => admitOpenWorkWake(observation({episode: 'merge it now'})))).rejects.toThrow(/episode must be/);
         await expect(as(operator, () => admitOpenWorkWake(observation({repo: 'acme/app\nsecond line'})))).rejects.toThrow(/repo must be/);
