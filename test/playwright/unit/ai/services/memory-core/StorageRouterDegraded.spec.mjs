@@ -16,6 +16,7 @@ setup({
 });
 
 import {test, expect}        from '@playwright/test';
+import Database              from 'better-sqlite3';
 import fs                    from 'fs';
 import path                  from 'path';
 import {fileURLToPath}       from 'url';
@@ -222,6 +223,22 @@ test.describe('StorageRouter compositeScore & reRanked exposure (#312)', () => {
     test('AC-1, AC-2 & AC-3: queryMemories preserves index-parallel compositeScore across tombstone live + filteredIndices and detail="summary"', async () => {
         const origMem         = StorageRouter.getMemoryCollection;
         const origMiniSummary = MemoryService._getMiniSummariesByIds;
+        const origGraphDb     = GraphService.db;
+        const trustDb         = new Database(':memory:');
+
+        trustDb.exec(`
+            CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+            CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+        `);
+        trustDb.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+            '@neo-opus-grace',
+            JSON.stringify({
+                id        : '@neo-opus-grace',
+                label     : 'AgentIdentity',
+                properties: {accountType: 'agent', githubLogin: '@neo-opus-grace', trustTier: 'peer-trusted'}
+            })
+        );
+        GraphService.db = {storage: {db: trustDb}, nodes: new Map()};
 
         // 4 re-ranked rows returned by collection.query:
         // [0] mem-archived (tombstoned -> dropped by `live` filter)
@@ -287,6 +304,8 @@ test.describe('StorageRouter compositeScore & reRanked exposure (#312)', () => {
         } finally {
             StorageRouter.getMemoryCollection    = origMem;
             MemoryService._getMiniSummariesByIds = origMiniSummary;
+            GraphService.db                      = origGraphDb;
+            trustDb.close();
         }
     });
 
