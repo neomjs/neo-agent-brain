@@ -476,7 +476,7 @@ export function readIdentityPublicationSnapshot(db, {bootText, target, operation
                     : {state: 'not-found', operationId}
             };
             if (!state) return refusal('unavailable', 'membership-unknown', {publicationObservation});
-            let subjectBindings;
+            let subjectBindings = null;
             try {
                 subjectBindings = readSubjectBindingRecords(db)
                     .filter(record => record.type === SUBJECT_BINDING_RECORD)
@@ -486,10 +486,10 @@ export function readIdentityPublicationSnapshot(db, {bootText, target, operation
                         formerBaseUrls: [...data.formerBaseUrls]
                     }));
             } catch (error) {
-                if (error?.code === 'SUBJECT_BINDING_UNAVAILABLE') {
-                    return refusal('unavailable', 'subject-binding-unavailable');
-                }
-                throw error;
+                if (error?.code !== 'SUBJECT_BINDING_UNAVAILABLE') throw error;
+                // Preserve qualified family history and selected receipts for non-routing readers;
+                // omitting `subjectBindings` makes routing consumers fail closed with `subject-binding-unavailable`.
+                subjectBindings = null;
             }
             const completeSubjects = new Map(subjects);
             for (const entry of founding.seed.entries) {
@@ -516,11 +516,16 @@ export function readIdentityPublicationSnapshot(db, {bootText, target, operation
                             admissionId, targetAdmissionId: value.targetAdmissionId, operatorPrincipal: value.operatorPrincipal,
                             revision: value.admission.revision, family: value.family, model: value.model}))}};
             });
-            return freeze({state: 'available', publicationObservation, subjectBindings, snapshot: {version: 1, target: {...target}, revision: state.revision,
-                founding     : founding.seed, foundingRevision: founding.revision, foundingProvenance: founding.provenance,
-                baselineSince: state.baseline.admittedAt, counts: {subjects: completeSubjects.size,
-                    admittedSubjects: state.subjectCount, memberships: state.memberCount,
-                    declarations    : state.declarationCount, corrections: state.correctionCount}, subjects: values}});
+            return freeze({
+                state: 'available',
+                publicationObservation,
+                ...(subjectBindings === null ? {} : {subjectBindings}),
+                snapshot: {version: 1, target: {...target}, revision: state.revision,
+                    founding     : founding.seed, foundingRevision: founding.revision, foundingProvenance: founding.provenance,
+                    baselineSince: state.baseline.admittedAt, counts: {subjects: completeSubjects.size,
+                        admittedSubjects: state.subjectCount, memberships: state.memberCount,
+                        declarations    : state.declarationCount, corrections: state.correctionCount}, subjects: values}
+            });
         }).deferred();
     } catch {
         return refusal('unavailable', 'publication-history-unavailable');

@@ -202,7 +202,7 @@ paths:
                     $ref: '#/components/schemas/IdentityPublicationObservation'
                   subjectBindings:
                     type: array
-                    description: Protected provider-subject to AgentIdentity bindings read in the same physical snapshot as the family history.
+                    description: Protected provider-subject to AgentIdentity bindings read in the same physical snapshot as the family history; omitted when SubjectBinding cannot be read so non-routing snapshot and receipt reads remain qualified while routing readers fail closed.
                     items:
                       type: object
                       required: [identityId, subject, formerBaseUrls]

@@ -13,19 +13,19 @@ setup({
     }
 });
 
-import {test, expect}         from '@playwright/test';
-import Database               from 'better-sqlite3';
+import {test, expect}              from '@playwright/test';
+import Database                    from 'better-sqlite3';
 import {generateKeyPairSync, sign} from 'node:crypto';
-import {spawnSync}            from 'node:child_process';
-import {readFileSync}         from 'node:fs';
-import fs                     from 'fs-extra';
-import os                     from 'node:os';
-import path                   from 'node:path';
-import Neo                    from 'neo.mjs/src/Neo.mjs';
-import * as core              from 'neo.mjs/src/core/_export.mjs';
+import {spawnSync}                 from 'node:child_process';
+import {readFileSync}              from 'node:fs';
+import fs                          from 'fs-extra';
+import os                          from 'node:os';
+import path                        from 'node:path';
+import Neo                         from 'neo.mjs/src/Neo.mjs';
+import * as core                   from 'neo.mjs/src/core/_export.mjs';
 import                             'neo.mjs/src/manager/Instance.mjs';
-import RequestContextService  from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
-import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import RequestContextService                  from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
+import {compileFoundingFamilySeed}            from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {createAdmittedIdentityFamilyResolver} from '../../../../../../ai/services/graph/admittedFamilyResolution.mjs';
 import {
     createIdentityPublicationClient,
@@ -37,8 +37,8 @@ import {
     familyMembershipKey
 } from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 import {admitIdentityPublication, readIdentityPublicationSnapshot} from '../../../../../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs';
-import {installIdentityFoundingSource} from '../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
-import {consumeIdentityPublicationBoot} from '../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
+import {installIdentityFoundingSource}                             from '../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
+import {consumeIdentityPublicationBoot}                            from '../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
 import {
     bindAdministratively,
     bindAtFirstAdmission,
@@ -107,10 +107,10 @@ function buildObservation({
         }
     }
 
-    let revision = 1;
+    let   revision      = 1;
     const builtSubjects = inputs.map(row => {
-        const stable      = subject(row.id, row.base, row.provider);
-        const rawMembers  = row.foundingOnly
+        const stable     = subject(row.id, row.base, row.provider);
+        const rawMembers = row.foundingOnly
             ? []
             : (row.memberships ?? [{
                 seatId     : row.seatId ?? `seat-${row.id}`,
@@ -121,8 +121,8 @@ function buildObservation({
                 corrections: row.corrections ?? []
             }]);
 
-        const builtMemberships = [];
-        const builtBindings    = [];
+        const builtMemberships  = [];
+        const builtBindings     = [];
         const builtDeclarations = [];
         const builtCorrections  = [];
 
@@ -151,9 +151,9 @@ function buildObservation({
                     bindingId,
                     operatorPrincipal: 'operator',
                     since,
-                    revision: ++revision,
+                    revision         : ++revision,
                     family,
-                    model   : null
+                    model            : null
                 };
             });
             builtDeclarations.push(...memberDecls);
@@ -196,7 +196,7 @@ function buildObservation({
     }));
 
     return {
-        state          : 'available',
+        state   : 'available',
         subjectBindings,
         snapshot: {
             version           : 1,
@@ -227,7 +227,7 @@ function buildObservation({
  * @summary Opens an isolated physical SQLite database with the full IdentityPublication + SubjectBinding schema.
  */
 function openPhysicalPublicationDb() {
-    const db  = new Database(':memory:');
+    const db = new Database(':memory:');
     db.exec(`PRAGMA foreign_keys = ON;
         CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
         CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT NOT NULL REFERENCES Nodes(id) ON DELETE CASCADE,
@@ -560,7 +560,7 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                     {identities: ['@viewer', '@imposter'], targets: [TARGET, TARGET]},
                     {identities: ['@viewer', '@viewer'],   targets: [TARGET, {...TARGET, dataRoot: '/wrong-root'}]}
                 ]) {
-                    let ordinal = 0;
+                    let   ordinal         = 0;
                     const reconnectClient = createIdentityPublicationClient({
                         baseUrl         : 'https://plane.example/mc/mcp',
                         credential      : 'fixture-token',
@@ -594,10 +594,75 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                     }
                 }
 
-                // Corrupt SubjectBinding row fails closed with subject-binding-unavailable
+                // Corrupt SubjectBinding scopes failure to the routing projection only:
+                // (1) qualified snapshot and selected receipt stay available to non-routing readers,
+                // (2) IdentityPublicationClient#readSnapshot and #readPublicationObservation succeed,
+                // (3) IdentityPublicationClient#readRoutingSnapshot and in-process routing resolvers fail closed.
                 db.prepare('UPDATE SubjectBinding SET formerBaseUrls = ? WHERE identityId = ?').run('not-json', '@new-login');
-                expect(readIdentityPublicationSnapshot(db, {bootText, target: TARGET}))
-                    .toEqual({state: 'unavailable', code: 'subject-binding-unavailable'});
+
+                const corruptPhysical = readIdentityPublicationSnapshot(db, {bootText, target: TARGET, operationId: 'base-1'});
+                expect(corruptPhysical.state).toBe('available');
+                expect(Object.hasOwn(corruptPhysical, 'subjectBindings')).toBe(false);
+                expect(corruptPhysical.snapshot.revision).toBe(physical.snapshot.revision);
+                expect(corruptPhysical.publicationObservation.receipt).toMatchObject({
+                    state      : 'found',
+                    operationId: 'base-1'
+                });
+
+                const corruptResolver = createAdmittedIdentityFamilyResolver({source: corruptPhysical, observedAt: 200});
+                expect(corruptResolver.classifyIdentity('@new-login', 145)).toMatchObject({
+                    classified : false,
+                    sourceState: 'unavailable',
+                    state      : 'unavailable',
+                    code       : 'subject-binding-unavailable',
+                    family     : null
+                });
+
+                const scopedClient = createIdentityPublicationClient({
+                    baseUrl         : 'https://plane.example/mc/mcp',
+                    credential      : 'fixture-token',
+                    expectedIdentity: '@viewer',
+                    expectedTarget  : TARGET,
+                    createSession   : () => ({
+                        client: {
+                            async connect() {},
+                            async close() {},
+                            async callTool({name, arguments: args}) {
+                                if (name === 'list_permissions') return {structuredContent: {identity: '@viewer'}};
+                                if (name === 'healthcheck')      return {structuredContent: {plane: {id: TARGET.planeId, dataRoot: TARGET.dataRoot}}};
+                                return {
+                                    structuredContent: readIdentityPublicationSnapshot(db, {
+                                        bootText,
+                                        target: TARGET,
+                                        ...(args?.operationId === undefined ? {} : {operationId: args.operationId})
+                                    })
+                                };
+                            }
+                        },
+                        transport: {async terminateSession() {}}
+                    })
+                });
+                try {
+                    const historyRead = await scopedClient.readSnapshot();
+                    expect(historyRead.state).toBe('available');
+                    expect(historyRead.snapshot.revision).toBe(physical.snapshot.revision);
+
+                    const receiptRead = await scopedClient.readPublicationObservation({
+                        operationId    : 'base-1',
+                        expectedLineage: physical.publicationObservation.lineage
+                    });
+                    expect(receiptRead.state).toBe('available');
+                    expect(receiptRead.publicationObservation.receipt).toMatchObject({
+                        state      : 'found',
+                        operationId: 'base-1'
+                    });
+
+                    const routingRead = await scopedClient.readRoutingSnapshot();
+                    expect(routingRead).toEqual({state: 'unavailable', code: 'subject-binding-unavailable'});
+                } finally {
+                    await scopedClient.close();
+                    scopedClient.destroy();
+                }
             } finally {
                 db.close();
             }
@@ -700,8 +765,8 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 );
             }
 
-            let sourceCalls = 0;
-            const obs = buildObservation({
+            let   sourceCalls = 0;
+            const obs         = buildObservation({
                 founders: [['@old-reused', 'claude', '1001']],
                 subjects: [
                     // 1001 renamed to @new-name and switched gpt -> claude
@@ -758,8 +823,8 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 ).rejects.toThrow(/Unrecognized 'to' format/);
 
                 // 2. Initial requestPublish admission with inline attestation: 1 coherent observation
-                const payload = buildValidPublishPayload();
-                const digest  = computePublishRevisionDigest(payload);
+                const payload         = buildValidPublishPayload();
+                const digest          = computePublishRevisionDigest(payload);
                 const reviewByNewName = await RequestContextService.run({agentIdentityNodeId: '@new-name'}, () =>
                     MailboxService.addMessage({to: '@tobiu', subject: `APPROVED ${digest}`, body: `Verified ${digest}`})
                 );
@@ -941,8 +1006,8 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
             );
 
             try {
-                const payload = buildValidPublishPayload();
-                const digest  = computePublishRevisionDigest(payload);
+                const payload  = buildValidPublishPayload();
+                const digest   = computePublishRevisionDigest(payload);
                 const reviewId = 'MESSAGE:15130000-0000-4000-8000-000000000001';
                 const reqId    = 'MESSAGE:15130000-0000-4000-8000-000000000002';
 
@@ -998,8 +1063,8 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 };
 
                 // 1. Single coherent observation per evaluation even when publishFamilySource mutates between calls
-                let sourceReads = 0;
-                const firstObs = buildObservation({
+                let   sourceReads = 0;
+                const firstObs    = buildObservation({
                     subjects: [
                         {id: '3001', base: OLD_API, families: [[10, 'gpt']]},
                         {id: '3002', families: [[10, 'claude']], corrections: [[0, 'gemini']]}
@@ -1316,7 +1381,7 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 bindings: [['@neo-gemini-julia', '9001']]
             });
 
-            const sessions = [];
+            const sessions          = [];
             const makeClientFactory = ({
                 identities = ['@viewer'],
                 targets = [TARGET],
@@ -1349,7 +1414,7 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
 
             // 1. Valid acquisition + teardown
             const planeTarget = [TARGET.planeId, TARGET.dataRoot];
-            const good = await acquireRevalidationFamilyContext({
+            const good        = await acquireRevalidationFamilyContext({
                 planeBase       : 'https://plane.example',
                 planeBearer     : 'bearer-1513',
                 planeTarget,
@@ -1513,7 +1578,7 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
     });
 
     test('AC-6 static census: migrated routing, liveness, publish, and revalidation files have zero resolveResidentFamilyById or static/flat family fallbacks', () => {
-        const root = path.resolve(import.meta.dirname, '../../../../../..');
+        const root  = path.resolve(import.meta.dirname, '../../../../../..');
         const files = [
             'ai/services/memory-core/MailboxService.mjs',
             'ai/services/memory-core/WakeSubscriptionService.mjs',
