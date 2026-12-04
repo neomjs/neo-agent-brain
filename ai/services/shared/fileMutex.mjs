@@ -15,13 +15,6 @@ import {isPidAlive} from '../../daemons/shared/fileLease.mjs';
  * ({@link withFileMutex}) and non-blocking sync try-lock ({@link withSyncTryFileLock}).
  */
 
-/** @summary Resolves an `fs-extra`-compatible module for the lifecycle guard directory protocol. @private */
-function resolveGuardFs(fsImpl) {
-    return typeof fsImpl?.remove === 'function' && typeof fsImpl?.ensureDir === 'function'
-        ? fsImpl
-        : fsExtra
-}
-
 /** @summary Reads raw UTF-8 bytes of `lockPath`, returning `null` on `ENOENT`. @private */
 async function readLockRaw(lockPath, fsImpl) {
     try {
@@ -56,40 +49,20 @@ function isLockStale(raw, {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt}) {
 }
 
 /**
- * @summary Inspects an existing lockfile after `EEXIST` and, if stale under policy, unlinks it
- * inside the identity-carrying lifecycle guard so check and delete cannot be split across a race.
+ * @summary Enters the lifecycle guard for `lockPath`, re-reads the lockfile inside the guard,
+ * verifies ownership, and unlinks only when `shouldUnlink(currentRaw)` holds.
  * @private
  */
-async function reclaimStaleLockGuarded({
-    lockPath,
-    fsImpl,
-    guardFs,
-    guardStaleAfterMs,
-    stalePolicy
-}) {
-    const raw = await readLockRaw(lockPath, fsImpl);
+async function unlinkGuarded(lockPath, fsImpl, guardFs, guardStaleAfterMs, shouldUnlink) {
+    const guard = await enterLifecycleGuard({leasePath: lockPath, fsModule: guardFs, guardStaleAfterMs});
 
-    if (raw === null) return 'vanished';
-    if (!isLockStale(raw, stalePolicy)) return 'held';
-
-    const guardOptions = {leasePath: lockPath, fsModule: guardFs};
-
-    if (guardStaleAfterMs !== undefined) {
-        guardOptions.guardStaleAfterMs = guardStaleAfterMs
-    }
-
-    const guard = await enterLifecycleGuard(guardOptions);
-
-    if (!guard) return 'held';
+    if (!guard) return 'unentered';
 
     try {
         const currentRaw = await readLockRaw(lockPath, fsImpl);
 
         if (currentRaw === null) return 'vanished';
-
-        if (currentRaw !== raw || !isLockStale(currentRaw, stalePolicy)) {
-            return 'held'
-        }
+        if (!shouldUnlink(currentRaw)) return 'held';
 
         if (!await verifyLifecycleGuardOwnership({ownerFilePath: guard.ownerFilePath, fsModule: guardFs})) {
             return 'held'
@@ -97,10 +70,10 @@ async function reclaimStaleLockGuarded({
 
         try {
             await fsImpl.unlink(lockPath);
-            return 'reclaimed'
-        } catch (unlinkErr) {
-            if (unlinkErr?.code === 'ENOENT') return 'vanished';
-            throw unlinkErr
+            return 'unlinked'
+        } catch (err) {
+            if (err?.code === 'ENOENT') return 'vanished';
+            throw err
         }
     } finally {
         await exitLifecycleGuard({ownerFilePath: guard.ownerFilePath, fsModule: guardFs})
@@ -141,16 +114,16 @@ export async function withFileMutex(filePath, fn, {
     const writeOptions = {encoding: 'utf8', flag: 'wx', ...(mode !== undefined ? {mode} : {})};
     const deadline     = now() + acquireTimeoutMs;
     const canReclaim   = reclaimDeadPid || ttlMs !== null || onCorrupt === 'reclaim';
-    const guardFs      = resolveGuardFs(fsImpl);
     const stalePolicy  = {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt};
+    const guardFs      = typeof fsImpl?.remove === 'function' && typeof fsImpl?.ensureDir === 'function'
+        ? fsImpl
+        : fsExtra;
 
     let locked           = false;
     let writtenRaw       = null;
     let immediateRetries = 0;
 
     while (true) {
-        let claimErr = null;
-
         try {
             writtenRaw = JSON.stringify({pid, token, startedAt: now()});
             await fsImpl.writeFile(lockPath, writtenRaw, writeOptions);
@@ -158,36 +131,38 @@ export async function withFileMutex(filePath, fn, {
             break
         } catch (err) {
             if (err?.code !== 'EEXIST') {
-                claimErr = err
-            }
-        }
+                if (onClaimError === 'run-unlocked') {
+                    log('warn', `[file-mutex] unexpected claim error (${err?.code ?? err?.name ?? 'error'}); running unlocked`);
+                    return {result: await fn(), locked: false}
+                }
 
-        if (claimErr) {
-            if (onClaimError === 'run-unlocked') {
-                log('warn', `[file-mutex] unexpected claim error (${claimErr?.code ?? claimErr?.name ?? 'error'}); running unlocked`);
-                return {result: await fn(), locked: false}
+                throw err
             }
-
-            throw claimErr
         }
 
         if (canReclaim) {
             let outcome = 'held';
 
             try {
-                outcome = await reclaimStaleLockGuarded({
-                    lockPath,
-                    fsImpl,
-                    guardFs,
-                    guardStaleAfterMs,
-                    stalePolicy
-                })
+                const raw = await readLockRaw(lockPath, fsImpl);
+
+                if (raw === null) {
+                    outcome = 'vanished'
+                } else if (isLockStale(raw, stalePolicy)) {
+                    outcome = await unlinkGuarded(
+                        lockPath,
+                        fsImpl,
+                        guardFs,
+                        guardStaleAfterMs,
+                        cur => cur === raw && isLockStale(cur, stalePolicy)
+                    )
+                }
             } catch {
                 // Existing-lock inspection or reclaim failures (e.g. EACCES on readLockRaw/unlink)
                 // must wait out the bounded retry loop rather than triggering onClaimError.
             }
 
-            if (outcome === 'vanished' || outcome === 'reclaimed') {
+            if (outcome === 'vanished' || outcome === 'unlinked') {
                 if (now() >= deadline) break;
                 if (immediateRetries++ < 2) continue
             }
@@ -211,27 +186,10 @@ export async function withFileMutex(filePath, fn, {
         // Exact-raw match inside the lifecycle guard fences against same-PID writers or
         // check-to-unlink races clobbering a successor's lock.
         try {
-            const guardOptions = {leasePath: lockPath, fsModule: guardFs};
+            const result = await unlinkGuarded(lockPath, fsImpl, guardFs, guardStaleAfterMs, cur => cur === writtenRaw);
 
-            if (guardStaleAfterMs !== undefined) {
-                guardOptions.guardStaleAfterMs = guardStaleAfterMs
-            }
-
-            const guard = await enterLifecycleGuard(guardOptions);
-
-            if (!guard) {
-                if (onReleaseError === 'throw') {
-                    throw new Error(`fileMutex: could not enter release guard for '${lockPath}'`)
-                }
-            } else {
-                try {
-                    if (await readLockRaw(lockPath, fsImpl) === writtenRaw
-                        && await verifyLifecycleGuardOwnership({ownerFilePath: guard.ownerFilePath, fsModule: guardFs})) {
-                        await fsImpl.unlink(lockPath)
-                    }
-                } finally {
-                    await exitLifecycleGuard({ownerFilePath: guard.ownerFilePath, fsModule: guardFs})
-                }
+            if (result === 'unentered' && onReleaseError === 'throw') {
+                throw new Error(`fileMutex: could not enter release guard for '${lockPath}'`)
             }
         } catch (err) {
             if (err?.code !== 'ENOENT' && onReleaseError === 'throw') throw err
@@ -259,33 +217,28 @@ export function withSyncTryFileLock({dataDir, lockPath, apply = true, busyReason
         throw error
     }
 
-    let fnError;
     let hasFnError = false;
-    let result;
 
     try {
-        result = fn()
+        return fn()
     } catch (error) {
-        fnError    = error;
-        hasFnError = true
+        hasFnError = true;
+        throw error
+    } finally {
+        let cleanupError = null;
+
+        try {
+            fsImpl.closeSync(fd)
+        } catch (error) {
+            cleanupError = error
+        }
+
+        try {
+            fsImpl.rmSync(lockPath, {force: true})
+        } catch (error) {
+            cleanupError ??= error
+        }
+
+        if (!hasFnError && cleanupError) throw cleanupError
     }
-
-    let cleanupError = null;
-
-    try {
-        fsImpl.closeSync(fd)
-    } catch (error) {
-        cleanupError = error
-    }
-
-    try {
-        fsImpl.rmSync(lockPath, {force: true})
-    } catch (error) {
-        cleanupError ??= error
-    }
-
-    if (hasFnError) throw fnError;
-    if (cleanupError) throw cleanupError;
-
-    return result
 }
