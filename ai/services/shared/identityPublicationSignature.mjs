@@ -22,16 +22,21 @@ export const IDENTITY_PUBLICATION_VALIDITY_MS = 300000;
 export const IDENTITY_PUBLICATION_MEDIA_TYPE = 'application/vnd.neo.identity-family-publication';
 
 /** @summary Derives a tenant-independent signed payload bound from fixed v1 grammar caps. */
-function maximumPayloadBytes() {
+function maximumPayloadBytes(operationBytes) {
     const id    = 'x'.repeat(IDENTITY_PUBLICATION_LIMITS.identifierBytes - 2);
     const shell = {audience: id, issuer: id, kid: id, version: 1, purpose: IDENTITY_PUBLICATION_PURPOSE,
         issuedAt : Number.MAX_SAFE_INTEGER - IDENTITY_PUBLICATION_VALIDITY_MS,
         expiresAt: Number.MAX_SAFE_INTEGER, operation: null};
-    return Buffer.byteLength(stringifyCanonicalJson(shell), 'utf8') - 4 + IDENTITY_PUBLICATION_MAX_OPERATION_BYTES;
+    return Buffer.byteLength(stringifyCanonicalJson(shell), 'utf8') - 4 + operationBytes;
+}
+
+/** @summary Bounds the compact wire size for canonical operation bytes before a delivery is signed. */
+export function identityPublicationCompactBound(operationBytes) {
+    return Math.ceil(maximumPayloadBytes(operationBytes) * 4 / 3) + 1 + 86;
 }
 
 /** @type {Number} Unpadded base64url payload, one dot and the fixed 64-byte Ed25519 signature. */
-export const IDENTITY_PUBLICATION_MAX_COMPACT_BYTES = Math.ceil(maximumPayloadBytes() * 4 / 3) + 1 + 86;
+export const IDENTITY_PUBLICATION_MAX_COMPACT_BYTES = identityPublicationCompactBound(IDENTITY_PUBLICATION_MAX_OPERATION_BYTES);
 
 const ENVELOPE_KEYS = Object.freeze(['audience', 'expiresAt', 'issuedAt', 'issuer', 'kid', 'operation', 'purpose', 'version']);
 

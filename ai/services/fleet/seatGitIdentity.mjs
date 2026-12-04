@@ -374,9 +374,10 @@ async function readGithubAccount({credential, fetchFn, timeoutMs, addresses = tr
         : null;
 
     return {
-        login     : user.login,
-        name      : user.name,
-        candidates: [{email: primary?.email, source: 'verified-primary'}, {email: user.email, source: 'public'}]
+        login         : user.login,
+        providerUserId: user.id,
+        name          : user.name,
+        candidates    : [{email: primary?.email, source: 'verified-primary'}, {email: user.email, source: 'public'}]
     }
 }
 
@@ -396,9 +397,10 @@ async function readGitlabAccount({forgeHost, credential, fetchFn, timeoutMs, sig
     const user = await readJson(fetchFn, `${forgeHost}/api/v4/user`, {Authorization: `Bearer ${credential}`}, timeoutMs, signal);
 
     return {
-        login     : user.username,
-        name      : user.name,
-        candidates: [{email: user.commit_email, source: 'commit-email'}, {email: user.public_email, source: 'public'}]
+        login         : user.username,
+        providerUserId: user.id,
+        name          : user.name,
+        candidates    : [{email: user.commit_email, source: 'commit-email'}, {email: user.public_email, source: 'public'}]
     }
 }
 
@@ -465,6 +467,23 @@ async function readSeatAccount({agent, credential, fetchFn, timeoutMs, addresses
     }
 
     return {state: 'own', account}
+}
+
+/**
+ * @summary Reads the stable forge subject of a registered seat using its own proven PAT.
+ * @param {Object} options Same seat, credential and transport inputs as {@link proveSeatForgeAccount}.
+ * @returns {Promise<Object|null>} Exact provider tuple and display login, or unavailable.
+ */
+export async function readSeatForgeSubject({agent, credential, fetchFn = globalThis.fetch, timeoutMs = 10000, signal}) {
+    const read = await readSeatAccount({agent, credential, timeoutMs, addresses: false, signal,
+        fetchFn: (url, init) => fetchFn(url, {...init, redirect: 'error'})});
+    if (read.state !== 'own') return null;
+
+    const id = read.account.providerUserId;
+    if (!(Number.isSafeInteger(id) && id > 0) && !(typeof id === 'string' && /^[1-9][0-9]*$/.test(id))) return null;
+    const gitlab = agent.forge === 'gitlab';
+    return {authProvider: gitlab ? 'gitlab' : 'github', providerBaseUrl: gitlab ? `${agent.forgeHost}/api/v4` : GITHUB_API,
+        providerUserId: String(id), providerUsername: read.account.login};
 }
 
 /**
