@@ -691,31 +691,59 @@ function isPidAlive(pid) {
 }
 
 /**
- * @summary Serializes class-9 create-once provisioning decisions across distinct run IDs and coordinators
- * targeting the same `(setupRoot, planeId, dataRoot)` using an exclusive `O_CREAT | O_EXCL` lock file.
+ * @summary Serializes class-9 create-once provisioning decisions across distinct run IDs and processes
+ * targeting the same `(setupRoot, planeId, dataRoot)` using an exclusive `O_CREAT | O_EXCL` lock file
+ * with per-token atomic stale-lock reclaim (`O_CREAT | O_EXCL` reclaim gate) and inode/token-verified
+ * release so a racing second process can never unlink a live replacement lock.
  * @param {Object} options
  * @param {String} options.setupRoot
  * @param {{planeId: String, dataRoot: String}} options.target
  * @param {Number} [options.timeoutMs=15000]
  * @param {Number} [options.staleMs=60000]
+ * @param {Number} [options.pid=process.pid]
+ * @param {Function} [options.isAlive=isPidAlive]
+ * @param {Function|null} [options.onBeforeReclaim=null]
+ * @param {Function|null} [options.onBeforeRelease=null]
  * @param {Function} fn
  * @returns {Promise<*>}
  */
-async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, staleMs = 60000}, fn) {
+export async function withProvisioningLock({
+    setupRoot,
+    target,
+    timeoutMs = 15000,
+    staleMs = 60000,
+    pid = process.pid,
+    isAlive = isPidAlive,
+    onBeforeReclaim = null,
+    onBeforeRelease = null
+}, fn) {
     fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
     const
         key      = crypto.createHash('sha256').update(`${target.planeId}\0${target.dataRoot}`, 'utf8').digest('hex').slice(0, 16),
         lockPath = path.join(setupRoot, `.class9-provisioning-${key}.lock`),
         noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0,
+        token    = crypto.randomUUID(),
         deadline = Date.now() + timeoutMs;
 
-    let acquired = false;
+    const inspectLockFile = () => {
+        const stat = fs.lstatSync(lockPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) return null;
+        const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (!meta || typeof meta !== 'object') return null;
+        const metaToken = typeof meta.token === 'string' && /^[a-f0-9-]{8,64}$/i.test(meta.token) ? meta.token : null;
+        return {dev: stat.dev, ino: stat.ino, meta, mtimeMs: stat.mtimeMs, token: metaToken};
+    };
+
+    let acquired = false, acquiredDev = null, acquiredIno = null;
     while (!acquired) {
         try {
             const fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
             try {
-                fs.writeFileSync(fd, JSON.stringify({acquiredAt: Date.now(), pid: process.pid}) + '\n', 'utf8');
+                fs.writeFileSync(fd, JSON.stringify({acquiredAt: Date.now(), pid, token}) + '\n', 'utf8');
                 fs.fsyncSync(fd);
+                const stat = fs.fstatSync(fd);
+                acquiredDev = stat.dev;
+                acquiredIno = stat.ino;
             } finally {
                 fs.closeSync(fd);
             }
@@ -725,12 +753,37 @@ async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, stale
 
             let reclaimed = false;
             try {
-                const stat = fs.lstatSync(lockPath);
-                if (!stat.isSymbolicLink() && Date.now() - stat.mtimeMs > staleMs) {
-                    const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-                    if (!isPidAlive(meta?.pid)) {
-                        fs.unlinkSync(lockPath);
-                        reclaimed = true;
+                const observed = inspectLockFile();
+                if (observed && observed.token && Date.now() - observed.mtimeMs > staleMs && !isAlive(observed.meta?.pid)) {
+                    if (typeof onBeforeReclaim === 'function') {
+                        await onBeforeReclaim({lockPath, observed});
+                    }
+                    const reclaimPath = path.join(setupRoot, `.class9-reclaim-${key}-${observed.token}.lock`);
+                    let reclaimFd = null;
+                    try {
+                        reclaimFd = fs.openSync(reclaimPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
+                        fs.writeFileSync(reclaimFd, JSON.stringify({pid, reclaimedAt: Date.now(), reclaimedToken: observed.token}) + '\n', 'utf8');
+                        fs.fsyncSync(reclaimFd);
+                    } catch (reclaimErr) {
+                        if (reclaimErr?.code !== 'EEXIST') throw reclaimErr;
+                    } finally {
+                        if (reclaimFd !== null) fs.closeSync(reclaimFd);
+                    }
+
+                    if (reclaimFd !== null) {
+                        try {
+                            const current = inspectLockFile();
+                            if (current &&
+                                current.dev === observed.dev &&
+                                current.ino === observed.ino &&
+                                current.token === observed.token &&
+                                !isAlive(current.meta?.pid)) {
+                                fs.unlinkSync(lockPath);
+                                reclaimed = true;
+                            }
+                        } finally {
+                            try { fs.unlinkSync(reclaimPath); } catch {}
+                        }
                     }
                 }
             } catch {
@@ -749,9 +802,23 @@ async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, stale
     }
 
     try {
-        return await fn();
+        return await fn({lockPath, token});
     } finally {
-        try { fs.unlinkSync(lockPath); } catch {}
+        try {
+            if (typeof onBeforeRelease === 'function') {
+                await onBeforeRelease({lockPath, token});
+            }
+            const current = inspectLockFile();
+            if (current &&
+                current.dev === acquiredDev &&
+                current.ino === acquiredIno &&
+                current.token === token &&
+                current.meta?.pid === pid) {
+                fs.unlinkSync(lockPath);
+            }
+        } catch {
+            // Lock already gone or no longer owned by this acquirer.
+        }
     }
 }
 

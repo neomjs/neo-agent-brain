@@ -260,6 +260,31 @@ export function inspectPreservedPublicationEnv({envFile, target, secretsDir, rec
         };
     }
 
+    if (typeof secretsDir === 'string' && secretsDir.length > 0) {
+        const existingCustodyPath = path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
+        let existingStat = null;
+        try {
+            existingStat = fs.lstatSync(existingCustodyPath);
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                return {
+                    code  : 'custody-unreadable',
+                    env   : null,
+                    reason: `cannot inspect existing private publication custody file: ${error?.message ?? String(error)}`,
+                    state : 'refused'
+                };
+            }
+        }
+        if (existingStat) {
+            return {
+                code  : 'carrier-missing-with-existing-custody',
+                env   : null,
+                reason: 'private publication custody exists on disk while env carrier and run record carry no bound publication trust',
+                state : 'refused'
+            };
+        }
+    }
+
     return {code: null, env: null, reason: null, state: 'absent'};
 }
 
@@ -342,6 +367,7 @@ export function consentedInputs({record, layout, target, supported = true, publi
         carrierProblem,
         composition,
         publicationCustodyRefusal: pubCustodyRefusal,
+        publicationState         : preserved.state,
         secretSources,
         keys                     : {
             [EFFECT_IDS.writeSecrets]: secretsKey,
@@ -502,10 +528,54 @@ export async function performEffects({record, recordPath, host, layout, target, 
         return current;
     }
 
-    let envMutated = false, publicationProvisioned = false;
+    const publicationAdmitted = Boolean(
+        publication && (!selected || (selected.has(EFFECT_IDS.writeEnv) && selected.has(EFFECT_IDS.composeUp)))
+    );
+
+    let envMutated = false, publicationProvisioned = false, absentCarrierLineageChecked = false;
+
+    const verifyAbsentCarrierBeforeWrite = async () => {
+        if (absentCarrierLineageChecked || !publication || consented?.publicationState !== 'absent') {
+            return true;
+        }
+        absentCarrierLineageChecked = true;
+        const
+            composeUpStep   = stepOf(EFFECT_IDS.composeUp),
+            servedPlaneStep = stepOf('served-plane'),
+            planeAlreadyUp  = composeUpStep?.status === STEP_STATUSES.ok ||
+                composeUpStep?.observed?.present === true ||
+                composeUpStep?.observed?.running === true ||
+                servedPlaneStep?.status === STEP_STATUSES.ok ||
+                servedPlaneStep?.observed?.present === true ||
+                servedPlaneStep?.observed?.reachable === true,
+            expectedTarget  = target?.planeId && target?.dataRoot
+                ? {dataRoot: target.dataRoot, planeId: target.planeId}
+                : null;
+
+        let preWriteLineage = null;
+        if (typeof publication.readLineage === 'function' && expectedTarget) {
+            try {
+                preWriteLineage = classifyPlaneLineage(await publication.readLineage(), expectedTarget);
+            } catch {
+                preWriteLineage = {code: 'plane-lineage-unavailable', kind: 'unavailable', lineage: null};
+            }
+        }
+
+        if (preWriteLineage && preWriteLineage.kind !== 'unprovisioned' && preWriteLineage.kind !== 'unavailable') {
+            report(`existing plane publication state (${preWriteLineage.kind}: ${preWriteLineage.code ?? 'bound'}) refused before replacing absent carrier or recomposing`);
+            return false;
+        }
+
+        if (planeAlreadyUp && preWriteLineage?.kind !== 'unprovisioned') {
+            report(`existing running plane publication lineage could not be proved unprovisioned (${preWriteLineage?.code ?? 'plane-lineage-unavailable'}) with absent carrier; refusing before write-env or compose-up`);
+            return false;
+        }
+
+        return true;
+    };
 
     const runPublicationProvisioning = async () => {
-        if (!publication || publicationProvisioned) return {ok: true};
+        if (!publicationAdmitted || publicationProvisioned) return {ok: true};
         publicationProvisioned = true;
         const pubResult = await provisionPublicationInSetup({
             ...publication,
@@ -538,7 +608,7 @@ export async function performEffects({record, recordPath, host, layout, target, 
         const step = stepOf(effectId), stepStatus = step?.status;
 
         if (stepStatus === STEP_STATUSES.ok && !(effectId === EFFECT_IDS.verify && newAttempt) && !(effectId === EFFECT_IDS.composeUp && envMutated)) {
-            if (effectId === EFFECT_IDS.composeUp && publication && (!selected || selected.has(EFFECT_IDS.composeUp))) {
+            if (effectId === EFFECT_IDS.composeUp && publicationAdmitted) {
                 const pub = await runPublicationProvisioning();
                 if (!pub.ok) break;
             }
@@ -557,15 +627,6 @@ export async function performEffects({record, recordPath, host, layout, target, 
         }
 
         if (effectId === EFFECT_IDS.verify) {
-            const verifyGatesOk = VERIFY_GATES.every(gateId => stepOf(gateId)?.status === STEP_STATUSES.ok);
-            if (publication && !publicationProvisioned && verifyGatesOk) {
-                const pub = await runPublicationProvisioning();
-                if (!pub.ok) break;
-                if (mutated && typeof evaluate === 'function') {
-                    activeEvaluation = await evaluate(current);
-                    mutated          = false;
-                }
-            }
             current = await runVerify({record: current, recordPath, host, target, evaluation: activeEvaluation, report, patPath, newAttempt, createPlaneClient});
             break;
         }
@@ -608,6 +669,10 @@ export async function performEffects({record, recordPath, host, layout, target, 
             break;
         }
 
+        if ((effectId === EFFECT_IDS.writeEnv || effectId === EFFECT_IDS.composeUp) && !(await verifyAbsentCarrierBeforeWrite())) {
+            break;
+        }
+
         const reapplyAccepted = [
             EFFECT_IDS.writeSecrets,
             EFFECT_IDS.writeEnv,
@@ -637,7 +702,7 @@ export async function performEffects({record, recordPath, host, layout, target, 
 
         mutated = true;
 
-        if (effectId === EFFECT_IDS.composeUp && publication) {
+        if (effectId === EFFECT_IDS.composeUp && publicationAdmitted) {
             const pub = await runPublicationProvisioning();
             if (!pub.ok) break;
         }
