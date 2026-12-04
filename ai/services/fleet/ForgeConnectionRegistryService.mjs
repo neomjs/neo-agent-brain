@@ -4,7 +4,8 @@ import path                  from 'path';
 import aiConfig              from '../../config.mjs';
 import Base                  from 'neo.mjs/src/core/Base.mjs';
 import {forgeAdmissionFacts} from '../../mcp/server/shared/services/AuthService.mjs';
-import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
+import {writeFileAtomicSync}  from '../shared/atomicFileWrite.mjs';
+import {withSyncTryFileLock}  from '../shared/fileMutex.mjs';
 import {ANY_FORGE_NAME, FORGE_PROVIDER_NAMES, forgeProviderName} from './forgeProviders.mjs';
 
 /**
@@ -395,31 +396,13 @@ class ForgeConnectionRegistryService extends Base {
      * @protected
      */
     withLock(apply, fn) {
-        if (!apply) return fn();
+        const dataDir  = this.getDataDir();
+        const lockPath = path.join(dataDir, LOCK_FILE);
 
-        const dataDir  = this.getDataDir(),
-              lockPath = path.join(dataDir, LOCK_FILE);
-
-        fs.mkdirSync(dataDir, {recursive: true, mode: 0o700});
-
-        let handle;
-
-        try {
-            handle = fs.openSync(lockPath, 'wx', 0o600)
-        } catch (error) {
-            if (error.code === 'EEXIST') {
-                return refusal('busy', `another forge-connection mutation holds ${lockPath}; remove it only if none is running`)
-            }
-
-            throw error
-        }
-
-        try {
-            return fn()
-        } finally {
-            fs.closeSync(handle);
-            fs.rmSync(lockPath, {force: true})
-        }
+        return withSyncTryFileLock({
+            apply, dataDir, fn, lockPath,
+            busyReason: `another forge-connection mutation holds ${lockPath}; remove it only if none is running`
+        })
     }
 
     /**
