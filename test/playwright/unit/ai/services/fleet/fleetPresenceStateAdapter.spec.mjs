@@ -21,6 +21,7 @@ import {
     beaconFacetAtBound,
     beaconFreshAtBound,
     gradePresenceBand,
+    identityDisplayOf,
     PRESENCE_BANDS,
     PRESENCE_BEACON_FACETS,
     PRESENCE_CAPABILITY_REASON_CODES,
@@ -216,6 +217,7 @@ test.describe('fleetPresenceStateAdapter — healthy report (band join)', () => 
             lastSeenAt: '2026-08-09T11:00:00.000Z',
             confidence: 'observed',
             source    : PRESENCE_SOURCE_LABEL,
+            identityDisplay  : {family: null, displayName: null},
             // a returned row that names no participation status is an unread seat, never a seat without a node
             participation    : null,
             participationRead: {state: 'unread', reason: 'the presence row names no participation status'}
@@ -254,6 +256,7 @@ test.describe('fleetPresenceStateAdapter — healthy report (band join)', () => 
             lastSeenAt       : null,
             confidence       : 'observed',
             source           : PRESENCE_SOURCE_LABEL,
+            identityDisplay  : {family: null, displayName: null},
             participation    : null,
             participationRead: {state: 'unread', reason: 'the presence row names no participation status'}
         })
@@ -595,5 +598,49 @@ test.describe('fleetPresenceStateAdapter — participation, the identity node\'s
         }
 
         expect(throwing.states[0].participationRead.reason).toContain('plane unreachable')
+    })
+})
+
+test.describe('fleetPresenceStateAdapter — plane identity display projection', () => {
+    test('identityDisplayOf extracts trimmed family and displayName while ignoring raw @identity fallback', () => {
+        expect(identityDisplayOf({identity: '@acme-alpha', name: 'Alpha', family: 'claude'})).toEqual({
+            family     : 'claude',
+            displayName: 'Alpha'
+        })
+        expect(identityDisplayOf({identity: '@acme-alpha', name: '  @acme-alpha ', family: '  gemini  '})).toEqual({
+            family     : 'gemini',
+            displayName: null
+        })
+        expect(identityDisplayOf({identity: '@acme-alpha', name: '   ', family: ''})).toEqual({
+            family     : null,
+            displayName: null
+        })
+        expect(identityDisplayOf(null)).toEqual({family: null, displayName: null})
+    })
+
+    test('readFleetPresenceSnapshot attaches identityDisplay per seat and returns null for absent seats or unread presence', async () => {
+        const roster = [
+            {id: 'alpha',  githubUsername: 'acme-alpha'},
+            {id: 'beta',   githubUsername: 'acme-beta'},
+            {id: 'absent', githubUsername: 'acme-absent'}
+        ]
+
+        const answered = await readFleetPresenceSnapshot({
+            agents      : roster,
+            readPresence: () => ({agents: [
+                {identity: '@acme-alpha', state: 'online', name: 'Alpha', family: 'claude'},
+                {identity: '@acme-beta',  state: 'hibernating', name: '@acme-beta', family: 'gpt'}
+            ]})
+        })
+
+        expect(answered.states.map(row => [row.agentId, row.identityDisplay])).toEqual([
+            ['alpha',  {family: 'claude', displayName: 'Alpha'}],
+            ['beta',   {family: 'gpt',    displayName: null}],
+            ['absent', null]
+        ])
+
+        const unread = await readFleetPresenceSnapshot({agents: roster})
+
+        expect(unread.states.every(row => row.identityDisplay === null)).toBe(true)
     })
 })

@@ -1,69 +1,36 @@
-import {IDENTITIES}                from '../../graph/identityRoots.mjs';
-import {resolveResidentFamilyById} from '../graph/agentFamilyResolution.mjs';
-import {resolveHarnessFamily}      from '../../../src/fleet/contract/harnessTypes.mjs';
-
 /**
- * @summary The ONE fleet↔identity join seam (the single ratified resolver site): maps a
- * fleet-registry agent (by GitHub username or registry id) onto its identity-root display facts —
- * `{family, engineTag}` — for the cockpit DTO.
+ * @summary The ONE fleet↔identity join seam: resolves a fleet-registry agent's display facts
+ * (`{family, engineTag}`) for the cockpit DTO from the pre-joined plane identity projection,
+ * emitting {@link UNKNOWN_IDENTITY_FAMILY} whenever the connected plane has no answer.
  *
- * **Source discipline:** reads the flat `ai/graph/identityRoots.mjs` registry — the ratified
- * migration-safe bridge source (usable-now-must-not-ossify) — READ-ONLY: this seam never writes
- * identity facts. `family` flows as an era/display attribute (stable across managed engine swaps
- * by the identity model's own design).
+ * **Source discipline:** READ-ONLY over the single production join (`planeIdentity` from
+ * `fleetPresenceStateAdapter` via `FleetControlBridge.fleetRoster()`). Never imports static seed
+ * files and never falls back to harness inference — every deployment's own plane roster owns its
+ * seats' display families, and an absent or unclassified plane row stays explicitly `'unknown'`.
  *
- * **`engineTag` is deliberately `null` for now — current-engine truth does not live flat on an
- * identity root.** Engine is session/era metadata: a temporary engine boost need not be recorded
- * on the durable identity (the registry's `modelAssignment` field exists for MANAGED swaps and is
- * absent otherwise), so any flat literal here would publish baseline facts as current and go stale
- * the moment a bearer runs a different engine than its baseline. A truthful source arrives with
- * the `EmbodiedEpisode` era layer (and/or a managed `modelAssignment` projection / runtime
- * session facts) — the era swap re-points exactly this resolver, zero change for the assembler or
- * any Body-side consumer. Until then, null renders as a hidden tag: honest, never guessed.
- *
- * **Participation is not resolved here.** A seat's `participationStatus` is its identity node's, which an
- * operator records for their own seats; the roots are only our team's seed. The roster assembler takes it from
- * the presence report (`FleetControlBridge.fleetRoster`).
- *
- * **Closed-set honesty:** a declared harness supplies display family only after the identity
- * trail and root. Any-provider or unknown harnesses remain unclassified; engine facts still
- * require their own identity sources. This display fallback is not review authority.
+ * **`engineTag` is deliberately `null`:** current-engine truth is session/era metadata, not a flat
+ * identity field; null renders as a hidden tag rather than publishing a stale baseline.
  * @module ai/services/fleet/resolveIdentityDisplay
  */
 
 /**
- * Identity roots keyed by their handle WITHOUT the `@` prefix (the fleet registry stores GitHub
- * usernames unprefixed, e.g. `neo-gpt`; the graph ids carry the prefix, e.g. `@neo-gpt`). Built
- * once at module load — the roots are a static seed registry.
- * @type {Map<String, Object>}
+ * Explicit sentinel family emitted when the connected plane cannot classify the seat's display family.
+ * @type {String}
  */
-const identityByLogin = new Map(
-    IDENTITIES
-        .filter(node => node.type === 'AgentIdentity')
-        .map(node => [node.id.replace(/^@/, ''), node])
-);
+export const UNKNOWN_IDENTITY_FAMILY = 'unknown';
 
 /**
- * @summary Resolve a fleet agent's identity facts from the identity roots.
- * @param {String|null} agentIdOrLogin The agent's GitHub username or registry id, with or without
- *     a leading `@` (e.g. `neo-gpt`, `@neo-gpt`).
- * @param {Object} [options] Registry display context.
- * @param {String} [options.harnessType] Declared harness, used only after identity family sources.
- * @returns {{family: String|null, engineTag: String|null}} the identity facts; `family` is null without an
- *     identity family or declared harness family (rendered as unclassified, never guessed); `engineTag` is
- *     currently ALWAYS `null` (see the module summary — no truthful flat source exists), kept in the contract
- *     shape so the era-layer re-point changes no consumer.
+ * @summary Resolve a fleet agent's display facts from its pre-joined plane identity projection.
+ * @param {String|null} agentIdOrLogin The agent's GitHub username or registry id (passed by the
+ *     `FleetControlBridge` resolver seam for injectable test doubles).
+ * @param {Object} [options] Plane display context.
+ * @param {Object|null} [options.planeIdentity] Pre-joined plane identity projection (`{family, displayName}`).
+ * @returns {{family: String, engineTag: String|null}} Display facts; `family` is always a
+ *     non-empty string (`UNKNOWN_IDENTITY_FAMILY` when the plane has no answer) and `engineTag` is `null`.
  */
-export function resolveIdentityDisplay(agentIdOrLogin, {harnessType} = {}) {
-    const node = typeof agentIdOrLogin === 'string'
-        ? identityByLogin.get(agentIdOrLogin.replace(/^@/, ''))
-        : null;
+export function resolveIdentityDisplay(agentIdOrLogin, {planeIdentity} = {}) {
+    const raw    = planeIdentity?.family,
+          family = typeof raw === 'string' && raw.trim() ? raw.trim() : UNKNOWN_IDENTITY_FAMILY;
 
-    return {
-        // Era-chain-first (the identity trail owns the family fact); the flat identity-level
-        // modelFamily remains the fallback for residents without a seed era (retirement-gated).
-        family   : (node ? (resolveResidentFamilyById(node.id) ?? node.properties?.modelFamily) : null)
-            ?? resolveHarnessFamily(harnessType),
-        engineTag: null
-    }
+    return {family, engineTag: null};
 }
