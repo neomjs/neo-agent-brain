@@ -347,6 +347,100 @@ test.describe('enforceDaemonSingleton', () => {
         expect(entries.some(e => e.level === 'ERROR' && e.message.includes('EEXIST'))).toBe(true);
     });
 
+    test('readFileSync EACCES preserves existing atomic PID lock without unlinking and exits on EEXIST', async () => {
+        const pidFile             = path.join(tempDir, 'test-daemon.pid');
+        const {entries, writeLog} = createLogSpy();
+        const exitCodes           = [];
+        let   unlinkCalls         = 0;
+        let   lockContent         = '4242';
+
+        const fsStub = {
+            existsSync   : () => lockContent !== null,
+            readFileSync : () => {
+                const err = new Error('EACCES: permission denied');
+                err.code  = 'EACCES';
+                throw err;
+            },
+            unlinkSync   : () => {
+                unlinkCalls++;
+                lockContent = null;
+            },
+            writeFileSync: (_filePath, data, opts) => {
+                if (opts?.flag === 'wx' && lockContent !== null) {
+                    const err = new Error('EEXIST: file already exists');
+                    err.code  = 'EEXIST';
+                    throw err;
+                }
+                lockContent = String(data);
+            }
+        };
+
+        await enforceDaemonSingleton({
+            pidFile,
+            logPrefix   : '[Embed Daemon]',
+            isOwnCommand: () => true,
+            writeLog,
+            atomicCreate: true,
+            pid         : 9999,
+            fsImpl      : fsStub,
+            exit        : code => exitCodes.push(code)
+        });
+
+        expect(unlinkCalls).toBe(0);
+        expect(lockContent).toBe('4242');
+        expect(exitCodes).toEqual([DAEMON_EXIT_CRASH]);
+        expect(entries.some(e => e.level === 'ERROR' && e.message.includes('EACCES'))).toBe(true);
+        expect(entries.some(e => e.level === 'ERROR' && e.message.includes('EEXIST'))).toBe(true);
+    });
+
+    test('readFileSync ENOENT race preserves contender atomic PID lock without unlinking and exits on EEXIST', async () => {
+        const pidFile             = path.join(tempDir, 'test-daemon.pid');
+        const {entries, writeLog} = createLogSpy();
+        const exitCodes           = [];
+        let   unlinkCalls         = 0;
+        let   lockContent         = '4242';
+
+        const fsStub = {
+            existsSync   : () => true,
+            readFileSync : () => {
+                // Prior file vanished mid-read, then a contender immediately claimed the lock.
+                lockContent = '4243';
+                const err   = new Error('ENOENT: no such file or directory');
+                err.code    = 'ENOENT';
+                throw err;
+            },
+            unlinkSync   : () => {
+                unlinkCalls++;
+                lockContent = null;
+            },
+            writeFileSync: (_filePath, data, opts) => {
+                if (opts?.flag === 'wx' && lockContent !== null) {
+                    const err = new Error('EEXIST: file already exists');
+                    err.code  = 'EEXIST';
+                    throw err;
+                }
+                lockContent = String(data);
+            }
+        };
+
+        await enforceDaemonSingleton({
+            pidFile,
+            logPrefix   : '[Embed Daemon]',
+            isOwnCommand: () => true,
+            writeLog,
+            atomicCreate: true,
+            pid         : 9999,
+            fsImpl      : fsStub,
+            exit        : code => exitCodes.push(code)
+        });
+
+        expect(unlinkCalls).toBe(0);
+        expect(lockContent).toBe('4243');
+        expect(exitCodes).toEqual([DAEMON_EXIT_CRASH]);
+        expect(entries.some(e => e.level === 'ERROR' && e.message.includes('Failed to check existing PID file'))).toBe(false);
+        expect(entries.some(e => e.level === 'ERROR' && e.message.includes('EEXIST'))).toBe(true);
+    });
+
     test('releasePidFile is own-PID-guarded and ENOENT-safe', async () => {
         const pidFile    = path.join(tempDir, 'test-daemon.pid');
         const {writeLog} = createLogSpy();

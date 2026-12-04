@@ -177,9 +177,6 @@ export async function enforceDaemonSingleton({
             if (e?.code !== 'ENOENT') {
                 writeLog?.('ERROR', `${logPrefix} Failed to check existing PID file: ${e?.message || e}`);
             }
-            if (atomicCreate) {
-                safeUnlink(fsImpl, pidFile);
-            }
         }
     }
 
