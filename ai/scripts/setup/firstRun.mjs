@@ -38,6 +38,7 @@ import {
 } from '../../services/fleet/hostEffects.mjs';
 import {PLANE_MEMORY_CORE_PATH}               from '../../services/fleet/mcpWireParsing.mjs';
 import {presets}                              from '../../services/fleet/placementPresets.mjs';
+import {createPlaneWitnessClient}             from '../../services/fleet/planeWitnessClient.mjs';
 import {createDefaultReaders, probePlacement} from '../../services/fleet/probePlacement.mjs';
 import {probeValidation}                      from '../../services/fleet/providerValidation.mjs';
 import {
@@ -1062,12 +1063,28 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     record     = await settlePending({record, recordPath, host, evaluation});
     // performing reads the settled state: a settled effect is skipped as ok, an unsettled one halts the run
     evaluation = await evaluate();
+    const
+        publication = io.publication ?? (options.fakeHost ? null : {
+            setupRoot,
+            readLineage: async () => {
+                const patPath = findConsent(record, 'plane-credential')?.answer ?? null;
+                const pat     = patPath ? (await host.fsModule.readFile(patPath, 'utf8')).trim() : '';
+                const client  = createPlaneWitnessClient({endpoint: target.endpoint, credential: pat});
+                try {
+                    return await client.publicationLineage();
+                } finally {
+                    await client.close();
+                }
+            }
+        });
+
     record     = await performEffects({
         record, recordPath, host, layout, target, evaluation,
         report          : line => stderr.write(`${line}\n`),
         configSourcePath: path.join(brainRoot, 'ai/configBase.mjs'),
         newAttempt      : options.newAttempt,
         evaluate,
+        publication,
         // a fake host has no plane to witness through: the fixture's `done` observer stands in for the terminal read
         ...(options.fakeHost ? {createPlaneClient: null} : {})
     });

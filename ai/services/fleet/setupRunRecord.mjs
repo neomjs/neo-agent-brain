@@ -63,6 +63,28 @@ const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+/** @summary Rejects any nested private-key secret field inside a secret-free host record section. */
+function containsForbiddenSecretField(value) {
+    if (!value || typeof value !== 'object') return false;
+    if (Array.isArray(value)) return value.some(containsForbiddenSecretField);
+    for (const [key, nested] of Object.entries(value)) {
+        if (key === 'privateKey' || containsForbiddenSecretField(nested)) return true;
+    }
+    return false;
+}
+
+/** @summary Checks the optional secret-free `class9` section shape on a host setup record. */
+function describeClass9Problem(class9) {
+    if (class9 === undefined || class9 === null) return null;
+    if (!isObject(class9)) return 'class9 is not an object';
+    if (class9.current !== null && !isObject(class9.current)) return 'class9.current must be an object or null';
+    if (!Array.isArray(class9.retired) || class9.retired.some(entry => !isObject(entry))) {
+        return 'class9.retired must be an array of objects';
+    }
+    if (containsForbiddenSecretField(class9)) return 'class9 contains forbidden secret material';
+    return null;
+}
+
 /**
  * @summary Checks the original-run reference grammar used by host records and plane lineage.
  * @param {*} runId Candidate run identifier; no coercion or normalization is performed.
@@ -220,6 +242,11 @@ export function describeRecordProblem(record) {
         return 'target, consents, receipts or history is missing';
     }
 
+    const class9Problem = describeClass9Problem(record.class9);
+    if (class9Problem) {
+        return class9Problem;
+    }
+
     return null;
 }
 
@@ -315,7 +342,22 @@ export function retireCurrentProof(record, {target, recipeVersion, reason, now =
         throw new Error(`retireCurrentProof: unknown reason '${reason}'.`);
     }
 
-    const retiredAt = new Date(now()).toISOString();
+    const
+        retiredAt     = new Date(now()).toISOString(),
+        priorClass9   = isObject(record.class9) ? record.class9 : null,
+        retiredClass9 = priorClass9 ? {
+            current: null,
+            retired: [
+                ...(Array.isArray(priorClass9.retired) ? priorClass9.retired : []),
+                ...(priorClass9.current ? [{
+                    ...structuredClone(priorClass9.current),
+                    previousRecipeVersion: record.recipeVersion,
+                    previousTarget       : normalizeTarget(record.target),
+                    retiredAt,
+                    retiredReason        : reason
+                }] : [])
+            ]
+        } : undefined;
 
     return {
         ...record,
@@ -324,6 +366,7 @@ export function retireCurrentProof(record, {target, recipeVersion, reason, now =
         consents    : [],
         receipts    : [],
         verification: null,
+        ...(retiredClass9 ? {class9: retiredClass9} : {}),
         history     : [
             ...record.history,
             {
@@ -337,6 +380,23 @@ export function retireCurrentProof(record, {target, recipeVersion, reason, now =
             }
         ]
     };
+}
+
+/**
+ * @summary A new record carrying the secret-free `class9` publication-provisioning section (`current`
+ * attempt plus `retired` historical dispositions). Rejects private-key fields so no signing secret can
+ * ever enter the host bootstrap record.
+ * @param {Object} record
+ * @param {Object|null} class9 `{current, retired}` or null.
+ * @returns {Object}
+ */
+export function withClass9(record, class9) {
+    const problem = describeClass9Problem(class9);
+    if (problem) {
+        throw new Error(`withClass9: ${problem}.`);
+    }
+
+    return {...record, class9: class9 === null ? null : structuredClone(class9)};
 }
 
 /**

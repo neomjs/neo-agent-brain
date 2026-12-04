@@ -135,6 +135,11 @@ export function createPlaneWitnessClient({endpoint, credential = '', timeoutMs =
          * @returns {Promise<{count: Number, results: Object[]}>}
          */
         recall: ({query, limit}) => callTool('query_raw_memories', {query, nResults: limit}),
+        /**
+         * @summary Reads Memory Core's current class-9 identity publication lineage witness.
+         * @returns {Promise<Object>} Lineage state `{state, target?, issuer?, reservation?, head?, fingerprint?, code?}`.
+         */
+        publicationLineage: () => callTool('get_identity_publication_lineage', {}),
         async close() {
             const candidate = session;
 

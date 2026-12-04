@@ -18,6 +18,14 @@
 
 import path                                                                                     from 'node:path';
 import {composeCredentialEffects, credentialEnvEntries, presetEnvRefusals, secretFileNames}     from './credentialStep.mjs';
+import {compileIdentityPublicationBoot}                                                     from '../memory-core/helpers/identityPublicationBoot.mjs';
+import {
+    PUBLICATION_SIGNER_CONTAINER_PATH,
+    PUBLICATION_SIGNER_SECRET_NAME,
+    buildBoundTrustBootDescriptor,
+    inspectPrivateCustodyFile,
+    provisionFamilyPublicationTrust
+}                                                                                             from './familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                from './firstRunRecipe.mjs';
 import {EFFECT_IDS, applyEffect, effectInputKey, readForgeStatus, renderEnvFile, settleReceipt} from './hostEffects.mjs';
 import {presets}                                                                                from './placementPresets.mjs';
@@ -73,7 +81,94 @@ export function composeContextOf(layout) {
  * @param {Boolean}     [options.supported=true]
  * @returns {{carrier: Object, composition: Object, keys: Object}|null}
  */
-export function consentedInputs({record, layout, target, supported = true}) {
+/** @summary Reads and pair-checks an already-bound class-9 trust configuration from an existing env carrier so a new update run ID never clears provisioned trust. */
+async function preservedBoundEnvFromDisk({envFile, target, fsModule}) {
+    if (!envFile || !target?.planeId || !target?.dataRoot || !fsModule) return null;
+    const text = await fsModule.readFile(envFile, 'utf8').catch(() => '');
+    if (!text) return null;
+    const
+        bootMatch   = text.match(/^NEO_IDENTITY_PUBLICATION_BOOT=(.+)$/m),
+        hostMatch   = text.match(/^NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=(.+)$/m),
+        signerMatch = text.match(/^NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE=(.+)$/m);
+
+    if (!bootMatch || !hostMatch || !signerMatch) return null;
+    const
+        bootJson       = bootMatch[1].trim(),
+        signerHostFile = hostMatch[1].trim(),
+        signerFile     = signerMatch[1].trim();
+    if (!bootJson || bootJson === 'null' || !signerHostFile || !signerFile) return null;
+
+    let compiled;
+    try {
+        compiled = compileIdentityPublicationBoot(bootJson, {dataRoot: target.dataRoot, planeId: target.planeId});
+    } catch {
+        return null;
+    }
+    if (!compiled?.descriptor?.trust?.length) return null;
+    const firstTrust = compiled.descriptor.trust[0];
+    const custody    = inspectPrivateCustodyFile({
+        expectedFingerprint: firstTrust.fingerprint,
+        expectedIssuer     : compiled.descriptor.issuer,
+        expectedKid        : firstTrust.kid,
+        expectedTarget     : {dataRoot: target.dataRoot, planeId: target.planeId},
+        filePath           : signerHostFile
+    });
+    if (custody.state !== 'valid') return null;
+
+    return {
+        NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE     : signerFile,
+        NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: custody.filePath,
+        NEO_IDENTITY_PUBLICATION_BOOT                  : bootJson
+    };
+}
+
+/** @summary Preserves an already-staged/consumed class-9 trust configuration across ordinary updates so no update clears existing trust. */
+function preservedPublicationEnv({record, target, secretsDir}) {
+    const attempt = record?.class9?.current;
+    if (!attempt?.generate?.publicKey || !attempt?.generate?.fingerprint || !target?.planeId || !target?.dataRoot || !secretsDir) {
+        return null;
+    }
+    if (attempt.target?.planeId !== target.planeId || attempt.target?.dataRoot !== target.dataRoot) {
+        return null;
+    }
+    const custodyPath = attempt.generate.custodyPath ?? path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
+    const custody     = inspectPrivateCustodyFile({
+        expectedFingerprint: attempt.generate.fingerprint,
+        expectedIssuer     : attempt.issuer,
+        expectedKid        : attempt.kid,
+        expectedPublicKey  : attempt.generate.publicKey,
+        expectedTarget     : {dataRoot: target.dataRoot, planeId: target.planeId},
+        filePath           : custodyPath
+    });
+    if (custody.state !== 'valid') return null;
+
+    return {
+        NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE     : PUBLICATION_SIGNER_CONTAINER_PATH,
+        NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: custody.filePath,
+        NEO_IDENTITY_PUBLICATION_BOOT                  : buildBoundTrustBootDescriptor({
+            attemptId  : attempt.attemptId,
+            issuer     : attempt.issuer,
+            kid        : attempt.kid,
+            originRunId: attempt.originRunId,
+            publicKey  : custody.publicKey,
+            target     : {dataRoot: target.dataRoot, planeId: target.planeId}
+        })
+    };
+}
+
+/**
+ * @summary The host-effect inputs a run's current consents render, and their input keys — pure, reading no
+ * credential file contents and running no command. Both {@link performEffects} and the host-file observers
+ * derive their keys here so a receipt and its observation always compare the same identity.
+ * @param {Object}  options
+ * @param {Object|null} options.record
+ * @param {Object}      options.layout `{envFile, secretsDir, composeDir, composeFiles, composeProject, wakeStateDir, receiverlessWakeStateDir}`.
+ * @param {Object}      options.target `{planeId, dataRoot}`.
+ * @param {Boolean}     [options.supported=true] Whether the host platform supports the desktop wake receiver.
+ * @param {Object|null} [options.publicationEnv=null] Optional explicit class-9 publication env entries (public boot descriptor + signer mount paths, never private key material).
+ * @returns {Object|null} `null` until a known preset is consented.
+ */
+export function consentedInputs({record, layout, target, supported = true, publicationEnv = null}) {
     const preset = presets.find(row => row.id === (record ? findConsent(record, 'preset')?.answer : null));
 
     if (!preset || !layout?.envFile || !layout?.secretsDir) {
@@ -97,6 +192,7 @@ export function consentedInputs({record, layout, target, supported = true}) {
             planeCredential: record ? findConsent(record, 'plane-credential')?.answer ?? null : null,
             providerKey    : needsProviderKey ? (record ? findConsent(record, 'provider-key')?.answer ?? null : null) : null
         },
+        activePubEnv     = publicationEnv ?? preservedPublicationEnv({record, target, secretsDir: layout.secretsDir}),
         carrier          = {
             path   : layout.envFile,
             entries: {
@@ -104,7 +200,8 @@ export function consentedInputs({record, layout, target, supported = true}) {
                 ...credentialEnvEntries({preset, secretsDir: layout.secretsDir}),
                 NEO_PLANE_ID       : target?.planeId ?? null,
                 NEO_PLANE_DATA_ROOT: target?.dataRoot ?? null,
-                ...(recordsStateDir ? {NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(recordsStateDir, 'records')} : {})
+                ...(recordsStateDir ? {NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(recordsStateDir, 'records')} : {}),
+                ...(activePubEnv ?? {})
             },
             ...(recordsStateDir ? {recordsStateDir} : {})
         },
@@ -177,7 +274,7 @@ export function consentedInputs({record, layout, target, supported = true}) {
  * @param {Function} [options.createPlaneClient=createPlaneWitnessClient] `({endpoint, credential}) → {addMemory, recentTurns, recall, close}`; a renderer without a plane (a fake host) passes `null` and `verify` is reported, not run.
  * @returns {Promise<Object>} The record after the run.
  */
-export async function performEffects({record, recordPath, host, layout, target, evaluation, report, configSourcePath, effectIds, newAttempt = false, evaluate = null, createPlaneClient = createPlaneWitnessClient}) {
+export async function performEffects({record, recordPath, host, layout, target, evaluation, report, configSourcePath, effectIds, newAttempt = false, evaluate = null, createPlaneClient = createPlaneWitnessClient, publication = null}) {
     const selected = effectIds ? new Set(effectIds) : null;
 
     if (selected) {
@@ -269,11 +366,15 @@ export async function performEffects({record, recordPath, host, layout, target, 
     }
 
     const
-        consented = consentedInputs({
-            record   : current,
+        diskPubEnv = publication
+            ? await preservedBoundEnvFromDisk({envFile: layout.envFile, fsModule: host.fsModule, target})
+            : null,
+        consented  = consentedInputs({
+            record        : current,
             layout,
             target,
-            supported: desktopWakeStep?.capability?.supported !== false
+            supported     : desktopWakeStep?.capability?.supported !== false,
+            publicationEnv: diskPubEnv
         }),
         inputs    = {
             [EFFECT_IDS.writeSecrets]: {
@@ -284,9 +385,40 @@ export async function performEffects({record, recordPath, host, layout, target, 
             [EFFECT_IDS.composeUp]: consented.composition
         };
 
-    let envMutated = false;
+    let envMutated = false, publicationProvisioned = false;
+
+    const runPublicationProvisioning = async () => {
+        if (!publication || publicationProvisioned) return {ok: true};
+        if (selected && !selected.has(EFFECT_IDS.composeUp) && !selected.has(EFFECT_IDS.verify)) {
+            return {ok: true};
+        }
+        publicationProvisioned = true;
+        const pubResult = await provisionPublicationInSetup({
+            ...publication,
+            host,
+            layout,
+            record   : current,
+            recordPath,
+            supported: desktopWakeStep?.capability?.supported !== false,
+            target
+        });
+        if (pubResult.record) {
+            current = pubResult.record;
+        }
+        if (pubResult.state !== 'bound') {
+            report(`family publication trust provisioning stopped (${pubResult.state}: ${pubResult.code})`);
+            return {ok: false};
+        }
+        mutated = true;
+        return {ok: true};
+    };
 
     for (const effectId of EFFECT_ORDER) {
+        if (effectId === EFFECT_IDS.verify) {
+            const pub = await runPublicationProvisioning();
+            if (!pub.ok) break;
+        }
+
         const stepDef = RECIPE_STEPS.find(row => row.effectId === effectId);
 
         if (mutated && typeof evaluate === 'function' && stepDef?.gates?.length > 0) {
@@ -382,9 +514,152 @@ export async function performEffects({record, recordPath, host, layout, target, 
         }
 
         mutated = true;
+
+        if (effectId === EFFECT_IDS.composeUp && publication) {
+            const pub = await runPublicationProvisioning();
+            if (!pub.ok) break;
+        }
+    }
+
+    if (publication && !publicationProvisioned && (!selected || selected.has(EFFECT_IDS.composeUp))) {
+        await runPublicationProvisioning();
     }
 
     return current;
+}
+
+/**
+ * @summary Runs resumable two-phase class-9 publication trust provisioning through the existing trusted
+ * `write-env` and `compose-up` host-effect owners, preserving `record.class9` generation evidence across
+ * same-effect receipt replacements and never clearing an already-bound trust set.
+ * @param {Object} options
+ * @param {String} options.setupRoot Canonical host setup records directory.
+ * @param {Object} options.record Current run setup record.
+ * @param {String} options.recordPath Absolute path of `record`.
+ * @param {Object} options.host Host effect adapter (`{fsModule, now, runCommand}`).
+ * @param {Object} options.layout Host layout (`{envFile, secretsDir, composeDir, composeFiles, composeProject, ...}`).
+ * @param {Object} options.target `{planeId, dataRoot, endpoint?}`.
+ * @param {Function} options.readLineage Async observer returning live MC `get_identity_publication_lineage`.
+ * @param {Boolean} [options.supported=true] Whether the host supports the desktop wake receiver.
+ * @param {String} [options.issuer] Optional stable issuer override.
+ * @param {Function} [options.generateKeyPair] Optional Ed25519 key generator seam.
+ * @param {Function} [options.mintAttemptId] Optional attempt-ID generator seam.
+ * @param {Function} [options.mintKid] Optional kid generator seam.
+ * @param {Number} [options.uid] Optional numeric owner UID override.
+ * @returns {Promise<Readonly<Object>>} Result from {@link provisionFamilyPublicationTrust}.
+ */
+export async function provisionPublicationInSetup({
+    setupRoot,
+    record,
+    recordPath,
+    host,
+    layout,
+    target,
+    readLineage,
+    supported = true,
+    issuer,
+    generateKeyPair,
+    mintAttemptId,
+    mintKid,
+    uid
+} = {}) {
+    const applyPhaseBoot = async ({bootJson, phase, record: phaseRecord, signerContainerFile, signerHostFile}) => {
+        const publicationEnv = phase === 'bind'
+            ? {
+                NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE     : signerContainerFile,
+                NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile,
+                NEO_IDENTITY_PUBLICATION_BOOT                  : bootJson
+            }
+            : {
+                NEO_IDENTITY_PUBLICATION_BOOT: bootJson
+            };
+
+        const rendered = consentedInputs({
+            layout,
+            publicationEnv,
+            record: phaseRecord,
+            supported,
+            target
+        });
+        if (!rendered || rendered.carrierProblem) {
+            throw Object.assign(new Error(rendered?.carrierProblem ?? 'consented inputs unavailable'), {
+                code: 'publication-env-invalid'
+            });
+        }
+
+        const envRes = await applyEffect({
+            effectId       : EFFECT_IDS.writeEnv,
+            host,
+            input          : rendered.carrier,
+            reapplyAccepted: true,
+            record         : phaseRecord,
+            recordPath
+        });
+        if (envRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) {
+            throw Object.assign(new Error(`write-env failed (${envRes.receipt.outcome})`), {
+                code: 'publication-env-write-failed'
+            });
+        }
+
+        const composeRes = await applyEffect({
+            effectId       : EFFECT_IDS.composeUp,
+            host,
+            input          : rendered.composition,
+            reapplyAccepted: true,
+            record         : envRes.record,
+            recordPath
+        });
+        if (composeRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) {
+            throw Object.assign(new Error(`compose-up failed (${composeRes.receipt.outcome})`), {
+                code: 'publication-compose-failed'
+            });
+        }
+
+        return {record: composeRes.record};
+    };
+
+    const result = await provisionFamilyPublicationTrust({
+        applyVerifierBoot: applyPhaseBoot,
+        ...(generateKeyPair ? {generateKeyPair} : {}),
+        host,
+        ...(issuer ? {issuer} : {}),
+        ...(mintAttemptId ? {mintAttemptId} : {}),
+        ...(mintKid ? {mintKid} : {}),
+        readLineage,
+        record,
+        recordPath,
+        secretsDir       : layout.secretsDir,
+        setupRoot,
+        target,
+        ...(uid !== undefined ? {uid} : {})
+    });
+
+    if (result.state === 'bound' && result.bootJson && result.custodyPath) {
+        const currentEnvText = await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '');
+        const expectedBootLine = `NEO_IDENTITY_PUBLICATION_BOOT=${result.bootJson}`;
+        if (!currentEnvText.includes(expectedBootLine)) {
+            try {
+                const synced = await applyPhaseBoot({
+                    bootJson           : result.bootJson,
+                    phase              : 'bind',
+                    record             : result.record,
+                    signerContainerFile: PUBLICATION_SIGNER_CONTAINER_PATH,
+                    signerHostFile     : result.custodyPath
+                });
+                return Object.freeze({...result, record: synced.record});
+            } catch (error) {
+                return Object.freeze({
+                    attemptId  : result.attemptId,
+                    code       : error?.code ?? 'publication-sync-failed',
+                    originRunId: result.originRunId,
+                    record     : result.record,
+                    state      : 'refused'
+                });
+            }
+        }
+    }
+
+    return result;
 }
 
 /**

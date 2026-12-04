@@ -87,6 +87,10 @@ services:
       # `orchestrator` bind that host-edge state directory read-only and read the admitted
       # projection file without holding GitHub credentials inside Docker.
       NEO_FOCUS_V1_PROJECTION_PATH: &host-edge-focus-v1-projection-path /app/host-edge/focus-v1-projection.json
+      # Verifier-side public identity-publication reservation/trust boot descriptor (JSON text or
+      # `null` when unprovisioned). Holds public SPKI material only; private signing custody stays
+      # mounted exclusively on `fleet-server`.
+      NEO_IDENTITY_PUBLICATION_BOOT: ${NEO_IDENTITY_PUBLICATION_BOOT:-null}
     secrets:
       - mcp-auth-token
       - gemini-api-key
@@ -173,10 +177,14 @@ services:
       # direct-value override stays available for non-compose runs.
       NEO_FLEET_PLANE_BEARER_FILE: /run/secrets/fleet-plane-token
       NEO_FLEET_PLANE_BEARER: ${NEO_FLEET_PLANE_BEARER:-}
+      # Dedicated class-9 family-publication signing custody mount path. Empty during phase-1
+      # reservation before private custody exists; set to the read-only secret path in phase 2.
+      NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: ${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE:-}
       NEO_AGENT_IDENTITY: ${NEO_AGENT_IDENTITY:-}
     secrets:
       - mcp-auth-token
       - fleet-plane-token
+      - fleet-identity-publication-signer
 
   ingress:
     restart: unless-stopped
@@ -229,3 +237,8 @@ secrets:
   # the mount defaults to /dev/null and the leaf stays empty, so nothing is ever read from it.
   gemini-api-key:
     file: ${NEO_GEMINI_API_KEY_FILE:-/dev/null}
+  # Composed Fleet's owner-only class-9 family-publication private signing custody. Defaults to
+  # /dev/null during interim phase-1 reservation so verifier bring-up never requires a nonexistent
+  # signer file; mounted read-only into `fleet-server` only.
+  fleet-identity-publication-signer:
+    file: ${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}
