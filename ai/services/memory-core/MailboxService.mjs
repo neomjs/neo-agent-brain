@@ -740,14 +740,14 @@ function getCanonicalTaskAssigneeForTarget(target, db = GraphService.requireDb('
  * @throws {Error} `SUBJECT_BINDING_UNAVAILABLE` when the activation cannot be read for a direct identity.
  * @private
  */
-function getMailboxIdentityStorageVariants(identity) {
+function getMailboxIdentityStorageVariants(identity, {nodes = null} = {}) {
     const
         normalized                = normalizeMailboxIdentityForComparison(identity),
         direct                    = typeof normalized === 'string' && normalized.startsWith('@') && !normalized.includes(':'),
         sqlite                    = GraphService.db?.storage?.db,
         former                    = direct && !isSubjectSelectionActive(sqlite),
         {canonical, formerLogins} = former
-            ? resolveGraphIdentityStorageParts(sqlite, normalized)
+            ? resolveGraphIdentityStorageParts(sqlite, normalized, nodes !== null ? {nodes} : {})
             : {canonical: normalized, formerLogins: []};
     if (!direct) {
         return [canonical];
@@ -1317,14 +1317,15 @@ function buildTaggedConceptFilterGroups(values = []) {
  * @param {Boolean} [view.includeArchived=false] Keep archived rows.
  * @param {Boolean} [view.statusOnOutbox=true] Apply `status` to outbox rows too (a sent direct
  *     message's `readAt` is its recipient's); `countMessages` keeps its documented no-op.
+ * @param {Object[]|null} [view.identityNodes=null] Pre-read `AgentIdentity` snapshot to avoid a second roster scan.
  * @returns {{matchesSql: String, params: Object}} `matchesSql` is a `WITH ... matches AS (...)` prefix
  *     whose rows are `(messageId, sentAt, readAt)`; `params` are its named parameters.
  * @private
  */
-export function buildMailboxMatchQuery({box, status, target, fromIdentity = null, threadId = null, taggedConceptGroups = [], since = null, includeArchived = false, statusOnOutbox = true}) {
+export function buildMailboxMatchQuery({box, status, target, fromIdentity = null, threadId = null, taggedConceptGroups = [], since = null, includeArchived = false, statusOnOutbox = true, identityNodes = null}) {
     const
         params = {
-            targetVariants: JSON.stringify(getMailboxIdentityStorageVariants(target))
+            targetVariants: JSON.stringify(getMailboxIdentityStorageVariants(target, {nodes: identityNodes}))
         },
         targetIn   = `(SELECT value FROM json_each(@targetVariants))`,
         isMessage  = `+json_extract(n.data, '$.label') = 'MESSAGE'`,
@@ -1341,7 +1342,7 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
     }
 
     if (fromIdentity) {
-        params.senderVariants = JSON.stringify(getMailboxIdentityStorageVariants(fromIdentity));
+        params.senderVariants = JSON.stringify(getMailboxIdentityStorageVariants(fromIdentity, {nodes: identityNodes}));
         common.push(`EXISTS (SELECT 1 FROM Edges sb INDEXED BY idx_edges_source WHERE sb.source = n.id AND sb.type = 'SENT_BY' AND sb.target IN (SELECT value FROM json_each(@senderVariants)))`);
     }
 
@@ -4715,7 +4716,7 @@ class MailboxService extends Base {
             // a former login names its renamed identity only until the cutover activates selection by subject
             aliasDb                 = GraphService.db?.storage?.db,
             formerLogins            = Boolean(to || fromIdentity) && !isSubjectSelectionActive(aliasDb),
-            identityNodes           = formerLogins && typeof aliasDb?.prepare === 'function' ? readAgentIdentityNodes(aliasDb) : [],
+            identityNodes           = formerLogins && typeof aliasDb?.prepare === 'function' ? readAgentIdentityNodes(aliasDb) : null,
             toAlias                 = to && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawTarget, {nodes: identityNodes}) : null,
             target                  = toAlias?.id ?? rawTarget,
             rawFromIdentity         = normalizeMailboxIdentityForComparison(fromIdentity),
@@ -4790,7 +4791,8 @@ class MailboxService extends Base {
             threadId           : threadId || null,
             taggedConceptGroups: requestedTaggedConceptGroups,
             since              : normalizedSince || null,
-            includeArchived
+            includeArchived,
+            identityNodes
         });
 
         // A Task view narrows that same set before the page, and each row's Task is read in the query

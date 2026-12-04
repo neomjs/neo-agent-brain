@@ -690,6 +690,15 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
             expect(uniqueSend.status).toBe('sent');
             expect(uniqueSend.resolvedRecipientAlias?.id).toBe('@acme-alpha');
             expect(agentIdentityReads).toBe(1);
+
+            // List-time single AgentIdentity read: former-to filter + buildMailboxMatchQuery reuse one snapshot
+            agentIdentityReads = 0;
+            const formerList = await RequestContextService.run({agentIdentityNodeId: '@acme-alpha'}, () =>
+                MailboxService.listMessages({box: 'inbox', to: '@acme-alpha-only', status: 'all'})
+            );
+            expect(formerList.resolvedIdentityAliases?.to?.id).toBe('@acme-alpha');
+            expect(formerList.messages.map(m => m.messageId)).toEqual([uniqueSend.messageId]);
+            expect(agentIdentityReads).toBe(1);
         } finally {
             sqlite.prepare = originalPrepare;
         }
