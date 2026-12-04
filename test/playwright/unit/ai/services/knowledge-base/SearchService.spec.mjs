@@ -451,6 +451,7 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
 
         QueryService.queryDocuments = async () => ({results: []});
         ChromaManager.getKnowledgeBaseCollection = async () => ({count: async () => 0});
+        aiConfig.transport = 'stdio';
         SearchService.model = {
             async generateContent() {
                 synthesisCalls++;
@@ -467,6 +468,7 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
             expect(synthesisCalls).toBe(0);
         } finally {
             ChromaManager.getKnowledgeBaseCollection = originalGetCollection;
+            aiConfig.transport = originalTransport;
         }
     });
 
@@ -476,7 +478,6 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
 
         QueryService.queryDocuments = async () => ({results: []});
         ChromaManager.getKnowledgeBaseCollection = async () => ({count: async () => 0});
-        aiConfig.transport = 'streamable-http';
 
         try {
             const result = await SearchService.ask({query: 'anything'});
@@ -490,7 +491,6 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
             expect(result.references).toEqual([]);
         } finally {
             ChromaManager.getKnowledgeBaseCollection = originalGetCollection;
-            aiConfig.transport = originalTransport;
         }
     });
 
