@@ -1,7 +1,7 @@
-import {randomUUID} from 'node:crypto';
 import fs           from 'node:fs/promises';
 import path         from 'node:path';
 
+import {withFileMutex}      from '../../shared/fileMutex.mjs';
 import {refuseLedgerRecord} from './deploymentPrescriptionLedger.mjs';
 
 /**
@@ -372,53 +372,6 @@ export function validateDeploymentPrescriptionLedger(records) {
 }
 
 /**
- * @summary Claims a bounded exclusive lock via atomic `wx`, returning an idempotent release callback.
- *
- * There is deliberately no unlocked fall-through and no content-blind stale reclaim. On a live collision
- * the caller waits only to `timeoutMs`; on an abandoned lock it returns `null`, leaving an explicit operator
- * repair rather than risking removal of a successor's lock through a path-level TOCTOU race.
- * @param {String} ledgerPath
- * @param {Object} fsModule
- * @param {Number} timeoutMs
- * @param {Number} retryMs
- * @returns {Promise<Function|null>}
- */
-async function acquireAppendLock(ledgerPath, fsModule, timeoutMs, retryMs) {
-    const
-        lockPath = `${ledgerPath}.lock`,
-        started  = Date.now(),
-        token    = `${process.pid}:${randomUUID()}`;
-
-    while (true) {
-        try {
-            await fsModule.writeFile(lockPath, token, {encoding: 'utf8', flag: 'wx', mode: 0o600});
-
-            return async () => {
-                try {
-                    if (await fsModule.readFile(lockPath, 'utf8') === token) {
-                        await fsModule.unlink(lockPath)
-                    }
-                } catch (error) {
-                    if (error?.code !== 'ENOENT') throw error
-                }
-            }
-        } catch (error) {
-            if (error?.code !== 'EEXIST') {
-                throw error
-            }
-
-            const elapsed = Date.now() - started;
-
-            if (elapsed >= timeoutMs) {
-                return null
-            }
-
-            await new Promise(resolve => setTimeout(resolve, Math.min(retryMs, timeoutMs - elapsed)))
-        }
-    }
-}
-
-/**
  * @summary Appends one complete JSONL record and fsyncs it before reporting success.
  * @param {String} ledgerPath
  * @param {Object} record
@@ -489,18 +442,7 @@ export async function appendDeploymentPrescription({
 
     await fsModule.mkdir(path.dirname(ledgerPath), {recursive: true});
 
-    const releaseLock = await acquireAppendLock(
-        ledgerPath,
-        fsModule,
-        lockTimeoutMs,
-        lockRetryMs
-    );
-
-    if (!releaseLock) {
-        return appendResult({reason: 'append-lock-timeout'})
-    }
-
-    try {
+    const {locked, result} = await withFileMutex(ledgerPath, async () => {
         const
             records                          = await readDeploymentPrescriptions(ledgerPath, fsModule),
             {activeByKey, byId, maxSequence} = inspectTrustedLedger(records),
@@ -560,7 +502,10 @@ export async function appendDeploymentPrescription({
         await appendDurably(ledgerPath, record, fsModule);
 
         return appendResult({appended: true, record})
-    } finally {
-        await releaseLock()
-    }
+    }, {
+        acquireTimeoutMs: lockTimeoutMs, retryIntervalMs: lockRetryMs, fs: fsModule,
+        mode: 0o600, reclaimDeadPid: false, onTimeout: 'skip', onReleaseError: 'throw'
+    });
+
+    return locked ? result : appendResult({reason: 'append-lock-timeout'})
 }
