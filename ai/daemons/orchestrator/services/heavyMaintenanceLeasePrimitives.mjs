@@ -1,25 +1,24 @@
-import crypto                                 from 'crypto';
-import fs                                     from 'fs-extra';
-import os                                     from 'node:os';
-import path                                   from 'path';
-import {writeFileAtomic, writeFileAtomicSync} from '../../../services/shared/atomicFileWrite.mjs';
+import crypto from 'crypto';
+import fs     from 'fs-extra';
+import os     from 'node:os';
+import path   from 'path';
 import {
-    enterLifecycleGuard,
-    enterLifecycleGuardSync,
-    exitLifecycleGuard,
-    exitLifecycleGuardSync,
-    LIFECYCLE_GUARD_SUFFIX,
-    lifecycleGuardPath,
-    verifyLifecycleGuardOwnership,
-    verifyLifecycleGuardOwnershipSync
-} from '../../shared/lifecycleGuard.mjs';
-import {
+    acquireGuardedFileLease,
+    acquireGuardedFileLeaseSync,
     CURRENT_PROCESS_STARTED_AT,
+    inspectGuardedFileLease,
+    inspectGuardedFileLeaseSync,
     isPidAlive,
-    isSameNamespaceEpochFresh
+    isSameNamespaceEpochFresh,
+    LIFECYCLE_GUARD_SUFFIX,
+    releaseGuardedFileLease,
+    releaseGuardedFileLeaseSync,
+    renewGuardedFileLease,
+    renewGuardedFileLeaseSync,
+    toEpochMs as toTimestamp
 } from '../../shared/fileLease.mjs';
 
-export {isPidAlive, LIFECYCLE_GUARD_SUFFIX};
+export {isPidAlive, LIFECYCLE_GUARD_SUFFIX, toTimestamp};
 
 /**
  * @summary Resolves the shared heavy-maintenance lease path without importing Agent OS config.
@@ -45,24 +44,6 @@ export function resolveHeavyMaintenanceLeasePath({leasePath, dataDir} = {}) {
     }
 
     return path.join(dataDir, 'heavy-maintenance-lease.json');
-}
-
-/**
- * @summary Converts supported time inputs into epoch milliseconds.
- *
- * @param {Date|Number|String} value Time input.
- * @returns {Number}
- */
-export function toTimestamp(value) {
-    if (value instanceof Date) {
-        return value.getTime();
-    }
-
-    if (typeof value === 'number') {
-        return value;
-    }
-
-    return new Date(value).getTime();
 }
 
 /**
@@ -238,606 +219,180 @@ export function isKbWriteExclusiveLease(lease) {
     return Boolean(lease && lease.kbWriteExclusive === true);
 }
 
+function prepareInspectOptions({
+    leasePath,
+    fsModule       = fs,
+    now            = new Date(),
+    isPidAlive: isPidAliveFn = isPidAlive,
+    crossNamespace = false
+} = {}) {
+    return {
+        leasePath: resolveHeavyMaintenanceLeasePath({leasePath}),
+        fsModule,
+        isStale  : lease => isLeaseStale(lease, {now, isPidAlive: isPidAliveFn, crossNamespace})
+    };
+}
+
+function prepareAcquireOptions({
+    owner,
+    reason           = 'manual',
+    metadata         = {},
+    kbWriteExclusive = false,
+    leaseId,
+    leasePath,
+    fsModule         = fs,
+    now              = new Date(),
+    pid              = process.pid,
+    staleAfterMs,
+    guardStaleAfterMs,
+    isPidAlive: isPidAliveFn = isPidAlive,
+    token
+} = {}) {
+    if (!owner) {
+        throw new Error('Heavy-maintenance lease owner is required.');
+    }
+
+    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
+
+    return {
+        leasePath,
+        lease  : buildLeasePayload({
+            owner,
+            reason,
+            metadata,
+            kbWriteExclusive,
+            leaseId,
+            pid,
+            staleAfterMs,
+            now,
+            token
+        }),
+        fsModule,
+        guardStaleAfterMs,
+        isStale: lease => isLeaseStale(lease, {now, isPidAlive: isPidAliveFn})
+    };
+}
+
+function prepareTokenOptions({
+    token,
+    leasePath,
+    fsModule  = fs,
+    now       = new Date(),
+    guardStaleAfterMs,
+    isPidAlive: isPidAliveFn = isPidAlive
+} = {}, action) {
+    if (!token) {
+        throw new Error(`Heavy-maintenance lease token is required for ${action}.`);
+    }
+
+    return {
+        leasePath       : resolveHeavyMaintenanceLeasePath({leasePath}),
+        token,
+        fsModule,
+        guardStaleAfterMs,
+        isStale         : lease => isLeaseStale(lease, {now, isPidAlive: isPidAliveFn}),
+        guardErrorPrefix: `Heavy-maintenance lease ${action}`
+    };
+}
+
+function prepareRenewOptions(options = {}, fnName) {
+    const base = prepareTokenOptions(options, 'renewal');
+    const {staleAfterMs, now = new Date()} = options;
+
+    if (!Number.isFinite(staleAfterMs) || staleAfterMs <= 0) {
+        throw new TypeError(`${fnName}: staleAfterMs (positive ms) is required — resolve it from AiConfig at the boundary; this Neo/Base-free primitive carries no TTL default by design.`);
+    }
+
+    return {
+        ...base,
+        fsync            : true,
+        buildRenewedLease: currentLease => {
+            const nowMs = toTimestamp(now);
+            return {
+                ...currentLease,
+                staleAfterMs,
+                renewedAt: new Date(nowMs).toISOString(),
+                expiresAt: new Date(nowMs + staleAfterMs).toISOString()
+            };
+        }
+    };
+}
+
 /**
  * @summary Reads and classifies the current heavy-maintenance lease file.
- *
  * @param {Object} [options]
  * @param {String} options.leasePath Lease file path.
  * @param {Object} [options.fsModule=fs] File-system implementation seam.
  * @param {Date|Number|String} [options.now=new Date()] Current time.
+ * @param {Function} [options.isPidAlive=isPidAlive] Process liveness probe seam.
  * @param {Boolean} [options.crossNamespace=false] True when inspecting across container UTS/PID namespaces.
  * @returns {Promise<Object>}
  */
-export async function inspectHeavyMaintenanceLease({
-    leasePath,
-    fsModule       = fs,
-    now            = new Date(),
-    isPidAlive: isPidAliveFn = isPidAlive,
-    crossNamespace = false
-} = {}) {
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    let raw;
-
-    try {
-        raw = await fsModule.readFile(leasePath, 'utf8');
-    } catch (e) {
-        if (e.code === 'ENOENT') {
-            return {status: 'missing', active: false, stale: false, lease: null};
-        }
-
-        return {status: 'unreadable', active: false, stale: true, lease: null, error: e.message};
-    }
-
-    try {
-        const lease = JSON.parse(raw);
-        const stale = isLeaseStale(lease, {now, isPidAlive: isPidAliveFn, crossNamespace});
-
-        return {
-            status: stale ? 'stale' : 'active',
-            active: !stale,
-            stale,
-            lease
-        };
-    } catch (e) {
-        return {status: 'malformed', active: false, stale: true, lease: null, error: e.message};
-    }
-}
-
-async function writeLeaseFile(leasePath, lease, fsModule) {
-    await fsModule.ensureDir(path.dirname(leasePath));
-    await fsModule.writeFile(leasePath, JSON.stringify(lease, null, 2), {encoding: 'utf8', flag: 'wx'});
-}
-
-function writeLeaseFileSync(leasePath, lease, fsModule) {
-    fsModule.ensureDirSync(path.dirname(leasePath));
-    fsModule.writeFileSync(leasePath, JSON.stringify(lease, null, 2), {encoding: 'utf8', flag: 'wx'});
+export async function inspectHeavyMaintenanceLease(options = {}) {
+    return inspectGuardedFileLease(prepareInspectOptions(options));
 }
 
 /**
  * @summary Synchronous overload of {@link inspectHeavyMaintenanceLease}.
- *
- * Provided for orchestrator-poll callers (`ai/daemons/Orchestrator.mjs#createMaintenanceExecutor`)
- * that must complete lease inspection within the synchronous poll cycle to preserve
- * test observability post-`orchestrator.poll()`. CLI scripts continue using the async
- * variant via `withHeavyMaintenanceLease`. Shares the same payload-shape and stale-check
- * contract as the async path — only the IO seam differs.
- *
  * @param {Object} [options] See {@link inspectHeavyMaintenanceLease}.
  * @returns {Object}
  */
-export function inspectHeavyMaintenanceLeaseSync({
-    leasePath,
-    fsModule       = fs,
-    now            = new Date(),
-    isPidAlive: isPidAliveFn = isPidAlive,
-    crossNamespace = false
-} = {}) {
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    let raw;
-
-    try {
-        raw = fsModule.readFileSync(leasePath, 'utf8');
-    } catch (e) {
-        if (e.code === 'ENOENT') {
-            return {status: 'missing', active: false, stale: false, lease: null};
-        }
-
-        return {status: 'unreadable', active: false, stale: true, lease: null, error: e.message};
-    }
-
-    try {
-        const lease = JSON.parse(raw);
-        const stale = isLeaseStale(lease, {now, isPidAlive: isPidAliveFn, crossNamespace});
-
-        return {
-            status: stale ? 'stale' : 'active',
-            active: !stale,
-            stale,
-            lease
-        };
-    } catch (e) {
-        return {status: 'malformed', active: false, stale: true, lease: null, error: e.message};
-    }
+export function inspectHeavyMaintenanceLeaseSync(options = {}) {
+    return inspectGuardedFileLeaseSync(prepareInspectOptions(options));
 }
 
 /**
  * @summary Synchronous overload of {@link acquireHeavyMaintenanceLease}.
- *
- * See {@link inspectHeavyMaintenanceLeaseSync} for the rationale. The contract
- * mirrors the async version exactly — same returned shapes, same stale-recovery
- * + malformed-recovery semantics, same `'held'` non-error deferral path. Only
- * the IO seam differs.
- *
  * @param {Object} options See {@link acquireHeavyMaintenanceLease}.
  * @returns {Object}
  */
-export function acquireHeavyMaintenanceLeaseSync({
-    owner,
-    reason           = 'manual',
-    metadata         = {},
-    kbWriteExclusive = false,
-    leaseId,
-    leasePath,
-    fsModule         = fs,
-    now              = new Date(),
-    pid              = process.pid,
-    staleAfterMs,
-    guardStaleAfterMs,
-    isPidAlive: isPidAliveFn = isPidAlive,
-    token
-} = {}) {
-    if (!owner) {
-        throw new Error('Heavy-maintenance lease owner is required.');
-    }
-
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    const lease = buildLeasePayload({
-        owner,
-        reason,
-        metadata,
-        kbWriteExclusive,
-        leaseId,
-        pid,
-        staleAfterMs,
-        now,
-        token
-    });
-
-    try {
-        writeLeaseFileSync(leasePath, lease, fsModule);
-        return {status: 'acquired', acquired: true, lease};
-    } catch (e) {
-        if (e.code !== 'EEXIST') {
-            throw e;
-        }
-    }
-
-    const current = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-    if (current.active) {
-        return {status: 'held', acquired: false, lease: current.lease};
-    }
-
-    // Guarded recovery — sync mirror of the async contract above: mutate only on
-    // a fresh re-inspection taken INSIDE the lifecycle guard.
-    const guardEntry = enterLifecycleGuardSync({leasePath, fsModule, guardStaleAfterMs});
-
-    if (!guardEntry) {
-        const raced = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-        return {status: 'held', acquired: false, guardContended: true, lease: raced.lease};
-    }
-
-    try {
-        const reinspect = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-        if (reinspect.active) {
-            return {status: 'held', acquired: false, lease: reinspect.lease};
-        }
-
-        if (reinspect.status !== 'missing') {
-            if (!verifyLifecycleGuardOwnershipSync({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
-                const raced = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-                return {status: 'held', acquired: false, guardEvicted: true, lease: raced.lease};
-            }
-
-            try {
-                fsModule.unlinkSync(leasePath);
-            } catch (e) {
-                if (e.code !== 'ENOENT') {
-                    throw e;
-                }
-            }
-        }
-
-        try {
-            writeLeaseFileSync(leasePath, lease, fsModule);
-        } catch (e) {
-            if (e.code !== 'EEXIST') {
-                throw e;
-            }
-
-            const raced = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-            return {status: 'held', acquired: false, lease: raced.lease};
-        }
-
-        return reinspect.status === 'missing'
-            ? {status: 'acquired', acquired: true, lease}
-            : {
-                status        : reinspect.status === 'malformed' ? 'acquired-after-malformed' : 'acquired-after-stale',
-                acquired      : true,
-                previousStatus: reinspect.status,
-                lease
-            };
-    } finally {
-        exitLifecycleGuardSync({ownerFilePath: guardEntry.ownerFilePath, fsModule});
-    }
+export function acquireHeavyMaintenanceLeaseSync(options = {}) {
+    return acquireGuardedFileLeaseSync(prepareAcquireOptions(options));
 }
 
 /**
  * @summary Synchronous overload of {@link releaseHeavyMaintenanceLease}.
- *
  * @param {Object} options See {@link releaseHeavyMaintenanceLease}.
  * @returns {Object}
  */
-export function releaseHeavyMaintenanceLeaseSync({
-    token,
-    leasePath,
-    fsModule  = fs,
-    now       = new Date(),
-    guardStaleAfterMs,
-    isPidAlive: isPidAliveFn = isPidAlive
-} = {}) {
-    if (!token) {
-        throw new Error('Heavy-maintenance lease token is required for release.');
-    }
-
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    const guardEntry = enterLifecycleGuardSync({leasePath, fsModule, guardStaleAfterMs});
-
-    if (!guardEntry) {
-        throw new Error(`Heavy-maintenance lease release could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
-    }
-
-    try {
-        const current = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-        if (current.status === 'missing') {
-            return {status: 'missing', released: false};
-        }
-
-        if (!current.lease || current.lease.token !== token) {
-            return {status: 'not-owner', released: false, lease: current.lease};
-        }
-
-        if (!verifyLifecycleGuardOwnershipSync({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
-            return {status: 'not-owner', released: false, guardEvicted: true, lease: current.lease};
-        }
-
-        fsModule.removeSync(leasePath);
-
-        return {status: 'released', released: true, lease: current.lease};
-    } finally {
-        exitLifecycleGuardSync({ownerFilePath: guardEntry.ownerFilePath, fsModule});
-    }
+export function releaseHeavyMaintenanceLeaseSync(options = {}) {
+    return releaseGuardedFileLeaseSync(prepareTokenOptions(options, 'release'));
 }
 
 /**
  * @summary Synchronous overload of {@link renewHeavyMaintenanceLease}.
- *
  * @param {Object} options See {@link renewHeavyMaintenanceLease}.
  * @returns {Object}
  */
-export function renewHeavyMaintenanceLeaseSync({
-    token,
-    staleAfterMs,
-    leasePath,
-    fsModule  = fs,
-    now       = new Date(),
-    guardStaleAfterMs,
-    isPidAlive: isPidAliveFn = isPidAlive
-} = {}) {
-    if (!token) {
-        throw new Error('Heavy-maintenance lease token is required for renewal.');
-    }
-
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    if (!Number.isFinite(staleAfterMs) || staleAfterMs <= 0) {
-        throw new TypeError('renewHeavyMaintenanceLeaseSync: staleAfterMs (positive ms) is required — resolve it from AiConfig at the boundary; this Neo/Base-free primitive carries no TTL default by design.');
-    }
-
-    const guardEntry = enterLifecycleGuardSync({leasePath, fsModule, guardStaleAfterMs});
-
-    if (!guardEntry) {
-        throw new Error(`Heavy-maintenance lease renewal could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
-    }
-
-    try {
-        const current = inspectHeavyMaintenanceLeaseSync({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-        if (current.status === 'missing') {
-            return {status: 'missing', renewed: false};
-        }
-
-        if (!current.lease || current.lease.token !== token) {
-            return {status: 'not-owner', renewed: false, lease: current.lease};
-        }
-
-        if (!verifyLifecycleGuardOwnershipSync({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
-            return {status: 'not-owner', renewed: false, guardEvicted: true, lease: current.lease};
-        }
-
-        const nowMs   = toTimestamp(now);
-        const renewed = {
-            ...current.lease,
-            staleAfterMs,
-            renewedAt: new Date(nowMs).toISOString(),
-            expiresAt: new Date(nowMs + staleAfterMs).toISOString()
-        };
-
-        // `fsync: true` is load-bearing, not decoration: a lease that survives a crash as a stale
-        // renewal is how two holders end up believing they own the same lease. The scratch was
-        // `${leasePath}.renew-tmp-${pid}` — unique per process but not per renewal attempt.
-        writeFileAtomicSync(leasePath, JSON.stringify(renewed, null, 2), {fsModule, fsync: true});
-
-        return {status: 'renewed', renewed: true, lease: renewed};
-    } finally {
-        exitLifecycleGuardSync({ownerFilePath: guardEntry.ownerFilePath, fsModule});
-    }
+export function renewHeavyMaintenanceLeaseSync(options = {}) {
+    return renewGuardedFileLeaseSync(prepareRenewOptions(options, 'renewHeavyMaintenanceLeaseSync'));
 }
 
 /**
  * @summary Attempts to acquire the shared Agent OS heavy-maintenance lease.
- *
- * Normal contention returns a held status with active-owner metadata. It does
- * not throw because overlap prevention is a non-error deferral.
- *
- * @param {Object} options
- * @param {String} options.owner Stable owner label.
- * @param {String} [options.reason='manual'] Acquisition reason.
- * @param {Object} [options.metadata={}] Diagnostic metadata.
- * @param {Boolean} [options.kbWriteExclusive=false] Declares KB-write exclusion during the lease window; absent when false.
- * @param {String} [options.leaseId] Optional public lease identifier override.
- * @param {String} options.leasePath Lease file path.
- * @param {Object} [options.fsModule=fs] File-system implementation seam.
- * @param {Date|Number|String} [options.now=new Date()] Current time.
- * @param {Number} [options.pid=process.pid] Owning process ID.
- * @param {Number} options.staleAfterMs Stale TTL in ms — REQUIRED; resolved from AiConfig at the boundary (no primitive default).
- * @param {Number} [options.guardStaleAfterMs] Lifecycle-guard crash-recovery age override (stale/malformed recovery only).
- * @param {String} [options.token] Owner release token.
+ * @param {Object} options Lease acquisition options (`owner`, `leasePath`, `staleAfterMs`, `reason`, `metadata`, `kbWriteExclusive`, `leaseId`, `fsModule`, `now`, `pid`, `guardStaleAfterMs`, `isPidAlive`, `token`).
  * @returns {Promise<Object>}
  */
-export async function acquireHeavyMaintenanceLease({
-    owner,
-    reason           = 'manual',
-    metadata         = {},
-    kbWriteExclusive = false,
-    leaseId,
-    leasePath,
-    fsModule         = fs,
-    now              = new Date(),
-    pid              = process.pid,
-    staleAfterMs,
-    guardStaleAfterMs,
-    isPidAlive: isPidAliveFn = isPidAlive,
-    token
-} = {}) {
-    if (!owner) {
-        throw new Error('Heavy-maintenance lease owner is required.');
-    }
-
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    const lease = buildLeasePayload({
-        owner,
-        reason,
-        metadata,
-        kbWriteExclusive,
-        leaseId,
-        pid,
-        staleAfterMs,
-        now,
-        token
-    });
-
-    try {
-        await writeLeaseFile(leasePath, lease, fsModule);
-        return {status: 'acquired', acquired: true, lease};
-    } catch (e) {
-        if (e.code !== 'EEXIST') {
-            throw e;
-        }
-    }
-
-    const current = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-    if (current.active) {
-        return {status: 'held', acquired: false, lease: current.lease};
-    }
-
-    // Guarded recovery. The pre-guard stale observation above is only an
-    // admission ticket: a peer may legitimately replace, renew, or release the
-    // lease at any moment after it. Every mutation therefore acts exclusively
-    // on the fresh re-inspection taken INSIDE the lifecycle guard, re-proves
-    // live guard ownership immediately before mutating, and the guard
-    // serializes recovery against release and renewal. An outside plain
-    // acquirer winning the unlink→create window is deferred to via EEXIST.
-    const guardEntry = await enterLifecycleGuard({leasePath, fsModule, guardStaleAfterMs});
-
-    if (!guardEntry) {
-        const raced = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-        return {status: 'held', acquired: false, guardContended: true, lease: raced.lease};
-    }
-
-    try {
-        const reinspect = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-        if (reinspect.active) {
-            return {status: 'held', acquired: false, lease: reinspect.lease};
-        }
-
-        if (reinspect.status !== 'missing') {
-            if (!await verifyLifecycleGuardOwnership({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
-                const raced = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-                return {status: 'held', acquired: false, guardEvicted: true, lease: raced.lease};
-            }
-
-            try {
-                await fsModule.unlink(leasePath);
-            } catch (e) {
-                if (e.code !== 'ENOENT') {
-                    throw e;
-                }
-            }
-        }
-
-        try {
-            await writeLeaseFile(leasePath, lease, fsModule);
-        } catch (e) {
-            if (e.code !== 'EEXIST') {
-                throw e;
-            }
-
-            const raced = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-            return {status: 'held', acquired: false, lease: raced.lease};
-        }
-
-        return reinspect.status === 'missing'
-            ? {status: 'acquired', acquired: true, lease}
-            : {
-                status        : reinspect.status === 'malformed' ? 'acquired-after-malformed' : 'acquired-after-stale',
-                acquired      : true,
-                previousStatus: reinspect.status,
-                lease
-            };
-    } finally {
-        await exitLifecycleGuard({ownerFilePath: guardEntry.ownerFilePath, fsModule});
-    }
+export async function acquireHeavyMaintenanceLease(options = {}) {
+    return acquireGuardedFileLease(prepareAcquireOptions(options));
 }
 
 /**
  * @summary Releases the shared heavy-maintenance lease when the token matches.
- *
- * @param {Object} options
- * @param {String} options.token Owner token returned by acquire.
- * @param {String} options.leasePath Lease file path.
- * @param {Object} [options.fsModule=fs] File-system implementation seam.
- * @param {Date|Number|String} [options.now=new Date()] Current time.
- * @param {Number} [options.guardStaleAfterMs] Lifecycle-guard crash-recovery age override.
+ * @param {Object} options Lease release options (`token`, `leasePath`, `fsModule`, `now`, `guardStaleAfterMs`, `isPidAlive`).
  * @returns {Promise<Object>}
  */
-export async function releaseHeavyMaintenanceLease({
-    token,
-    leasePath,
-    fsModule  = fs,
-    now       = new Date(),
-    guardStaleAfterMs,
-    isPidAlive: isPidAliveFn = isPidAlive
-} = {}) {
-    if (!token) {
-        throw new Error('Heavy-maintenance lease token is required for release.');
-    }
-
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    // Token validation and removal execute inside ONE guarded section: a
-    // replacement owner appearing between an unguarded check and the unlink can
-    // no longer be removed by the outgoing owner's release.
-    const guardEntry = await enterLifecycleGuard({leasePath, fsModule, guardStaleAfterMs});
-
-    if (!guardEntry) {
-        throw new Error(`Heavy-maintenance lease release could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
-    }
-
-    try {
-        const current = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-        if (current.status === 'missing') {
-            return {status: 'missing', released: false};
-        }
-
-        if (!current.lease || current.lease.token !== token) {
-            return {status: 'not-owner', released: false, lease: current.lease};
-        }
-
-        if (!await verifyLifecycleGuardOwnership({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
-            return {status: 'not-owner', released: false, guardEvicted: true, lease: current.lease};
-        }
-
-        await fsModule.remove(leasePath);
-
-        return {status: 'released', released: true, lease: current.lease};
-    } finally {
-        await exitLifecycleGuard({ownerFilePath: guardEntry.ownerFilePath, fsModule});
-    }
+export async function releaseHeavyMaintenanceLease(options = {}) {
+    return releaseGuardedFileLease(prepareTokenOptions(options, 'release'));
 }
 
 /**
  * @summary Extends the current owner's lease deadline without changing ownership.
- *
- * The work-level half of the exclusivity contract: `isLeaseStale` classifies a
- * live process as expired the moment its deadline passes, so any owner whose
- * work can outlive `staleAfterMs` MUST renew periodically while working. A
- * renewing live owner never reaches its deadline, which is what makes
- * "live expiry starts overlapping work" structurally impossible instead of
- * merely unlikely. Renewal failure (`renewed: false` or a thrown IO error)
- * means ownership is no longer provable — the caller must stop starting new
- * protected work and abort at its next fence.
- *
- * Runs inside the lifecycle guard: verification and rewrite cannot interleave
- * with a recovery or release. The rewrite is full-write + fsync + atomic
- * rename, so readers outside the guard never observe a partial payload and the
- * canonical name never goes absent mid-renewal.
- *
- * @param {Object} options
- * @param {String} options.token Owner token returned by acquire.
- * @param {Number} options.staleAfterMs Renewed TTL in ms — REQUIRED; resolved from AiConfig at the boundary (no primitive default).
- * @param {String} options.leasePath Lease file path.
- * @param {Object} [options.fsModule=fs] File-system implementation seam.
- * @param {Date|Number|String} [options.now=new Date()] Current time.
- * @param {Number} [options.guardStaleAfterMs] Lifecycle-guard crash-recovery age override.
- * @returns {Promise<Object>} `{status: 'renewed', renewed: true, lease}` on success; `{status: 'missing'|'not-owner', renewed: false}` when ownership is not provable.
+ * @param {Object} options Lease renewal options (`token`, `staleAfterMs`, `leasePath`, `fsModule`, `now`, `guardStaleAfterMs`, `isPidAlive`).
+ * @returns {Promise<Object>}
  */
-export async function renewHeavyMaintenanceLease({
-    token,
-    staleAfterMs,
-    leasePath,
-    fsModule  = fs,
-    now       = new Date(),
-    guardStaleAfterMs,
-    isPidAlive: isPidAliveFn = isPidAlive
-} = {}) {
-    if (!token) {
-        throw new Error('Heavy-maintenance lease token is required for renewal.');
-    }
-
-    leasePath = resolveHeavyMaintenanceLeasePath({leasePath});
-
-    if (!Number.isFinite(staleAfterMs) || staleAfterMs <= 0) {
-        throw new TypeError('renewHeavyMaintenanceLease: staleAfterMs (positive ms) is required — resolve it from AiConfig at the boundary; this Neo/Base-free primitive carries no TTL default by design.');
-    }
-
-    const guardEntry = await enterLifecycleGuard({leasePath, fsModule, guardStaleAfterMs});
-
-    if (!guardEntry) {
-        throw new Error(`Heavy-maintenance lease renewal could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
-    }
-
-    try {
-        const current = await inspectHeavyMaintenanceLease({leasePath, fsModule, now, isPidAlive: isPidAliveFn});
-
-        if (current.status === 'missing') {
-            return {status: 'missing', renewed: false};
-        }
-
-        if (!current.lease || current.lease.token !== token) {
-            return {status: 'not-owner', renewed: false, lease: current.lease};
-        }
-
-        if (!await verifyLifecycleGuardOwnership({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
-            return {status: 'not-owner', renewed: false, guardEvicted: true, lease: current.lease};
-        }
-
-        const nowMs   = toTimestamp(now);
-        const renewed = {
-            ...current.lease,
-            staleAfterMs,
-            renewedAt: new Date(nowMs).toISOString(),
-            expiresAt: new Date(nowMs + staleAfterMs).toISOString()
-        };
-
-        // Async twin of the sync renewal: same durability requirement, same reason. The injected
-        // fsModule here is fd-style (`open` -> fd, `fsync(fd)`), which the primitive's flush handles.
-        await writeFileAtomic(leasePath, JSON.stringify(renewed, null, 2), {fsModule, fsync: true});
-
-        return {status: 'renewed', renewed: true, lease: renewed};
-    } finally {
-        await exitLifecycleGuard({ownerFilePath: guardEntry.ownerFilePath, fsModule});
-    }
+export async function renewHeavyMaintenanceLease(options = {}) {
+    return renewGuardedFileLease(prepareRenewOptions(options, 'renewHeavyMaintenanceLease'));
 }
 
 /**
