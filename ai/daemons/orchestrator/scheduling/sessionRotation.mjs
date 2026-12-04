@@ -8,6 +8,7 @@ import {
     buildRotationEnvelope,
     buildRotationPrompt,
     decideRotation,
+    readReceiverAnswer,
     rotationEventId
 } from '../../wake/sessionRotation.mjs';
 
@@ -34,12 +35,15 @@ import {
  * - **The hold reaches the receiver:** the envelope carries `holdUntil`, the receipt's `sentAt` plus the
  *   window, so a receiver waiting for its opening (a locked screen, a person at the keyboard) never types
  *   after the plane stopped holding the seat's wakes.
- * - **`incomplete` is told:** the plane cannot read the receiver's records, so a rotation that failed on the
- *   host surfaces only here, and an ERROR line alone reaches nobody. One `defect-note:` per receipt reports
- *   what the plane knows, that no successor marker arrived, and asks for the seat's window to be checked
- *   before anyone starts a session by hand: a session may have opened without sending its marker, or the
- *   wake the window's end released may have resumed the old one. Its hand-start prompt says the session
- *   was started by hand, never that the plane opened it.
+ * - **A failed rotation closes early:** the orchestrator reads the receiver's record of a delivered request
+ *   through the read-only bind of the receiver's records (`readRotationRecord`). A record that ended on the
+ *   host (`failed`, `skipped`, `unknown`) closes the receipt as `incomplete` (`receiver-<state>`) on this
+ *   run, which ends the wake hold; without the bind, or with no record, the window stays the bound.
+ * - **`incomplete` is told:** an ERROR line alone reaches nobody, so one `defect-note:` per receipt reports
+ *   what the plane knows (the receiver's end state and reason, or that no successor marker arrived) and
+ *   asks for the seat's window to be checked before anyone starts a session by hand: a session may have
+ *   opened empty or without sending its marker, or the released wakes may have resumed the old one. Its
+ *   hand-start prompt says the session was started by hand, never that the plane opened it.
  */
 
 /**
@@ -70,6 +74,55 @@ export function composeIncompleteRotationNote({identity, receipt, rotation, reas
 }
 
 /**
+ * @summary Composes the defect note for a receipt the receiver's record ended.
+ * @param {Object} options
+ * @param {String} options.identity The seat.
+ * @param {Object} options.receipt The handover: `{id, sentAt}`.
+ * @param {Object} options.rotation Its `sessionRotation` record.
+ * @param {Object} options.answer {@link readReceiverAnswer}'s `ended` answer.
+ * @returns {{subject: String, body: String, taggedConcepts: String[]}}
+ */
+export function composeReceiverEndedRotationNote({identity, receipt, rotation, answer}) {
+    return {
+        subject: `defect-note: session rotation broke ${identity}: the receiver recorded it ${answer.state} for its sunset handover ${receipt.id}`,
+        body   : [
+            `The receiver recorded the rotation ${answer.state}${answer.at ? ` at ${answer.at}` : ''}${answer.reason ? `: ${answer.reason}` : ''}.`,
+            'The plane closed the receipt, so the seat\'s wakes reach its old session again. A failure after the fresh-session keystroke may have left an empty session; the receiver never retries one, since a retry would open a second.',
+            `- handover: ${receipt.id}, sent ${receipt.sentAt}`,
+            `- rotation: requested ${rotation.requestedAt ?? 'never'}, delivered ${rotation.deliveredAt}`,
+            '',
+            'Check the seat\'s window first. A session working there needs no second one.',
+            'If there is none, start one by hand, with a first prompt that says so, e.g.:',
+            `/context-recovery Fresh session for ${identity}, started by hand after your sunset handover ${receipt.id}: the host's rotation ${answer.state}. Read the handover first.`
+        ].join('\n'),
+        taggedConcepts: ['defect-note', 'session-rotation']
+    }
+}
+
+/**
+ * @summary Reads the receiver's answer for a request it accepted that nothing has settled yet.
+ * @param {Object} options
+ * @param {Function} [options.readRotationRecord]
+ * @param {Object|null} options.read `readSunsetReceipt`'s answer.
+ * @param {Object} options.route The seat's `SESSION_ROTATE` route.
+ * @param {String} options.identity
+ * @param {Function} options.writeLog
+ * @returns {Promise<Object|undefined>} {@link readReceiverAnswer}'s answer; `undefined` when there is nothing to ask.
+ */
+async function askReceiver({readRotationRecord, read, route, identity, writeLog}) {
+    const rotation = read?.receipt.sessionRotation;
+
+    if (!readRotationRecord || rotation?.state !== 'requested' || !rotation.deliveredAt || read.successor) return;
+
+    try {
+        return readReceiverAnswer(await readRotationRecord({subscriptionId: rotation.subscriptionId ?? route.id, eventId: rotation.eventId}))
+    } catch (error) {
+        writeLog('WARN', `[Orchestrator] session-rotation: the receiver's record for ${identity} is unreadable (${error.message}), receipt ${read.receipt.id}`);
+        return readReceiverAnswer(null)
+    }
+}
+
+/**
  * @summary Runs one pass over every seat with an active rotation route.
  * @param {Object} options
  * @param {Object} options.db Open `better-sqlite3` handle on the graph store.
@@ -80,13 +133,15 @@ export function composeIncompleteRotationNote({identity, receipt, rotation, reas
  * @param {Function} options.writeLog `(level, message)`.
  * @param {Function} [options.publishDefectNote] `(note) => Promise`, the mailbox publisher an `incomplete`
  *   record's note goes through.
+ * @param {Function} [options.readRotationRecord] `({subscriptionId, eventId}) => Promise<Object|null>`, the
+ *   receiver's record of a delivered request; absent where the receiver's records are not bound.
  * @param {Map<String, String>} [options.waitsLogged] The wait reason last logged per receipt id. A caller
  *   that keeps it across passes logs each receipt's wait once per reason; a receipt that stops waiting
  *   leaves it.
  * @param {Number} [options.now=Date.now()]
  * @returns {Promise<{requested: Number, completed: Number, refused: Number, incomplete: Number, waiting: Number}>}
  */
-export async function runSessionRotation({db, deliver, operatorPresence, windowMs, minIntervalMs, writeLog, publishDefectNote, waitsLogged = new Map(), now = Date.now()}) {
+export async function runSessionRotation({db, deliver, operatorPresence, windowMs, minIntervalMs, writeLog, publishDefectNote, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
     const nowIso   = new Date(now).toISOString(),
           sinceIso = new Date(now - 2 * windowMs - minIntervalMs).toISOString(),
           outcome  = {requested: 0, completed: 0, refused: 0, incomplete: 0, waiting: 0},
@@ -94,10 +149,11 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
           waiting  = new Set();
 
     for (const [identity, route] of routes) {
-        const read     = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
-              verdict  = decideRotation({read, now, windowMs, minIntervalMs}),
-              receipt  = read?.receipt,
-              rotation = receipt?.sessionRotation;
+        const read           = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
+              receipt        = read?.receipt,
+              rotation       = receipt?.sessionRotation,
+              receiverAnswer = await askReceiver({readRotationRecord, read, route, identity, writeLog}),
+              verdict        = decideRotation({read, now, windowMs, minIntervalMs, receiverAnswer});
 
         if (verdict.action === 'none') continue;
 
@@ -130,13 +186,23 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
         }
 
         if (verdict.action === 'incomplete') {
-            writeSessionRotation(db, receipt.id, {...rotation, state: 'incomplete', reason: verdict.reason, incompleteAt: nowIso});
+            const ended = receiverAnswer?.answer === 'ended';
+
+            writeSessionRotation(db, receipt.id, {
+                ...rotation,
+                state       : 'incomplete',
+                reason      : verdict.reason,
+                incompleteAt: nowIso,
+                ...(ended ? {receiverState: receiverAnswer.state, receiverReason: receiverAnswer.reason, receiverEndedAt: receiverAnswer.at} : {})
+            });
             writeLog('ERROR', `[Orchestrator] session-rotation: incomplete for ${identity} (${verdict.reason}), receipt ${receipt.id}`);
             outcome.incomplete++;
 
             // `incomplete` is terminal, so this branch runs once per receipt and so does its note.
             try {
-                await publishDefectNote?.(composeIncompleteRotationNote({identity, receipt, rotation, windowMs, reason: verdict.reason}));
+                await publishDefectNote?.(ended
+                    ? composeReceiverEndedRotationNote({identity, receipt, rotation, answer: receiverAnswer})
+                    : composeIncompleteRotationNote({identity, receipt, rotation, windowMs, reason: verdict.reason}));
             } catch (error) {
                 writeLog('WARN', `[Orchestrator] session-rotation: the incomplete note for ${identity} failed (${error.message}), receipt ${receipt.id}`);
             }
@@ -145,7 +211,7 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
 
         if (verdict.action === 'complete') {
             const {id: successorMessageId, sentAt, originSessionId: newSessionId} = read.successor,
-                  heldMessages = countDirectMessagesBetween(db, identity, {afterIso: receipt.sentAt, untilIso: sentAt});
+                  heldMessages                                                    = countDirectMessagesBetween(db, identity, {afterIso: receipt.sentAt, untilIso: sentAt});
 
             writeSessionRotation(db, receipt.id, {...rotation, state: 'completed', completedAt: nowIso, successorMessageId, newSessionId, heldMessages});
             writeLog('INFO', `[Orchestrator] session-rotation: completed for ${identity}, session ${rotation.oldSessionId} → successor ${successorMessageId} in session ${newSessionId ?? 'unstamped'}, receipt ${receipt.id}, ${heldMessages} held message(s)`);
