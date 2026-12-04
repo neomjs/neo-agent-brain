@@ -6537,56 +6537,70 @@ test.describe('TenantRepoSyncService (#11790)', () => {
         }
     });
 
+    /**
+     * @summary Holds the first sync slot until the queued repo reports its timeout.
+     * @param {Object} [concurrency={}] Explicit concurrency overrides.
+     * @returns {Promise<Object>} The completed sweep result.
+     */
+    async function runQueuedSlotTimeout(concurrency = {}) {
+        let releaseFirstRepo, queuedFailureCode, result;
+
+        const firstRepoGate = new Promise(resolve => { releaseFirstRepo = resolve; }),
+              gitMirror     = makeFakeGitMirror(),
+              tenantRepos   = [
+                  {tenantId: 't1', repoSlug: 'org/slow',   mirrorRoot, cloneUrl: 'https://github.com/neomjs/slow.git'},
+                  {tenantId: 't1', repoSlug: 'org/queued', mirrorRoot, cloneUrl: 'https://github.com/neomjs/queued.git'}
+              ];
+
+        gitMirror.cloneIfMissing = async ({repoSlug}) => {
+            if (repoSlug === 'org/slow') await firstRepoGate;
+        };
+
+        for (const {tenantId, repoSlug} of tenantRepos) {
+            await provisionMirrorDir({tenantId, repoSlug});
+        }
+
+        const run = TenantRepoSyncService.runTask({
+            reason                       : 'periodic',
+            taskStateService             : createTaskStateService(),
+            tenantReposConfig            : {tenantRepos},
+            gitMirror,
+            envelopeBuilder              : makeFakeEnvelopeBuilder(),
+            knowledgeBaseIngestionService: makeFakeIngestionService(),
+            revisionsFilePath            : revisionsFile,
+            seedBootstrap                : false,
+            healthService                : {
+                recordTaskOutcome(taskName, status, details) {
+                    if (status === 'failed' && details?.repoSlug === 'org/queued') {
+                        queuedFailureCode = details.code
+                    }
+                }
+            },
+            ...concurrency
+        });
+
+        try {
+            await expect.poll(() => queuedFailureCode).toBe('KB_TENANT_REPO_SYNC_CONCURRENCY_GATE_TIMEOUT');
+        } finally {
+            releaseFirstRepo();
+            result = await run
+        }
+
+        return result
+    }
+
     test('concurrency-gate: env-resolved limit + gate timeout drive the sweep — a queued repo times out typed with no injection (#17158 RA-1)', async () => {
         const
             limitEnv    = 'NEO_ORCHESTRATOR_TENANT_REPO_SYNC_CONCURRENCY_LIMIT',
             timeoutEnv  = 'NEO_ORCHESTRATOR_TENANT_REPO_SYNC_CONCURRENCY_GATE_TIMEOUT_MS',
             origLimit   = AiConfig.data.orchestrator.tenantRepoSync.concurrencyLimit,
             origTimeout = AiConfig.data.orchestrator.tenantRepoSync.concurrencyGateTimeoutMs;
-        let releaseFirstRepo;
-        const firstRepoGate  = new Promise(resolve => { releaseFirstRepo = resolve; });
-        let   cloneCallCount = 0;
-
-        const slowMirror = {
-            async cloneIfMissing() {
-                cloneCallCount++;
-                if (cloneCallCount === 1) {
-                    // First repo holds the only slot until the test releases it.
-                    await firstRepoGate;
-                }
-            },
-            async fetch()            {},
-            async resolveHead({ref}) { return `sha-for-${ref}`; },
-            async isAncestor()       { return true; },
-            async diffRevisions()    { return {addedOrChanged: [], deleted: []}; }
-        };
-
-        for (const slug of ['org/slow', 'org/queued']) {
-            await provisionMirrorDir({tenantId: 't1', repoSlug: slug});
-        }
 
         try {
             AiConfig.setEnvOverride(limitEnv, 1);
             AiConfig.setEnvOverride(timeoutEnv, 50);
 
-            const resultPromise = TenantRepoSyncService.runTask({
-                reason           : 'periodic',
-                taskStateService : createTaskStateService(),
-                tenantReposConfig: {tenantRepos: [
-                    {tenantId: 't1', repoSlug: 'org/slow',   mirrorRoot, cloneUrl: 'https://github.com/neomjs/slow.git'},
-                    {tenantId: 't1', repoSlug: 'org/queued', mirrorRoot, cloneUrl: 'https://github.com/neomjs/queued.git'}
-                ]},
-                gitMirror                    : slowMirror,
-                envelopeBuilder              : makeFakeEnvelopeBuilder(),
-                knowledgeBaseIngestionService: makeFakeIngestionService(),
-                revisionsFilePath            : revisionsFile,
-                seedBootstrap                : false
-            });
-
-            // Wait past the 50ms env-resolved slot timeout, then release the holder.
-            await new Promise(resolve => setTimeout(resolve, 150));
-            releaseFirstRepo();
-            const result = await resultPromise;
+            const result = await runQueuedSlotTimeout();
 
             // Both env-resolved values are load-bearing: at the literal defaults (2/0) nothing
             // queues and nothing times out — the reviewer's mutation falsifier goes red here.
@@ -6596,7 +6610,6 @@ test.describe('TenantRepoSyncService (#11790)', () => {
             expect(queuedState.status).toBe('degraded');
             expect(queuedState.lastErrorCode).toBe('KB_TENANT_REPO_SYNC_CONCURRENCY_GATE_TIMEOUT');
         } finally {
-            releaseFirstRepo?.();
             AiConfig.setEnvOverride(limitEnv, origLimit);
             AiConfig.setEnvOverride(timeoutEnv, origTimeout);
         }
@@ -7129,47 +7142,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
     });
 
     test('concurrency-gate: explicit queued slot timeout surfaces KB_TENANT_REPO_SYNC_CONCURRENCY_GATE_TIMEOUT (#11942 AC2)', async () => {
-        let releaseFirstRepo;
-        const firstRepoGate  = new Promise(resolve => { releaseFirstRepo = resolve; });
-        let   cloneCallCount = 0;
-
-        const slowMirror = {
-            async cloneIfMissing() {
-                cloneCallCount++;
-                if (cloneCallCount === 1) {
-                    // First repo holds the slot indefinitely until the test releases it.
-                    await firstRepoGate;
-                }
-            },
-            async fetch()              {},
-            async resolveHead({ref})   { return `sha-for-${ref}`; },
-            async isAncestor()         { return true; },
-            async diffRevisions()      { return {addedOrChanged: [], deleted: []}; }
-        };
-
-        await provisionMirrorDir({tenantId: 't1', repoSlug: 'org/slow'});
-        await provisionMirrorDir({tenantId: 't1', repoSlug: 'org/queued'});
-
-        const resultPromise = TenantRepoSyncService.runTask({
-            reason           : 'periodic',
-            taskStateService : createTaskStateService(),
-            tenantReposConfig: {tenantRepos: [
-                {tenantId: 't1', repoSlug: 'org/slow',   mirrorRoot, cloneUrl: 'https://github.com/neomjs/slow.git'},
-                {tenantId: 't1', repoSlug: 'org/queued', mirrorRoot, cloneUrl: 'https://github.com/neomjs/queued.git'}
-            ]},
-            gitMirror                    : slowMirror,
-            envelopeBuilder              : makeFakeEnvelopeBuilder(),
-            knowledgeBaseIngestionService: makeFakeIngestionService(),
-            revisionsFilePath            : revisionsFile,
-            seedBootstrap                : false,
-            concurrencyLimit             : 1,
-            concurrencyGateTimeoutMs     : 50
-        });
-
-        // Wait long enough for the queued repo's slot acquisition to time out (~50ms).
-        await new Promise(resolve => setTimeout(resolve, 150));
-        releaseFirstRepo();
-        const result = await resultPromise;
+        const result = await runQueuedSlotTimeout({concurrencyLimit: 1, concurrencyGateTimeoutMs: 50});
 
         // Queued repo surfaced the timeout via per-repo health payload.
         const queuedState = result.details.repos.find(r => r.repoSlug === 'org/queued');
