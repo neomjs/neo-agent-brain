@@ -4,7 +4,10 @@ import os             from 'node:os';
 import path           from 'path';
 import {
     acquireFileLease,
+    CURRENT_PROCESS_STARTED_AT,
     holdFileLease,
+    isPidAlive,
+    isSameNamespaceEpochFresh,
     FileLeaseHeldError,
     FileLeaseLostError
 } from '../../../../../../ai/daemons/shared/fileLease.mjs';
@@ -465,5 +468,76 @@ test.describe('#16230 — file lease: claim, refuse, reclaim, release (TTL-liven
 
         expect(error.holderIdentityMatchesRequester).toBe(false);
         expect(error.message).toMatch(/unverifiable holder/);
+    });
+});
+
+test.describe('shared PID and same-namespace epoch liveness', () => {
+    test('CURRENT_PROCESS_STARTED_AT is a finite timestamp no later than now', () => {
+        expect(Number.isFinite(CURRENT_PROCESS_STARTED_AT)).toBe(true);
+        expect(CURRENT_PROCESS_STARTED_AT).toBeLessThanOrEqual(Date.now());
+    });
+
+    test('isPidAlive validates PID shapes and probes live vs dead processes', () => {
+        expect(isPidAlive(process.pid)).toBe(true);
+        expect(isPidAlive(99999999)).toBe(false);
+        expect(isPidAlive(0)).toBe(false);
+        expect(isPidAlive(-1)).toBe(false);
+        expect(isPidAlive(NaN)).toBe(false);
+        expect(isPidAlive(1.5)).toBe(false);
+        expect(isPidAlive('abc')).toBe(false);
+        expect(isPidAlive(true)).toBe(false);
+        expect(isPidAlive(null)).toBe(false);
+    });
+
+    test('isSameNamespaceEpochFresh discriminates bootId, process epoch, and PID liveness', () => {
+        expect(isSameNamespaceEpochFresh({
+            holderBootId           : 'boot-a',
+            holderPid              : 1,
+            holderStartedAt        : 2000,
+            currentBootId          : 'boot-b',
+            currentPid             : 1,
+            currentProcessStartedAt: 1000,
+            isAlive                : () => true
+        })).toBe(false);
+
+        expect(isSameNamespaceEpochFresh({
+            holderBootId           : 'boot-b',
+            holderPid              : 4242,
+            holderStartedAt        : 2000,
+            currentBootId          : 'boot-b',
+            currentPid             : 4242,
+            currentProcessStartedAt: 1000,
+            isAlive                : () => true
+        })).toBe(true);
+
+        expect(isSameNamespaceEpochFresh({
+            holderPid              : 1,
+            holderStartedAt        : 1000,
+            currentBootId          : 'boot-b',
+            currentPid             : 1,
+            currentProcessStartedAt: 2000,
+            now                    : 3000,
+            isAlive                : () => true
+        })).toBe(false);
+
+        expect(isSameNamespaceEpochFresh({
+            holderPid              : 1,
+            holderStartedAt        : '1970-01-01T00:00:02.000Z',
+            currentBootId          : 'boot-b',
+            currentPid             : 1,
+            currentProcessStartedAt: 2000,
+            now                    : 3000,
+            isAlive                : () => true
+        })).toBe(true);
+
+        expect(isSameNamespaceEpochFresh({
+            holderBootId           : 'boot-b',
+            holderPid              : 4242,
+            holderStartedAt        : 2000,
+            currentBootId          : 'boot-b',
+            currentPid             : 1,
+            currentProcessStartedAt: 1000,
+            isAlive                : () => false
+        })).toBe(false);
     });
 });

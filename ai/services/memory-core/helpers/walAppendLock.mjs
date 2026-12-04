@@ -1,4 +1,5 @@
-import fs   from 'fs/promises';
+import fs           from 'fs/promises';
+import {isPidAlive} from '../../../daemons/shared/fileLease.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/walAppendLock
@@ -16,7 +17,7 @@ import fs   from 'fs/promises';
  *    can never path-unlink a successor's fresh lock;
  *  - **never-fail fall-through** — if the lock can't be acquired within `acquireTimeoutMs`, the write
  *    runs UNLOCKED rather than blocking. This is load-bearing: `add_memory` is the never-fail turn-save
- *    (AGENTS.md §critical_gates #5). The lock is best-effort serialization, NEVER a gate on the durable
+ *    (AGENTS.md §critical_gates, gate 5). The lock is best-effort serialization, NEVER a gate on the durable
  *    write. A rare unlocked fall-through risks at most a single interleaved line, which the drainer
  *    already tolerates (corrupt lines are skipped); a blocked turn-save would be the worse failure.
  *
@@ -38,22 +39,6 @@ const DEFAULT_ACQUIRE_TIMEOUT_MS = 5000;
 
 /** Spin interval while a live holder finishes its millisecond append. */
 const DEFAULT_RETRY_INTERVAL_MS = 15;
-
-/**
- * @summary Default process-liveness probe. `process.kill(pid, 0)` sends no signal but performs the
- * existence/permission check: `ESRCH` → dead (reclaimable); `EPERM` → alive but unsignalable (a real
- * holder we must NOT displace).
- * @param {Number} pid
- * @returns {Boolean}
- */
-function defaultIsAlive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return err.code === 'EPERM';
-    }
-}
 
 /**
  * Reads the lock file's RAW bytes, or `null` when absent (raced away). The raw string is used both to
@@ -151,7 +136,7 @@ export async function withAppendLock(filePath, fn, {
     acquireTimeoutMs = DEFAULT_ACQUIRE_TIMEOUT_MS,
     retryIntervalMs  = DEFAULT_RETRY_INTERVAL_MS,
     fs: fsImpl       = fs,
-    isAlive          = defaultIsAlive,
+    isAlive          = isPidAlive,
     sleep            = defaultSleep,
     log              = () => {}
 } = {}) {

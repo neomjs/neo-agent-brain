@@ -41,12 +41,114 @@
 
 import crypto from 'crypto';
 import fs     from 'fs-extra';
+import os     from 'node:os';
 import path   from 'path';
 import {
     enterLifecycleGuardSync,
     exitLifecycleGuardSync,
     verifyLifecycleGuardOwnershipSync
 } from './lifecycleGuard.mjs';
+
+/**
+ * @summary Captures this Node process start once so a reused PID cannot make a lease or lock
+ * from a previous process epoch look live after a container restart.
+ * @type {Number}
+ */
+export const CURRENT_PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
+
+/**
+ * @summary Converts a Date, numeric epoch ms, or date string into epoch milliseconds.
+ * @param {Date|Number|String} value
+ * @returns {Number}
+ */
+function toEpochMs(value) {
+    if (value instanceof Date) return value.getTime();
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string') return Date.parse(value);
+    return NaN;
+}
+
+/**
+ * @summary Same-namespace PID liveness probe (`process.kill(pid, 0)`).
+ * Rejects non-integer or non-positive PIDs as dead (`false`). `ESRCH` is dead (`false`); `EPERM`
+ * means a live process exists that cannot be signalled by this user (`true`).
+ * @param {Number|String} pid
+ * @returns {Boolean}
+ */
+export function isPidAlive(pid) {
+    if (typeof pid !== 'number' && typeof pid !== 'string') {
+        return false;
+    }
+
+    const numericPid = Number(pid);
+
+    if (!Number.isInteger(numericPid) || numericPid <= 0) {
+        return false;
+    }
+
+    try {
+        process.kill(numericPid, 0);
+        return true;
+    } catch (error) {
+        return error?.code === 'EPERM';
+    }
+}
+
+/**
+ * @summary Classifies whether a persisted same-namespace holder belongs to a live current epoch.
+ * A different recorded `bootId` is stale regardless of PID liveness. For matching or legacy
+ * absent `bootId`, an equal PID whose recorded start predates `currentProcessStartedAt` is also
+ * stale when `now` is at or after `currentProcessStartedAt`; all other cases delegate to `isAlive`.
+ * @param {Object} [options]
+ * @param {String} [options.holderBootId]
+ * @param {Number|String} [options.holderPid]
+ * @param {Date|Number|String} [options.holderStartedAt]
+ * @param {String} [options.currentBootId=os.hostname()]
+ * @param {Number|String} [options.currentPid=process.pid]
+ * @param {Date|Number|String} [options.currentProcessStartedAt=CURRENT_PROCESS_STARTED_AT]
+ * @param {Date|Number|String} [options.now=Date.now()]
+ * @param {Function} [options.isAlive=isPidAlive]
+ * @returns {Boolean}
+ */
+export function isSameNamespaceEpochFresh({
+    holderBootId,
+    holderPid,
+    holderStartedAt,
+    currentBootId           = os.hostname(),
+    currentPid              = process.pid,
+    currentProcessStartedAt = CURRENT_PROCESS_STARTED_AT,
+    now                     = Date.now(),
+    isAlive                 = isPidAlive
+} = {}) {
+    if (
+        typeof holderBootId === 'string' &&
+        holderBootId.length > 0 &&
+        typeof currentBootId === 'string' &&
+        currentBootId.length > 0 &&
+        holderBootId !== currentBootId
+    ) {
+        return false;
+    }
+
+    const holderStartedAtMs         = toEpochMs(holderStartedAt),
+          currentProcessStartedAtMs = toEpochMs(currentProcessStartedAt),
+          nowMs                     = toEpochMs(now);
+
+    if (
+        holderPid !== undefined &&
+        holderPid !== null &&
+        Number(holderPid) === Number(currentPid) &&
+        Number.isFinite(holderStartedAtMs) &&
+        Number.isFinite(currentProcessStartedAtMs) &&
+        Number.isFinite(nowMs) &&
+        nowMs >= currentProcessStartedAtMs &&
+        holderStartedAtMs < currentProcessStartedAtMs
+    ) {
+        return false;
+    }
+
+    return Boolean(isAlive(holderPid));
+}
 
 /**
  * @summary Thrown when a lease is held by a DIFFERENT verifiably-live holder, or — fail-closed —
@@ -118,19 +220,13 @@ export class FileLeaseLostError extends Error {
 }
 
 /**
- * Default liveness: the same-namespace pid probe. `process.kill(pid, 0)` throws ESRCH when the
- * pid is dead (→ reclaimable) and EPERM when alive but unsignalable (→ must not displace).
+ * @summary Default same-namespace PID liveness predicate for file leases.
  * @param {Object} options
  * @param {Object} options.holder Parsed lease descriptor.
  * @returns {Boolean}
  */
 function defaultIsHeldFresh({holder}) {
-    try {
-        process.kill(holder.pid, 0);
-        return true;
-    } catch (err) {
-        return err.code === 'EPERM';
-    }
+    return isPidAlive(holder?.pid);
 }
 
 /**

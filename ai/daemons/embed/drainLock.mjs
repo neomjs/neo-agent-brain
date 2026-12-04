@@ -22,7 +22,10 @@ import os from 'node:os';
 
 import {
     acquireFileLease,
-    FileLeaseHeldError
+    CURRENT_PROCESS_STARTED_AT,
+    FileLeaseHeldError,
+    isPidAlive,
+    isSameNamespaceEpochFresh
 } from '../shared/fileLease.mjs';
 
 /**
@@ -34,63 +37,6 @@ export const DRAIN_LOCK_FILENAME = '.drain-lock';
 const DEFAULT_LOCK_LABEL = 'WAL';
 const DEFAULT_REMEDIATION =
     'Disable one drain host for this deployment — the embed daemon OR memoryWal.inProcessDrain.';
-
-/**
- * @summary Captures this Node process start once so a legacy lock from a previous container epoch
- * cannot look live merely because both server processes use PID 1.
- * @type {Number}
- */
-const CURRENT_PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
-
-/**
- * Default same-namespace liveness probe: ESRCH → dead (reclaimable), EPERM → alive (must not
- * displace).
- * @param {Number} pid
- * @returns {Boolean}
- */
-function defaultIsAlive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return err.code === 'EPERM';
-    }
-}
-
-/**
- * @summary Classifies a persisted drain-lock holder within the current boot/process epoch.
- * A different recorded boot is stale regardless of PID liveness. For pre-`bootId` descriptors,
- * an equal PID whose lock predates this process is also stale; all other cases retain the existing
- * same-namespace PID probe and therefore fail closed for a genuinely live different PID.
- *
- * @param {Object}   options
- * @param {Object}   options.holder Persisted lock descriptor.
- * @param {Number}   options.now Current clock value in epoch ms.
- * @param {String}   options.bootId Current boot discriminator.
- * @param {Number}   options.pid Current claimant PID.
- * @param {Number}   options.currentProcessStartedAt Current process start in epoch ms.
- * @param {Function} options.isAlive Same-namespace PID liveness probe.
- * @returns {Boolean}
- */
-function isDrainLockHolderFresh({holder, now, bootId, pid, currentProcessStartedAt, isAlive}) {
-    if (typeof holder.bootId === 'string' && holder.bootId.length > 0 && holder.bootId !== bootId) {
-        return false;
-    }
-
-    const holderStartedAt = Date.parse(holder.startedAt);
-
-    if (
-        holder.pid === pid &&
-        Number.isFinite(holderStartedAt) &&
-        Number.isFinite(currentProcessStartedAt) &&
-        now >= currentProcessStartedAt &&
-        holderStartedAt < currentProcessStartedAt
-    ) {
-        return false;
-    }
-
-    return isAlive(holder.pid);
-}
 
 /**
  * @summary Error thrown when the drain lock is already held by a DIFFERENT live host. Carries the
@@ -142,7 +88,7 @@ export function acquireDrainLock({
     bootId     = os.hostname(),
     currentProcessStartedAt = CURRENT_PROCESS_STARTED_AT,
     fs: fsImpl,
-    isAlive    = defaultIsAlive,
+    isAlive    = isPidAlive,
     log        = () => {},
     lockLabel  = DEFAULT_LOCK_LABEL,
     remediation = DEFAULT_REMEDIATION
@@ -156,12 +102,14 @@ export function acquireDrainLock({
         fields     : {bootId},
         fs         : fsImpl,
         log,
-        isHeldFresh: ({holder, now: currentTime}) => isDrainLockHolderFresh({
-            holder,
-            now: currentTime,
-            bootId,
-            pid,
+        isHeldFresh: ({holder, now: currentTime}) => isSameNamespaceEpochFresh({
+            holderBootId   : holder.bootId,
+            holderPid      : holder.pid,
+            holderStartedAt: holder.startedAt,
+            currentBootId  : bootId,
+            currentPid     : pid,
             currentProcessStartedAt,
+            now            : currentTime,
             isAlive
         }),
         createHeldError: ({lockPath, holder, requester}) =>

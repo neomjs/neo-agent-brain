@@ -13,16 +13,13 @@ import {
     verifyLifecycleGuardOwnership,
     verifyLifecycleGuardOwnershipSync
 } from '../../shared/lifecycleGuard.mjs';
+import {
+    CURRENT_PROCESS_STARTED_AT,
+    isPidAlive,
+    isSameNamespaceEpochFresh
+} from '../../shared/fileLease.mjs';
 
-export {LIFECYCLE_GUARD_SUFFIX};
-
-/**
- * @summary Captures this Node process start once so a reused PID cannot make a lease from the
- * previous process epoch look live after a container restart.
- *
- * @type {Number}
- */
-const CURRENT_PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
+export {isPidAlive, LIFECYCLE_GUARD_SUFFIX};
 
 /**
  * @summary Resolves the shared heavy-maintenance lease path without importing Agent OS config.
@@ -69,46 +66,12 @@ export function toTimestamp(value) {
 }
 
 /**
- * @summary Checks whether a process id still has a live owner.
- *
- * `process.kill(pid, 0)` is the cross-platform Node probe for process existence.
- * `EPERM` still means a process exists but cannot be signalled by this user; only
- * `ESRCH` / invalid pid shapes are treated as dead. Used by lease inspection so
- * crashed orchestrator-owned maintenance tasks do not hold the mutex until the
- * long wall-clock TTL expires.
- *
- * @param {Number|String} pid Process id recorded in a lease payload.
- * @returns {Boolean}
- */
-export function isPidAlive(pid) {
-    const numericPid = Number(pid);
-
-    if (!Number.isInteger(numericPid) || numericPid <= 0) {
-        return false;
-    }
-
-    try {
-        process.kill(numericPid, 0);
-        return true;
-    } catch (e) {
-        return e.code === 'EPERM';
-    }
-}
-
-/**
  * @summary Determines whether a persisted heavy-maintenance lease has expired.
  *
- * The stale check is intentionally payload-based instead of file-mtime-based so
- * copied or restored state keeps the owning task's declared deadline. This is the
- * shared recovery contract for daemon-owned and CLI-owned maintenance work.
- *
- * Discrimination is layered, most-external first: a lease from a DIFFERENT boot
- * (`bootId` mismatch — a container recreate changes the hostname, which is the
- * container ID) is stale regardless of pid liveness, because pid 1 is vacuously
- * alive inside every container boot and a dead epoch's lease would otherwise read
- * live forever. Within one boot, the process-epoch and pid-liveness checks below
- * discriminate. Pre-`bootId` payloads skip the boot clause unchanged — absent
- * evidence is not a stale verdict.
+ * The stale check is payload-based rather than file-mtime-based so copied or restored state keeps
+ * the owning task's declared deadline. Same-namespace checks delegate boot-epoch, reused-PID
+ * process-start, and PID-liveness classification to {@link isSameNamespaceEpochFresh};
+ * `crossNamespace: true` skips those local checks and evaluates deadline liveness only.
  *
  * @param {Object|null} lease Persisted lease payload.
  * @param {Object} [options]
@@ -117,7 +80,7 @@ export function isPidAlive(pid) {
  * @param {Number|String} [options.currentPid=process.pid] Current process id seam.
  * @param {Date|Number|String} [options.currentProcessStartedAt] Current process start seam.
  * @param {String} [options.currentBootId=os.hostname()] Current boot discriminator seam.
- * @param {Boolean} [options.crossNamespace=false] True when reading a sibling container's lease across UTS/PID namespaces; skips local bootId and pid checks and evaluates deadline liveness only.
+ * @param {Boolean} [options.crossNamespace=false] True when reading a sibling container's lease across UTS/PID namespaces.
  * @returns {Boolean}
  */
 export function isLeaseStale(lease, {
@@ -132,40 +95,28 @@ export function isLeaseStale(lease, {
         return true;
     }
 
-    // Cross-boot discrimination FIRST: a lease written by a different boot (container recreate,
-    // machine restart) belongs to a dead epoch no matter what the pid probe says — inside a
-    // container, pid 1 is alive on every boot, so liveness alone is vacuous there.
-    if (!crossNamespace && typeof lease.bootId === 'string' && lease.bootId.length > 0 && lease.bootId !== currentBootId) {
+    const acquiredAtMs = toTimestamp(lease.acquiredAt),
+          nowMs        = toTimestamp(now);
+
+    // Same-namespace leases check boot epoch, reused-PID process start, and PID liveness before
+    // falling through to the wall-clock deadline; cross-namespace readers evaluate deadline only.
+    if (!crossNamespace && !isSameNamespaceEpochFresh({
+        holderBootId   : lease.bootId,
+        holderPid      : lease.pid,
+        holderStartedAt: acquiredAtMs,
+        currentBootId,
+        currentPid,
+        currentProcessStartedAt,
+        now            : nowMs,
+        isAlive        : (Number.isFinite(nowMs) && lease.pid !== undefined && lease.pid !== null && typeof isPidAliveFn === 'function')
+            ? isPidAliveFn
+            : () => true
+    })) {
         return true;
     }
-
-    const acquiredAtMs              = toTimestamp(lease.acquiredAt),
-          currentProcessStartedAtMs = toTimestamp(currentProcessStartedAt),
-          nowMs                     = toTimestamp(now);
 
     if (!Number.isFinite(nowMs)) {
         return false;
-    }
-
-    // PID namespaces commonly restart the orchestrator as PID 1. A liveness
-    // probe alone therefore sees the NEW PID 1 and mistakes the previous
-    // process epoch's persisted lease for a live holder. The process-start
-    // boundary distinguishes those epochs without changing the payload shape.
-    // Historical inspections whose logical `now` predates this process start
-    // deliberately skip the live-process comparison.
-    if (
-        !crossNamespace &&
-        Number(lease.pid) === Number(currentPid) &&
-        Number.isFinite(acquiredAtMs) &&
-        Number.isFinite(currentProcessStartedAtMs) &&
-        nowMs >= currentProcessStartedAtMs &&
-        acquiredAtMs < currentProcessStartedAtMs
-    ) {
-        return true;
-    }
-
-    if (!crossNamespace && lease.pid !== undefined && lease.pid !== null && typeof isPidAliveFn === 'function' && !isPidAliveFn(lease.pid)) {
-        return true;
     }
 
     const expiresAtMs = lease.expiresAt ? toTimestamp(lease.expiresAt) : NaN;

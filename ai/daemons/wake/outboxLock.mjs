@@ -17,27 +17,14 @@
  * Pure + fully injectable (fs, clock, liveness probe, sleep) — unit-tested against a real temp dir.
  */
 
-import fs from 'node:fs/promises';
+import fs           from 'node:fs/promises';
+import {isPidAlive} from '../shared/fileLease.mjs';
 
 /** Lock-file suffix appended to the outbox path (`wake-outbox.jsonl` → `wake-outbox.jsonl.lock`). */
 export const OUTBOX_LOCK_SUFFIX = '.lock';
 
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_INTERVAL_MS  = 25;
-
-/**
- * @summary Default process-liveness probe. `process.kill(pid, 0)`: `ESRCH` → dead; `EPERM` → alive.
- * @param {Number} pid
- * @returns {Boolean}
- */
-function defaultIsAlive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return err.code === 'EPERM';
-    }
-}
 
 /**
  * @summary Runs `fn` while holding the strict outbox lock at `${filePath}${OUTBOX_LOCK_SUFFIX}`,
@@ -59,7 +46,7 @@ export async function withOutboxLock(filePath, fn, {
     acquireTimeoutMs = DEFAULT_ACQUIRE_TIMEOUT_MS,
     retryIntervalMs  = DEFAULT_RETRY_INTERVAL_MS,
     fs: fsImpl       = fs,
-    isAlive          = defaultIsAlive,
+    isAlive          = isPidAlive,
     sleep            = ms => new Promise(resolve => setTimeout(resolve, ms)),
     now              = Date.now
 } = {}) {
