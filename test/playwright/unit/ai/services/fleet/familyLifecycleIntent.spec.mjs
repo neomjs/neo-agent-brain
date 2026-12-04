@@ -29,17 +29,16 @@ import {openFamilyPublicationJournal}                        from '../../../../.
 import {installIdentityFoundingSource}                       from '../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
 import {admitIdentityPublication,
         readIdentityPublicationSnapshot}                     from '../../../../../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs';
-import {consumeIdentityPublicationBoot}                      from '../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
-import {stringifyCanonicalJson}                              from '../../../../../../ai/services/shared/canonicalJson.mjs';
+import {consumeIdentityPublicationBoot}                       from '../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
+import {stringifyCanonicalJson}                               from '../../../../../../ai/services/shared/canonicalJson.mjs';
+import {issuer, reservation, target, writePublicationJournal} from './fixtures/familyPublicationFixture.mjs';
 
-const target = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'};
-const issuer = 'fleet-issuer';
 const key    = generateKeyPairSync('ed25519');
 const reserve = {
     version    : 1,
     target,
     issuer,
-    reservation: {attemptId: 'first-attempt', kid: 'key-a', originRunId: '11111111-1111-4111-8111-111111111111'},
+    reservation,
     trust      : null
 };
 const boot = stringifyCanonicalJson({
@@ -198,12 +197,7 @@ test.beforeEach(() => {
     fs.mkdirSync(fleetDir, {recursive: true, mode: 0o700});
     fs.mkdirSync(emptyDir, {recursive: true, mode: 0o700});
     fs.mkdirSync(agentsDir, {recursive: true, mode: 0o700});
-    fs.mkdirSync(journalDir, {recursive: true, mode: 0o700});
-    fs.writeFileSync(
-        path.join(journalDir, 'publication-intents.json'),
-        stringifyCanonicalJson({version: 1, target, issuer, entries: []}) + '\n',
-        {mode: 0o600}
-    );
+    writePublicationJournal(journalDir);
 
     FleetRegistryService.dataDir        = fleetDir;
     FleetRegistryService.agentsRoot     = agentsDir;
