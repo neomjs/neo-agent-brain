@@ -157,27 +157,31 @@ function logical(kind, patch = {}) {
     }
 }
 
-/** @summary Builds a detached qualified observation for a receipt or not-found response. */
+/** @summary Builds a detached qualified observation for a receipt, not-found, or baseline-absence response. */
 function buildObservation({operation = null, revision = 0, lineage, found = true, target = TARGET, issuer = ISSUER, admittedAt}) {
-    const operationId = operation.operationId;
-    const baseline    = operation.kind === 'baseline';
-    const declaration = operation.kind === 'confirm' || operation.kind === 'correct';
-    const bindings    = baseline ? operation.bindings : [operation.binding];
-    const receipt     = found ? {
-        state : 'found',
-        operationId,
-        digest: validateIdentityPublicationOperation(operation).digest,
-        result: {
+    let receipt = {state: 'not-requested'};
+
+    if (operation) {
+        const operationId = operation.operationId;
+        const baseline    = operation.kind === 'baseline';
+        const declaration = operation.kind === 'confirm' || operation.kind === 'correct';
+        const bindings    = baseline ? operation.bindings : [operation.binding];
+        receipt = found ? {
+            state : 'found',
             operationId,
-            kind              : operation.kind,
-            revision,
-            admittedAt        : admittedAt ?? BASE_TIME + revision,
-            membershipRevision: baseline ? null : operation.expectedMembershipRevision + Number(!declaration),
-            admissionRevision : baseline ? null : operation.expectedAdmissionRevision + Number(declaration),
-            bindingIds        : bindings.map(b => familyMembershipKey({planeId: target.planeId, ...b})),
-            admissionId       : declaration ? familyAdmissionKey({planeId: target.planeId, issuer, operationId, kind: operation.kind}) : null
-        }
-    } : {state: 'not-found', operationId};
+            digest: validateIdentityPublicationOperation(operation).digest,
+            result: {
+                operationId,
+                kind              : operation.kind,
+                revision,
+                admittedAt        : admittedAt ?? BASE_TIME + revision,
+                membershipRevision: baseline ? null : operation.expectedMembershipRevision + Number(!declaration),
+                admissionRevision : baseline ? null : operation.expectedAdmissionRevision + Number(declaration),
+                bindingIds        : bindings.map(b => familyMembershipKey({planeId: target.planeId, ...b})),
+                admissionId       : declaration ? familyAdmissionKey({planeId: target.planeId, issuer, operationId, kind: operation.kind}) : null
+            }
+        } : {state: 'not-found', operationId};
+    }
 
     return {
         state                 : 'available',
@@ -190,6 +194,20 @@ function buildObservation({operation = null, revision = 0, lineage, found = true
             founding: {revision: 1, digest: 'sha256:' + 'b'.repeat(64)},
             receipt
         }
+    };
+}
+
+/** @summary Builds a qualified verifier-trust generation descriptor from `{kid, publicKey}` entries. */
+function buildVerifierTrust({target = TARGET, issuer = ISSUER, lineage, keys}) {
+    return {
+        state  : 'available',
+        target : {...target},
+        issuer,
+        lineage,
+        keys   : keys.map(({kid, publicKey, fingerprint}) => ({
+            kid,
+            fingerprint: fingerprint ?? `sha256:${crypto.createHash('sha256').update(publicKey.export({format: 'der', type: 'spki'})).digest('hex')}`
+        }))
     };
 }
 
@@ -335,7 +353,9 @@ test('AC-1: enforces exact wire envelope contract and fails closed on invalid in
     expect(resolveFamilyPublicationEndpoint('http://ingress:8080', {allowPlainHttpHosts: ['ingress']}))
         .toBe('http://ingress:8080' + PLANE_IDENTITY_PUBLICATION_PATH);
 
-    let   observationFn = () => {throw new Error('unexpected reconcile');};
+    let   observationFn = req => req.operationId === undefined
+        ? buildObservation({revision: 0, lineage})
+        : (() => {throw new Error('unexpected reconcile');})();
     const journal       = openFamilyPublicationJournal({
         directory                 : journalDir,
         target                    : TARGET,
@@ -343,25 +363,32 @@ test('AC-1: enforces exact wire envelope contract and fails closed on invalid in
         readPublicationObservation: req => observationFn(req)
     });
 
-    const baseline = logical('baseline');
-    journal.prepare({operation: baseline});
+    const baselineRetained = await journal.prepareBaseline({
+        expectedLineage: lineage,
+        capture        : retain => retain([BINDING_A])
+    });
+    const baseline = baselineRetained.operation;
+    observationFn = () => {throw new Error('unexpected reconcile');};
 
     // Unknown option key and invalid bindings on createFamilyPublicationIssuer throw invalid-issuer-binding
     const baseIssuerOpts = {
-        composedFleet: true,
-        target       : TARGET,
-        issuer       : ISSUER,
-        endpoint     : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
+        composedFleet       : true,
+        target              : TARGET,
+        issuer              : ISSUER,
+        endpoint            : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
         journal,
-        resolveSigner: () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
-        authorize    : async () => ({authorized: true}),
-        fetchImpl    : async () => {throw new Error('not expected');},
-        clock        : () => BASE_TIME + 100
+        resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+        resolveVerifierTrust: () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]}),
+        authorize           : async () => ({authorized: true}),
+        fetchImpl           : async () => {throw new Error('not expected');},
+        clock               : () => BASE_TIME + 100
     };
     expect(() => createFamilyPublicationIssuer({...baseIssuerOpts, extraOption: true})).toThrow('invalid-issuer-binding');
     expect(() => createFamilyPublicationIssuer({...baseIssuerOpts, endpoint: 'https://plane.example.test/wrong-path'})).toThrow('invalid-issuer-binding');
     expect(() => createFamilyPublicationIssuer({...baseIssuerOpts, issuer: ''})).toThrow('invalid-issuer-binding');
     expect(() => createFamilyPublicationIssuer({...baseIssuerOpts, target: {planeId: 'p', dataRoot: 'relative'}})).toThrow('invalid-issuer-binding');
+    expect(() => createFamilyPublicationIssuer({...baseIssuerOpts, resolveVerifierTrust: undefined})).toThrow('invalid-issuer-binding');
+    expect(() => createFamilyPublicationIssuer({...baseIssuerOpts, resolveVerifierTrust: null})).toThrow('invalid-issuer-binding');
 
     let fetchCalls   = 0;
     let clockValue   = BASE_TIME + 100;
@@ -516,7 +543,7 @@ test('AC-1: enforces exact wire envelope contract and fails closed on invalid in
     expect(decodedBaseline.operation).toEqual(baseline);
 
     // 3) Dispatch a bind op whose delivery expires (401 outside-validity) so we can test ALL fail-closed inputs on redeliver()
-    const bindOp = logical('bind');
+    const bindOp = logical('bind', {effectiveAt: baseline.effectiveAt + 10});
     journal.prepare({operation: bindOp});
     fetchHandler = async () => new Response(JSON.stringify({error: {code: 'outside-validity'}}), {
         status : 401,
@@ -539,7 +566,7 @@ test('AC-2: writes durable dispatch custody before POST and refuses out-of-order
     const lineage = makeLineage({kid: 'kid-1', fingerprint: key1.fingerprint});
     writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
 
-    let   obsResponse = null;
+    let   obsResponse = buildObservation({revision: 0, lineage});
     const reopen      = () => openFamilyPublicationJournal({
         directory                 : journalDir,
         target                    : TARGET,
@@ -547,28 +574,31 @@ test('AC-2: writes durable dispatch custody before POST and refuses out-of-order
         readPublicationObservation: () => obsResponse
     });
     const journal  = reopen();
-    const baseline = logical('baseline');
-    const bindOp   = logical('bind');
-    journal.prepare({operation: baseline});
+    const baseline = (await journal.prepareBaseline({
+        expectedLineage: lineage,
+        capture        : retain => retain([BINDING_A])
+    })).operation;
+    const bindOp   = logical('bind', {effectiveAt: baseline.effectiveAt + 10});
     journal.prepare({operation: bindOp});
 
     let fetchCalls                 = 0;
     let independentStateDuringPost = null;
 
     const issuer = createFamilyPublicationIssuer({
-        composedFleet: true,
-        target       : TARGET,
-        issuer       : ISSUER,
-        endpoint     : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
+        composedFleet       : true,
+        target              : TARGET,
+        issuer              : ISSUER,
+        endpoint            : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
         journal,
-        resolveSigner: () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
-        authorize    : async () => ({authorized: true}),
-        clock        : () => BASE_TIME + 100,
-        fetchImpl    : async () => {
+        resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+        resolveVerifierTrust: () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]}),
+        authorize           : async () => ({authorized: true}),
+        clock               : () => BASE_TIME + 100,
+        fetchImpl           : async () => {
             fetchCalls++;
             // Independent journal read from disk BEFORE HTTP response returns must already see 'dispatched'
             independentStateDuringPost = reopen().read(baseline.operationId).state;
-            obsResponse = buildObservation({operation: baseline, revision: 1, lineage});
+            obsResponse = buildObservation({operation: baseline, revision: 1, lineage, admittedAt: baseline.effectiveAt + 1});
             return new Response(JSON.stringify({state: 'accepted', receipt: obsResponse.publicationObservation.receipt.result}), {
                 status : 201,
                 headers: {'content-type': 'application/json'}
@@ -589,8 +619,8 @@ test('AC-2: writes durable dispatch custody before POST and refuses out-of-order
     expect(fetchCalls).toBe(1);
 
     // Same-subject ordering: prepare retire then confirm; confirm fails operation-out-of-order with 0 POSTs
-    const retireOp  = logical('retire');
-    const confirmOp = logical('confirm');
+    const retireOp  = logical('retire', {effectiveAt: baseline.effectiveAt + 20});
+    const confirmOp = logical('confirm', {effectiveAt: baseline.effectiveAt + 30});
     journal.prepare({operation: retireOp});
     journal.prepare({operation: confirmOp, retryToken: 'confirm-token-1'});
     expect(await issuer.issue({operationId: confirmOp.operationId, expectedLineage: lineage}))
@@ -608,7 +638,7 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
         import fs from 'node:fs';
         import path from 'node:path';
         import {registerHooks} from 'node:module';
-        import {generateKeyPairSync} from 'node:crypto';
+        import {createHash, generateKeyPairSync} from 'node:crypto';
         import {parse} from 'acorn';
         import Database from 'better-sqlite3';
 
@@ -806,13 +836,36 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
                 directory               : jDir,
                 target,
                 issuer                  : issuerId,
-                readPublicationObservation: ({operationId, expectedLineage: el}) => pubClient.readPublicationObservation({operationId, expectedLineage: el})
+                readPublicationObservation: req => pubClient.readPublicationObservation(req)
             });
 
             let clockFn = () => Date.now();
             let authCalls = 0;
             let postTokens = [];
             let postMode = 'normal';
+            const resolveVerifierTrust = () => {
+                const lin = service.getIdentityPublicationLineage();
+                const boundary = service.getBoundary();
+                if (!boundary || lin?.state !== 'bound') {
+                    return {state: 'unavailable', code: lin?.code ?? 'publication-lineage-unbound'};
+                }
+                const keys = [...boundary.publicKeys.entries()].map(([kid, publicKey]) => ({
+                    kid,
+                    fingerprint: 'sha256:' + createHash('sha256').update(publicKey.export({format: 'der', type: 'spki'})).digest('hex')
+                }));
+                return {
+                    state  : 'available',
+                    target : lin.target,
+                    issuer : lin.issuer,
+                    lineage: {
+                        issuer     : lin.issuer,
+                        reservation: lin.reservation,
+                        head       : lin.head,
+                        fingerprint: lin.fingerprint
+                    },
+                    keys
+                };
+            };
             const issuer = createFamilyPublicationIssuer({
                 composedFleet: true,
                 target,
@@ -820,6 +873,7 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
                 endpoint     : 'http://127.0.0.1:' + port + '/identity/family-publications',
                 journal,
                 resolveSigner: () => loadClass9SignerCustody({signerFile: sFile, expectedTarget: target, expectedIssuer: issuerId}),
+                resolveVerifierTrust,
                 authorize    : async () => {authCalls++; return {authorized: true};},
                 clock        : () => clockFn(),
                 fetchImpl    : async (endpointUrl, init) => {
@@ -840,11 +894,13 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
             const subj2 = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: 'u2', providerUsername: 'grace'};
             const b1 = {subject: subj1, seatId: 'seat-1', incarnation: 'inc-1'};
             const b2 = {subject: subj2, seatId: 'seat-2', incarnation: 'inc-2'};
-            const t0 = Date.now() - 1000;
 
-            // 1. Baseline -> 201 accepted -> reconciled -> journal accepted
-            const opBaseline = {kind: 'baseline', operationId: 'comp-baseline', effectiveAt: t0, expectedPlaneRevision: 0, bindings: [b1]};
-            journal.prepare({operation: opBaseline});
+            // 1. Baseline via qualified capture -> 201 accepted -> reconciled -> journal accepted
+            const retainedBaseline = await journal.prepareBaseline({
+                expectedLineage,
+                capture: retain => retain([b1])
+            });
+            const opBaseline = retainedBaseline.operation;
             const res1 = await issuer.issue({operationId: opBaseline.operationId, expectedLineage});
             assert.equal(res1.state, 'accepted');
             assert.equal(journal.read(opBaseline.operationId).state, 'accepted');
@@ -855,7 +911,7 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
 
             // 2. Bind with expired clock -> 401 outside-validity -> redeliver({reason: 'delivery-expired'})
             const opBind = {
-                kind: 'bind', operationId: 'comp-bind', effectiveAt: t0 + 10,
+                kind: 'bind', operationId: 'comp-bind', effectiveAt: Math.max(res1.receipt.admittedAt + 1, opBaseline.effectiveAt + 1),
                 binding: b2, expectedMembershipRevision: 0, expectedAdmissionRevision: 0
             };
             const retainedBind = journal.prepare({operation: opBind});
@@ -888,7 +944,7 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
 
             // 3. Lost acknowledgement when MC committed (confirm) -> reconciled accepted, 0 re-signings, 1 POST
             const opConfirm = {
-                kind: 'confirm', operationId: 'comp-confirm', effectiveAt: t0 + 20,
+                kind: 'confirm', operationId: 'comp-confirm', effectiveAt: Math.max(redelRes.receipt.admittedAt + 1, opBind.effectiveAt + 1),
                 binding: b2, expectedMembershipRevision: 1, expectedAdmissionRevision: 0,
                 family: 'gpt', model: null, newFamily: false,
                 operatorPrincipal: 'owner:connection:stable-person', unattestedReason: 'No bound model proposal.'
@@ -905,7 +961,7 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
 
             // 4. Lost acknowledgement when MC did NOT commit (absent receipt)
             const opCorrect = {
-                kind: 'correct', operationId: 'comp-correct', effectiveAt: t0 + 30,
+                kind: 'correct', operationId: 'comp-correct', effectiveAt: Math.max(lostAckAccepted.receipt.admittedAt + 1, opConfirm.effectiveAt + 1),
                 binding: b2, expectedMembershipRevision: 1, expectedAdmissionRevision: 1,
                 family: 'gpt', model: null, newFamily: false,
                 operatorPrincipal: 'owner:connection:stable-person', unattestedReason: 'No bound model proposal.',
@@ -937,6 +993,27 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
                 assert.equal(ref.state, 'refused');
                 assert.equal(ref.code, 'absent-receipt-no-replay-authority');
             }
+
+            // RA-1 negative controls: supported reasons refuse redelivery-unproved before expiry or without rotation
+            const authBeforeRa1 = authCalls;
+            const unprovedExpired = await issuer.redeliver({operationId: opCorrect.operationId, expectedLineage, reason: 'delivery-expired'});
+            assert.equal(unprovedExpired.state, 'refused');
+            assert.equal(unprovedExpired.code, 'redelivery-unproved');
+            assert.equal(authCalls, authBeforeRa1);
+
+            const unprovedSameKey = await issuer.redeliver({operationId: opCorrect.operationId, expectedLineage, reason: 'key-rotated'});
+            assert.equal(unprovedSameKey.state, 'refused');
+            assert.equal(unprovedSameKey.code, 'redelivery-unproved');
+
+            // Local signer rotated to comp-kid-2 while MC verifier still only trusts comp-kid-1 -> refused with 0 POSTs
+            const key2 = generateKeyPairSync('ed25519');
+            const priv2DerB64 = key2.privateKey.export({format: 'der', type: 'pkcs8'}).toString('base64url');
+            fs.writeFileSync(sFile, canonical({version: 1, target, issuer: issuerId, kid: 'comp-kid-2', privateKey: priv2DerB64}) + '\\n', {mode: 0o600});
+            const untrustedRotated = await issuer.redeliver({operationId: opCorrect.operationId, expectedLineage, reason: 'key-rotated'});
+            assert.equal(untrustedRotated.state, 'refused');
+            assert.equal(untrustedRotated.code, 'signer-not-trusted-by-verifier');
+            fs.writeFileSync(sFile, canonical({version: 1, target, issuer: issuerId, kid: reservation.kid, privateKey: privDerB64}) + '\\n', {mode: 0o600});
+
             assert.equal(postTokens.length - postsBeforeCorrect, 1);
             assert.equal(journal.read(opCorrect.operationId).state, 'dispatched');
             postMode = 'normal';
@@ -964,6 +1041,7 @@ test('AC-2: real Memory Core composition verifies issuance, expiry re-sign, lost
     `;
 
     const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+        cwd     : REPO_ROOT,
         encoding: 'utf8',
         timeout : 30000
     });
@@ -1005,7 +1083,10 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
         }
     });
 
+    let activePublicKeys = new Map();
+
     const bootLoopback = async publicKeysMap => {
+        activePublicKeys = new Map(publicKeysMap);
         if (TransportService.httpServer?.listening) {
             await new Promise((resolve, reject) => TransportService.httpServer.close(err => err ? reject(err) : resolve()));
         }
@@ -1032,7 +1113,7 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
                         return {statusCode: 200, body: {state: 'idempotent', receipt: existing.result}};
                     }
                     revision++;
-                    const obs     = buildObservation({operation: op, revision, lineage});
+                    const obs     = buildObservation({operation: op, revision, lineage, admittedAt: op.effectiveAt + revision});
                     const receipt = obs.publicationObservation.receipt.result;
                     receiptsByOp.set(op.operationId, {operation: op, revision, result: receipt, obs});
                     return {statusCode: 201, body: {state: 'accepted', receipt}};
@@ -1052,6 +1133,9 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
             target                    : TARGET,
             issuer                    : ISSUER,
             readPublicationObservation: ({operationId}) => {
+                if (operationId === undefined) {
+                    return buildObservation({revision, lineage});
+                }
                 if (obsMode === 'force-not-found') {
                     return buildObservation({operation: {operationId, kind: 'rekey', binding: BINDING_A}, revision, lineage, found: false});
                 }
@@ -1063,42 +1147,78 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
         let   activeEndpoint = `http://127.0.0.1:${port}/identity/family-publications`;
         const capturedTokens = [];
         const issuer         = createFamilyPublicationIssuer({
-            composedFleet: true,
-            target       : TARGET,
-            issuer       : ISSUER,
-            endpoint     : activeEndpoint,
+            composedFleet       : true,
+            target              : TARGET,
+            issuer              : ISSUER,
+            endpoint            : activeEndpoint,
             journal,
-            resolveSigner: () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
-            authorize    : async () => ({authorized: true}),
-            clock        : () => Date.now(),
-            fetchImpl    : (_url, init) => {
+            resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+            resolveVerifierTrust: () => buildVerifierTrust({
+                lineage,
+                keys: [...activePublicKeys.entries()].map(([kid, publicKey]) => ({kid, publicKey}))
+            }),
+            authorize           : async () => ({authorized: true}),
+            clock               : () => Date.now(),
+            fetchImpl           : (_url, init) => {
                 capturedTokens.push(init.body);
                 return globalThis.fetch(activeEndpoint, init);
             }
         });
 
-        const baseline = logical('baseline');
-        journal.prepare({operation: baseline});
+        const baseline = (await journal.prepareBaseline({
+            expectedLineage: lineage,
+            capture        : retain => retain([BINDING_A])
+        })).operation;
         expect((await issuer.issue({operationId: baseline.operationId, expectedLineage: lineage})).state).toBe('accepted');
 
         // Phase 2: remove kid-1 from trust -> {kid-2} only
         port = await bootLoopback(new Map([['kid-2', key2.publicKey]]));
         activeEndpoint = `http://127.0.0.1:${port}/identity/family-publications`;
 
-        const bindOp       = logical('bind');
+        const bindOp       = logical('bind', {effectiveAt: baseline.effectiveAt + 10});
         const retainedBind = journal.prepare({operation: bindOp});
         const untrustedRes = await issuer.issue({operationId: bindOp.operationId, expectedLineage: lineage});
         expect(untrustedRes).toMatchObject({
+            state            : 'refused',
+            code             : 'signer-not-trusted-by-verifier'
+        });
+        expect(journal.read(bindOp.operationId).state).toBe('prepared');
+
+        // Exercise real 401 untrusted-envelope when the verifier drops kid-1 between trust check and POST:
+        let trustLag = true;
+        const lagIssuer = createFamilyPublicationIssuer({
+            composedFleet       : true,
+            target              : TARGET,
+            issuer              : ISSUER,
+            endpoint            : activeEndpoint,
+            journal,
+            resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+            resolveVerifierTrust: () => trustLag
+                ? buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}, {kid: 'kid-2', publicKey: key2.publicKey}]})
+                : buildVerifierTrust({
+                    lineage,
+                    keys: [...activePublicKeys.entries()].map(([kid, publicKey]) => ({kid, publicKey}))
+                }),
+            authorize           : async () => ({authorized: true}),
+            clock               : () => Date.now(),
+            fetchImpl           : (_url, init) => {
+                capturedTokens.push(init.body);
+                return globalThis.fetch(activeEndpoint, init);
+            }
+        });
+        const untrusted401Res = await lagIssuer.issue({operationId: bindOp.operationId, expectedLineage: lineage});
+        expect(untrusted401Res).toMatchObject({
             state            : 'refused',
             code             : 'untrusted-envelope',
             httpStatus       : 401,
             retryableDelivery: true
         });
         expect(journal.read(bindOp.operationId).state).toBe('dispatched');
+        trustLag = false;
 
         // Rotate signer file on disk to kid-2, same stable issuer and target
         writeSignerFile(signerFile, {kid: 'kid-2', privateKeyBase64Url: key2.privateKeyBase64Url});
-        const rotatedRes = await issuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'key-rotated'});
+        const rotatedRes = await lagIssuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'key-rotated'});
         expect(rotatedRes).toMatchObject({state: 'accepted', operationId: bindOp.operationId, digest: retainedBind.digest});
         expect(rotatedRes.delivery.kid).toBe('kid-2');
         expect(journal.read(bindOp.operationId).state).toBe('accepted');
@@ -1109,12 +1229,12 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
         expect(stringifyCanonicalJson(envKid2.operation)).toBe(retainedBind.canonicalOperation);
         expect(envKid2.operation.operationId).toBe(bindOp.operationId);
 
-        // Phase 3: overlap idempotency: kid-1 already committed, kid-2 redelivery returns 200 idempotent with exact original receipt
+        // Phase 3: overlap idempotency: kid-1 already committed, kid-2 redelivery refuses while kid-1 still trusted, then succeeds with 200 idempotent once kid-1 dropped
         port = await bootLoopback(new Map([['kid-1', key1.publicKey], ['kid-2', key2.publicKey]]));
         activeEndpoint = `http://127.0.0.1:${port}/identity/family-publications`;
         writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
 
-        const rekeyOp = logical('rekey');
+        const rekeyOp = logical('rekey', {effectiveAt: baseline.effectiveAt + 20});
         journal.prepare({operation: rekeyOp});
         // Simulate kid-1 reaching server & committing while observation temporarily reports not-found (so journal stays dispatched)
         obsMode = 'force-not-found';
@@ -1127,8 +1247,19 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
         const originalReceipt = receiptsByOp.get(rekeyOp.operationId).result;
         expect(decodeAndVerifyWireToken(firstRekeyToken, {publicKey: key1.publicKey, expectedKid: 'kid-1'}).operation).toEqual(rekeyOp);
 
-        // Rotate signer file to kid-2, call redeliver; first reconcile still sees not-found, POST returns 200 idempotent, then observation finds original receipt
+        // While verifier still trusts {kid-1, kid-2}, redeliver({reason: 'key-rotated'}) refuses with 0 POSTs (both before and after local rotation to kid-2)
+        const postsBeforePhase3Refusal = capturedTokens.length;
+        expect(await issuer.redeliver({operationId: rekeyOp.operationId, expectedLineage: lineage, reason: 'key-rotated'}))
+            .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
         writeSignerFile(signerFile, {kid: 'kid-2', privateKeyBase64Url: key2.privateKeyBase64Url});
+        expect(await issuer.redeliver({operationId: rekeyOp.operationId, expectedLineage: lineage, reason: 'key-rotated'}))
+            .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
+        expect(capturedTokens.length).toBe(postsBeforePhase3Refusal);
+        expect(journal.read(rekeyOp.operationId).state).toBe('dispatched');
+
+        // Once verifier consumes rotated generation {kid-2} (dropping kid-1), redeliver({reason: 'key-rotated'}) succeeds with 200 idempotent and original receipt
+        port = await bootLoopback(new Map([['kid-2', key2.publicKey]]));
+        activeEndpoint = `http://127.0.0.1:${port}/identity/family-publications`;
         let   reconcileCalls = 0;
         const origFetch      = globalThis.fetch;
         const idempotentRes  = await (async () => {
@@ -1165,7 +1296,8 @@ test('AC-2: key rotation re-signs identical logical bytes via AuthService loopba
 });
 
 test('AC-3: enforces composed-Fleet-only custody, no generic signing surface, and devFleetServer boot refusal', async () => {
-    const key1 = generateCustodyKey('kid-1');
+    const key1    = generateCustodyKey('kid-1');
+    const lineage = makeLineage({kid: 'kid-1', fingerprint: key1.fingerprint});
     writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
 
     const journal = openFamilyPublicationJournal({
@@ -1175,12 +1307,13 @@ test('AC-3: enforces composed-Fleet-only custody, no generic signing surface, an
         readPublicationObservation: () => ({state: 'unavailable', code: 'unused'})
     });
     const baseOpts = {
-        target       : TARGET,
-        issuer       : ISSUER,
-        endpoint     : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
+        target              : TARGET,
+        issuer              : ISSUER,
+        endpoint            : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
         journal,
-        resolveSigner: () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
-        authorize    : async () => ({authorized: true})
+        resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+        resolveVerifierTrust: () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]}),
+        authorize           : async () => ({authorized: true})
     };
 
     expect(() => createFamilyPublicationIssuer(baseOpts)).toThrow('composed-fleet-required');
@@ -1255,8 +1388,8 @@ test('AC-3: composed startFleetServer boots cleanly with valid custody, logs saf
     }
 
     // Minimal MC HTTP endpoint on loopback (simulating /mc/identity/family-publications behind ingress)
-    const baseline    = logical('baseline');
-    const baselineObs = buildObservation({operation: baseline, revision: 1, lineage});
+    let baseline = null;
+    let baselineObs = null;
     const mcServer    = http.createServer((req, res) => {
         if (req.method === 'POST' && req.url === PLANE_IDENTITY_PUBLICATION_PATH) {
             const chunks = [];
@@ -1265,6 +1398,7 @@ test('AC-3: composed startFleetServer boots cleanly with valid custody, logs saf
                 const token = Buffer.concat(chunks).toString('utf8');
                 const env   = decodeAndVerifyWireToken(token, {publicKey: key1.publicKey, expectedKid: 'kid-1'});
                 expect(env.operation).toEqual(baseline);
+                baselineObs = buildObservation({operation: baseline, revision: 1, lineage, admittedAt: baseline.effectiveAt + 1});
                 res.writeHead(201, {'content-type': 'application/json'});
                 res.end(JSON.stringify({state: 'accepted', receipt: baselineObs.publicationObservation.receipt.result}));
             });
@@ -1308,13 +1442,22 @@ test('AC-3: composed startFleetServer boots cleanly with valid custody, logs saf
             directory                 : journalDir,
             target                    : TARGET,
             issuer                    : ISSUER,
-            readPublicationObservation: () => baselineObs
+            readPublicationObservation: () => baselineObs ?? buildObservation({revision: 0, lineage})
         });
-        journal.prepare({operation: baseline});
+        baseline = (await journal.prepareBaseline({
+            expectedLineage: lineage,
+            capture        : retain => retain([BINDING_A])
+        })).operation;
+
+        expect(() => composedServer.createFamilyPublicationIssuer({
+            journal,
+            authorize: async () => ({authorized: true})
+        })).toThrow('invalid-issuer-binding');
 
         const serverIssuer = composedServer.createFamilyPublicationIssuer({
             journal,
-            authorize: async () => ({authorized: true})
+            authorize           : async () => ({authorized: true}),
+            resolveVerifierTrust: () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]})
         });
         expect(Object.keys(serverIssuer)).toEqual(['issue', 'redeliver', 'reconcile', 'getStatus']);
 
@@ -1502,6 +1645,365 @@ test('AC-3: refuses credential reuse, Bridge aliasing, bad file permissions, and
         assertZeroSecretExposure(handle, key1.privateKeyBase64Url);
         expect(Object.isFrozen(handle)).toBe(true);
     } finally {
+        FleetManager.managedRoot = priorManagedRoot;
+        FleetControlBridge.deploymentStateSource = priorBridgeDs;
+    }
+});
+
+test('RA-1: enforces independent redelivery authority bound to retained delivery evidence and trusted proof of expiry or rotation', async () => {
+    const key1    = generateCustodyKey('kid-1');
+    const key2    = generateCustodyKey('kid-2');
+    const lineage = makeLineage({kid: 'kid-1', fingerprint: key1.fingerprint});
+    writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
+
+    let obsFn = req => req.operationId === undefined
+        ? buildObservation({revision: 0, lineage})
+        : buildObservation({operation: {operationId: req.operationId, kind: 'bind', binding: BINDING_B}, revision: 1, lineage, found: false});
+
+    const journal = openFamilyPublicationJournal({
+        directory                 : journalDir,
+        target                    : TARGET,
+        issuer                    : ISSUER,
+        readPublicationObservation: req => obsFn(req)
+    });
+
+    const baseline = (await journal.prepareBaseline({
+        expectedLineage: lineage,
+        capture        : retain => retain([BINDING_A])
+    })).operation;
+
+    let clockValue          = BASE_TIME + 1000;
+    let fetchCalls          = 0;
+    let authCalls           = 0;
+    let deliveryRecordCalls = 0;
+    let trustedKeys         = [{kid: 'kid-1', publicKey: key1.publicKey}];
+    let fetchHandler        = async () => {
+        obsFn = req => req.operationId === undefined
+            ? buildObservation({revision: 1, lineage})
+            : buildObservation({operation: baseline, revision: 1, lineage, admittedAt: baseline.effectiveAt + 1});
+        return new Response(JSON.stringify({
+            state  : 'accepted',
+            receipt: buildObservation({operation: baseline, revision: 1, lineage, admittedAt: baseline.effectiveAt + 1}).publicationObservation.receipt.result
+        }), {status: 201, headers: {'content-type': 'application/json'}});
+    };
+
+    const retainedRecords = new Map();
+    const deliveryEvidence = {
+        read  : opId => retainedRecords.get(opId) ?? null,
+        record: (opId, entry) => {
+            deliveryRecordCalls++;
+            retainedRecords.set(opId, entry);
+        }
+    };
+
+    const issuer = createFamilyPublicationIssuer({
+        composedFleet       : true,
+        target              : TARGET,
+        issuer              : ISSUER,
+        endpoint            : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
+        journal,
+        deliveryEvidence,
+        resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+        resolveVerifierTrust: () => buildVerifierTrust({lineage, keys: trustedKeys}),
+        authorize           : async () => {authCalls++; return {authorized: true};},
+        clock               : () => clockValue,
+        fetchImpl           : async (url, init) => {
+            fetchCalls++;
+            return fetchHandler(url, init);
+        }
+    });
+
+    expect((await issuer.issue({operationId: baseline.operationId, expectedLineage: lineage})).state).toBe('accepted');
+
+    // Dispatch bindOp with a lost acknowledgement (network failure) and qualified not-found observation
+    const bindOp       = logical('bind', {effectiveAt: baseline.effectiveAt + 10});
+    const retainedBind = journal.prepare({operation: bindOp});
+    obsFn = req => req.operationId === undefined
+        ? buildObservation({revision: 1, lineage})
+        : buildObservation({operation: bindOp, revision: 1, lineage, found: false});
+    fetchHandler = async () => {throw new Error('simulated transport drop');};
+
+    const firstIssuedAt = BASE_TIME + 2000;
+    clockValue = firstIssuedAt;
+    const lostAck = await issuer.issue({operationId: bindOp.operationId, expectedLineage: lineage});
+    expect(lostAck).toMatchObject({state: 'ambiguous', code: 'acknowledgement-lost'});
+    expect(journal.read(bindOp.operationId).state).toBe('dispatched');
+    const priorRecord = retainedRecords.get(bindOp.operationId);
+    expect(priorRecord).toMatchObject({
+        operationId: bindOp.operationId,
+        digest     : retainedBind.digest,
+        kid        : 'kid-1',
+        issuedAt   : firstIssuedAt,
+        expiresAt  : firstIssuedAt + IDENTITY_PUBLICATION_VALIDITY_MS,
+        outcome    : 'ambiguous'
+    });
+
+    // 1. Negative control: delivery-expired BEFORE expiresAt refuses redelivery-unproved with 0 signing/transport calls
+    const authBefore1   = authCalls;
+    const recBefore1    = deliveryRecordCalls;
+    const fetchBefore1  = fetchCalls;
+    clockValue = priorRecord.expiresAt - 1;
+    expect(await issuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'delivery-expired'}))
+        .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
+    expect(authCalls).toBe(authBefore1);
+    expect(deliveryRecordCalls).toBe(recBefore1);
+    expect(fetchCalls).toBe(fetchBefore1);
+    expect(journal.read(bindOp.operationId).state).toBe('dispatched');
+
+    // 2. Negative control: key-rotated when key did NOT rotate (still kid-1) -> redelivery-unproved with 0 signing/transport calls
+    expect(await issuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'key-rotated'}))
+        .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
+    expect(deliveryRecordCalls).toBe(recBefore1);
+    expect(fetchCalls).toBe(fetchBefore1);
+    expect(journal.read(bindOp.operationId).state).toBe('dispatched');
+
+    // 3. Negative control: local signer rotated to kid-2 while verifier still trusts kid-1 ({kid-1, kid-2}) -> redelivery-unproved
+    trustedKeys = [{kid: 'kid-1', publicKey: key1.publicKey}, {kid: 'kid-2', publicKey: key2.publicKey}];
+    writeSignerFile(signerFile, {kid: 'kid-2', privateKeyBase64Url: key2.privateKeyBase64Url});
+    expect(await issuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'key-rotated'}))
+        .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
+    expect(deliveryRecordCalls).toBe(recBefore1);
+    expect(fetchCalls).toBe(fetchBefore1);
+    expect(journal.read(bindOp.operationId).state).toBe('dispatched');
+
+    // 4. Negative control: absent retained delivery evidence (fresh issuer with empty default store) refuses both reasons
+    let freshAuthCalls  = 0;
+    let freshFetchCalls = 0;
+    let freshTrustKeys  = [{kid: 'kid-2', publicKey: key2.publicKey}];
+    const freshIssuer = createFamilyPublicationIssuer({
+        composedFleet       : true,
+        target              : TARGET,
+        issuer              : ISSUER,
+        endpoint            : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
+        journal,
+        resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+        resolveVerifierTrust: () => buildVerifierTrust({lineage, keys: freshTrustKeys}),
+        authorize           : async () => {freshAuthCalls++; return {authorized: true};},
+        clock               : () => priorRecord.expiresAt + 1000,
+        fetchImpl           : async () => {freshFetchCalls++; throw new Error('unexpected POST');}
+    });
+    expect(await freshIssuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'delivery-expired'}))
+        .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
+    expect(await freshIssuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'key-rotated'}))
+        .toMatchObject({state: 'refused', code: 'redelivery-unproved'});
+    expect(freshAuthCalls).toBe(0);
+    expect(freshFetchCalls).toBe(0);
+    expect(journal.read(bindOp.operationId).state).toBe('dispatched');
+
+    // 5. Positive control: restore kid-1 custody, advance shared clock past expiresAt -> delivery-expired succeeds preserving exact logical bytes
+    writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
+    trustedKeys = [{kid: 'kid-1', publicKey: key1.publicKey}];
+    clockValue  = priorRecord.expiresAt;
+    let redeliveredBody = null;
+    fetchHandler = async (_url, init) => {
+        redeliveredBody = init.body;
+        const bindObs = buildObservation({operation: bindOp, revision: 2, lineage, admittedAt: bindOp.effectiveAt + 2});
+        obsFn = () => bindObs;
+        return new Response(JSON.stringify({state: 'accepted', receipt: bindObs.publicationObservation.receipt.result}), {
+            status : 201,
+            headers: {'content-type': 'application/json'}
+        });
+    };
+
+    const redelivered = await issuer.redeliver({operationId: bindOp.operationId, expectedLineage: lineage, reason: 'delivery-expired'});
+    expect(redelivered).toMatchObject({
+        state      : 'accepted',
+        operationId: bindOp.operationId,
+        digest     : retainedBind.digest
+    });
+    expect(fetchCalls).toBe(fetchBefore1 + 1);
+    expect(journal.read(bindOp.operationId).state).toBe('accepted');
+    const envRedelivered = decodeAndVerifyWireToken(redeliveredBody, {publicKey: key1.publicKey, expectedKid: 'kid-1'});
+    expect(envRedelivered.operation.operationId).toBe(bindOp.operationId);
+    expect(stringifyCanonicalJson(envRedelivered.operation)).toBe(retainedBind.canonicalOperation);
+    expect(validateIdentityPublicationOperation(envRedelivered.operation).digest).toBe(retainedBind.digest);
+    expect(envRedelivered.issuedAt).toBe(priorRecord.expiresAt);
+    expect(envRedelivered.expiresAt).toBe(priorRecord.expiresAt + IDENTITY_PUBLICATION_VALIDITY_MS);
+});
+
+test('RA-2: binds every signing key to independently qualified verifier trust generation on direct issuer and composed startFleetServer', async () => {
+    const key1         = generateCustodyKey('kid-1');
+    const key2         = generateCustodyKey('kid-2');
+    const key3         = generateCustodyKey('kid-2');
+    const untrustedKey = generateCustodyKey('kid-untrusted');
+    const lineage      = makeLineage({kid: 'kid-1', fingerprint: key1.fingerprint});
+
+    const journal = openFamilyPublicationJournal({
+        directory                 : journalDir,
+        target                    : TARGET,
+        issuer                    : ISSUER,
+        readPublicationObservation: () => buildObservation({revision: 0, lineage})
+    });
+    const baseline = (await journal.prepareBaseline({
+        expectedLineage: lineage,
+        capture        : retain => retain([BINDING_A])
+    })).operation;
+
+    let fetchCalls          = 0;
+    let clockCalls          = 0;
+    let deliveryRecordCalls = 0;
+    let trustImpl           = () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]});
+
+    const baseDirectOpts = {
+        composedFleet       : true,
+        target              : TARGET,
+        issuer              : ISSUER,
+        endpoint            : 'https://plane.example.test' + PLANE_IDENTITY_PUBLICATION_PATH,
+        journal,
+        deliveryEvidence    : {
+            read  : () => null,
+            record: () => {deliveryRecordCalls++;}
+        },
+        resolveSigner       : () => loadClass9SignerCustody({signerFile, expectedTarget: TARGET, expectedIssuer: ISSUER}),
+        resolveVerifierTrust: ctx => trustImpl(ctx),
+        authorize           : async () => ({authorized: true}),
+        clock               : () => {clockCalls++; return BASE_TIME + 100;},
+        fetchImpl           : async () => {fetchCalls++; throw new Error('unexpected POST');}
+    };
+
+    // Missing resolveVerifierTrust throws invalid-issuer-binding
+    expect(() => createFamilyPublicationIssuer({...baseDirectOpts, resolveVerifierTrust: undefined})).toThrow('invalid-issuer-binding');
+    expect(() => createFamilyPublicationIssuer({...baseDirectOpts, resolveVerifierTrust: null})).toThrow('invalid-issuer-binding');
+
+    const issuer = createFamilyPublicationIssuer(baseDirectOpts);
+    const assertDirectRefusal = async expectedCode => {
+        const res = await issuer.issue({operationId: baseline.operationId, expectedLineage: lineage});
+        expect(res).toMatchObject({state: 'refused', code: expectedCode});
+        expect(journal.read(baseline.operationId).state).toBe('prepared');
+        expect(clockCalls).toBe(0);
+        expect(deliveryRecordCalls).toBe(0);
+        expect(fetchCalls).toBe(0);
+    };
+
+    // 1. Direct issuer: valid custody with kid-untrusted -> signer-not-trusted-by-verifier
+    writeSignerFile(signerFile, {kid: 'kid-untrusted', privateKeyBase64Url: untrustedKey.privateKeyBase64Url});
+    await assertDirectRefusal('signer-not-trusted-by-verifier');
+
+    // 2. Direct issuer: reservation kid-1 and rotated kid-2 with mismatched fingerprint -> signer-key-mismatch
+    writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key2.privateKeyBase64Url});
+    await assertDirectRefusal('signer-key-mismatch');
+    writeSignerFile(signerFile, {kid: 'kid-2', privateKeyBase64Url: key3.privateKeyBase64Url});
+    trustImpl = () => buildVerifierTrust({
+        lineage,
+        keys: [{kid: 'kid-1', publicKey: key1.publicKey}, {kid: 'kid-2', publicKey: key2.publicKey}]
+    });
+    await assertDirectRefusal('signer-key-mismatch');
+
+    // 3. Direct issuer: unavailable, throwing, and mismatched resolveVerifierTrust
+    writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
+    trustImpl = () => ({state: 'unavailable', code: 'publication-restore-fenced'});
+    await assertDirectRefusal('publication-restore-fenced');
+
+    trustImpl = () => {throw Object.assign(new Error('trust down'), {code: 'trust-down'});};
+    await assertDirectRefusal('trust-down');
+
+    trustImpl = () => {throw new Error('boom');};
+    await assertDirectRefusal('verifier-trust-unavailable');
+
+    trustImpl = () => null;
+    await assertDirectRefusal('verifier-trust-unavailable');
+
+    trustImpl = () => buildVerifierTrust({
+        target : {planeId: 'other-plane', dataRoot: TARGET.dataRoot},
+        lineage,
+        keys   : [{kid: 'kid-1', publicKey: key1.publicKey}]
+    });
+    await assertDirectRefusal('verifier-trust-mismatch');
+
+    trustImpl = () => buildVerifierTrust({
+        issuer : 'other-issuer',
+        lineage,
+        keys   : [{kid: 'kid-1', publicKey: key1.publicKey}]
+    });
+    await assertDirectRefusal('verifier-trust-mismatch');
+
+    trustImpl = () => buildVerifierTrust({
+        lineage: makeLineage({kid: 'kid-1', fingerprint: key1.fingerprint, attemptId: 'attempt-other'}),
+        keys   : [{kid: 'kid-1', publicKey: key1.publicKey}]
+    });
+    await assertDirectRefusal('verifier-trust-mismatch');
+
+    trustImpl = () => buildVerifierTrust({lineage, keys: []});
+    await assertDirectRefusal('verifier-trust-mismatch');
+
+    // 4. Composed startFleetServer: verify identical verifier-trust refusals on server.createFamilyPublicationIssuer
+    const fleetDataDir     = path.join(tmpRoot, 'fleet-data-ra2');
+    const agentsRoot       = path.join(tmpRoot, 'agents-ra2');
+    const priorManagedRoot = FleetManager.managedRoot;
+    const priorBridgeDs    = FleetControlBridge.deploymentStateSource;
+    fs.mkdirSync(fleetDataDir, {recursive: true});
+    fs.mkdirSync(agentsRoot, {recursive: true});
+
+    let mcPostCount = 0;
+    const mcServer  = http.createServer((_req, res) => {
+        mcPostCount++;
+        res.writeHead(500).end();
+    });
+    await new Promise(resolve => mcServer.listen(0, '127.0.0.1', resolve));
+    const mcBase = `http://127.0.0.1:${mcServer.address().port}`;
+
+    let composedServer;
+    try {
+        writeSignerFile(signerFile, {kid: 'kid-untrusted', privateKeyBase64Url: untrustedKey.privateKeyBase64Url});
+        composedServer = await startFleetServer({
+            host            : '127.0.0.1',
+            port            : 0,
+            aiConfig        : makePlainFleetTree({dataDir: fleetDataDir, agentsRoot, signerPath: signerFile, planeBase: mcBase}),
+            planeGuard      : () => ({planeId: TARGET.planeId, dataRoot: TARGET.dataRoot}),
+            logger          : QUIET,
+            authService     : {setupPreCors() {}, async setup() {}},
+            transportService: {computeAllowedHosts: () => ['127.0.0.1'], installCors() {}}
+        });
+
+        expect(() => composedServer.createFamilyPublicationIssuer({
+            journal,
+            authorize: async () => ({authorized: true})
+        })).toThrow('invalid-issuer-binding');
+
+        let serverTrustImpl = () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]});
+        let serverClockCalls = 0;
+        const serverIssuer = composedServer.createFamilyPublicationIssuer({
+            journal,
+            authorize           : async () => ({authorized: true}),
+            resolveVerifierTrust: ctx => serverTrustImpl(ctx),
+            clock               : () => {serverClockCalls++; return BASE_TIME + 100;}
+        });
+
+        const assertServerRefusal = async expectedCode => {
+            const res = await serverIssuer.issue({operationId: baseline.operationId, expectedLineage: lineage});
+            expect(res).toMatchObject({state: 'refused', code: expectedCode});
+            expect(journal.read(baseline.operationId).state).toBe('prepared');
+            expect(serverClockCalls).toBe(0);
+            expect(mcPostCount).toBe(0);
+        };
+
+        await assertServerRefusal('signer-not-trusted-by-verifier');
+
+        writeSignerFile(signerFile, {kid: 'kid-2', privateKeyBase64Url: key3.privateKeyBase64Url});
+        serverTrustImpl = () => buildVerifierTrust({
+            lineage,
+            keys: [{kid: 'kid-1', publicKey: key1.publicKey}, {kid: 'kid-2', publicKey: key2.publicKey}]
+        });
+        await assertServerRefusal('signer-key-mismatch');
+
+        writeSignerFile(signerFile, {kid: 'kid-1', privateKeyBase64Url: key1.privateKeyBase64Url});
+        serverTrustImpl = () => ({state: 'unavailable', code: 'publication-restore-fenced'});
+        await assertServerRefusal('publication-restore-fenced');
+
+        serverTrustImpl = () => {throw new Error('boom');};
+        await assertServerRefusal('verifier-trust-unavailable');
+
+        serverTrustImpl = () => buildVerifierTrust({
+            target : {planeId: 'other-plane', dataRoot: TARGET.dataRoot},
+            lineage,
+            keys   : [{kid: 'kid-1', publicKey: key1.publicKey}]
+        });
+        await assertServerRefusal('verifier-trust-mismatch');
+    } finally {
+        if (composedServer) {
+            await new Promise((resolve, reject) => composedServer.close(err => err ? reject(err) : resolve()));
+        }
+        await new Promise(resolve => mcServer.close(resolve));
         FleetManager.managedRoot = priorManagedRoot;
         FleetControlBridge.deploymentStateSource = priorBridgeDs;
     }

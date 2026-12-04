@@ -1327,26 +1327,36 @@ export async function startFleetServer(options={}) {
 
     app.familyPublicationStatus = publicationStatus;
     app.createFamilyPublicationIssuer = publicationCustody
-        ? ({journal, authorize, endpoint = null, fetchImpl = globalThis.fetch, clock = Date.now} = {}) => {
+        ? ({
+            journal,
+            authorize,
+            resolveVerifierTrust = options.resolveVerifierTrust,
+            deliveryEvidence = options.deliveryEvidence ?? null,
+            endpoint = null,
+            fetchImpl = globalThis.fetch,
+            clock = Date.now
+        } = {}) => {
             const resolvedEndpoint = endpoint ?? resolveFamilyPublicationEndpoint(aiConfig.fleet.planeBase.trim(), {
                 allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts
             });
 
             return createFamilyPublicationIssuer({
-                allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts,
+                allowPlainHttpHosts : aiConfig.fleet.planeInternalHosts,
                 authorize,
                 clock,
-                composedFleet      : true,
-                endpoint           : resolvedEndpoint,
+                composedFleet       : true,
+                deliveryEvidence,
+                endpoint            : resolvedEndpoint,
                 fetchImpl,
-                issuer             : publicationCustody.issuer,
+                issuer              : publicationCustody.issuer,
                 journal,
-                resolveSigner      : () => resolveFleetFamilyPublicationCustody({
+                resolveSigner       : () => resolveFleetFamilyPublicationCustody({
                     aiConfig,
                     expectedIssuer: publicationCustody.issuer,
                     expectedTarget: publicationCustody.target
                 }),
-                target             : publicationCustody.target
+                resolveVerifierTrust,
+                target              : publicationCustody.target
             })
         }
         : null;

@@ -40,8 +40,8 @@ const
     }),
     REDELIVERY_REASONS = new Set(['delivery-expired', 'key-rotated']),
     ISSUER_OPTION_KEYS = new Set([
-        'allowPlainHttpHosts', 'authorize', 'clock', 'composedFleet',
-        'endpoint', 'fetchImpl', 'issuer', 'journal', 'resolveSigner', 'target'
+        'allowPlainHttpHosts', 'authorize', 'clock', 'composedFleet', 'deliveryEvidence',
+        'endpoint', 'fetchImpl', 'issuer', 'journal', 'resolveSigner', 'resolveVerifierTrust', 'target'
     ]),
     ISSUE_REQUEST_KEYS = new Set([
         'authorityContext', 'expectedIssuer', 'expectedKid', 'expectedLineage',
@@ -52,6 +52,13 @@ const
         'expectedTarget', 'operationId', 'profile', 'reason'
     ]),
     RECONCILE_REQUEST_KEYS = new Set(['expectedLineage', 'operationId']),
+    VERIFIER_TRUST_KEYS    = Object.freeze(['issuer', 'keys', 'lineage', 'state', 'target']),
+    TRUST_KEY_ENTRY_KEYS   = Object.freeze(['fingerprint', 'kid']),
+    DELIVERY_RECORD_KEYS   = Object.freeze(['digest', 'expiresAt', 'fingerprint', 'issuedAt', 'kid', 'operationId', 'outcome']),
+    DELIVERY_OUTCOMES      = new Set([
+        'accepted', 'ambiguous', 'conflict', 'idempotent', 'in-flight',
+        'refused', 'refused-outside-validity', 'refused-untrusted-envelope'
+    ]),
     SAFE_CODE_RE       = /^[a-z0-9][a-z0-9-]{0,63}$/,
     BASE64URL_RE       = /^[A-Za-z0-9_-]+$/,
     FINGERPRINT_RE     = /^sha256:[a-f0-9]{64}$/,
@@ -139,6 +146,54 @@ function validateExpectedLineage(value, target, issuer) {
     }
     if (value.head !== familyLineageHead({planeId: target.planeId, ...value})) return null;
     return JSON.parse(stringifyCanonicalJson(value));
+}
+
+/** @summary Validates an independently qualified verifier-trust generation observation. */
+function validateVerifierTrust(value, expectedTarget, expectedIssuer, lineage) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.state !== 'available') {
+        const code = value && typeof value === 'object' && value.state === 'unavailable'
+            ? safeCode(value.code, 'verifier-trust-unavailable')
+            : 'verifier-trust-unavailable';
+        return {code, valid: false};
+    }
+    if (!exact(value, VERIFIER_TRUST_KEYS)) {
+        return {code: 'verifier-trust-mismatch', valid: false};
+    }
+    const trustTarget = normalizeExpectedPlaneTarget(value.target);
+    const trustLineage = validateExpectedLineage(value.lineage, expectedTarget, expectedIssuer);
+    if (!trustTarget || trustTarget.planeId !== expectedTarget.planeId || trustTarget.dataRoot !== expectedTarget.dataRoot ||
+        value.issuer !== expectedIssuer || !trustLineage ||
+        stringifyCanonicalJson(trustLineage) !== stringifyCanonicalJson(lineage) ||
+        !Array.isArray(value.keys) || value.keys.length === 0) {
+        return {code: 'verifier-trust-mismatch', valid: false};
+    }
+    const trustedKeys = new Map();
+    for (const entry of value.keys) {
+        if (!exact(entry, TRUST_KEY_ENTRY_KEYS) || !isIdentityPublicationIdentifier(entry.kid) ||
+            typeof entry.fingerprint !== 'string' || !FINGERPRINT_RE.test(entry.fingerprint) ||
+            trustedKeys.has(entry.kid)) {
+            return {code: 'verifier-trust-mismatch', valid: false};
+        }
+        trustedKeys.set(entry.kid, entry.fingerprint);
+    }
+    if (trustedKeys.has(lineage.reservation.kid) && trustedKeys.get(lineage.reservation.kid) !== lineage.fingerprint) {
+        return {code: 'verifier-trust-mismatch', valid: false};
+    }
+    return {trustedKeys, valid: true};
+}
+
+/** @summary Validates a retained secret-free delivery-evidence record for one dispatched operation. */
+function validateDeliveryRecord(record, operationId, digest) {
+    if (!exact(record, DELIVERY_RECORD_KEYS)) return null;
+    if (record.operationId !== operationId || record.digest !== digest ||
+        !isIdentityPublicationIdentifier(record.kid) ||
+        typeof record.fingerprint !== 'string' || !FINGERPRINT_RE.test(record.fingerprint) ||
+        !validClockMs(record.issuedAt) || !Number.isSafeInteger(record.expiresAt) ||
+        record.expiresAt - record.issuedAt !== IDENTITY_PUBLICATION_VALIDITY_MS ||
+        !DELIVERY_OUTCOMES.has(record.outcome)) {
+        return null;
+    }
+    return Object.freeze({...record});
 }
 
 /** @summary Rejects any caller attempt to override fixed class-9 signing profile parameters. */
@@ -434,7 +489,9 @@ export function assertNonComposedFleetHasNoPublicationCustody({aiConfig} = {}) {
  * @param {String[]} [options.allowPlainHttpHosts=[]] Deployment-declared confidential internal hosts.
  * @param {Object} options.journal Opened `openFamilyPublicationJournal` instance.
  * @param {Function} options.resolveSigner Returns the current sealed class-9 custody handle.
+ * @param {Function} options.resolveVerifierTrust Independently reads the verifier's consumed trust generation (`{state: 'available', target, issuer, lineage, keys: [{kid, fingerprint}]}`).
  * @param {Function} options.authorize Async/sync authority check returning `{authorized: true}`.
+ * @param {Object} [options.deliveryEvidence] Optional retained delivery-evidence store `{read(operationId), record(operationId, entry)}`.
  * @param {Function} [options.fetchImpl=globalThis.fetch] Explicit HTTP transport seam.
  * @param {Function} [options.clock=Date.now] Shared wall-clock reader returning Unix ms.
  * @returns {Readonly<Object>} Dedicated issuer `{issue, redeliver, reconcile, getStatus}`.
@@ -449,7 +506,9 @@ export function createFamilyPublicationIssuer(options = {}) {
         allowPlainHttpHosts = [],
         journal,
         resolveSigner,
+        resolveVerifierTrust,
         authorize,
+        deliveryEvidence = null,
         fetchImpl = globalThis.fetch,
         clock = Date.now
     } = options;
@@ -458,12 +517,38 @@ export function createFamilyPublicationIssuer(options = {}) {
     const normalizedTarget   = normalizeExpectedPlaneTarget(target);
     const normalizedEndpoint = normalizeSecureMcpEndpoint(endpoint, {allowPlainHttpHosts});
     const validPath          = normalizedEndpoint !== null && new URL(normalizedEndpoint).pathname.endsWith('/identity/family-publications');
+    const validStore         = deliveryEvidence === null ||
+        (typeof deliveryEvidence === 'object' && typeof deliveryEvidence.read === 'function' && typeof deliveryEvidence.record === 'function');
 
-    if (!normalizedTarget || !isIdentityPublicationIdentifier(issuer) || !validPath ||
+    if (!normalizedTarget || !isIdentityPublicationIdentifier(issuer) || !validPath || !validStore ||
         !journal || typeof journal.read !== 'function' || typeof journal.recordDispatch !== 'function' ||
         typeof journal.reconcile !== 'function' || typeof resolveSigner !== 'function' ||
-        typeof authorize !== 'function' || typeof fetchImpl !== 'function' || typeof clock !== 'function') {
+        typeof resolveVerifierTrust !== 'function' || typeof authorize !== 'function' ||
+        typeof fetchImpl !== 'function' || typeof clock !== 'function') {
         throw refused('invalid-issuer-binding');
+    }
+
+    const internalDeliveries = new Map();
+    const deliveryStore      = deliveryEvidence ?? {
+        read  : operationId => internalDeliveries.get(operationId) ?? null,
+        record: (operationId, entry) => internalDeliveries.set(operationId, Object.freeze({...entry}))
+    };
+
+    /** @summary Persists secret-free delivery evidence for the current signed attempt. */
+    function recordDeliveryEvidence(operationId, digest, {kid, fingerprint, issuedAt, expiresAt}, outcome) {
+        try {
+            deliveryStore.record(operationId, Object.freeze({
+                digest,
+                expiresAt,
+                fingerprint,
+                issuedAt,
+                kid,
+                operationId,
+                outcome
+            }));
+        } catch {
+            // Delivery evidence failure never leaks secrets; absent evidence fails closed on redeliver.
+        }
     }
 
     /** @summary Reconciles an already-dispatched operation read-only and maps its outcome. */
@@ -569,10 +654,12 @@ export function createFamilyPublicationIssuer(options = {}) {
             return reconcileDispatched(operationId, lineage, checked.digest);
         }
 
+        let priorDelivery = null;
         if (resigning) {
             if (retained.state !== 'dispatched') {
                 return freeze({state: 'refused', code: 'dispatch-custody-required', operationId, digest: checked.digest});
             }
+            const preReconcileNow = clock();
             const prior = await journal.reconcile(operationId, lineage);
             if (prior.state === 'accepted') {
                 return freeze({state: 'accepted', reconciled: true, operationId, digest: checked.digest, receipt: prior.receipt});
@@ -582,6 +669,24 @@ export function createFamilyPublicationIssuer(options = {}) {
             }
             if (prior.state !== 'not-found') {
                 return freeze({state: 'unavailable', code: safeCode(prior.code, 'publication-observation-unavailable'), operationId, digest: checked.digest});
+            }
+            let rawDelivery;
+            try {
+                rawDelivery = await deliveryStore.read(operationId);
+            } catch {
+                return freeze({state: 'refused', code: 'redelivery-unproved', operationId, digest: checked.digest});
+            }
+            priorDelivery = validateDeliveryRecord(rawDelivery, operationId, checked.digest);
+            if (!priorDelivery) {
+                return freeze({state: 'refused', code: 'redelivery-unproved', operationId, digest: checked.digest});
+            }
+            if (reason === 'delivery-expired') {
+                if (!validClockMs(preReconcileNow)) {
+                    return freeze({state: 'refused', code: 'clock-unavailable', operationId, digest: checked.digest});
+                }
+                if (priorDelivery.outcome !== 'refused-outside-validity' && preReconcileNow < priorDelivery.expiresAt) {
+                    return freeze({state: 'refused', code: 'redelivery-unproved', operationId, digest: checked.digest});
+                }
             }
         }
 
@@ -642,9 +747,47 @@ export function createFamilyPublicationIssuer(options = {}) {
             return freeze({state: 'refused', code: 'signer-key-mismatch', operationId, digest: checked.digest});
         }
 
+        // Independently bind EVERY signing key to the verifier's consumed trust generation before signing.
+        let rawVerifierTrust;
+        try {
+            rawVerifierTrust = await resolveVerifierTrust({
+                expectedLineage: lineage,
+                issuer,
+                operationId,
+                resigning,
+                target         : normalizedTarget
+            });
+        } catch (error) {
+            return freeze({state: 'refused', code: safeCode(error?.code, 'verifier-trust-unavailable'), operationId, digest: checked.digest});
+        }
+        const verifierTrust = validateVerifierTrust(rawVerifierTrust, normalizedTarget, issuer, lineage);
+        if (!verifierTrust.valid) {
+            return freeze({state: 'refused', code: verifierTrust.code, operationId, digest: checked.digest});
+        }
+        if (!verifierTrust.trustedKeys.has(secret.kid)) {
+            return freeze({state: 'refused', code: 'signer-not-trusted-by-verifier', operationId, digest: checked.digest});
+        }
+        if (verifierTrust.trustedKeys.get(secret.kid) !== secret.fingerprint) {
+            return freeze({state: 'refused', code: 'signer-key-mismatch', operationId, digest: checked.digest});
+        }
+
+        if (resigning && reason === 'key-rotated') {
+            const keyChanged       = secret.kid !== priorDelivery.kid || secret.fingerprint !== priorDelivery.fingerprint;
+            const priorInvalidated = priorDelivery.outcome === 'refused-untrusted-envelope' ||
+                !verifierTrust.trustedKeys.has(priorDelivery.kid) ||
+                verifierTrust.trustedKeys.get(priorDelivery.kid) !== priorDelivery.fingerprint;
+            if (!keyChanged || !priorInvalidated) {
+                return freeze({state: 'refused', code: 'redelivery-unproved', operationId, digest: checked.digest});
+            }
+        }
+
         const now = clock();
         if (!validClockMs(now)) {
             return freeze({state: 'refused', code: 'clock-unavailable', operationId, digest: checked.digest});
+        }
+        if (resigning && reason === 'delivery-expired' &&
+            priorDelivery.outcome !== 'refused-outside-validity' && now < priorDelivery.expiresAt) {
+            return freeze({state: 'refused', code: 'redelivery-unproved', operationId, digest: checked.digest});
         }
 
         const
@@ -699,20 +842,23 @@ export function createFamilyPublicationIssuer(options = {}) {
         }
 
         const
-            signedBytes = Buffer.concat([Buffer.from(IDENTITY_PUBLICATION_DOMAIN + '\0', 'utf8'), payloadBytes]),
-            signature   = crypto.sign(null, signedBytes, secret.privateKey),
-            token       = `${encodedPayload}.${signature.toString('base64url')}`,
-            selfCheck   = verifyIdentityPublicationSignature(token, {
+            signedBytes  = Buffer.concat([Buffer.from(IDENTITY_PUBLICATION_DOMAIN + '\0', 'utf8'), payloadBytes]),
+            signature    = crypto.sign(null, signedBytes, secret.privateKey),
+            token        = `${encodedPayload}.${signature.toString('base64url')}`,
+            selfCheck    = verifyIdentityPublicationSignature(token, {
                 audience  : normalizedTarget.planeId,
                 issuer,
                 now,
                 publicKeys: new Map([[secret.kid, secret.publicKey]])
             }),
-            delivery    = Object.freeze({expiresAt, issuedAt: now, kid: secret.kid});
+            delivery     = Object.freeze({expiresAt, issuedAt: now, kid: secret.kid}),
+            deliveryMeta = {expiresAt, fingerprint: secret.fingerprint, issuedAt: now, kid: secret.kid};
 
         if (!selfCheck.authenticated) {
             return freeze({state: 'refused', code: safeCode(selfCheck.code, 'signature-self-check-failed'), operationId, digest: checked.digest});
         }
+
+        recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'in-flight');
 
         let response, body;
         try {
@@ -727,15 +873,22 @@ export function createFamilyPublicationIssuer(options = {}) {
             const text = await response.text();
             body = text ? JSON.parse(text) : null;
         } catch {
-            return reconcileDispatched(operationId, lineage, checked.digest, delivery, 'acknowledgement-lost', 'ambiguous');
+            recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'ambiguous');
+            const settled = await reconcileDispatched(operationId, lineage, checked.digest, delivery, 'acknowledgement-lost', 'ambiguous');
+            if (settled.state === 'accepted') {
+                recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'accepted');
+            }
+            return settled;
         }
 
         if ((response.status === 201 && body?.state === 'accepted') || (response.status === 200 && body?.state === 'idempotent')) {
             if (body.receipt?.operationId !== operationId || body.receipt?.kind !== checked.operation.kind) {
+                recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'ambiguous');
                 return reconcileDispatched(operationId, lineage, checked.digest, delivery, 'receipt-mismatch', 'ambiguous');
             }
             const settled = await journal.reconcile(operationId, lineage);
             if (settled.state === 'accepted') {
+                recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, body.state);
                 return freeze({
                     delivery,
                     digest : checked.digest,
@@ -745,13 +898,19 @@ export function createFamilyPublicationIssuer(options = {}) {
                 });
             }
             if (settled.state === 'conflict') {
+                recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'conflict');
                 return freeze({state: 'conflict', code: safeCode(settled.code, 'receipt-mismatch'), operationId, digest: checked.digest, delivery});
             }
+            recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'ambiguous');
             return freeze({state: 'ambiguous', code: 'receipt-reconciliation-pending', operationId, digest: checked.digest, delivery});
         }
 
         if (response.status === 401) {
             const code = safeCode(body?.error?.code, 'publication-unauthenticated');
+            recordDeliveryEvidence(operationId, checked.digest, deliveryMeta,
+                code === 'outside-validity' ? 'refused-outside-validity'
+                    : code === 'untrusted-envelope' ? 'refused-untrusted-envelope'
+                        : 'refused');
             return freeze({
                 code,
                 delivery,
@@ -764,6 +923,7 @@ export function createFamilyPublicationIssuer(options = {}) {
         }
 
         if (response.status === 409) {
+            recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'conflict');
             return freeze({
                 code      : safeCode(body?.code ?? body?.error?.code, 'publication-conflict'),
                 delivery,
@@ -775,6 +935,7 @@ export function createFamilyPublicationIssuer(options = {}) {
         }
 
         if (response.status === 400 || response.status === 413 || response.status === 415) {
+            recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'refused');
             return freeze({
                 code      : safeCode(body?.code ?? body?.error?.code, 'publication-refused'),
                 delivery,
@@ -785,7 +946,12 @@ export function createFamilyPublicationIssuer(options = {}) {
             });
         }
 
-        return reconcileDispatched(operationId, lineage, checked.digest, delivery, 'acknowledgement-lost', 'ambiguous');
+        recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'ambiguous');
+        const settled = await reconcileDispatched(operationId, lineage, checked.digest, delivery, 'acknowledgement-lost', 'ambiguous');
+        if (settled.state === 'accepted') {
+            recordDeliveryEvidence(operationId, checked.digest, deliveryMeta, 'accepted');
+        }
+        return settled;
     }
 
     return Object.freeze({
