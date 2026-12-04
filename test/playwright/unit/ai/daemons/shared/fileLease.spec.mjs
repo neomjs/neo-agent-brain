@@ -4,12 +4,22 @@ import os             from 'node:os';
 import path           from 'path';
 import {
     acquireFileLease,
+    acquireGuardedFileLease,
+    acquireGuardedFileLeaseSync,
     CURRENT_PROCESS_STARTED_AT,
     holdFileLease,
+    inspectGuardedFileLease,
+    inspectGuardedFileLeaseSync,
     isPidAlive,
     isSameNamespaceEpochFresh,
+    LIFECYCLE_GUARD_SUFFIX,
     FileLeaseHeldError,
-    FileLeaseLostError
+    FileLeaseLostError,
+    releaseGuardedFileLease,
+    releaseGuardedFileLeaseSync,
+    renewGuardedFileLease,
+    renewGuardedFileLeaseSync,
+    toEpochMs
 } from '../../../../../../ai/daemons/shared/fileLease.mjs';
 
 /**
@@ -215,8 +225,8 @@ test.describe('#16230 — file lease: claim, refuse, reclaim, release (TTL-liven
                 dir       = tmpDir(),
                 incumbent = acquireFileLease({...LEASE_OPTS(dir), owner: 'incumbent'});
 
-            let released = false;
-            const fsImpl = {
+            let   released = false;
+            const fsImpl   = {
                 ...fs,
                 writeFileSync(target, ...args) {
                     try {
@@ -539,5 +549,270 @@ test.describe('shared PID and same-namespace epoch liveness', () => {
             currentProcessStartedAt: 1000,
             isAlive                : () => false
         })).toBe(false);
+    });
+});
+
+test.describe('guarded file lease core (sync + async)', () => {
+    const isExpired = nowMs => lease => !lease || toEpochMs(lease.expiresAt) <= nowMs;
+
+    test('stale takeover and malformed-record reclaim work identically across async and sync paths', async () => {
+        const dir = tmpDir();
+
+        try {
+            const asyncLeasePath = path.join(dir, 'async.json');
+            const syncLeasePath  = path.join(dir, 'sync.json');
+            const t0             = T0;
+            const staleRecord    = {token: 'old', expiresAt: new Date(t0 - 1000).toISOString()};
+
+            await fs.writeJson(asyncLeasePath, staleRecord);
+            const asyncStale = await acquireGuardedFileLease({
+                leasePath: asyncLeasePath,
+                lease    : {token: 'new-async', expiresAt: new Date(t0 + TTL).toISOString()},
+                isStale  : isExpired(t0)
+            });
+            expect(asyncStale).toMatchObject({status: 'acquired-after-stale', acquired: true, previousStatus: 'stale'});
+
+            fs.writeJsonSync(syncLeasePath, staleRecord);
+            const syncStale = acquireGuardedFileLeaseSync({
+                leasePath: syncLeasePath,
+                lease    : {token: 'new-sync', expiresAt: new Date(t0 + TTL).toISOString()},
+                isStale  : isExpired(t0)
+            });
+            expect(syncStale).toMatchObject({status: 'acquired-after-stale', acquired: true, previousStatus: 'stale'});
+
+            await fs.writeFile(asyncLeasePath, '{corrupt', 'utf8');
+            const asyncMalformed = await acquireGuardedFileLease({
+                leasePath: asyncLeasePath,
+                lease    : {token: 'reclaimed-async', expiresAt: new Date(t0 + TTL).toISOString()},
+                isStale  : isExpired(t0)
+            });
+            expect(asyncMalformed).toMatchObject({status: 'acquired-after-malformed', acquired: true, previousStatus: 'malformed'});
+
+            fs.writeFileSync(syncLeasePath, '{corrupt', 'utf8');
+            const syncMalformed = acquireGuardedFileLeaseSync({
+                leasePath: syncLeasePath,
+                lease    : {token: 'reclaimed-sync', expiresAt: new Date(t0 + TTL).toISOString()},
+                isStale  : isExpired(t0)
+            });
+            expect(syncMalformed).toMatchObject({status: 'acquired-after-malformed', acquired: true, previousStatus: 'malformed'});
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('atomic renewal invokes fsync and updates renewedAt and expiresAt in both async and sync paths', async () => {
+        const dir = tmpDir();
+
+        try {
+            const leasePath   = path.join(dir, 'renew.json');
+            const t0          = T0;
+            const t1          = t0 + 15_000;
+            const t2          = t1 + 15_000;
+            let   asyncFsyncs = 0;
+            let   syncFsyncs  = 0;
+
+            await acquireGuardedFileLease({
+                leasePath,
+                lease  : {token: 'owner-1', expiresAt: new Date(t0 + TTL).toISOString()},
+                isStale: isExpired(t0)
+            });
+
+            const fdAsyncFs = {
+                ...fs,
+                async open(target, flags) {
+                    return fs.open(target, flags);
+                },
+                async fsync(fd) {
+                    asyncFsyncs += 1;
+                    return fs.fsync(fd);
+                },
+                async close(fd) {
+                    return fs.close(fd);
+                }
+            };
+
+            const asyncRenew = await renewGuardedFileLease({
+                leasePath,
+                token            : 'owner-1',
+                fsModule         : fdAsyncFs,
+                fsync            : true,
+                isStale          : isExpired(t1),
+                buildRenewedLease: cur => ({
+                    ...cur,
+                    renewedAt: new Date(t1).toISOString(),
+                    expiresAt: new Date(t1 + TTL).toISOString()
+                })
+            });
+            expect(asyncRenew).toMatchObject({
+                status : 'renewed',
+                renewed: true,
+                lease  : {
+                    renewedAt: new Date(t1).toISOString(),
+                    expiresAt: new Date(t1 + TTL).toISOString()
+                }
+            });
+            expect(asyncFsyncs).toBeGreaterThanOrEqual(2);
+
+            const fdSyncFs = {
+                ...fs,
+                fsyncSync(fd) {
+                    syncFsyncs += 1;
+                    return fs.fsyncSync(fd);
+                }
+            };
+
+            const syncRenew = renewGuardedFileLeaseSync({
+                leasePath,
+                token            : 'owner-1',
+                fsModule         : fdSyncFs,
+                fsync            : true,
+                isStale          : isExpired(t2),
+                buildRenewedLease: cur => ({
+                    ...cur,
+                    renewedAt: new Date(t2).toISOString(),
+                    expiresAt: new Date(t2 + TTL).toISOString()
+                })
+            });
+            expect(syncRenew).toMatchObject({
+                status : 'renewed',
+                renewed: true,
+                lease  : {
+                    renewedAt: new Date(t2).toISOString(),
+                    expiresAt: new Date(t2 + TTL).toISOString()
+                }
+            });
+            expect(syncFsyncs).toBeGreaterThanOrEqual(2);
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('inspection uses read-only fsModule methods only (crossNamespace :ro mount compatible)', async () => {
+        const dir = tmpDir();
+
+        try {
+            const leasePath = path.join(dir, 'readonly.json');
+            await fs.writeJson(leasePath, {
+                token    : 'ro-token',
+                expiresAt: new Date(T0 + TTL).toISOString()
+            });
+
+            const readOnlyAsyncFs = new Proxy({}, {
+                get(_, prop) {
+                    if (prop === 'readFile') return (...args) => fs.readFile(...args);
+                    throw new Error(`Unexpected fs access during async inspection: ${String(prop)}`);
+                }
+            });
+            const readOnlySyncFs = new Proxy({}, {
+                get(_, prop) {
+                    if (prop === 'readFileSync') return (...args) => fs.readFileSync(...args);
+                    throw new Error(`Unexpected fs access during sync inspection: ${String(prop)}`);
+                }
+            });
+
+            await expect(inspectGuardedFileLease({
+                leasePath,
+                fsModule: readOnlyAsyncFs,
+                isStale : isExpired(T0)
+            })).resolves.toMatchObject({status: 'active', active: true, stale: false});
+
+            expect(inspectGuardedFileLeaseSync({
+                leasePath,
+                fsModule: readOnlySyncFs,
+                isStale : isExpired(T0 + TTL + 1)
+            })).toMatchObject({status: 'stale', active: false, stale: true});
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('release enforces token ownership, handles guard eviction, and cleans up on match (sync + async)', async () => {
+        const dir = tmpDir();
+
+        try {
+            const leasePath = path.join(dir, 'release.json');
+            const guardPath = `${leasePath}${LIFECYCLE_GUARD_SUFFIX}`;
+
+            await acquireGuardedFileLease({
+                leasePath,
+                lease  : {token: 'real-token', expiresAt: new Date(T0 + TTL).toISOString()},
+                isStale: isExpired(T0)
+            });
+
+            await expect(releaseGuardedFileLease({
+                leasePath,
+                token  : 'wrong-token',
+                isStale: isExpired(T0)
+            })).resolves.toMatchObject({status: 'not-owner', released: false});
+            expect(releaseGuardedFileLeaseSync({
+                leasePath,
+                token  : 'wrong-token',
+                isStale: isExpired(T0)
+            })).toMatchObject({status: 'not-owner', released: false});
+
+            const evictedAsyncFs = {
+                ...fs,
+                async stat(target, ...rest) {
+                    if (typeof target === 'string' && target.startsWith(guardPath) && path.basename(target).startsWith('owner-')) {
+                        const err = new Error('ENOENT');
+                        err.code = 'ENOENT';
+                        throw err;
+                    }
+                    return fs.stat(target, ...rest);
+                }
+            };
+            await expect(releaseGuardedFileLease({
+                leasePath,
+                token   : 'real-token',
+                fsModule: evictedAsyncFs,
+                isStale : isExpired(T0)
+            })).resolves.toMatchObject({status: 'not-owner', released: false, guardEvicted: true});
+            expect(await fs.pathExists(leasePath)).toBe(true);
+
+            const evictedSyncFs = {
+                ...fs,
+                statSync(target, ...rest) {
+                    if (typeof target === 'string' && target.startsWith(guardPath) && path.basename(target).startsWith('owner-')) {
+                        const err = new Error('ENOENT');
+                        err.code = 'ENOENT';
+                        throw err;
+                    }
+                    return fs.statSync(target, ...rest);
+                }
+            };
+            expect(releaseGuardedFileLeaseSync({
+                leasePath,
+                token   : 'real-token',
+                fsModule: evictedSyncFs,
+                isStale : isExpired(T0)
+            })).toMatchObject({status: 'not-owner', released: false, guardEvicted: true});
+            expect(fs.pathExistsSync(leasePath)).toBe(true);
+
+            await expect(releaseGuardedFileLease({
+                leasePath,
+                token  : 'real-token',
+                isStale: isExpired(T0)
+            })).resolves.toMatchObject({status: 'released', released: true});
+            expect(await fs.pathExists(leasePath)).toBe(false);
+
+            expect(releaseGuardedFileLeaseSync({
+                leasePath,
+                token  : 'real-token',
+                isStale: isExpired(T0)
+            })).toMatchObject({status: 'missing', released: false});
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('heavyMaintenanceLeasePrimitives delegates exclusively through fileLease without direct lifecycleGuard or atomicFileWrite imports', async () => {
+        const source = await fs.readFile(
+            path.resolve(process.cwd(), 'ai/daemons/orchestrator/services/heavyMaintenanceLeasePrimitives.mjs'),
+            'utf8'
+        );
+
+        expect(source).toContain("from '../../shared/fileLease.mjs'");
+        expect(source).not.toMatch(/lifecycleGuard\.mjs/);
+        expect(source).not.toMatch(/atomicFileWrite\.mjs/);
     });
 });

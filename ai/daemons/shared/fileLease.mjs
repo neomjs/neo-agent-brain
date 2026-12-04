@@ -39,15 +39,23 @@
  * (acquire-at-boot, pulse-on-cadence, release-on-shutdown) belongs to the consuming daemon.
  */
 
-import crypto from 'crypto';
-import fs     from 'fs-extra';
-import os     from 'node:os';
-import path   from 'path';
+import crypto                                 from 'crypto';
+import fs                                     from 'fs-extra';
+import os                                     from 'node:os';
+import path                                   from 'path';
+import {writeFileAtomic, writeFileAtomicSync} from '../../services/shared/atomicFileWrite.mjs';
 import {
+    enterLifecycleGuard,
     enterLifecycleGuardSync,
+    exitLifecycleGuard,
     exitLifecycleGuardSync,
+    LIFECYCLE_GUARD_SUFFIX,
+    lifecycleGuardPath,
+    verifyLifecycleGuardOwnership,
     verifyLifecycleGuardOwnershipSync
 } from './lifecycleGuard.mjs';
+
+export {LIFECYCLE_GUARD_SUFFIX};
 
 /**
  * @summary Captures this Node process start once so a reused PID cannot make a lease or lock
@@ -61,11 +69,10 @@ export const CURRENT_PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
  * @param {Date|Number|String} value
  * @returns {Number}
  */
-function toEpochMs(value) {
+export function toEpochMs(value) {
     if (value instanceof Date) return value.getTime();
     if (typeof value === 'number') return value;
-    if (typeof value === 'string') return Date.parse(value);
-    return NaN;
+    return typeof value === 'string' ? Date.parse(value) : NaN;
 }
 
 /**
@@ -523,4 +530,359 @@ export function holdFileLease({directory, filename, owner, fileSystem = fs, acqu
         release();
         throw error;
     }
+}
+
+function classifyGuardedLeaseReadError(err) {
+    if (err.code === 'ENOENT') {
+        return {status: 'missing', active: false, stale: false, lease: null};
+    }
+
+    return {status: 'unreadable', active: false, stale: true, lease: null, error: err.message};
+}
+
+function classifyGuardedLeaseRaw(raw, {isStale}) {
+    try {
+        const lease = JSON.parse(raw);
+        const stale = Boolean(isStale(lease));
+
+        return {
+            status: stale ? 'stale' : 'active',
+            active: !stale,
+            stale,
+            lease
+        };
+    } catch (err) {
+        return {status: 'malformed', active: false, stale: true, lease: null, error: err.message};
+    }
+}
+
+function formatGuardedAcquireOutcome(previousStatus, lease) {
+    if (previousStatus === 'missing') {
+        return {status: 'acquired', acquired: true, lease};
+    }
+
+    return {
+        status  : previousStatus === 'malformed' ? 'acquired-after-malformed' : 'acquired-after-stale',
+        acquired: true,
+        previousStatus,
+        lease
+    };
+}
+
+function checkGuardedLeaseOwnership(current, token, tokenField, flagName) {
+    if (current.status === 'missing') {
+        return {status: 'missing', [flagName]: false};
+    }
+
+    if (!current.lease || current.lease[tokenField] !== token) {
+        return {status: 'not-owner', [flagName]: false, lease: current.lease};
+    }
+
+    return null;
+}
+
+async function writeExclusiveGuardedLease(leasePath, payload, fsModule) {
+    await fsModule.ensureDir(path.dirname(leasePath));
+    await fsModule.writeFile(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+}
+
+function writeExclusiveGuardedLeaseSync(leasePath, payload, fsModule) {
+    fsModule.ensureDirSync(path.dirname(leasePath));
+    fsModule.writeFileSync(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+}
+
+/**
+ * @summary Reads and classifies a guarded JSON lease file using a read-only `readFile` call.
+ * @param {Object} options
+ * @param {String} options.leasePath Canonical lease file path.
+ * @param {Object} [options.fsModule=fs] File-system implementation seam.
+ * @param {Function} options.isStale Predicate `(lease) => boolean` classifying whether a parsed lease is stale.
+ * @returns {Promise<Object>}
+ */
+export async function inspectGuardedFileLease({leasePath, fsModule = fs, isStale}) {
+    try {
+        return classifyGuardedLeaseRaw(await fsModule.readFile(leasePath, 'utf8'), {isStale});
+    } catch (err) {
+        return classifyGuardedLeaseReadError(err);
+    }
+}
+
+/**
+ * @summary Synchronous mirror of {@link inspectGuardedFileLease} using `readFileSync` only.
+ * @param {Object} options See {@link inspectGuardedFileLease}.
+ * @returns {Object}
+ */
+export function inspectGuardedFileLeaseSync({leasePath, fsModule = fs, isStale}) {
+    try {
+        return classifyGuardedLeaseRaw(fsModule.readFileSync(leasePath, 'utf8'), {isStale});
+    } catch (err) {
+        return classifyGuardedLeaseReadError(err);
+    }
+}
+
+/**
+ * @summary Atomically acquires a JSON file lease (`wx`) with lifecycle-guarded stale/malformed recovery.
+ * @param {Object} options
+ * @param {String} options.leasePath Canonical lease file path.
+ * @param {Object} options.lease Lease payload to serialize and persist.
+ * @param {Object} [options.fsModule=fs] File-system implementation seam.
+ * @param {Number} [options.guardStaleAfterMs] Lifecycle-guard crash-recovery age override.
+ * @param {Function} options.isStale Predicate `(lease) => boolean` classifying whether an existing lease is stale.
+ * @returns {Promise<Object>}
+ */
+export async function acquireGuardedFileLease({leasePath, lease, fsModule = fs, guardStaleAfterMs, isStale}) {
+    const payload = JSON.stringify(lease, null, 2);
+
+    try {
+        await writeExclusiveGuardedLease(leasePath, payload, fsModule);
+        return {status: 'acquired', acquired: true, lease};
+    } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+    }
+
+    const current = await inspectGuardedFileLease({leasePath, fsModule, isStale});
+    if (current.active) {
+        return {status: 'held', acquired: false, lease: current.lease};
+    }
+
+    const guardEntry = await enterLifecycleGuard({leasePath, fsModule, guardStaleAfterMs});
+    if (!guardEntry) {
+        const raced = await inspectGuardedFileLease({leasePath, fsModule, isStale});
+        return {status: 'held', acquired: false, guardContended: true, lease: raced.lease};
+    }
+
+    try {
+        const reinspect = await inspectGuardedFileLease({leasePath, fsModule, isStale});
+        if (reinspect.active) {
+            return {status: 'held', acquired: false, lease: reinspect.lease};
+        }
+
+        if (reinspect.status !== 'missing') {
+            if (!await verifyLifecycleGuardOwnership({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
+                const raced = await inspectGuardedFileLease({leasePath, fsModule, isStale});
+                return {status: 'held', acquired: false, guardEvicted: true, lease: raced.lease};
+            }
+
+            try {
+                await fsModule.unlink(leasePath);
+            } catch (err) {
+                if (err.code !== 'ENOENT') throw err;
+            }
+        }
+
+        try {
+            await writeExclusiveGuardedLease(leasePath, payload, fsModule);
+        } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            const raced = await inspectGuardedFileLease({leasePath, fsModule, isStale});
+            return {status: 'held', acquired: false, lease: raced.lease};
+        }
+
+        return formatGuardedAcquireOutcome(reinspect.status, lease);
+    } finally {
+        await exitLifecycleGuard({ownerFilePath: guardEntry.ownerFilePath, fsModule});
+    }
+}
+
+/**
+ * @summary Synchronous mirror of {@link acquireGuardedFileLease}.
+ * @param {Object} options See {@link acquireGuardedFileLease}.
+ * @returns {Object}
+ */
+export function acquireGuardedFileLeaseSync({leasePath, lease, fsModule = fs, guardStaleAfterMs, isStale}) {
+    const payload = JSON.stringify(lease, null, 2);
+
+    try {
+        writeExclusiveGuardedLeaseSync(leasePath, payload, fsModule);
+        return {status: 'acquired', acquired: true, lease};
+    } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+    }
+
+    const current = inspectGuardedFileLeaseSync({leasePath, fsModule, isStale});
+    if (current.active) {
+        return {status: 'held', acquired: false, lease: current.lease};
+    }
+
+    const guardEntry = enterLifecycleGuardSync({leasePath, fsModule, guardStaleAfterMs});
+    if (!guardEntry) {
+        const raced = inspectGuardedFileLeaseSync({leasePath, fsModule, isStale});
+        return {status: 'held', acquired: false, guardContended: true, lease: raced.lease};
+    }
+
+    try {
+        const reinspect = inspectGuardedFileLeaseSync({leasePath, fsModule, isStale});
+        if (reinspect.active) {
+            return {status: 'held', acquired: false, lease: reinspect.lease};
+        }
+
+        if (reinspect.status !== 'missing') {
+            if (!verifyLifecycleGuardOwnershipSync({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
+                const raced = inspectGuardedFileLeaseSync({leasePath, fsModule, isStale});
+                return {status: 'held', acquired: false, guardEvicted: true, lease: raced.lease};
+            }
+
+            try {
+                fsModule.unlinkSync(leasePath);
+            } catch (err) {
+                if (err.code !== 'ENOENT') throw err;
+            }
+        }
+
+        try {
+            writeExclusiveGuardedLeaseSync(leasePath, payload, fsModule);
+        } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            const raced = inspectGuardedFileLeaseSync({leasePath, fsModule, isStale});
+            return {status: 'held', acquired: false, lease: raced.lease};
+        }
+
+        return formatGuardedAcquireOutcome(reinspect.status, lease);
+    } finally {
+        exitLifecycleGuardSync({ownerFilePath: guardEntry.ownerFilePath, fsModule});
+    }
+}
+
+async function runGuardedTokenMutation({
+    leasePath,
+    token,
+    tokenField = 'token',
+    flagName,
+    fsModule   = fs,
+    guardStaleAfterMs,
+    isStale,
+    guardErrorPrefix
+}, onOwned) {
+    const guardEntry = await enterLifecycleGuard({leasePath, fsModule, guardStaleAfterMs});
+    if (!guardEntry) {
+        throw new Error(`${guardErrorPrefix} could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
+    }
+
+    try {
+        const current = await inspectGuardedFileLease({leasePath, fsModule, isStale});
+        const denied  = checkGuardedLeaseOwnership(current, token, tokenField, flagName);
+        if (denied) return denied;
+
+        if (!await verifyLifecycleGuardOwnership({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
+            return {status: 'not-owner', [flagName]: false, guardEvicted: true, lease: current.lease};
+        }
+
+        return await onOwned(current, fsModule);
+    } finally {
+        await exitLifecycleGuard({ownerFilePath: guardEntry.ownerFilePath, fsModule});
+    }
+}
+
+function runGuardedTokenMutationSync({
+    leasePath,
+    token,
+    tokenField = 'token',
+    flagName,
+    fsModule   = fs,
+    guardStaleAfterMs,
+    isStale,
+    guardErrorPrefix
+}, onOwned) {
+    const guardEntry = enterLifecycleGuardSync({leasePath, fsModule, guardStaleAfterMs});
+    if (!guardEntry) {
+        throw new Error(`${guardErrorPrefix} could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
+    }
+
+    try {
+        const current = inspectGuardedFileLeaseSync({leasePath, fsModule, isStale});
+        const denied  = checkGuardedLeaseOwnership(current, token, tokenField, flagName);
+        if (denied) return denied;
+
+        if (!verifyLifecycleGuardOwnershipSync({ownerFilePath: guardEntry.ownerFilePath, fsModule})) {
+            return {status: 'not-owner', [flagName]: false, guardEvicted: true, lease: current.lease};
+        }
+
+        return onOwned(current, fsModule);
+    } finally {
+        exitLifecycleGuardSync({ownerFilePath: guardEntry.ownerFilePath, fsModule});
+    }
+}
+
+/**
+ * @summary Releases a guarded file lease inside the lifecycle guard when the caller token matches.
+ * @param {Object} options
+ * @param {String} options.leasePath Canonical lease file path.
+ * @param {String} options.token Expected owner release token.
+ * @param {String} [options.tokenField='token'] Property name holding the token in the lease payload.
+ * @param {Object} [options.fsModule=fs] File-system implementation seam.
+ * @param {Number} [options.guardStaleAfterMs] Lifecycle-guard crash-recovery age override.
+ * @param {Function} options.isStale Predicate `(lease) => boolean` passed to lease inspection.
+ * @param {String} [options.guardErrorPrefix='File lease release'] Prefix for guard-contention errors.
+ * @returns {Promise<Object>}
+ */
+export async function releaseGuardedFileLease(options) {
+    return runGuardedTokenMutation(
+        {guardErrorPrefix: 'File lease release', ...options, flagName: 'released'},
+        async (current, fsModule) => {
+            await fsModule.remove(options.leasePath);
+            return {status: 'released', released: true, lease: current.lease};
+        }
+    );
+}
+
+/**
+ * @summary Synchronous mirror of {@link releaseGuardedFileLease}.
+ * @param {Object} options See {@link releaseGuardedFileLease}.
+ * @returns {Object}
+ */
+export function releaseGuardedFileLeaseSync(options) {
+    return runGuardedTokenMutationSync(
+        {guardErrorPrefix: 'File lease release', ...options, flagName: 'released'},
+        (current, fsModule) => {
+            fsModule.removeSync(options.leasePath);
+            return {status: 'released', released: true, lease: current.lease};
+        }
+    );
+}
+
+/**
+ * @summary Renews a guarded file lease atomically inside the lifecycle guard when the caller token matches.
+ * @param {Object} options
+ * @param {String} options.leasePath Canonical lease file path.
+ * @param {String} options.token Expected owner release token.
+ * @param {String} [options.tokenField='token'] Property name holding the token in the lease payload.
+ * @param {Function} options.buildRenewedLease Factory `(currentLease) => renewedLease`.
+ * @param {Object} [options.fsModule=fs] File-system implementation seam.
+ * @param {Boolean} [options.fsync=true] Whether atomic rewrite flushes file + directory entries to disk.
+ * @param {Number} [options.guardStaleAfterMs] Lifecycle-guard crash-recovery age override.
+ * @param {Function} options.isStale Predicate `(lease) => boolean` passed to lease inspection.
+ * @param {String} [options.guardErrorPrefix='File lease renewal'] Prefix for guard-contention errors.
+ * @returns {Promise<Object>}
+ */
+export async function renewGuardedFileLease(options) {
+    return runGuardedTokenMutation(
+        {guardErrorPrefix: 'File lease renewal', ...options, flagName: 'renewed'},
+        async (current, fsModule) => {
+            const renewed = options.buildRenewedLease(current.lease);
+            await writeFileAtomic(options.leasePath, JSON.stringify(renewed, null, 2), {
+                fsModule,
+                fsync: options.fsync ?? true
+            });
+            return {status: 'renewed', renewed: true, lease: renewed};
+        }
+    );
+}
+
+/**
+ * @summary Synchronous mirror of {@link renewGuardedFileLease}.
+ * @param {Object} options See {@link renewGuardedFileLease}.
+ * @returns {Object}
+ */
+export function renewGuardedFileLeaseSync(options) {
+    return runGuardedTokenMutationSync(
+        {guardErrorPrefix: 'File lease renewal', ...options, flagName: 'renewed'},
+        (current, fsModule) => {
+            const renewed = options.buildRenewedLease(current.lease);
+            writeFileAtomicSync(options.leasePath, JSON.stringify(renewed, null, 2), {
+                fsModule,
+                fsync: options.fsync ?? true
+            });
+            return {status: 'renewed', renewed: true, lease: renewed};
+        }
+    );
 }
