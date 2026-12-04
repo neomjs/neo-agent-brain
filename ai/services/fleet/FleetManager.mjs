@@ -121,10 +121,7 @@ function buildCredentialReplacementReceipt({
 
     return {
         scope             : normalizedScope,
-        persistedAuthority: {
-            forge,
-            plane: planeState
-        },
+        persistedAuthority: {forge, plane: planeState},
         boundPlane: boundPlane ? {endpoint: boundPlane.endpoint, id: boundPlane.id, dataRoot: boundPlane.dataRoot} : null,
         coherent,
         incomplete,
@@ -319,6 +316,13 @@ class FleetManager extends Base {
      * @member {String|null} planeBase=null
      */
     planeBase = null
+    /**
+     * Optional own-mode seat-token provisioner injected by `devFleetServer.mjs` when
+     * `fleet.localPlaneBase` is configured, forwarding to `startAgentProvisioned` when no plane
+     * credential is bound yet. Plain field, like {@link planeBase}.
+     * @member {Function|null} provisionPlaneCredential=null
+     */
+    provisionPlaneCredential = null
     /**
      * Lifecycle collaborator. Defaults (via {@link getLifecycleService}) to the `FleetLifecycleService`
      * singleton; inject a stub for tests. A plain field — the sibling-precedent shape for an injectable
@@ -669,10 +673,11 @@ class FleetManager extends Base {
                 let status;
                 try {
                     status = activateNativeWake ? lifecycle.status(agentId) : await this.getProvisionAndStartFn()({
-                        lifecycleService    : lifecycle,
-                        managedRoot         : this.getManagedRoot(),
-                        planeBase           : this.planeBase,
-                        readParticipation   : () => this.seatParticipation(agentId),
+                        lifecycleService        : lifecycle,
+                        managedRoot             : this.getManagedRoot(),
+                        planeBase               : this.planeBase,
+                        provisionPlaneCredential: this.provisionPlaneCredential,
+                        readParticipation       : () => this.seatParticipation(agentId),
                         dependencySkipSignal: lifecycle.dependencySkipSignal(agentId, startSignal),
                         admissionMark,
                         prepareNativeWake,
