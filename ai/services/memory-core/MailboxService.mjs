@@ -808,6 +808,7 @@ function hasGraphNode(db, id) {
  * @param {Object} [options]
  * @param {Function} [options.readFamilySource] Qualified MC family observation reader.
  * @param {Number} [options.observedAt=Date.now()] Evaluation timestamp.
+ * @param {Function} [options.onFormerAlias] Optional callback receiving the resolved former-login alias.
  * @returns {String} A canonical target guaranteed to resolve to an existing graph node
  *   OR the `'AGENT:*'` broadcast sentinel OR a `role:` / `human:` prefixed target.
  * @throws {Error} When the target neither matches a registered AgentIdentity node nor
@@ -820,7 +821,8 @@ function validateMailboxTarget(
     db = GraphService.requireDb('MailboxService.validateMailboxTarget'),
     {
         readFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot(),
-        observedAt       = Date.now()
+        observedAt       = Date.now(),
+        onFormerAlias    = null
     } = {}
 ) {
     if (!normalizedTo || typeof normalizedTo !== 'string') {
@@ -837,24 +839,15 @@ function validateMailboxTarget(
 
     if (active && hasGraphNode(db, normalizedTo)) return normalizedTo;
 
-    const formerAlias = active ? null : (resolveGraphFormerLoginAlias(db.storage?.db, originalTo) ?? resolveGraphFormerLoginAlias(db.storage?.db, normalizedTo));
-    if (formerAlias) {
-        let canonicalExists = db?.nodes?.has(formerAlias.id);
-        if (!canonicalExists && db?.getAdjacentNodes) {
-            db.getAdjacentNodes(formerAlias.id, 'both');
-            canonicalExists = db.nodes.has(formerAlias.id);
-        }
-        if (canonicalExists) return formerAlias.id;
+    const formerAlias = active ? null : resolveGraphFormerLoginAlias(db.storage?.db, [originalTo, normalizedTo]);
+    if (formerAlias && hasGraphNode(db, formerAlias.id)) {
+        onFormerAlias?.(formerAlias);
+        return formerAlias.id;
     }
 
     // Warm cache once before declaring "not found" so we don't reject legitimate targets
     // that exist in WAL but have not reached this connection's in-memory cache yet.
-    let exists = db?.nodes?.has(normalizedTo);
-    if (!exists && db?.getAdjacentNodes) {
-        db.getAdjacentNodes(normalizedTo, 'both');
-        exists = db.nodes.has(normalizedTo);
-    }
-    if (exists) return normalizedTo;
+    if (hasGraphNode(db, normalizedTo)) return normalizedTo;
 
     // Attempt alias resolution: AGENT:<family>/<model> → AgentIdentity whose current admitted
     // family matches `<family>` from one coherent qualified observation + protected SubjectBinding.
@@ -3680,10 +3673,12 @@ class MailboxService extends Base {
         // Reject or resolve invalid `to:` values BEFORE handing them to `GraphService.linkNodes`.
         // Alias-format mistakes must fail loudly instead of producing orphan messages invisible
         // to their intended recipient.
+        let resolvedRecipientAlias = null;
         try {
             to = validateMailboxTarget(to, preNormalizeTo, db, {
                 readFamilySource: () => this._readFamilySource(),
-                observedAt      : nowMs
+                observedAt      : nowMs,
+                onFormerAlias   : alias => {resolvedRecipientAlias = alias;}
             });
         } catch (err) {
             if (isRequestPublish) {
@@ -3691,11 +3686,6 @@ class MailboxService extends Base {
             }
             throw err;
         }
-        const
-            recipientAlias         = to.startsWith('@') && !isSubjectSelectionActive(db.storage?.db)
-                ? (resolveGraphFormerLoginAlias(db.storage?.db, preNormalizeTo) ?? resolveGraphFormerLoginAlias(db.storage?.db, postNormalizeTo))
-                : null,
-            resolvedRecipientAlias = recipientAlias && to === recipientAlias.id ? recipientAlias : null;
 
         const messageId = plannedMessageId ?? `MESSAGE:${crypto.randomUUID()}`;
         const timestamp = new Date(nowMs).toISOString();
@@ -4725,10 +4715,11 @@ class MailboxService extends Base {
             // a former login names its renamed identity only until the cutover activates selection by subject
             aliasDb                 = GraphService.db?.storage?.db,
             formerLogins            = Boolean(to || fromIdentity) && !isSubjectSelectionActive(aliasDb),
-            toAlias                 = to && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawTarget) : null,
+            identityNodes           = formerLogins && typeof aliasDb?.prepare === 'function' ? readAgentIdentityNodes(aliasDb) : [],
+            toAlias                 = to && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawTarget, {nodes: identityNodes}) : null,
             target                  = toAlias?.id ?? rawTarget,
             rawFromIdentity         = normalizeMailboxIdentityForComparison(fromIdentity),
-            fromIdentityAlias       = fromIdentity && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawFromIdentity) : null,
+            fromIdentityAlias       = fromIdentity && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawFromIdentity, {nodes: identityNodes}) : null,
             normalizedFromIdentity  = fromIdentityAlias?.id ?? rawFromIdentity,
             resolvedIdentityAliases = {
                 ...(toAlias ? {to: toAlias} : {}),

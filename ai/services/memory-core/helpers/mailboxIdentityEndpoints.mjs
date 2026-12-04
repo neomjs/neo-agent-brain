@@ -13,7 +13,7 @@ import {normalizeAgentIdentityNodeId}      from '../../../graph/normalizeAgentId
 
 const
     WAL_ENDPOINT_SKIP_IDS = new Set([SYSTEM_SENDER.id, BROADCAST_SENTINEL.id]),
-    ALLOWED_FACT_PROPS    = ['accountType', 'displayName', 'githubLogin', 'trustTier'];
+    ALLOWED_FACT_PROPS    = ['displayName', 'githubLogin', 'trustTier'];
 
 /**
  * @summary Normalizes one stored `formerLogins` entry to its `@<handle>` comparison form.
@@ -117,70 +117,204 @@ function sanitizeIdentityFactProperties(source, base = {}) {
 }
 
 /**
- * @summary Resolves a former maintainer handle (`@old-handle`, bare, or `AGENT:`-prefixed) against
- * the active plane's `AgentIdentity` graph nodes (`properties.formerLogins`).
- * @param {Object|null|undefined} sqliteDb Graph SQLite connection (`db.storage.db`).
- * @param {*} handle Candidate handle or mailbox target.
- * @returns {Readonly<{id: String, githubLogin: String, displayName: String, formerLogin: String, formerLogins: ReadonlyArray<String>, notice: String}>|null}
+ * @summary Builds the deterministic error thrown when multiple `AgentIdentity` nodes claim the same former login.
+ * @param {String} target Normalized `@<handle>` former login.
+ * @param {String[]} ownerIds Sorted canonical `@<identity>` owner ids.
+ * @returns {Error}
+ * @private
  */
-export function resolveGraphFormerLoginAlias(sqliteDb, handle) {
-    if (!sqliteDb || typeof sqliteDb.prepare !== 'function') return null;
-
-    const target = normalizeAliasLookupTarget(handle);
-    if (!target) return null;
-
-    const match = readAgentIdentityNodes(sqliteDb).find(node =>
-        Array.isArray(node.properties?.formerLogins) &&
-        node.properties.formerLogins.some(raw => normalizeFormerLoginToken(raw) === target)
+function createAmbiguousFormerLoginError(target, ownerIds) {
+    return new Error(
+        `Ambiguous former login '${target}': claimed by multiple AgentIdentity nodes (${ownerIds.join(', ')}). Address the canonical recipient directly.`
     );
-    if (!match) return null;
+}
+
+/**
+ * @summary Indexes every normalized `formerLogins` token across `AgentIdentity` nodes to its claiming canonical owner ids.
+ * @param {Object[]} nodes `AgentIdentity` graph node records.
+ * @returns {Map<String, Set<String>>}
+ * @private
+ */
+function buildFormerLoginOwnerMap(nodes) {
+    const tokenOwners = new Map();
+    if (!Array.isArray(nodes)) return tokenOwners;
+
+    for (const node of nodes) {
+        if ((node?.label && node.label !== 'AgentIdentity') || (node?.type && node.type !== 'AgentIdentity')) {
+            continue;
+        }
+        const ownerId = normalizeAgentIdentityNodeId(node?.id);
+        if (!ownerId) continue;
+
+        const formerLogins = Array.isArray(node?.properties?.formerLogins) ? node.properties.formerLogins : [];
+        for (const raw of formerLogins) {
+            const token = normalizeFormerLoginToken(raw);
+            if (!token) continue;
+            let owners = tokenOwners.get(token);
+            if (!owners) {
+                owners = new Set();
+                tokenOwners.set(token, owners);
+            }
+            owners.add(ownerId);
+        }
+    }
+
+    return tokenOwners;
+}
+
+/**
+ * @summary Filters an identity's `formerLogins` down to entries uniquely claimed by `ownerId` in `nodes`.
+ * @param {Object[]} nodes `AgentIdentity` graph node records.
+ * @param {String} ownerId Canonical `@<identity>` owner id.
+ * @param {Array<*>} [formerLogins=[]] Candidate `formerLogins` array on the owner node.
+ * @returns {String[]}
+ */
+export function filterUniqueFormerLogins(nodes, ownerId, formerLogins = []) {
+    if (!Array.isArray(formerLogins) || formerLogins.length === 0) return [];
 
     const
-        canonicalId  = normalizeAgentIdentityNodeId(match.id),
-        displayName  = match.properties?.displayName || match.properties?.name || match.name || canonicalId,
-        githubLogin  = (match.properties?.githubLogin || canonicalId).replace(/^@+/, ''),
-        formerLogins = Object.freeze([...match.properties.formerLogins]);
+        normalizedOwner = normalizeAgentIdentityNodeId(ownerId),
+        tokenOwners     = buildFormerLoginOwnerMap(nodes);
 
-    return Object.freeze({
-        id         : canonicalId,
-        githubLogin,
-        displayName,
-        formerLogin: target,
-        formerLogins,
-        notice     : `${target} resolved to ${canonicalId} (${displayName})`
+    return formerLogins.filter(raw => {
+        const token  = normalizeFormerLoginToken(raw);
+        const owners = token ? tokenOwners.get(token) : null;
+        return Boolean(owners && owners.size === 1 && owners.has(normalizedOwner));
     });
 }
 
 /**
- * @summary Resolves one direct mailbox identity to its canonical id and `formerLogins` list in a
- * single `AgentIdentity` graph read so storage-variant expansion never issues two queries.
+ * @summary Resolves candidate former-login spelling(s) against an in-memory `AgentIdentity` node array,
+ * distinguishing unanswered (`0` owners), uniquely resolved (`1` owner), and ambiguous (`>= 2` owners).
+ * @param {Object[]} nodes `AgentIdentity` graph node records.
+ * @param {*|Array<*>} candidates Single handle or candidate spellings (e.g. `[preNormalize, postNormalize]`).
+ * @returns {{status: 'unanswered', alias: null, ownerIds: Array<String>} | {status: 'resolved', alias: Object, ownerIds: Array<String>, node: Object} | {status: 'ambiguous', target: String, ownerIds: Array<String>}}
+ */
+export function resolveFormerLoginOwnership(nodes, candidates) {
+    const
+        rawList = Array.isArray(candidates) ? candidates : [candidates],
+        targets = [...new Set(rawList.map(normalizeAliasLookupTarget).filter(Boolean))];
+
+    if (targets.length === 0 || !Array.isArray(nodes) || nodes.length === 0) {
+        return {status: 'unanswered', alias: null, ownerIds: []};
+    }
+
+    for (const target of targets) {
+        const owners = new Map();
+        for (const node of nodes) {
+            if ((node?.label && node.label !== 'AgentIdentity') || (node?.type && node.type !== 'AgentIdentity')) {
+                continue;
+            }
+            const formerLogins = Array.isArray(node?.properties?.formerLogins) ? node.properties.formerLogins : [];
+            if (!formerLogins.some(raw => normalizeFormerLoginToken(raw) === target)) continue;
+
+            const canonicalId = normalizeAgentIdentityNodeId(node?.id);
+            if (canonicalId && !owners.has(canonicalId)) {
+                owners.set(canonicalId, node);
+            }
+        }
+
+        if (owners.size >= 2) {
+            return {
+                status  : 'ambiguous',
+                target,
+                ownerIds: [...owners.keys()].sort()
+            };
+        }
+
+        if (owners.size === 1) {
+            const
+                [[canonicalId, match]] = owners.entries(),
+                displayName            = match.properties?.displayName || match.properties?.name || match.name || canonicalId,
+                githubLogin            = (match.properties?.githubLogin || canonicalId).replace(/^@+/, ''),
+                formerLogins           = Object.freeze(
+                    filterUniqueFormerLogins(nodes, canonicalId, match.properties.formerLogins)
+                );
+
+            return {
+                status  : 'resolved',
+                ownerIds: [canonicalId],
+                node    : match,
+                alias   : Object.freeze({
+                    id         : canonicalId,
+                    githubLogin,
+                    displayName,
+                    formerLogin: target,
+                    formerLogins,
+                    notice     : `${target} resolved to ${canonicalId} (${displayName})`
+                })
+            };
+        }
+    }
+
+    return {status: 'unanswered', alias: null, ownerIds: []};
+}
+
+/**
+ * @summary Resolves a former maintainer handle (`@old-handle`, bare, or `AGENT:`-prefixed) or candidate list
+ * against the active plane's `AgentIdentity` graph nodes (`properties.formerLogins`).
+ * @param {Object|null|undefined} sqliteDb Graph SQLite connection (`db.storage.db`).
+ * @param {*|Array<*>} handleOrCandidates Candidate handle, mailbox target, or candidate spellings array.
+ * @param {Object} [options]
+ * @param {Object[]} [options.nodes] Optional pre-read `AgentIdentity` nodes to share one graph scan across filters.
+ * @returns {Readonly<{id: String, githubLogin: String, displayName: String, formerLogin: String, formerLogins: ReadonlyArray<String>, notice: String}>|null}
+ * @throws {Error} When two or more `AgentIdentity` nodes claim the same former login.
+ */
+export function resolveGraphFormerLoginAlias(sqliteDb, handleOrCandidates, {nodes} = {}) {
+    const identityNodes = nodes ?? (
+        sqliteDb && typeof sqliteDb.prepare === 'function'
+            ? readAgentIdentityNodes(sqliteDb)
+            : null
+    );
+    if (!identityNodes) return null;
+
+    const ownership = resolveFormerLoginOwnership(identityNodes, handleOrCandidates);
+    if (ownership.status === 'ambiguous') {
+        throw createAmbiguousFormerLoginError(ownership.target, ownership.ownerIds);
+    }
+
+    return ownership.status === 'resolved' ? ownership.alias : null;
+}
+
+/**
+ * @summary Resolves one direct mailbox identity to its canonical id and uniquely-owned `formerLogins` list
+ * in a single `AgentIdentity` graph read so storage-variant expansion never issues two queries.
  * @param {Object|null|undefined} sqliteDb Graph SQLite connection (`db.storage.db`).
  * @param {String} normalized Normalized `@<identity>` handle.
+ * @param {Object} [options]
+ * @param {Object[]} [options.nodes] Optional pre-read `AgentIdentity` nodes.
  * @returns {{canonical: String, formerLogins: String[]}}
+ * @throws {Error} When `normalized` is claimed as a former login by two or more `AgentIdentity` nodes.
  */
-export function resolveGraphIdentityStorageParts(sqliteDb, normalized) {
-    if (!sqliteDb || typeof sqliteDb.prepare !== 'function' || typeof normalized !== 'string' || !normalized) {
+export function resolveGraphIdentityStorageParts(sqliteDb, normalized, {nodes} = {}) {
+    if (typeof normalized !== 'string' || !normalized) {
         return {canonical: normalized, formerLogins: []};
     }
 
-    const
-        nodes  = readAgentIdentityNodes(sqliteDb),
-        target = normalizeAliasLookupTarget(normalized);
-
-    let directNode = null;
-    for (const node of nodes) {
-        const formerLogins = Array.isArray(node.properties?.formerLogins) ? node.properties.formerLogins : [];
-        if (target && formerLogins.some(raw => normalizeFormerLoginToken(raw) === target)) {
-            return {canonical: normalizeAgentIdentityNodeId(node.id), formerLogins};
-        }
-        if (!directNode && normalizeAgentIdentityNodeId(node.id) === normalized) {
-            directNode = node;
-        }
+    const identityNodes = nodes ?? (
+        sqliteDb && typeof sqliteDb.prepare === 'function'
+            ? readAgentIdentityNodes(sqliteDb)
+            : null
+    );
+    if (!identityNodes) {
+        return {canonical: normalized, formerLogins: []};
     }
 
+    const ownership = resolveFormerLoginOwnership(identityNodes, normalized);
+    if (ownership.status === 'ambiguous') {
+        throw createAmbiguousFormerLoginError(ownership.target, ownership.ownerIds);
+    }
+    if (ownership.status === 'resolved') {
+        return {
+            canonical   : ownership.ownerIds[0],
+            formerLogins: [...ownership.alias.formerLogins]
+        };
+    }
+
+    const directNode = identityNodes.find(node => normalizeAgentIdentityNodeId(node?.id) === normalized);
     return {
         canonical   : normalized,
-        formerLogins: Array.isArray(directNode?.properties?.formerLogins) ? directNode.properties.formerLogins : []
+        formerLogins: filterUniqueFormerLogins(identityNodes, normalized, directNode?.properties?.formerLogins)
     };
 }
 
@@ -256,10 +390,11 @@ export function getMailboxEndpointRestoreSpec(id, endpointFacts = null) {
                 type: 'AgentIdentity',
                 name: (typeof fact.name === 'string' && fact.name) ? fact.name : (id.slice(1) || id),
                 ...(typeof fact.description === 'string' && fact.description ? {description: fact.description} : {}),
-                properties : sanitizeIdentityFactProperties(fact.properties, {
+                properties: {
+                    ...sanitizeIdentityFactProperties(fact.properties),
                     accountType           : 'wal-restored',
                     restoredFromMessageWal: true
-                })
+                }
             };
         }
 

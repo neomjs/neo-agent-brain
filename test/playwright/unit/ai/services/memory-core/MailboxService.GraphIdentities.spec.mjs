@@ -23,6 +23,16 @@ import {
     SUBJECT_BINDING_ACTIVATION_TABLE,
     activateSubjectBinding
 } from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
+import {
+    agentIdentitiesOf,
+    isMemberIdentityNode
+} from '../../../../../../ai/graph/agentIdentityParticipation.mjs';
+import {
+    captureWalEndpointFacts,
+    getMailboxEndpointRestoreSpec,
+    resolveGraphFormerLoginAlias,
+    resolveGraphIdentityStorageParts
+} from '../../../../../../ai/services/memory-core/helpers/mailboxIdentityEndpoints.mjs';
 
 test.describe.configure({mode: 'serial'});
 
@@ -259,7 +269,7 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
         expect(restoredOrion.label).toBe('AgentIdentity');
         expect(restoredOrion.properties).toMatchObject({
             name                  : 'Orion',
-            accountType           : 'agent',
+            accountType           : 'wal-restored',
             displayName           : 'Orion',
             githubLogin           : '@orion',
             trustTier             : 'peer-trusted',
@@ -267,17 +277,21 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
             restoredFromMessageWal: true
         });
         expect(restoredOrion.properties.restoredFromMessageWalOnly).toBeUndefined();
+        expect(isMemberIdentityNode(restoredOrion)).toBe(false);
+        expect(agentIdentitiesOf([restoredOrion])).toEqual([]);
 
         expect(restoredLyra).toBeTruthy();
         expect(restoredLyra.label).toBe('AgentIdentity');
         expect(restoredLyra.properties).toMatchObject({
             name                  : 'Lyra',
-            accountType           : 'agent',
+            accountType           : 'wal-restored',
             displayName           : 'Lyra',
             githubLogin           : '@lyra',
             trustTier             : 'peer-trusted',
             restoredFromMessageWal: true
         });
+        expect(isMemberIdentityNode(restoredLyra)).toBe(false);
+        expect(agentIdentitiesOf([restoredLyra])).toEqual([]);
 
         // Message and routing edges are served again
         const orionInbox = await RequestContextService.run({agentIdentityNodeId: '@orion'}, () =>
@@ -302,12 +316,15 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
 
         const endpointRepair = await MailboxService.repairMessageGraphIntegrity({ids: [sendRes.messageId]});
         expect(endpointRepair).toMatchObject({repaired: 1, failed: 0});
-        expect(readStoredNode('@orion')?.properties).toMatchObject({
-            accountType           : 'agent',
+        const repairedOrion = readStoredNode('@orion');
+        expect(repairedOrion?.properties).toMatchObject({
+            accountType           : 'wal-restored',
             displayName           : 'Orion',
             formerLogins          : ['@old-orion'],
             restoredFromMessageWal: true
         });
+        expect(isMemberIdentityNode(repairedOrion)).toBe(false);
+        expect(agentIdentitiesOf([repairedOrion])).toEqual([]);
     });
 
     test('AC-3: legacy WAL without endpointFacts restores @system as System, generic seats as wal-restored, and filters untrusted fact keys', async () => {
@@ -403,10 +420,309 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
         const filteredNode = readStoredNode('@filtered-seat');
         expect(filteredNode?.properties).toMatchObject({
             name                  : 'Filtered Seat',
-            accountType           : 'agent',
+            accountType           : 'wal-restored',
             displayName           : 'Filtered Seat',
             restoredFromMessageWal: true
         });
         expect(filteredNode?.properties?.untrusted).toBeUndefined();
+        expect(isMemberIdentityNode(filteredNode)).toBe(false);
+        expect(agentIdentitiesOf([filteredNode])).toEqual([]);
+    });
+
+    test('RA-1: WAL replay keeps benched foreign agents non-member wal-restored and preserves existing authoritative identities', async () => {
+        await seedPlaneIdentities();
+
+        GraphService.upsertNode({
+            id        : '@benched-peer',
+            type      : 'AgentIdentity',
+            name      : 'Benched Peer',
+            properties: {
+                accountType        : 'agent',
+                participationStatus: 'benched',
+                statusReason       : 'out-of-office',
+                displayName        : 'Benched Peer',
+                githubLogin        : '@benched-peer',
+                trustTier          : 'peer-trusted'
+            }
+        });
+        await RequestContextService.run({agentIdentityNodeId: '@benched-peer'}, () =>
+            PermissionService.grantPermission({to: '@lyra', scope: 'CAN_REPLY_TO'})
+        );
+        await RequestContextService.run({agentIdentityNodeId: '@lyra'}, () =>
+            PermissionService.grantPermission({to: '@benched-peer', scope: 'CAN_REPLY_TO'})
+        );
+
+        const captured = captureWalEndpointFacts(GraphService.db, ['@benched-peer']);
+        expect(captured?.['@benched-peer']?.properties).toEqual({
+            displayName: 'Benched Peer',
+            githubLogin: '@benched-peer',
+            trustTier  : 'peer-trusted'
+        });
+        expect(captured?.['@benched-peer']?.properties?.accountType).toBeUndefined();
+        expect(captured?.['@benched-peer']?.properties?.participationStatus).toBeUndefined();
+
+        const sendRes = await RequestContextService.run({agentIdentityNodeId: '@lyra'}, () =>
+            MailboxService.addMessage({
+                to     : '@benched-peer',
+                subject: 'Benched peer message',
+                body   : 'Replay must not promote benched peer to active member'
+            })
+        );
+
+        // Wipe graph and replay from WAL
+        const sqlite = GraphService.db.storage.db;
+        sqlite.exec('DELETE FROM Edges');
+        sqlite.exec('DELETE FROM Nodes');
+        clearGraphCacheWithoutStorageMutation();
+
+        const repair = await MailboxService.repairMessageGraphIntegrity({box: 'all'});
+        expect(repair).toMatchObject({repaired: 1, failed: 0});
+
+        const restoredBenched = readStoredNode('@benched-peer');
+        expect(restoredBenched?.properties).toMatchObject({
+            accountType           : 'wal-restored',
+            displayName           : 'Benched Peer',
+            githubLogin           : '@benched-peer',
+            trustTier             : 'peer-trusted',
+            restoredFromMessageWal: true
+        });
+        expect(restoredBenched?.properties?.participationStatus).toBeUndefined();
+        expect(restoredBenched?.properties?.statusReason).toBeUndefined();
+        expect(isMemberIdentityNode(restoredBenched)).toBe(false);
+        expect(agentIdentitiesOf([restoredBenched])).toEqual([]);
+
+        // Message remains addressable via listMessages and getMessage
+        const inbox = await RequestContextService.run({agentIdentityNodeId: '@benched-peer'}, () =>
+            MailboxService.listMessages({box: 'inbox', status: 'all'})
+        );
+        expect(inbox.messages.map(m => m.messageId)).toEqual([sendRes.messageId]);
+        const loaded = await RequestContextService.run({agentIdentityNodeId: '@benched-peer'}, () =>
+            MailboxService.getMessage({messageId: sendRes.messageId})
+        );
+        expect(loaded.subject).toBe('Benched peer message');
+
+        // Direct legacy WAL fact with accountType:'agent' and participationStatus:'active' restores strictly as wal-restored
+        const legacySpec = getMailboxEndpointRestoreSpec('@legacy-benched', {
+            '@legacy-benched': {
+                type      : 'AgentIdentity',
+                name      : 'Legacy Benched',
+                properties: {
+                    accountType        : 'agent',
+                    participationStatus: 'active',
+                    displayName        : 'Legacy Benched'
+                }
+            }
+        });
+        expect(legacySpec?.properties).toEqual({
+            displayName           : 'Legacy Benched',
+            accountType           : 'wal-restored',
+            restoredFromMessageWal: true
+        });
+        expect(isMemberIdentityNode(legacySpec)).toBe(false);
+        expect(agentIdentitiesOf([legacySpec])).toEqual([]);
+
+        // Existing authoritative AgentIdentity node survives WAL replay untouched
+        GraphService.upsertNode({
+            id        : '@live-benched',
+            type      : 'AgentIdentity',
+            name      : 'Live Authoritative Name',
+            properties: {
+                accountType        : 'agent',
+                participationStatus: 'benched',
+                statusReason       : 'vacation',
+                displayName        : 'Live Authoritative Name',
+                githubLogin        : '@live-benched',
+                trustTier          : 'peer-trusted'
+            }
+        });
+
+        const sentAt = new Date().toISOString();
+        await MailboxService._projectMessageWalRecord({
+            id                    : 'MESSAGE:stale-facts-preserve-live',
+            timestamp             : Date.parse(sentAt),
+            sentAt,
+            graphProjectionVersion: 1,
+            message               : {
+                id        : 'MESSAGE:stale-facts-preserve-live',
+                type      : 'MESSAGE',
+                name      : 'Preserve live authoritative node',
+                properties: {
+                    subject     : 'Preserve live authoritative node',
+                    bodyText    : 'Authoritative node properties must win over stale WAL facts',
+                    sentAt,
+                    readAt      : null,
+                    from        : '@system',
+                    to          : '@live-benched',
+                    userId      : 'system',
+                    sharedEntity: true
+                }
+            },
+            routing: {
+                sentBy             : '@system',
+                to                 : '@live-benched',
+                senderUserId       : 'system',
+                broadcastRecipients: [],
+                endpointFacts      : {
+                    '@live-benched': {
+                        type      : 'AgentIdentity',
+                        name      : 'Stale WAL Name',
+                        properties: {
+                            accountType        : 'agent',
+                            participationStatus: 'active',
+                            displayName        : 'Stale WAL Name'
+                        }
+                    }
+                }
+            }
+        }, {pumpWake: false, appendMarker: false});
+
+        const liveNode = readStoredNode('@live-benched');
+        expect(liveNode?.properties).toMatchObject({
+            accountType        : 'agent',
+            participationStatus: 'benched',
+            statusReason       : 'vacation',
+            displayName        : 'Live Authoritative Name'
+        });
+        expect(liveNode?.properties?.restoredFromMessageWal).toBeUndefined();
+    });
+
+    test('RA-2: resolves former-login ownership once, refuses ambiguous claims, and filters shared formerLogins from storage variants', async () => {
+        const sqlite = GraphService.db.storage.db;
+
+        GraphService.upsertNode({
+            id        : '@sender',
+            type      : 'AgentIdentity',
+            name      : 'Sender',
+            properties: {accountType: 'agent', displayName: 'Sender', githubLogin: '@sender'}
+        });
+        GraphService.upsertNode({
+            id        : '@acme-alpha',
+            type      : 'AgentIdentity',
+            name      : 'Acme Alpha',
+            properties: {
+                accountType : 'agent',
+                displayName : 'Acme Alpha',
+                githubLogin : '@acme-alpha',
+                formerLogins: ['@acme-shared', '@acme-alpha-only']
+            }
+        });
+        GraphService.upsertNode({
+            id        : '@acme-beta',
+            type      : 'AgentIdentity',
+            name      : 'Acme Beta',
+            properties: {
+                accountType : 'agent',
+                displayName : 'Acme Beta',
+                githubLogin : '@acme-beta',
+                formerLogins: ['@acme-shared']
+            }
+        });
+
+        for (const peer of ['@acme-alpha', '@acme-beta']) {
+            await RequestContextService.run({agentIdentityNodeId: peer}, () =>
+                PermissionService.grantPermission({to: '@sender', scope: 'CAN_REPLY_TO'})
+            );
+            await RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+                PermissionService.grantPermission({to: peer, scope: 'CAN_REPLY_TO'})
+            );
+        }
+
+        // 1. Direct helper checks
+        expect(() => resolveGraphFormerLoginAlias(sqlite, '@acme-shared'))
+            .toThrow(/Ambiguous former login '@acme-shared': claimed by multiple AgentIdentity nodes \(@acme-alpha, @acme-beta\)/);
+        expect(resolveGraphFormerLoginAlias(sqlite, '@unanswered-handle')).toBeNull();
+        expect(resolveGraphFormerLoginAlias(sqlite, '@acme-alpha-only')).toEqual({
+            id          : '@acme-alpha',
+            githubLogin : 'acme-alpha',
+            displayName : 'Acme Alpha',
+            formerLogin : '@acme-alpha-only',
+            formerLogins: ['@acme-alpha-only'],
+            notice      : '@acme-alpha-only resolved to @acme-alpha (Acme Alpha)'
+        });
+
+        // 2. Storage-parts checks: ambiguous alias throws; canonical owner excludes ambiguous login and keeps unique one
+        expect(() => resolveGraphIdentityStorageParts(sqlite, '@acme-shared'))
+            .toThrow(/Ambiguous former login '@acme-shared': claimed by multiple AgentIdentity nodes \(@acme-alpha, @acme-beta\)/);
+        expect(resolveGraphIdentityStorageParts(sqlite, '@acme-alpha')).toEqual({
+            canonical   : '@acme-alpha',
+            formerLogins: ['@acme-alpha-only']
+        });
+
+        // 3. addMessage refuses ambiguous former login with no message persisted
+        await expect(RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+            MailboxService.addMessage({
+                to     : '@acme-shared',
+                subject: 'Ambiguous send',
+                body   : 'Must fail before storage'
+            })
+        )).rejects.toThrow(/Ambiguous former login '@acme-shared': claimed by multiple AgentIdentity nodes \(@acme-alpha, @acme-beta\)/);
+
+        const messageCount = sqlite.prepare(`SELECT COUNT(*) AS count FROM Nodes WHERE json_extract(data, '$.label') = 'MESSAGE'`).get().count;
+        expect(messageCount).toBe(0);
+
+        // 4. listMessages refuses ambiguous former login in both `to` and `fromIdentity`
+        await expect(RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+            MailboxService.listMessages({box: 'inbox', to: '@acme-shared', status: 'all'})
+        )).rejects.toThrow(/Ambiguous former login '@acme-shared': claimed by multiple AgentIdentity nodes \(@acme-alpha, @acme-beta\)/);
+
+        await expect(RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+            MailboxService.listMessages({box: 'inbox', fromIdentity: '@acme-shared', status: 'all'})
+        )).rejects.toThrow(/Ambiguous former login '@acme-shared': claimed by multiple AgentIdentity nodes \(@acme-alpha, @acme-beta\)/);
+
+        // 5. Send-time single AgentIdentity read: addMessage issues only 1 AgentIdentity scan (not 2+)
+        let   agentIdentityReads = 0;
+        const originalPrepare    = sqlite.prepare;
+        sqlite.prepare = function(sql, ...rest) {
+            if (typeof sql === 'string' && sql.includes(`json_extract(data, '$.label') = 'AgentIdentity'`)) {
+                agentIdentityReads++;
+            }
+            return originalPrepare.call(this, sql, ...rest);
+        };
+
+        try {
+            const uniqueSend = await RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+                MailboxService.addMessage({
+                    to     : '@acme-alpha-only',
+                    subject: 'Single-read former login send',
+                    body   : 'Should resolve in one AgentIdentity scan'
+                })
+            );
+            expect(uniqueSend.status).toBe('sent');
+            expect(uniqueSend.resolvedRecipientAlias?.id).toBe('@acme-alpha');
+            expect(agentIdentityReads).toBe(1);
+        } finally {
+            sqlite.prepare = originalPrepare;
+        }
+
+        // 6. Subject-selection cutover active skips former-login resolution so exact node id works cleanly
+        GraphService.upsertNode({
+            id        : '@acme-shared',
+            type      : 'AgentIdentity',
+            name      : 'Reclaimed Acme Shared',
+            properties: {accountType: 'agent', displayName: 'Reclaimed Acme Shared', githubLogin: '@acme-shared'}
+        });
+        await RequestContextService.run({agentIdentityNodeId: '@acme-shared'}, () =>
+            PermissionService.grantPermission({to: '@sender', scope: 'CAN_REPLY_TO'})
+        );
+        await RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+            PermissionService.grantPermission({to: '@acme-shared', scope: 'CAN_REPLY_TO'})
+        );
+
+        sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-ra2', at: 1}))();
+
+        const cutoverSend = await RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
+            MailboxService.addMessage({
+                to     : '@acme-shared',
+                subject: 'Exact canonical post-cutover',
+                body   : 'Delivers to @acme-shared directly'
+            })
+        );
+        expect(cutoverSend.status).toBe('sent');
+        expect(cutoverSend.resolvedRecipientAlias).toBeUndefined();
+
+        const sharedInbox = await RequestContextService.run({agentIdentityNodeId: '@acme-shared'}, () =>
+            MailboxService.listMessages({box: 'inbox', status: 'all'})
+        );
+        expect(sharedInbox.messages.map(m => m.messageId)).toEqual([cutoverSend.messageId]);
     });
 });
