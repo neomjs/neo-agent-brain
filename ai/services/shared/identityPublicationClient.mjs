@@ -1,13 +1,15 @@
-import Base                                                                                         from 'neo.mjs/src/core/Base.mjs';
-import {createPlaneMailboxClient}                                                                   from '../fleet/planeMailboxClient.mjs';
-import {normalizeAgentIdentity, normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint}           from '../fleet/mcpWireParsing.mjs';
-import {isSetupRunId}                                                                               from '../fleet/setupRunRecord.mjs';
-import {stringifyCanonicalJson}                                                                     from './canonicalJson.mjs';
-import {familyAdmissionKey, familyLineageHead, familyMembershipKey, familySubjectStateKey}          from './identityPublicationKeys.mjs';
+import Base                                                                                from 'neo.mjs/src/core/Base.mjs';
+import {createPlaneMailboxClient}                                                          from '../fleet/planeMailboxClient.mjs';
+import {normalizeAgentIdentity, normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint}  from '../fleet/mcpWireParsing.mjs';
+import {isSetupRunId}                                                                      from '../fleet/setupRunRecord.mjs';
+import {stringifyCanonicalJson}                                                            from './canonicalJson.mjs';
+import {familyAdmissionKey, familyLineageHead, familyMembershipKey, familySubjectStateKey} from './identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationBinding, isIdentityPublicationIdentifier,
     isIdentityPublicationSubject} from './identityPublicationOperation.mjs';
-import {buildFamilyProjection}                                                                      from '../../graph/identityFamilyProjection.mjs';
-import {validateFoundingFamilySeed}                                                                 from '../../graph/identityFoundingSeed.mjs';
+import {buildFamilyProjection}                 from '../../graph/identityFamilyProjection.mjs';
+import {validateFoundingFamilySeed}            from '../../graph/identityFoundingSeed.mjs';
+import {TRUST_TIERS}                           from '../../graph/trustTiers.mjs';
+import {TRUST_TIER_RANKS, normalizeTrustLogin} from '../../graph/agentIdentityTrust.mjs';
 
 /**
  * @module ai/services/shared/identityPublicationClient
@@ -218,7 +220,7 @@ function receiptMatchesSnapshot(receipt, snapshot) {
     if (receipt.state !== 'found') return true;
 
     const {admissionId, bindingIds, kind, revision} = receipt.result;
-    const admittedBindings = new Set(snapshot.subjects.flatMap(({bindings}) => bindings.map(({bindingId}) => bindingId)));
+    const admittedBindings                          = new Set(snapshot.subjects.flatMap(({bindings}) => bindings.map(({bindingId}) => bindingId)));
 
     if (!bindingIds.every(bindingId => admittedBindings.has(bindingId))) return false;
     if (admissionId === null) return true;
@@ -308,11 +310,11 @@ export function validateIdentityPublicationLineage(value, expectedTarget) {
         return {
             valid        : true,
             verifierTrust: freeze({
-                state  : 'available',
-                target : {planeId: target.planeId, dataRoot: target.dataRoot},
-                issuer : lineage.issuer,
+                state : 'available',
+                target: {planeId: target.planeId, dataRoot: target.dataRoot},
+                issuer: lineage.issuer,
                 lineage,
-                keys   : [{kid: lineage.reservation.kid, fingerprint: lineage.fingerprint}]
+                keys  : [{kid: lineage.reservation.kid, fingerprint: lineage.fingerprint}]
             })
         };
     } catch {
@@ -355,6 +357,8 @@ class IdentityPublicationClient extends Base {
     closing = null;
     /** @member {Boolean} closed Prevents reacquisition after disposal. @private */
     closed = false;
+    /** @member {Object|null} trustByLoginCache Short-TTL cache for graph-backed login trust. @private */
+    trustByLoginCache = null;
     /** @member {Object} sourceState Named connection state; never a retained history snapshot. */
     sourceState = unavailable('family-source-uninitialized');
 
@@ -501,9 +505,52 @@ class IdentityPublicationClient extends Base {
         }
     }
 
+    /**
+     * @summary Reads graph-backed login → trustTier map via `who_is_online({verbose: true})`.
+     *
+     * Caches a valid non-null `Map<String, String>` for `maxAgeMs` (`maxAgeMs <= 0` bypasses the
+     * cache). Errors and malformed/unavailable responses return `null` without caching so callers
+     * fail closed and recover on the next call when Memory Core becomes reachable.
+     *
+     * @param {Object} [options]
+     * @param {Number} [options.maxAgeMs=15000] Cache TTL in milliseconds (`<= 0` bypasses cache).
+     * @returns {Promise<Map<String, String>|null>}
+     */
+    async readIdentityTrustByLogin({maxAgeMs = 15000} = {}) {
+        if (this.closed || this.isDestroying || this.isDestroyed) return null;
+
+        if (maxAgeMs > 0 && this.trustByLoginCache && (Date.now() - this.trustByLoginCache.fetchedAt) < maxAgeMs) {
+            return new Map(this.trustByLoginCache.map);
+        }
+
+        const state = await this.connect();
+        if (state.state !== 'bound') return null;
+
+        try {
+            const result = await this.planeClient.callTool('who_is_online', {verbose: true});
+            if (this.closed || this.isDestroying || this.isDestroyed || !Array.isArray(result?.agents)) return null;
+
+            const map = new Map();
+            for (const agent of result.agents) {
+                const login = normalizeTrustLogin(agent?.githubLogin);
+                const tier  = typeof agent?.trustTier === 'string' ? agent.trustTier : '';
+
+                if (login && TRUST_TIER_RANKS.has(tier) && tier !== TRUST_TIERS.UNCLASSIFIED) {
+                    map.set(login, tier);
+                }
+            }
+
+            this.trustByLoginCache = {map, fetchedAt: Date.now()};
+            return new Map(map);
+        } catch {
+            return null;
+        }
+    }
+
     /** @summary Fences new reads and drains initial proof and transport teardown exactly once. @returns {Promise<void>} */
     close() {
         this.closed = true;
+        this.trustByLoginCache = null;
         this.sourceState = unavailable('family-source-closed');
         if (!this.closing) {
             const client = this.planeClient, initialization = this.initialization, stopping = client?.close();

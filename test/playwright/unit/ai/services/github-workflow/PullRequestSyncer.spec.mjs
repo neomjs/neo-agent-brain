@@ -217,7 +217,7 @@ test.describe('Neo.ai.services.github-workflow.sync.PullRequestSyncer', () => {
             }
         });
 
-        const stats      = await PullRequestSyncer.syncPullRequests({pulls: {}});
+        const stats      = await PullRequestSyncer.syncPullRequests({pulls: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
         const targetPath = path.join(aiConfig.issueSync.pullsDir, 'chunk-1', `pr-${prNumber}.md`);
         const parsed     = matter(await fs.readFile(targetPath, 'utf8'));
 

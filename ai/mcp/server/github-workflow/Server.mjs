@@ -65,7 +65,8 @@ class Server extends BaseServer {
      */
     getToolService() {
         const service = this.familyToolService ??= createGitHubToolService({
-            readFamilySource: viewer => this.readFamilySourceForViewer(viewer)
+            readFamilySource: viewer => this.readFamilySourceForViewer(viewer),
+            readTrustByLogin: () => this.readTrustByLogin()
         });
         return {
             buildToolCatalog: service.buildToolCatalog.bind(service),
@@ -167,6 +168,12 @@ class Server extends BaseServer {
             }
             return state;
         }
+    }
+
+    /** @summary Supplies live graph-backed author trust tiers from Memory Core, or `null` when unavailable. @returns {Promise<Map<String, String>|null>} */
+    async readTrustByLogin() {
+        if (this.isDestroying || this.isDestroyed || !this.identityPublicationClient) return null;
+        return this.identityPublicationClient.readIdentityTrustByLogin();
     }
 
     /** @summary Supplies a fresh qualified observation to family consumers without caching history. @returns {Promise<Object>} */

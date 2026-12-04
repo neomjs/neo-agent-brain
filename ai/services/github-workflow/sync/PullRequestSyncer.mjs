@@ -126,10 +126,11 @@ class PullRequestSyncer extends Base {
      * @returns {Object} Projected node with sanitized body for untrusted authors.
      * @private
      */
-    #projectAuthoredNode(node, summary, signalPath) {
+    #projectAuthoredNode(node, summary, signalPath, trustByLogin = null) {
         const issueSyncConfig = aiConfig.issueSync;
 
         return projectAuthoredNodeTrust(node, {
+            trustByLogin,
             summary,
             path               : signalPath,
             productNameDenylist: issueSyncConfig.productNameDenylist || []
@@ -505,9 +506,9 @@ class PullRequestSyncer extends Base {
      * @param {Object} pr The PR node (with `comments.nodes` / `reviews.nodes`).
      * @returns {String} The gray-matter-serialized Markdown content.
      */
-    #renderPullRequestMarkdown(pr) {
+    #renderPullRequestMarkdown(pr, {trustByLogin = null} = {}) {
         const contentTrust = createContentTrustSummary();
-        const projectedPr  = this.#projectAuthoredNode(pr, contentTrust, 'body');
+        const projectedPr  = this.#projectAuthoredNode(pr, contentTrust, 'body', trustByLogin);
 
         const frontmatter = {
             number   : pr.number,
@@ -533,7 +534,8 @@ class PullRequestSyncer extends Base {
                 const projectedComment = this.#projectAuthoredNode(
                     comment,
                     contentTrust,
-                    `comment:${comment.id || comment.createdAt || 'unknown'}`
+                    `comment:${comment.id || comment.createdAt || 'unknown'}`,
+                    trustByLogin
                 );
 
                 body += `### \`@${comment.author?.login || 'unknown'}\` commented on ${comment.createdAt}\n\n${projectedComment.body}\n\n---\n\n`;
@@ -550,7 +552,8 @@ class PullRequestSyncer extends Base {
                     const projectedReview = this.#projectAuthoredNode(
                         review,
                         contentTrust,
-                        `review:${review.id || review.createdAt || 'unknown'}`
+                        `review:${review.id || review.createdAt || 'unknown'}`,
+                        trustByLogin
                     );
 
                     body += `${projectedReview.body}\n\n`;
@@ -573,7 +576,7 @@ class PullRequestSyncer extends Base {
      * that drifted from GitHub without an `updatedAt` change. Each one must come back refetched, or the sync throws.
      * @returns {Promise<object>} Statistics about the operation.
      */
-    async syncPullRequests(metadata, {refetchPulls = []} = {}) {
+    async syncPullRequests(metadata, {refetchPulls = [], trustByLogin = null} = {}) {
         const issueSyncConfig   = aiConfig.issueSync;
         const pullRequestConfig = aiConfig.pullRequest;
 
@@ -644,7 +647,7 @@ class PullRequestSyncer extends Base {
         for (const pr of allPullRequests) {
             try {
                 const targetPath  = this.#getPullRequestPath(pr, planBuckets, inventory);
-                const content     = this.#renderPullRequestMarkdown(pr);
+                const content     = this.#renderPullRequestMarkdown(pr, {trustByLogin});
                 const currentHash = this.#calculateContentHash(content);
 
                 const cachedPull      = cachedPulls[pr.number];
@@ -741,7 +744,7 @@ class PullRequestSyncer extends Base {
         // change, and a named pull is one whose file drifted without one. They run after the cache rebuild
         // above, which would otherwise drop the rows they write.
         if (refetchPulls.length > 0) {
-            const refetchStats = await this.refetchPullsByNumber(refetchPulls, metadata, indexMutations);
+            const refetchStats = await this.refetchPullsByNumber(refetchPulls, metadata, indexMutations, {trustByLogin});
 
             stats.count += refetchStats.refetched.count;
             stats.synced.push(...refetchStats.refetched.pulls);
@@ -785,7 +788,7 @@ class PullRequestSyncer extends Base {
      *     omitted, the index realigns on the next {@link reconcilePullRequestIndex} pass.
      * @returns {Promise<{repaired: Number[], removed: Number, failed: Array<{id: Number, reason: String}>}>}
      */
-    async repairDuplicateArtifacts(metadata, indexMutations = null) {
+    async repairDuplicateArtifacts(metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig   = aiConfig.issueSync;
         const pullRequestConfig = aiConfig.pullRequest;
         const inventory         = await buildContentInventory(issueSyncConfig, {
@@ -825,7 +828,7 @@ class PullRequestSyncer extends Base {
                     continue;
                 }
 
-                const content = this.#renderPullRequestMarkdown(pr);
+                const content = this.#renderPullRequestMarkdown(pr, {trustByLogin});
 
                 // Plan against membership with THIS id's duplicates excluded — they are about to stop
                 // existing, and `#getPullRequestPath` refuses an ambiguous id by design.
@@ -1053,7 +1056,7 @@ class PullRequestSyncer extends Base {
      * @param {Object} [indexMutations=null] Optional accumulator for `_index.json` updates.
      * @returns {Promise<{refetched: {count: Number, pulls: Number[]}, errors: Array<{prNumber: Number, error: String}>}>}
      */
-    async refetchPullsByNumber(numbers, metadata, indexMutations = null) {
+    async refetchPullsByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig   = aiConfig.issueSync;
         const pullRequestConfig = aiConfig.pullRequest;
         const stats             = {refetched: {count: 0, pulls: []}, errors: []};
@@ -1094,7 +1097,7 @@ class PullRequestSyncer extends Base {
                     continue;
                 }
 
-                const content     = this.#renderPullRequestMarkdown(pr);
+                const content     = this.#renderPullRequestMarkdown(pr, {trustByLogin});
                 const contentHash = this.#calculateContentHash(content);
 
                 await fs.mkdir(path.dirname(targetPath), {recursive: true});

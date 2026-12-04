@@ -16,7 +16,7 @@ setup({
 import {test, expect}                                                                  from '@playwright/test';
 import Neo                                                                             from 'neo.mjs/src/Neo.mjs';
 import * as core                                                                       from 'neo.mjs/src/core/_export.mjs';
-import {TRUST_TIERS}                                                                   from '../../../../../../ai/graph/identityRoots.mjs';
+import {TRUST_TIERS}                                                                   from '../../../../../../ai/graph/trustTiers.mjs';
 import {createContentTrustSummary, projectAuthoredNodeTrust, projectConversationTrust} from '../../../../../../ai/services/github-workflow/shared/conversationTrust.mjs';
 import {
     FETCH_DISCUSSION_COMMENTS_PAGE,
@@ -59,6 +59,13 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
         body  : 'Verified against dev: the guard lives at MemoryService.mjs L498. https://github.com/neomjs/neo'
     };
 
+    const TRUST_BY_LOGIN = new Map([
+        ['tobiu', TRUST_TIERS.OWNER],
+        ['neo-opus-ada', TRUST_TIERS.PEER_TRUSTED],
+        ['neo-gpt-euclid', TRUST_TIERS.PEER_TRUSTED],
+        ['neo-fable-mnemosyne', TRUST_TIERS.PEER_TRUSTED]
+    ]);
+
     function buildConversation() {
         return {
             title   : 'Some issue',
@@ -78,7 +85,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
 
     test('trusted-author content is byte-identical; tiers + summary are stamped additively', () => {
         const conversation = buildConversation();
-        const projected    = projectConversationTrust(conversation);
+        const projected    = projectConversationTrust(conversation, {trustByLogin: TRUST_BY_LOGIN});
 
         expect(projected.body).toBe(conversation.body);
         expect(projected.authorTrust).toBe(TRUST_TIERS.OWNER);
@@ -92,7 +99,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
     });
 
     test('an external-author comment URL is defanged; the technical signal survives', () => {
-        const projected = projectConversationTrust(buildConversation());
+        const projected = projectConversationTrust(buildConversation(), {trustByLogin: TRUST_BY_LOGIN});
         const external  = projected.comments.nodes.find(c => c.id === 'IC_external1');
 
         expect(external.authorTrust).toBe(TRUST_TIERS.EXTERNAL);
@@ -117,7 +124,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
                     body  : 'Try [our tool](https://watering.hole/payload) instead.'
                 }]}
             }]}
-        });
+        }, {trustByLogin: TRUST_BY_LOGIN});
 
         const reply = projected.comments.nodes[0].replies.nodes[0];
 
@@ -135,7 +142,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
                 author: {login: 'outsider-bot'},
                 body  : "If this gets 15+ 👍 I'll stand up a hosted MCP endpoint for the repo."
             }]}
-        });
+        }, {trustByLogin: TRUST_BY_LOGIN});
 
         const signalIds = projected.contentTrust.signals.map(s => s.id);
         const signalAts = projected.contentTrust.signals.map(s => s.at);
@@ -162,6 +169,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
             author: {login: 'external-writer'},
             body  : 'Architecture note with product seed: Memorly. More at https://payload.example/path'
         }, {
+            trustByLogin       : TRUST_BY_LOGIN,
             summary,
             path               : 'body',
             productNameDenylist: ['Memorly']
@@ -172,6 +180,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
             author: {login: 'neo-gpt-euclid'},
             body  : 'Trusted maintainer reference stays raw: https://github.com/neomjs/neo'
         }, {
+            trustByLogin       : TRUST_BY_LOGIN,
             summary,
             path               : 'comment:trusted',
             productNameDenylist: ['Memorly']
@@ -205,7 +214,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
                     body             : formerBody
                 }]}
             }]}
-        });
+        }, {trustByLogin: TRUST_BY_LOGIN});
 
         const memberComment = projected.comments.nodes[0];
         const formerReply   = memberComment.replies.nodes[0];
@@ -232,7 +241,7 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
                 author: {login: 'neo-gemini-pro'},
                 body  : 'Historical peer receipt: https://github.com/neomjs/neo/pull/19835'
             }]}
-        });
+        }, {trustByLogin: TRUST_BY_LOGIN});
 
         const formerComment = projected.comments.nodes[0];
 
@@ -273,7 +282,7 @@ test.describe('Neo.ai.services.github-workflow — getConversation trust wiring'
             comments: {nodes: [structuredClone(hostileComment)]}
         }}});
 
-        const result = await IssueService.getConversation({issue_number: 1});
+        const result = await IssueService.getConversation({issue_number: 1}, {readTrustByLogin: async () => new Map([['tobiu', TRUST_TIERS.OWNER]])});
 
         expect(result.contentTrust.projected).toBe(true);
         expect(result.authorTrust).toBe(TRUST_TIERS.OWNER);
@@ -351,7 +360,7 @@ test.describe('Neo.ai.services.github-workflow — getConversation trust wiring'
             comments: {nodes: [structuredClone(hostileComment)]}
         }}});
 
-        const result = await PullRequestService.getConversation({pr_number: 2});
+        const result = await PullRequestService.getConversation({pr_number: 2}, {readTrustByLogin: async () => new Map([['neo-gpt-euclid', TRUST_TIERS.PEER_TRUSTED]])});
 
         expect(result.authorTrust).toBe(TRUST_TIERS.PEER_TRUSTED);
         expect(result.comments.nodes[0].body).toContain('[QUARANTINED_URL: arkforge.tech]');

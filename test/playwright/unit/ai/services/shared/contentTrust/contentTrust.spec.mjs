@@ -1,5 +1,5 @@
 import {test, expect}                                                       from '@playwright/test';
-import {TRUST_TIERS}                                                        from '../../../../../../../ai/graph/identityRoots.mjs';
+import {TRUST_TIERS}                                                        from '../../../../../../../ai/graph/trustTiers.mjs';
 import {classifyAuthorTrust, isExternalTier, isTrustedTier, normalizeLogin} from '../../../../../../../ai/services/shared/contentTrust/authorTrustClassifier.mjs';
 import {sanitizeContent}                                                    from '../../../../../../../ai/services/shared/contentTrust/astroturfSanitizer.mjs';
 
@@ -20,12 +20,28 @@ test.describe('Neo.ai.services.shared.contentTrust.authorTrustClassifier', () =>
         expect(normalizeLogin(42)).toBe('')
     });
 
-    test('a canonical roster login resolves to its seeded tier (@-prefix + case agnostic)', () => {
-        expect(classifyAuthorTrust('@neo-opus-ada')).toBe(TRUST_TIERS.PEER_TRUSTED);
-        expect(classifyAuthorTrust('neo-opus-ada')).toBe(TRUST_TIERS.PEER_TRUSTED);
-        expect(classifyAuthorTrust('Neo-GPT-Euclid')).toBe(TRUST_TIERS.PEER_TRUSTED);
-        expect(classifyAuthorTrust('@neo-gemini-maryam')).toBe(TRUST_TIERS.PEER_TRUSTED);
-        expect(classifyAuthorTrust('tobiu')).toBe(TRUST_TIERS.OWNER)
+    const TRUST_BY_LOGIN = new Map([
+        ['neo-opus-ada', TRUST_TIERS.PEER_TRUSTED],
+        ['neo-gpt-euclid', TRUST_TIERS.PEER_TRUSTED],
+        ['neo-gemini-maryam', TRUST_TIERS.PEER_TRUSTED],
+        ['tobiu', TRUST_TIERS.OWNER]
+    ]);
+
+    test('a graph-supplied trustByLogin entry resolves to its tier (@-prefix + case agnostic, Map or Object)', () => {
+        expect(classifyAuthorTrust('@neo-opus-ada', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.PEER_TRUSTED);
+        expect(classifyAuthorTrust('neo-opus-ada', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.PEER_TRUSTED);
+        expect(classifyAuthorTrust('Neo-GPT-Euclid', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.PEER_TRUSTED);
+        expect(classifyAuthorTrust('@neo-gemini-maryam', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.PEER_TRUSTED);
+        expect(classifyAuthorTrust('tobiu', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.OWNER);
+        // Mixed-case Map and plain Object keys normalize identically
+        expect(classifyAuthorTrust('acme-alpha', {trustByLogin: new Map([['@Acme-Alpha', TRUST_TIERS.PEER_TRUSTED]])})).toBe(TRUST_TIERS.PEER_TRUSTED);
+        expect(classifyAuthorTrust('@Acme-Owner', {trustByLogin: {'@Acme-Owner': TRUST_TIERS.OWNER}})).toBe(TRUST_TIERS.OWNER);
+        // Unclassified / unrecognized tiers in trustByLogin never short-circuit standing fallbacks
+        expect(classifyAuthorTrust('unclassified-seat', {trustByLogin: new Map([['unclassified-seat', TRUST_TIERS.UNCLASSIFIED]]), authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(classifyAuthorTrust('bogus-seat', {trustByLogin: new Map([['bogus-seat', 'made-up']])})).toBe(TRUST_TIERS.EXTERNAL);
+        // Without graph trustByLogin, even former static-roster logins fail closed to EXTERNAL
+        expect(classifyAuthorTrust('@neo-opus-ada')).toBe(TRUST_TIERS.EXTERNAL);
+        expect(classifyAuthorTrust('tobiu')).toBe(TRUST_TIERS.EXTERNAL);
     });
 
     const FORMER_LOGINS = ['@neo-gemini-pro', 'neo-gemini-pro', 'Neo-Gemini-Pro', '@neo-gemini-3-1-pro', '@neo-fable', 'neo-fable', '@neo-gpt', 'neo-gpt', '@neo-opus-4-7', '@neo-claude-opus'];
@@ -33,9 +49,9 @@ test.describe('Neo.ai.services.shared.contentTrust.authorTrustClassifier', () =>
     test('a former login confers no tier of its own: org standing yields repo-trusted, never the renamed resident\'s tier (#1814)', () => {
         for (const formerLogin of FORMER_LOGINS) {
             for (const authorAssociation of ['MEMBER', 'owner', 'COLLABORATOR']) {
-                expect(classifyAuthorTrust(formerLogin, {authorAssociation}), `${formerLogin} ${authorAssociation}`).toBe(TRUST_TIERS.REPO_TRUSTED)
+                expect(classifyAuthorTrust(formerLogin, {trustByLogin: TRUST_BY_LOGIN, authorAssociation}), `${formerLogin} ${authorAssociation}`).toBe(TRUST_TIERS.REPO_TRUSTED)
             }
-            expect(classifyAuthorTrust(formerLogin, {collaborators: new Set([formerLogin.toUpperCase()])}), `${formerLogin} collaborator`)
+            expect(classifyAuthorTrust(formerLogin, {trustByLogin: TRUST_BY_LOGIN, collaborators: new Set([formerLogin.toUpperCase()])}), `${formerLogin} collaborator`)
                 .toBe(TRUST_TIERS.REPO_TRUSTED)
         }
     });
@@ -43,36 +59,36 @@ test.describe('Neo.ai.services.shared.contentTrust.authorTrustClassifier', () =>
     test('a former login without org standing is a stranger: anyone can register a released login (#1810)', () => {
         for (const formerLogin of FORMER_LOGINS) {
             for (const authorAssociation of [undefined, 'NONE', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']) {
-                const tier = classifyAuthorTrust(formerLogin, {authorAssociation});
+                const tier = classifyAuthorTrust(formerLogin, {trustByLogin: TRUST_BY_LOGIN, authorAssociation});
                 expect(tier, `${formerLogin} ${authorAssociation}`).toBe(TRUST_TIERS.EXTERNAL);
                 expect(isExternalTier(tier)).toBe(true)
             }
         }
         // A current login never needs corroboration
-        expect(classifyAuthorTrust('neo-gpt-euclid', {authorAssociation: 'NONE'})).toBe(TRUST_TIERS.PEER_TRUSTED)
+        expect(classifyAuthorTrust('neo-gpt-euclid', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'NONE'})).toBe(TRUST_TIERS.PEER_TRUSTED)
     });
 
     test('authorAssociation (OWNER, MEMBER, COLLABORATOR) classifies non-rostered logins as REPO_TRUSTED while preserving EXTERNAL for untrusted associations', () => {
-        expect(classifyAuthorTrust('non-rostered-org-member', {authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.REPO_TRUSTED);
-        expect(classifyAuthorTrust('@non-rostered-org-member', {authorAssociation: 'member'})).toBe(TRUST_TIERS.REPO_TRUSTED);
-        expect(classifyAuthorTrust('org-owner-seat', {authorAssociation: 'OWNER'})).toBe(TRUST_TIERS.REPO_TRUSTED);
-        expect(classifyAuthorTrust('repo-collab-seat', {authorAssociation: 'COLLABORATOR'})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(classifyAuthorTrust('non-rostered-org-member', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(classifyAuthorTrust('@non-rostered-org-member', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'member'})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(classifyAuthorTrust('org-owner-seat', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'OWNER'})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(classifyAuthorTrust('repo-collab-seat', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'COLLABORATOR'})).toBe(TRUST_TIERS.REPO_TRUSTED);
 
         // Non-member associations remain EXTERNAL (fail-closed).
-        expect(classifyAuthorTrust('outside-contributor', {authorAssociation: 'CONTRIBUTOR'})).toBe(TRUST_TIERS.EXTERNAL);
-        expect(classifyAuthorTrust('first-timer', {authorAssociation: 'FIRST_TIME_CONTRIBUTOR'})).toBe(TRUST_TIERS.EXTERNAL);
-        expect(classifyAuthorTrust('random-user', {authorAssociation: 'NONE'})).toBe(TRUST_TIERS.EXTERNAL);
+        expect(classifyAuthorTrust('outside-contributor', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'CONTRIBUTOR'})).toBe(TRUST_TIERS.EXTERNAL);
+        expect(classifyAuthorTrust('first-timer', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'FIRST_TIME_CONTRIBUTOR'})).toBe(TRUST_TIERS.EXTERNAL);
+        expect(classifyAuthorTrust('random-user', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'NONE'})).toBe(TRUST_TIERS.EXTERNAL);
 
-        // Roster tier still takes precedence over authorAssociation.
-        expect(classifyAuthorTrust('tobiu', {authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.OWNER);
-        expect(classifyAuthorTrust('neo-opus-ada', {authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.PEER_TRUSTED);
-        expect(classifyAuthorTrust('neo-gemini-maryam', {authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.PEER_TRUSTED)
+        // Graph trustByLogin still takes precedence over authorAssociation.
+        expect(classifyAuthorTrust('tobiu', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.OWNER);
+        expect(classifyAuthorTrust('neo-opus-ada', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.PEER_TRUSTED);
+        expect(classifyAuthorTrust('neo-gemini-maryam', {trustByLogin: TRUST_BY_LOGIN, authorAssociation: 'MEMBER'})).toBe(TRUST_TIERS.PEER_TRUSTED)
     });
 
     test('an unknown login is EXTERNAL — never inferred up from being plausible', () => {
-        expect(classifyAuthorTrust('desiorac')).toBe(TRUST_TIERS.EXTERNAL);
-        expect(classifyAuthorTrust('kehansama')).toBe(TRUST_TIERS.EXTERNAL);
-        expect(classifyAuthorTrust('ankitzm')).toBe(TRUST_TIERS.EXTERNAL)
+        expect(classifyAuthorTrust('desiorac', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.EXTERNAL);
+        expect(classifyAuthorTrust('kehansama', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.EXTERNAL);
+        expect(classifyAuthorTrust('ankitzm', {trustByLogin: TRUST_BY_LOGIN})).toBe(TRUST_TIERS.EXTERNAL)
     });
 
     test('empty / missing author → UNCLASSIFIED (no info, still untrusted)', () => {
@@ -81,11 +97,11 @@ test.describe('Neo.ai.services.shared.contentTrust.authorTrustClassifier', () =>
         expect(classifyAuthorTrust(undefined)).toBe(TRUST_TIERS.UNCLASSIFIED)
     });
 
-    test('injected collaborators (array or Set) classify REPO_TRUSTED — roster still wins', () => {
-        expect(classifyAuthorTrust('outside-maintainer', {collaborators: ['outside-maintainer']})).toBe(TRUST_TIERS.REPO_TRUSTED);
-        expect(classifyAuthorTrust('@Outside-Maintainer', {collaborators: new Set(['outside-maintainer'])})).toBe(TRUST_TIERS.REPO_TRUSTED);
-        // A roster identity is not downgraded just because it is absent from the collaborator set.
-        expect(classifyAuthorTrust('neo-opus-ada', {collaborators: ['someone-else']})).toBe(TRUST_TIERS.PEER_TRUSTED)
+    test('injected collaborators (array or Set) classify REPO_TRUSTED — graph trust still wins', () => {
+        expect(classifyAuthorTrust('outside-maintainer', {trustByLogin: TRUST_BY_LOGIN, collaborators: ['outside-maintainer']})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(classifyAuthorTrust('@Outside-Maintainer', {trustByLogin: TRUST_BY_LOGIN, collaborators: new Set(['outside-maintainer'])})).toBe(TRUST_TIERS.REPO_TRUSTED);
+        // A graph-trusted identity is not downgraded just because it is absent from the collaborator set.
+        expect(classifyAuthorTrust('neo-opus-ada', {trustByLogin: TRUST_BY_LOGIN, collaborators: ['someone-else']})).toBe(TRUST_TIERS.PEER_TRUSTED)
     });
 
     test('isExternalTier: external + unclassified are untrusted; roster tiers are not', () => {

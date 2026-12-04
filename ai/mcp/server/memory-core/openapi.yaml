@@ -1120,6 +1120,8 @@ paths:
                         identity: {type: string}
                         name: {type: string}
                         family: {type: string, nullable: true}
+                        githubLogin: {type: string, nullable: true}
+                        trustTier: {type: string}
                         participationStatus: {type: string}
                         validationState:
                           type: string

@@ -1,28 +1,23 @@
-import {IDENTITIES, TRUST_TIERS, TRUST_TIER_ORDER} from '../../../graph/identityRoots.mjs';
+import {TRUST_TIERS, TRUST_TIER_ORDER} from '../../../graph/trustTiers.mjs';
 
 /**
  * @summary Fail-closed GitHub-author → content-trust-tier classifier (organism self-defense substrate).
  *
  * The read- and ingest-boundary sanitizers (astroturfSanitizer) need to know whether a GitHub
- * comment author is one of us (internal / peer-trusted / owner) or an outside party (external /
- * unclassified) before deciding whether to defang and quarantine their content. Today the
- * `get_conversation` read path and the KB ingestion path return `author.login` but project NO
- * trust tier (verified 2026-06-12) — this helper closes that gap as a pure function.
+ * comment author is a graph-rostered identity, a repository collaborator, or an outside party
+ * (`external` / `unclassified`) before deciding whether to defang and quarantine their content.
  *
- * Pure + injectable by design: it derives the known-internal set from the canonical
- * `identityRoots.IDENTITIES` roster (the single source of truth for who the swarm is) and accepts
- * the repo-collaborator set as a parameter rather than fetching it, so it stays unit-testable and
- * carries no I/O. It NEVER infers trust upward from comment prose — a credible-sounding critique
- * from an unknown login still classifies `external` — the astroturf attack class succeeds
- * precisely by sounding peer-to-peer.
+ * Pure + injectable by design: it consumes a graph-derived `trustByLogin` map plus optional
+ * repository collaborators / `authorAssociation` rather than reading static checked-in rosters
+ * or performing I/O. It NEVER infers trust upward from comment prose — a credible-sounding
+ * critique from an unknown login still classifies `external`.
  *
- * @see ../../../graph/identityRoots.mjs (TRUST_TIERS taxonomy + the canonical identity roster)
+ * @see ../../../graph/trustTiers.mjs (TRUST_TIERS taxonomy)
  * @see ./astroturfSanitizer.mjs (the primary consumer — gates defang/redaction on `isExternalTier`)
  */
 
 /**
- * Normalizes a GitHub login for comparison: trims, strips a leading `@`, lowercases.
- * The roster stores `@`-prefixed mixed-case logins; GitHub `author.login` is bare — normalize both.
+ * @summary Normalizes a GitHub login for comparison: trims, strips a leading `@`, lowercases.
  * @param {*} login
  * @returns {String} normalized login, or '' for non-strings / empties
  */
@@ -30,53 +25,84 @@ export function normalizeLogin(login) {
     return typeof login === 'string' ? login.trim().replace(/^@/, '').toLowerCase() : ''
 }
 
-/** @summary The roster identities that carry a GitHub login. */
-const ROSTERED = IDENTITIES.filter(identity => identity.properties?.githubLogin);
-
-/**
- * Current login → trustTier, built once from the frozen identity roster.
- * @type {Map<String, String>}
- */
-const CURRENT_TIER_BY_LOGIN = new Map(ROSTERED.map(identity => [normalizeLogin(identity.properties.githubLogin), identity.properties.trustTier]));
-
 /**
  * GitHub `CommentAuthorAssociation` values that prove repository maintainer / organization member
- * standing even when the author login is not listed in `identityRoots.mjs` (e.g. non-rostered
- * Fleet-Manager-created seats such as `@neo-gemini-maryam` or human org members).
+ * standing even when the author login is not listed in the plane's graph roster.
  * @type {Set<String>}
  */
 const REPO_TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+/**
+ * @summary Looks up a recognized non-unclassified trust tier from a `Map` or plain object keyed by login.
+ * @param {Map<String, String>|Object|null|undefined} trustByLogin Login → trustTier source.
+ * @param {String} normalized Normalized bare lowercase login.
+ * @returns {String|null} Recognized trust tier (excluding `unclassified`), or `null`.
+ */
+function resolveTrustByLogin(trustByLogin, normalized) {
+    if (!trustByLogin || !normalized) {
+        return null
+    }
+
+    let tier = null;
+
+    if (trustByLogin instanceof Map) {
+        if (trustByLogin.has(normalized)) {
+            tier = trustByLogin.get(normalized);
+        } else {
+            for (const [key, value] of trustByLogin) {
+                if (normalizeLogin(key) === normalized) {
+                    tier = value;
+                    break
+                }
+            }
+        }
+    } else if (typeof trustByLogin === 'object') {
+        if (Object.hasOwn(trustByLogin, normalized)) {
+            tier = trustByLogin[normalized];
+        } else {
+            for (const [key, value] of Object.entries(trustByLogin)) {
+                if (normalizeLogin(key) === normalized) {
+                    tier = value;
+                    break
+                }
+            }
+        }
+    }
+
+    return TRUST_TIER_ORDER.includes(tier) && tier !== TRUST_TIERS.UNCLASSIFIED ? tier : null
+}
 
 /**
  * @summary Classifies a GitHub author login into a content-trust tier — fail-closed.
  *
  * Resolution order:
  * 1. Empty / non-string login → `UNCLASSIFIED` (no author info; still untrusted).
- * 2. Login is a roster identity's current `githubLogin` → that identity's tier (`owner` / `peer-trusted` / `system`).
+ * 2. Login matches a non-unclassified tier in `trustByLogin` → that identity's graph-backed tier.
  * 3. Login in the injected repo-collaborator set → `REPO_TRUSTED` (write-access humans we don't seed).
- * 4. GitHub `authorAssociation` in `['OWNER', 'MEMBER', 'COLLABORATOR']` → `REPO_TRUSTED` (non-rostered org members and collaborators).
+ * 4. GitHub `authorAssociation` in `['OWNER', 'MEMBER', 'COLLABORATOR']` → `REPO_TRUSTED`.
  * 5. Anything else → `EXTERNAL` (the conservative default; never inferred up from prose).
  *
- * A roster `formerLogins` entry confers no tier of its own. GitHub reports a renamed account's
- * content under its current login, so a released login only ever names whoever registered it since.
+ * `formerLogins` confer no tier of their own: GitHub reports a renamed account's content under its
+ * current login, so a released login only ever names whoever registered it since.
  *
  * @param {String} login GitHub author login (bare `octocat` or `@octocat` both accepted)
- * @param {Object}               [opts]
- * @param {Set<String>|String[]} [opts.collaborators] Repo collaborator logins (write+). Members not
- *        in the canonical roster classify `REPO_TRUSTED`. Injected for purity — never fetched here.
- * @param {String}               [opts.authorAssociation] GitHub `CommentAuthorAssociation` (`OWNER`,
- *        `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `NONE`, etc.) from the GraphQL/REST node.
+ * @param {Object}                     [opts]
+ * @param {Map<String, String>|Object} [opts.trustByLogin] Graph-backed login → trustTier map.
+ * @param {Set<String>|String[]}       [opts.collaborators] Repo collaborator logins (write+).
+ * @param {String}                     [opts.authorAssociation] GitHub `CommentAuthorAssociation`.
  * @returns {String} a `TRUST_TIERS` value
  */
-export function classifyAuthorTrust(login, {collaborators, authorAssociation} = {}) {
+export function classifyAuthorTrust(login, {trustByLogin, collaborators, authorAssociation} = {}) {
     const normalized = normalizeLogin(login);
 
     if (!normalized) {
         return TRUST_TIERS.UNCLASSIFIED
     }
 
-    if (CURRENT_TIER_BY_LOGIN.has(normalized)) {
-        return CURRENT_TIER_BY_LOGIN.get(normalized)
+    const graphTier = resolveTrustByLogin(trustByLogin, normalized);
+
+    if (graphTier) {
+        return graphTier
     }
 
     // Normalize every entry the same way regardless of container (array OR Set), so a Set

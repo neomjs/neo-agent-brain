@@ -37,9 +37,9 @@ import {buildChatModel}                                         from '../../prov
 import aiConfig                                                 from '../../mcp/server/memory-core/config.mjs';
 import {readSecretCarrier}                                      from '../shared/secretCarrier.mjs';
 import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {IDENTITIES, TRUST_TIERS, TRUST_TIER_ORDER}              from '../../graph/identityRoots.mjs';
+import {TRUST_TIERS, TRUST_TIER_ORDER}                          from '../../graph/trustTiers.mjs';
+import {resolveGraphNodeTrustTier}                              from '../../graph/agentIdentityTrust.mjs';
 import {normalizeAgentIdentityNodeId}                           from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {resolveAgentIdentityAlias}                              from '../graph/agentFamilyResolution.mjs';
 import {isSubjectSelectionActive}                               from './helpers/subjectBinding.mjs';
 
 import {CONCEPT_EXPANSION_EDGE_TYPES, MEMORY_TERMINAL_EDGE_TYPES, enrichWithConceptWalk} from '../graph/conceptAnchoredRetrieval.mjs';
@@ -424,8 +424,6 @@ class MemoryService extends Base {
         singleton: true
     }
 
-    static identityTrustTiers = new Map(IDENTITIES.map(identity => [identity.id, identity.properties?.trustTier || TRUST_TIERS.UNCLASSIFIED]))
-
     static trustTierRanks = new Map(TRUST_TIER_ORDER.map((tier, index) => [tier, index]))
 
     static maxTrustTierRank = TRUST_TIER_ORDER.length - 1
@@ -462,19 +460,17 @@ class MemoryService extends Base {
     }
 
     /**
-     * @summary Resolves a raw memory row's provenance trust tier from its AgentIdentity metadata.
+     * @summary Resolves a raw memory row's provenance trust tier from live `AgentIdentity` graph nodes.
      *
-     * Checks the live `GraphService` `AgentIdentity` node first (so runtime/auto-provisioned seats
-     * such as `@neo-gemini-maryam` resolve their graph-stamped `trustTier` without requiring an
-     * entry in `identityRoots.mjs`), before falling back to the seeded `identityTrustTiers` map
-     * when the graph is unseeded or offline.
+     * Reads `GraphService.db?.storage?.db` via {@link resolveGraphNodeTrustTier}; never falls back
+     * to a static roster file. Unseeded or unreachable graphs return `unclassified`.
      *
      * While selection by subject is dormant, a `formerLogins` spelling resolves to its renamed
-     * identity first. Once the cutover activates it, the exact node comes first and a former
-     * spelling confers no tier; nor does one whose activation cannot be read.
+     * identity ahead of a reclaimed node. Once the cutover activates it (or when activation
+     * cannot be read), only exact node matches resolve and former spellings confer no tier.
      *
      * @param {Object} metadata Chroma metadata row.
-     * @returns {String} Trust tier, or `unclassified` when neither the graph nor seeded identities match.
+     * @returns {String} Trust tier, or `unclassified` when no matching graph node exists.
      */
     static resolveMemoryTrustTier(metadata) {
         const rawId = typeof metadata?.agentIdentity === 'string' ? metadata.agentIdentity.trim() : '';
@@ -483,52 +479,12 @@ class MemoryService extends Base {
             return TRUST_TIERS.UNCLASSIFIED;
         }
 
-        let formerConfers;
+        const confersFormer = formerLoginsConferTrust();
 
-        const
-            confersFormer = () => formerConfers ??= formerLoginsConferTrust(),
-            normalizedId  = normalizeAgentIdentityNodeId(rawId),
-            alias         = resolveAgentIdentityAlias(normalizedId),
-            canonicalId   = alias && confersFormer() ? alias.id : normalizedId;
-
-        if (GraphService.db) {
-            const
-                readNode = id => {
-                    try {
-                        return GraphService.getNodeRecord?.({id}) || GraphService.getNode?.({id, projection: 'full'}) || GraphService.db?.nodes?.get?.(id) || null;
-                    } catch {
-                        return GraphService.db?.nodes?.get?.(id) || null;
-                    }
-                },
-                directNode = readNode(canonicalId)
-                    || (canonicalId !== normalizedId ? readNode(normalizedId) : null)
-                    || (normalizedId !== rawId ? readNode(rawId) : null),
-                matchedNode = directNode || (!this.identityTrustTiers.has(canonicalId) && typeof GraphService.listNodeRecordsByType === 'function' && confersFormer()
-                    ? (() => {
-                        try {
-                            const {records = []} = GraphService.listNodeRecordsByType({type: 'AgentIdentity'}) || {};
-
-                            return records.find(record =>
-                                Array.isArray(record?.properties?.formerLogins) &&
-                                record.properties.formerLogins.some(login => normalizeAgentIdentityNodeId(login) === normalizedId)
-                            ) || null;
-                        } catch {
-                            return null;
-                        }
-                    })()
-                    : null),
-                graphProps = matchedNode?.isRecord ? matchedNode.get('properties') : matchedNode?.properties,
-                graphTier  = graphProps?.trustTier;
-
-            if (this.trustTierRanks.has(graphTier)) {
-                return graphTier;
-            }
-        }
-
-        return this.identityTrustTiers.get(canonicalId)
-            || this.identityTrustTiers.get(normalizedId)
-            || this.identityTrustTiers.get(rawId)
-            || TRUST_TIERS.UNCLASSIFIED;
+        return resolveGraphNodeTrustTier(GraphService.db?.storage?.db, rawId, {
+            allowFormerLogins : confersFormer,
+            preferFormerLogins: confersFormer
+        });
     }
 
     /**

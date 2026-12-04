@@ -190,7 +190,7 @@ function getAgeDays(updatedAt, now) {
  * @param {Number} options.staleDays
  * @returns {Object|null}
  */
-function classifyDiscussion(discussion, {now, staleDays}) {
+function classifyDiscussion(discussion, {now, staleDays, trustByLogin = null}) {
     const
         category = normalizeCategory(discussion.category),
         closed   = isTruthyClosed(discussion.closed) || String(discussion.state || '').toLowerCase() === 'closed',
@@ -199,7 +199,9 @@ function classifyDiscussion(discussion, {now, staleDays}) {
         body     = String(discussion.body || '').split(/\n## Comments\s*\n/)[0],
         ageDays  = getAgeDays(discussion.updatedAt || discussion.createdAt, now),
         routing  = classifyDiscussionRoutingDisposition({
-            author: discussion.author,
+            author     : discussion.author,
+            authorTrust: discussion.authorTrust,
+            trustByLogin,
             body,
             closed
         });
@@ -259,9 +261,10 @@ function classifyDiscussion(discussion, {now, staleDays}) {
  * @param {Object} options
  * @param {Date} options.now
  * @param {Number} options.staleDays
+ * @param {Map<String, String>|Object|null} [options.trustByLogin=null]
  * @returns {{scanned: Number, candidates: Object[]}}
  */
-function auditDiscussions(discussions, {now, staleDays}) {
+function auditDiscussions(discussions, {now, staleDays, trustByLogin = null}) {
     const candidates = [];
     let   scanned    = 0;
 
@@ -270,7 +273,7 @@ function auditDiscussions(discussions, {now, staleDays}) {
             scanned++;
         }
 
-        const candidate = classifyDiscussion(discussion, {now, staleDays});
+        const candidate = classifyDiscussion(discussion, {now, staleDays, trustByLogin});
 
         if (candidate) {
             candidates.push(candidate);
@@ -609,11 +612,12 @@ function parseArgs(argv, {silent = false} = {}) {
  * @returns {void}
  */
 function runSelfTest() {
-    const result = auditDiscussions([
+    const trustByLogin = new Map([['neo-gpt-euclid', 'peer-trusted']]);
+    const result       = auditDiscussions([
         {
             number   : 1,
             title    : 'graduated',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-06-01T00:00:00Z',
@@ -622,7 +626,7 @@ function runSelfTest() {
         {
             number   : 5,
             title    : 'future criterion',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-06-01T00:00:00Z',
@@ -631,7 +635,7 @@ function runSelfTest() {
         {
             number   : 2,
             title    : 'partial',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-06-01T00:00:00Z',
@@ -640,7 +644,7 @@ function runSelfTest() {
         {
             number   : 6,
             title    : 'instructional resolved marker',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-06-01T00:00:00Z',
@@ -649,7 +653,7 @@ function runSelfTest() {
         {
             number   : 7,
             title    : 'resolved only',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-06-01T00:00:00Z',
@@ -658,7 +662,7 @@ function runSelfTest() {
         {
             number   : 3,
             title    : 'stale',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-01-01T00:00:00Z',
@@ -667,7 +671,7 @@ function runSelfTest() {
         {
             number   : 8,
             title    : 'stale but explicitly active',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : false,
             updatedAt: '2026-01-01T00:00:00Z',
@@ -676,7 +680,7 @@ function runSelfTest() {
         {
             number   : 4,
             title    : 'closed graduated',
-            author   : 'neo-gpt',
+            author   : 'neo-gpt-euclid',
             category : 'Ideas',
             closed   : true,
             updatedAt: '2026-01-01T00:00:00Z',
@@ -684,13 +688,32 @@ function runSelfTest() {
         }
     ], {
         now      : new Date('2026-06-13T00:00:00Z'),
-        staleDays: 90
+        staleDays: 90,
+        trustByLogin
     });
 
     const kinds = result.candidates.map(candidate => `${candidate.number}:${candidate.kind}`);
 
     if (result.scanned !== 8 || kinds.join(',') !== '1:graduated-open,7:resolved-only-review,3:stale-open,8:stale-open') {
         throw new Error(`Self-test failed: ${JSON.stringify({scanned: result.scanned, kinds})}`);
+    }
+
+    const untrustedFormer = classifyDiscussion({
+        number   : 9,
+        title    : 'former login without graph trust',
+        author   : 'neo-gpt',
+        category : 'Ideas',
+        closed   : false,
+        updatedAt: '2026-06-01T00:00:00Z',
+        body     : '[GRADUATED_TO_TICKET: #2]'
+    }, {
+        now      : new Date('2026-06-13T00:00:00Z'),
+        staleDays: 90,
+        trustByLogin
+    });
+
+    if (untrustedFormer !== null) {
+        throw new Error(`Self-test failed: former login should fail closed, got ${JSON.stringify(untrustedFormer)}`);
     }
 
     const parsed = parseArgs([
