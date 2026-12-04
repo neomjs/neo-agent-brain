@@ -206,6 +206,44 @@ test.describe('#16230 — file lease: claim, refuse, reclaim, release (TTL-liven
         hostEdge.release();
     });
 
+    for (const onCorrupt of ['refuse', 'reclaim']) {
+        test(`retries a lease released after the exclusive attempt under ${onCorrupt}`, () => {
+            const
+                dir       = tmpDir(),
+                incumbent = acquireFileLease({...LEASE_OPTS(dir), owner: 'incumbent'});
+
+            let released = false;
+            const fsImpl = {
+                ...fs,
+                writeFileSync(target, ...args) {
+                    try {
+                        return fs.writeFileSync(target, ...args)
+                    } catch (error) {
+                        if (target === incumbent.lockPath && error.code === 'EEXIST' && !released) {
+                            incumbent.release();
+                            released = true
+                        }
+
+                        throw error
+                    }
+                }
+            };
+
+            try {
+                const contender = acquireFileLease({...LEASE_OPTS(dir), owner: 'contender', fs: fsImpl, onCorrupt});
+
+                try {
+                    expect(released).toBe(true);
+                    expect(contender.owner).toBe('contender')
+                } finally {
+                    contender.release()
+                }
+            } finally {
+                fs.rmSync(dir, {recursive: true, force: true})
+            }
+        })
+    }
+
     test('a corrupt lease file is reclaimed, never a wedge', () => {
         const dir   = tmpDir();
         const {now} = clock();
