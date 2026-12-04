@@ -72,6 +72,34 @@ export const ROTATION_MAX_AGE_MS = 60 * 1000;
 export const ROTATION_MAX_ACTIVATION_LOSSES = 5;
 
 /**
+ * How many consecutive pre-activation `system-events-unavailable` defers a rotation may take on a
+ * non-stuck host before failing cleanly, preventing an unbounded retry loop until `holdUntil`.
+ * @type {Number}
+ */
+export const ROTATION_MAX_SYSTEM_EVENTS_DEFERS = 3;
+
+/**
+ * Defer reason: a stuck `System Events` process was recycled once via `SIGKILL`; the next retry's
+ * Apple Event relaunches it.
+ * @type {String}
+ */
+export const SYSTEM_EVENTS_RECYCLED = 'system-events-recycled';
+
+/**
+ * Outcome reason: `System Events` failed before activation and was either healthy/unreadable or
+ * already past the persisted recycle cap.
+ * @type {String}
+ */
+export const SYSTEM_EVENTS_UNAVAILABLE = 'system-events-unavailable';
+
+/**
+ * Phase marker raised by the AppleScript resolution block before activation when `System Events`
+ * cannot answer.
+ * @type {String}
+ */
+export const SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION = 'System Events unavailable before activation';
+
+/**
  * How soon the receiver asks a deferred rotation again, instead of at its next periodic re-drain.
  * @type {Number}
  */
@@ -255,13 +283,26 @@ export function seatHolderKey(record) {
 }
 
 /**
- * @summary Whether a failed delivery script stopped before its first keystroke. The activation phase
- * asserts `"after activation"`, and every keystroke comes after it, so such a failure typed nothing.
+ * @summary Whether a failed delivery script failed inside the pre-activation `System Events`
+ * resolution block.
+ * @param {String} [reason] The adapter's `outcomeReason`: the script's error text.
+ * @returns {Boolean}
+ */
+export function isPreActivationSystemEventsFailure(reason) {
+    return String(reason ?? '').toLowerCase().includes(SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION.toLowerCase())
+}
+
+/**
+ * @summary Whether a failed delivery script stopped before its first keystroke. Both the pre-activation
+ * `System Events` resolution block (`"System Events unavailable before activation"`) and the activation
+ * phase (`"after activation"`) precede every keystroke, so such a failure typed nothing.
  * @param {String} [reason] The adapter's `outcomeReason`: the script's error text.
  * @returns {Boolean}
  */
 export function isPreKeystrokeFailure(reason) {
-    return /after activation/.test(String(reason ?? ''))
+    const text = String(reason ?? '');
+
+    return /after activation/.test(text) || isPreActivationSystemEventsFailure(text)
 }
 
 /**

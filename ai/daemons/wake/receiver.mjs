@@ -30,10 +30,13 @@ import {
     ROTATION_FRONT_LOST,
     ROTATION_MAX_ACTIVATION_LOSSES,
     ROTATION_MAX_AGE_MS,
+    ROTATION_MAX_SYSTEM_EVENTS_DEFERS,
     ROTATION_RETRY_MS,
     ROTATION_SCREEN_LOCKED,
     ROTATION_SUPERSEDED,
     SESSION_ROTATE_EVENT_TYPE,
+    SYSTEM_EVENTS_RECYCLED,
+    SYSTEM_EVENTS_UNAVAILABLE,
     WAKE_DIGEST_EVENT_TYPE,
     hasReceiptIdentity,
     isRotationExpired,
@@ -868,7 +871,7 @@ export function createWakeReceiver({
                         }
                     }
                     // the adapters write their lines through the receiver's logger, so each one carries its time
-                    const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath}) : dispatch(dispatching, {log: logger, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
+                    const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath}) : dispatch(dispatching, {log: logger, stateDir: state.stateDir, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
                         (dispatching.route?.adapterConfig?.attemptTimeoutMs || 0) + stepBoundsMs.dispatch, record.subscriptionId);
 
                     outcome = typeof result === 'string' ? result : native ? result?.status : result?.outcome;
@@ -961,9 +964,10 @@ export function createWakeReceiver({
                     // defers for a person at the keyboard, a dialog or a lost activation, and is asked
                     // again within about a second until it types, expires, or loses the front too often.
                     if (outcome === 'deferred') {
-                        const deferCount = (dispatching.deferCount || 0) + 1,
-                              rotation   = isSessionRotation(dispatching.envelope),
-                              frontLost  = (dispatching.frontLostCount || 0) + (outcomeReason === ROTATION_ACTIVATION_LOST ? 1 : 0);
+                        const deferCount                   = (dispatching.deferCount || 0) + 1,
+                              rotation                     = isSessionRotation(dispatching.envelope),
+                              frontLost                    = (dispatching.frontLostCount || 0) + (outcomeReason === ROTATION_ACTIVATION_LOST ? 1 : 0),
+                              systemEventsUnavailableCount = (dispatching.systemEventsUnavailableCount || 0) + (outcomeReason === SYSTEM_EVENTS_UNAVAILABLE ? 1 : 0);
 
                         if (!rotation && deferCount > DIALOG_DEFER_BOUND) {
                             await watched.transition(record.recordKey, 'dispatching', 'failed', {
@@ -995,22 +999,46 @@ export function createWakeReceiver({
                             continue;
                         }
 
+                        if (rotation && systemEventsUnavailableCount >= ROTATION_MAX_SYSTEM_EVENTS_DEFERS) {
+                            await watched.transition(record.recordKey, 'dispatching', 'failed', {
+                                outcomeReason               : SYSTEM_EVENTS_UNAVAILABLE,
+                                deferCount,
+                                frontLostCount              : frontLost,
+                                systemEventsUnavailableCount,
+                                dispatchFinishedAt          : new Date(clock()).toISOString()
+                            });
+                            logger.error?.(
+                                `[Wake Receiver] rotation SYSTEM-EVENTS-UNAVAILABLE ${record.subscriptionId}: ` +
+                                `System Events failed before activation ${systemEventsUnavailableCount} times; ` +
+                                'failed without opening a session'
+                            );
+                            continue;
+                        }
+
                         await watched.transition(record.recordKey, 'dispatching', 'pending', {
                             deferCount,
                             deferredAt : new Date().toISOString(),
                             deferReason: outcomeReason || 'interactive-dialog-pending',
-                            ...(rotation ? {seatHolder: dispatching.seatHolder ?? null, frontLostCount: frontLost} : {}),
+                            ...(rotation ? {
+                                seatHolder                  : dispatching.seatHolder ?? null,
+                                frontLostCount              : frontLost,
+                                systemEventsUnavailableCount
+                            } : {}),
                             ...pendingGatePatch
                         });
                         logger.warn?.(rotation
                             ? `[Wake Receiver] rotation DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
                               `asked again in ${rotationRetryMs} ms until it types or its deadline passes ` +
                               `(defer #${deferCount}, front lost ${frontLost}/${ROTATION_MAX_ACTIVATION_LOSSES})`
-                            : `[Wake Receiver] dialog gate DEFERRED ${record.subscriptionId}: a pending ` +
-                              `interactive prompt holds the seat's input path; the wake waits for ` +
-                              `composer state (defer #${deferCount}/${DIALOG_DEFER_BOUND})`
+                            : outcomeReason === SYSTEM_EVENTS_RECYCLED
+                                ? `[Wake Receiver] wake DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
+                                  `System Events was recycled — retrying in ${rotationRetryMs} ms ` +
+                                  `(defer #${deferCount}/${DIALOG_DEFER_BOUND})`
+                                : `[Wake Receiver] dialog gate DEFERRED ${record.subscriptionId}: a pending ` +
+                                  `interactive prompt holds the seat's input path; the wake waits for ` +
+                                  `composer state (defer #${deferCount}/${DIALOG_DEFER_BOUND})`
                         );
-                        if (rotation) scheduleRotationRetry();
+                        if (rotation || outcomeReason === SYSTEM_EVENTS_RECYCLED) scheduleRotationRetry();
                         continue;
                     }
                 } catch (error) {

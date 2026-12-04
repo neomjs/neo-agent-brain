@@ -24,13 +24,20 @@ import {
     ROTATION_ACTIVATION_LOST,
     ROTATION_EXPIRED,
     ROTATION_SCREEN_LOCKED,
+    SYSTEM_EVENTS_UNAVAILABLE,
+    SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
     evaluateHumanInput,
+    isPreActivationSystemEventsFailure,
     isPreSessionFailure,
     isRotationExpired,
     isSessionRotation,
     rotationDeadline,
     rotationPrompt
 } from './sessionRotation.mjs';
+import {
+    reconcileSystemEventsRelaunchReceipt,
+    recoverStuckSystemEvents
+} from './systemEventsRecovery.mjs';
 import {selectWakeDirective} from './wakeLaneDirective.mjs';
 
 const LOOPBACK_HOSTS     = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -801,6 +808,39 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
     });
     const outcome = await spawnOsascriptOnce(effects, args, record.subscriptionId);
 
+    if (outcome === 'delivered') {
+        if (effects.stateDir) {
+            await reconcileSystemEventsRelaunchReceipt({
+                effects,
+                stateDir      : effects.stateDir,
+                subscriptionId: record.subscriptionId
+            });
+        }
+        return outcome;
+    }
+
+    if (outcome?.outcome === 'failed' && isPreActivationSystemEventsFailure(outcome.outcomeReason)) {
+        const recovery = await recoverStuckSystemEvents({
+            effects,
+            reason        : outcome.outcomeReason,
+            stateDir      : effects.stateDir,
+            subscriptionId: record.subscriptionId
+        });
+
+        if (recovery.outcome.outcome === 'deferred') {
+            return recovery.outcome;
+        }
+
+        // Pre-activation failures opened no session: a rotation defers on a non-stuck host
+        // (bounded in receiver.mjs) instead of failing on its first attempt, while a cap-exhausted
+        // stuck host fails immediately so it never spins until holdUntil.
+        if (rotation && !recovery.capExhausted) {
+            return {outcome: 'deferred', outcomeReason: SYSTEM_EVENTS_UNAVAILABLE};
+        }
+
+        return recovery.outcome;
+    }
+
     // A rotation whose window lost the front before its fresh-session keystroke opened nothing, so it may try
     // again (`ROTATION_MAX_ACTIVATION_LOSSES`); past that point Cmd+N may have opened a session, and a retry
     // would open two.
@@ -857,16 +897,21 @@ function resolveTargetProcessLines(indent, addressedProcess = false) {
 export function processAutomationIdLines(indent = '  ') {
     return [
         '-e', `${indent}set targetAutomationId to ""`,
-        '-e', `${indent}tell application "System Events"`,
-        '-e', `${indent}  repeat with candidate in application processes`,
-        '-e', `${indent}    if ((unix id of candidate) as string) is targetProcessId then`,
-        '-e', `${indent}      set targetAutomationId to id of candidate`,
-        '-e', `${indent}      exit repeat`,
-        '-e', `${indent}    end if`,
-        '-e', `${indent}  end repeat`,
-        '-e', `${indent}  if targetAutomationId is "" then error "Exact target process missing"`,
-        '-e', `${indent}  if ((unix id of application process id targetAutomationId) as string) is not targetProcessId then error "Exact target process changed"`,
-        '-e', `${indent}end tell`
+        '-e', `${indent}try`,
+        '-e', `${indent}  tell application "System Events"`,
+        '-e', `${indent}    repeat with candidate in application processes`,
+        '-e', `${indent}      if ((unix id of candidate) as string) is targetProcessId then`,
+        '-e', `${indent}        set targetAutomationId to id of candidate`,
+        '-e', `${indent}        exit repeat`,
+        '-e', `${indent}      end if`,
+        '-e', `${indent}    end repeat`,
+        '-e', `${indent}    if targetAutomationId is "" then error "Exact target process missing"`,
+        '-e', `${indent}    if ((unix id of application process id targetAutomationId) as string) is not targetProcessId then error "Exact target process changed"`,
+        '-e', `${indent}  end tell`,
+        '-e', `${indent}on error errMsg number errNum`,
+        '-e', `${indent}  if errMsg is "Exact target process missing" or errMsg is "Exact target process changed" then error errMsg number errNum`,
+        '-e', `${indent}  error "${SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION}: " & errMsg & " (" & errNum & ")"`,
+        '-e', `${indent}end try`
     ];
 }
 
@@ -932,6 +977,11 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
         ...(addressedProcess ? processAutomationIdLines('  ') : [
             '-e', '  try',
             '-e', `    set targetBundleId to id of application "${escapedAppName}"`,
+            '-e', '  end try',
+            '-e', '  try',
+            '-e', '    tell application "System Events" to get count of application processes',
+            '-e', '  on error errMsg number errNum',
+            '-e', `    error "${SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION}: " & errMsg & " (" & errNum & ")"`,
             '-e', '  end try'
         ]),
         '-e', '  try',
