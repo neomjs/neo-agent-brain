@@ -26,6 +26,7 @@ import {createFleetOpenWorkSource}                                  from './flee
 import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
 import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
+import {resolveAgentIdentityAlias}                                  from '../graph/agentFamilyResolution.mjs';
 import {writeFileAtomicSync}                                        from '../shared/atomicFileWrite.mjs';
 
 /** @summary The existing pulse cadence; measured quota evidence determines whether it fits each issuer. */
@@ -41,11 +42,23 @@ const PULSE_MS = 60 * 1000;
  */
 export function seatIdentities(listDefinitions, identityRows = () => []) {
     const
-        bare = login => String(login ?? '').replace(/^@/, ''),
-        rows = () => {
+        bare   = login => String(login ?? '').replace(/^@/, ''),
+        rows   = () => {
             const current = identityRows();
 
             return Array.isArray(current) ? current : null
+        },
+        lookup = login => {
+            const clean = bare(login);
+            if (!clean) return null;
+            const lower = clean.toLowerCase();
+            const def   = listDefinitions().find(definition => bare(definition.githubUsername).toLowerCase() === lower);
+            if (def) return `@${bare(def.githubUsername)}`;
+            const row = rows()?.find(item =>
+                bare(item.identity).toLowerCase() === lower ||
+                (Array.isArray(item.formerLogins) && item.formerLogins.some(former => bare(former).toLowerCase() === lower))
+            );
+            return row?.identity ?? null
         };
 
     return {
@@ -59,9 +72,12 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
 
             return seats.length === 1 ? seats[0] : seats.find(seat => bare(seat) === login) ?? null
         },
-        byLogin : login => listDefinitions().some(definition => bare(definition.githubUsername) === login)
-            ? `@${login}`
-            : rows()?.find(row => bare(row.identity) === login)?.identity ?? null
+        byLogin : login => {
+            const direct = lookup(login);
+            if (direct) return direct;
+            const canonical = resolveAgentIdentityAlias(bare(login).toLowerCase())?.githubLogin;
+            return canonical ? lookup(canonical) : null
+        }
     }
 }
 
@@ -161,11 +177,12 @@ export async function benchedIdentities(readPresence) {
  * @param {Function|null} [options.readPresence] The `who_is_online` read ({@link benchedIdentities}), each pulse.
  * @returns {Function} `() → Promise<{seat: String, login: String, apiBase: String, query: Function|null, benched: Boolean}[]>`
  */
-export function seatReaders({listDefinitions, resolveCredential, apiBase = 'https://api.github.com', createQuery = token => createGithubGraphqlQuery({token, apiBase}), readPresence = null}) {
+export function seatReaders({listDefinitions, resolveCredential, apiBase = 'https://api.github.com', createQuery = token => createGithubGraphqlQuery({token, apiBase}), createRest = token => createGithubRestReader({token, apiBase}), readPresence = null}) {
     return async () => {
         const
             benched = await benchedIdentities(readPresence),
-            queries = new Map();
+            queries = new Map(),
+            rests   = new Map();
 
         return listDefinitions()
             .filter(definition => definition.githubUsername && (definition.forge ?? 'github') === 'github')
@@ -173,7 +190,8 @@ export function seatReaders({listDefinitions, resolveCredential, apiBase = 'http
                 const
                     login = String(definition.githubUsername).replace(/^@/, ''),
                     token = resolveCredential(definition.id);
-                let query = null;
+                let query = null,
+                    rest  = null;
 
                 if (token) {
                     query = queries.get(token);
@@ -181,11 +199,48 @@ export function seatReaders({listDefinitions, resolveCredential, apiBase = 'http
                         query = createQuery(token);
                         queries.set(token, query)
                     }
+                    rest = rests.get(token);
+                    if (!rest && typeof createRest === 'function') {
+                        rest = createRest(token);
+                        rests.set(token, rest)
+                    }
                 }
 
-                return {seat: `@${login}`, login, apiBase, query, benched: benched.has(presenceIdentityForAgent(definition))}
+                return {seat: `@${login}`, login, apiBase, query, rest, benched: benched.has(presenceIdentityForAgent(definition))}
             })
     }
+}
+
+/**
+ * @summary One authenticated GitHub REST GET reader bound to a seat's PAT for outside-PR repair commit
+ * diff enrichment. Never runs on ordinary untouched outside PRs.
+ * @param {Object} options
+ * @param {String|null} options.token
+ * @param {Function} [options.fetchImpl]
+ * @param {String} [options.apiBase]
+ * @param {Number} [options.timeoutMs]
+ * @returns {Function} `(restPath) => Promise<Object>`
+ */
+export function createGithubRestReader({token, fetchImpl = globalThis.fetch, apiBase = 'https://api.github.com', timeoutMs = 30000}) {
+    return async restPath => {
+        if (!token) throw new Error('no GitHub token for this read');
+        if (typeof restPath !== 'string' || !restPath.startsWith('/')) {
+            throw new Error('GitHub REST path must be relative starting with /');
+        }
+        const response = await fetchImpl(`${apiBase.replace(/\/$/, '')}${restPath}`, {
+            method : 'GET',
+            headers: {
+                Accept       : 'application/vnd.github+json',
+                Authorization: `Bearer ${token}`
+            },
+            signal : AbortSignal.timeout(timeoutMs)
+        });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok || payload === null) {
+            throw Object.assign(new Error(`GitHub REST answered ${response.status} for ${restPath}`), {status: response.status});
+        }
+        return payload;
+    };
 }
 
 const TOKEN_EXPIRATION_PATTERN = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?\s*(?:(UTC|Z)|([+-])(\d{2}):?(\d{2}))$/i;

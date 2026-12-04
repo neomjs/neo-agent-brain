@@ -64,6 +64,22 @@ function run(pulses) {
     return {transitions: states.map(state => state.transitions), states}
 }
 
+function outsideCommitMessages(head, login = 'contributor') {
+    return {
+        totalCount: 1,
+        pageInfo  : {hasNextPage: false},
+        nodes     : [{commit: {
+            oid          : head,
+            message      : 'feat: outside contribution',
+            committedDate: '2026-11-16T07:50:00Z',
+            authoredDate : '2026-11-16T07:50:00Z',
+            parents      : {totalCount: 1, nodes: [{oid: '0'.repeat(40)}]},
+            author       : {user: {__typename: 'User', login}},
+            committer    : {user: {__typename: 'User', login}}
+        }}]
+    };
+}
+
 /**
  * @summary Original provider facts for an outside red head already seen by a native reviewer.
  * @param {Object} [options]
@@ -76,6 +92,7 @@ function repairNode({runId = 'CR_1', comments = [], commentsPartial = false, che
     return {...value, id: 'PR_7', authorAssociation: 'CONTRIBUTOR', author: {__typename: 'User', login: 'contributor'},
         closingIssuesReferences: {nodes: [], pageInfo: {hasNextPage: false}},
         comments               : {nodes: comments, pageInfo: {hasPreviousPage: commentsPartial}},
+        commitMessages         : outsideCommitMessages(head, 'contributor'),
         commits                : {nodes: [{commit: {oid: head, statusCheckRollup: {state: 'FAILURE', ...(checksRead ? {
             contexts: {pageInfo: {hasNextPage: false}, nodes: [{
                 __typename: 'CheckRun', id: runId, name: 'unit', status: 'COMPLETED', conclusion: 'FAILURE',
@@ -531,9 +548,10 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
     test('outside and bot authors cannot mint seat ownership via an Authored by <Seat> body line, while registered non-bot seats preserve seat ownership across repository associations (#1008)', () => {
         const
             forgedOutside = {
-                ...node({number: 18, body: 'Authored by Ada (Claude Opus 5, Claude Code).', login: 'external-contributor', reviewers: []}),
+                ...node({number: 18, head: '1'.repeat(40), body: 'Authored by Ada (Claude Opus 5, Claude Code).', login: 'external-contributor', reviewers: []}),
                 authorAssociation: 'CONTRIBUTOR',
-                author           : {__typename: 'User', login: 'external-contributor'}
+                author           : {__typename: 'User', login: 'external-contributor'},
+                commitMessages   : outsideCommitMessages('1'.repeat(40), 'external-contributor')
             },
             registeredContributorSeat = {
                 ...node({number: 20, body: 'Authored by Ada (Claude Opus 5, Claude Code).', login: 'neo-opus-ada', reviewers: []}),
@@ -569,10 +587,11 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
         expect(OPEN_WORK_SNAPSHOT).toMatch(/checkSuites\(last:\s*100\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}/);
 
         const outsideNode = (suites, {pageInfo = {hasPreviousPage: false}, authorAssociation = 'FIRST_TIME_CONTRIBUTOR', typename = 'User', rollup = 'PENDING'} = {}) => ({
-            ...node({number: 19, body: '', login: 'contributor', reviewers: []}),
+            ...node({number: 19, head: 'a'.repeat(40), body: '', login: 'contributor', reviewers: []}),
             authorAssociation,
-            author : {__typename: typename, login: 'contributor'},
-            commits: {nodes: [{commit: {oid: 'a1', statusCheckRollup: {state: rollup}, checkSuites: {pageInfo, nodes: suites}}}]}
+            author        : {__typename: typename, login: 'contributor'},
+            commitMessages: outsideCommitMessages('a'.repeat(40), 'contributor'),
+            commits       : {nodes: [{commit: {oid: 'a'.repeat(40), statusCheckRollup: {state: rollup}, checkSuites: {pageInfo, nodes: suites}}}]}
         });
 
         // Complete backward connection (hasPreviousPage: false)
@@ -989,7 +1008,7 @@ test.describe('openWorkReducer — superseded same-SHA workflow suites deduplica
             author                 : {__typename: 'User', login: 'Raghav-dot113'},
             mergeStateStatus       : 'CLEAN',
             closingIssuesReferences: {pageInfo: {hasNextPage: false}, nodes: []},
-            commitMessages         : {pageInfo: {hasNextPage: false}, nodes: [{commit: {message: 'fix: handle GraphQL nullIfNotFound errors (#1624)'}}]},
+            commitMessages         : outsideCommitMessages(HEAD, 'Raghav-dot113'),
             comments               : {pageInfo: {hasPreviousPage: false}, nodes: []},
             commits                : {
                 nodes: [{
@@ -1471,5 +1490,53 @@ test.describe('openWorkReducer — green rollup demotes to pending while a non-r
                 {status: 'IN_PROGRESS', conclusion: null, workflowRun: {event: 'pull_request', workflow: {id: 'WF_ENGINE'}}}
             ]
         }), identities).ci).toBe('green');
+    });
+});
+
+test.describe('openWorkReducer — outside repair evidence projection (#1765)', () => {
+    test('normalizePullRequest projects outsideRepair and reviewerId from enriched commits and fails closed on truncation', () => {
+        const
+            OID_1  = '1'.repeat(40),
+            HEAD   = '2'.repeat(40),
+            BASE   = 'b'.repeat(40),
+            OPENER = {__typename: 'User', databaseId: 99, login: 'contributor'},
+            ADA    = {__typename: 'User', databaseId: 201, login: 'neo-opus-ada'},
+            baseOutside = (commitNodes, {hasNextPage = false, totalCount = commitNodes.length, enriched = null} = {}) => ({
+                ...node({number: 99, head: HEAD, rollup: 'SUCCESS', verdict: 'APPROVED', reviewers: [], login: 'contributor', body: 'Plain PR.',
+                    reviews: [{state: 'APPROVED', submittedAt: '2026-11-16T08:00:00Z', author: ADA, commit: {oid: HEAD}}]}),
+                authorAssociation: 'CONTRIBUTOR',
+                author           : OPENER,
+                baseRefOid       : BASE,
+                commitMessages   : {totalCount, pageInfo: {hasNextPage}, nodes: commitNodes},
+                ...(enriched ? {_enrichedCommits: enriched} : {}),
+                commits          : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}}}]}
+            });
+
+        const contentRow = normalizePullRequest(baseOutside([
+            {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}},
+            {commit: {oid: HEAD, message: 'fix: semantics', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}}}
+        ], {
+            enriched: [
+                {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+                {oid: HEAD, author: ADA, parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}}
+            ]
+        }), identities);
+        expect(contentRow.outsideRepair).toEqual({
+            code                : null,
+            head                : HEAD,
+            repairAuthorFamilies: [],
+            repairAuthorIds     : ['201'],
+            repairSeats         : ['@neo-opus-ada'],
+            state               : 'complete'
+        });
+        expect(contentRow.opinions[0]).toMatchObject({reviewer: '@neo-opus-ada', reviewerId: '201', state: 'APPROVED', onHead: true});
+        expect(holderOf(contentRow, {seatFamilies: {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'}})).toEqual({role: 'rotation', kind: 'review', ids: []});
+
+        // Truncated commit window -> outsideRepair unavailable -> holderOf returns unknown
+        const truncatedRow = normalizePullRequest(baseOutside([
+            {commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}}
+        ], {hasNextPage: true, totalCount: 2}), identities);
+        expect(truncatedRow.outsideRepair).toMatchObject({state: 'unavailable', code: 'repair-commit-history-unavailable'});
+        expect(holderOf(truncatedRow, {seatFamilies: {'@neo-opus-ada': 'claude'}})).toEqual({role: 'unknown', kind: null, ids: []});
     });
 });

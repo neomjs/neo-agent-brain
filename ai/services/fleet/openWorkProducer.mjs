@@ -31,6 +31,10 @@ import {
     OPEN_WORK_SNAPSHOT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_TERMINAL, OPEN_WORK_CLOSEOUT, OPEN_WORK_UNBLOCKED, openWorkQueryCost
 } from '../github-workflow/queries/openWorkQueries.mjs';
 import {
+    enrichOutsideCommitsWithDiffEvidence,
+    extractPullRequestCommits
+} from '../github-workflow/outsideRepairEvidence.mjs';
+import {
     normalizePullRequest, normalizeTerminal, normalizeCloseout, normalizeUnblocked, reduceOpenWork
 } from './openWorkReducer.mjs';
 import {redactReadFailure}                                  from './redactReadFailure.mjs';
@@ -586,10 +590,28 @@ export function createOpenWorkProducer({
                 .map(seat => seat.login)
                 .filter(Boolean))],
             searches         = {seatLogins, authoredLogins, outsideComplete: outside.complete, missedReviewers, ...(terminalIncompleteLogins.length ? {terminalIncompleteLogins} : {})},
+            enrichedOutside  = await Promise.all(outsideNodes.map(async node => {
+                const
+                    repoSlug = node?.repository?.nameWithOwner,
+                    parts    = typeof repoSlug === 'string' ? repoSlug.split('/') : [],
+                    parsed   = extractPullRequestCommits(node?.commitMessages);
+
+                if (parts.length !== 2 || !parsed.commitsComplete) return node;
+                const enrichedCommits = await enrichOutsideCommitsWithDiffEvidence({
+                    baseRefOid: node?.baseRefOid ?? null,
+                    commits   : parsed.commits,
+                    mode      : node?.author?.databaseId ? 'admitted' : 'legacy',
+                    opener    : node?.author,
+                    owner     : parts[0],
+                    repo      : parts[1],
+                    rest      : outsideReader?.rest ?? null
+                });
+                return {...node, _enrichedCommits: enrichedCommits};
+            })),
             byKey            = rows => [...new Map(rows.map(row => [row.key, row])).values()],
             rows             = byKey([
                 ...answered.flatMap(read => read.nodes.map(node => normalizePullRequest(node, identities, {apiBase: read.apiBase}))),
-                ...outsideNodes.map(node => normalizePullRequest(node, identities, {apiBase: outsideReader?.apiBase}))
+                ...enrichedOutside.map(node => normalizePullRequest(node, identities, {apiBase: outsideReader?.apiBase}))
             ]),
             terminal         = {rows: byKey(answered.flatMap(read => read.ended.nodes).map(node => normalizeTerminal(node, identities))), complete: !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.ended.complete)},
             complete         = !unread.some(owes) && !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.complete),

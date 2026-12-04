@@ -51,7 +51,8 @@
  * conflicts behind another approved PR of its repository reads `await-merge-turn`, and rebases once that PR has merged.
  */
 
-import {openWorkFreshness} from './openWorkFreshness.mjs';
+import {resolveOutsideApprovalEligibility} from '../graph/outsideCommitRepair.mjs';
+import {openWorkFreshness}                 from './openWorkFreshness.mjs';
 
 /**
  * @summary A native seat's reviewer id; a login without a seat names nobody a wake can reach.
@@ -219,35 +220,44 @@ export function activeCiRepairClassification(row) {
  *     ids: String[], targets?: String[], ahead?: String}} `targets` names the still-blocked issues an `await-prerequisite`
  *     PR closes; `ahead`, the PR an `await-merge-turn` PR waits for.
  */
-export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, disclosedFamilies = [], blockedTargets = [], targetsComplete = false,
+export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
     repo, number, head, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null} = {}) {
-    const incomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
+    const baseIncomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
     requested = Array.isArray(requested) ? requested : [];
     reviews = Array.isArray(reviews) ? reviews : [];
     opinions = Array.isArray(opinions) ? opinions : [];
     const
-        classification = activeCiRepairClassification({repo, number, head, ciRepairEvidence, ciRepairClassification}),
-        admittedTouch  = ciRepairTouchOf({repo, number, head, ciRepairRead}),
-        onHead         = state => (opinions ?? []).some(opinion => opinion.onHead && opinion.state === state),
-        finished       = ci === 'red' || ci === 'green',
-        reviewedHere   = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
+        classification     = activeCiRepairClassification({repo, number, head, ciRepairEvidence, ciRepairClassification}),
+        admittedTouch      = ciRepairTouchOf({repo, number, head, ciRepairRead}),
+        onHead             = state => (opinions ?? []).some(opinion => opinion.onHead && opinion.state === state),
+        finished           = ci === 'red' || ci === 'green',
+        reviewedHere       = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
         // The seats that judged or reviewed an earlier head and have not reviewed this one, in their list order
-        earlier      = list => [...new Set(list.filter(item => !item.onHead && !item.bot && isSeat(item.reviewer) &&
+        earlier            = list => [...new Set(list.filter(item => !item.onHead && !item.bot && isSeat(item.reviewer) &&
             !reviewedHere.has(item.reviewer)).map(item => item.reviewer))],
-        judges       = earlier(opinions ?? []),
+        judges             = earlier(opinions ?? []),
         // A judgment standing on an earlier head outranks a comment even after its seat reviewed this one
-        stands       = (opinions ?? []).some(opinion => !opinion.onHead && !opinion.bot && isSeat(opinion.reviewer)),
-        engaged      = stands ? judges : earlier(reviews),
-        untouched    = !(ci === 'red' && (classification || admittedTouch)) && !requested.length &&
+        stands             = (opinions ?? []).some(opinion => !opinion.onHead && !opinion.bot && isSeat(opinion.reviewer)),
+        engaged            = stands ? judges : earlier(reviews),
+        untouched          = !(ci === 'red' && (classification || admittedTouch)) && !requested.length &&
             !reviews.some(review => review.onHead && !review.bot) && !engaged.length,
-        eligible     = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
-        named        = eligible && Array.isArray(disclosedFamilies) && disclosedFamilies.length > 0,
-        // On a named outside PR an approval counts only from a seat of a known family the PR does not name
-        counts       = reviewer => !named || typeof seatFamilies?.[reviewer] === 'string' && !disclosedFamilies.includes(seatFamilies[reviewer]),
-        approvesHead = opinion => opinion.onHead && opinion.state === 'APPROVED' && counts(opinion.reviewer),
-        approved     = (opinions ?? []).some(approvesHead),
+        eligible           = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
+        outsideEligibility = resolveOutsideApprovalEligibility({
+            disclosedFamilies,
+            eligible,
+            head,
+            opinions,
+            outsideRepair,
+            seatFamilies
+        }),
+        incomplete         = baseIncomplete || (eligible && outsideEligibility.repairEvidenceMissing),
+        named              = outsideEligibility.named,
+        // On a named or maintainer-repaired outside PR, an approval counts only from a non-repairing seat of a known other family
+        counts             = outsideEligibility.counts,
+        approvesHead       = opinion => opinion.onHead && opinion.state === 'APPROVED' && counts(opinion),
+        approved           = outsideEligibility.approved,
         // A close target with an open blocker holds the merge for the author; an unread target cannot certify it
-        merge        = blockedTargets.length ? {role: 'author', kind: 'await-prerequisite', ids: owner?.seat ? [owner.seat] : [], targets: [...blockedTargets]}
+        merge              = blockedTargets.length ? {role: 'author', kind: 'await-prerequisite', ids: owner?.seat ? [owner.seat] : [], targets: [...blockedTargets]}
             : targetsComplete ? {role: 'operator', kind: 'merge', ids: []} : {role: 'unknown', kind: null, ids: []};
 
     // "untouched" and run-approval completeness require a complete read before handing an outside PR to the rotation

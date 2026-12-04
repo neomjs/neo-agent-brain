@@ -381,7 +381,41 @@ test.describe('validateMergeReady — the cross-family mandate', () => {
         expect(result.strictMergeReady).toBe(false);
         expect(result.blockers.some(entry => entry.includes('more commits than one read covers') && entry.includes('outside-dev'))).toBe(true);
         expect(result.advisories.some(entry => entry.includes('names no model'))).toBe(false);
-    })
+    });
+
+    test('unavailable outside repair evidence blocks and repairing seat without resolved family never advises "names no model" (#1765)', () => {
+        const unavailable = validateMergeReady(green({
+            crossFamilyVerdict: {
+                crossFamily              : null,
+                authorFamily             : null,
+                authorFamilies           : [],
+                outside                  : true,
+                repairEvidenceUnavailable: true,
+                repairEvidenceCode       : 'repair-commit-head-mismatch',
+                approvingFamilies        : ['gpt'],
+                authorLogin              : 'outside-dev'
+            }
+        }));
+        expect(unavailable.strictMergeReady).toBe(false);
+        expect(unavailable.blockers.some(entry => entry.includes('repair-commit-head-mismatch'))).toBe(true);
+        expect(unavailable.advisories.some(entry => entry.includes('names no model'))).toBe(false);
+
+        const excludedOnly = validateMergeReady(green({
+            crossFamilyVerdict: {
+                crossFamily         : false,
+                authorFamily        : null,
+                authorFamilies      : [],
+                repairAuthorIds     : ['203'],
+                excludedApprovers   : ['neo-opus-vega'],
+                outside             : true,
+                disclosureTruncated : false,
+                approvingFamilies   : [],
+                authorLogin         : 'outside-dev'
+            }
+        }));
+        expect(excludedOnly.strictMergeReady).toBe(false);
+        expect(excludedOnly.advisories.some(entry => entry.includes('names no model'))).toBe(false);
+    });
 });
 
 /**

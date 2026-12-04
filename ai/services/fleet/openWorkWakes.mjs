@@ -95,14 +95,41 @@ function hasIdentity(row) {
 }
 
 /**
- * @summary The model families an outside row names, or null.
+ * @summary The unioned author model families an outside row names (disclosed plus verified
+ * maintainer content-repair author families), or null when none apply.
  * @param {Object} row
+ * @param {Object<String, String>|null} [seatFamilies=null]
  * @returns {String[]|null}
  * @private
  */
-function labsOf(row) {
-    return row?.owner?.kind === 'outside' && Array.isArray(row.disclosedFamilies) && row.disclosedFamilies.length
-        ? row.disclosedFamilies : null
+function labsOf(row, seatFamilies = null) {
+    if (row?.owner?.kind !== 'outside') return null;
+    const families = new Set();
+    if (Array.isArray(row.disclosedFamilies)) {
+        row.disclosedFamilies.forEach(family => { if (typeof family === 'string' && family) families.add(family); });
+    }
+    if (row.outsideRepair?.state === 'complete' && row.outsideRepair.head === row.head) {
+        if (Array.isArray(row.outsideRepair.repairAuthorFamilies)) {
+            row.outsideRepair.repairAuthorFamilies.forEach(family => { if (typeof family === 'string' && family) families.add(family); });
+        }
+        if (seatFamilies && Array.isArray(row.outsideRepair.repairSeats)) {
+            row.outsideRepair.repairSeats.forEach(seat => {
+                const family = seatFamilies[seat];
+                if (typeof family === 'string' && family) families.add(family);
+            });
+        }
+    }
+    return families.size ? [...families].sort() : null;
+}
+
+/** @summary Canonical maintainer seats that pushed content repairs on this exact head. */
+function repairSeatsOf(row) {
+    return row?.owner?.kind === 'outside' &&
+        row.outsideRepair?.state === 'complete' &&
+        row.outsideRepair.head === row.head &&
+        Array.isArray(row.outsideRepair.repairSeats)
+        ? row.outsideRepair.repairSeats.filter(seat => typeof seat === 'string' && seat.length > 0)
+        : [];
 }
 
 /** @summary Copies normalized coverage diagnostics; legacy rows get no invented specific missing read. */
@@ -239,13 +266,17 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             incompleteReads = outsideRepair ? ciIncompleteReadsOf(row) : [],
             ciRepair        = outsideRepair ? {evidenceKey: knownKey, kind: classification?.kind === 'mechanical' ? 'mechanical' : 'unclassified',
                 ...(incompleteReads.length ? {incompleteReads} : {})} : null,
-            labs            = labsOf(row),
-            // A seat of a lab the PR names never picks it while another seat answers
-            sameLab         = labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [],
+            labs            = labsOf(row, seatFamilies),
+            repairSeats     = kind === 'review' ? repairSeatsOf(row) : [],
+            // A seat of a lab the PR names (or a content-repairing seat for review) never picks it while another seat answers
+            sameLab         = [...new Set([
+                ...repairSeats,
+                ...(labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [])
+            ])],
             route           = holdBaseline ? () => 'unknown' : rotationRoute,
             active          = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active') ? 'unreachable' : rotationRoute(seat),
             present         = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active' && seatPresence[seat] !== 'reachable') ? 'unreachable' : rotationRoute(seat),
-            keep            = holder ? [holder] : [],
+            keep            = [...(holder ? [holder] : []), ...repairSeats],
             // The seats this slot handed on from: a wake to one again would only repeat its first receipt
             woken           = prior?.handedFrom ?? [],
             // Prefer non-same-lab active seats, then non-same-lab dark-but-reachable seats (preserving cold wakes

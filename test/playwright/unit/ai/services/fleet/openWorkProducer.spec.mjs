@@ -1644,4 +1644,93 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
             {to: '@neo-opus-ada', number: 771, kind: 'closeout', episode: '2026-10-02T10:01:30Z'}
         ]);
     });
+
+    test('producer REST enrichment incurs zero REST calls on opener-only outside PRs and excludes content-repairing seats end-to-end (#1765 AC-5)', async () => {
+        const
+            OID_1     = '1'.repeat(40),
+            HEAD      = '2'.repeat(40),
+            BASE      = 'b'.repeat(40),
+            OPENER    = {__typename: 'User', databaseId: 99, login: 'contributor'},
+            ADA       = {__typename: 'User', databaseId: 201, login: 'neo-opus-ada'},
+            restCalls = [],
+            outsidePr = ({number, commits, approver = ADA}) => ({
+                number,
+                headRefOid              : HEAD,
+                baseRefOid              : BASE,
+                reviewDecision          : 'APPROVED',
+                mergeable               : 'MERGEABLE',
+                isDraft                 : false,
+                authorAssociation       : 'CONTRIBUTOR',
+                body                    : 'Plain outside PR.',
+                author                  : OPENER,
+                repository              : {nameWithOwner: 'acme/app'},
+                reviewRequests          : {pageInfo: {hasNextPage: false}, nodes: []},
+                latestReviews           : {pageInfo: {hasNextPage: false}, nodes: [{state: 'APPROVED', author: approver, commit: {oid: HEAD}}]},
+                latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: [{submittedAt: '2026-10-14T09:50:00Z', state: 'APPROVED', author: approver, commit: {oid: HEAD}}]},
+                comments                : {pageInfo: {hasPreviousPage: false}, nodes: []},
+                commitMessages          : {totalCount: commits.length, pageInfo: {hasNextPage: false}, nodes: commits},
+                commits                 : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}, checkSuites: {pageInfo: {hasPreviousPage: false}, nodes: []}}}]}
+            });
+
+        // 1. Untouched opener-only outside PR -> 0 REST calls, passes approval
+        const untouchedStub = github({
+            open   : [[]],
+            outside: [[outsidePr({
+                number : 301,
+                commits: [{commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}}]
+            })]]
+        });
+        const untouchedProducer = createOpenWorkProducer({
+            readers   : async () => [{seat: '@neo-opus-ada', login: 'neo-opus-ada', query: untouchedStub.query, rest: async path => { restCalls.push(path); return {}; }}],
+            repos     : async () => ['acme/app'],
+            identities,
+            now       : () => new Date('2026-10-14T10:00:00Z')
+        });
+        const untouchedPulse = await untouchedProducer.pulse();
+        expect(restCalls).toEqual([]);
+        expect(untouchedPulse.snapshot.rows['acme/app#301'].outsideRepair).toMatchObject({state: 'complete', repairSeats: [], repairAuthorIds: []});
+
+        // 2. Non-opener content repair -> REST /commits/<HEAD> classifies content, holderOf routes to rotation/review (never operator/merge)
+        const repairedStub = github({
+            open   : [[]],
+            outside: [[outsidePr({
+                number : 302,
+                commits: [
+                    {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}},
+                    {commit: {oid: HEAD,  message: 'fix: semantic tweak', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}}}
+                ]
+            })]]
+        });
+        const repairedProducer = createOpenWorkProducer({
+            readers: async () => [{
+                seat : '@neo-opus-ada',
+                login: 'neo-opus-ada',
+                query: repairedStub.query,
+                rest : async path => {
+                    restCalls.push(path);
+                    if (path === `/repos/acme/app/commits/${HEAD}`) {
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b'}]};
+                    }
+                    throw new Error('unexpected REST ' + path);
+                }
+            }],
+            repos: async () => ['acme/app'],
+            identities,
+            now  : () => new Date('2026-10-14T10:00:00Z')
+        });
+        const repairedPulse = await repairedProducer.pulse();
+        expect(restCalls).toEqual([`/repos/acme/app/commits/${HEAD}`]);
+        const row302 = repairedPulse.snapshot.rows['acme/app#302'];
+        expect(row302.outsideRepair).toMatchObject({state: 'complete', head: HEAD, repairSeats: ['@neo-opus-ada'], repairAuthorIds: ['201']});
+
+        const wakes = planOpenWorkWakes({
+            state        : repairedPulse,
+            ledger       : {pulse: '2026-10-14T09:59:00Z', holding: {}, pendingMerges: {}, baselines: {}},
+            now          : Date.parse('2026-10-14T10:00:00Z'),
+            rotationSeats: ['@neo-opus-ada', '@neo-gpt'],
+            seatFamilies : {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'},
+            routeOf      : () => 'reachable'
+        });
+        expect(wakes.wakes.map(({to, kind}) => ({to, kind}))).toEqual([{to: '@neo-gpt', kind: 'review'}]);
+    });
 });

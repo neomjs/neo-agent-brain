@@ -15,6 +15,7 @@ import {ROTATION_SILENT_MS}                                                     
 
 const START  = Date.parse('2026-10-13T12:00:00.000Z'), HEAD = 'a'.repeat(40), SEAT = '@neo-opus-ada',
     EVIDENCE = 'b'.repeat(64),
+    outsideRepair = (head = HEAD) => ({state: 'complete', head, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null}),
     at       = minute => START + minute * 60000,
     iso      = minute => new Date(at(minute)).toISOString(),
     openGate = () => ({holds: true, reason: null});
@@ -33,6 +34,7 @@ function outsideRepairState(minute, ci = 'red', evidence = {head: HEAD, key: EVI
     const value = state(minute, ci);
     Object.assign(value.snapshot.rows['acme/app#7'], {
         owner           : {kind: 'outside', seat: null, login: 'contributor'}, bot: false, authorAssociation: 'CONTRIBUTOR',
+        outsideRepair   : outsideRepair(),
         reviews         : [{reviewer: '@neo-opus-grace', state: 'COMMENTED', onHead: true, bot: false}],
         ciRepairEvidence: evidence,
         ...(incompleteReads ? {ciRepairIncompleteReads: incompleteReads} : {}),
@@ -212,7 +214,7 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
             roster = offset === 0 ? [CLAUDE, GPT] : [GPT, CLAUDE],
             named  = (minute, ci) => {
                 const value = state(minute, ci);
-                Object.assign(value.snapshot.rows['acme/app#7'], {owner: {kind: 'outside', seat: null, login: 'contributor'}, disclosedFamilies: ['claude']});
+                Object.assign(value.snapshot.rows['acme/app#7'], {owner: {kind: 'outside', seat: null, login: 'contributor'}, outsideRepair: outsideRepair(), disclosedFamilies: ['claude']});
                 return value
             },
             triage = async readFamilies => {
@@ -242,7 +244,7 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
             agents    = [{identity: SEAT, state: 'online', wake: {state: 'unknown'}}, {identity: GPT, state: 'dark', wake: {state: 'reachable'}}],
             outside   = (minute, ci) => {
                 const value = state(minute, ci);
-                Object.assign(value.snapshot.rows['acme/app#7'], {owner: {kind: 'outside', seat: null, login: 'contributor'}});
+                Object.assign(value.snapshot.rows['acme/app#7'], {owner: {kind: 'outside', seat: null, login: 'contributor'}, outsideRepair: outsideRepair()});
                 return value
             },
             wire      = (sends, readPresence) => wireFleetOpenWorkWakes({registry: {getDataDir: () => directory}, readPresence,
@@ -288,6 +290,7 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
             outside = minute => {
                 const value = state(minute, 'green');
                 value.snapshot.rows['acme/app#7'].owner = {kind: 'outside', seat: null, login: 'contributor'};
+                value.snapshot.rows['acme/app#7'].outsideRepair = outsideRepair();
                 return value
             };
 
@@ -353,6 +356,7 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
             outside = minute => {
                 const value = state(minute, 'green');
                 value.snapshot.rows['acme/app#7'].owner = {kind: 'outside', seat: null, login: 'contributor'};
+                value.snapshot.rows['acme/app#7'].outsideRepair = outsideRepair();
                 return value
             },
             slot    = () => Object.values(store.read().holding)[0];
@@ -637,6 +641,7 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
             outside = minute => {
                 const value = state(minute, 'green');
                 value.snapshot.rows['acme/app#7'].owner = {kind: 'outside', seat: null, login: 'contributor'};
+                value.snapshot.rows['acme/app#7'].outsideRepair = outsideRepair();
                 return value
             };
         for (minute = 0; minute <= 7; minute++) await round(outside(minute));
@@ -811,7 +816,7 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
                 pulses    : [{at: iso(-1500)}, {at: iso(minute), seats: [{seat: SEAT, benched: false}]}],
                 snapshot  : {closed: {}, rows: {'acme/app#42': {
                     key      : 'acme/app#42', repo: 'acme/app', number: 42, head: HEAD,
-                    owner    : {kind: 'outside', seat: null, login: 'contributor'}, ci, verdict: null,
+                    owner    : {kind: 'outside', seat: null, login: 'contributor'}, outsideRepair: outsideRepair(), ci, verdict: null,
                     mergeable: 'MERGEABLE', draft: false, bot: false, authorAssociation: 'CONTRIBUTOR',
                     runApproval, requested: [], reviews: [], opinions: [], partial: false, observedAt: iso(minute)
                 }}}
@@ -1368,7 +1373,7 @@ test.describe('wireFleetOpenWorkWakes — known-presence tiers and ownerless sil
             silentMinutes = ROTATION_SILENT_MS / 60000,
             outside       = (minute, ci) => {
                 const value = state(minute, ci);
-                Object.assign(value.snapshot.rows['acme/app#7'], {owner: {kind: 'outside', seat: null, login: 'contributor'}});
+                Object.assign(value.snapshot.rows['acme/app#7'], {owner: {kind: 'outside', seat: null, login: 'contributor'}, outsideRepair: outsideRepair()});
                 return value
             };
 
@@ -1490,6 +1495,7 @@ test.describe('wireFleetOpenWorkWakes — known-presence tiers and ownerless sil
                 'acme/app#8': {
                     key                   : 'acme/app#8', repo: 'acme/app', number: 8, head: HEAD,
                     owner                 : {kind: 'outside', seat: null, login: 'contributor'}, bot: false, authorAssociation: 'CONTRIBUTOR',
+                    outsideRepair         : outsideRepair(),
                     ci                    : outsideCi, verdict: null, mergeable: 'MERGEABLE', draft: false,
                     requested             : [], reviews: [{reviewer: '@neo-opus-grace', state: 'COMMENTED', onHead: true, bot: false}],
                     opinions              : [], partial: false, observedAt: iso(m),
@@ -1502,6 +1508,7 @@ test.describe('wireFleetOpenWorkWakes — known-presence tiers and ownerless sil
                 'acme/app#9': {
                     key      : 'acme/app#9', repo: 'acme/app', number: 9, head: HEAD,
                     owner    : {kind: 'outside', seat: null, login: 'contributor'},
+                    outsideRepair: outsideRepair(),
                     ci       : outsideCi === 'red' ? 'green' : 'pending', verdict: null, mergeable: 'MERGEABLE', draft: false,
                     requested: [], reviews: [], opinions: [], partial: false, observedAt: iso(m)
                 }
@@ -1554,6 +1561,7 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
                     'acme/app#7': {
                         key      : 'acme/app#7', repo: 'acme/app', number: 7, head: HEAD,
                         owner    : {kind: 'outside', seat: null, login: 'contributor'},
+                        outsideRepair: outsideRepair(),
                         ci       : 'red', runApproval: 'action_required', verdict: null, mergeable: 'MERGEABLE', draft: false,
                         requested: [], reviews: [], opinions: [], turns, partial: false, observedAt: iso(m)
                     }
@@ -1601,5 +1609,41 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
             expect(sends.filter(message => message.kind === 'respond-comment').map(message => message.episode)).toEqual([iso(1), iso(4)]);
             await round.stop()
         } finally { fs.rmSync(directory, {recursive: true, force: true}) }
+    });
+
+    test('wired wake round reads families when outsideRepair.repairSeats is non-empty and blocks repairing-seat approval (#1765)', async () => {
+        const
+            GPT          = '@neo-gpt',
+            offset       = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'review'])).digest().readUInt32BE(0) % 2,
+            roster       = offset === 0 ? [SEAT, GPT] : [GPT, SEAT],
+            approval     = {reviewer: SEAT, reviewerId: '201', state: 'APPROVED', onHead: true},
+            repairedRow  = (minute, ci, withApproval = true) => {
+                const value = state(minute, ci);
+                Object.assign(value.snapshot.rows['acme/app#7'], {
+                    owner        : {kind: 'outside', seat: null, login: 'contributor'},
+                    outsideRepair: {state: 'complete', head: HEAD, repairSeats: [SEAT], repairAuthorIds: ['201'], repairAuthorFamilies: [], code: null},
+                    reviews      : withApproval ? [approval] : [],
+                    opinions     : withApproval ? [approval] : []
+                });
+                return value;
+            },
+            sends        = [];
+        let   minute       = 0,
+              familyReads  = 0;
+
+        const round = createOpenWorkWakeRound({
+            store        : memoryStore(),
+            gateOf       : openGate,
+            now          : () => at(minute),
+            rotationSeats: roster,
+            readFamilies : async () => { familyReads++; return {[SEAT]: 'claude', [GPT]: 'gpt'}; },
+            admitWake    : async message => sends.push(message)
+        });
+
+        await round(repairedRow(0, 'pending', false));
+        minute = 1;
+        await round(repairedRow(1, 'green', true));
+        expect(familyReads).toBe(1);
+        expect(sends.map(({to, kind}) => ({to, kind}))).toEqual([{to: GPT, kind: 'review'}]);
     });
 });

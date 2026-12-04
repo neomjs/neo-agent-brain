@@ -533,8 +533,19 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         authorAssociation,
         body,
         commitMessages: {
-            pageInfo: {hasNextPage: commitsHasNextPage},
-            nodes   : commitMessages.map(message => ({commit: {message}}))
+            totalCount: commitMessages.length,
+            pageInfo  : {hasNextPage: commitsHasNextPage},
+            nodes     : commitMessages.map((message, index) => ({
+                commit: {
+                    oid          : index === commitMessages.length - 1 ? headRefOid : String(index + 1).padStart(40, '0'),
+                    message,
+                    committedDate: '2026-07-28T01:00:00.000Z',
+                    authoredDate : '2026-07-28T01:00:00.000Z',
+                    parents      : {totalCount: 1, nodes: [{oid: '0'.repeat(40)}]},
+                    author       : {user: authorLogin === null ? null : fixtureActor(authorLogin)},
+                    committer    : {user: authorLogin === null ? null : fixtureActor(authorLogin)}
+                }
+            }))
         },
         reviewRequests: {
             pageInfo: {hasNextPage: reviewHasNextPage, endCursor: null},
@@ -885,7 +896,85 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
 
             expect(crossFamily(result).some(entry => entry.includes('could not be evaluated'))).toBe(true);
             expect(result.predicate.advisories.some(entry => entry.includes('names no model'))).toBe(false)
-        })
+        });
+
+        test('#1765: outside PR repair commits hit REST only for non-opener commits and count content repairs against approval eligibility', async () => {
+            const OID_1 = '1'.repeat(40), BASE = 'b'.repeat(40);
+            const runWithCommits = async ({commits, comments = [], approver = 'neo-opus-vega', body = 'Resolves #1\n\nPlain PR.', restHandler}) => {
+                const pr = {
+                    ...outside({approver, body, comments}),
+                    baseRefOid    : BASE,
+                    commitMessages: {
+                        totalCount: commits.length,
+                        pageInfo  : {hasNextPage: false},
+                        nodes     : commits
+                    }
+                };
+                const baseDeps = dependencies({snapshots: [pr, pr]});
+                const restPaths = [];
+                const result = await project({
+                    ...baseDeps,
+                    rest: async (method, path) => {
+                        restPaths.push({method, path});
+                        if (path.includes('/rules/branches/')) return RULES;
+                        return restHandler(method, path);
+                    }
+                });
+                return {result, restPaths};
+            };
+
+            // 1. Untouched opener-only outside PR incurs ZERO commit/compare/tree REST calls
+            const untouched = await runWithCommits({
+                commits: [{commit: {oid: HEAD, message: 'feat: opener', committedDate: '2026-07-28T01:00:00.000Z', authoredDate: '2026-07-28T01:00:00.000Z',
+                    parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: fixtureActor('outside-dev')}}}],
+                restHandler: () => { throw new Error('must not call commit REST'); }
+            });
+            expect(untouched.result.predicate.strictMergeReady).toBe(true);
+            expect(untouched.restPaths.filter(entry => !entry.path.includes('/rules/branches/'))).toEqual([]);
+
+            // 2. Non-opener content repair by neo-opus-vega (claude) blocks neo-opus-vega and neo-opus-ada, passes neo-gpt-emmy
+            const contentCommits = [
+                {commit: {oid: OID_1, message: 'feat: opener', committedDate: '2026-07-28T01:00:00.000Z', authoredDate: '2026-07-28T01:00:00.000Z',
+                    parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: fixtureActor('outside-dev')}}},
+                {commit: {oid: HEAD, message: 'fix: adjust behavior', committedDate: '2026-07-29T01:00:00.000Z', authoredDate: '2026-07-29T01:00:00.000Z',
+                    parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: fixtureActor('neo-opus-vega')}}}
+            ];
+            const contentRest = (method, path) => {
+                expect(method).toBe('GET');
+                if (path === `/repos/neomjs/neo/commits/${HEAD}`) {
+                    return {files: [{filename: 'src/app.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b'}]};
+                }
+                throw new Error('unexpected REST path ' + path);
+            };
+            const sameSeat = await runWithCommits({commits: contentCommits, approver: 'neo-opus-vega', restHandler: contentRest});
+            expect(sameSeat.result.predicate.strictMergeReady).toBe(false);
+            expect(sameSeat.restPaths.some(entry => entry.path === `/repos/neomjs/neo/commits/${HEAD}`)).toBe(true);
+
+            const sameFamily = await runWithCommits({commits: contentCommits, approver: 'neo-opus-ada', restHandler: contentRest});
+            expect(sameFamily.result.predicate.strictMergeReady).toBe(false);
+
+            const otherFamily = await runWithCommits({commits: contentCommits, approver: 'neo-gpt-emmy', restHandler: contentRest});
+            expect(otherFamily.result.predicate.strictMergeReady).toBe(true);
+
+            // 3. Base-only merge via compare + recursive git/trees adds NO family, so neo-opus-vega still passes
+            const mergeCommits = [
+                contentCommits[0],
+                {commit: {oid: HEAD, message: "Merge branch 'dev'", committedDate: '2026-07-29T01:00:00.000Z', authoredDate: '2026-07-29T01:00:00.000Z',
+                    parents: {totalCount: 2, nodes: [{oid: OID_1}, {oid: BASE}]}, author: {user: fixtureActor('neo-opus-vega')}}}
+            ];
+            const baseMerge = await runWithCommits({
+                commits    : mergeCommits,
+                approver   : 'neo-opus-vega',
+                restHandler: (method, path) => {
+                    expect(method).toBe('GET');
+                    if (path === `/repos/neomjs/neo/compare/${BASE}...${BASE}`) return {status: 'identical'};
+                    if (path === `/repos/neomjs/neo/compare/${OID_1}...${HEAD}`) return {files: [{filename: 'README.md', status: 'modified', sha: 'sha-readme'}]};
+                    if (path === `/repos/neomjs/neo/git/trees/${BASE}?recursive=1`) return {truncated: false, tree: [{type: 'blob', path: 'README.md', sha: 'sha-readme'}]};
+                    throw new Error('unexpected REST path ' + path);
+                }
+            });
+            expect(baseMerge.result.predicate.strictMergeReady).toBe(true);
+        });
     });
 
     /**
@@ -968,7 +1057,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
 
     test('the query reads what an outside author\'s family comes from: association and every commit message', () => {
         expect(GET_MERGE_READINESS).toContain('authorAssociation');
-        expect(GET_MERGE_READINESS).toMatch(/commitMessages: commits\(first: 100\) \{\s*pageInfo \{\s*hasNextPage\s*\}\s*nodes \{\s*commit \{\s*message/)
+        expect(GET_MERGE_READINESS).toMatch(/commitMessages: commits\(first: 100\) \{\s*totalCount\s*pageInfo \{\s*hasNextPage\s*\}\s*nodes \{\s*commit \{\s*oid\s*message/)
     });
 
     test('#17373: certification availability stays named but cannot change artifact merge eligibility', async () => {

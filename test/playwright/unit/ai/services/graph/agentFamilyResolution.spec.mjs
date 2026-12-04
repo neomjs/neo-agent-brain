@@ -393,11 +393,15 @@ test.describe('ai/services/graph/agentFamilyResolution — own-entry authority',
  * roster here is explicit so each arm reads as the family table it relies on.
  */
 test.describe('ai/services/graph/agentFamilyResolution — outside authors', () => {
-    const families   = {'seat-claude': 'claude', 'seat-gpt': 'gpt'};
-    const approvedBy = (...logins) => logins.map(login => ({state: 'APPROVED', author: {login}}));
-    const outsidePr  = overrides => ({
+    const families     = {'seat-claude': 'claude', 'seat-gpt': 'gpt'};
+    const approvedBy   = (...logins) => logins.map(login => ({state: 'APPROVED', author: {login}}));
+    const OUTSIDE_HEAD = 'a'.repeat(40);
+    const outsidePr    = overrides => ({
         author           : {login: 'outside-dev'},
         authorAssociation: 'CONTRIBUTOR',
+        headRefOid       : OUTSIDE_HEAD,
+        commits          : [{oid: OUTSIDE_HEAD, author: {login: 'outside-dev'}, parents: {totalCount: 1, oids: ['0'.repeat(40)]}}],
+        commitsComplete  : true,
         body             : 'Resolves #1\n\nAuthored by Jo, assisted by Claude Opus 5.5 (Claude Code).',
         ...overrides
     });
@@ -453,5 +457,73 @@ test.describe('ai/services/graph/agentFamilyResolution — outside authors', () 
         const pr = {author: {login: 'seat-gpt'}, authorAssociation: 'CONTRIBUTOR', body: 'Generated with Claude Code.', reviews: approvedBy('seat-claude')};
 
         expect(resolveCrossFamilyVerdict(pr, families)).toMatchObject({authorFamilies: ['gpt'], outside: false, crossFamily: true})
-    })
+    });
+
+    test('maintainer content repair excludes repairing seat, resolves former login aliases, and leaves benign maintenance clear (#1765)', () => {
+        const
+            OID_1         = '1'.repeat(40),
+            OID_2         = '2'.repeat(40),
+            OID_3         = '3'.repeat(40),
+            BASE          = 'b'.repeat(40),
+            aliasFamilies = {'seat-claude': 'claude', 'seat-gpt': 'gpt', 'neo-gemini-julia': 'gemini'},
+            contentDiff   = {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]};
+
+        // AC-1 & AC-4: Former alias `neo-gemini-pro` resolves to `neo-gemini-julia` (gemini), excluding both `neo-gemini-pro` and `neo-gemini-julia` approvals
+        const aliasRepaired = outsidePr({
+            body             : 'Plain outside PR.',
+            headRefOid       : OID_2,
+            commitsTotalCount: 2,
+            commits          : [
+                {oid: OID_1, author: {login: 'outside-dev'}, parents: {totalCount: 1, oids: [BASE]}},
+                {oid: OID_2, author: {login: 'neo-gemini-pro'}, parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: contentDiff}
+            ],
+            reviews: approvedBy('neo-gemini-julia')
+        });
+        expect(resolveCrossFamilyVerdict(aliasRepaired, aliasFamilies)).toMatchObject({
+            authorFamilies   : ['gemini'],
+            repairAuthorIds  : ['neo-gemini-julia'],
+            excludedApprovers: ['neo-gemini-julia'],
+            crossFamily      : false
+        });
+        expect(resolveCrossFamilyVerdict({...aliasRepaired, reviews: approvedBy('seat-gpt')}, aliasFamilies).crossFamily).toBe(true);
+
+        // AC-2: Disclosed Claude + GPT repair requires third family (Gemini)
+        const unioned = outsidePr({
+            headRefOid       : OID_2,
+            commitsTotalCount: 2,
+            commits          : [
+                {oid: OID_1, author: {login: 'outside-dev'}, parents: {totalCount: 1, oids: [BASE]}},
+                {oid: OID_2, author: {login: 'seat-gpt'}, parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: contentDiff}
+            ],
+            reviews: approvedBy('seat-claude', 'seat-gpt')
+        });
+        expect(resolveCrossFamilyVerdict(unioned, aliasFamilies)).toMatchObject({
+            authorFamilies: ['claude', 'gpt'],
+            crossFamily   : false
+        });
+        expect(resolveCrossFamilyVerdict({...unioned, reviews: approvedBy('neo-gemini-3-1-pro')}, aliasFamilies).crossFamily).toBe(true);
+
+        // AC-3: Base-only merge adds no family; head mismatch fails closed
+        const baseMerge = outsidePr({
+            body             : 'Plain outside PR.',
+            headRefOid       : OID_2,
+            commitsTotalCount: 2,
+            commits          : [
+                {oid: OID_1, author: {login: 'outside-dev'}, parents: {totalCount: 1, oids: [BASE]}},
+                {oid: OID_2, author: {login: 'seat-gpt'}, parents: {totalCount: 2, oids: [OID_1, BASE]},
+                    diffEvidence: {complete: true, merge: {baseParentVerified: true, everyChangedFileMatchesBaseParent: true, filesComplete: true}}}
+            ],
+            reviews: approvedBy('seat-gpt')
+        });
+        expect(resolveCrossFamilyVerdict(baseMerge, aliasFamilies)).toMatchObject({
+            authorFamilies : [],
+            repairAuthorIds: [],
+            crossFamily    : null
+        });
+        expect(resolveCrossFamilyVerdict({...aliasRepaired, headRefOid: OID_3}, aliasFamilies)).toMatchObject({
+            repairEvidenceUnavailable: true,
+            repairEvidenceCode       : 'repair-commit-head-mismatch',
+            crossFamily              : null
+        });
+    });
 });

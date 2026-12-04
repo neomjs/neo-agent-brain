@@ -3,6 +3,7 @@ import {validateFoundingFamilySeed}                                from '../../g
 import {stringifyCanonicalJson}                                    from '../shared/canonicalJson.mjs';
 import {isIdentityPublicationFamily, isIdentityPublicationSubject} from '../shared/identityPublicationOperation.mjs';
 import {disclosedFamiliesOf}                                       from './disclosedModelFamilies.mjs';
+import {evaluateOutsideRepairCommits}                              from './outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/graph/admittedFamilyResolution
@@ -213,21 +214,56 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
         const outside = !openerProjection && !selfProjection && typeof pr.authorAssociation === 'string' &&
             !MEMBER_ASSOCIATIONS.has(pr.authorAssociation);
         const result = {...metadata, qualified: false, authorFamily: null, authorFamilies: [], outside,
-            authorLogin          : selfProjection ? selfId.replace(/^@/, '') : opener.login,
-            disclosureTruncated  : outside && Boolean(pr.disclosureTruncated), approvingFamilies: [],
-            unclassifiedApprovers: [], approvalsTruncated: Boolean(pr.approvalsTruncated), crossFamily: null};
+            authorLogin            : selfProjection ? selfId.replace(/^@/, '') : opener.login,
+            disclosureTruncated    : outside && Boolean(pr.disclosureTruncated), approvingFamilies: [],
+            excludedApprovers      : [],
+            repairAuthorIds        : [],
+            repairAuthorLogins     : [],
+            repairAuthorFamilies   : [],
+            repairEvidenceUnavailable: false,
+            unclassifiedApprovers  : [], approvalsTruncated: Boolean(pr.approvalsTruncated), crossFamily: null};
         const refuse = code => freeze({...result, code});
         if (metadata.sourceState !== 'available') return freeze(result);
         if (!opener.databaseId) return refuse('family-actor-unbound');
         const createdAt = timestamp(pr.createdAt);
         if (createdAt === null || createdAt > observationTime) return refuse('author-family-unclassified');
 
+        let repairFailureCode = null;
         if (outside) {
             const disclosed = pr.disclosedFamilies ?? disclosedFamiliesOf(pr);
             if (!Array.isArray(disclosed) || [...disclosed].some(family => !isIdentityPublicationFamily(family))) {
                 return refuse('author-disclosure-unavailable');
             }
-            result.authorFamilies = [...new Set(disclosed)].sort();
+            const repair = evaluateOutsideRepairCommits({
+                assistanceReceipts  : pr.assistanceReceipts ?? [],
+                commits             : pr.commits,
+                commitsComplete     : pr.commitsComplete === true,
+                commitsTotalCount   : pr.commitsTotalCount ?? null,
+                headRefOid          : pr.headRefOid ?? null,
+                mode                : 'admitted',
+                opener,
+                resolveActorIdentity: (actor, commit) => {
+                    const commitTime = timestamp(commit?.committedDate ?? commit?.authoredDate);
+                    const classified = classifyActor(actor, commitTime);
+                    return {
+                        classified: classified.classified,
+                        code      : classified.code ?? 'repair-author-family-unclassified',
+                        family    : classified.family,
+                        id        : classified.databaseId,
+                        login     : classified.login
+                    };
+                }
+            });
+            if (repair.state !== 'complete') {
+                result.repairEvidenceUnavailable = true;
+                repairFailureCode = repair.code ?? 'repair-commit-history-unavailable';
+                result.authorFamilies = [...new Set(disclosed)].sort();
+            } else {
+                result.repairAuthorIds      = [...repair.repairAuthorIds];
+                result.repairAuthorLogins   = [...repair.repairAuthorLogins];
+                result.repairAuthorFamilies = [...repair.repairAuthorFamilies];
+                result.authorFamilies       = [...new Set([...disclosed, ...repair.repairAuthorFamilies])].sort();
+            }
         } else {
             if (!openerProjection) return refuse('author-family-unclassified');
             const authors  = new Set([openerProjection, ...(selfProjection ? [selfProjection] : [])]);
@@ -250,12 +286,23 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
             return result.approvalsTruncated ? refuse('approval-history-unavailable') :
                 freeze({...result, qualified: true, code: null, crossFamily: false});
         }
-        result.approvingFamilies = [...new Set(approvals.filter(review => review.classified).map(review => review.family))].sort();
-        result.unclassifiedApprovers = approvals.filter(review => !review.classified).map(review => review.login).filter(Boolean);
+        const excludedIds = new Set(result.repairAuthorIds);
+        const excludedApprovals = approvals.filter(review => review.databaseId && excludedIds.has(review.databaseId));
+        const eligibleApprovals = approvals.filter(review => !(review.databaseId && excludedIds.has(review.databaseId)));
+        result.excludedApprovers = [...new Set(excludedApprovals.map(review => review.login).filter(Boolean))].sort();
+        if (eligibleApprovals.length === 0) {
+            return result.approvalsTruncated ? refuse('approval-history-unavailable') :
+                freeze({...result, qualified: true, code: null, crossFamily: false});
+        }
+        result.approvingFamilies = [...new Set(eligibleApprovals.filter(review => review.classified).map(review => review.family))].sort();
+        result.unclassifiedApprovers = eligibleApprovals.filter(review => !review.classified).map(review => review.login).filter(Boolean);
         if (!result.approvingFamilies.length) return refuse('approval-family-unclassified');
-        const crossFamily = result.authorFamilies.length ? result.approvingFamilies.some(family => !result.authorFamilies.includes(family)) : null;
+        const crossFamily = result.authorFamilies.length
+            ? result.approvingFamilies.some(family => !result.authorFamilies.includes(family))
+            : result.repairAuthorIds.length ? true : null;
         if (crossFamily === false && result.approvalsTruncated) return refuse('approval-history-unavailable');
         if (crossFamily !== false && result.disclosureTruncated) return refuse('author-disclosure-unavailable');
+        if (crossFamily !== false && result.repairEvidenceUnavailable) return refuse(repairFailureCode ?? 'repair-commit-history-unavailable');
         return freeze({...result, qualified: true, code: null, crossFamily});
     };
     return Object.freeze({...metadata, classifyActor, classifyReviewer, groupReviews, resolveVerdict});

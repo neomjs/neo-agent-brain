@@ -93,6 +93,7 @@ export const GET_MERGE_READINESS = `
         state
         mergedAt
         baseRefName
+        baseRefOid
         headRefOid
         mergeStateStatus
         reviewDecision
@@ -104,12 +105,36 @@ export const GET_MERGE_READINESS = `
           ... on User { databaseId }
         }
         commitMessages: commits(first: 100) {
+          totalCount
           pageInfo {
             hasNextPage
           }
           nodes {
             commit {
+              oid
               message
+              committedDate
+              authoredDate
+              parents(first: 3) {
+                totalCount
+                nodes {
+                  oid
+                }
+              }
+              author {
+                user {
+                  __typename
+                  login
+                  databaseId
+                }
+              }
+              committer {
+                user {
+                  __typename
+                  login
+                  databaseId
+                }
+              }
             }
           }
         }
@@ -157,8 +182,11 @@ export const GET_MERGE_READINESS = `
           nodes {
             databaseId
             createdAt
+            authorAssociation
             author {
+              __typename
               login
+              ... on User { databaseId }
             }
             body
           }
@@ -256,11 +284,19 @@ export const FETCH_FAMILY_REVIEW_SUMMARIES = `
     repository(owner: $owner, name: $repo) {
       pullRequests(first: $limit, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
         nodes {
-          number title url body createdAt updatedAt isDraft headRefOid authorAssociation
+          number title url body createdAt updatedAt isDraft baseRefOid headRefOid authorAssociation
           author { __typename login ... on User { databaseId } }
           commitMessages: commits(first: 100) {
+            totalCount
             pageInfo { hasNextPage }
-            nodes { commit { message } }
+            nodes {
+              commit {
+                oid message committedDate authoredDate
+                parents(first: 3) { totalCount nodes { oid } }
+                author { user { __typename login databaseId } }
+                committer { user { __typename login databaseId } }
+              }
+            }
           }
           reviewRequests(first: 100) {
             nodes { requestedReviewer { __typename ... on User { login } ... on Team { name slug } } }
@@ -269,7 +305,7 @@ export const FETCH_FAMILY_REVIEW_SUMMARIES = `
             pageInfo { hasPreviousPage }
             nodes { state submittedAt body commit { oid } author { __typename login ... on User { databaseId } } }
           }
-          comments(last: 100) { nodes { body createdAt author { login } } }
+          comments(last: 100) { nodes { body createdAt authorAssociation author { __typename login ... on User { databaseId } } } }
         }
       }
     }

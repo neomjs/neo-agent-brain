@@ -25,6 +25,9 @@ const
                 mergeable: 'MERGEABLE', draft: false, owner: {kind: 'seat', seat: ADA},
                 requested: [], reviews: [], opinions: [], blockedTargets: [], targetsComplete: true, partial: false, observedAt: iso(minute), ...overrides
             };
+            if (row.owner?.kind === 'outside' && !Object.hasOwn(overrides, 'outsideRepair')) {
+                row.outsideRepair = {state: 'complete', head: row.head, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null};
+            }
             row.key = `${row.repo}#${row.number}`;
             return [row.key, row]
         }))}, ...overrides
@@ -575,6 +578,19 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
                 reviewRequests          : {pageInfo: {hasNextPage: false}, nodes: []},
                 latestReviews           : {pageInfo: {hasNextPage: false}, nodes: []},
                 latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: []},
+                commitMessages          : {
+                    totalCount: 1,
+                    pageInfo  : {hasNextPage: false},
+                    nodes     : [{commit: {
+                        oid          : HEAD,
+                        message      : 'feat: outside contribution',
+                        committedDate: '2026-10-13T11:50:00.000Z',
+                        authoredDate : '2026-10-13T11:50:00.000Z',
+                        parents      : {totalCount: 1, nodes: [{oid: '0'.repeat(40)}]},
+                        author       : {user: {__typename: typename, login}},
+                        committer    : {user: {__typename: typename, login}}
+                    }}]
+                },
                 commits                 : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: rollup}, checkSuites: {pageInfo: {hasPreviousPage: false}, nodes: []}}}]}
             }),
             outsideRow = {
@@ -2176,5 +2192,28 @@ test.describe('openWorkWakes — known-presence rotation tiers and ownerless sil
             holder: GPT,
             to    : escWake.to === ADA ? GEMINI : ADA
         }])
+    });
+
+    test('rotation review wakes exclude the repairing seat and unioned author families (#1765)', () => {
+        const
+            VEGA     = '@neo-opus-vega',
+            outside  = {kind: 'outside', seat: null, login: 'contributor'},
+            families = {[ADA]: 'claude', [VEGA]: 'claude', [GPT]: 'gpt'},
+            offset   = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'review'])).digest().readUInt32BE(0) % 3,
+            // Ensure plain hash pick lands on ADA (repairing seat) while VEGA is same-family and GPT is the only eligible seat
+            roster   = Object.assign([], {[offset]: ADA, [(offset + 1) % 3]: VEGA, [(offset + 2) % 3]: GPT}),
+            approval = {reviewer: ADA, reviewerId: '201', state: 'APPROVED', onHead: true},
+            repaired = {
+                owner        : outside,
+                ci           : 'green',
+                reviews      : [approval],
+                opinions     : [approval],
+                outsideRepair: {state: 'complete', head: HEAD, repairSeats: [ADA], repairAuthorIds: ['201'], repairAuthorFamilies: [], code: null}
+            },
+            run      = journey();
+
+        run.step(0, [{...repaired, ci: 'pending', reviews: [], opinions: []}], {}, {rotationSeats: roster, seatFamilies: families});
+        const woken = run.step(1, [repaired], {}, {rotationSeats: roster, seatFamilies: families}).wakes;
+        expect(woken.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: GPT, role: 'rotation', kind: 'review'}]);
     });
 });

@@ -49,6 +49,7 @@ function snapshotQuery(name, includeOutside = false) {
           isDraft
           headRefOid
           baseRefName
+          ${includeOutside ? 'baseRefOid' : ''}
           reviewDecision
           mergeable
           mergeStateStatus
@@ -57,6 +58,7 @@ function snapshotQuery(name, includeOutside = false) {
           author {
             __typename
             login
+            ${includeOutside ? '... on User { databaseId }' : ''}
           }
           repository {
             nameWithOwner
@@ -76,12 +78,36 @@ function snapshotQuery(name, includeOutside = false) {
             }
           }
           commitMessages: commits(first: 100) {
+            ${includeOutside ? 'totalCount' : ''}
             pageInfo {
               hasNextPage
             }
             nodes {
               commit {
                 message
+                ${includeOutside ? `oid
+                committedDate
+                authoredDate
+                parents(first: 3) {
+                  totalCount
+                  nodes {
+                    oid
+                  }
+                }
+                author {
+                  user {
+                    __typename
+                    login
+                    databaseId
+                  }
+                }
+                committer {
+                  user {
+                    __typename
+                    login
+                    databaseId
+                  }
+                }` : ''}
               }
             }
           }
@@ -136,6 +162,7 @@ function snapshotQuery(name, includeOutside = false) {
               author {
                 __typename
                 ... on Node { id }
+                ${includeOutside ? '... on User { databaseId }' : ''}
                 login
               }
               commit {
