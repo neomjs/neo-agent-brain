@@ -1,6 +1,7 @@
 import {setup}                     from '../../../../setup.mjs';
 import {createHash}                from 'node:crypto';
 import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const appName                    = 'PullRequestServiceTest';
 const skipCiGitHubAuth           = !!process.env.NEO_TEST_SKIP_CI;
@@ -532,21 +533,13 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         author        : authorLogin === null ? null : {login: authorLogin},
         authorAssociation,
         body,
-        commitMessages: {
-            totalCount: commitMessages.length,
-            pageInfo  : {hasNextPage: commitsHasNextPage},
-            nodes     : commitMessages.map((message, index) => ({
-                commit: {
-                    oid          : index === commitMessages.length - 1 ? headRefOid : String(index + 1).padStart(40, '0'),
-                    message,
-                    committedDate: '2026-07-28T01:00:00.000Z',
-                    authoredDate : '2026-07-28T01:00:00.000Z',
-                    parents      : {totalCount: 1, nodes: [{oid: '0'.repeat(40)}]},
-                    author       : {user: authorLogin === null ? null : fixtureActor(authorLogin)},
-                    committer    : {user: authorLogin === null ? null : fixtureActor(authorLogin)}
-                }
-            }))
-        },
+        commitMessages: outsideCommitMessages({
+            head       : headRefOid,
+            author     : authorLogin === null ? null : fixtureActor(authorLogin),
+            messages   : commitMessages,
+            hasNextPage: commitsHasNextPage,
+            date       : '2026-07-28T01:00:00.000Z'
+        }),
         reviewRequests: {
             pageInfo: {hasNextPage: reviewHasNextPage, endCursor: null},
             nodes   : reviewers.map(login => ({
@@ -925,16 +918,15 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
                 });
                 return {result, restPaths};
             };
-            const mergeRest = (branchFile, baseFile) => (method, path) => {
-                expect(method).toBe('GET');
-                if (path === `/repos/neomjs/neo/compare/${BASE}...${BASE}`) return {status: 'identical'};
-                if (path === `/repos/neomjs/neo/compare/${OID_1}...${HEAD}`) return {files: [{filename: baseFile, status: 'modified', sha: 'sha-base'}]};
-                if (path === `/repos/neomjs/neo/compare/${OID_1}...${BASE}`) return {merge_base_commit: {sha: MERGE_BASE}};
-                if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${OID_1}`) return {files: [{filename: branchFile, status: 'modified', sha: 'sha-branch'}]};
-                if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${BASE}`) return {files: [{filename: baseFile, status: 'modified', sha: 'sha-base'}]};
-                if (path === `/repos/neomjs/neo/git/trees/${BASE}?recursive=1`) return {truncated: false, tree: [{type: 'blob', path: baseFile, sha: 'sha-base'}]};
-                throw new Error('unexpected REST path ' + path);
-            };
+            const mergeRest = (branchFile, baseFile) => mockMergeRest({
+                base        : BASE,
+                head        : HEAD,
+                branchHead  : OID_1,
+                mergeBase   : MERGE_BASE,
+                branchFile,
+                baseFile,
+                assertMethod: method => expect(method).toBe('GET')
+            });
 
             // 1. Opener-only outside PR incurs zero commit/compare/tree REST calls
             const untouched = await runWithCommits({

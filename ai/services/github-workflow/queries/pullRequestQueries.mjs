@@ -83,6 +83,54 @@ export const GET_CONVERSATION = `
  * - $repo: String! - Repository name
  * - $prNumber: Int! - Pull request number
  */
+
+/**
+ * Shared GraphQL commit-history fields required for outside-PR repair-author classification.
+ */
+export const OUTSIDE_COMMIT_FIELDS = `
+  oid
+  message
+  committedDate
+  authoredDate
+  parents(first: 3) {
+    totalCount
+    nodes {
+      oid
+    }
+  }
+  author {
+    user {
+      __typename
+      login
+      databaseId
+    }
+  }
+  committer {
+    user {
+      __typename
+      login
+      databaseId
+    }
+  }
+`;
+
+/**
+ * Shared GraphQL `commitMessages: commits(first: 100)` connection fragment for outside-PR repair evaluation.
+ */
+export const OUTSIDE_COMMITS_CONNECTION = `
+  commitMessages: commits(first: 100) {
+    totalCount
+    pageInfo {
+      hasNextPage
+    }
+    nodes {
+      commit {
+        ${OUTSIDE_COMMIT_FIELDS}
+      }
+    }
+  }
+`;
+
 export const GET_MERGE_READINESS = `
   query GetMergeReadiness($owner: String!, $repo: String!, $prNumber: Int!) {
     viewer { __typename login databaseId }
@@ -104,40 +152,7 @@ export const GET_MERGE_READINESS = `
           login
           ... on User { databaseId }
         }
-        commitMessages: commits(first: 100) {
-          totalCount
-          pageInfo {
-            hasNextPage
-          }
-          nodes {
-            commit {
-              oid
-              message
-              committedDate
-              authoredDate
-              parents(first: 3) {
-                totalCount
-                nodes {
-                  oid
-                }
-              }
-              author {
-                user {
-                  __typename
-                  login
-                  databaseId
-                }
-              }
-              committer {
-                user {
-                  __typename
-                  login
-                  databaseId
-                }
-              }
-            }
-          }
-        }
+        ${OUTSIDE_COMMITS_CONNECTION}
         reviewRequests(first: 100) {
           pageInfo {
             hasNextPage
@@ -286,18 +301,7 @@ export const FETCH_FAMILY_REVIEW_SUMMARIES = `
         nodes {
           number title url body createdAt updatedAt isDraft baseRefOid headRefOid authorAssociation
           author { __typename login ... on User { databaseId } }
-          commitMessages: commits(first: 100) {
-            totalCount
-            pageInfo { hasNextPage }
-            nodes {
-              commit {
-                oid message committedDate authoredDate
-                parents(first: 3) { totalCount nodes { oid } }
-                author { user { __typename login databaseId } }
-                committer { user { __typename login databaseId } }
-              }
-            }
-          }
+          ${OUTSIDE_COMMITS_CONNECTION}
           reviewRequests(first: 100) {
             nodes { requestedReviewer { __typename ... on User { login } ... on Team { name slug } } }
           }

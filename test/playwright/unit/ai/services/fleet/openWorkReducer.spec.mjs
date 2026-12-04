@@ -9,6 +9,7 @@ import {
     reduceOpenWork
 } from '../../../../../../ai/services/fleet/openWorkReducer.mjs';
 import {OPEN_WORK_CLOSEOUT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_SNAPSHOT, openWorkQueryCost} from '../../../../../../ai/services/github-workflow/queries/openWorkQueries.mjs';
+import {outsideCommitMessages}                                                                from '../../helpers/outsideRepairFixtures.mjs';
 
 const identities = {
     byLogin: login => ({'neo-opus-ada': '@neo-opus-ada', 'neo-gpt': '@neo-gpt', 'neo-gpt-emmy': '@neo-gpt-emmy'})[login] ?? null,
@@ -64,22 +65,6 @@ function run(pulses) {
     return {transitions: states.map(state => state.transitions), states}
 }
 
-function outsideCommitMessages(head, login = 'contributor') {
-    return {
-        totalCount: 1,
-        pageInfo  : {hasNextPage: false},
-        nodes     : [{commit: {
-            oid          : head,
-            message      : 'feat: outside contribution',
-            committedDate: '2026-11-16T07:50:00Z',
-            authoredDate : '2026-11-16T07:50:00Z',
-            parents      : {totalCount: 1, nodes: [{oid: '0'.repeat(40)}]},
-            author       : {user: {__typename: 'User', login}},
-            committer    : {user: {__typename: 'User', login}}
-        }}]
-    };
-}
-
 /**
  * @summary Original provider facts for an outside red head already seen by a native reviewer.
  * @param {Object} [options]
@@ -92,7 +77,7 @@ function repairNode({runId = 'CR_1', comments = [], commentsPartial = false, che
     return {...value, id: 'PR_7', authorAssociation: 'CONTRIBUTOR', author: {__typename: 'User', login: 'contributor'},
         closingIssuesReferences: {nodes: [], pageInfo: {hasNextPage: false}},
         comments               : {nodes: comments, pageInfo: {hasPreviousPage: commentsPartial}},
-        commitMessages         : outsideCommitMessages(head, 'contributor'),
+        commitMessages         : outsideCommitMessages({head, author: {__typename: 'User', login: 'contributor'}}),
         commits                : {nodes: [{commit: {oid: head, statusCheckRollup: {state: 'FAILURE', ...(checksRead ? {
             contexts: {pageInfo: {hasNextPage: false}, nodes: [{
                 __typename: 'CheckRun', id: runId, name: 'unit', status: 'COMPLETED', conclusion: 'FAILURE',
@@ -551,7 +536,7 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
                 ...node({number: 18, head: '1'.repeat(40), body: 'Authored by Ada (Claude Opus 5, Claude Code).', login: 'external-contributor', reviewers: []}),
                 authorAssociation: 'CONTRIBUTOR',
                 author           : {__typename: 'User', login: 'external-contributor'},
-                commitMessages   : outsideCommitMessages('1'.repeat(40), 'external-contributor')
+                commitMessages   : outsideCommitMessages({head: '1'.repeat(40), author: {__typename: 'User', login: 'external-contributor'}})
             },
             registeredContributorSeat = {
                 ...node({number: 20, body: 'Authored by Ada (Claude Opus 5, Claude Code).', login: 'neo-opus-ada', reviewers: []}),
@@ -590,7 +575,7 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
             ...node({number: 19, head: 'a'.repeat(40), body: '', login: 'contributor', reviewers: []}),
             authorAssociation,
             author        : {__typename: typename, login: 'contributor'},
-            commitMessages: outsideCommitMessages('a'.repeat(40), 'contributor'),
+            commitMessages: outsideCommitMessages({head: 'a'.repeat(40), author: {__typename: 'User', login: 'contributor'}}),
             commits       : {nodes: [{commit: {oid: 'a'.repeat(40), statusCheckRollup: {state: rollup}, checkSuites: {pageInfo, nodes: suites}}}]}
         });
 
@@ -1008,7 +993,7 @@ test.describe('openWorkReducer — superseded same-SHA workflow suites deduplica
             author                 : {__typename: 'User', login: 'Raghav-dot113'},
             mergeStateStatus       : 'CLEAN',
             closingIssuesReferences: {pageInfo: {hasNextPage: false}, nodes: []},
-            commitMessages         : outsideCommitMessages(HEAD, 'Raghav-dot113'),
+            commitMessages         : outsideCommitMessages({head: HEAD, author: {__typename: 'User', login: 'Raghav-dot113'}}),
             comments               : {pageInfo: {hasPreviousPage: false}, nodes: []},
             commits                : {
                 nodes: [{

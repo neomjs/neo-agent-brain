@@ -5,6 +5,7 @@ import {setup}                           from '../../../../setup.mjs';
 import {createIdentityPublicationClient} from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
 import {compileFoundingFamilySeed}       from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {familyMembershipKey}             from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {outsideCommitMessages}           from '../../helpers/outsideRepairFixtures.mjs';
 
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'PullRequestFamilyDecisionsTest'}});
 
@@ -379,19 +380,12 @@ test.describe('PullRequestService admitted family decision boundary', () => {
         const outsideAuthor = {__typename: 'User', databaseId: 99, login: 'outside'};
         const pr            = {...pullRequest(), body: '', authorAssociation: 'CONTRIBUTOR',
             author        : outsideAuthor,
-            commitMessages: {
-                totalCount: 1,
-                pageInfo  : {hasNextPage: false},
-                nodes     : [{commit: {
-                    oid          : HEAD,
-                    message      : '',
-                    committedDate: '2026-07-29T02:00:00.000Z',
-                    authoredDate : '2026-07-29T02:00:00.000Z',
-                    parents      : {totalCount: 1, nodes: [{oid: '0'.repeat(40)}]},
-                    author       : {user: outsideAuthor},
-                    committer    : {user: outsideAuthor}
-                }}]
-            }};
+            commitMessages: outsideCommitMessages({
+                head   : HEAD,
+                author : outsideAuthor,
+                messages: [''],
+                date   : '2026-07-29T02:00:00.000Z'
+            })};
         const {client, calls} = sourceFixture({response: () => ({state: 'available',
             snapshot: familySnapshot({reviewerSwitched: true})})});
         const restCalls = [];
@@ -424,15 +418,12 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                 ...pullRequest(), body: '', baseRefOid: BASE, authorAssociation: 'CONTRIBUTOR', author: outsideAuthor,
                 reviews       : {nodes: [{state: 'APPROVED', author: reviewer, submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: reviewCommitOid}}], pageInfo: {hasPreviousPage: false}},
                 comments      : {nodes: comments, pageInfo: {hasPreviousPage: false}},
-                commitMessages: {
-                    totalCount: 2, pageInfo: {hasNextPage: false},
-                    nodes     : [
-                        {commit: {oid: OID_1, message: 'feat: outside', committedDate: '2026-07-29T02:00:00.000Z', authoredDate: '2026-07-29T02:00:00.000Z',
-                            parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: outsideAuthor}, committer: {user: outsideAuthor}}},
-                        {commit: {oid: HEAD, message: 'fix: follow-up', committedDate: '2026-07-29T06:30:00.000Z', authoredDate: '2026-07-29T06:30:00.000Z',
-                            parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: repairActor}, committer: {user: repairActor}}}
+                commitMessages: outsideCommitMessages({
+                    messages: [
+                        {oid: OID_1, message: 'feat: outside', parents: [BASE], author: outsideAuthor, committer: outsideAuthor, date: '2026-07-29T02:00:00.000Z'},
+                        {oid: HEAD, message: 'fix: follow-up', parents: [OID_1], author: repairActor, committer: repairActor, date: '2026-07-29T06:30:00.000Z'}
                     ]
-                }
+                })
             };
             const batch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, {
                 query: async () => ({viewer, repository: {pullRequests: {nodes: [node]}}}),

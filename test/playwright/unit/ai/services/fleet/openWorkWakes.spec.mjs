@@ -7,6 +7,7 @@ import {
     OPEN_WORK_SNAPSHOT,
     OPEN_WORK_TERMINAL
 } from '../../../../../../ai/services/github-workflow/queries/openWorkQueries.mjs';
+import {completeOutsideRepair} from '../../helpers/outsideRepairFixtures.mjs';
 
 const
     START   = Date.parse('2026-10-13T12:00:00.000Z'),
@@ -26,7 +27,7 @@ const
                 requested: [], reviews: [], opinions: [], blockedTargets: [], targetsComplete: true, partial: false, observedAt: iso(minute), ...overrides
             };
             if (row.owner?.kind === 'outside' && !Object.hasOwn(overrides, 'outsideRepair')) {
-                row.outsideRepair = {state: 'complete', head: row.head, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null};
+                row.outsideRepair = completeOutsideRepair(row.head);
             }
             row.key = `${row.repo}#${row.number}`;
             return [row.key, row]
@@ -2208,7 +2209,7 @@ test.describe('openWorkWakes — known-presence rotation tiers and ownerless sil
                 ci           : 'green',
                 reviews      : [approval],
                 opinions     : [approval],
-                outsideRepair: {state: 'complete', head: HEAD, repairSeats: [ADA], repairAuthorIds: ['201'], repairAuthorFamilies: [], code: null}
+                outsideRepair: completeOutsideRepair(HEAD, {repairSeats: [ADA], repairAuthorIds: ['201']})
             },
             run      = journey();
 

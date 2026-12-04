@@ -12,6 +12,7 @@ import * as queryDocuments                            from '../../../../../../ai
 import {
     OPEN_WORK_CLOSEOUT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_SNAPSHOT, OPEN_WORK_TERMINAL, OPEN_WORK_UNBLOCKED, openWorkQueryCost
 } from '../../../../../../ai/services/github-workflow/queries/openWorkQueries.mjs';
+import {outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const identities = {
     byLogin: login => ({'neo-opus-ada': '@neo-opus-ada', 'neo-gpt': '@neo-gpt'})[login] ?? null,
@@ -1668,7 +1669,7 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
                 latestReviews           : {pageInfo: {hasNextPage: false}, nodes: [{state: 'APPROVED', author: approver, commit: {oid: HEAD}}]},
                 latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: [{submittedAt: '2026-10-14T09:50:00Z', state: 'APPROVED', author: approver, commit: {oid: HEAD}}]},
                 comments                : {pageInfo: {hasPreviousPage: false}, nodes: []},
-                commitMessages          : {totalCount: commits.length, pageInfo: {hasNextPage: false}, nodes: commits},
+                commitMessages          : outsideCommitMessages({messages: commits}),
                 commits                 : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}, checkSuites: {pageInfo: {hasPreviousPage: false}, nodes: []}}}]}
             });
 

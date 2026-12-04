@@ -1,4 +1,10 @@
-import {isGitHubWebFlow, normalizeCommitActor, sameCommitActor} from '../graph/outsideCommitRepair.mjs';
+import {disclosedFamiliesOf} from '../graph/disclosedModelFamilies.mjs';
+import {
+    collectAssistancePushRecords,
+    lowerOid,
+    nonOpenerCommitActors,
+    normalizeCommitActor
+} from '../graph/outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/github-workflow/outsideRepairEvidence
@@ -8,10 +14,8 @@ import {isGitHubWebFlow, normalizeCommitActor, sameCommitActor} from '../graph/o
  */
 
 const
-    COMMIT_OID_RE    = /^[a-f0-9]{40}$/i,
-    REST_FILES_LIMIT = 300;
-
-const lowerOid = value => typeof value === 'string' && COMMIT_OID_RE.test(value) ? value.toLowerCase() : null;
+    MEMBER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']),
+    REST_FILES_LIMIT    = 300;
 
 const filePathsOf = files => new Set(
     files.flatMap(file => [file?.filename, file?.previous_filename].filter(name => typeof name === 'string' && name.length > 0))
@@ -20,9 +24,11 @@ const filePathsOf = files => new Set(
 /**
  * @summary Normalizes one GraphQL PullRequestCommit node into the shared pure commit shape.
  * @param {Object|null} node
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeMessage=false]
  * @returns {Object|null}
  */
-export function normalizeGraphqlCommitNode(node) {
+export function normalizeGraphqlCommitNode(node, {includeMessage = false} = {}) {
     const commit = node?.commit ?? node;
     if (!commit || typeof commit !== 'object') return null;
 
@@ -38,7 +44,7 @@ export function normalizeGraphqlCommitNode(node) {
         committedDate: typeof commit.committedDate === 'string' ? commit.committedDate : null,
         committer    : Object.hasOwn(commit, 'committer') ? normalizeCommitActor(committerUser) : null,
         ...(commit.diffEvidence ? {diffEvidence: commit.diffEvidence} : {}),
-        message: typeof commit.message === 'string' ? commit.message : null,
+        ...(includeMessage ? {message: typeof commit.message === 'string' ? commit.message : null} : {}),
         oid    : lowerOid(commit.oid),
         parents: {
             oids      : parentOids,
@@ -51,20 +57,56 @@ export function normalizeGraphqlCommitNode(node) {
  * @summary Extracts `{commits, commitsComplete, commitsTotalCount}` from a GraphQL PR connection
  * (`commitMessages` or `commits`), preserving truncation and count mismatches honestly.
  * @param {Object|null|undefined} connection
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeMessage=false]
  * @returns {{commits: Object[]|null, commitsComplete: Boolean, commitsTotalCount: Number|null}}
  */
-export function extractPullRequestCommits(connection) {
+export function extractPullRequestCommits(connection, {includeMessage = false} = {}) {
     if (!connection || !Array.isArray(connection.nodes)) {
         return {commits: null, commitsComplete: false, commitsTotalCount: null};
     }
     const
         commitsTotalCount = Number.isSafeInteger(connection.totalCount) ? connection.totalCount : null,
-        commits           = connection.nodes.map(normalizeGraphqlCommitNode).filter(Boolean),
+        commits           = connection.nodes.map(node => normalizeGraphqlCommitNode(node, {includeMessage})).filter(Boolean),
         commitsComplete   = connection.pageInfo?.hasNextPage === false &&
             commits.length === connection.nodes.length &&
             (commitsTotalCount === null || commitsTotalCount === commits.length);
 
     return {commits, commitsComplete, commitsTotalCount};
+}
+
+/**
+ * @summary Requires the complete queried disclosure population, never a missing array masquerading as empty.
+ * @param {Object|null|undefined} pr
+ * @returns {Boolean}
+ */
+export function hasCompleteReviewDisclosures(pr) {
+    return typeof pr?.body === 'string' && Array.isArray(pr.commitMessages?.nodes) &&
+        pr.commitMessages.pageInfo?.hasNextPage === false &&
+        pr.commitMessages.nodes.every(node => typeof node?.commit?.message === 'string');
+}
+
+/**
+ * @summary Extracts commit records, commit-disclosure completeness, disclosed model families, and
+ * verified assistance push receipts from a PR GraphQL snapshot.
+ * @param {Object} pullRequest
+ * @param {Array<Object>} [commentsNodes]
+ * @returns {Object}
+ */
+export function extractOutsideSnapshotEvidence(pullRequest, commentsNodes = pullRequest?.comments?.nodes ?? []) {
+    const
+        commitExtraction = extractPullRequestCommits(pullRequest?.commitMessages),
+        commitMessages   = (pullRequest?.commitMessages?.nodes || []).map(node => node?.commit?.message);
+
+    return {
+        assistanceReceipts       : collectAssistancePushRecords(commentsNodes || []),
+        authorDisclosedFamilies  : disclosedFamiliesOf({body: pullRequest?.body ?? '', commitMessages}),
+        authorDisclosureTruncated: !hasCompleteReviewDisclosures(pullRequest),
+        commitMessages,
+        commitRecords            : commitExtraction.commits,
+        commitsComplete          : commitExtraction.commitsComplete,
+        commitsTotalCount        : commitExtraction.commitsTotalCount
+    };
 }
 
 /**
@@ -76,15 +118,7 @@ export function extractPullRequestCommits(connection) {
  * @returns {Boolean}
  */
 export function commitHasNonOpenerActor(commit, opener, mode = 'admitted') {
-    const
-        hasId      = actor => mode === 'admitted' ? Boolean(actor?.databaseId) : Boolean(actor?.login),
-        normOpener = normalizeCommitActor(opener),
-        author     = normalizeCommitActor(commit?.author),
-        committer  = commit?.committer ? normalizeCommitActor(commit.committer) : null;
-
-    if (!hasId(author)) return false;
-    if (!sameCommitActor(author, normOpener, mode)) return true;
-    return Boolean(committer && !isGitHubWebFlow(committer) && hasId(committer) && !sameCommitActor(committer, normOpener, mode));
+    return nonOpenerCommitActors(commit, opener, {mode}).actors.length > 0;
 }
 
 async function enrichMergeCommit(commit, {owner, repo, baseRefOid, rest}) {
@@ -200,4 +234,100 @@ export async function enrichOutsideCommitsWithDiffEvidence({owner, repo, baseRef
     }
 
     return result;
+}
+
+/**
+ * @summary Enriches outside PR commits only when the PR is non-member and commit pagination is complete.
+ * @param {Object} options
+ * @returns {Promise<Array<Object>|null>}
+ */
+export async function enrichPullRequestOutsideCommits({
+    authorAssociation = null,
+    baseRefOid = null,
+    commits,
+    commitsComplete = false,
+    opener,
+    owner,
+    repo,
+    rest,
+    mode = 'admitted'
+} = {}) {
+    if (MEMBER_ASSOCIATIONS.has(authorAssociation) || !commitsComplete) return commits ?? null;
+    return enrichOutsideCommitsWithDiffEvidence({baseRefOid, commits, mode, opener, owner, repo, rest});
+}
+
+/**
+ * @summary Shapes one `FETCH_FAMILY_REVIEW_SUMMARIES` row with enriched outside repair commits and
+ * extracted disclosure/receipt evidence for `createAdmittedFamilyResolver#resolveVerdict`.
+ * @param {Object} row
+ * @param {Object} options
+ * @returns {Promise<Object>}
+ */
+export async function buildFamilyReviewSummaryPr(row, {owner, repo, rest} = {}) {
+    const
+        evidence        = extractOutsideSnapshotEvidence(row),
+        enrichedCommits = await enrichPullRequestOutsideCommits({
+            authorAssociation: row.authorAssociation,
+            baseRefOid       : row.baseRefOid ?? null,
+            commits          : evidence.commitRecords,
+            commitsComplete  : evidence.commitsComplete,
+            mode             : 'admitted',
+            opener           : normalizeCommitActor(row.author),
+            owner,
+            repo,
+            rest             : typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null
+        });
+
+    return {
+        ...row,
+        reviews            : row.reviews.nodes,
+        comments           : row.comments?.nodes ?? [],
+        assistanceReceipts : evidence.assistanceReceipts,
+        commits            : enrichedCommits,
+        commitsComplete    : evidence.commitsComplete,
+        commitsTotalCount  : evidence.commitsTotalCount,
+        reviewRequests     : (row.reviewRequests?.nodes ?? []).map(item => item.requestedReviewer),
+        commitMessages     : evidence.commitMessages,
+        disclosureTruncated: evidence.authorDisclosureTruncated,
+        approvalsTruncated : row.reviews.pageInfo?.hasPreviousPage !== false
+    };
+}
+
+/**
+ * @summary Enriches outside repair commits when applicable and resolves the merge-readiness
+ * cross-family verdict from a normalized readiness snapshot.
+ * @param {Object} options
+ * @returns {Promise<Object|undefined>}
+ */
+export async function resolveMergeReadinessCrossFamilyVerdict({familyResolver, snapshot, owner, repo, rest}) {
+    if (!snapshot?.approvals?.available) return undefined;
+    const enrichedCommits = await enrichPullRequestOutsideCommits({
+        authorAssociation: snapshot.authorAssociation,
+        baseRefOid       : snapshot.baseRefOid,
+        commits          : snapshot.commitRecords,
+        commitsComplete  : snapshot.commitsComplete,
+        mode             : 'admitted',
+        opener           : snapshot.author,
+        owner,
+        repo,
+        rest             : typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null
+    });
+    return {
+        ...familyResolver.resolveVerdict({
+            assistanceReceipts : snapshot.assistanceReceipts,
+            author             : snapshot.author,
+            commits            : enrichedCommits,
+            commitsComplete    : snapshot.commitsComplete,
+            commitsTotalCount  : snapshot.commitsTotalCount,
+            createdAt          : snapshot.createdAt,
+            headRefOid         : snapshot.headRefOid,
+            selfIdIdentityKey  : snapshot.authorSelfIdLogin,
+            authorAssociation  : snapshot.authorAssociation,
+            disclosedFamilies  : snapshot.authorDisclosedFamilies,
+            disclosureTruncated: snapshot.authorDisclosureTruncated,
+            approvalsTruncated : snapshot.approvals.hasPreviousPage,
+            reviews            : snapshot.approvals.nodes.map(node => ({...node, state: 'APPROVED'}))
+        }),
+        authorLogin: snapshot.authorSelfIdLogin || snapshot.authorLogin
+    };
 }

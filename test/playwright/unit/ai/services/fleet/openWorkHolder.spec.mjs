@@ -1,5 +1,6 @@
 import {expect, test}                       from '@playwright/test';
 import {holderOf, mergeLineOf, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {completeOutsideRepair}                from '../../helpers/outsideRepairFixtures.mjs';
 
 const CI_HEAD          = 'a'.repeat(40), CI_KEY = '1'.repeat(64);
 const ciEvidence       = (extra = {}) => ({head: CI_HEAD, key: CI_KEY, failedChecks: ['unit'], ...extra});
@@ -17,7 +18,7 @@ const
         const merged = {head: CI_HEAD, ci: 'green', verdict: null, mergeable: 'MERGEABLE', draft: false, owner: seat, requested: [], reviews: [], opinions: [],
             blockedTargets: [], targetsComplete: true, ...overrides};
         if (merged.owner?.kind === 'outside' && !Object.hasOwn(overrides ?? {}, 'outsideRepair')) {
-            merged.outsideRepair = {state: 'complete', head: merged.head ?? CI_HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null};
+            merged.outsideRepair = completeOutsideRepair(merged.head ?? CI_HEAD);
         }
         return merged;
     };
@@ -317,7 +318,7 @@ test.describe('openWorkHolder — an outside PR that names a model needs an appr
     test('undisclosed outside PR with repairing seat excludes that seat (even unknown family) and routes to rotation/review (#1765)', () => {
         const
             NEW_SEAT = '@neo-new-seat',
-            repair   = (seats, extra = {}) => ({state: 'complete', head: CI_HEAD, repairSeats: seats, repairAuthorIds: seats, repairAuthorFamilies: [], code: null, ...extra}),
+            repair   = (seats, extra = {}) => completeOutsideRepair(CI_HEAD, {repairSeats: seats, repairAuthorIds: seats, ...extra}),
             plain    = overrides => row({owner: outside, disclosedFamilies: [], ...overrides});
 
         // Repairing seat's own on-head approval MUST route to rotation/review even when family is unknown

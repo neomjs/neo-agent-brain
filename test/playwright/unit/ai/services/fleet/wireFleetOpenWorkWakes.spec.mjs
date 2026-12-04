@@ -12,10 +12,11 @@ import {createHash}                                                             
 import {createOpenWorkWakeRound, failedChecksOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
 import {familiesOf, rotationPresenceOf}                                                   from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 import {ROTATION_SILENT_MS}                                                               from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {completeOutsideRepair}                                                            from '../../helpers/outsideRepairFixtures.mjs';
 
 const START  = Date.parse('2026-10-13T12:00:00.000Z'), HEAD = 'a'.repeat(40), SEAT = '@neo-opus-ada',
     EVIDENCE = 'b'.repeat(64),
-    outsideRepair = (head = HEAD) => ({state: 'complete', head, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null}),
+    outsideRepair = (head = HEAD) => completeOutsideRepair(head),
     at       = minute => START + minute * 60000,
     iso      = minute => new Date(at(minute)).toISOString(),
     openGate = () => ({holds: true, reason: null});
@@ -1621,7 +1622,7 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
                 const value = state(minute, ci);
                 Object.assign(value.snapshot.rows['acme/app#7'], {
                     owner        : {kind: 'outside', seat: null, login: 'contributor'},
-                    outsideRepair: {state: 'complete', head: HEAD, repairSeats: [SEAT], repairAuthorIds: ['201'], repairAuthorFamilies: [], code: null},
+                    outsideRepair: completeOutsideRepair(HEAD, {repairSeats: [SEAT], repairAuthorIds: ['201']}),
                     reviews      : withApproval ? [approval] : [],
                     opinions     : withApproval ? [approval] : []
                 });

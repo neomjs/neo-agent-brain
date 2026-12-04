@@ -15,7 +15,8 @@
  * Only the outside read adds original comment and current-head check facts for CI classification.
  * Legacy native-seat `repair-ci` wakes retain their send-time check-name read.
  */
-import {createHash} from 'node:crypto';
+import {createHash}                 from 'node:crypto';
+import {OUTSIDE_COMMITS_CONNECTION} from './pullRequestQueries.mjs';
 
 /**
  * @summary Builds the shared open-work selection, with extra fields only for the outside reader.
@@ -77,40 +78,16 @@ function snapshotQuery(name, includeOutside = false) {
               }
             }
           }
-          commitMessages: commits(first: 100) {
-            ${includeOutside ? 'totalCount' : ''}
+          ${includeOutside ? OUTSIDE_COMMITS_CONNECTION : `commitMessages: commits(first: 100) {
             pageInfo {
               hasNextPage
             }
             nodes {
               commit {
                 message
-                ${includeOutside ? `oid
-                committedDate
-                authoredDate
-                parents(first: 3) {
-                  totalCount
-                  nodes {
-                    oid
-                  }
-                }
-                author {
-                  user {
-                    __typename
-                    login
-                    databaseId
-                  }
-                }
-                committer {
-                  user {
-                    __typename
-                    login
-                    databaseId
-                  }
-                }` : ''}
               }
             }
-          }
+          }`}
           reviewRequests(first: 20) {
             pageInfo {
               hasNextPage

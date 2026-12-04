@@ -18,10 +18,10 @@ const
     BASE_RECEIPT_KEYS    = ['kind', 'head', 'previousHead', 'operation'],
     CONTENT_RECEIPT_KEYS = [...BASE_RECEIPT_KEYS, 'offerCommentId', 'consentCommentId'];
 
-const hasExactKeys = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
+export const hasExactKeys = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
-const lowerOid = value => typeof value === 'string' && COMMIT_OID_RE.test(value) ? value.toLowerCase() : null;
+export const lowerOid = value => typeof value === 'string' && COMMIT_OID_RE.test(value) ? value.toLowerCase() : null;
 
 /**
  * @summary Normalizes a GitHub Actor / CommitUser.user record to `{login, __typename, databaseId}`.
@@ -242,6 +242,46 @@ export function classifyRepairCommit(commit, {assistanceReceipts = [], nonOpener
 }
 
 /**
+ * @summary Extracts verified non-opener pushing actors for a commit, reporting missing/unlinked commit
+ * identity via `{valid: false, code}` without losing non-opener author detection when committer is missing.
+ * @param {Object} commit
+ * @param {Object} opener
+ * @param {Object} [options]
+ * @param {'admitted'|'legacy'} [options.mode='admitted']
+ * @param {Function|null} [options.actorsEqual=null]
+ * @returns {{actors: Array<Object>, code: String|null, valid: Boolean}}
+ */
+export function nonOpenerCommitActors(commit, opener, {mode = 'admitted', actorsEqual = null} = {}) {
+    const
+        hasId      = actor => mode === 'admitted' ? Boolean(actor?.databaseId) : Boolean(actor?.login),
+        sameFn     = typeof actorsEqual === 'function' ? actorsEqual : (a, b) => sameCommitActor(a, b, mode),
+        normOpener = normalizeCommitActor(opener),
+        author     = normalizeCommitActor(commit?.author),
+        committer  = commit?.committer ? normalizeCommitActor(commit.committer) : null;
+
+    if (!hasId(author)) return {actors: [], code: 'repair-commit-identity-unavailable', valid: false};
+
+    const nonOpenerAuthor = !sameFn(author, normOpener);
+    if (!committer) {
+        return {actors: nonOpenerAuthor ? [author] : [], code: 'repair-commit-identity-unavailable', valid: false};
+    }
+
+    const candidates = [author];
+    if (!isGitHubWebFlow(committer)) {
+        if (!hasId(committer)) {
+            return {actors: nonOpenerAuthor ? [author] : [], code: 'repair-commit-identity-unavailable', valid: false};
+        }
+        if (!sameFn(committer, author)) candidates.push(committer);
+    }
+
+    return {
+        actors: candidates.filter(actor => !sameFn(actor, normOpener)),
+        code  : null,
+        valid : true
+    };
+}
+
+/**
  * @summary Evaluates the complete commit set of an outside PR to identify verified content-repair
  * authors and their canonical families. Fails closed on missing/truncated commit history, head
  * mismatch, missing commit identities, unreadable diffs, or unclassified repair-author families.
@@ -297,19 +337,8 @@ export function evaluateOutsideRepairCommits({
         const oid = lowerOid(commit?.oid);
         if (!oid) return empty('unavailable', 'repair-commit-oid-invalid');
 
-        const
-            author    = normalizeCommitActor(commit?.author),
-            committer = commit?.committer ? normalizeCommitActor(commit.committer) : null;
-
-        if (!hasId(author) || !committer) return empty('unavailable', 'repair-commit-identity-unavailable');
-
-        const candidates = [author];
-        if (!isGitHubWebFlow(committer)) {
-            if (!hasId(committer)) return empty('unavailable', 'repair-commit-identity-unavailable');
-            if (!actorsEqual(committer, author)) candidates.push(committer);
-        }
-
-        const nonOpener = candidates.filter(actor => !actorsEqual(actor, normOpener));
+        const {actors: nonOpener, code, valid} = nonOpenerCommitActors(commit, normOpener, {actorsEqual, mode});
+        if (!valid) return empty('unavailable', code);
         if (nonOpener.length === 0) continue;
 
         const classified = classifyRepairCommit(commit, {actorsEqual, assistanceReceipts, nonOpenerActors: nonOpener});
@@ -387,6 +416,109 @@ export function partitionOutsideApprovals(approvals, {
 }
 
 /**
+ * @summary Unpacks an {@link evaluateOutsideRepairCommits} result against disclosed families into
+ * normalized verdict fields, preserving fail-closed repair unavailability.
+ * @param {Object|null|undefined} repair
+ * @param {Array<String>} [disclosedFamilies=[]]
+ * @returns {{authorFamilies: String[], repairAuthorFamilies: String[], repairAuthorIds: String[],
+ *     repairAuthorLogins: String[], repairEvidenceCode: String|null, repairEvidenceUnavailable: Boolean}}
+ */
+export function applyOutsideRepairVerdict(repair, disclosedFamilies = []) {
+    const disclosed = Array.isArray(disclosedFamilies) ? disclosedFamilies : [];
+    if (repair?.state !== 'complete') {
+        return {
+            authorFamilies           : [...new Set(disclosed)].sort(),
+            repairAuthorFamilies     : [],
+            repairAuthorIds          : [],
+            repairAuthorLogins       : [],
+            repairEvidenceCode       : repair?.code ?? 'repair-commit-history-unavailable',
+            repairEvidenceUnavailable: true
+        };
+    }
+    return {
+        authorFamilies           : [...new Set([...disclosed, ...repair.repairAuthorFamilies])].sort(),
+        repairAuthorFamilies     : [...repair.repairAuthorFamilies],
+        repairAuthorIds          : [...repair.repairAuthorIds],
+        repairAuthorLogins       : [...repair.repairAuthorLogins],
+        repairEvidenceCode       : null,
+        repairEvidenceUnavailable: false
+    };
+}
+
+/**
+ * @summary Computes the raw `crossFamily` boolean/null verdict from eligible approvals, author
+ * family union, and repairing-author ids. Shared by admitted and legacy verdict resolvers.
+ * @param {Object} options
+ * @returns {Boolean|null}
+ */
+export function resolveOutsideCrossFamilyBoolean({
+    eligibleCount = 0,
+    approvalsCount = 0,
+    requireCurrentHead = false,
+    authorFamilies = [],
+    approvingFamilies = [],
+    repairAuthorIds = []
+} = {}) {
+    if (eligibleCount === 0) {
+        return approvalsCount > 0 && requireCurrentHead || repairAuthorIds.length > 0 || authorFamilies.length > 0
+            ? false
+            : null;
+    }
+    if (authorFamilies.length > 0) {
+        return approvingFamilies.some(family => !authorFamilies.includes(family));
+    }
+    return repairAuthorIds.length > 0 ? approvingFamilies.length > 0 : null;
+}
+
+/**
+ * @summary Derives the normalized author-family union, repairing seats, and repairing actor ids for
+ * an outside PR row from disclosed families and head-bound repair evidence. Shared by
+ * `resolveOutsideApprovalEligibility` and Fleet's `openWorkWakes`.
+ * @param {Object} options
+ * @returns {Object}
+ */
+export function resolveOutsideAuthorContext({
+    disclosedFamilies = [],
+    head = null,
+    outsideRepair = null,
+    seatFamilies = null
+} = {}) {
+    const
+        validDisclosed = Array.isArray(disclosedFamilies) && disclosedFamilies.every(f => typeof f === 'string' && f.length > 0),
+        clean          = list => [...new Set(list.filter(item => typeof item === 'string' && item.length > 0))].sort(),
+        families       = new Set(Array.isArray(disclosedFamilies) ? disclosedFamilies.filter(f => typeof f === 'string' && f.length > 0) : []),
+        repairValid    = Boolean(
+            outsideRepair && typeof outsideRepair === 'object' && !Array.isArray(outsideRepair) &&
+            outsideRepair.state === 'complete' && typeof head === 'string' && head.length > 0 &&
+            outsideRepair.head === head && Array.isArray(outsideRepair.repairAuthorFamilies) &&
+            Array.isArray(outsideRepair.repairSeats) && Array.isArray(outsideRepair.repairAuthorIds)
+        );
+
+    let repairSeats = [], repairAuthorIds = [], missingRepairFamily = false;
+    if (repairValid) {
+        repairSeats     = clean(outsideRepair.repairSeats);
+        repairAuthorIds = clean(outsideRepair.repairAuthorIds);
+        clean(outsideRepair.repairAuthorFamilies).forEach(family => families.add(family));
+        if (repairSeats.length > 0 && outsideRepair.repairAuthorFamilies.length === 0) {
+            for (const seat of repairSeats) {
+                const family = seatFamilies?.[seat];
+                if (typeof family === 'string' && family.length > 0) families.add(family);
+                else missingRepairFamily = true;
+            }
+        }
+    }
+
+    return {
+        authorFamilies: [...families].sort(),
+        missingRepairFamily,
+        repairAuthorIds,
+        repairSeats,
+        repairValid,
+        validDisclosed
+    };
+}
+
+/**
  * @summary Shared browser-safe outside-PR approval eligibility predicate used by Fleet's
  * `openWorkHolder` and `openWorkWakes`, applying the same author-family union, repairing-seat
  * exclusion, and fail-closed evidence rule as `admittedFamilyResolution#resolveVerdict`.
@@ -423,14 +555,14 @@ export function resolveOutsideApprovalEligibility({
         });
     }
 
-    const
-        validDisclosed = Array.isArray(disclosedFamilies) && disclosedFamilies.every(f => typeof f === 'string' && f.length > 0),
-        repairValid    = Boolean(
-            outsideRepair && typeof outsideRepair === 'object' && !Array.isArray(outsideRepair) &&
-            outsideRepair.state === 'complete' && typeof head === 'string' && head.length > 0 &&
-            outsideRepair.head === head && Array.isArray(outsideRepair.repairAuthorFamilies) &&
-            Array.isArray(outsideRepair.repairSeats) && Array.isArray(outsideRepair.repairAuthorIds)
-        );
+    const {
+        authorFamilies,
+        missingRepairFamily,
+        repairAuthorIds,
+        repairSeats,
+        repairValid,
+        validDisclosed
+    } = resolveOutsideAuthorContext({disclosedFamilies, head, outsideRepair, seatFamilies});
 
     if (!validDisclosed || !repairValid) {
         const evidenceCode = !validDisclosed ? 'author-disclosure-unavailable'
@@ -441,22 +573,6 @@ export function resolveOutsideApprovalEligibility({
     }
 
     const
-        clean           = list => [...new Set(list.filter(item => typeof item === 'string' && item.length > 0))].sort(),
-        repairSeats     = clean(outsideRepair.repairSeats),
-        repairAuthorIds = clean(outsideRepair.repairAuthorIds),
-        families        = new Set([...disclosedFamilies, ...clean(outsideRepair.repairAuthorFamilies)]);
-
-    let missingRepairFamily = false;
-    if (repairSeats.length > 0 && outsideRepair.repairAuthorFamilies.length === 0) {
-        for (const seat of repairSeats) {
-            const family = seatFamilies?.[seat];
-            if (typeof family === 'string' && family.length > 0) families.add(family);
-            else missingRepairFamily = true;
-        }
-    }
-
-    const
-        authorFamilies   = [...families].sort(),
         evidenceComplete = !missingRepairFamily,
         counts           = opinion => {
             if (!evidenceComplete) return false;

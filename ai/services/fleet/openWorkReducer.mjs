@@ -396,7 +396,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         ciRepair         = outside ? normalizeCiRepair(node, identities, {apiBase}) : null,
         outsideRepair    = outside ? (() => {
             const
-                extracted          = extractPullRequestCommits(node.commitMessages),
+                extracted          = node._extractedCommits ?? extractPullRequestCommits(node.commitMessages),
                 commits            = Array.isArray(node._enrichedCommits) ? node._enrichedCommits : extracted.commits,
                 assistanceReceipts = collectAssistancePushRecords(connectionOf(node.comments).nodes),
                 hasAdmittedIds     = Boolean(node.author?.__typename === 'User' && node.author?.databaseId),

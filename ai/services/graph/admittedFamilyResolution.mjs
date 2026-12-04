@@ -3,7 +3,16 @@ import {validateFoundingFamilySeed}                                from '../../g
 import {stringifyCanonicalJson}                                    from '../shared/canonicalJson.mjs';
 import {isIdentityPublicationFamily, isIdentityPublicationSubject} from '../shared/identityPublicationOperation.mjs';
 import {disclosedFamiliesOf}                                       from './disclosedModelFamilies.mjs';
-import {evaluateOutsideRepairCommits, partitionOutsideApprovals}   from './outsideCommitRepair.mjs';
+import {
+    applyOutsideRepairVerdict,
+    evaluateOutsideRepairCommits,
+    hasExactKeys,
+    normalizeCommitActor as normalizeFamilyActor,
+    partitionOutsideApprovals,
+    resolveOutsideCrossFamilyBoolean
+} from './outsideCommitRepair.mjs';
+
+export {normalizeFamilyActor};
 
 /**
  * @module ai/services/graph/admittedFamilyResolution
@@ -28,20 +37,6 @@ function freeze(value) {
 }
 
 /**
- * @summary Retains a provider User's exact decimal identity without borrowing a node ID or login.
- * @param {Object|null} actor Original GraphQL Actor or an already-normalized actor.
- * @returns {Object} {login, __typename, databaseId}; only User carries an exact positive decimal ID.
- */
-export function normalizeFamilyActor(actor) {
-    const type = typeof actor?.__typename === 'string' ? actor.__typename : null;
-    const raw  = actor?.databaseId;
-    const id   = typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? String(raw) :
-        typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw) ? raw : null;
-    return Object.freeze({login: typeof actor?.login === 'string' && actor.login ? actor.login : null,
-        __typename: type, databaseId: type === 'User' ? id : null});
-}
-
-/**
  * @summary Parses only an anchored explicit identity key; social names and aliases grant no binding.
  * @param {String} body Original PR body.
  * @returns {String|null} One literal @key, or null for absent/ambiguous declarations.
@@ -55,10 +50,6 @@ export function parseBoundSelfIdKey(body) {
     }
     return keys.size === 1 ? [...keys][0] : null;
 }
-
-/** @summary Checks a closed plain record after canonical serialization has rejected exotic values. */
-const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
 /** @summary Checks a canonical non-empty trimmed identifier without control characters. */
 const identityText = value => typeof value === 'string' && value.length > 0 && value.trim() === value &&
@@ -109,8 +100,8 @@ function indexSubjectBindings(rawBindings) {
     const byIdentity = new Map(), seenSubjects = new Set();
 
     for (const item of bindings) {
-        if (!exact(item, ['identityId', 'subject', 'formerBaseUrls']) || !identityText(item.identityId) ||
-            !exact(item.subject, ['authProvider', 'providerBaseUrl', 'providerUserId']) ||
+        if (!hasExactKeys(item, ['identityId', 'subject', 'formerBaseUrls']) || !identityText(item.identityId) ||
+            !hasExactKeys(item.subject, ['authProvider', 'providerBaseUrl', 'providerUserId']) ||
             !isIdentityPublicationSubject(item.subject) || !Array.isArray(item.formerBaseUrls)) {
             throw new Error('Malformed subject binding entry.');
         }
@@ -235,36 +226,35 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
             if (!Array.isArray(disclosed) || [...disclosed].some(family => !isIdentityPublicationFamily(family))) {
                 return refuse('author-disclosure-unavailable');
             }
-            const repair = evaluateOutsideRepairCommits({
-                assistanceReceipts  : pr.assistanceReceipts ?? [],
-                commits             : pr.commits,
-                commitsComplete     : pr.commitsComplete === true,
-                commitsTotalCount   : pr.commitsTotalCount ?? null,
-                headRefOid          : pr.headRefOid ?? null,
-                mode                : 'admitted',
-                opener,
-                resolveActorIdentity: (actor, commit) => {
-                    const commitTime = timestamp(commit?.committedDate ?? commit?.authoredDate);
-                    const classified = classifyActor(actor, commitTime);
-                    return {
-                        classified: classified.classified,
-                        code      : classified.code ?? 'repair-author-family-unclassified',
-                        family    : classified.family,
-                        id        : classified.databaseId,
-                        login     : classified.login
-                    };
-                }
-            });
-            if (repair.state !== 'complete') {
-                result.repairEvidenceUnavailable = true;
-                repairFailureCode = repair.code ?? 'repair-commit-history-unavailable';
-                result.authorFamilies = [...new Set(disclosed)].sort();
-            } else {
-                result.repairAuthorIds      = [...repair.repairAuthorIds];
-                result.repairAuthorLogins   = [...repair.repairAuthorLogins];
-                result.repairAuthorFamilies = [...repair.repairAuthorFamilies];
-                result.authorFamilies       = [...new Set([...disclosed, ...repair.repairAuthorFamilies])].sort();
-            }
+            const
+                repair   = evaluateOutsideRepairCommits({
+                    assistanceReceipts  : pr.assistanceReceipts ?? [],
+                    commits             : pr.commits,
+                    commitsComplete     : pr.commitsComplete === true,
+                    commitsTotalCount   : pr.commitsTotalCount ?? null,
+                    headRefOid          : pr.headRefOid ?? null,
+                    mode                : 'admitted',
+                    opener,
+                    resolveActorIdentity: (actor, commit) => {
+                        const commitTime = timestamp(commit?.committedDate ?? commit?.authoredDate);
+                        const classified = classifyActor(actor, commitTime);
+                        return {
+                            classified: classified.classified,
+                            code      : classified.code ?? 'repair-author-family-unclassified',
+                            family    : classified.family,
+                            id        : classified.databaseId,
+                            login     : classified.login
+                        };
+                    }
+                }),
+                unpacked = applyOutsideRepairVerdict(repair, disclosed);
+
+            result.repairEvidenceUnavailable = unpacked.repairEvidenceUnavailable;
+            repairFailureCode                = unpacked.repairEvidenceCode;
+            result.repairAuthorIds           = unpacked.repairAuthorIds;
+            result.repairAuthorLogins        = unpacked.repairAuthorLogins;
+            result.repairAuthorFamilies      = unpacked.repairAuthorFamilies;
+            result.authorFamilies            = unpacked.authorFamilies;
         } else {
             if (!openerProjection) return refuse('author-family-unclassified');
             const authors  = new Set([openerProjection, ...(selfProjection ? [selfProjection] : [])]);
@@ -303,9 +293,13 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
         result.approvingFamilies = [...new Set(eligibleApprovals.filter(review => review.classified).map(review => review.family))].sort();
         result.unclassifiedApprovers = eligibleApprovals.filter(review => !review.classified).map(review => review.login).filter(Boolean);
         if (!result.approvingFamilies.length) return refuse('approval-family-unclassified');
-        const crossFamily = result.authorFamilies.length
-            ? result.approvingFamilies.some(family => !result.authorFamilies.includes(family))
-            : result.repairAuthorIds.length ? true : null;
+        const crossFamily = resolveOutsideCrossFamilyBoolean({
+            eligibleCount    : eligibleApprovals.length,
+            approvalsCount   : approvals.length,
+            authorFamilies   : result.authorFamilies,
+            approvingFamilies: result.approvingFamilies,
+            repairAuthorIds  : result.repairAuthorIds
+        });
         if (crossFamily === false && result.approvalsTruncated) return refuse('approval-history-unavailable');
         if (crossFamily !== false && result.disclosureTruncated) return refuse('author-disclosure-unavailable');
         if (crossFamily !== false && result.repairEvidenceUnavailable) return refuse(repairFailureCode ?? 'repair-commit-history-unavailable');

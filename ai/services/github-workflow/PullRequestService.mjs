@@ -14,12 +14,11 @@ import {
     createAdmittedFamilyResolver,
     normalizeFamilyActor,
     parseBoundSelfIdKey
-}                           from '../graph/admittedFamilyResolution.mjs';
-import {disclosedFamiliesOf} from '../graph/disclosedModelFamilies.mjs';
-import {collectAssistancePushRecords} from '../graph/outsideCommitRepair.mjs';
+} from '../graph/admittedFamilyResolution.mjs';
 import {
-    enrichOutsideCommitsWithDiffEvidence,
-    extractPullRequestCommits
+    buildFamilyReviewSummaryPr,
+    extractOutsideSnapshotEvidence,
+    resolveMergeReadinessCrossFamilyVerdict
 } from './outsideRepairEvidence.mjs';
 import {
     ADD_PULL_REQUEST_REVIEW,
@@ -581,19 +580,7 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
     const emittedContexts   = selection.contexts
         .sort((a, b) => stableStringify(a).localeCompare(stableStringify(b)));
 
-    const
-        commitExtraction = extractPullRequestCommits(pullRequest.commitMessages),
-        commitRecords    = Array.isArray(commitExtraction.commits)
-            ? commitExtraction.commits.map(({author, authoredDate, committedDate, committer, diffEvidence, oid, parents}) => ({
-                author,
-                authoredDate,
-                committedDate,
-                committer,
-                ...(diffEvidence ? {diffEvidence} : {}),
-                oid,
-                parents
-            }))
-            : null;
+    const outsideEvidence = extractOutsideSnapshotEvidence(pullRequest, commentsConnection?.nodes || []);
 
     return {
         number          : pullRequest.number,
@@ -615,16 +602,13 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
         // An outside author's family is the one the pull request names, so the snapshot keeps
         // GitHub's association and the DERIVED families, never the body or the commit messages.
         // Commits past the read may name more families, so a read that did not reach the end says so.
-        authorAssociation      : pullRequest.authorAssociation ?? null,
-        authorDisclosedFamilies: disclosedFamiliesOf({
-            body          : pullRequest.body ?? '',
-            commitMessages: (pullRequest.commitMessages?.nodes || []).map(node => node?.commit?.message)
-        }),
-        authorDisclosureTruncated: !hasCompleteReviewDisclosures(pullRequest),
-        commitRecords,
-        commitsComplete          : commitExtraction.commitsComplete,
-        commitsTotalCount        : commitExtraction.commitsTotalCount,
-        assistanceReceipts       : collectAssistancePushRecords(commentsConnection?.nodes || []),
+        authorAssociation        : pullRequest.authorAssociation ?? null,
+        authorDisclosedFamilies  : outsideEvidence.authorDisclosedFamilies,
+        authorDisclosureTruncated: outsideEvidence.authorDisclosureTruncated,
+        commitRecords            : outsideEvidence.commitRecords,
+        commitsComplete          : outsideEvidence.commitsComplete,
+        commitsTotalCount        : outsideEvidence.commitsTotalCount,
+        assistanceReceipts       : outsideEvidence.assistanceReceipts,
         // DERIVED hold facts, never raw comment bodies. Same reasoning as `authorSelfIdLogin`: this
         // snapshot is compared by `stableStringify` across two reads, so carrying comment text would
         // make any peer's unrelated comment invalidate the observation. Only comments bearing a
@@ -967,13 +951,6 @@ function summarizeMergeReadinessChecks(readiness) {
     };
 }
 
-/** @summary Requires the complete queried disclosure population, never a missing array masquerading as empty. */
-function hasCompleteReviewDisclosures(pr) {
-    return typeof pr.body === 'string' && Array.isArray(pr.commitMessages?.nodes) &&
-        pr.commitMessages.pageInfo?.hasNextPage === false &&
-        pr.commitMessages.nodes.every(node => typeof node?.commit?.message === 'string');
-}
-
 /**
  * @summary Captures a whole authenticated operation or refuses an incomplete internal test binding.
  * @param {Object} dependencies Optional complete query/rest/source bundle; omitted means production.
@@ -1197,40 +1174,11 @@ async function buildMergeReadinessProjection({
     } catch {
         familySource = {state: 'unavailable', code: 'family-source-unavailable'};
     }
-    const familyResolver = createAdmittedFamilyResolver({source: familySource,
+    const familyResolver     = createAdmittedFamilyResolver({source: familySource,
         providerBaseUrl: source.providerBaseUrl, observedAt});
-    const isLikelyOutside = !['OWNER', 'MEMBER', 'COLLABORATOR'].includes(snapshot.authorAssociation);
-    const enrichedCommits = snapshot.approvals.available && isLikelyOutside && snapshot.commitsComplete
-        ? await enrichOutsideCommitsWithDiffEvidence({
-            baseRefOid: snapshot.baseRefOid,
-            commits   : snapshot.commitRecords,
-            mode      : 'admitted',
-            opener    : snapshot.author,
-            owner,
-            repo,
-            rest      : typeof rest === 'function' ? requestPath => rest('GET', requestPath) : null
-        })
-        : snapshot.commitRecords;
-    const crossFamilyVerdict = snapshot.approvals.available
-        ? {
-            ...familyResolver.resolveVerdict({
-                assistanceReceipts : snapshot.assistanceReceipts,
-                author             : snapshot.author,
-                commits            : enrichedCommits,
-                commitsComplete    : snapshot.commitsComplete,
-                commitsTotalCount  : snapshot.commitsTotalCount,
-                createdAt          : snapshot.createdAt,
-                headRefOid         : snapshot.headRefOid,
-                selfIdIdentityKey  : snapshot.authorSelfIdLogin,
-                authorAssociation  : snapshot.authorAssociation,
-                disclosedFamilies  : snapshot.authorDisclosedFamilies,
-                disclosureTruncated: snapshot.authorDisclosureTruncated,
-                approvalsTruncated : snapshot.approvals.hasPreviousPage,
-                reviews            : snapshot.approvals.nodes.map(node => ({...node, state: 'APPROVED'}))
-            }),
-            authorLogin: snapshot.authorSelfIdLogin || snapshot.authorLogin
-        }
-        : undefined;
+    const crossFamilyVerdict = await resolveMergeReadinessCrossFamilyVerdict({
+        familyResolver, snapshot, owner, repo, rest
+    });
     const familyUnavailable = crossFamilyVerdict?.sourceState !== 'available' || crossFamilyVerdict?.qualified === false;
     if (familyUnavailable) {
         sourceBlockers.push({code: crossFamilyVerdict?.code || 'family-evidence-unavailable',
@@ -4126,29 +4074,7 @@ class PullRequestService extends Base {
             if (!row || typeof row.body !== 'string' || !Array.isArray(row.reviews?.nodes)) {
                 throw createCodedError('GITHUB_SOURCE_UNBOUND', 'An open-PR review connection is incomplete.');
             }
-            const
-                commitExtraction = extractPullRequestCommits(row.commitMessages),
-                isLikelyOutside  = !['OWNER', 'MEMBER', 'COLLABORATOR'].includes(row.authorAssociation),
-                enrichedCommits  = isLikelyOutside && commitExtraction.commitsComplete
-                    ? await enrichOutsideCommitsWithDiffEvidence({
-                        baseRefOid: row.baseRefOid ?? null,
-                        commits   : commitExtraction.commits,
-                        mode      : 'admitted',
-                        opener    : normalizeFamilyActor(row.author),
-                        owner     : target.owner,
-                        repo      : target.repo,
-                        rest      : typeof operation.rest === 'function' ? requestPath => operation.rest('GET', requestPath) : null
-                    })
-                    : commitExtraction.commits,
-                pr = {...row, reviews: row.reviews.nodes, comments: row.comments?.nodes ?? [],
-                    assistanceReceipts : collectAssistancePushRecords(row.comments?.nodes ?? []),
-                    commits            : enrichedCommits,
-                    commitsComplete    : commitExtraction.commitsComplete,
-                    commitsTotalCount  : commitExtraction.commitsTotalCount,
-                    reviewRequests     : (row.reviewRequests?.nodes ?? []).map(item => item.requestedReviewer),
-                    commitMessages     : (row.commitMessages?.nodes ?? []).map(item => item.commit?.message),
-                    disclosureTruncated: !hasCompleteReviewDisclosures(row),
-                    approvalsTruncated : row.reviews.pageInfo?.hasPreviousPage !== false};
+            const pr = await buildFamilyReviewSummaryPr(row, {owner: target.owner, repo: target.repo, rest: operation.rest});
             return {...pr, familyVerdict: resolver.resolveVerdict(pr)};
         }));
     }

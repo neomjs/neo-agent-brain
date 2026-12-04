@@ -15,6 +15,7 @@ import {
     enrichOutsideCommitsWithDiffEvidence,
     extractPullRequestCommits
 } from '../../../../../../ai/services/github-workflow/outsideRepairEvidence.mjs';
+import {completeOutsideRepair, mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const
     OID_1  = '1'.repeat(40), OID_2 = '2'.repeat(40), OID_3 = '3'.repeat(40),
@@ -48,17 +49,6 @@ const mergeCommit = (merge, oids = [OID_1, BASE]) => ({
 
 const receiptComment = (payload, author = ADA, authorAssociation = 'MEMBER') =>
     parseAssistancePushRecord({authorAssociation, author, body: `<!-- neo-assistance:v1 ${JSON.stringify(payload)} -->`});
-
-const mockMergeRest = (branchFile, baseFile, calls = []) => async path => {
-    calls.push(path);
-    if (path === `/repos/neomjs/neo/compare/${BASE}...${BASE}`) return {status: 'identical'};
-    if (path === `/repos/neomjs/neo/compare/${OID_1}...${OID_2}`) return {files: [{filename: baseFile, status: 'modified', sha: 'sha-base'}]};
-    if (path === `/repos/neomjs/neo/compare/${OID_1}...${BASE}`) return {merge_base_commit: {sha: MERGE_BASE}};
-    if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${OID_1}`) return {files: [{filename: branchFile, status: 'modified'}]};
-    if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${BASE}`) return {files: [{filename: baseFile, status: 'modified'}]};
-    if (path === `/repos/neomjs/neo/git/trees/${BASE}?recursive=1`) return {truncated: false, tree: [{type: 'blob', path: baseFile, sha: 'sha-base'}]};
-    throw new Error('unexpected path ' + path);
-};
 
 test.describe('ai/services/graph/outsideCommitRepair', () => {
     test('normalizes commit actors and recognizes genuine GitHub web-flow only', () => {
@@ -180,7 +170,7 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
     test('resolveOutsideApprovalEligibility excludes repairing seats (even unknown family) and fails closed on stale head', () => {
         const unknownSeat = resolveOutsideApprovalEligibility({
             eligible     : true, head: OID_1, disclosedFamilies: [],
-            outsideRepair: {state: 'complete', head: OID_1, repairSeats: ['@neo-new'], repairAuthorIds: ['501'], repairAuthorFamilies: []},
+            outsideRepair: completeOutsideRepair(OID_1, {repairSeats: ['@neo-new'], repairAuthorIds: ['501']}),
             seatFamilies : {'@neo-new': 'unknown', '@neo-gpt': 'gpt'},
             opinions     : [{reviewer: '@neo-new', reviewerId: '501', state: 'APPROVED', onHead: true}]
         });
@@ -190,7 +180,7 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
 
         const stale = resolveOutsideApprovalEligibility({
             eligible     : true, head: OID_2, disclosedFamilies: ['claude'],
-            outsideRepair: {state: 'complete', head: OID_1, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: []},
+            outsideRepair: completeOutsideRepair(OID_1),
             seatFamilies : {'@neo-gpt': 'gpt'},
             opinions     : [{reviewer: '@neo-gpt', state: 'APPROVED', onHead: true}]
         });
@@ -200,27 +190,25 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
 
     test('outsideRepairEvidence incurs zero REST calls for opener-only commits and distinguishes clean vs overlapping merges', async () => {
         const restCalls  = [];
-        const openerOnly = extractPullRequestCommits({
-            totalCount: 1, pageInfo: {hasNextPage: false},
-            nodes     : [{commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: WEB}}}]
-        });
+        const openerOnly = extractPullRequestCommits(outsideCommitMessages({
+            head: OID_1, parentOid: BASE, author: OPENER, committer: WEB, messages: ['feat: opener']
+        }));
         expect(commitHasNonOpenerActor(openerOnly.commits[0], OPENER, 'admitted')).toBe(false);
         await enrichOutsideCommitsWithDiffEvidence({owner: 'neomjs', repo: 'neo', baseRefOid: BASE, commits: openerOnly.commits, opener: OPENER, rest: async p => { restCalls.push(p); return {}; }});
         expect(restCalls).toEqual([]);
 
-        const mergeNodes = extractPullRequestCommits({
-            totalCount: 2, pageInfo: {hasNextPage: false},
-            nodes     : [
-                {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: MERGE_BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}},
-                {commit: {oid: OID_2, message: "Merge branch 'dev'", parents: {totalCount: 2, nodes: [{oid: OID_1}, {oid: BASE}]}, author: {user: ADA}, committer: {user: ADA}}}
+        const mergeNodes = extractPullRequestCommits(outsideCommitMessages({
+            messages: [
+                {oid: OID_1, message: 'feat: opener', parents: [MERGE_BASE], author: OPENER, committer: OPENER},
+                {oid: OID_2, message: "Merge branch 'dev'", parents: [OID_1, BASE], author: ADA, committer: ADA}
             ]
-        }).commits;
+        })).commits;
 
-        const clean = await enrichOutsideCommitsWithDiffEvidence({owner: 'neomjs', repo: 'neo', baseRefOid: BASE, commits: mergeNodes, opener: OPENER, rest: mockMergeRest('contrib.mjs', 'base-only.mjs', restCalls)});
+        const clean = await enrichOutsideCommitsWithDiffEvidence({owner: 'neomjs', repo: 'neo', baseRefOid: BASE, commits: mergeNodes, opener: OPENER, rest: mockMergeRest({base: BASE, branchHead: OID_1, head: OID_2, mergeBase: MERGE_BASE, branchFile: 'contrib.mjs', baseFile: 'base-only.mjs', calls: restCalls})});
         expect(restCalls).toHaveLength(6);
         expect(classifyRepairCommit(clean[1]).classification).toBe('base-only-merge');
 
-        const overlap = await enrichOutsideCommitsWithDiffEvidence({owner: 'neomjs', repo: 'neo', baseRefOid: BASE, commits: mergeNodes, opener: OPENER, rest: mockMergeRest('shared.mjs', 'shared.mjs')});
+        const overlap = await enrichOutsideCommitsWithDiffEvidence({owner: 'neomjs', repo: 'neo', baseRefOid: BASE, commits: mergeNodes, opener: OPENER, rest: mockMergeRest({base: BASE, branchHead: OID_1, head: OID_2, mergeBase: MERGE_BASE, branchFile: 'shared.mjs', baseFile: 'shared.mjs'})});
         expect(classifyRepairCommit(overlap[1]).classification).toBe('content');
     });
 

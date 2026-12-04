@@ -40,6 +40,7 @@
  * the PR is never left unrouted; that seat's arrival check sees the lab and hands the approval on.
  */
 import {createHash}                                                                                                                                      from 'node:crypto';
+import {resolveOutsideAuthorContext}                                                                                                                     from '../graph/outsideCommitRepair.mjs';
 import {openWorkFreshness}                                                                                                                               from './openWorkFreshness.mjs';
 import {activeCiRepairClassification, ciRepairEvidenceOf, decidableRow, holderOf, incompleteRow, isEligibleOutsidePullRequest, mergeLineOf, responderOf} from './openWorkHolder.mjs';
 import {isOpenWorkCiIncompleteReads, OPEN_WORK_WAKE_REASONS as REASONS, unblockedEpisodeOf}                                                              from './openWorkWakeMessage.mjs';
@@ -92,44 +93,6 @@ function hasIdentity(row) {
     return typeof row?.repo === 'string' && row.repo.length > 0 &&
         Number.isInteger(row.number) && row.number > 0 &&
         row.key === `${row.repo}#${row.number}` && typeof row.head === 'string' && row.head.length > 0
-}
-
-/**
- * @summary The unioned author model families an outside row names (disclosed plus verified
- * maintainer content-repair author families), or null when none apply.
- * @param {Object} row
- * @param {Object<String, String>|null} [seatFamilies=null]
- * @returns {String[]|null}
- * @private
- */
-function labsOf(row, seatFamilies = null) {
-    if (row?.owner?.kind !== 'outside') return null;
-    const families = new Set();
-    if (Array.isArray(row.disclosedFamilies)) {
-        row.disclosedFamilies.forEach(family => { if (typeof family === 'string' && family) families.add(family); });
-    }
-    if (row.outsideRepair?.state === 'complete' && row.outsideRepair.head === row.head) {
-        if (Array.isArray(row.outsideRepair.repairAuthorFamilies)) {
-            row.outsideRepair.repairAuthorFamilies.forEach(family => { if (typeof family === 'string' && family) families.add(family); });
-        }
-        if (seatFamilies && Array.isArray(row.outsideRepair.repairSeats)) {
-            row.outsideRepair.repairSeats.forEach(seat => {
-                const family = seatFamilies[seat];
-                if (typeof family === 'string' && family) families.add(family);
-            });
-        }
-    }
-    return families.size ? [...families].sort() : null;
-}
-
-/** @summary Canonical maintainer seats that pushed content repairs on this exact head. */
-function repairSeatsOf(row) {
-    return row?.owner?.kind === 'outside' &&
-        row.outsideRepair?.state === 'complete' &&
-        row.outsideRepair.head === row.head &&
-        Array.isArray(row.outsideRepair.repairSeats)
-        ? row.outsideRepair.repairSeats.filter(seat => typeof seat === 'string' && seat.length > 0)
-        : [];
 }
 
 /** @summary Copies normalized coverage diagnostics; legacy rows get no invented specific missing read. */
@@ -266,8 +229,11 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             incompleteReads = outsideRepair ? ciIncompleteReadsOf(row) : [],
             ciRepair        = outsideRepair ? {evidenceKey: knownKey, kind: classification?.kind === 'mechanical' ? 'mechanical' : 'unclassified',
                 ...(incompleteReads.length ? {incompleteReads} : {})} : null,
-            labs            = labsOf(row, seatFamilies),
-            repairSeats     = kind === 'review' ? repairSeatsOf(row) : [],
+            outsideContext  = row?.owner?.kind === 'outside'
+                ? resolveOutsideAuthorContext({disclosedFamilies: row.disclosedFamilies, head: row.head, outsideRepair: row.outsideRepair, seatFamilies})
+                : null,
+            labs            = outsideContext?.authorFamilies.length ? outsideContext.authorFamilies : null,
+            repairSeats     = kind === 'review' && outsideContext ? outsideContext.repairSeats : [],
             // A seat of a lab the PR names (or a content-repairing seat for review) never picks it while another seat answers
             sameLab         = [...new Set([
                 ...repairSeats,

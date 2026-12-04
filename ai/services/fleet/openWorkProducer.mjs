@@ -31,7 +31,7 @@ import {
     OPEN_WORK_SNAPSHOT, OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_TERMINAL, OPEN_WORK_CLOSEOUT, OPEN_WORK_UNBLOCKED, openWorkQueryCost
 } from '../github-workflow/queries/openWorkQueries.mjs';
 import {
-    enrichOutsideCommitsWithDiffEvidence,
+    enrichPullRequestOutsideCommits,
     extractPullRequestCommits
 } from '../github-workflow/outsideRepairEvidence.mjs';
 import {
@@ -596,17 +596,19 @@ export function createOpenWorkProducer({
                     parts    = typeof repoSlug === 'string' ? repoSlug.split('/') : [],
                     parsed   = extractPullRequestCommits(node?.commitMessages);
 
-                if (parts.length !== 2 || !parsed.commitsComplete) return node;
-                const enrichedCommits = await enrichOutsideCommitsWithDiffEvidence({
-                    baseRefOid: node?.baseRefOid ?? null,
-                    commits   : parsed.commits,
-                    mode      : node?.author?.databaseId ? 'admitted' : 'legacy',
-                    opener    : node?.author,
-                    owner     : parts[0],
-                    repo      : parts[1],
-                    rest      : outsideReader?.rest ?? null
+                if (parts.length !== 2) return {...node, _extractedCommits: parsed};
+                const enrichedCommits = await enrichPullRequestOutsideCommits({
+                    authorAssociation: node?.authorAssociation,
+                    baseRefOid       : node?.baseRefOid ?? null,
+                    commits          : parsed.commits,
+                    commitsComplete  : parsed.commitsComplete,
+                    mode             : node?.author?.databaseId ? 'admitted' : 'legacy',
+                    opener           : node?.author,
+                    owner            : parts[0],
+                    repo             : parts[1],
+                    rest             : outsideReader?.rest ?? null
                 });
-                return {...node, _enrichedCommits: enrichedCommits};
+                return {...node, _extractedCommits: {...parsed, commits: enrichedCommits}};
             })),
             byKey            = rows => [...new Map(rows.map(row => [row.key, row])).values()],
             rows             = byKey([

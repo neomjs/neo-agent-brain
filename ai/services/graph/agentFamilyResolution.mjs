@@ -2,7 +2,12 @@ import {buildHydrationIndex}                                     from '../../gra
 import {migrateResident}                                         from '../../graph/identityRootsMigration.mjs';
 import {IDENTITIES}                                              from '../../graph/identityRoots.mjs';
 import {disclosedFamiliesOf}                                     from './disclosedModelFamilies.mjs';
-import {evaluateOutsideRepairCommits, partitionOutsideApprovals} from './outsideCommitRepair.mjs';
+import {
+    applyOutsideRepairVerdict,
+    evaluateOutsideRepairCommits,
+    partitionOutsideApprovals,
+    resolveOutsideCrossFamilyBoolean
+} from './outsideCommitRepair.mjs';
 
 /**
  * @module ai/services/graph/agentFamilyResolution
@@ -563,32 +568,19 @@ export function hasCrossFamilyReview(pr, agentFamilies = getCoreSwarmAgentFamili
  */
 export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentFamilies(), options = {}) {
     const
-        canonicalLogin = login => {
-            const bare = String(login ?? '').replace(/^@/, '').trim().toLowerCase();
-            if (!bare) return null;
-            const alias = resolveAgentIdentityAlias(bare);
-            return (alias?.githubLogin ?? bare).replace(/^@/, '').toLowerCase();
-        },
-        aliasMappedLogin = login => {
+        resolveAliasLogin = (login, lower = false) => {
             const bare = String(login ?? '').replace(/^@/, '').trim();
             if (!bare) return null;
-            return resolveAgentIdentityAlias(bare.toLowerCase())?.githubLogin ?? bare;
+            const resolved = resolveAgentIdentityAlias(bare.toLowerCase())?.githubLogin ?? bare;
+            return lower ? resolved.replace(/^@/, '').toLowerCase() : resolved;
         },
         // A caller that already resolved the canonical author passes it directly; everyone else
         // keeps the body-parsing path. Same precedence either way — the self-id wins over the opener.
         rostered          = (pr?.authorFamily ?? resolveAuthorFamily(pr, agentFamilies, options)) ?? null,
         outside           = !rostered && typeof pr?.authorAssociation === 'string' && !MEMBER_ASSOCIATIONS.has(pr.authorAssociation),
         disclosedFamilies = outside ? (pr.disclosedFamilies ?? disclosedFamiliesOf(pr)) : [],
-        unreadCommits     = outside && Boolean(pr?.disclosureTruncated);
-
-    let repairAuthorIds           = [],
-        repairAuthorLogins        = [],
-        repairAuthorFamilies      = [],
-        repairEvidenceUnavailable = false,
-        repairEvidenceCode        = null;
-
-    if (outside) {
-        const repair = evaluateOutsideRepairCommits({
+        unreadCommits     = outside && Boolean(pr?.disclosureTruncated),
+        repair            = outside ? evaluateOutsideRepairCommits({
             assistanceReceipts: pr?.assistanceReceipts ?? [],
             commits           : pr?.commits,
             commitsComplete   : pr?.commitsComplete === true,
@@ -597,47 +589,50 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
             mode              : 'legacy',
             opener            : pr?.author,
             sameActor         : (a, b) => {
-                const ca = canonicalLogin(a?.login), cb = canonicalLogin(b?.login);
+                const ca = resolveAliasLogin(a?.login, true), cb = resolveAliasLogin(b?.login, true);
                 return Boolean(ca && cb && ca === cb);
             },
             resolveActorIdentity: actor => {
-                const mappedLogin = aliasMappedLogin(actor?.login);
+                const mappedLogin = resolveAliasLogin(actor?.login);
                 const res         = resolveReviewerFamily(
                     {author: mappedLogin ? {...actor, login: mappedLogin} : actor},
                     agentFamilies
                 );
-                const id = canonicalLogin(actor?.login);
                 return {
                     classified: res.classified,
                     code      : res.classified ? null : 'repair-author-family-unclassified',
                     family    : res.family,
-                    id,
+                    id        : resolveAliasLogin(actor?.login, true),
                     login     : mappedLogin ?? actor?.login ?? null
                 };
             }
-        });
-        if (repair.state !== 'complete') {
-            repairEvidenceUnavailable = true;
-            repairEvidenceCode        = repair.code;
-        } else {
-            repairAuthorIds      = [...repair.repairAuthorIds];
-            repairAuthorLogins   = [...repair.repairAuthorLogins];
-            repairAuthorFamilies = [...repair.repairAuthorFamilies];
-        }
-    }
-
-    const
-        authorFamilies                                                    = rostered ? [rostered] : outside ? [...new Set([...disclosedFamilies, ...repairAuthorFamilies])].sort() : [],
+        }) : null,
+        {
+            authorFamilies           : outsideAuthorFamilies,
+            repairAuthorFamilies,
+            repairAuthorIds,
+            repairAuthorLogins,
+            repairEvidenceCode,
+            repairEvidenceUnavailable
+        } = outside ? applyOutsideRepairVerdict(repair, disclosedFamilies) : {
+            authorFamilies           : [],
+            repairAuthorFamilies     : [],
+            repairAuthorIds          : [],
+            repairAuthorLogins       : [],
+            repairEvidenceCode       : null,
+            repairEvidenceUnavailable: false
+        },
+        authorFamilies                                                    = rostered ? [rostered] : outside ? outsideAuthorFamilies : [],
         approvals                                                         = (Array.isArray(pr?.reviews) ? pr.reviews : []).filter(review => review?.state === 'APPROVED'),
         {eligible, excludedApprovers, requireCurrentHead, staleApprovers} = partitionOutsideApprovals(approvals, {
             outside,
             headRefOid: pr?.headRefOid ?? null,
             repairAuthorIds,
-            getId     : review => canonicalLogin(review?.author?.login),
+            getId     : review => resolveAliasLogin(review?.author?.login, true),
             getLogin  : review => review?.author?.login
         }),
         resolved              = eligible.map(review => {
-            const mappedLogin = aliasMappedLogin(review?.author?.login);
+            const mappedLogin = resolveAliasLogin(review?.author?.login);
             return resolveReviewerFamily(
                 mappedLogin ? {...review, author: {...review.author, login: mappedLogin}} : review,
                 agentFamilies
@@ -646,13 +641,15 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         // `UNKNOWN_FAMILY` participates as an ordinary family value — see its declaration for the
         // operator ruling and the trade behind it.
         approvingFamilies     = [...new Set(resolved.filter(item => item.classified).map(item => item.family))],
-        unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean);
-
-    const crossFamily = eligible.length === 0
-        ? (approvals.length > 0 && requireCurrentHead || repairAuthorIds.length > 0 || authorFamilies.length > 0 ? false : null)
-        : authorFamilies.length > 0
-            ? approvingFamilies.some(family => !authorFamilies.includes(family))
-            : repairAuthorIds.length > 0 ? approvingFamilies.length > 0 : null;
+        unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean),
+        crossFamily           = resolveOutsideCrossFamilyBoolean({
+            eligibleCount     : eligible.length,
+            approvalsCount    : approvals.length,
+            requireCurrentHead,
+            authorFamilies,
+            approvingFamilies,
+            repairAuthorIds
+        });
 
     return {
         authorFamily       : authorFamilies.join(', ') || null,
