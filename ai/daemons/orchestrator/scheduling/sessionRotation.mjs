@@ -149,10 +149,14 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
           waiting  = new Set();
 
     for (const [identity, route] of routes) {
-        const read           = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
+        const asked  = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
+              answer = await askReceiver({readRotationRecord, read: asked, route, identity, writeLog}),
+              // the record read awaited, so a successor marker or another pass may have answered the receipt meanwhile
+              read           = answer?.answer === 'ended' ? readSunsetReceipt(db, identity, {sinceIso, nowIso}) : asked,
               receipt        = read?.receipt,
               rotation       = receipt?.sessionRotation,
-              receiverAnswer = await askReceiver({readRotationRecord, read, route, identity, writeLog}),
+              // an answer counts only for the request it was read for
+              receiverAnswer = receipt?.id === asked?.receipt.id && rotation?.eventId === asked?.receipt.sessionRotation?.eventId ? answer : undefined,
               verdict        = decideRotation({read, now, windowMs, minIntervalMs, receiverAnswer});
 
         if (verdict.action === 'none') continue;

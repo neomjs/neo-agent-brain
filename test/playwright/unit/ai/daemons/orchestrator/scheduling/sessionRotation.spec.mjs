@@ -554,6 +554,31 @@ test.describe('session-rotation lane (#1383)', () => {
         }
     });
 
+    test('#1871 (Emmy\'s Round 1): a successor marker before or during the record read completes the receipt, and no note goes out', async () => {
+        for (const order of ['before', 'during']) {
+            const db    = createGraph(),
+                  asked = [];
+
+            insertRoute(db);
+            insertSelfMessage(db, 'MESSAGE:receipt', 10, {sessionRotation: {
+                state: 'requested', eventId: rotationEventId('MESSAGE:receipt'), oldSessionId: 'session-old', requestedAt: at(9), deliveredAt: at(9)
+            }});
+            if (order === 'before') insertSuccessor(db, 'MESSAGE:successor', 2, 'MESSAGE:receipt', SEAT, 'session-fresh');
+
+            const {outcome, notes} = await runLane(db, {readRotationRecord: async query => {
+                asked.push(query);
+                // the fresh session's marker lands while the lane awaits the receiver's record
+                insertSuccessor(db, 'MESSAGE:successor', 2, 'MESSAGE:receipt', SEAT, 'session-fresh');
+                return {state: 'unknown', outcomeReason: 'attempt outlived its timeout'}
+            }});
+
+            expect(asked, order).toHaveLength(order === 'before' ? 0 : 1);
+            expect(outcome, order).toMatchObject({completed: 1, incomplete: 0});
+            expect(rotationOf(db, 'MESSAGE:receipt'), order).toMatchObject({state: 'completed', successorMessageId: 'MESSAGE:successor', newSessionId: 'session-fresh'});
+            expect(notes, order).toEqual([])
+        }
+    });
+
     test('#1871: skipped and unknown close the receipt as failed does', async () => {
         for (const state of ['skipped', 'unknown']) {
             const db = createGraph();
