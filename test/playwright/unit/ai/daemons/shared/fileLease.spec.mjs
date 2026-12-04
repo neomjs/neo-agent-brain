@@ -815,4 +815,16 @@ test.describe('guarded file lease core (sync + async)', () => {
         expect(source).not.toMatch(/lifecycleGuard\.mjs/);
         expect(source).not.toMatch(/atomicFileWrite\.mjs/);
     });
+
+    test('toEpochMs handles Date instances created before globalThis.Date is subclassed', () => {
+        const RealDate = Date,
+              sample   = new RealDate('2026-10-01T00:00:00.000Z');
+        try {
+            globalThis.Date = class extends RealDate {};
+            expect(sample instanceof Date).toBe(false);
+            expect(toEpochMs(sample)).toBe(sample.getTime());
+        } finally {
+            globalThis.Date = RealDate;
+        }
+    });
 });

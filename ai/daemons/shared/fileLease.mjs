@@ -70,7 +70,7 @@ export const CURRENT_PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
  * @returns {Number}
  */
 export function toEpochMs(value) {
-    if (value instanceof Date) return value.getTime();
+    if (value instanceof Date || (value && typeof value.getTime === 'function')) return value.getTime();
     if (typeof value === 'number') return value;
     return typeof value === 'string' ? Date.parse(value) : NaN;
 }
