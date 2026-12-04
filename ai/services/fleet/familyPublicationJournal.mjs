@@ -1,12 +1,14 @@
-import fs                                                                           from 'node:fs';
-import path                                                                         from 'node:path';
-import {holdFileLease}                                                               from '../../daemons/shared/fileLease.mjs';
-import {writeFileAtomicSync}                                                         from '../shared/atomicFileWrite.mjs';
-import {stringifyCanonicalJson}                                                      from '../shared/canonicalJson.mjs';
-import {validateIdentityPublicationObservation}                                     from '../shared/identityPublicationClient.mjs';
-import {familyIntentKey, familyMembershipKey, familyQueueKey}                        from '../shared/identityPublicationKeys.mjs';
-import {isIdentityPublicationIdentifier, validateIdentityPublicationOperation}       from '../shared/identityPublicationOperation.mjs';
-import {normalizeExpectedPlaneTarget}                                                from './mcpWireParsing.mjs';
+import {randomUUID}                                           from 'node:crypto';
+import fs                                                     from 'node:fs';
+import path                                                   from 'node:path';
+import {holdFileLease}                                        from '../../daemons/shared/fileLease.mjs';
+import {writeFileAtomicSync}                                  from '../shared/atomicFileWrite.mjs';
+import {stringifyCanonicalJson}                               from '../shared/canonicalJson.mjs';
+import {validateIdentityPublicationObservation}               from '../shared/identityPublicationClient.mjs';
+import {familyIntentKey, familyMembershipKey, familyQueueKey} from '../shared/identityPublicationKeys.mjs';
+import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier, validateIdentityPublicationOperation}
+    from '../shared/identityPublicationOperation.mjs';
+import {normalizeExpectedPlaneTarget}                                            from './mcpWireParsing.mjs';
 
 /**
  * @module ai/services/fleet/familyPublicationJournal
@@ -16,11 +18,11 @@ import {normalizeExpectedPlaneTarget}                                           
  */
 
 const
-    VERSION        = 1,
-    STATES         = new Set(['prepared', 'dispatched', 'accepted']),
-    MEMBERSHIP     = new Set(['bind', 'rekey', 'retire']),
-    DECLARATION    = new Set(['confirm', 'correct']),
-    INTENT_KEY     = /^identity-family-intent-[a-f0-9]{64}$/;
+    VERSION     = 1,
+    STATES      = new Set(['prepared', 'dispatched', 'accepted']),
+    MEMBERSHIP  = new Set(['bind', 'rekey', 'retire']),
+    DECLARATION = new Set(['confirm', 'correct']),
+    INTENT_KEY  = /^identity-family-intent-[a-f0-9]{64}$/;
 
 /** @summary Accepts just the fields of the current custody schema. */
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
@@ -45,9 +47,9 @@ function manualIntent({operationId, effectiveAt, ...intent}) {
 /** @summary Verifies that a qualified receipt acknowledges this exact logical operation. */
 function matchesReceipt(receipt, checked, target) {
     if (receipt.state !== 'found' || receipt.digest !== checked.digest) return false;
-    const operation = checked.operation, {result} = receipt;
-    const baseline = operation.kind === 'baseline';
-    const bindings = baseline ? operation.bindings : [operation.binding];
+    const operation  = checked.operation, {result} = receipt;
+    const baseline   = operation.kind === 'baseline';
+    const bindings   = baseline ? operation.bindings : [operation.binding];
     const bindingIds = bindings.map(binding => familyMembershipKey({planeId: target.planeId, ...binding}));
 
     return result.kind === operation.kind &&
@@ -64,7 +66,7 @@ function readJournal(file, uid) {
         const stat = fs.fstatSync(fd);
         if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o077)) throw refused('journal-custody-unproved');
         const contents = fs.readFileSync(fd, 'utf8');
-        const state = JSON.parse(contents);
+        const state    = JSON.parse(contents);
         if (contents !== stringifyCanonicalJson(state) + '\n') throw refused('journal-invalid');
         return state;
     } catch (error) {
@@ -96,7 +98,7 @@ function readEntry(record, target, issuer) {
     }
     if (record.phase === 'accepted') {
         const expectedLineage = record.observation?.lineage;
-        const verified = validateIdentityPublicationObservation(record.observation, target,
+        const verified        = validateIdentityPublicationObservation(record.observation, target,
             {operationId: checked.operation.operationId, expectedLineage});
         if (!verified.valid || expectedLineage.issuer !== issuer ||
             !matchesReceipt(verified.publicationObservation.receipt, checked, target)) throw refused('journal-invalid');
@@ -112,9 +114,9 @@ function readEntries(state, target, issuer) {
         state.issuer !== issuer || stringifyCanonicalJson(state.target) !== stringifyCanonicalJson(target) ||
         !Array.isArray(state.entries)) throw refused('journal-invalid');
 
-    const entries = state.entries.map(record => readEntry(record, target, issuer));
-    const operations = new Set(), intents = new Set(), pendingQueues = new Set();
-    const baselines = entries.filter(entry => entry.queue === null);
+    const entries          = state.entries.map(record => readEntry(record, target, issuer));
+    const operations       = new Set(), intents = new Set(), pendingQueues = new Set();
+    const baselines        = entries.filter(entry => entry.queue === null);
     const baselineAccepted = baselines[0]?.record.phase === 'accepted';
     if (baselines.length > 1) throw refused('journal-invalid');
 
@@ -135,10 +137,10 @@ function readEntries(state, target, issuer) {
 function describe({checked, record}, state = record.phase) {
     return {
         state,
-        operation: checked.operation,
+        operation         : checked.operation,
         canonicalOperation: checked.canonicalOperation,
-        digest: checked.digest,
-        receipt: record.observation?.receipt.result ?? null
+        digest            : checked.digest,
+        receipt           : record.observation?.receipt.result ?? null
     };
 }
 
@@ -164,7 +166,7 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
     function transact(apply) {
         const lease = holdFileLease({directory, filename: 'publication-intents.lock', owner: 'fleet-family-publication', uid});
         try {
-            const state = readJournal(file, uid);
+            const state   = readJournal(file, uid);
             const entries = readEntries(state, target, issuer);
             return apply(entries, () => {
                 lease.assertCurrent();
@@ -182,19 +184,91 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
         return entry;
     }
 
-    return {
+    /** @summary Records validated bytes once inside the current journal transaction. */
+    function retain(checked, intentKey, records, save) {
+        const record = {canonicalOperation: checked.canonicalOperation, digest: checked.digest,
+            intentKey, phase: 'prepared', observation: null};
+        records.push(record);
+        save();
+        return describe({checked, record});
+    }
+
+    /** @summary Finds the plane-wide baseline slot without guessing an operation ID after restart. */
+    function readBaseline() {
+        return transact(entries => {
+            const entry = entries.find(item => item.queue === null);
+            return entry ? describe(entry) : null;
+        });
+    }
+
+    /** @summary Qualifies the response against independently held target and lineage information. */
+    async function observe(expectedLineage, operationId) {
+        const request = operationId === undefined ? {expectedLineage} : {operationId, expectedLineage};
+        try {
+            request.expectedLineage = JSON.parse(stringifyCanonicalJson(expectedLineage));
+            if (request.expectedLineage?.issuer !== issuer) return {state: 'unavailable', code: 'issuer-mismatch'};
+            const result = await readPublicationObservation(structuredClone(request));
+            if (result?.state === 'available') {
+                const verified = validateIdentityPublicationObservation(result.publicationObservation, target, request);
+                return verified.valid ? {state: 'available', observation: verified.publicationObservation} :
+                    {state: 'unavailable', code: verified.code};
+            }
+        } catch {
+            // Read/transport errors are bounded at this custody boundary.
+        }
+        return {state: 'unavailable', code: 'publication-observation-unavailable'};
+    }
+
+    /** @summary Preserves the single baseline slot if two complete captures reach the journal concurrently. */
+    function retainBaseline(bindings, entries, save, records) {
+        const prior = entries.find(entry => entry.queue === null);
+        if (prior) return describe(prior);
+
+        const checked = validateIdentityPublicationOperation({kind: 'baseline', operationId: randomUUID(),
+            effectiveAt: Date.now(), expectedPlaneRevision: 0, bindings});
+        if (!checked.valid) {
+            const entryIndex = Number(/^bindings\[(\d+)\]/.exec(checked.field)?.[1]);
+            return {state: 'refused', code: checked.code, details: {seatId: bindings[entryIndex]?.seatId ?? null,
+                seatCount: bindings.length, limit: IDENTITY_PUBLICATION_LIMITS.baselineBindings, remedy: 'correct-or-retire'}};
+        }
+        return retain(checked, null, records, save);
+    }
+
+    const journal = {
+        readBaseline,
+
+        /** @summary Retains a new baseline only after a qualified absence and the registry owner's final capture. */
+        async prepareBaseline({expectedLineage, capture}) {
+            const prior = readBaseline();
+            if (prior?.state === 'accepted') return prior;
+            if (prior?.state === 'dispatched') return journal.reconcile(prior.operation.operationId, expectedLineage);
+
+            const result = await observe(expectedLineage);
+            if (result.state !== 'available') return result;
+
+            const current = readBaseline();
+            if (current?.state === 'accepted') return current;
+            if (current?.state === 'dispatched') return journal.reconcile(current.operation.operationId, expectedLineage);
+            if (result.observation.baseline !== 'absent') return {state: 'unavailable', code: 'baseline-present-without-receipt'};
+            if (current) return current;
+            if (typeof capture !== 'function') return {state: 'unavailable', code: 'baseline-capture-unavailable'};
+
+            return capture(bindings => transact((entries, save, records) => retainBaseline(bindings, entries, save, records)));
+        },
+
         /** @summary Retains one canonical intent, or returns the original bytes of the same retry. */
         prepare({operation, retryToken = null}) {
             const checked = validateIdentityPublicationOperation(operation);
             if (!checked.valid) throw refused(checked.code);
             operation = checked.operation;
+            if (operation.kind === 'baseline') throw refused('baseline-requires-qualified-capture');
             const manual = DECLARATION.has(operation.kind);
             if (manual ? !isIdentityPublicationIdentifier(retryToken) : retryToken !== null) throw refused('invalid-retry-token');
             const intentKey = manual ? familyIntentKey({planeId: target.planeId, principal: operation.operatorPrincipal,
                 seatId: operation.binding.seatId, retryToken}) : null;
 
             return transact((entries, save, records) => {
-                const byId = entries.find(entry => entry.checked.operation.operationId === operation.operationId);
+                const byId     = entries.find(entry => entry.checked.operation.operationId === operation.operationId);
                 const byIntent = intentKey && entries.find(entry => entry.record.intentKey === intentKey);
                 if (byId && byIntent && byId !== byIntent) throw refused('intent-conflict');
                 const prior = byId || byIntent;
@@ -205,13 +279,7 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
                     if (prior.record.intentKey !== intentKey || !sameOperation) throw refused('intent-conflict');
                     return describe(prior);
                 }
-                if (operation.kind === 'baseline' && entries.some(entry => entry.queue === null)) throw refused('baseline-intent-exists');
-
-                const record = {canonicalOperation: checked.canonicalOperation, digest: checked.digest,
-                    intentKey, phase: 'prepared', observation: null};
-                records.push(record);
-                save();
-                return describe({checked, record});
+                return retain(checked, intentKey, records, save);
             });
         },
 
@@ -241,18 +309,9 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
         async reconcile(operationId, expectedLineage) {
             const initial = transact(entries => find(entries, operationId));
             if (initial.record.phase !== 'dispatched') return describe(initial);
-            let result;
-            try {
-                expectedLineage = JSON.parse(stringifyCanonicalJson(expectedLineage));
-                if (expectedLineage?.issuer !== issuer) return {state: 'unavailable', code: 'issuer-mismatch'};
-                result = await readPublicationObservation({operationId, expectedLineage: structuredClone(expectedLineage)});
-            } catch {
-                return {state: 'unavailable', code: 'publication-observation-unavailable'};
-            }
-            if (result?.state !== 'available') return {state: 'unavailable', code: 'publication-observation-unavailable'};
-            const verified = validateIdentityPublicationObservation(result.publicationObservation, target, {operationId, expectedLineage});
-            if (!verified.valid) return {state: 'unavailable', code: verified.code};
-            const observation = verified.publicationObservation;
+            const result = await observe(expectedLineage, operationId);
+            if (result.state !== 'available') return result;
+            const {observation} = result;
             if (observation.receipt.state === 'not-found') return {state: 'not-found', operationId};
             if (!matchesReceipt(observation.receipt, initial.checked, target)) return {state: 'conflict', code: 'receipt-mismatch'};
 
@@ -272,4 +331,5 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
             });
         }
     };
+    return journal;
 }

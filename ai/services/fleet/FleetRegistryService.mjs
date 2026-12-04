@@ -1,22 +1,26 @@
-import crypto                                                   from 'crypto';
-import fs                                                       from 'fs';
-import path                                                     from 'path';
-import {isDeepStrictEqual}                                      from 'node:util';
-import aiConfig                                                 from '../../config.mjs';
-import Base                                                     from 'neo.mjs/src/core/Base.mjs';
-import Observable                                               from 'neo.mjs/src/core/Observable.mjs';
-import {HARNESS_TYPES}                                          from '../../../src/fleet/contract/harnessTypes.mjs';
-import {writeFileAtomicSync}                                    from '../shared/atomicFileWrite.mjs';
-import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix} from '../../../src/fleet/contract/mcpServers.mjs';
-import {REPO_FORGES, assertSeatSegment}                         from './deriveAgentRepoPath.mjs';
-import {mcpDeclarationRefusal}                                  from './managedAgentWorkspacePlan.mjs';
-import {normalizeMcpTarget}                                     from './mcpServers.mjs';
-import {normalizeMemoryImport}                                  from './seatMemoryImport.mjs';
-import {normalizeGitIdentityDeclaration}                        from './seatGitIdentity.mjs';
-import {normalizeSeatModelDeclaration}                          from './seatModelDeclaration.mjs';
-import SeatOperatorRegistryService, {isOwnerPrincipal}          from './SeatOperatorRegistryService.mjs';
+import crypto                                                         from 'crypto';
+import fs                                                             from 'fs';
+import path                                                           from 'path';
+import {isDeepStrictEqual}                                            from 'node:util';
+import aiConfig                                                       from '../../config.mjs';
+import Base                                                           from 'neo.mjs/src/core/Base.mjs';
+import Observable                                                     from 'neo.mjs/src/core/Observable.mjs';
+import {HARNESS_TYPES}                                                from '../../../src/fleet/contract/harnessTypes.mjs';
+import {holdFileLease}                                                from '../../daemons/shared/fileLease.mjs';
+import {writeFileAtomicSync}                                          from '../shared/atomicFileWrite.mjs';
+import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier} from '../shared/identityPublicationOperation.mjs';
+import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}       from '../../../src/fleet/contract/mcpServers.mjs';
+import {REPO_FORGES, assertSeatSegment}                               from './deriveAgentRepoPath.mjs';
+import {mcpDeclarationRefusal}                                        from './managedAgentWorkspacePlan.mjs';
+import {normalizeMcpTarget}                                           from './mcpServers.mjs';
+import {normalizeMemoryImport}                                        from './seatMemoryImport.mjs';
+import {normalizeGitIdentityDeclaration, readSeatForgeSubject}        from './seatGitIdentity.mjs';
+import {normalizeSeatModelDeclaration}                                from './seatModelDeclaration.mjs';
+import SeatOperatorRegistryService, {isOwnerPrincipal}                from './SeatOperatorRegistryService.mjs';
 
 const
+    CENSUS_PROOF_CONCURRENCY = 8,
+    CENSUS_STAMP_FIELDS      = Object.freeze(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']),
     // a refused operator claim in the operator's words: the store's own reason can name a host path
     CLAIM_REFUSALS          = Object.freeze({
         busy               : "another change to the seats' operators is in progress; try again",
@@ -121,6 +125,13 @@ function isPublicSensitiveKey(key) {
     const normalized = key.replaceAll('-', '').replaceAll('_', '').toLowerCase();
 
     return PUBLIC_SENSITIVE_KEY_RE.test(normalized)
+}
+
+/** @summary Names the failed row and the remedy without disclosing its definition or credential. */
+function censusRefusal(code, seatCount, seatId, entryIndex) {
+    const entry = isIdentityPublicationIdentifier(seatId) ? {seatId} : {seatId: null, entryIndex};
+    return {state: 'refused', code, details: {...entry, seatCount, limit: IDENTITY_PUBLICATION_LIMITS.baselineBindings,
+        remedy: 'correct-or-retire'}};
 }
 
 /**
@@ -511,7 +522,7 @@ class FleetRegistryService extends Base {
             throw new TypeError(`FleetRegistryService.defineAgent: ${refusal}`)
         }
 
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('defineAgent');
 
         if (this.agents.has(agentId)) {
             throw new Error(`FleetRegistryService.defineAgent: id '${agentId}' already exists; use a scoped update operation.`)
@@ -534,6 +545,14 @@ class FleetRegistryService extends Base {
             previousCredentials = this.readCredentialsForMutation()
         } catch {
             throw new Error("FleetRegistryService.defineAgent: the credential store cannot be read, so no seat was added and no stored PAT was touched. If it was written with another key, restore that key (NEO_FLEET_SECRET_KEY, or the key file in the Fleet's data folder), then add the seat again.")
+        }
+        if (this.registryUnreadable) throw this.registryMutationRefusal('defineAgent');
+
+        // Establish the empty registry before the first credential write. A failed create can
+        // leave credentials behind, and absence would then be indistinguishable from lost custody.
+        if (!fs.existsSync(this.registryPath())) {
+            mutation.assertCurrent();
+            writeFileAtomicSync(this.registryPath(), '{"agents":{}}', {fsync: true});
         }
 
         // the operator before anything else is written: a create never succeeds without it recorded
@@ -581,7 +600,7 @@ class FleetRegistryService extends Base {
         this.writeCredentials(Object.assign(Object.create(null), previousCredentials, {[agentId]: credential}));
 
         try {
-            this.writeRegistry(nextAgents)
+            this.writeRegistry(nextAgents, mutation)
         } catch (error) {
             try {
                 this.writeCredentials(previousCredentials)
@@ -617,7 +636,7 @@ class FleetRegistryService extends Base {
             throw new Error("FleetRegistryService.updateAgent: 'metadata.launch' is not patchable through this surface. Brain/operator launch overrides go through setLaunchOverride.");
         }
 
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('updateAgent');
 
         const existing = this.agents.get(id);
         if (!existing) return null;
@@ -631,7 +650,7 @@ class FleetRegistryService extends Base {
 
         const nextAgents = new Map(this.agents);
         nextAgents.set(id, def);
-        this.writeRegistry(nextAgents);
+        this.writeRegistry(nextAgents, mutation);
         this.agents = nextAgents;
         this.announceDefinition(id, existing, def);
 
@@ -700,7 +719,7 @@ class FleetRegistryService extends Base {
 
         const declaration = declaring ? gitIdentityDeclaration('configureAgent', intent) : null;
 
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('configureAgent');
 
         const existing = this.agents.get(id);
         if (!existing) return null;
@@ -790,7 +809,7 @@ class FleetRegistryService extends Base {
 
         const nextAgents = new Map(this.agents);
         nextAgents.set(id, def);
-        this.writeRegistry(nextAgents);
+        this.writeRegistry(nextAgents, mutation);
         this.agents = nextAgents;
         this.announceDefinition(id, existing, def);
 
@@ -812,7 +831,7 @@ class FleetRegistryService extends Base {
             throw new Error(`FleetRegistryService.setLaunchOwner: invalid launchOwner '${owner}'. Must be one of: ${LAUNCH_OWNERS.join(', ')}.`)
         }
 
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('setLaunchOwner');
 
         const existing = this.agents.get(id);
         if (!existing) return null;
@@ -823,7 +842,7 @@ class FleetRegistryService extends Base {
             nextAgents = new Map(this.agents);
 
         nextAgents.set(id, def);
-        this.writeRegistry(nextAgents);
+        this.writeRegistry(nextAgents, mutation);
         this.agents = nextAgents;
         this.announceDefinition(id, existing, def);
 
@@ -848,7 +867,7 @@ class FleetRegistryService extends Base {
      */
     relocateSeatHome(id, {from, to} = {}) {
         assertSeatHome(to, 'relocateSeatHome');
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('relocateSeatHome');
 
         const existing = this.agents.get(id);
         if (!existing) return null;
@@ -862,7 +881,7 @@ class FleetRegistryService extends Base {
             nextAgents = new Map(this.agents);
 
         nextAgents.set(id, def);
-        this.writeRegistry(nextAgents);
+        this.writeRegistry(nextAgents, mutation);
         this.agents = nextAgents;
         this.announceDefinition(id, existing, def);
 
@@ -894,7 +913,7 @@ class FleetRegistryService extends Base {
     renameAgent(id, {to, from, seatHome} = {}) {
         assertSeatSegment(to, 'to', 'FleetRegistryService.renameAgent');
         assertSeatHome(seatHome, 'renameAgent');
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('renameAgent');
 
         const
             existing = this.agents.get(id),
@@ -920,7 +939,7 @@ class FleetRegistryService extends Base {
             def        = {...existing, id: to, seatHome, previousSeatHome: existing.seatHome ?? null, previousId: id, updatedAt: new Date().toISOString()},
             nextAgents = new Map([...this.agents].map(([key, value]) => key === id ? [to, def] : [key, value]));
 
-        this.writeRegistry(nextAgents);
+        this.writeRegistry(nextAgents, mutation);
         this.agents = nextAgents;
         this.announceDefinition(id, existing, null);
         this.announceDefinition(to, null, def);
@@ -976,7 +995,7 @@ class FleetRegistryService extends Base {
      *                        `null` when the agent doesn't exist.
      */
     setLaunchOverride(id, launch) {
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('setLaunchOverride');
 
         const existing = this.agents.get(id);
         if (!existing) return null;
@@ -990,8 +1009,10 @@ class FleetRegistryService extends Base {
 
         const def = {...existing, metadata, updatedAt: new Date().toISOString()};
 
-        this.agents.set(id, def);
-        this.writeRegistry();
+        const nextAgents = new Map(this.agents);
+        nextAgents.set(id, def);
+        this.writeRegistry(nextAgents, mutation);
+        this.agents = nextAgents;
         this.announceDefinition(id, existing, def);
 
         return this.getDefinition(id);
@@ -1084,11 +1105,12 @@ class FleetRegistryService extends Base {
      * @returns {Object} `{success, id}`
      */
     removeAgent(id) {
-        this.ensureLoaded();
-        const previous = this.agents.get(id) ?? null;
-        const existed  = this.agents.delete(id);
+        using mutation = this.acquireRegistryMutation('removeAgent');
+        const previous = this.agents.get(id) ?? null, nextAgents = new Map(this.agents);
+        const existed  = nextAgents.delete(id);
         if (existed) {
-            this.writeRegistry();
+            this.writeRegistry(nextAgents, mutation);
+            this.agents = nextAgents;
             this.announceDefinition(id, previous, null);
             // tidiness, not the guarantee: the next create of this id claims its operator anew
             const released = SeatOperatorRegistryService.release({seatId: id});
@@ -1101,6 +1123,43 @@ class FleetRegistryService extends Base {
         // an overlapping cross-agent write on the agentId regardless of token age in the interim.
         this.removeCredential(id);
         return {success: existed, id};
+    }
+
+    /**
+     * @summary Captures and retains the complete Fleet-owned baseline. This is an internal plane-owner method.
+     * Forge proofs run outside the lease. The final read/compare and journal write exclude registry mutations.
+     * @param {Object} options
+     * @param {Object} options.journal Independently bound, provisioned family publication journal.
+     * @param {Object} options.expectedLineage Independently held Memory Core consumed lineage.
+     * @param {Function} [options.fetchFn] Isolated forge transport seam.
+     * @returns {Promise<Object>} Retained baseline or a bounded refusal with its census evidence.
+     */
+    async preparePublicationBaseline({journal, expectedLineage, fetchFn}) {
+        if (journal.readBaseline()) return journal.prepareBaseline({expectedLineage});
+
+        const directory = this.getDataDir();
+        const census    = this.readPublicationCensus();
+        if (census.state !== 'available') return census;
+
+        const bindings = [];
+        for (let offset = 0; offset < census.rows.length; offset += CENSUS_PROOF_CONCURRENCY) {
+            const batch = await Promise.all(census.rows.slice(offset, offset + CENSUS_PROOF_CONCURRENCY).map(async ({seatId, agent, credential}) => ({
+                seatId, subject: await readSeatForgeSubject({agent, credential, fetchFn}), incarnation: crypto.randomUUID()
+            })));
+            const unavailable = batch.find(binding => !binding.subject);
+            if (unavailable) return censusRefusal('baseline-subject-unavailable', census.rows.length, unavailable.seatId);
+            bindings.push(...batch);
+        }
+
+        return journal.prepareBaseline({expectedLineage, capture: retain => {
+            if (this.getDataDir() !== directory) return {state: 'unavailable', code: 'registry-changed'};
+            using lease = this.acquireRegistryLease();
+            if (!isDeepStrictEqual(census.stamp, this.publicationCensusStamp())) {
+                return {state: 'unavailable', code: 'registry-changed'};
+            }
+            lease.assertCurrent();
+            return retain(bindings);
+        }});
     }
 
     /**
@@ -1242,12 +1301,15 @@ class FleetRegistryService extends Base {
      *     lookup can say the seats are unknowable rather than absent.
      * @private
      */
-    readRegistry() {
+    readRegistry(requireTable = false) {
         const file = this.registryPath();
 
         this.registryUnreadable = null;
 
-        if (!fs.existsSync(file)) return new Map();
+        if (!fs.existsSync(file)) {
+            if (requireTable) this.registryUnreadable = 'the seat registry is missing';
+            return new Map();
+        }
 
         let data;
 
@@ -1261,7 +1323,7 @@ class FleetRegistryService extends Base {
 
         const isTable = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-        if (!isTable(data) || (data.agents !== undefined && !isTable(data.agents))) {
+        if (!isTable(data) || ((requireTable || data.agents !== undefined) && !isTable(data.agents))) {
             console.warn(`[FleetRegistryService] Malformed registry at ${file}; starting empty.`);
             this.registryUnreadable = 'the seat registry has no agents table';
             return new Map();
@@ -1274,12 +1336,84 @@ class FleetRegistryService extends Base {
      * Persist the in-memory registry to `registry.json` (no secrets).
      * @private
      */
-    writeRegistry(agents=this.agents) {
-        this.ensureDataDir();
-
+    writeRegistry(agents, lease) {
+        lease.assertCurrent();
         const payload = {agents: Object.fromEntries(agents)};
 
         writeFileAtomicSync(this.registryPath(), JSON.stringify(payload, null, 2))
+    }
+
+    /** @summary Shares exclusion among the plane registry, its local administration CLI and baseline capture. */
+    acquireRegistryLease() {
+        const lease = holdFileLease({directory: fs.realpathSync(this.getDataDir()),
+            filename: 'registry-mutation.lock', owner: 'fleet-registry'});
+        return {assertCurrent: lease.assertCurrent, [Symbol.dispose]: lease.release};
+    }
+
+    /** @summary Refreshes a writer's state under the same lease used by the baseline's final capture. */
+    acquireRegistryMutation(operation) {
+        this.ensureDataDir();
+        const lease = this.acquireRegistryLease();
+        try {
+            const dir      = this.getDataDir(), stamp = this.publicationCensusStamp();
+            const existing = stamp.some(Boolean) || (this.loadedDir === dir && this.agents.size > 0);
+            this.agents = this.readRegistry(existing);
+            this.loadedDir = dir;
+            // Creation diagnoses credential custody first, before it records the operator or PAT.
+            if (this.registryUnreadable && operation !== 'defineAgent') throw this.registryMutationRefusal(operation);
+            return lease;
+        } catch (error) {
+            lease[Symbol.dispose]();
+            throw error;
+        }
+    }
+
+    /** @summary Keeps the refusal on the owner's existing typed mutation error path. */
+    registryMutationRefusal(operation) {
+        return new Error(`FleetRegistryService.${operation}: registry unavailable for mutation. Restore the seat registry before trying again.`);
+    }
+
+    /** @summary Identifies each durable registry and credential file generation, including an atomic replace. */
+    publicationCensusStamp() {
+        return [this.registryPath(), this.credentialsPath()].map(file => {
+            const stat = fs.lstatSync(file, {bigint: true, throwIfNoEntry: false});
+            if (!stat) return null;
+            if (!stat.isFile()) throw new Error('FleetRegistryService: census file custody unavailable.');
+            return CENSUS_STAMP_FIELDS.map(field => stat[field]);
+        });
+    }
+
+    /** @summary Reads every current, locally authoritative definition along with its own forge credential. */
+    readPublicationCensus() {
+        try {
+            using lease = this.acquireRegistryLease();
+            const stamp = this.publicationCensusStamp(), definitions = this.readRegistry(true);
+            if (!stamp[0] || this.registryUnreadable) return {state: 'unavailable', code: 'registry-unavailable'};
+
+            const entries = [...definitions].sort(([a], [b]) => Number(a > b) - Number(a < b));
+            const limit   = IDENTITY_PUBLICATION_LIMITS.baselineBindings;
+            if (entries.length > limit) return censusRefusal('baseline-capacity-exceeded', entries.length, entries[limit][0], limit);
+
+            const credentials = this.readCredentialsForMutation(), rows = [];
+            for (const [index, [seatId, agent]] of entries.entries()) {
+                if (!isIdentityPublicationIdentifier(seatId) || agent?.id !== seatId ||
+                    typeof agent.githubUsername !== 'string' || !agent.githubUsername.trim()) {
+                    return censusRefusal('baseline-definition-invalid', entries.length, seatId, index);
+                }
+                let account;
+                try { account = forgeAccount(agent.forge ?? 'github', agent.forgeHost); }
+                catch { return censusRefusal('baseline-definition-invalid', entries.length, seatId); }
+                const credential = credentials[seatId];
+                if (typeof credential !== 'string' || !credential.trim()) {
+                    return censusRefusal('baseline-subject-unavailable', entries.length, seatId);
+                }
+                rows.push({seatId, agent: {...agent, ...account}, credential: credential.trim()});
+            }
+            lease.assertCurrent();
+            return {state: 'available', rows, stamp};
+        } catch {
+            return {state: 'unavailable', code: 'registry-unavailable'};
+        }
     }
 
     /**
@@ -1344,8 +1478,15 @@ class FleetRegistryService extends Base {
      * @private
      */
     storeCredential(id, pat) {
+        using mutation = this.acquireRegistryMutation('storeCredential');
+        this.writeCredential(id, pat, mutation);
+    }
+
+    /** @summary Updates one encrypted entry under the current registry mutation lease. */
+    writeCredential(id, pat, lease) {
         const map = this.readCredentialsForMutation();
         map[id] = pat;
+        lease.assertCurrent();
         this.writeCredentials(map);
     }
 
@@ -1399,7 +1540,7 @@ class FleetRegistryService extends Base {
      * @returns {{replaced: true}}
      */
     replaceCredential(id, pat) {
-        this.ensureLoaded();
+        using mutation = this.acquireRegistryMutation('replaceCredential');
         if (!this.agents.has(id)) {
             throw new Error(`FleetRegistryService.replaceCredential: unknown agent '${id}'.`)
         }
@@ -1407,7 +1548,7 @@ class FleetRegistryService extends Base {
             throw new Error("FleetRegistryService.replaceCredential: 'credential' is required.")
         }
         const trimmed = pat.trim();
-        this.storeCredential(id, trimmed);
+        this.writeCredential(id, trimmed, mutation);
         const verified = this.readCredentialsForMutation();
         if (verified[id] !== trimmed) {
             throw new Error(`FleetRegistryService.replaceCredential: readback verification failed for '${id}'.`)

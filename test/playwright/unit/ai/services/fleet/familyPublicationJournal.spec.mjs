@@ -5,18 +5,18 @@ import os             from 'node:os';
 import path           from 'node:path';
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import {setup} from '../../../../setup.mjs';
-import {openFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
-import {stringifyCanonicalJson} from '../../../../../../ai/services/shared/canonicalJson.mjs';
+import {setup}                                                      from '../../../../setup.mjs';
+import {openFamilyPublicationJournal}                               from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {stringifyCanonicalJson}                                     from '../../../../../../ai/services/shared/canonicalJson.mjs';
 import {familyAdmissionKey, familyLineageHead, familyMembershipKey} from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
-import {validateIdentityPublicationOperation} from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
+import {validateIdentityPublicationOperation}                       from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
 
 setup();
 
-const target = {planeId: 'test-plane', dataRoot: '/test/served-root'}, issuer = 'issuer-a';
+const target  = {planeId: 'test-plane', dataRoot: '/test/served-root'}, issuer = 'issuer-a';
 const subject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com',
     providerUserId: 'stable-42', providerUsername: 'original-login'};
-const binding = {subject, seatId: 'seat-a', incarnation: 'inc-a'};
+const binding   = {subject, seatId: 'seat-a', incarnation: 'inc-a'};
 const timestamp = 1700000000000;
 let directory, file, source;
 
@@ -48,17 +48,29 @@ function lineage(attemptId = 'attempt-a') {
 /** @summary Builds a detached qualified observation for the selected operation, with its original receipt. */
 function observed(operation, revision) {
     const {operationId, kind} = operation, baseline = kind === 'baseline';
-    const declaration = kind === 'confirm' || kind === 'correct';
-    const bindings = baseline ? operation.bindings : [operation.binding];
+    const declaration         = kind === 'confirm' || kind === 'correct';
+    const bindings            = baseline ? operation.bindings : [operation.binding];
     return {state: 'available', publicationObservation: {version: 1, target: {...target}, revision, baseline: 'present',
         lineage: lineage(), founding: {revision: 1, digest: 'sha256:' + 'b'.repeat(64)}, receipt: {
-            state: 'found', operationId, digest: validateIdentityPublicationOperation(operation).digest,
+            state : 'found', operationId, digest: validateIdentityPublicationOperation(operation).digest,
             result: {operationId, kind, revision, admittedAt: timestamp + revision,
                 membershipRevision: baseline ? null : operation.expectedMembershipRevision + Number(!declaration),
-                admissionRevision: baseline ? null : operation.expectedAdmissionRevision + Number(declaration),
-                bindingIds: bindings.map(binding => familyMembershipKey({planeId: target.planeId, ...binding})),
-                admissionId: declaration ? familyAdmissionKey({planeId: target.planeId, issuer, operationId, kind}) : null}
+                admissionRevision : baseline ? null : operation.expectedAdmissionRevision + Number(declaration),
+                bindingIds        : bindings.map(binding => familyMembershipKey({planeId: target.planeId, ...binding})),
+                admissionId       : declaration ? familyAdmissionKey({planeId: target.planeId, issuer, operationId, kind}) : null}
         }}};
+}
+
+/** @summary Uses the real qualified-baseline path to retain fixture bindings. */
+async function prepareFixtureBaseline(journal = reopen()) {
+    source = () => ({state: 'available', publicationObservation: absentObservation()});
+    return journal.prepareBaseline({expectedLineage: lineage(), capture: retain => retain([binding])});
+}
+
+/** @summary The independently bound absence proof used by disposable fixtures. */
+function absentObservation() {
+    return {...observed(logical('baseline'), 1).publicationObservation,
+        revision: 0, baseline: 'absent', receipt: {state: 'not-requested'}};
 }
 
 /** @summary Opens a fresh owner over the same file, without retaining local journal state. */
@@ -73,8 +85,7 @@ function writeState(value) {
 
 /** @summary Settles the fixture baseline so unrelated tests exercise their own boundary. */
 async function establishBaseline(journal) {
-    const operation = logical('baseline');
-    journal.prepare({operation});
+    const {operation} = await prepareFixtureBaseline(journal);
     journal.recordDispatch(operation.operationId);
     source = () => observed(operation, 1);
     expect(await journal.reconcile(operation.operationId, lineage())).toMatchObject({state: 'accepted'});
@@ -90,23 +101,25 @@ test.beforeEach(() => {
 test.afterEach(() => fs.rmSync(directory, {force: true, recursive: true}));
 
 test('recovers all six logical operations and their exact receipts after reopening across a lost acknowledgement', async () => {
-    const renamed = {...binding, seatId: 'renamed-seat'}, recreated = {...renamed, incarnation: 'inc-b'};
-    const confirm = logical('confirm', {binding: recreated, expectedMembershipRevision: 4});
-    const operations = [logical('baseline'), logical('rekey'),
+    const renamed    = {...binding, seatId: 'renamed-seat'}, recreated = {...renamed, incarnation: 'inc-b'};
+    const confirm    = logical('confirm', {binding: recreated, expectedMembershipRevision: 4});
+    const baseline   = await prepareFixtureBaseline();
+    const operations = [baseline.operation, logical('rekey'),
         logical('retire', {binding: renamed, expectedMembershipRevision: 2}),
         logical('bind', {binding: recreated, expectedMembershipRevision: 3}), confirm,
         logical('correct', {binding: recreated, expectedMembershipRevision: 4,
             targetAdmissionId: familyAdmissionKey({planeId: target.planeId, issuer, operationId: confirm.operationId, kind: 'confirm'})})];
-    const retained = operations.map(operation => reopen().prepare({operation,
-        retryToken: ['confirm', 'correct'].includes(operation.kind) ? operation.kind + '-token' : null}));
+    const retained = [baseline, ...operations.slice(1).map(operation => reopen().prepare({operation,
+        retryToken: ['confirm', 'correct'].includes(operation.kind) ? operation.kind + '-token' : null}))];
 
     expect(() => reopen().recordDispatch('op-rekey')).toThrow('baseline-unaccepted');
     expect(() => reopen().prepare({operation: logical('baseline', {operationId: 'replacement-baseline'})}))
-        .toThrow('baseline-intent-exists');
+        .toThrow('baseline-requires-qualified-capture');
+    expect(await reopen().prepareBaseline({expectedLineage: lineage(), capture: retain => retain([])})).toEqual(baseline);
     for (const [index, operation] of operations.entries()) {
-        const {operationId} = operation;
+        const {operationId}                = operation;
         const {canonicalOperation, digest} = retained[index];
-        const response = observed(operation, index + 1);
+        const response                     = observed(operation, index + 1);
         expect(reopen().recordDispatch(operationId)).toMatchObject({state: 'dispatched', canonicalOperation, digest});
         expect(reopen().recordDispatch(operationId)).toMatchObject({state: 'already-dispatched'});
         source = request => {
@@ -121,22 +134,24 @@ test('recovers all six logical operations and their exact receipts after reopeni
 });
 
 test('recovers the exact dispatch after the preparing process exits without an acknowledgement', async () => {
-    const operation = logical('baseline'), {operationId} = operation;
     const script = `
-        const {modules, options, operation} = JSON.parse(process.argv[1]);
+        const {modules, options, publicationObservation, bindings} = JSON.parse(process.argv[1]);
         await import(modules.neo);
         await import(modules.core);
         const {openFamilyPublicationJournal} = await import(modules.journal);
-        const journal = openFamilyPublicationJournal({...options, readPublicationObservation() {}});
-        journal.prepare({operation});
+        const journal = openFamilyPublicationJournal({...options,
+            readPublicationObservation: () => ({state: 'available', publicationObservation})});
+        const {operation} = await journal.prepareBaseline({expectedLineage: publicationObservation.lineage,
+            capture: retain => retain(bindings)});
         journal.recordDispatch(operation.operationId);
     `;
     const modules = {neo: import.meta.resolve('neo.mjs/src/Neo.mjs'), core: import.meta.resolve('neo.mjs/src/core/_export.mjs'),
         journal: new URL('../../../../../../ai/services/fleet/familyPublicationJournal.mjs', import.meta.url).href};
     execFileSync(process.execPath, ['--input-type=module', '-e', script,
-        JSON.stringify({modules, options: {directory, target, issuer}, operation})]);
+        JSON.stringify({modules, options: {directory, target, issuer}, publicationObservation: absentObservation(), bindings: [binding]})]);
 
-    const pending = reopen().read(operationId);
+    const pending     = reopen().readBaseline();
+    const {operation} = pending, {operationId} = operation;
     expect(pending).toMatchObject({state: 'dispatched', digest: validateIdentityPublicationOperation(operation).digest, receipt: null});
     const response = observed(operation, 1);
     source = () => response;
@@ -146,7 +161,7 @@ test('recovers the exact dispatch after the preparing process exits without an a
 
 test('one manual retry token retains the first stamp and rejects different intent across restarts', () => {
     const operation = logical('confirm'), retryToken = 'retry-a';
-    const original = reopen().prepare({operation, retryToken});
+    const original  = reopen().prepare({operation, retryToken});
     const restamped = {...operation, effectiveAt: timestamp + 10};
     for (const operationId of [operation.operationId, 'candidate-new-id']) {
         expect(reopen().prepare({operation: {...restamped, operationId}, retryToken})).toEqual(original);
@@ -180,8 +195,7 @@ test('an in-flight head blocks an incarnation and login change for that subject 
 });
 
 test('a missing or unqualified acknowledgement leaves dispatch custody intact', async () => {
-    const operation = logical('baseline'), {operationId} = operation, journal = reopen();
-    journal.prepare({operation});
+    const journal = reopen(), {operation} = await prepareFixtureBaseline(journal), {operationId} = operation;
     journal.recordDispatch(operationId);
     const before = fs.readFileSync(file, 'utf8');
     for (const [alter, state] of [
@@ -208,8 +222,7 @@ test('a missing or unqualified acknowledgement leaves dispatch custody intact', 
 });
 
 test('two observers may recover an acknowledgement once without conflicting over the file lease', async () => {
-    const operation = logical('baseline'), {operationId} = operation, journal = reopen();
-    journal.prepare({operation});
+    const journal = reopen(), {operation} = await prepareFixtureBaseline(journal), {operationId} = operation;
     journal.recordDispatch(operationId);
     let resolve;
     const response = new Promise(settle => {resolve = settle;});
@@ -222,23 +235,21 @@ test('two observers may recover an acknowledgement once without conflicting over
     expect(reopen().read(operationId)).toEqual(results[0]);
 });
 
-test('missing, corrupt and exposed custody never seeds a new baseline', () => {
-    const operation = logical('baseline');
+test('missing, corrupt and exposed custody never seeds a new baseline', async () => {
     fs.unlinkSync(file);
-    expect(() => reopen().prepare({operation})).toThrow('journal-missing');
+    await expect(prepareFixtureBaseline()).rejects.toThrow('journal-missing');
     expect(fs.existsSync(file)).toBe(false);
 
     writeState({version: 2, target, issuer, entries: []});
-    expect(() => reopen().prepare({operation})).toThrow('journal-invalid');
+    await expect(prepareFixtureBaseline()).rejects.toThrow('journal-invalid');
 
     writeState({version: 1, target, issuer, entries: []});
-    const journal = reopen();
-    journal.prepare({operation});
-    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const journal = reopen(), {operation} = await prepareFixtureBaseline(journal);
+    const state   = JSON.parse(fs.readFileSync(file, 'utf8'));
     state.entries[0].digest = '0'.repeat(64);
     writeState(state);
     expect(() => reopen().recordDispatch(operation.operationId)).toThrow('journal-invalid');
 
     fs.chmodSync(file, 0o644);
-    expect(() => reopen().prepare({operation})).toThrow('journal-custody-unproved');
+    await expect(prepareFixtureBaseline()).rejects.toThrow('journal-custody-unproved');
 });
