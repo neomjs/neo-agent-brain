@@ -10,6 +10,7 @@ import {
     fakeHostObservers,
     hostLayout,
     inspectRunningComposeRecordsMount,
+    main,
     observeRunningCompose,
     parseArgs,
     productionObservers,
@@ -1322,6 +1323,68 @@ test.describe('firstRun CLI', () => {
             expect(badKey.stderr).toContain('provider-key: not the absolute path of a file; the value was not recorded');
             expect(badKey.stderr).not.toContain('PASTED_SECRET_NOT_A_PATH');
             expect(await fs.readFile(recordPath, 'utf8')).toBe(`${JSON.stringify(savedRecord, null, 2)}\n`);
+        } finally {
+            await fs.rm(root, {recursive: true, force: true});
+        }
+    });
+
+    test('non-fakeHost main() constructs the real publication adapter bound to options.setupRoot without ReferenceError', async () => {
+        const
+            {root, homeDir, setupRoot, stateRoot} = await scratch(),
+            customSetupRoot                       = path.join(root, 'custom-setup-records'),
+            stdoutChunks                          = [],
+            stderrChunks                          = [],
+            captured                              = [];
+
+        try {
+            const
+                inertHost = createHost({
+                    fsModule         : fs,
+                    platform         : () => 'darwin',
+                    uid              : () => typeof process.getuid === 'function' ? process.getuid() : 501,
+                    now              : () => Date.UTC(2026, 10, 1),
+                    probeWakeListener: async () => ({listening: false, wakeReceiver: false, statusCode: null, reason: 'inert'}),
+                    run              : async () => { throw new Error('unexpected host command in inert test'); }
+                }),
+                inertObservers = {
+                    placement      : async () => ({host: {complete: true, availableBytes: 64 * 1073741824, pressure: 'ok'}, guest: null, observed: {}, runningPlane: null}),
+                    desktopWake    : async () => ({supported: true, action: 'install'}),
+                    secretFiles    : async () => ({present: false, reason: 'not performed'}),
+                    envCarrier     : async () => ({present: false, reason: 'not performed'}),
+                    runningPlane   : async () => ({present: false, reason: 'not performed'}),
+                    forgeConnection: async () => ({present: false, reason: 'not performed'}),
+                    servedPlane    : async () => ({id: 'plane-a', dataRoot: '/srv/plane-a'}),
+                    wakeReceiver   : async () => ({present: false, running: false, reason: 'not performed'}),
+                    validation     : async () => ({provider: {ok: true, model: 'm'}, embedding: {ok: true, dimension: 1024}}),
+                    verification   : async () => ({present: false, reason: 'not performed'}),
+                    done           : async () => ({persisted: false, queryAnswered: false})
+                };
+
+            const code = await main(
+                ['--json', '--setup-root', customSetupRoot, '--state-root', stateRoot, '--run-id', RUN_ID, '--plane-id', 'plane-a', '--data-root', '/srv/plane-a', '--endpoint', 'http://127.0.0.1:3102'],
+                {
+                    stdout        : {write: chunk => { stdoutChunks.push(chunk); }},
+                    stderr        : {write: chunk => { stderrChunks.push(chunk); }},
+                    env           : {HOME: homeDir},
+                    isTTY         : false,
+                    host          : inertHost,
+                    observers     : inertObservers,
+                    performEffects: async args => {
+                        captured.push(args);
+
+                        return args.record;
+                    }
+                }
+            );
+
+            expect(code, stderrChunks.join('')).toBe(2);
+            expect(captured).toHaveLength(1);
+            expect(captured[0].publication).toBeTruthy();
+            expect(captured[0].publication.setupRoot).toBe(path.resolve(customSetupRoot));
+            expect(captured[0].recordPath).toBe(path.join(captured[0].publication.setupRoot, `${RUN_ID}.json`));
+            expect(typeof captured[0].publication.readLineage).toBe('function');
+            expect(JSON.parse(stdoutChunks.join('')).recordPath).toBe(captured[0].recordPath);
+            await expect(fs.access(setupRoot)).rejects.toThrow();
         } finally {
             await fs.rm(root, {recursive: true, force: true});
         }

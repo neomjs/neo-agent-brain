@@ -20,8 +20,11 @@ import {
     createSetupRecord,
     findReceipt,
     setupRecordPath,
+    withClass9Failure,
     withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
+import {expectedLineageHead}                               from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
+import {compileIdentityPublicationBoot}                    from '../../../../../../ai/services/memory-core/helpers/identityPublicationBoot.mjs';
 import {extractReceiverDeclaration, parseLaunchAgentPlist} from '../../../../../../ai/services/fleet/wakeReceiverPlist.mjs';
 import {productionObservers}                               from '../../../../../../ai/scripts/setup/firstRun.mjs';
 
@@ -1083,5 +1086,270 @@ test.describe('setupOrchestration', () => {
 
         expect(await fs.readFile(path.join(run.layout.secretsDir, 'mcp-auth-token'), 'utf8')).toBe(PAT_B);
         expect(row(await evaluateHost(record), 'write-secrets').status).toBe('ok');
+    });
+
+    test('resumed run with current setup receipts and recalled witness fails boundedly when required publication provisioning refuses or lineage is unavailable', async () => {
+        const
+            run          = await consentedRun(),
+            planes       = [],
+            composeCalls = () => run.calls.filter(call => call.command === 'docker' && call.args[0] === 'compose' && call.args.includes('up')),
+            mountedDir   = () => path.join(run.stateRoot, 'wake-receiver-disabled', 'records'),
+            plane        = ({endpoint, credential}) => {
+                const client = {
+                    endpoint,
+                    credential,
+                    addMemory  : async function(content) { this.written = content.prompt; return {id: 'mem-1', sessionId: 's', timestamp: 't-1'}; },
+                    recentTurns: async function() { return {count: 1, turns: [{id: 'mem-1', prompt: this.written}], nextCursor: null}; },
+                    recall     : async function() { return {count: 1, results: [{id: 'mem-1', prompt: this.written}]}; },
+                    close      : async () => {}
+                };
+
+                planes.push(client);
+
+                return client;
+            },
+            evaluateHost = record => evaluateRecipe({
+                target,
+                record,
+                presets,
+                now      : () => NOW,
+                observers: {
+                    ...productionObservers({
+                        layout: run.layout,
+                        host  : run.host,
+                        probe : async () => ({
+                            host        : {complete: true, availableBytes: 64 * 1073741824, pressure: 'ok'},
+                            guest       : null,
+                            observed    : {},
+                            runningPlane: composeCalls().length > 0 ? {project: run.layout.composeProject} : null
+                        }),
+                        healthcheck: async () => {
+                            if (composeCalls().length === 0) throw COLD;
+
+                            return {plane: {id: target.planeId, dataRoot: target.dataRoot}, status: 'healthy'};
+                        },
+                        validate: async ({preset}) => ({provider: {ok: true, model: 'm'}, embedding: {ok: true, dimension: preset.vectorDimension}})
+                    }),
+                    runningPlane: async (t, {record: boundRecord = null} = {}) => productionObservers({
+                        layout: run.layout,
+                        host  : {
+                            ...run.host,
+                            run: async (command, args, opts) => {
+                                if (command === 'docker' && args[0] === 'ps') {
+                                    return {stdout: composeCalls().length > 0 ? 'cid-mc-1\n' : '', stderr: ''};
+                                }
+                                if (command === 'docker' && args[0] === 'inspect') {
+                                    return {stdout: JSON.stringify([{Destination: '/app/wake-receiver-records', Source: mountedDir()}]), stderr: ''};
+                                }
+
+                                return run.host.run(command, args, opts);
+                            }
+                        },
+                        probe: async () => ({runningPlane: composeCalls().length > 0 ? {project: run.layout.composeProject} : null})
+                    }).runningPlane(t, {record: boundRecord})
+                }
+            });
+
+        try {
+            let {record} = await perform(run, {evaluation: await evaluateHost(run.record), createPlaneClient: plane});
+            ({record} = await perform(run, {record, evaluation: await evaluateHost(record), createPlaneClient: plane}));
+
+            const baselineEval = await evaluateHost(record);
+
+            expect(baselineEval.terminal.status).toBe(STEP_STATUSES.ok);
+            expect(exitCodeFor(baselineEval)).toBe(0);
+
+            for (const lineageFailure of [
+                {state: 'unavailable', target: {planeId: target.planeId, dataRoot: target.dataRoot}, code: 'plane-lineage-unavailable'},
+                {state: 'conflict', target: {planeId: target.planeId, dataRoot: target.dataRoot}, code: 'lineage-conflict'}
+            ]) {
+                const
+                    setupRoot = path.join(run.stateRoot, 'setup'),
+                    resumed   = await perform(run, {
+                        record,
+                        evaluation       : await evaluateHost(record),
+                        createPlaneClient: plane,
+                        publication      : {
+                            setupRoot,
+                            readLineage: async () => lineageFailure
+                        }
+                    });
+
+                expect(resumed.reports).toEqual([
+                    expect.stringContaining(lineageFailure.code)
+                ]);
+
+                const
+                    persistedOnDisk = JSON.parse(await fs.readFile(run.recordPath, 'utf8')),
+                    evalInMemory    = await evaluateHost(resumed.record),
+                    evalFromDisk    = await evaluateHost(persistedOnDisk);
+
+                expect(evalInMemory.terminal.status).toBe(STEP_STATUSES.failed);
+                expect(evalInMemory.terminal.reason).toContain(lineageFailure.code);
+                expect(exitCodeFor(evalInMemory)).toBe(1);
+
+                expect(evalFromDisk.terminal.status).toBe(STEP_STATUSES.failed);
+                expect(evalFromDisk.terminal.reason).toContain(lineageFailure.code);
+                expect(exitCodeFor(evalFromDisk)).toBe(1);
+            }
+
+            // Replay retry after prior failure interrupted right after saveAttempt (reserve dispatched, consume null):
+            // failure must be preserved on disk and evaluation must stay exit 1 until a bound result lands.
+            const
+                setupRoot          = path.join(run.stateRoot, 'setup'),
+                priorFailedRecord  = JSON.parse(await fs.readFile(run.recordPath, 'utf8')),
+                mcTarget           = {planeId: target.planeId, dataRoot: target.dataRoot},
+                readBootFromEnv    = async () => {
+                    const text = await fs.readFile(run.layout.envFile, 'utf8').catch(() => '');
+                    return text.match(/^NEO_IDENTITY_PUBLICATION_BOOT=(.*)$/m)?.[1]?.trim() ?? '';
+                };
+            let interruptedSnapshot = null;
+
+            const interruptedRetry = await performEffects({
+                record          : priorFailedRecord,
+                recordPath      : run.recordPath,
+                host            : createHost({
+                    fsModule: {
+                        ...run.host.fsModule,
+                        rename: async (src, dst) => {
+                            await run.host.fsModule.rename(src, dst);
+                            if (path.resolve(dst) === path.resolve(run.recordPath)) {
+                                const candidate = JSON.parse(await fs.readFile(run.recordPath, 'utf8'));
+                                if (candidate?.class9?.current?.reserve?.outcome === 'dispatched' && candidate.class9.current.consume === null) {
+                                    interruptedSnapshot = candidate;
+                                }
+                            }
+                        }
+                    },
+                    platform: run.host.platform,
+                    uid     : run.host.uid,
+                    now     : run.host.now,
+                    run     : async (command, args, opts) => {
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
+                            throw new Error('simulated process interruption after saveAttempt');
+                        }
+                        return run.host.run(command, args, opts);
+                    }
+                }),
+                layout          : run.layout,
+                target,
+                evaluation      : await evaluateHost(priorFailedRecord),
+                report          : () => {},
+                configSourcePath,
+                createPlaneClient: plane,
+                publication     : {
+                    setupRoot,
+                    readLineage: async () => ({state: 'unadmitted', code: 'publication-not-provisioned', target: mcTarget})
+                }
+            });
+
+            expect(interruptedSnapshot).not.toBeNull();
+            expect(interruptedSnapshot.class9.current.reserve.outcome).toBe('dispatched');
+            expect(interruptedSnapshot.class9.current.consume).toBeNull();
+            expect(interruptedSnapshot.class9.failure).toMatchObject({code: 'lineage-conflict', state: 'refused'});
+
+            const evalAtSaveAttempt = await evaluateHost(interruptedSnapshot);
+            expect(evalAtSaveAttempt.terminal.status).toBe(STEP_STATUSES.failed);
+            expect(evalAtSaveAttempt.terminal.reason).toContain('lineage-conflict');
+            expect(exitCodeFor(evalAtSaveAttempt)).toBe(1);
+
+            const evalAfterFailedRetry = await evaluateHost(interruptedRetry);
+            expect(evalAfterFailedRetry.terminal.status).toBe(STEP_STATUSES.failed);
+            expect(exitCodeFor(evalAfterFailedRetry)).toBe(1);
+
+            // Also verify interrupted saveAttempt boundary WITHOUT prior failure (reserve dispatched, consume null, failure null)
+            const
+                inFlightNoFailure    = withClass9Failure(interruptedSnapshot, null),
+                evalInFlightBoundary = await evaluateHost(inFlightNoFailure);
+
+            expect(inFlightNoFailure.class9.failure).toBeUndefined();
+            expect(inFlightNoFailure.class9.current.reserve.outcome).toBe('dispatched');
+            expect(inFlightNoFailure.class9.current.consume).toBeNull();
+            expect(evalInFlightBoundary.terminal.status).toBe(STEP_STATUSES.reconcileRequired);
+            expect(exitCodeFor(evalInFlightBoundary)).toBe(1);
+
+            // Resume from interrupted retry snapshot to a real bound result: clears failure and restores exit 0
+            await persistSetupRecord(run.recordPath, interruptedSnapshot, run.host);
+            let mcBootText = null;
+            const resumedBound = await performEffects({
+                record          : interruptedSnapshot,
+                recordPath      : run.recordPath,
+                host            : createHost({
+                    fsModule: run.host.fsModule,
+                    platform: run.host.platform,
+                    uid     : run.host.uid,
+                    now     : run.host.now,
+                    run     : async (command, args, opts) => {
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
+                            const boot = await readBootFromEnv();
+                            if (boot && boot !== 'null') {
+                                mcBootText = boot;
+                            }
+                        }
+                        return run.host.run(command, args, opts);
+                    }
+                }),
+                layout          : run.layout,
+                target,
+                evaluation      : await evaluateHost(interruptedSnapshot),
+                report          : () => {},
+                configSourcePath,
+                createPlaneClient: plane,
+                publication     : {
+                    setupRoot,
+                    readLineage: async () => {
+                        if (!mcBootText) {
+                            return {state: 'unadmitted', code: 'publication-not-provisioned', target: mcTarget};
+                        }
+                        const
+                            compiled    = compileIdentityPublicationBoot(mcBootText, mcTarget),
+                            descriptor  = compiled.descriptor,
+                            fingerprint = descriptor.trust?.[0]?.fingerprint ?? null,
+                            head        = expectedLineageHead({
+                                target     : mcTarget,
+                                issuer     : descriptor.issuer,
+                                attemptId  : descriptor.reservation.attemptId,
+                                kid        : descriptor.reservation.kid,
+                                originRunId: descriptor.reservation.originRunId,
+                                fingerprint
+                            });
+
+                        return {
+                            state      : fingerprint ? 'bound' : 'reserved',
+                            target     : mcTarget,
+                            issuer     : descriptor.issuer,
+                            reservation: descriptor.reservation,
+                            fingerprint,
+                            head
+                        };
+                    }
+                }
+            });
+
+            const
+                boundAfterVerify = await performEffects({
+                    record           : resumedBound,
+                    recordPath       : run.recordPath,
+                    host             : run.host,
+                    layout           : run.layout,
+                    target,
+                    evaluation       : await evaluateHost(resumedBound),
+                    report           : () => {},
+                    configSourcePath,
+                    newAttempt       : true,
+                    createPlaneClient: plane
+                }),
+                boundDisk = JSON.parse(await fs.readFile(run.recordPath, 'utf8')),
+                boundEval = await evaluateHost(boundDisk);
+
+            expect(boundAfterVerify.class9.current.consume.outcome).toBe('consumed');
+            expect(boundAfterVerify.class9.failure).toBeUndefined();
+            expect(boundDisk.class9.current.consume.outcome).toBe('consumed');
+            expect(boundDisk.class9.failure).toBeUndefined();
+            expect(boundEval.terminal.status).toBe(STEP_STATUSES.ok);
+            expect(exitCodeFor(boundEval)).toBe(0);
+        } finally {
+            await fs.rm(run.root, {recursive: true, force: true});
+        }
     });
 });
