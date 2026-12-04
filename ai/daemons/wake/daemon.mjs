@@ -1359,9 +1359,10 @@ function classifyDeliveryFailure(error, adapter) {
 /**
  * @summary Delivers a wake digest through {@link dispatchLocalWake} under `wakeDispatch.attemptTimeoutSeconds`.
  *
- * Pre-delivery policy gates (target presence freshness, cloud-mode GUI refusal, Codex submit-proof
- * nonce minting, and test-adapter observability logs) run here; transport selection, global focus-safety
- * serialization, and timeout racing are delegated to `localWakeAdapters.mjs`.
+ * Pre-delivery policy gates (cloud-mode GUI refusal, Codex submit-proof nonce minting, and
+ * test-adapter observability logs) and serialized target-presence revalidation (`beforeDispatch`)
+ * run here; transport selection, global focus-safety serialization, and timeout racing are
+ * delegated to `localWakeAdapters.mjs`.
  *
  * @param {Object} subscription WAKE_SUBSCRIPTION node.
  * @param {String} digest Wake digest body.
@@ -1378,12 +1379,7 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
     const dispatchDigest                 = wakeSubmitNonce ? appendCodexWakeSubmitNonce(digest, wakeSubmitNonce) : digest;
     const proofEvidence                  = wakeSubmitNonce ? {...deliveryEvidence, wakeSubmitNonce} : deliveryEvidence;
     const evidenceLabel                  = formatWakeDeliveryEvidence(proofEvidence, {adapter, adapterSource, appName: meta.appName});
-
-    if (addressType && addressType !== 'userDataDir' && instanceAddress &&
-        !assertFreshTargetPresence(subscription, {addressType})
-    ) {
-        return 'skipped';
-    }
+    const requiresFreshTargetPresence    = Boolean(addressType && addressType !== 'userDataDir' && instanceAddress);
 
     if (adapter === 'osascript' && AiConfig.orchestrator.deploymentMode === 'cloud') {
         writeLog('WARN',
@@ -1394,6 +1390,9 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
     }
 
     if (adapter === 'test-codex-submit') {
+        if (requiresFreshTargetPresence && !assertFreshTargetPresence(subscription, {addressType})) {
+            return 'skipped';
+        }
         const submitAttemptedAt = new Date();
         writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via test-codex-submit to Codex${evidenceLabel}`);
         scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
@@ -1437,8 +1436,14 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
         error: msg => writeLog('ERROR', msg)
     };
 
+    const beforeDispatch = requiresFreshTargetPresence
+        ? () => (assertFreshTargetPresence(subscription, {addressType})
+            ? {allow: true}
+            : {allow: false, reason: 'target-presence-stale'})
+        : undefined;
+
     const submitAttemptedAt = new Date();
-    const result            = await dispatchLocalWake(record, {log: daemonAdapterLog});
+    const result            = await dispatchLocalWake(record, {log: daemonAdapterLog, beforeDispatch});
     const outcome           = typeof result === 'string' ? result : result?.outcome;
     const outcomeReason     = typeof result === 'object' ? (result?.outcomeReason || '') : '';
 
@@ -1470,7 +1475,9 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
     }
 
     if (outcome === 'skipped') {
-        if (outcomeReason.startsWith('unknown-adapter:')) {
+        if (outcomeReason === 'target-presence-stale') {
+            // assertFreshTargetPresence already logged the targeted refusal warning inside beforeDispatch.
+        } else if (outcomeReason.startsWith('unknown-adapter:')) {
             writeLog('ERROR', `[Wake Daemon] Unknown adapter '${adapter}' for subscription ${subscription.id}`);
         } else if (outcomeReason === 'osascript-unsupported-app:undefined' || (adapter === 'osascript' && !meta.appName)) {
             writeLog('ERROR', `[Wake Daemon] Cannot deliver subscription ${subscription.id}: harnessTargetMetadata.appName is missing/empty. Skipping delivery.${evidenceLabel}`);

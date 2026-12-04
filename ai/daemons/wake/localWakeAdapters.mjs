@@ -41,6 +41,16 @@ import {
 import {selectWakeDirective} from './wakeLaneDirective.mjs';
 
 const LOOPBACK_HOSTS     = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * @summary Returns true when a URL or envelope hostname resolves to a local loopback literal.
+ * @param {String} hostname
+ * @returns {Boolean}
+ * @private
+ */
+function isLoopbackHost(hostname) {
+    return LOOPBACK_HOSTS.has(String(hostname || '').toLowerCase().replace(/^\[|\]$/g, ''));
+}
 const ABORTABLE_ADAPTERS = new Set([
     'opencode-server',
     'kimi-server',
@@ -175,7 +185,7 @@ function formatPullRequestStateEcho(summary = {}) {
  * dispatches still remain queued behind that real completion.
  *
  * @param {Object} record Durable receiver record (optional pre-built `record.digest` overrides `formatLocalWakeDigest(record.envelope)`).
- * @param {Object} [dependencies] Injectable host effects for tests.
+ * @param {Object} [dependencies] Injectable host effects and optional serialized `beforeDispatch` gate.
  * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'failed'|'skipped'|'deferred',outcomeReason:String}>}
  *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured. The receiver
  *   accepts either, so the reason channel is additive and no caller needs updating to keep working.
@@ -254,6 +264,13 @@ const skipped = outcomeReason => ({outcome: 'skipped', outcomeReason: outcomeRea
  * @private
  */
 async function performDispatch({adapter, adapterConfig, digest, meta, record, signal, dependencies}) {
+    if (typeof dependencies.beforeDispatch === 'function') {
+        const gate = await dependencies.beforeDispatch({adapter, meta, record});
+        if (gate === false || gate?.allow === false) {
+            return skipped(gate?.reason || 'before-dispatch-refused');
+        }
+    }
+
     const effects = {
         fetch           : globalThis.fetch,
         fs,
@@ -412,7 +429,7 @@ async function readOpenCodeEnvelope(effects, envelopePath) {
     }
     if (!path.isAbsolute(directory)) throw new Error('opencode-server envelope requires an absolute directory');
     if (!validPort(port)) throw new Error('opencode-server envelope requires a valid port');
-    if (!LOOPBACK_HOSTS.has(hostname)) throw new Error('opencode-server envelope requires loopback');
+    if (!isLoopbackHost(hostname)) throw new Error('opencode-server envelope requires loopback');
 
     return {agentIdentity, hostname, port, sessionId, projectId, directory, username, password};
 }
@@ -512,7 +529,7 @@ async function deliverKimiServer({digest, effects, meta, signal}) {
     const {host, port} = await resolveKimiCoordinates(effects, meta);
     const token        = String(await effects.fs.readFile(tokenPath, 'utf8')).trim();
 
-    if (!LOOPBACK_HOSTS.has(host) || !validPort(port) || token.length === 0) {
+    if (!isLoopbackHost(host) || !validPort(port) || token.length === 0) {
         throw new Error('kimi-server has invalid loopback coordinates or token');
     }
 
@@ -635,7 +652,7 @@ async function deliverKimiPullBridge({digest, effects, meta, record}) {
  */
 async function deliverWebhook({digest, effects, meta, record, signal}) {
     const url = new URL(meta.instanceAddress || meta.url || '');
-    if (!LOOPBACK_HOSTS.has(url.hostname)) throw new Error('local webhook adapter requires loopback');
+    if (!isLoopbackHost(url.hostname)) throw new Error('local webhook adapter requires loopback');
 
     const payload  = record?.subscriptionId ? {subscriptionId: record.subscriptionId, digest} : {digest};
     const response = await effects.fetch(url, {
