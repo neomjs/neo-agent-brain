@@ -158,6 +158,21 @@ class Server extends BaseServer {
     }
 
     /**
+     * @summary Claims the exclusive Streamable-HTTP producer slot once the HTTP listener binds.
+     *
+     * Runs strictly after `connectTransport()` succeeds so a failed duplicate launch (`EADDRINUSE`)
+     * or an ad-hoc script importing `KBRecorderService` never claims this server's slot key.
+     * @returns {Promise<void>}
+     */
+    async afterTransportConnected() {
+        if (this.aiConfig.transport === 'streamable-http') {
+            KBRecorderService.claimProducerSlot(
+                `${this.getHeapObservationServiceKey()}:streamable-http:${this.aiConfig.mcpHttpPort}`
+            );
+        }
+    }
+
+    /**
      * @summary Tools allowed without the aggregate health gate.
      *
      * Recovery reads stay available when only the embedding provider is degraded. The deployment

@@ -527,6 +527,12 @@ class Server extends BaseServer {
 
         await this.connectTransport();
 
+        if (this.aiConfig.transport === 'streamable-http') {
+            MemoryCoreRecorderService.claimProducerSlot(
+                `${this.getHeapObservationServiceKey()}:streamable-http:${this.aiConfig.mcpHttpPort}`
+            );
+        }
+
         if (this.aiConfig.transport === 'stdio') {
             this.logIdentityStatus();
         }

@@ -10,8 +10,11 @@ import {
     recordEmbeddingSubmissions as persistEmbeddingSubmissions
 }                     from '../shared/embeddingIdentityLedger.mjs';
 import {
+    attachRecorderProviderActivityHeartbeat,
     beginProviderActivity,
+    claimRecorderProducerSlot,
     completeProviderActivity,
+    detachRecorderProviderActivityHeartbeat,
     ensureProviderActivitySchema,
     PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS,
     refineProviderActivity,
@@ -52,6 +55,24 @@ class KBRecorderService extends Base {
          * @protected
          */
         db: null,
+        /**
+         * @member {String|null} producerEpoch=null
+         * @summary Recorder-instance producer epoch minted per database lifecycle and stamped on provider activity rows.
+         * @protected
+         */
+        producerEpoch: null,
+        /**
+         * @member {String|null} producerSlotKey=null
+         * @summary Optional exclusive producer-slot identifier claimed by a singleton server transport.
+         * @protected
+         */
+        producerSlotKey: null,
+        /**
+         * @member {Object|null} providerActivityHeartbeat=null
+         * @summary Periodic heartbeat handle keeping this recorder's producer epoch live.
+         * @protected
+         */
+        providerActivityHeartbeat: null,
         /**
          * @member {Object|null} providerActivityStatusWriter=null
          * @summary Recorder-owned atomic failure-status sidecar writer.
@@ -154,6 +175,8 @@ class KBRecorderService extends Base {
 
             ensureProviderActivitySchema(this.db);
             ensureEmbeddingIdentitySchema(this.db);
+            this.stopProviderActivityHeartbeat();
+            this.ensureProviderActivityHeartbeat();
             await this.providerActivityStatusWriter.publishSuccess(Date.now());
 
             logger.info('[KBRecorderService] Connected to Memory Core kb_query_log / kb_query_faqs.');
@@ -347,6 +370,44 @@ class KBRecorderService extends Base {
     }
 
     /**
+     * @summary Starts the provider-activity producer heartbeat when a database is open.
+     * @returns {void}
+     */
+    ensureProviderActivityHeartbeat() {
+        attachRecorderProviderActivityHeartbeat(this, {
+            service       : 'knowledge-base',
+            onTouchFailure: () => this.providerActivityStatusWriter?.publishFailure(Date.now())
+        });
+    }
+
+    /**
+     * @summary Claims an exclusive producer-slot key once this process owns that singleton slot.
+     * @param {String|null} producerKey Slot identifier finer than `service`.
+     * @returns {void}
+     */
+    claimProducerSlot(producerKey) {
+        claimRecorderProducerSlot(this, producerKey);
+    }
+
+    /**
+     * @summary Stops and clears the active provider-activity producer heartbeat.
+     * @returns {void}
+     */
+    stopProviderActivityHeartbeat() {
+        detachRecorderProviderActivityHeartbeat(this);
+    }
+
+    /**
+     * @summary Stops the producer heartbeat on destruction.
+     * @param {...*} args
+     * @returns {void}
+     */
+    destroy(...args) {
+        this.stopProviderActivityHeartbeat();
+        super.destroy(...args);
+    }
+
+    /**
      * @summary Persists one bounded provider admission boundary in the shared telemetry artifact.
      * @param {Object} entry Provider activity descriptor.
      * @returns {String|null}
@@ -358,7 +419,13 @@ class KBRecorderService extends Base {
         }
 
         try {
-            return beginProviderActivity(this.db, entry);
+            this.ensureProviderActivityHeartbeat();
+            this.providerActivityHeartbeat?.touch();
+
+            return beginProviderActivity(this.db, {
+                ...entry,
+                producerEpoch: entry.producerEpoch !== undefined ? entry.producerEpoch : this.producerEpoch
+            });
         } catch (error) {
             this.providerActivityStatusWriter?.publishFailure(Date.now());
             logger.warn('[KBRecorderService] Failed to persist provider admission telemetry:', error.message);
@@ -381,6 +448,7 @@ class KBRecorderService extends Base {
 
         try {
             startProviderActivity(this.db, activityId, startedAt);
+            this.providerActivityHeartbeat?.touch();
         } catch (error) {
             this.providerActivityStatusWriter?.publishFailure(Date.now());
             logger.warn('[KBRecorderService] Failed to persist provider-start telemetry:', error.message);
@@ -423,6 +491,7 @@ class KBRecorderService extends Base {
 
         try {
             completeProviderActivity(this.db, activityId, outcome);
+            this.providerActivityHeartbeat?.touch();
             this.providerActivityStatusWriter?.publishSuccess(Date.now());
         } catch (error) {
             this.providerActivityStatusWriter?.publishFailure(Date.now());

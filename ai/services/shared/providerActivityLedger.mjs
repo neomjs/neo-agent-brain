@@ -27,6 +27,18 @@ export const PROVIDER_ACTIVITY_STAGES = Object.freeze([
 export const PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS = 50;
 
 /**
+ * @summary Interval at which live producer processes refresh their liveness row in SQLite.
+ * @type {Number}
+ */
+export const PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS = 10_000;
+
+/**
+ * @summary Maximum heartbeat age before a producer epoch degrades from live to unknown, or to dead once a successor claims its slot.
+ * @type {Number}
+ */
+export const PROVIDER_ACTIVITY_PRODUCER_TTL_MS = 35_000;
+
+/**
  * @summary Multiplier on an activity's own role-class deadline before its in-flight row may be reaped.
  *
  * Reaping is NOT liveness inference: a dead writer's fresh row and a live writer's slow row are
@@ -68,14 +80,32 @@ export function getProviderActivityContext() {
     return providerActivityContext.getStore() || null;
 }
 
-const ACTIVITY_ROLES       = new Set(['chat', 'embedding', 'unknown']);
-const FAILURE_STAGES       = new Set(['provider', 'queue', 'unknown']);
-const PRIORITIES           = new Set(['batch', 'interactive', 'unknown']);
-const PROVIDERS            = new Set(['gemini', 'ollama', 'openAiCompatible', 'unknown']);
-const QUEUE_DISPOSITIONS   = new Set(['neo-queued', 'not-applicable', 'unknown']);
-const SERVICES             = new Set(['dream-pipeline', 'knowledge-base', 'memory-core', 'orchestrator', 'unknown']);
-const STAGES               = new Set(PROVIDER_ACTIVITY_STAGES);
-const MAX_MODEL_NAME_CHARS = 160;
+const ACTIVITY_ROLES         = new Set(['chat', 'embedding', 'unknown']);
+const FAILURE_STAGES         = new Set(['provider', 'queue', 'unknown']);
+const PRIORITIES             = new Set(['batch', 'interactive', 'unknown']);
+const PROVIDERS              = new Set(['gemini', 'ollama', 'openAiCompatible', 'unknown']);
+const QUEUE_DISPOSITIONS     = new Set(['neo-queued', 'not-applicable', 'unknown']);
+const SERVICES               = new Set(['dream-pipeline', 'knowledge-base', 'memory-core', 'orchestrator', 'unknown']);
+const STAGES                 = new Set(PROVIDER_ACTIVITY_STAGES);
+const MAX_MODEL_NAME_CHARS   = 160;
+const MAX_PRODUCER_KEY_CHARS = 160;
+
+/**
+ * @summary Normalizes one bounded exclusive producer-slot identifier, or returns `null` when absent/invalid.
+ * @param {*} value Candidate producer-slot identifier.
+ * @returns {String|null}
+ */
+function normalizeProducerKey(value) {
+    if (typeof value !== 'string') return null;
+
+    const trimmed = value.trim();
+
+    return trimmed
+        && trimmed.length <= MAX_PRODUCER_KEY_CHARS
+        && /^[A-Za-z0-9._:@/-]+$/.test(trimmed)
+        ? trimmed
+        : null;
+}
 
 /**
  * @summary Normalizes one value against a closed telemetry vocabulary.
@@ -140,7 +170,8 @@ export function ensureProviderActivitySchema(db) {
             success           INTEGER,
             failure_stage     TEXT,
             reaped_at         INTEGER,
-            reap_disposition  TEXT
+            reap_disposition  TEXT,
+            producer_epoch    TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_provider_activity_enqueued
             ON provider_activity_log(enqueued_at);
@@ -148,10 +179,20 @@ export function ensureProviderActivitySchema(db) {
             ON provider_activity_log(completed_at);
         CREATE INDEX IF NOT EXISTS idx_provider_activity_stage
             ON provider_activity_log(operation_stage);
+        CREATE TABLE IF NOT EXISTS provider_activity_producers (
+            producer_epoch TEXT PRIMARY KEY,
+            producer_key   TEXT,
+            service        TEXT NOT NULL,
+            started_at     INTEGER NOT NULL,
+            last_seen_at   INTEGER NOT NULL,
+            stopped_at     INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_provider_activity_producers_last_seen
+            ON provider_activity_producers(last_seen_at);
     `);
 
-    // Additive migration for tables created before reaping existed. Column order must match the
-    // CREATE above, so a migrated table and a fresh one are indistinguishable to readers.
+    // Additive migration for tables created before reaping or producer liveness existed. Column order
+    // must match the CREATE above, so a migrated table and a fresh one are indistinguishable to readers.
     const columns = db.prepare(`PRAGMA table_info(provider_activity_log)`).all().map(column => column.name);
 
     if (!columns.includes('reaped_at')) {
@@ -160,6 +201,240 @@ export function ensureProviderActivitySchema(db) {
     if (!columns.includes('reap_disposition')) {
         db.exec(`ALTER TABLE provider_activity_log ADD COLUMN reap_disposition TEXT`);
     }
+    if (!columns.includes('producer_epoch')) {
+        db.exec(`ALTER TABLE provider_activity_log ADD COLUMN producer_epoch TEXT`);
+    }
+
+    const producerColumns = db.prepare(`PRAGMA table_info(provider_activity_producers)`).all().map(column => column.name);
+
+    if (!producerColumns.includes('producer_key')) {
+        db.exec(`ALTER TABLE provider_activity_producers ADD COLUMN producer_key TEXT`);
+    }
+    if (!producerColumns.includes('stopped_at')) {
+        db.exec(`ALTER TABLE provider_activity_producers ADD COLUMN stopped_at INTEGER`);
+    }
+
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_provider_activity_producer_epoch
+            ON provider_activity_log(producer_epoch);
+        CREATE INDEX IF NOT EXISTS idx_provider_activity_producers_key
+            ON provider_activity_producers(producer_key, last_seen_at);
+    `);
+}
+
+/**
+ * @summary Upserts the liveness heartbeat row for one producer epoch.
+ * @param {Object} db Open better-sqlite3 database.
+ * @param {Object} [options]
+ * @param {String} options.producerEpoch Non-empty producer epoch identifier.
+ * @param {String|null} [options.producerKey=null] Optional exclusive producer-slot identifier finer than `service`.
+ * @param {String} [options.service='unknown'] Owning service identifier.
+ * @param {Number} [options.now=Date.now()] Heartbeat timestamp in epoch ms.
+ * @returns {void}
+ */
+export function touchProviderActivityProducer(db, {producerEpoch, producerKey = null, service = 'unknown', now = Date.now()} = {}) {
+    const normalizedEpoch = typeof producerEpoch === 'string' ? producerEpoch.trim() : '';
+
+    if (!db || !normalizedEpoch || !Number.isFinite(now)) return;
+
+    db.prepare(`
+        INSERT INTO provider_activity_producers (
+            producer_epoch, producer_key, service, started_at, last_seen_at, stopped_at
+        ) VALUES (
+            @producerEpoch, @producerKey, @service, @now, @now, NULL
+        )
+        ON CONFLICT(producer_epoch) DO UPDATE SET
+            producer_key = COALESCE(excluded.producer_key, producer_key),
+            last_seen_at = MAX(last_seen_at, excluded.last_seen_at)
+    `).run({
+        producerEpoch: normalizedEpoch,
+        producerKey  : normalizeProducerKey(producerKey),
+        service      : normalizeEnum(service, SERVICES),
+        now
+    });
+}
+
+/**
+ * @summary Records one producer epoch's own explicit stop boundary in SQLite.
+ *
+ * A suspended process (for example during host sleep) executes no code and cannot emit a stop
+ * record. Writing `stopped_at` therefore gives readers positive proof that this epoch has ended.
+ * @param {Object} db Open better-sqlite3 database.
+ * @param {Object} [options]
+ * @param {String} options.producerEpoch Non-empty producer epoch identifier.
+ * @param {Number} [options.now=Date.now()] Stop timestamp in epoch ms.
+ * @returns {void}
+ */
+export function stopProviderActivityProducer(db, {producerEpoch, now = Date.now()} = {}) {
+    const normalizedEpoch = typeof producerEpoch === 'string' ? producerEpoch.trim() : '';
+
+    if (!db || !normalizedEpoch || !Number.isFinite(now)) return;
+
+    db.prepare(`
+        UPDATE provider_activity_producers
+           SET stopped_at   = COALESCE(stopped_at, @now),
+               last_seen_at = MAX(last_seen_at, @now)
+         WHERE producer_epoch = @producerEpoch
+    `).run({
+        producerEpoch: normalizedEpoch,
+        now
+    });
+}
+
+/**
+ * @summary Starts an unref'd best-effort heartbeat keeping one producer epoch live in SQLite.
+ * @param {Object} db Open better-sqlite3 database.
+ * @param {Object} [options]
+ * @param {String} [options.producerEpoch=crypto.randomUUID()] Producer epoch identifier.
+ * @param {String|null} [options.producerKey=null] Optional exclusive producer-slot identifier finer than `service`.
+ * @param {String} [options.service='unknown'] Owning service identifier.
+ * @param {Number} [options.intervalMs=PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS] Heartbeat cadence.
+ * @param {Function} [options.now=Date.now] Clock seam returning epoch ms.
+ * @param {Function|null} [options.onTouchFailure=null] Optional failure observer invoked when a heartbeat write throws.
+ * @param {Boolean} [options.registerExitHandler=true] When true, records `stopped_at` on clean Node process exit.
+ * @returns {{db: Object, producerEpoch: String, getProducerKey: Function, setProducerKey: Function, touch: Function, stop: Function}}
+ */
+export function startProviderActivityHeartbeat(db, {
+    producerEpoch       = crypto.randomUUID(),
+    producerKey         = null,
+    service             = 'unknown',
+    intervalMs          = PROVIDER_ACTIVITY_HEARTBEAT_INTERVAL_MS,
+    now                 = Date.now,
+    onTouchFailure      = null,
+    registerExitHandler = true
+} = {}) {
+    let currentProducerKey = normalizeProducerKey(producerKey),
+        stopped            = false,
+        timer              = null;
+
+    const onExit = () => {
+        stop({recordStop: true});
+    };
+
+    const detachExit = () => {
+        if (registerExitHandler) {
+            process.off('exit', onExit);
+        }
+    };
+
+    const stop = ({recordStop = true, ts = now()} = {}) => {
+        if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+        }
+        detachExit();
+
+        if (stopped) return;
+        stopped = true;
+
+        if (recordStop && db && db.open !== false && typeof producerEpoch === 'string' && producerEpoch.trim() && Number.isFinite(ts)) {
+            try {
+                stopProviderActivityProducer(db, {producerEpoch, now: ts});
+            } catch {
+                // Best-effort teardown: clean shutdown must never throw from telemetry bookkeeping.
+            }
+        }
+    };
+
+    const touch = (ts = now()) => {
+        if (stopped || !db || db.open === false) {
+            stop({recordStop: false});
+            return false;
+        }
+        if (typeof producerEpoch !== 'string' || !producerEpoch.trim() || !Number.isFinite(ts)) {
+            return false;
+        }
+
+        try {
+            touchProviderActivityProducer(db, {
+                producerEpoch,
+                producerKey: currentProducerKey,
+                service,
+                now        : ts
+            });
+            return true;
+        } catch (error) {
+            try {
+                Promise.resolve(onTouchFailure?.(error)).catch(() => {});
+            } catch {
+                // Swallow observer failure so diagnostics never destabilize producers.
+            }
+            return false;
+        }
+    };
+
+    const setProducerKey = (nextProducerKey, ts = now()) => {
+        currentProducerKey = normalizeProducerKey(nextProducerKey);
+        return touch(ts);
+    };
+
+    touch();
+
+    if (registerExitHandler) {
+        process.once('exit', onExit);
+    }
+
+    if (Number.isFinite(intervalMs) && intervalMs > 0) {
+        timer = setInterval(() => touch(), intervalMs);
+        timer.unref?.();
+    }
+
+    return {
+        db,
+        producerEpoch,
+        getProducerKey: () => currentProducerKey,
+        setProducerKey,
+        touch,
+        stop
+    };
+}
+
+/**
+ * @summary Attaches or refreshes one recorder service's producer heartbeat for its active SQLite handle.
+ * @param {Object} recorder Recorder instance owning `db`, `producerEpoch`, `producerSlotKey`, and `providerActivityHeartbeat`.
+ * @param {Object} options
+ * @param {String} options.service Owning service identifier.
+ * @param {Function|null} [options.onTouchFailure=null] Optional heartbeat-write failure observer.
+ * @returns {void}
+ */
+export function attachRecorderProviderActivityHeartbeat(recorder, {service, onTouchFailure = null} = {}) {
+    if (!recorder?.db) return;
+
+    if (!recorder.providerActivityHeartbeat || recorder.providerActivityHeartbeat.db !== recorder.db) {
+        detachRecorderProviderActivityHeartbeat(recorder);
+        recorder.providerActivityHeartbeat = startProviderActivityHeartbeat(recorder.db, {
+            producerKey: recorder.producerSlotKey || null,
+            service,
+            onTouchFailure
+        });
+        recorder.producerEpoch = recorder.providerActivityHeartbeat.producerEpoch;
+    }
+}
+
+/**
+ * @summary Stops and detaches one recorder service's active producer heartbeat.
+ * @param {Object} recorder Recorder instance.
+ * @returns {void}
+ */
+export function detachRecorderProviderActivityHeartbeat(recorder) {
+    if (!recorder) return;
+
+    recorder.providerActivityHeartbeat?.stop();
+    recorder.providerActivityHeartbeat = null;
+    recorder.producerEpoch             = null;
+}
+
+/**
+ * @summary Claims an exclusive producer slot key on a recorder service once its process owns that slot.
+ * @param {Object} recorder Recorder instance.
+ * @param {String|null} producerKey Exclusive slot key finer than `service`, or `null` to clear.
+ * @returns {void}
+ */
+export function claimRecorderProducerSlot(recorder, producerKey) {
+    if (!recorder) return;
+
+    recorder.producerSlotKey = normalizeProducerKey(producerKey);
+    recorder.providerActivityHeartbeat?.setProducerKey(recorder.producerSlotKey);
 }
 
 /**
@@ -176,17 +451,20 @@ export function beginProviderActivity(db, entry = {}) {
         startedAt        = Number.isFinite(entry.startedAt) ? entry.startedAt : null,
         queueWaitMs      = queueDisposition === 'neo-queued' && startedAt !== null
             ? Math.max(0, startedAt - enqueuedAt)
+            : null,
+        producerEpoch    = typeof entry.producerEpoch === 'string' && entry.producerEpoch.trim()
+            ? entry.producerEpoch.trim()
             : null;
 
     db.prepare(`
         INSERT INTO provider_activity_log (
             activity_id, service, operation_stage, role, provider, model, priority,
             enqueued_at, started_at, completed_at, queue_disposition, queue_wait_ms,
-            execution_ms, success, failure_stage
+            execution_ms, success, failure_stage, producer_epoch
         ) VALUES (
             @activity_id, @service, @operation_stage, @role, @provider, @model, @priority,
             @enqueued_at, @started_at, NULL, @queue_disposition, @queue_wait_ms,
-            NULL, NULL, NULL
+            NULL, NULL, NULL, @producer_epoch
         )
     `).run({
         activity_id      : activityId,
@@ -199,7 +477,8 @@ export function beginProviderActivity(db, entry = {}) {
         enqueued_at      : enqueuedAt,
         started_at       : startedAt,
         queue_disposition: queueDisposition,
-        queue_wait_ms    : queueWaitMs
+        queue_wait_ms    : queueWaitMs,
+        producer_epoch   : producerEpoch
     });
 
     return activityId;
@@ -459,34 +738,89 @@ export function reapProviderActivity(db, {deadlineMsByRole = null, now = Date.no
  * poll/read paths rather than a dedicated timer. Reaped rows stay in the table and surface under
  * `reaped` with their disposition; they are excluded from every in-flight count and are never
  * reported as completions.
+ *
+ * When `producerLivenessTtlMs` is positive, uncompleted unreaped rows join `provider_activity_producers`
+ * by `producer_epoch`: a producer is classified dead ONLY on positive evidence a suspended producer
+ * cannot produce — either its own explicit stop record (`stopped_at IS NOT NULL`) or a stale heartbeat
+ * (`now - last_seen_at > producerLivenessTtlMs`) superseded by a newer epoch for the same exclusive
+ * `producer_key`. Dead-producer rows leave live demand while staying retained in `provider_activity_log`.
+ * Stale heartbeats without positive proof of death (for example after host sleep, an event-loop stall,
+ * or failing heartbeat writes), missing/unregistered epochs, and reads without a liveness TTL all fail
+ * closed as unknown: they stay counted in live demand and increment `unknownLivenessInFlight`.
  * @param {Object} db Open better-sqlite3 database.
  * @param {Object} options Observer bounds.
  * @param {Object<String,Number>} [options.activityDeadlineMs=null] Role-class deadline map enabling reap-on-read.
  * @param {Number} [options.reapFactor=PROVIDER_ACTIVITY_REAP_FACTOR] Deadline multiplier for reap-on-read.
+ * @param {Number|null} [options.producerLivenessTtlMs=null] Heartbeat freshness window; stale epochs without death proof fail closed as unknown.
  * @returns {Object}
  */
-export function getProviderActivityMetrics(db, {sinceTs, limit, now = Date.now(), nativeAdmissionCaps = null, activityDeadlineMs = null, reapFactor = PROVIDER_ACTIVITY_REAP_FACTOR} = {}) {
+export function getProviderActivityMetrics(db, {
+    sinceTs,
+    limit,
+    now                   = Date.now(),
+    nativeAdmissionCaps   = null,
+    activityDeadlineMs    = null,
+    reapFactor            = PROVIDER_ACTIVITY_REAP_FACTOR,
+    producerLivenessTtlMs = null
+} = {}) {
     const reapedThisRead = activityDeadlineMs
         ? reapProviderActivity(db, {deadlineMsByRole: activityDeadlineMs, now, factor: reapFactor})
         : {abandoned: 0, unsettled: 0};
 
     const
+        hasLivenessTtl = Number.isFinite(producerLivenessTtlMs) && producerLivenessTtlMs > 0,
+        livenessParams = {
+            hasLivenessTtl       : hasLivenessTtl ? 1 : 0,
+            now,
+            producerLivenessTtlMs: hasLivenessTtl ? producerLivenessTtlMs : 0
+        },
+        deadProducerPredicate = `(
+            p.producer_epoch IS NOT NULL
+            AND (
+                p.stopped_at IS NOT NULL
+                OR (
+                    (@now - p.last_seen_at) > @producerLivenessTtlMs
+                    AND p.producer_key IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                          FROM provider_activity_producers s
+                         WHERE s.producer_key   = p.producer_key
+                           AND s.producer_epoch != p.producer_epoch
+                           AND s.last_seen_at   > p.last_seen_at
+                    )
+                )
+            )
+        )`,
+        liveOrUnknownSql = `(@hasLivenessTtl = 0 OR NOT ${deadProducerPredicate})`,
+        unknownPredicate = `(
+            @hasLivenessTtl = 0
+            OR a.producer_epoch IS NULL
+            OR p.producer_epoch IS NULL
+            OR (
+                p.stopped_at IS NULL
+                AND (@now - p.last_seen_at) > @producerLivenessTtlMs
+                AND NOT ${deadProducerPredicate}
+            )
+        )`;
+
+    const
         aggregates = db.prepare(`
-            SELECT service, operation_stage, role, provider, model, priority, queue_disposition,
+            SELECT a.service, a.operation_stage, a.role, a.provider, a.model, a.priority, a.queue_disposition,
                    COUNT(*) AS calls,
-                   SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS failures,
-                   SUM(CASE WHEN completed_at IS NULL AND reaped_at IS NULL THEN 1 ELSE 0 END) AS in_flight,
-                   ROUND(AVG(queue_wait_ms), 2) AS avg_queue_wait_ms,
-                   MAX(queue_wait_ms) AS max_queue_wait_ms,
-                   ROUND(AVG(execution_ms), 2) AS avg_execution_ms,
-                   MAX(execution_ms) AS max_execution_ms,
-                   MAX(COALESCE(completed_at, started_at, enqueued_at)) AS last_seen_at
-              FROM provider_activity_log
-             WHERE enqueued_at >= @sinceTs
-             GROUP BY service, operation_stage, role, provider, model, priority, queue_disposition
-             ORDER BY calls DESC, operation_stage ASC
+                   SUM(CASE WHEN a.success = 0 THEN 1 ELSE 0 END) AS failures,
+                   SUM(CASE WHEN a.completed_at IS NULL AND a.reaped_at IS NULL AND ${liveOrUnknownSql} THEN 1 ELSE 0 END) AS in_flight,
+                   ROUND(AVG(a.queue_wait_ms), 2) AS avg_queue_wait_ms,
+                   MAX(a.queue_wait_ms) AS max_queue_wait_ms,
+                   ROUND(AVG(a.execution_ms), 2) AS avg_execution_ms,
+                   MAX(a.execution_ms) AS max_execution_ms,
+                   MAX(COALESCE(a.completed_at, a.started_at, a.enqueued_at)) AS last_seen_at
+              FROM provider_activity_log a
+              LEFT JOIN provider_activity_producers p ON p.producer_epoch = a.producer_epoch
+             WHERE a.enqueued_at >= @sinceTs
+             GROUP BY a.service, a.operation_stage, a.role, a.provider, a.model, a.priority, a.queue_disposition
+             ORDER BY calls DESC, a.operation_stage ASC
              LIMIT @limit
-        `).all({sinceTs, limit}),
+        `).all({sinceTs, limit, ...livenessParams}),
         totalActivities = db.prepare(`
             SELECT COUNT(*) AS total
               FROM provider_activity_log
@@ -497,26 +831,33 @@ export function getProviderActivityMetrics(db, {sinceTs, limit, now = Date.now()
         // still live demand. Filtering it out manufactures an "idle" provider from an active one — the
         // unsafe direction for every recovery consumer of this projection. REAPED rows are excluded:
         // they are leaked bookkeeping, not demand.
-        totalInFlight = db.prepare(`
-            SELECT COUNT(*) AS total
-              FROM provider_activity_log
-             WHERE completed_at IS NULL
-               AND reaped_at    IS NULL
-        `).get()?.total || 0,
-        totalRecentCompletions = db.prepare(`
+        inFlightCounts = db.prepare(`
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN ${unknownPredicate} THEN 1 ELSE 0 END) AS unknown_total
+              FROM provider_activity_log a
+              LEFT JOIN provider_activity_producers p ON p.producer_epoch = a.producer_epoch
+             WHERE a.completed_at IS NULL
+               AND a.reaped_at    IS NULL
+               AND ${liveOrUnknownSql}
+        `).get(livenessParams),
+        totalInFlight           = inFlightCounts?.total || 0,
+        unknownLivenessInFlight = inFlightCounts?.unknown_total || 0,
+        totalRecentCompletions  = db.prepare(`
             SELECT COUNT(*) AS total
               FROM provider_activity_log
              WHERE completed_at >= @sinceTs
         `).get({sinceTs})?.total || 0,
         inFlightRows = db.prepare(`
-            SELECT activity_id, service, operation_stage, role, provider, model, priority,
-                   enqueued_at, started_at, queue_disposition, queue_wait_ms
-              FROM provider_activity_log
-             WHERE completed_at IS NULL
-               AND reaped_at    IS NULL
-             ORDER BY enqueued_at ASC, activity_id ASC
+            SELECT a.activity_id, a.service, a.operation_stage, a.role, a.provider, a.model, a.priority,
+                   a.enqueued_at, a.started_at, a.queue_disposition, a.queue_wait_ms
+              FROM provider_activity_log a
+              LEFT JOIN provider_activity_producers p ON p.producer_epoch = a.producer_epoch
+             WHERE a.completed_at IS NULL
+               AND a.reaped_at    IS NULL
+               AND ${liveOrUnknownSql}
+             ORDER BY a.enqueued_at ASC, a.activity_id ASC
              LIMIT @limit
-        `).all({limit}),
+        `).all({limit, ...livenessParams}),
         recentRows = db.prepare(`
             SELECT activity_id, service, operation_stage, role, provider, model, priority,
                    enqueued_at, started_at, completed_at, queue_disposition, queue_wait_ms,
@@ -584,13 +925,17 @@ export function getProviderActivityMetrics(db, {sinceTs, limit, now = Date.now()
     const nativeAdmission = {};
 
     for (const row of db.prepare(`
-        SELECT service, provider,
-               SUM(CASE WHEN started_at IS NULL THEN 1 ELSE 0 END) AS waiting,
-               SUM(CASE WHEN started_at IS NOT NULL THEN 1 ELSE 0 END) AS executing
-          FROM provider_activity_log
-         WHERE completed_at IS NULL AND reaped_at IS NULL AND queue_disposition = 'neo-queued'
-         GROUP BY service, provider
-    `).all()) {
+        SELECT a.service, a.provider,
+               SUM(CASE WHEN a.started_at IS NULL THEN 1 ELSE 0 END) AS waiting,
+               SUM(CASE WHEN a.started_at IS NOT NULL THEN 1 ELSE 0 END) AS executing
+          FROM provider_activity_log a
+          LEFT JOIN provider_activity_producers p ON p.producer_epoch = a.producer_epoch
+         WHERE a.completed_at IS NULL
+           AND a.reaped_at    IS NULL
+           AND a.queue_disposition = 'neo-queued'
+           AND ${liveOrUnknownSql}
+         GROUP BY a.service, a.provider
+    `).all(livenessParams)) {
         nativeAdmission[`${row.service}::${row.provider}`] = {
             service  : row.service,
             provider : row.provider,
@@ -619,6 +964,7 @@ export function getProviderActivityMetrics(db, {sinceTs, limit, now = Date.now()
         nativeAdmission,
         totalActivities,
         totalInFlight,
+        unknownLivenessInFlight,
         totalRecentCompletions,
         totalReaped,
         inFlightTruncated         : totalInFlight > inFlightRows.length,

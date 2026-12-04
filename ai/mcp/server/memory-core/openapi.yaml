@@ -4730,6 +4730,7 @@ components:
         - nativeAdmission
         - totalActivities
         - totalInFlight
+        - unknownLivenessInFlight
         - totalReaped
         - reaped
         - reapedThisRead
@@ -4775,11 +4776,19 @@ components:
               executing:
                 type: integer
                 minimum: 0
-                description: Admitted rows past their start boundary and not yet completed.
+                description: >-
+                  Admitted rows past their start boundary and not yet completed, excluding reaped
+                  rows and rows whose producer epoch is proven dead (explicit stop record or stale
+                  heartbeat superseded by a newer epoch for the same producer slot). Live and
+                  unknown-liveness rows remain counted fail-closed.
               waiting:
                 type: integer
                 minimum: 0
-                description: Rows opened before admission that have not yet acquired a slot.
+                description: >-
+                  Rows opened before admission that have not yet acquired a slot, excluding reaped
+                  rows and rows whose producer epoch is proven dead (explicit stop record or stale
+                  heartbeat superseded by a newer epoch for the same producer slot). Live and
+                  unknown-liveness rows remain counted fail-closed.
         totalActivities:
           type: integer
           minimum: 0
@@ -4787,7 +4796,18 @@ components:
         totalInFlight:
           type: integer
           minimum: 0
-          description: Activities without a completion boundary inside the effective lookback window.
+          description: >-
+            Uncompleted activities counted as live demand (unbounded by lookback), excluding reaped
+            rows and rows whose producer epoch is proven dead (explicit stop record or stale
+            heartbeat superseded by a newer epoch for the same producer slot). Live and
+            unknown-liveness rows remain counted fail-closed.
+        unknownLivenessInFlight:
+          type: integer
+          minimum: 0
+          description: >-
+            Uncompleted, unreaped activities counted in live demand whose producer liveness is
+            unknown (missing or unregistered producer epoch, a stale heartbeat without positive
+            proof of death such as after host sleep, or a read without a liveness TTL).
         totalReaped:
           type: integer
           minimum: 0
