@@ -22,6 +22,7 @@ import {
     startDrainLoop,
     startEmbedDrainLoops,
     MAX_RECORD_COOLDOWN_MS,
+    MEMORY_WAL_STORE,
     MESSAGE_WAL_STORE
 } from '../../../../../../ai/daemons/embed/drainCycle.mjs';
 import {createDrainDispositionTracker}          from '../../../../../../ai/daemons/shared/drainDisposition.mjs';
@@ -797,6 +798,52 @@ test.describe('Neo.ai.daemons.embed.drainCycle', () => {
             // First cycle fails on collection resolution; a later cycle drains the record anyway.
             await expect.poll(() => collection.store.has('resilient'), {timeout: 5000}).toBe(true);
             loop.stop();
+        });
+
+        test('skips getCollection on empty cycles and gates idle pruneSegments by pruneCadenceMs', async () => {
+            const collection    = createFakeCollection();
+            let   clock         = 1000;
+            let   resolutions   = 0;
+            let   pruneCalls    = 0;
+            let   cycles        = 0;
+
+            const trackingStore = {
+                ...MEMORY_WAL_STORE,
+                pruneSegments: async opts => {
+                    pruneCalls++;
+                    return MEMORY_WAL_STORE.pruneSegments(opts);
+                }
+            };
+
+            const loop = startDrainLoop({
+                getCollection : async () => { resolutions++; return collection; },
+                getConfig     : loopConfig(tmpDir),
+                store         : trackingStore,
+                now           : () => clock,
+                pruneCadenceMs: 60_000,
+                trackJob      : async (name, fn) => {
+                    const res = await fn();
+                    cycles++;
+                    return res;
+                }
+            });
+
+            try {
+                await expect.poll(() => cycles, {timeout: 5000}).toBeGreaterThanOrEqual(4);
+                expect(resolutions, 'empty cycles never resolve collection').toBe(0);
+                expect(pruneCalls, 'idle cycles within cadence prune once at startup').toBe(1);
+
+                clock += 60_000;
+                await expect.poll(() => pruneCalls, {timeout: 5000}).toBeGreaterThanOrEqual(2);
+                expect(resolutions, 'cadence prune still never resolves collection when empty').toBe(0);
+
+                await seed('wake-on-work');
+                await expect.poll(() => collection.store.has('wake-on-work'), {timeout: 5000}).toBe(true);
+                expect(resolutions).toBeGreaterThanOrEqual(1);
+                expect(pruneCalls).toBeGreaterThanOrEqual(3);
+            } finally {
+                loop.stop();
+            }
         });
     });
 
