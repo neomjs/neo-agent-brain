@@ -815,6 +815,81 @@ test.describe('session-rotation lane (#1383)', () => {
             sqlite.prepare(`DELETE FROM Nodes WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids)
         }
     });
+
+    test('#1871 AC-1 (Emmy\'s Round 1): the live receiver records a failure before the prompt clear, and the next pass closes the receipt and ends the hold', async () => {
+        await GraphService.ready();
+
+        const signingKey = 'd'.repeat(64),
+              stateDir   = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-failure-')),
+              recordsDir = path.join(stateDir, 'records'),
+              state      = new WakeReceiverState({stateDir}),
+              seat       = '@neo-rotation-failure',
+              sqlite     = GraphService.db.storage.db,
+              ids        = ['WAKE_SUB:rotation-failure', 'MESSAGE:rotation-failure-receipt'],
+              eventId    = rotationEventId('MESSAGE:rotation-failure-receipt'),
+              reason     = 'execution error: Target app lost frontmost status before prompt clear (-2700)',
+              notes      = [];
+
+        await state.init();
+
+        const receiver = createWakeReceiver({
+            manifest: {schemaVersion: 1, routes: {'WAKE_SUB:rotation-failure': {
+                signingKey,
+                agentIdentity        : seat,
+                admits               : SESSION_ROTATE_EVENT_TYPE,
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seats/failure'},
+                adapterConfig        : {attemptTimeoutMs: 100}
+            }}},
+            state,
+            // the adapter's verdict for a front lost after Cmd+N: terminal, never retried
+            dispatch        : async () => ({outcome: 'failed', outcomeReason: reason}),
+            logger          : {error() {}, warn() {}, log() {}},
+            readScreenLocked: () => false
+        });
+
+        await new Promise(resolve => receiver.server.listen(0, '127.0.0.1', resolve));
+        WebhookDeliveryService.configure({attemptTimeoutSeconds: 5});
+
+        try {
+            insertRoute(sqlite, {identity: seat, id: 'WAKE_SUB:rotation-failure', url: `http://127.0.0.1:${receiver.server.address().port}/wake`, signingKey});
+            sqlite.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, ?, ?)').run('MESSAGE:rotation-failure-receipt', null, JSON.stringify({
+                id        : 'MESSAGE:rotation-failure-receipt', label: 'MESSAGE', type: 'MESSAGE',
+                properties: {from: seat, to: seat, sentAt: new Date(Date.now() - MIN).toISOString(), taggedConcepts: ['sunset-protocol-handover'], focusItemsReceipt: {named: 1, placed: 1}}
+            }));
+
+            const lane = () => runSessionRotation({
+                      db              : sqlite,
+                      deliver         : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
+                      operatorPresence: {mode: 'present', until: null},
+                      windowMs        : WINDOW_MS,
+                      minIntervalMs   : MIN_GAP_MS,
+                      writeLog() {},
+                      publishDefectNote : async note => { notes.push(note) },
+                      readRotationRecord: query => readWakeRecord({...query, recordsDir})
+                  }),
+                  read  = () => readSunsetReceipt(sqlite, seat, {sinceIso: new Date(Date.now() - 2 * WINDOW_MS).toISOString(), nowIso: new Date().toISOString()}),
+                  held  = () => holdsWakes({read: read(), hasRotationRoute: true, now: Date.now(), windowMs: WINDOW_MS});
+
+            expect(await lane()).toMatchObject({requested: 1});
+
+            // the receiver dispatches on its own after the accept
+            for (let i = 0; i < 100 && (await readWakeRecord({subscriptionId: 'WAKE_SUB:rotation-failure', eventId, recordsDir}))?.state !== 'failed'; i++) {
+                await new Promise(resolve => setTimeout(resolve, 20))
+            }
+
+            expect(await readWakeRecord({subscriptionId: 'WAKE_SUB:rotation-failure', eventId, recordsDir})).toMatchObject({state: 'failed', outcomeReason: reason});
+            expect(held()).toBe(true);
+
+            expect(await lane()).toMatchObject({incomplete: 1});
+            expect(read().receipt.sessionRotation).toMatchObject({state: 'incomplete', reason: 'receiver-failed', receiverReason: reason});
+            expect(held()).toBe(false);
+            expect(notes).toHaveLength(1)
+        } finally {
+            await new Promise(resolve => receiver.server.close(resolve));
+            await fs.rm(stateDir, {recursive: true, force: true});
+            sqlite.prepare(`DELETE FROM Nodes WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids)
+        }
+    });
 });
 
 test.describe('session-rotation lane: the receipt turn ends at its writer\'s close (#1722)', () => {

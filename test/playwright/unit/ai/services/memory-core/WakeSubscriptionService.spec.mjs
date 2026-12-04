@@ -58,9 +58,9 @@ function buildAdmittedFamilySource(entries = []) {
             source            : {
                 baselineSince: 10,
                 revision,
-                memberships : [{bindingId, since: 10, until: null}],
-                declarations: [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
-                corrections : []
+                memberships  : [{bindingId, since: 10, until: null}],
+                declarations : [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
+                corrections  : []
             }
         };
     });
@@ -3063,6 +3063,8 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 agentIdentity: '@alice', turnId: 'typed', startedAt: new Date().toISOString(), status: 'active'
             })],
             ['a settled rotation', ({setReceipt}) => setReceipt({sessionRotation: {state: 'completed'}})],
+            // the lane closes a receipt the receiver's record ended, well inside the window
+            ['a rotation the receiver ended', ({setReceipt}) => setReceipt({sessionRotation: {state: 'incomplete', reason: 'receiver-failed', receiverState: 'failed'}})],
             ['the end of its window', ({setReceipt}) => setReceipt({
                 sentAt: new Date(Date.now() - AiConfig.orchestrator.sessionRotation.windowMs - 60 * 1000).toISOString()
             })]
