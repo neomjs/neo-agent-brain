@@ -16,7 +16,8 @@ export const FLEET_WIRE_METHODS = Object.freeze([
     'publish', 'readMetrics', 'reply',
     'approvePublishRevision', 'editPublishRequest', 'readPublishSwitches', 'setPublishSwitch',
     'markFleetCaughtUp', 'resolveViewerIdentity', 'fleetWakeRoutes', 'fleetTasks',
-    'fleetDeploymentState', 'fleetGoldenPath', 'fleetGraphScene', 'fleetOpenWork', 'fleetSeatGitIdentity', 'fleetSeatModelCatalog'
+    'fleetDeploymentState', 'fleetGoldenPath', 'fleetGraphScene', 'fleetOpenWork', 'fleetSeatGitIdentity', 'fleetSeatModelCatalog',
+    'confirmSeatFamily', 'correctSeatFamily'
 ]);
 
 /**

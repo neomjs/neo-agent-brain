@@ -7,11 +7,18 @@ import {
 } from '../../../src/fleet/contract/wire.mjs';
 
 /**
- * The verbs that create a seat, and so record its operator: the only verbs the dispatcher hands the
- * request's admission to.
+ * The verbs that create a seat, and so record its operator.
  * @type {String[]}
  */
 export const SEAT_CREATING_METHODS = Object.freeze(['defineAgent']);
+
+/**
+ * The verbs that receive the server-stamped admission (`{ownerPrincipal}`) as their second argument:
+ * seat creation plus narrow manual family confirmation and correction, so caller params never supply
+ * provenance or operator authority.
+ * @type {String[]}
+ */
+export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily']);
 
 /**
  * @summary Negotiate one transport-delivered Fleet request, then route it through the
@@ -51,7 +58,7 @@ export async function dispatchFleetRequest(request = {}, bridge = FleetControlBr
     }
 
     try {
-        const result = SEAT_CREATING_METHODS.includes(method) ? await bridge[method](params, admission) : await bridge[method](params);
+        const result = ADMISSION_BEARING_METHODS.includes(method) ? await bridge[method](params, admission) : await bridge[method](params);
 
         return createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {
             protocol: selection.protocol,

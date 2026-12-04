@@ -26,6 +26,7 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
+import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}                              from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
@@ -762,6 +763,13 @@ class FleetControlBridge extends Base {
      * @member {Object|null} tenantService=null
      */
     tenantService = null
+    /**
+     * Manual family confirmation/correction producer (`createManualFamilyActHandler`), injected on
+     * composed Fleet when family-publication custody is wired. Null answers fail-closed unavailable
+     * while still validating caller inputs and rejecting forged provenance or missing admission.
+     * @member {Object|null} manualFamilyActHandler=null
+     */
+    manualFamilyActHandler = null
 
     /**
      * @returns {Object} the registry collaborator (injected stub or the default singleton).
@@ -2342,6 +2350,36 @@ class FleetControlBridge extends Base {
                 presence: presence?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.presence, 'presence producer not wired')
             }
         });
+    }
+
+    /**
+     * @summary Narrow typed handler for manual seat family confirmation. Stamps authenticated
+     * provenance strictly from `admission` (never `params`), requires current `operatesSeat`, and
+     * returns only bounded secret-free status or receipt data to the Body.
+     * @param {Object} params Closed confirmation payload including opaque `retryToken`.
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Promise<Readonly<Object>>|Readonly<Object>}
+     */
+    confirmSeatFamily(params, admission = null) {
+        if (typeof this.manualFamilyActHandler?.confirmSeatFamily === 'function') {
+            return this.manualFamilyActHandler.confirmSeatFamily(params, admission)
+        }
+        return unwiredManualFamilyActResponse('confirm', params, admission)
+    }
+
+    /**
+     * @summary Narrow typed handler for manual seat family correction naming the original admission
+     * and requiring the original confirming principal to still operate the seat. Returns only
+     * bounded secret-free status or receipt data to the Body.
+     * @param {Object} params Closed correction payload including `targetAdmissionId`, `reason`, and `retryToken`.
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Promise<Readonly<Object>>|Readonly<Object>}
+     */
+    correctSeatFamily(params, admission = null) {
+        if (typeof this.manualFamilyActHandler?.correctSeatFamily === 'function') {
+            return this.manualFamilyActHandler.correctSeatFamily(params, admission)
+        }
+        return unwiredManualFamilyActResponse('correct', params, admission)
     }
 }
 
