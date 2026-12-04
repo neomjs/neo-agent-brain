@@ -31,29 +31,69 @@ class StorageRouter extends Base {
     }
 
     /**
+     * @summary Cached stateless {@link CollectionProxy} instances keyed by `collectionType` so
+     * repeated collection lookups never allocate and retain unbounded `Neo.core.Base` instances
+     * in `Neo.manager.Instance`.
+     * @member {Map<String, CollectionProxy>} proxies
+     * @protected
+     */
+    proxies = new Map()
+
+    /**
+     * @summary Returns the cached {@link CollectionProxy} for `collectionType`, creating and
+     * wiring the query re-ranker once on first access.
+     * @param {String}  collectionType Collection key (`memory`, `summary`, `graph`, `temporalSummary`, `message`).
+     * @param {Boolean} [reRank=false] Whether to attach {@link #injectQueryReRanker}.
+     * @returns {CollectionProxy}
+     * @protected
+     */
+    getOrCreateProxy(collectionType, reRank = false) {
+        let proxy = this.proxies.get(collectionType);
+
+        if (!proxy) {
+            proxy = Neo.create(CollectionProxy, {collectionType});
+
+            if (reRank) {
+                this.injectQueryReRanker(proxy, collectionType);
+            }
+
+            this.proxies.set(collectionType, proxy);
+        }
+
+        return proxy;
+    }
+
+    /**
+     * @summary Destroys cached {@link CollectionProxy} instances before tearing down the router.
+     * @param {...*} args
+     */
+    destroy(...args) {
+        for (const proxy of this.proxies.values()) {
+            proxy?.destroy?.();
+        }
+        this.proxies.clear();
+        super.destroy(...args);
+    }
+
+    /**
      * @returns {Promise<CollectionProxy>} A proxy respecting aiConfig.engine
      */
     async getMemoryCollection() {
-        const proxy = Neo.create(CollectionProxy, { collectionType: 'memory' });
-        this.injectQueryReRanker(proxy, 'memory');
-        return proxy;
+        return this.getOrCreateProxy('memory', true);
     }
 
     /**
      * @returns {Promise<CollectionProxy>} A proxy respecting aiConfig.engine
      */
     async getSummaryCollection() {
-        const proxy = Neo.create(CollectionProxy, { collectionType: 'summary' });
-        this.injectQueryReRanker(proxy, 'summary');
-        return proxy;
+        return this.getOrCreateProxy('summary', true);
     }
 
     /**
      * @returns {Promise<CollectionProxy>} A proxy respecting aiConfig.engine
      */
     async getGraphCollection() {
-        const proxy = Neo.create(CollectionProxy, { collectionType: 'graph' });
-        return proxy;
+        return this.getOrCreateProxy('graph');
     }
 
     /**
@@ -63,9 +103,7 @@ class StorageRouter extends Base {
      * @returns {Promise<CollectionProxy>} A proxy respecting aiConfig.engine
      */
     async getTemporalSummaryCollection() {
-        const proxy = Neo.create(CollectionProxy, { collectionType: 'temporalSummary' });
-        this.injectQueryReRanker(proxy, 'temporalSummary');
-        return proxy;
+        return this.getOrCreateProxy('temporalSummary', true);
     }
 
     /**
@@ -74,7 +112,7 @@ class StorageRouter extends Base {
      * @returns {Promise<CollectionProxy>} A proxy respecting aiConfig.engine
      */
     async getMessageCollection() {
-        return Neo.create(CollectionProxy, {collectionType: 'message'});
+        return this.getOrCreateProxy('message');
     }
 
     /**
@@ -257,8 +295,7 @@ class StorageRouter extends Base {
      * @returns {Promise<Object[]>}
      */
     async getActiveManagers() {
-        const proxy = Neo.create(CollectionProxy, { collectionType: 'memory' });
-        return proxy.getManagers();
+        return this.getOrCreateProxy('memory', true).getManagers();
     }
 
     /**
@@ -266,8 +303,7 @@ class StorageRouter extends Base {
      */
     async initAsync() {
         await super.initAsync();
-        const proxy = Neo.create(CollectionProxy, { collectionType: 'memory' });
-        await proxy.getManagers();
+        await this.getOrCreateProxy('memory', true).getManagers();
     }
 }
 

@@ -22,6 +22,7 @@ import {fileURLToPath}       from 'url';
 import * as yaml             from 'js-yaml';
 import Neo                   from 'neo.mjs/src/Neo.mjs';
 import * as core             from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager       from 'neo.mjs/src/manager/Instance.mjs';
 import StorageRouter         from '../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
 import SummaryService        from '../../../../../../ai/services/memory-core/SummaryService.mjs';
 import MemoryService         from '../../../../../../ai/services/memory-core/MemoryService.mjs';
@@ -455,5 +456,25 @@ test.describe('StorageRouter compositeScore & reRanked exposure (#312)', () => {
 
         expect(memRowProps?.compositeScore?.type).toBe('number');
         expect(sumRowProps?.compositeScore?.type).toBe('number');
+    });
+
+    test('reuses one cached CollectionProxy per type without growing InstanceManager', async () => {
+        const memory          = await StorageRouter.getMemoryCollection();
+        const summary         = await StorageRouter.getSummaryCollection();
+        const graph           = await StorageRouter.getGraphCollection();
+        const temporalSummary = await StorageRouter.getTemporalSummaryCollection();
+        const message         = await StorageRouter.getMessageCollection();
+
+        const countAfterWarmup = InstanceManager.getCount();
+
+        for (let i = 0; i < 20; i++) {
+            expect(await StorageRouter.getMemoryCollection()).toBe(memory);
+            expect(await StorageRouter.getSummaryCollection()).toBe(summary);
+            expect(await StorageRouter.getGraphCollection()).toBe(graph);
+            expect(await StorageRouter.getTemporalSummaryCollection()).toBe(temporalSummary);
+            expect(await StorageRouter.getMessageCollection()).toBe(message);
+        }
+
+        expect(InstanceManager.getCount()).toBe(countAfterWarmup);
     });
 });

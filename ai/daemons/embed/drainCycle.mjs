@@ -459,6 +459,13 @@ async function deleteMetadataOnlyRows({collection, metadataOnly, log}) {
 }
 
 /**
+ * @summary Minimum interval between idle WAL segment-prune scans inside {@link startDrainLoop}
+ * when no records drained during a cycle.
+ * @type {Number}
+ */
+export const IDLE_PRUNE_CADENCE_MS = 60_000;
+
+/**
  * @summary Executes one full drain cycle: read pending → embed → reconcile/compensate → prune.
  *
  * **Reconcile vs compensate:** after a successful embed, the cycle re-reads the pending state for
@@ -475,7 +482,9 @@ async function deleteMetadataOnlyRows({collection, metadataOnly, log}) {
  *
  * @param {Object}   options
  * @param {String}   options.dir              WAL segment directory (resolved `memoryWal.dir` leaf).
- * @param {Object}   options.collection       Content-store collection (`add` + `delete`).
+ * @param {Object}   [options.collection]     Content-store collection (`add` + `delete`). Optional when `getCollection` is supplied.
+ * @param {Function} [options.getCollection]  Lazy async resolver invoked only when `drainable.length > 0`.
+ * @param {Boolean}  [options.shouldPrune=true] Whether to prune reconciled segments even when no records drained this cycle.
  * @param {String[]} [options.ids]            Targeted drain: only these record ids are considered.
  *     The daemon loop never passes this (it drains the whole backlog); explicit flush callers
  *     (specs, future on-demand drains) use it to reconcile specific records without touching
@@ -500,6 +509,8 @@ async function deleteMetadataOnlyRows({collection, metadataOnly, log}) {
 export async function drainWalOnce({
     dir,
     collection,
+    getCollection,
+    shouldPrune  = true,
     ids,
     batchSize,
     maxRetries,
@@ -544,11 +555,13 @@ export async function drainWalOnce({
     onCycleStart({pending: summary.pending, selected: drainable.length});
 
     if (drainable.length > 0) {
-        const {succeeded, failed} = await embedBatch({collection, records: drainable, maxRetries, backoffBaseMs, sleep, log});
+        const targetCollection = collection ?? await getCollection();
+
+        const {succeeded, failed} = await embedBatch({collection: targetCollection, records: drainable, maxRetries, backoffBaseMs, sleep, log});
 
         // Atomic-write Prevent floor: add-success ≠ embed-success on the auto-embed path, so verify the
         // persisted vector before reconciling. Metadata-only rows are routed to retry, never marked embedded.
-        const {embedded, metadataOnly, unverifiable} = await verifyEmbeddedVectors({collection, records: succeeded, expectedDimension, log});
+        const {embedded, metadataOnly, unverifiable} = await verifyEmbeddedVectors({collection: targetCollection, records: succeeded, expectedDimension, log});
         const failedRecords                          = [...failed, ...metadataOnly, ...unverifiable];
 
         summary.failed       = failed.length;
@@ -576,7 +589,7 @@ export async function drainWalOnce({
                 // exact ids instead of rethrowing the whole cycle.
                 const tombstonedIds = tombstoned.map(record => record.id);
                 try {
-                    await collection.delete({ids: tombstonedIds});
+                    await targetCollection.delete({ids: tombstonedIds});
                     summary.compensated = tombstoned.length;
                     log('INFO', `Compensated ${tombstoned.length} record(s) purged mid-embed`);
                 } catch (error) {
@@ -595,7 +608,8 @@ export async function drainWalOnce({
         }
     }
 
-    summary.prunedSegments = store.pruneSegments ? await store.pruneSegments({dir, retentionLimit, now}) : 0;
+    const runPrune         = shouldPrune || summary.embedded > 0 || summary.compensated > 0;
+    summary.prunedSegments = runPrune && store.pruneSegments ? await store.pruneSegments({dir, retentionLimit, now}) : 0;
 
     // Post-cycle residue — the ONE field a disposition consumer may read for cleanliness. `pending`
     // is the PRE-drain observation (records read at the top of the cycle), so it is not a measure of
@@ -652,9 +666,10 @@ export async function drainWalOnce({
  *     (`{state, drainedClean, reason, counts, at}` — see {@link createDrainDispositionTracker}),
  *     the field the parity pilot consumes to decide a seat's WAL write disposition.
  */
-export function startDrainLoop({getCollection, getConfig, expectedDimension, store = MEMORY_WAL_STORE, log = () => {}, retryState = new Map(), now = Date.now, jobName = 'memory-wal-drain', trackJob = (name, fn) => fn()}) {
-    let stopped = false;
-    let timer   = null;
+export function startDrainLoop({getCollection, getConfig, expectedDimension, store = MEMORY_WAL_STORE, log = () => {}, retryState = new Map(), now = Date.now, jobName = 'memory-wal-drain', trackJob = (name, fn) => fn(), pruneCadenceMs = IDLE_PRUNE_CADENCE_MS}) {
+    let stopped     = false;
+    let timer       = null;
+    let lastPruneAt = null;
 
     // The per-cycle summary was computed, logged conditionally, and discarded. Retained now as a
     // receipt: the parity pilot consumes a plane's drain disposition, and "no cycle has run yet"
@@ -663,13 +678,16 @@ export function startDrainLoop({getCollection, getConfig, expectedDimension, sto
 
     const tick = async () => {
         const {dir, batchSize, maxRetries, backoffBaseMs, retentionLimit, pollIntervalMs} = getConfig();
+        const pruneDue = lastPruneAt === null || now() - lastPruneAt >= pruneCadenceMs;
 
         try {
-            const summary = await trackJob(jobName, async () => {
-                const collection = await getCollection();
+            const summary = await trackJob(jobName, () =>
+                drainWalOnce({dir, getCollection, shouldPrune: pruneDue, batchSize, maxRetries, backoffBaseMs, retentionLimit, expectedDimension, store, retryState, log, now, onCycleStart: disposition.recordCycleStart})
+            );
 
-                return drainWalOnce({dir, collection, batchSize, maxRetries, backoffBaseMs, retentionLimit, expectedDimension, store, retryState, log, onCycleStart: disposition.recordCycleStart})
-            });
+            if (pruneDue || summary.embedded > 0 || summary.compensated > 0) {
+                lastPruneAt = now();
+            }
 
             // Idle cycles stay silent — at a multi-second poll interval, per-cycle no-op lines
             // would dominate the log without adding signal.
