@@ -12,6 +12,12 @@ import SourceRegistryService                          from './SourceRegistryServ
 import WakeSubscriptionService                        from './WakeSubscriptionService.mjs';
 import {inspectDefectNoteCapture}                     from './helpers/defectObservationFold.mjs';
 import {
+    captureWalEndpointFacts,
+    getMailboxEndpointRestoreSpec,
+    resolveGraphFormerLoginAlias,
+    resolveGraphIdentityStorageParts
+} from './helpers/mailboxIdentityEndpoints.mjs';
+import {
     normalizeMailboxObserver,
     projectCompactMailboxRow,
     readMailboxObservation,
@@ -42,16 +48,14 @@ import {
     readPendingMessageWalEmbedRecords,
     readPendingMessageWalRecords
 } from './helpers/messageWalStore.mjs';
-import {readAgentIdentityNodes}       from '../../graph/agentIdentityParticipation.mjs';
-import {IDENTITIES}                   from '../../graph/identityRoots.mjs';
-import {SYSTEM_SENDER}                from '../../graph/mailboxRoots.mjs';
-import {normalizeAgentIdentityNodeId} from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {SQLITE_IN_CLAUSE_BATCH_SIZE}  from '../../graph/storage/constants.mjs';
-import {resolveAgentIdentityAlias}            from '../graph/agentFamilyResolution.mjs';
+import {readAgentIdentityNodes}               from '../../graph/agentIdentityParticipation.mjs';
+import {SYSTEM_SENDER}                        from '../../graph/mailboxRoots.mjs';
+import {normalizeAgentIdentityNodeId}         from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {SQLITE_IN_CLAUSE_BATCH_SIZE}          from '../../graph/storage/constants.mjs';
 import {createAdmittedIdentityFamilyResolver} from '../graph/admittedFamilyResolution.mjs';
-import {getMissingMemoryWalLeaves} from './helpers/memoryWalStore.mjs';
-import {isSubjectSelectionActive}  from './helpers/subjectBinding.mjs';
-import {writerStamp}               from '../../daemons/wake/sunsetReceipt.mjs';
+import {getMissingMemoryWalLeaves}            from './helpers/memoryWalStore.mjs';
+import {isSubjectSelectionActive}             from './helpers/subjectBinding.mjs';
+import {writerStamp}                          from '../../daemons/wake/sunsetReceipt.mjs';
 import {
     classifyMailboxReadState,
     normalizeMailboxIdentityForComparison,
@@ -72,7 +76,6 @@ const
     MESSAGE_GRAPH_REPAIR_FAILURE_RETRY_MS = 30 * 1000,
     MESSAGE_WAL_CANDIDATE_CACHE_LIMIT     = 512,
     MESSAGE_WAL_UNREADABLE_RETRY_MS       = 30 * 1000,
-    IDENTITY_ROOTS_BY_ID                  = new Map(IDENTITIES.map(identity => [identity.id, identity])),
     WAKE_SUPPRESSION_ACTIONABLE_SUBJECTS  = [
         /^\[re-review/i,
         /^\[review/i,
@@ -737,19 +740,20 @@ function getCanonicalTaskAssigneeForTarget(target, db = GraphService.requireDb('
  * @throws {Error} `SUBJECT_BINDING_UNAVAILABLE` when the activation cannot be read for a direct identity.
  * @private
  */
-function getMailboxIdentityStorageVariants(identity) {
+function getMailboxIdentityStorageVariants(identity, {nodes = null} = {}) {
     const
-        normalized = normalizeMailboxIdentityForComparison(identity),
-        direct     = typeof normalized === 'string' && normalized.startsWith('@') && !normalized.includes(':'),
-        former     = direct && !isSubjectSelectionActive(GraphService.db?.storage?.db),
-        canonical  = (former && resolveAgentIdentityAlias(normalized)?.id) || normalized;
+        normalized                = normalizeMailboxIdentityForComparison(identity),
+        direct                    = typeof normalized === 'string' && normalized.startsWith('@') && !normalized.includes(':'),
+        sqlite                    = GraphService.db?.storage?.db,
+        former                    = direct && !isSubjectSelectionActive(sqlite),
+        {canonical, formerLogins} = former
+            ? resolveGraphIdentityStorageParts(sqlite, normalized, nodes !== null ? {nodes} : {})
+            : {canonical: normalized, formerLogins: []};
     if (!direct) {
         return [canonical];
     }
 
     const
-        root         = IDENTITY_ROOTS_BY_ID.get(canonical),
-        formerLogins = former && Array.isArray(root?.properties?.formerLogins) ? root.properties.formerLogins : [],
         handles      = [canonical, ...formerLogins.map(item => normalizeMailboxIdentityForComparison(item))]
             .filter(item => typeof item === 'string' && item.startsWith('@') && !item.includes(':'));
 
@@ -804,6 +808,7 @@ function hasGraphNode(db, id) {
  * @param {Object} [options]
  * @param {Function} [options.readFamilySource] Qualified MC family observation reader.
  * @param {Number} [options.observedAt=Date.now()] Evaluation timestamp.
+ * @param {Function} [options.onFormerAlias] Optional callback receiving the resolved former-login alias.
  * @returns {String} A canonical target guaranteed to resolve to an existing graph node
  *   OR the `'AGENT:*'` broadcast sentinel OR a `role:` / `human:` prefixed target.
  * @throws {Error} When the target neither matches a registered AgentIdentity node nor
@@ -816,7 +821,8 @@ function validateMailboxTarget(
     db = GraphService.requireDb('MailboxService.validateMailboxTarget'),
     {
         readFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot(),
-        observedAt       = Date.now()
+        observedAt       = Date.now(),
+        onFormerAlias    = null
     } = {}
 ) {
     if (!normalizedTo || typeof normalizedTo !== 'string') {
@@ -833,24 +839,15 @@ function validateMailboxTarget(
 
     if (active && hasGraphNode(db, normalizedTo)) return normalizedTo;
 
-    const formerAlias = active ? null : (resolveAgentIdentityAlias(originalTo) ?? resolveAgentIdentityAlias(normalizedTo));
-    if (formerAlias) {
-        let canonicalExists = db?.nodes?.has(formerAlias.id);
-        if (!canonicalExists && db?.getAdjacentNodes) {
-            db.getAdjacentNodes(formerAlias.id, 'both');
-            canonicalExists = db.nodes.has(formerAlias.id);
-        }
-        if (canonicalExists) return formerAlias.id;
+    const formerAlias = active ? null : resolveGraphFormerLoginAlias(db.storage?.db, [originalTo, normalizedTo]);
+    if (formerAlias && hasGraphNode(db, formerAlias.id)) {
+        onFormerAlias?.(formerAlias);
+        return formerAlias.id;
     }
 
     // Warm cache once before declaring "not found" so we don't reject legitimate targets
     // that exist in WAL but have not reached this connection's in-memory cache yet.
-    let exists = db?.nodes?.has(normalizedTo);
-    if (!exists && db?.getAdjacentNodes) {
-        db.getAdjacentNodes(normalizedTo, 'both');
-        exists = db.nodes.has(normalizedTo);
-    }
-    if (exists) return normalizedTo;
+    if (hasGraphNode(db, normalizedTo)) return normalizedTo;
 
     // Attempt alias resolution: AGENT:<family>/<model> → AgentIdentity whose current admitted
     // family matches `<family>` from one coherent qualified observation + protected SubjectBinding.
@@ -1099,6 +1096,10 @@ function buildMessageWalRecord({
     timestamp,
     to
 }) {
+    const
+        broadcastRecipients = to === 'AGENT:*' ? getBroadcastAudience(sentBy) : [],
+        endpointFacts       = captureWalEndpointFacts(GraphService.db, [sentBy, to, ...broadcastRecipients]);
+
     return {
         id                    : messageId,
         timestamp             : Date.parse(timestamp),
@@ -1116,7 +1117,8 @@ function buildMessageWalRecord({
             preNormalizeTo,
             postNormalizeTo,
             senderUserId,
-            broadcastRecipients: to === 'AGENT:*' ? getBroadcastAudience(sentBy) : []
+            broadcastRecipients,
+            ...(endpointFacts ? {endpointFacts} : {})
         },
         optionalEdges: {
             originSessionId: originSessionId || null,
@@ -1168,6 +1170,9 @@ function getCanonicalMessageWalRouting(record) {
 
     return {
         broadcastRecipients,
+        endpointFacts: (routing.endpointFacts && typeof routing.endpointFacts === 'object' && !Array.isArray(routing.endpointFacts))
+            ? routing.endpointFacts
+            : null,
         invalidDirectIdentities,
         message,
         messageProperties: {
@@ -1312,14 +1317,15 @@ function buildTaggedConceptFilterGroups(values = []) {
  * @param {Boolean} [view.includeArchived=false] Keep archived rows.
  * @param {Boolean} [view.statusOnOutbox=true] Apply `status` to outbox rows too (a sent direct
  *     message's `readAt` is its recipient's); `countMessages` keeps its documented no-op.
+ * @param {Object[]|null} [view.identityNodes=null] Pre-read `AgentIdentity` snapshot to avoid a second roster scan.
  * @returns {{matchesSql: String, params: Object}} `matchesSql` is a `WITH ... matches AS (...)` prefix
  *     whose rows are `(messageId, sentAt, readAt)`; `params` are its named parameters.
  * @private
  */
-export function buildMailboxMatchQuery({box, status, target, fromIdentity = null, threadId = null, taggedConceptGroups = [], since = null, includeArchived = false, statusOnOutbox = true}) {
+export function buildMailboxMatchQuery({box, status, target, fromIdentity = null, threadId = null, taggedConceptGroups = [], since = null, includeArchived = false, statusOnOutbox = true, identityNodes = null}) {
     const
         params = {
-            targetVariants: JSON.stringify(getMailboxIdentityStorageVariants(target))
+            targetVariants: JSON.stringify(getMailboxIdentityStorageVariants(target, {nodes: identityNodes}))
         },
         targetIn   = `(SELECT value FROM json_each(@targetVariants))`,
         isMessage  = `+json_extract(n.data, '$.label') = 'MESSAGE'`,
@@ -1336,7 +1342,7 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
     }
 
     if (fromIdentity) {
-        params.senderVariants = JSON.stringify(getMailboxIdentityStorageVariants(fromIdentity));
+        params.senderVariants = JSON.stringify(getMailboxIdentityStorageVariants(fromIdentity, {nodes: identityNodes}));
         common.push(`EXISTS (SELECT 1 FROM Edges sb INDEXED BY idx_edges_source WHERE sb.source = n.id AND sb.type = 'SENT_BY' AND sb.target IN (SELECT value FROM json_each(@senderVariants)))`);
     }
 
@@ -1413,64 +1419,6 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
 }
 
 /**
- * @summary Returns a safe endpoint spec for replaying accepted mailbox WAL records after graph loss.
- * @param {String} id Graph node id required by a delivery-critical mailbox edge.
- * @returns {Object|null}
- * @private
- */
-function getMailboxEndpointRestoreSpec(id) {
-    if (typeof id !== 'string' || id.length === 0) return null;
-    if (IDENTITY_ROOTS_BY_ID.has(id)) return IDENTITY_ROOTS_BY_ID.get(id);
-
-    if (id === 'AGENT:*') {
-        return {
-            id,
-            type      : 'BroadcastSentinel',
-            name      : 'Broadcast',
-            properties: {
-                accountType               : 'sentinel',
-                restoredFromMessageWal    : true,
-                restoredFromMessageWalOnly: true
-            }
-        };
-    }
-
-    if (id.startsWith('@')) {
-        return {
-            id,
-            type       : 'AgentIdentity',
-            name       : id.slice(1) || id,
-            description: 'Mailbox endpoint restored from accepted message WAL so durable messages remain addressable after graph repair.',
-            properties : {
-                accountType               : 'wal-restored',
-                restoredFromMessageWal    : true,
-                restoredFromMessageWalOnly: true
-            }
-        };
-    }
-
-    if (id.startsWith('role:')) {
-        return {
-            id,
-            type      : 'ROLE',
-            name      : id,
-            properties: {restoredFromMessageWal: true}
-        };
-    }
-
-    if (id.startsWith('human:')) {
-        return {
-            id,
-            type      : 'HUMAN',
-            name      : id,
-            properties: {restoredFromMessageWal: true}
-        };
-    }
-
-    return null;
-}
-
-/**
  * @summary Validates one WAL routing endpoint and returns its missing-node restore plan.
  *
  * Endpoint validation happens for the complete routing set before any projection write, so a
@@ -1479,12 +1427,13 @@ function getMailboxEndpointRestoreSpec(id) {
  * roster that may have changed since send time.
  *
  * @param {String} id Endpoint graph node id.
+ * @param {Object|null} [endpointFacts=null] Optional WAL-captured endpoint facts map.
  * @returns {Object|null} Missing-node restore spec, or null when a valid node already exists.
  * @throws {Error} When the endpoint grammar is unsupported or an existing node has the wrong type.
  * @private
  */
-function getMailboxProjectionEndpointRestorePlan(id) {
-    const spec = getMailboxEndpointRestoreSpec(id);
+function getMailboxProjectionEndpointRestorePlan(id, endpointFacts = null) {
+    const spec = getMailboxEndpointRestoreSpec(id, endpointFacts);
     if (!spec) {
         throw new Error(`[MailboxService] WAL projection refuses unsupported endpoint ${JSON.stringify(id)}`);
     }
@@ -1775,11 +1724,11 @@ function appendTaskStateChangeEvent(storage, snapshot) {
  *   nulls when `includeNull` is enabled and a stored row exists.
  * @private
  */
-function getStorageDeliveryMutableState(messageId, recipient, {includeNull=false} = {}) {
+function getStorageDeliveryMutableState(messageId, recipient, {includeNull=false, recipientVariants=null} = {}) {
     const sqlite = GraphService.db?.storage?.db;
     if (!sqlite) return {};
 
-    const variants   = getMailboxIdentityStorageVariants(recipient),
+    const variants   = recipientVariants || getMailboxIdentityStorageVariants(recipient),
         placeholders = variants.map(() => '?').join(', '),
         rows         = sqlite
             .prepare(`SELECT json_extract(data, '$.properties.readAt') AS readAt, json_extract(data, '$.properties.archivedAt') AS archivedAt FROM Edges WHERE source = ? AND target IN (${placeholders}) AND type = 'DELIVERED_TO' ORDER BY id`)
@@ -2703,10 +2652,10 @@ async function getMailboxGraphProjectionRepairCandidates() {
  * @private
  */
 function getMessageGraphProjectionIssues(record) {
-    const db                                                       = GraphService.requireDb('MailboxService.getMessageGraphProjectionIssues'),
-        messageId                                                  = record?.id || record?.message?.id,
-        {broadcastRecipients, invalidDirectIdentities, sentBy, to} = getCanonicalMessageWalRouting(record),
-        issues                                                     = [];
+    const db                                                                      = GraphService.requireDb('MailboxService.getMessageGraphProjectionIssues'),
+        messageId                                                                 = record?.id || record?.message?.id,
+        {broadcastRecipients, endpointFacts, invalidDirectIdentities, sentBy, to} = getCanonicalMessageWalRouting(record),
+        issues                                                                    = [];
 
     if (typeof messageId !== 'string' || !messageId.startsWith('MESSAGE:')) {
         return ['invalid-message-record'];
@@ -2728,7 +2677,10 @@ function getMessageGraphProjectionIssues(record) {
     }
 
     try {
-        [sentBy, to, ...broadcastRecipients].forEach(getMailboxProjectionEndpointRestorePlan);
+        [sentBy, to, ...broadcastRecipients].forEach(id => {
+            const plan = getMailboxProjectionEndpointRestorePlan(id, endpointFacts);
+            if (plan) issues.push(`missing-endpoint:${id}`);
+        });
     } catch {
         issues.push('invalid-routing');
         return issues;
@@ -3009,12 +2961,12 @@ function getArchivedAtForMessage(messageNode, deliveryEdge=null) {
  *     (broadcast or visible delivery edges); other shapes skip the storage probe.
  * @returns {{readAt: String|null, archivedAt: String|null}}
  */
-function resolveReceiptState(messageNode, deliveryEdge, target, receiptShaped) {
+function resolveReceiptState(messageNode, deliveryEdge, target, receiptShaped, targetVariants = null) {
     let readAt     = getReadAtForMessage(messageNode, deliveryEdge),
         archivedAt = getArchivedAtForMessage(messageNode, deliveryEdge);
 
     if (!readAt && receiptShaped) {
-        const storageReceipt = getStorageDeliveryMutableState(getRecordField(messageNode, 'id'), target);
+        const storageReceipt = getStorageDeliveryMutableState(getRecordField(messageNode, 'id'), target, {recipientVariants: targetVariants});
 
         if (storageReceipt.readAt)     readAt     = storageReceipt.readAt;
         if (storageReceipt.archivedAt) archivedAt = storageReceipt.archivedAt;
@@ -3722,10 +3674,12 @@ class MailboxService extends Base {
         // Reject or resolve invalid `to:` values BEFORE handing them to `GraphService.linkNodes`.
         // Alias-format mistakes must fail loudly instead of producing orphan messages invisible
         // to their intended recipient.
+        let resolvedRecipientAlias = null;
         try {
             to = validateMailboxTarget(to, preNormalizeTo, db, {
                 readFamilySource: () => this._readFamilySource(),
-                observedAt      : nowMs
+                observedAt      : nowMs,
+                onFormerAlias   : alias => {resolvedRecipientAlias = alias;}
             });
         } catch (err) {
             if (isRequestPublish) {
@@ -3733,9 +3687,6 @@ class MailboxService extends Base {
             }
             throw err;
         }
-        const
-            recipientAlias         = resolveAgentIdentityAlias(preNormalizeTo) ?? resolveAgentIdentityAlias(postNormalizeTo),
-            resolvedRecipientAlias = recipientAlias && to === recipientAlias.id ? recipientAlias : null;
 
         const messageId = plannedMessageId ?? `MESSAGE:${crypto.randomUUID()}`;
         const timestamp = new Date(nowMs).toISOString();
@@ -4203,6 +4154,7 @@ class MailboxService extends Base {
 
         const {
             broadcastRecipients,
+            endpointFacts,
             invalidDirectIdentities,
             message,
             messageProperties,
@@ -4227,7 +4179,7 @@ class MailboxService extends Base {
         }
 
         const endpointRestorePlans = [sentBy, to, ...broadcastRecipients]
-            .map(getMailboxProjectionEndpointRestorePlan)
+            .map(id => getMailboxProjectionEndpointRestorePlan(id, endpointFacts))
             .filter(Boolean);
 
         for (const spec of endpointRestorePlans) {
@@ -4762,11 +4714,13 @@ class MailboxService extends Base {
             me        = normalizeMailboxIdentityForComparison(boundIdentity),
             rawTarget = normalizeMailboxIdentityForComparison(to || me),
             // a former login names its renamed identity only until the cutover activates selection by subject
-            formerLogins            = Boolean(to || fromIdentity) && !isSubjectSelectionActive(GraphService.db?.storage?.db),
-            toAlias                 = to && formerLogins ? resolveAgentIdentityAlias(rawTarget) : null,
+            aliasDb                 = GraphService.db?.storage?.db,
+            formerLogins            = Boolean(to || fromIdentity) && !isSubjectSelectionActive(aliasDb),
+            identityNodes           = formerLogins && typeof aliasDb?.prepare === 'function' ? readAgentIdentityNodes(aliasDb) : null,
+            toAlias                 = to && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawTarget, {nodes: identityNodes}) : null,
             target                  = toAlias?.id ?? rawTarget,
             rawFromIdentity         = normalizeMailboxIdentityForComparison(fromIdentity),
-            fromIdentityAlias       = fromIdentity && formerLogins ? resolveAgentIdentityAlias(rawFromIdentity) : null,
+            fromIdentityAlias       = fromIdentity && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawFromIdentity, {nodes: identityNodes}) : null,
             normalizedFromIdentity  = fromIdentityAlias?.id ?? rawFromIdentity,
             resolvedIdentityAliases = {
                 ...(toAlias ? {to: toAlias} : {}),
@@ -4837,7 +4791,8 @@ class MailboxService extends Base {
             threadId           : threadId || null,
             taggedConceptGroups: requestedTaggedConceptGroups,
             since              : normalizedSince || null,
-            includeArchived
+            includeArchived,
+            identityNodes
         });
 
         // A Task view narrows that same set before the page, and each row's Task is read in the query
@@ -4916,8 +4871,10 @@ class MailboxService extends Base {
             appliedOffset = numericOffset,
             appliedLimit  = numericLimit;
 
+        const pageTargetVariants = viewParams.targetVariants ? JSON.parse(viewParams.targetVariants) : null;
+
         for (const row of pageRows) {
-            const summary = this._projectMailboxRow(db, row.messageId, target);
+            const summary = this._projectMailboxRow(db, row.messageId, target, pageTargetVariants);
 
             if (summary && taskView) summary.task = JSON.parse(row.task);
 
@@ -5044,7 +5001,7 @@ class MailboxService extends Base {
      * @returns {Object|null} The summary `listMessages` returns per row, or `null`.
      * @private
      */
-    _projectMailboxRow(db, messageNodeId, target) {
+    _projectMailboxRow(db, messageNodeId, target, targetVariants = null) {
         db.getAdjacentNodes(messageNodeId, 'outbound');
 
         const messageNode = db.nodes.get(messageNodeId);
@@ -5085,7 +5042,8 @@ class MailboxService extends Base {
 
         const {readAt, archivedAt} = resolveReceiptState(
             messageNode, deliveryEdge, target,
-            Boolean(deliveryEdge) || hasDeliveryEdges || isBroadcastRecipient
+            Boolean(deliveryEdge) || hasDeliveryEdges || isBroadcastRecipient,
+            targetVariants
         );
 
         const summary = {
