@@ -265,6 +265,61 @@ export function validateIdentityPublicationObservation(value, expectedTarget, op
     }
 }
 
+/**
+ * @summary Validates a bound `get_identity_publication_lineage` witness against the expected plane
+ * target and returns the verifier's consumed trust generation `{state: 'available', target, issuer,
+ * lineage, keys}`. Reserved, fenced, conflicted, unadmitted, or malformed observations fail closed.
+ * @param {*} value Remote `get_identity_publication_lineage` payload.
+ * @param {Object} expectedTarget Independently bound `{planeId, dataRoot}`.
+ * @returns {Object} Valid `{valid: true, verifierTrust}` or fail-closed `{valid: false, code}`.
+ */
+export function validateIdentityPublicationLineage(value, expectedTarget) {
+    try {
+        const target = normalizeExpectedPlaneTarget(expectedTarget);
+        if (!target) return {valid: false, code: 'family-lineage-invalid'};
+        const detached = JSON.parse(stringifyCanonicalJson(value));
+        if (!detached || typeof detached !== 'object' || Array.isArray(detached)) {
+            return {valid: false, code: 'family-lineage-invalid'};
+        }
+        if (detached.state !== 'bound') {
+            return {
+                valid: false,
+                code : typeof detached.code === 'string' && SOURCE_REFUSALS.has(detached.code)
+                    ? detached.code
+                    : 'publication-lineage-unbound'
+            };
+        }
+        if (!exact(detached, ['state', 'target', 'issuer', 'reservation', 'head', 'fingerprint']) ||
+            !exact(detached.target, ['planeId', 'dataRoot'])) {
+            return {valid: false, code: 'family-lineage-invalid'};
+        }
+        if (detached.target.planeId !== target.planeId || detached.target.dataRoot !== target.dataRoot) {
+            return {valid: false, code: 'family-lineage-target-mismatch'};
+        }
+        const lineage = {
+            issuer     : detached.issuer,
+            reservation: detached.reservation,
+            head       : detached.head,
+            fingerprint: detached.fingerprint
+        };
+        if (!observationLineage(lineage, target.planeId)) {
+            return {valid: false, code: 'family-lineage-invalid'};
+        }
+        return {
+            valid        : true,
+            verifierTrust: freeze({
+                state  : 'available',
+                target : {planeId: target.planeId, dataRoot: target.dataRoot},
+                issuer : lineage.issuer,
+                lineage,
+                keys   : [{kid: lineage.reservation.kid, fingerprint: lineage.fingerprint}]
+            })
+        };
+    } catch {
+        return {valid: false, code: 'family-lineage-invalid'};
+    }
+}
+
 
 /**
  * @summary Owns one explicitly bound, read-only Memory Core connection and its terminal close barrier.
@@ -415,6 +470,30 @@ class IdentityPublicationClient extends Base {
                     !receiptMatchesSnapshot(observation.receipt, snapshot.snapshot)) return unavailable('family-publication-observation-invalid');
             }
             return Object.freeze({state: 'available', publicationObservation: observation});
+        } catch (error) {
+            return unavailable(this.closed || this.isDestroying || this.isDestroyed ? 'family-source-closed' :
+                ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(code =>
+                    error?.code === code || error?.planeBlockerCode === code) ?? 'family-source-unavailable');
+        }
+    }
+
+    /**
+     * @summary Reads the verifier's current bound trust generation through `get_identity_publication_lineage`.
+     * Never caches trust across calls; reserved, fenced, conflicted, unadmitted, or target-mismatched
+     * responses fail closed as bounded unavailability.
+     * @returns {Promise<Object>} Available `{state, target, issuer, lineage, keys}` or bounded unavailability.
+     */
+    async readLineage() {
+        if (this.closed || this.isDestroying || this.isDestroyed) return unavailable('family-source-closed');
+        const target = normalizeExpectedPlaneTarget(this.expectedTarget);
+        if (!target) return unavailable('family-source-configuration-unavailable');
+        const state = await this.connect();
+        if (state.state !== 'bound') return state;
+        try {
+            const result = await this.planeClient.callTool('get_identity_publication_lineage', {});
+            if (this.closed || this.isDestroying || this.isDestroyed) return unavailable('family-source-closed');
+            const checked = validateIdentityPublicationLineage(result, target);
+            return checked.valid ? checked.verifierTrust : unavailable(checked.code);
         } catch (error) {
             return unavailable(this.closed || this.isDestroying || this.isDestroyed ? 'family-source-closed' :
                 ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(code =>

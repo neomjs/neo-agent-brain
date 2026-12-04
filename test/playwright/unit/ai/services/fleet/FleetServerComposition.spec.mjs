@@ -315,14 +315,15 @@ test.describe('FleetServerComposition - per-viewer ownership through the real se
                     // it unwired, fail-soft — the resolved config tree always carries the section, so the read stays loud
                     orchestrator: {deploymentStateBridge: {snapshotPath: '', staleAfterMs: 120_000, maxSnapshotBytes: 256 * 1024}},
                     fleet       : {
-                        port              : 0,
-                        dataDir           : '/unused',
-                        wakeSelfBase      : 'http://fleet-server:8083',
-                        planeBase         : 'http://ingress:8080',
-                        planeBearer       : 'service-token',
-                        planeBearerFile   : '',
-                        admissionTokenFile: '',
-                        planeInternalHosts: ['ingress']
+                        port                         : 0,
+                        dataDir                      : '/unused',
+                        wakeSelfBase                 : 'http://fleet-server:8083',
+                        planeBase                    : 'http://ingress:8080',
+                        planeBearer                  : 'service-token',
+                        planeBearerFile              : '',
+                        admissionTokenFile           : '',
+                        identityPublicationSignerFile: '',
+                        planeInternalHosts           : ['ingress']
                     }
                 },
                 planeGuard        : () => {},
@@ -492,14 +493,15 @@ test.describe('FleetServerComposition - the brokered digest poll on the events o
                 // it unwired, fail-soft — the resolved config tree always carries the section, so the read stays loud
                 orchestrator: {deploymentStateBridge: {snapshotPath: '', staleAfterMs: 120_000, maxSnapshotBytes: 256 * 1024}},
                 fleet       : {
-                    port              : 0,
-                    dataDir           : '/unused',
-                    wakeSelfBase      : 'http://fleet-server:8083',
-                    planeBase         : 'http://ingress:8080',
-                    planeBearer       : 'service-token',
-                    planeBearerFile   : '',
-                    admissionTokenFile: '',
-                    planeInternalHosts: ['ingress']
+                    port                         : 0,
+                    dataDir                      : '/unused',
+                    wakeSelfBase                 : 'http://fleet-server:8083',
+                    planeBase                    : 'http://ingress:8080',
+                    planeBearer                  : 'service-token',
+                    planeBearerFile              : '',
+                    admissionTokenFile           : '',
+                    identityPublicationSignerFile: '',
+                    planeInternalHosts           : ['ingress']
                 }
             },
             planeGuard        : () => {},
@@ -627,14 +629,15 @@ test.describe('FleetServerComposition - the relay stream consumer against the co
                 // it unwired, fail-soft — the resolved config tree always carries the section, so the read stays loud
                 orchestrator: {deploymentStateBridge: {snapshotPath: '', staleAfterMs: 120_000, maxSnapshotBytes: 256 * 1024}},
                 fleet       : {
-                    port              : 0,
-                    dataDir           : '/unused',
-                    wakeSelfBase      : 'http://fleet-server:8083',
-                    planeBase         : 'http://ingress:8080',
-                    planeBearer       : 'service-token',
-                    planeBearerFile   : '',
-                    admissionTokenFile: '',
-                    planeInternalHosts: ['ingress']
+                    port                         : 0,
+                    dataDir                      : '/unused',
+                    wakeSelfBase                 : 'http://fleet-server:8083',
+                    planeBase                    : 'http://ingress:8080',
+                    planeBearer                  : 'service-token',
+                    planeBearerFile              : '',
+                    admissionTokenFile           : '',
+                    identityPublicationSignerFile: '',
+                    planeInternalHosts           : ['ingress']
                 }
             },
             planeGuard       : () => {},
