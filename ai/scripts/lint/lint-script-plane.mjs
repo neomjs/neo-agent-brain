@@ -11,6 +11,7 @@ import {
     resolveEntrypointPlane,
     walkCapabilityClosure
 }                              from './scriptPlaneClosure.mjs';
+import {runAiConfigBindingLint}             from './aiConfigBindingLint.mjs';
 import {runExplicitGraphStoreOwnershipLint} from './explicitGraphStoreOwnership.mjs';
 import {isEntryModule}                      from '../../services/shared/isEntryModule.mjs';
 
@@ -57,9 +58,11 @@ export const SCAN_SURFACE = Object.freeze([
     'cloud/package.json',
     'ai/**',
     'src/**',
+    'ai/scripts/lint/aiConfigBindingLint.mjs',
     'ai/scripts/lint/explicitGraphStoreOwnership.mjs',
     'ai/scripts/lint/lint-script-plane.mjs',
     'ai/scripts/lint/scriptPlaneClosure.mjs',
+    'test/**/*.mjs',
     '.github/workflows/brain-lint.yml'
 ]);
 
@@ -565,8 +568,22 @@ export function runLint({
 // `process.exit()` at module scope would terminate the test process on import.
 if (isEntryModule(import.meta.url)) {
     const
-        planeResult = runLint(),
-        storeResult = runExplicitGraphStoreOwnershipLint();
+        planeResult   = runLint(),
+        storeResult   = runExplicitGraphStoreOwnershipLint(),
+        bindingResult = runAiConfigBindingLint({projectRoot: PROJECT_ROOT});
 
-    process.exit(Math.max(planeResult.exitCode, storeResult.exitCode))
+    if (bindingResult.findings.length === 0) {
+        console.log(`ai-config-binding: OK (${bindingResult.filesScanned} modules)`)
+    } else {
+        console.error(`[ai-config-binding] FAILED — ${bindingResult.findings.length} non-canonical AiConfig default import(s):`);
+        bindingResult.findings.forEach(finding => console.error(
+            `  ${finding.file}:${finding.line ?? '?'} imported '${finding.localName}' from '${finding.specifier}' (expected '${finding.expected}')`
+        ))
+    }
+
+    process.exit(Math.max(
+        planeResult.exitCode,
+        storeResult.exitCode,
+        bindingResult.findings.length > 0 ? 1 : 0
+    ))
 }

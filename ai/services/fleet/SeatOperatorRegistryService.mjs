@@ -1,9 +1,9 @@
 import fs                    from 'fs';
 import path                  from 'path';
-import aiConfig              from '../../config.mjs';
+import AiConfig              from '../../config.mjs';
 import Base                  from 'neo.mjs/src/core/Base.mjs';
-import {writeFileAtomicSync}  from '../shared/atomicFileWrite.mjs';
-import {withSyncTryFileLock}  from '../shared/fileMutex.mjs';
+import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
+import {withSyncTryFileLock} from '../shared/fileMutex.mjs';
 
 const
     LOCK_FILE    = 'seat-operators.lock',
@@ -166,7 +166,7 @@ class SeatOperatorRegistryService extends Base {
      * @returns {String}
      */
     getDataDir() {
-        return this.dataDir || aiConfig.fleet.dataDir
+        return this.dataDir || AiConfig.fleet.dataDir
     }
 
     /**

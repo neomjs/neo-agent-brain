@@ -6,6 +6,7 @@ import {createRequire}                                       from 'node:module';
 import path                                                  from 'node:path';
 import process                                               from 'node:process';
 import {fileURLToPath, pathToFileURL}                        from 'node:url';
+import {findNonCanonicalAiConfigDefaultImports}              from './lint/aiConfigBindingLint.mjs';
 import {collectStaleOverlayFindings}
                                    from './setup/initServerConfigs.mjs';
 import {isEntryModule} from '../services/shared/isEntryModule.mjs';
@@ -1299,6 +1300,60 @@ function runTicketArchaeologyGate({cwd, files, findTicketRefsImpl, readFileSyncI
 }
 
 /**
+ * @summary Applies the AST AiConfig default-import binding guard to selected Brain `.mjs` paths.
+ * @param {Object} config
+ * @param {String} config.cwd Repository root for resolving relative module specifiers.
+ * @param {String[]} config.files Selected `.mjs` paths.
+ * @param {Function} [config.findNonCanonicalImpl] Pure AST binding detector.
+ * @param {Function} config.readFileSyncImpl File reader.
+ * @returns {{name:String,ok:Boolean,output:String,status?:Number}}
+ */
+function runAiConfigBindingGate({cwd, files, findNonCanonicalImpl = findNonCanonicalAiConfigDefaultImports, readFileSyncImpl}) {
+    const violations = [];
+    let   read       = 0;
+
+    for (const file of files) {
+        let content;
+
+        try {
+            content = readFileSyncImpl(path.resolve(cwd, file), 'utf8')
+        } catch (error) {
+            return {
+                name  : 'ai-config-binding',
+                ok    : false,
+                output: `ai-config-binding: could not read ${file}: ${error.message}\n`,
+                status: 1
+            }
+        }
+
+        read++;
+
+        findNonCanonicalImpl(content, file, cwd).forEach(({line, localName, specifier, expected}) => {
+            violations.push(`${file}:${line ?? '?'}: imported '${localName}' from '${specifier}' (expected '${expected}')`)
+        })
+    }
+
+    if (violations.length > 0) {
+        return {
+            name  : 'ai-config-binding',
+            ok    : false,
+            output: [
+                `ai-config-binding: ${violations.length} non-canonical AiConfig default import(s) across ${read} file(s) read:`,
+                ...violations.map(violation => `  ${violation}`),
+                ''
+            ].join('\n'),
+            status: 1
+        }
+    }
+
+    return {
+        name  : 'ai-config-binding',
+        ok    : true,
+        output: `ai-config-binding: ${read} file(s) read, 0 violations (supplied paths).\n`
+    }
+}
+
+/**
  * @summary The `owner/repo` a GitHub remote names, read from its authority and its whole path. The
  * host is exactly `github.com`, or `ssh.github.com` over `ssh:` (SSH over the HTTPS port); a
  * subdomain, a look-alike host or `github.com` in a path is another origin and names nothing.
@@ -1461,12 +1516,19 @@ export function runAgentPreflight({
             writeLine(stdout, 'agent-preflight: check-only mode; skipped check-block-alignment --fix.');
         }
 
-        const gateRuns = [runTicketArchaeologyGate({
-            cwd,
-            files: mjsFiles,
-            findTicketRefsImpl,
-            readFileSyncImpl
-        })];
+        const gateRuns = [
+            runTicketArchaeologyGate({
+                cwd,
+                files: mjsFiles,
+                findTicketRefsImpl,
+                readFileSyncImpl
+            }),
+            runAiConfigBindingGate({
+                cwd,
+                files: mjsFiles,
+                readFileSyncImpl
+            })
+        ];
 
         if (options.fix) {
             gateRuns.push(runNodeGate({
