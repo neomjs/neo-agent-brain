@@ -17,7 +17,7 @@ import {isPidAlive} from '../../../daemons/shared/fileLease.mjs';
  *    can never path-unlink a successor's fresh lock;
  *  - **never-fail fall-through** — if the lock can't be acquired within `acquireTimeoutMs`, the write
  *    runs UNLOCKED rather than blocking. This is load-bearing: `add_memory` is the never-fail turn-save
- *    (AGENTS.md §critical_gates #5). The lock is best-effort serialization, NEVER a gate on the durable
+ *    (AGENTS.md §critical_gates, gate 5). The lock is best-effort serialization, NEVER a gate on the durable
  *    write. A rare unlocked fall-through risks at most a single interleaved line, which the drainer
  *    already tolerates (corrupt lines are skipped); a blocked turn-save would be the worse failure.
  *
