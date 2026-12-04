@@ -7,11 +7,11 @@
  */
 
 const
-    INTERVAL_MS = 5 * 60 * 1000,
-    MAX_WATCHES = 20,
-    ISSUE_REPO  = /^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/,
-    SEAT        = /^@[a-z0-9-]{1,39}$/,
-    COMMENT     = /^issuecomment-[1-9]\d{0,19}$/,
+    INTERVAL_MS  = 5 * 60 * 1000,
+    MAX_WATCHES  = 20,
+    ISSUE_REPO   = /^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/,
+    SEAT         = /^@[a-z0-9-]{1,39}$/,
+    COMMENT      = /^issuecomment-[1-9]\d{0,19}$/,
     READ_REPLIES = /* GraphQL */ `
         query ExternalIssueReplies($owner: String!, $repo: String!, $number: Int!, $after: String) {
             viewer { login }
@@ -70,7 +70,7 @@ function watchesOf(registration) {
  */
 function repliesOf(data, watch, login) {
     const
-        issue = data?.repository?.issue,
+        issue  = data?.repository?.issue,
         prefix = `https://github.com/${watch.repo}/issues/${watch.number}#`;
 
     if (data?.viewer?.login?.toLowerCase() !== login || issue?.author?.login?.toLowerCase() !== login) return null;
@@ -80,9 +80,9 @@ function repliesOf(data, watch, login) {
 
     return edges.map(({cursor, node}) => {
         const
-            url = node?.url,
+            url     = node?.url,
             episode = typeof url === 'string' && url.toLowerCase().startsWith(prefix) ? url.slice(prefix.length) : '',
-            at = Date.parse(node?.createdAt);
+            at      = Date.parse(node?.createdAt);
 
         if (typeof cursor !== 'string' || !cursor || cursor.length > 2048 || !COMMENT.test(episode) ||
             !Number.isFinite(at) || (node.author !== null && typeof node.author?.login !== 'string')) {
@@ -130,16 +130,16 @@ export function createExternalIssueReplyRound({watchStore, cursorStore, readers,
         for (const watch of watches) {
             const
                 {seat, repo, number, since} = watch,
-                reader = activeReaders.get(seat),
-                key = JSON.stringify([seat, repo, number, since]),
-                [owner, name] = repo.split('/');
+                reader                      = activeReaders.get(seat),
+                key                         = JSON.stringify([seat, repo, number, since]),
+                [owner, name]               = repo.split('/');
 
             if (!reader || !isEnabled()) continue;
 
             let cursor = cursors[key] ?? null;
             try {
                 const
-                    data = await reader.query(READ_REPLIES, {owner, repo: name, number, after: cursor}),
+                    data    = await reader.query(READ_REPLIES, {owner, repo: name, number, after: cursor}),
                     replies = repliesOf(data, watch, reader.login.toLowerCase());
 
                 if (!replies) {

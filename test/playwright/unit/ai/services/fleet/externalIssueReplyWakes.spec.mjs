@@ -1,9 +1,9 @@
-import {expect, test} from '@playwright/test';
-import fs             from 'node:fs';
-import os             from 'node:os';
-import path           from 'node:path';
-import Neo            from 'neo.mjs/src/Neo.mjs';
-import * as core      from 'neo.mjs/src/core/_export.mjs';
+import {expect, test}                  from '@playwright/test';
+import fs                              from 'node:fs';
+import os                              from 'node:os';
+import path                            from 'node:path';
+import Neo                             from 'neo.mjs/src/Neo.mjs';
+import * as core                       from 'neo.mjs/src/core/_export.mjs';
 import {createExternalIssueReplyRound} from '../../../../../../ai/services/fleet/externalIssueReplyWakes.mjs';
 import {fileStore}                     from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 
@@ -22,7 +22,7 @@ function edge(watch, id, login = 'outside-author', createdAt = SINCE) {
 /** @summary A bounded temporary Fleet data directory used across recreated poller objects. */
 function fixture() {
     const
-        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'external-issue-wake-')),
+        dir        = fs.mkdtempSync(path.join(os.tmpdir(), 'external-issue-wake-')),
         watchStore = fileStore(path.join(dir, 'watches.json')),
         cursorPath = path.join(dir, 'cursors.json');
 
@@ -45,9 +45,9 @@ function readerFor(byNumber, calls, viewer = SEAT.slice(1)) {
 test('external issue replies are addressed once per comment across a fresh poller, for only the two registered issues', async () => {
     const
         {watchStore, cursorPath, cleanup} = fixture(),
-        calls = [],
-        wakes = [],
-        byNumber = {
+        calls                             = [],
+        wakes                             = [],
+        byNumber                          = {
             10: [edge(FIRST, 7000000000, 'old-author', '2026-12-03T18:00:00Z'), edge(FIRST, 7000000001)],
             105: [edge(OTHER, 7000000105, SEAT.slice(1))],
             999: [edge({...FIRST, number: 999}, 7000000999)]
@@ -80,8 +80,8 @@ test('external issue replies are addressed once per comment across a fresh polle
 
 test('wrong viewers and failed admission leave the reply pending for the next eligible read', async () => {
     const {watchStore, cursorPath, cleanup} = fixture(), byNumber = {10: [edge(FIRST, 7000000001)]}, calls = [];
-    let attempts = 0, allow = false;
-    const start = (viewer, enabled = true) => createExternalIssueReplyRound({
+    let   attempts                          = 0, allow = false;
+    const start                             = (viewer, enabled = true) => createExternalIssueReplyRound({
         watchStore, cursorStore: fileStore(cursorPath), isEnabled: () => enabled, readers: readerFor(byNumber, calls, viewer),
         log: {warn() {}}, admitWake: async () => {
             attempts++;
@@ -112,7 +112,7 @@ test('wrong viewers and failed admission leave the reply pending for the next el
 
 test('a mid-page refusal survives restart and the following page still delivers', async () => {
     const {watchStore, cursorPath, cleanup} = fixture(), attempts = [], calls = [];
-    let refuse = true;
+    let   refuse                            = true;
     const
         edges = Array.from({length: 51}, (_, index) => edge(FIRST, 7000000001 + index)),
         start = () => createExternalIssueReplyRound({

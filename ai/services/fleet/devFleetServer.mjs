@@ -98,7 +98,7 @@ import {wireFleetGoldenPathSource}                                       from '.
 import {wireFleetGraphSceneSource}                                       from './wireFleetGraphSceneSource.mjs';
 import {wireFleetHarnessAcquisition}                                     from './wireFleetHarnessAcquisition.mjs';
 import {wireFleetMemoriesSource}                                         from './wireFleetMemoriesSource.mjs';
-import {fileStore, seatReaders, wireFleetOpenWorkSource}                              from './wireFleetOpenWorkSource.mjs';
+import {fileStore, seatReaders, wireFleetOpenWorkSource}                 from './wireFleetOpenWorkSource.mjs';
 import {createExternalIssueReplyRound}                                   from './externalIssueReplyWakes.mjs';
 import {wireFleetOpenWorkWakes}                                          from './wireFleetOpenWorkWakes.mjs';
 import {wireFleetOpenWorkCopy}                                           from './wireFleetOpenWorkCopy.mjs';
@@ -914,9 +914,9 @@ async function boot() {
         const copyRound = planeClient ? wireFleetOpenWorkCopy({publish: args => planeClient.callTool('publish_open_work_copy', args)}) : null;
 
         const externalIssueRound = wakeRound ? createExternalIssueReplyRound({
-            watchStore  : fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-watches.json')),
-            cursorStore : fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-reply-cursors.json'), {fsync: true}),
-            readers     : seatReaders({
+            watchStore : fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-watches.json')),
+            cursorStore: fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-reply-cursors.json'), {fsync: true}),
+            readers    : seatReaders({
                 listDefinitions  : () => FleetRegistryService.listAgents(),
                 resolveCredential: id => FleetRegistryService.resolveCredential(id),
                 readPresence

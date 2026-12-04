@@ -87,7 +87,7 @@ export async function admitOpenWorkWake(args) {
 
     const
         {task, ...message} = composeOpenWorkWake(observation),
-        admissionKey = task?.id ?? JSON.stringify(['external-issue-reply', observation.to, observation.repo,
+        admissionKey       = task?.id ?? JSON.stringify(['external-issue-reply', observation.to, observation.repo,
             observation.number, observation.episode]);
 
     // A repeat answers the first receipt, even while that write is in flight; a failed write keeps nothing

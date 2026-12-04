@@ -15,22 +15,22 @@
  * @member {Object<String,String>} OPEN_WORK_WAKE_REASONS
  */
 export const OPEN_WORK_WAKE_REASONS = Object.freeze({
-    'repair-ci'         : 'CI is red on your head',
-    'address-changes'   : 'changes are requested on your head',
-    rebase              : 'your approved head has conflicts to rebase',
-    review              : 'your review is due on the current head',
-    'route-review'      : 'CI is green; request a reviewer for your head',
-    'await-prerequisite': 'your approved head closes an issue that is still blocked, so it waits off the merge',
-    'triage-outside'    : 'an untouched outside contributor pull request has finished CI',
-    'approve-runs'      : 'an outside contributor pull request has workflow runs awaiting approval',
-    'respond-comment'   : 'an outside comment on the pull request awaits a reply',
+    'repair-ci'           : 'CI is red on your head',
+    'address-changes'     : 'changes are requested on your head',
+    rebase                : 'your approved head has conflicts to rebase',
+    review                : 'your review is due on the current head',
+    'route-review'        : 'CI is green; request a reviewer for your head',
+    'await-prerequisite'  : 'your approved head closes an issue that is still blocked, so it waits off the merge',
+    'triage-outside'      : 'an untouched outside contributor pull request has finished CI',
+    'approve-runs'        : 'an outside contributor pull request has workflow runs awaiting approval',
+    'respond-comment'     : 'an outside comment on the pull request awaits a reply',
     'external-issue-reply': 'a new reply on an enrolled external issue',
-    'post-merge'        : 'your pull request was merged',
-    unblocked           : 'a merge unblocked your ticket',
-    closeout            : 'every sub of this issue is closed: close it, or file the missing subs',
-    unowned             : "no seat owns this pull request's next action",
-    'holder-unreachable': "the seat holding this pull request's next action has no deliverable wake route",
-    'holder-silent'     : "the seat holding this pull request's next action has not acted on its delivered wake"
+    'post-merge'          : 'your pull request was merged',
+    unblocked             : 'a merge unblocked your ticket',
+    closeout              : 'every sub of this issue is closed: close it, or file the missing subs',
+    unowned               : "no seat owns this pull request's next action",
+    'holder-unreachable'  : "the seat holding this pull request's next action has no deliverable wake route",
+    'holder-silent'       : "the seat holding this pull request's next action has not acted on its delivered wake"
 });
 
 /**
@@ -253,10 +253,10 @@ export function composeOpenWorkWake(observation) {
 
         return {
             to,
-            subject: `[external-issue-reply] ${repo}#${number}`,
-            body: `A new reply arrived on this enrolled GitHub issue.\nhttps://github.com/${repo}/issues/${number}#${episode}`,
+            subject       : `[external-issue-reply] ${repo}#${number}`,
+            body          : `A new reply arrived on this enrolled GitHub issue.\nhttps://github.com/${repo}/issues/${number}#${episode}`,
             relatedTickets: [`${repo}#${number}`],
-            priority: 'normal',
+            priority      : 'normal',
             wakeSuppressed: false
         }
     }

@@ -152,8 +152,8 @@ test.describe('openWorkWakeIntake', () => {
             episode: 'issuecomment-7000000001', to: seat};
 
         const
-            a = await as(operator, () => callTool('admit_open_work_wake', first)),
-            b = await as(operator, () => callTool('admit_open_work_wake', {...first, episode: 'issuecomment-7000000002'})),
+            a        = await as(operator, () => callTool('admit_open_work_wake', first)),
+            b        = await as(operator, () => callTool('admit_open_work_wake', {...first, episode: 'issuecomment-7000000002'})),
             repeated = await as(operator, () => callTool('admit_open_work_wake', first));
 
         owned.add(a.messageId).add(b.messageId);

@@ -9,21 +9,21 @@ import {
 import {normalizePullRequest, normalizeTerminal, reduceOpenWork} from '../../../../../../ai/services/fleet/openWorkReducer.mjs';
 
 const
-    HEAD      = 'a'.repeat(40),
-    EVIDENCE  = 'b'.repeat(64),
-    SEAT      = '@neo-opus-ada',
-    HOLDER    = '@neo-gpt-euclid',
-    INSTANT   = '2026-11-11T19:53:00.285Z',
-    MERGE     = mergeEpisodeOf({repo: 'acme/app', number: 7, head: HEAD}, INSTANT),
-    open      = (overrides = {}) => ({repo: 'acme/app', number: 7, head: HEAD, kind: 'route-review', episode: INSTANT, to: SEAT, ...overrides}),
-    merge     = (overrides = {}) => open({kind: 'post-merge', episode: MERGE, ...overrides}),
-    unblocked = (overrides = {}) => open({kind: 'unblocked', unblocks: 'acme/app#12', episode: unblockedEpisodeOf(MERGE, 'acme/app#12'), ...overrides}),
-    closeout  = (overrides = {}) => open({head: null, kind: 'closeout', ...overrides}),
+    HEAD       = 'a'.repeat(40),
+    EVIDENCE   = 'b'.repeat(64),
+    SEAT       = '@neo-opus-ada',
+    HOLDER     = '@neo-gpt-euclid',
+    INSTANT    = '2026-11-11T19:53:00.285Z',
+    MERGE      = mergeEpisodeOf({repo: 'acme/app', number: 7, head: HEAD}, INSTANT),
+    open       = (overrides = {}) => ({repo: 'acme/app', number: 7, head: HEAD, kind: 'route-review', episode: INSTANT, to: SEAT, ...overrides}),
+    merge      = (overrides = {}) => open({kind: 'post-merge', episode: MERGE, ...overrides}),
+    unblocked  = (overrides = {}) => open({kind: 'unblocked', unblocks: 'acme/app#12', episode: unblockedEpisodeOf(MERGE, 'acme/app#12'), ...overrides}),
+    closeout   = (overrides = {}) => open({head: null, kind: 'closeout', ...overrides}),
     issueReply = (overrides = {}) => open({head: null, kind: 'external-issue-reply', episode: 'issuecomment-7000000001', ...overrides}),
-    stranded  = (overrides = {}) => open({kind: 'holder-unreachable', holder: HOLDER, ...overrides}),
-    ESCALATED = ['holder-unreachable', 'holder-silent'],
-    valid     = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
-    refusals  = args => validateOpenWorkObservation(args).errors;
+    stranded   = (overrides = {}) => open({kind: 'holder-unreachable', holder: HOLDER, ...overrides}),
+    ESCALATED  = ['holder-unreachable', 'holder-silent'],
+    valid      = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
+    refusals   = args => validateOpenWorkObservation(args).errors;
 
 test.describe('openWorkWakeMessage — the plane admits tokens, never text (#1607)', () => {
     test('a well-formed observation passes for every kind, normalized', () => {
