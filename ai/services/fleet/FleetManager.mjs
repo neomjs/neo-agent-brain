@@ -1288,10 +1288,12 @@ class FleetManager extends Base {
      * land WITH the deletion, not after it. So the destructive checkout cleanup stays coupled with that
      * reconciliation rather than orphaning here. Stopping a non-running agent is a safe no-op.
      * @param {String} agentId Registry agent id.
+     * @param {Object} [options]
+     * @param {Function} [options.fetchFn] Isolated forge transport seam used to capture unproved subjects before PAT removal.
      * @returns {Promise<Object>} `{success, id}` from the registry's `removeAgent` (`success` ⇒ the agent
      * existed and was deregistered).
      */
-    async removeAgent(agentId) {
+    async removeAgent(agentId, {fetchFn} = {}) {
         const
             registry = this.getLifecycleService().getRegistry(),
             managed  = typeof registry.beginAgentRemoval === 'function' && typeof registry.completeAgentRemoval === 'function',
@@ -1304,6 +1306,13 @@ class FleetManager extends Base {
         }
 
         if (pending) {
+            if (!pending.subject && typeof registry.captureSeatPublicationSubject === 'function') {
+                const captured = await registry.captureSeatPublicationSubject(agentId, {fetchFn});
+                if (captured?.state !== 'available') {
+                    throw new Error(`FleetManager.removeAgent: subject proof unavailable for agent '${agentId}' (${captured?.code ?? 'lifecycle-subject-unavailable'}); leaving removal pending with custody intact.`);
+                }
+            }
+
             const retired = registry.completeAgentRemoval({
                 cleanupUnresolved: false,
                 completedAt      : Date.now(),

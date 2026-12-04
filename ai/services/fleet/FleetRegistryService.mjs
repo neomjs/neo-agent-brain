@@ -1252,7 +1252,8 @@ class FleetRegistryService extends Base {
                 incarnation: existingPending.incarnation,
                 removalId  : existingPending.removalId,
                 seatId     : existingPending.seatId,
-                state      : 'pending'
+                state      : 'pending',
+                subject    : existingPending.subject ?? null
             }) : null;
         }
 
@@ -1268,16 +1269,29 @@ class FleetRegistryService extends Base {
             if (removalId !== null && existingPending.removalId !== removalId) {
                 throw new Error(`FleetRegistryService.beginAgentRemoval: seat '${id}' already has pending removal '${existingPending.removalId}'.`);
             }
+            const provedNow = existingPending.subject ?? normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject) ??
+                this.publicationTransitions.find(item => item.incarnation === incarnation && item.subject)?.subject ?? null;
+            if (provedNow && !existingPending.subject) {
+                const nextPendingRemovals = this.pendingRemovals.map(item =>
+                    item.removalId === existingPending.removalId ? {...item, subject: provedNow} : item);
+                const nextTransitions = this.publicationTransitions.map(item =>
+                    item.incarnation === incarnation && !item.subject ? {...item, subject: provedNow} : item);
+                this.writeRegistry(this.agents, mutation, {pendingRemovals: nextPendingRemovals, transitions: nextTransitions});
+                this.pendingRemovals        = nextPendingRemovals;
+                this.publicationTransitions = nextTransitions;
+            }
             return Object.freeze({
                 incarnation: existingPending.incarnation,
                 removalId  : existingPending.removalId,
                 seatId     : existingPending.seatId,
-                state      : 'pending'
+                state      : 'pending',
+                subject    : provedNow
             });
         }
 
         const
-            storedSubject = normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject),
+            priorSubject  = this.publicationTransitions.find(item => item.incarnation === incarnation && item.subject)?.subject ?? null,
+            storedSubject = normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject) ?? priorSubject,
             pending       = {
                 createdAt        : Date.now(),
                 incarnation,
@@ -1286,22 +1300,32 @@ class FleetRegistryService extends Base {
                 seatId           : id,
                 subject          : storedSubject
             },
-            nextAgents    = new Map(this.agents);
+            nextAgents      = new Map(this.agents),
+            nextTransitions = storedSubject
+                ? this.publicationTransitions.map(item =>
+                    item.incarnation === incarnation && !item.subject ? {...item, subject: storedSubject} : item)
+                : this.publicationTransitions;
 
-        if (existing.bindingIncarnation !== incarnation) {
-            nextAgents.set(id, {...existing, bindingIncarnation: incarnation});
+        if (existing.bindingIncarnation !== incarnation || (storedSubject && !existing.publicationSubject)) {
+            nextAgents.set(id, {
+                ...existing,
+                bindingIncarnation: incarnation,
+                ...(storedSubject && !existing.publicationSubject ? {publicationSubject: storedSubject} : {})
+            });
         }
 
         const nextPendingRemovals = [...this.pendingRemovals, pending];
-        this.writeRegistry(nextAgents, mutation, {pendingRemovals: nextPendingRemovals});
-        this.agents          = nextAgents;
-        this.pendingRemovals = nextPendingRemovals;
+        this.writeRegistry(nextAgents, mutation, {pendingRemovals: nextPendingRemovals, transitions: nextTransitions});
+        this.agents                 = nextAgents;
+        this.pendingRemovals        = nextPendingRemovals;
+        this.publicationTransitions = nextTransitions;
 
         return Object.freeze({
             incarnation: pending.incarnation,
             removalId  : pending.removalId,
             seatId     : pending.seatId,
-            state      : 'pending'
+            state      : 'pending',
+            subject    : pending.subject
         });
     }
 
@@ -1412,8 +1436,18 @@ class FleetRegistryService extends Base {
         }
 
         const
-            existing            = this.agents.get(pending.seatId) ?? null,
-            matchesActiveSeat   = Boolean(existing && (!existing.bindingIncarnation || existing.bindingIncarnation === pending.incarnation)),
+            existing          = this.agents.get(pending.seatId) ?? null,
+            matchesActiveSeat = Boolean(existing && (!existing.bindingIncarnation || existing.bindingIncarnation === pending.incarnation)),
+            priorSubject      = this.publicationTransitions.find(item => item.incarnation === pending.incarnation && item.subject)?.subject ?? null,
+            resolvedSubject   = pending.subject ?? (matchesActiveSeat ? normalizeStoredSubject(existing.publicationSubject) : null) ?? priorSubject;
+
+        // Do not erase the seat row and PAT while its generation still lacks proved subject evidence;
+        // leave the removal pending with its proof source intact so retention can succeed after recovery.
+        if (!resolvedSubject && matchesActiveSeat) {
+            return Object.freeze({state: 'refused', code: 'removal-subject-unproved'});
+        }
+
+        const
             nextAgents          = new Map(this.agents),
             nextPendingRemovals = this.pendingRemovals.filter(item => item.removalId !== pending.removalId),
             retireTransition    = {
@@ -1428,9 +1462,15 @@ class FleetRegistryService extends Base {
                 },
                 retainedOperationId: null,
                 seatId             : pending.seatId,
-                subject            : pending.subject ?? (matchesActiveSeat ? normalizeStoredSubject(existing.publicationSubject) : null)
+                subject            : resolvedSubject
             },
-            nextTransitions     = [...this.publicationTransitions, retireTransition];
+            nextTransitions     = [
+                ...this.publicationTransitions.map(item =>
+                    resolvedSubject && item.incarnation === pending.incarnation && !item.subject
+                        ? {...item, subject: resolvedSubject}
+                        : item),
+                retireTransition
+            ];
 
         if (matchesActiveSeat) {
             nextAgents.delete(pending.seatId);

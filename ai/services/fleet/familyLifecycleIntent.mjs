@@ -412,8 +412,8 @@ export async function retainLifecycleIntents({
         return {state: 'unavailable', code: 'baseline-missing'};
     }
 
-    let snapshot = null;
-    if (typeof readSnapshot === 'function') {
+    const refreshSnapshot = async () => {
+        if (typeof readSnapshot !== 'function') return {state: 'available', snapshot: null};
         let snapResult;
         try {
             snapResult = await readSnapshot();
@@ -423,8 +423,14 @@ export async function retainLifecycleIntents({
         if (snapResult?.state !== 'available' || !snapResult.snapshot) {
             return {state: 'unavailable', code: snapResult?.code ?? 'family-source-unavailable'};
         }
-        snapshot = snapResult.snapshot;
+        return {state: 'available', snapshot: snapResult.snapshot};
+    };
+
+    const initialSnap = await refreshSnapshot();
+    if (initialSnap.state !== 'available') {
+        return {state: 'unavailable', code: initialSnap.code};
     }
+    let activeSnapshot = initialSnap.snapshot;
 
     const loaded = readState();
     if (loaded?.state !== 'available') {
@@ -457,14 +463,14 @@ export async function retainLifecycleIntents({
         if (item.subject) subjectByIncarnation.set(item.incarnation, item.subject);
     }
 
-    const revisions = projectSubjectRevisions({
+    const initialRevisions = projectSubjectRevisions({
         baseline,
         journalEntries,
         planeId: journal.target.planeId,
-        snapshot
+        snapshot: activeSnapshot
     });
-    if (!revisions.valid) {
-        return {state: 'unavailable', code: revisions.code};
+    if (!initialRevisions.valid) {
+        return {state: 'unavailable', code: initialRevisions.code};
     }
 
     const
@@ -545,43 +551,79 @@ export async function retainLifecycleIntents({
             provedUpdates.set(transition.incarnation, subject);
         }
 
-        const {expectedMembershipRevision, expectedAdmissionRevision} = revisions.getNext(subject);
-        const built = buildLifecycleOperation({
-            expectedAdmissionRevision,
-            expectedMembershipRevision,
-            subject,
-            transition
-        });
-        if (!built.valid) {
-            flushMetadata();
-            return {state: 'refused', code: built.code, operations, seatId: transition.seatId, transitionId: transition.id};
-        }
+        // Bind projected revisions synchronously inside the journal's exclusive lock so any manual act
+        // or concurrent lifecycle operation retained during an async forge probe cannot leave stale revisions.
+        let entry = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            let prepared;
+            try {
+                prepared = journal.prepare({
+                    build: liveEntries => {
+                        const liveBaseline = liveEntries.find(item => item.queue === null);
+                        if (!liveBaseline) return {refused: true, code: 'baseline-missing'};
 
-        let entry;
-        try {
-            entry = journal.prepare({operation: built.operation});
-        } catch (error) {
-            if (error?.code === 'intent-conflict') {
-                const raced = journal.listEntries().find(item => item.operation.operationId === transition.id);
-                if (raced && raced.operation.kind === transition.kind &&
-                    raced.operation.binding?.incarnation === transition.incarnation) {
-                    entry = describeRetained(raced);
-                } else {
-                    flushMetadata();
-                    throw error;
-                }
-            } else {
+                        const raced = liveEntries.find(item => item.operation.operationId === transition.id);
+                        if (raced) {
+                            if (raced.operation.kind === transition.kind &&
+                                raced.operation.binding?.incarnation === transition.incarnation) {
+                                return {entry: describeRetained(raced), skip: true};
+                            }
+                            throw Object.assign(new Error('Family publication journal refused: intent-conflict'), {code: 'intent-conflict'});
+                        }
+
+                        const liveRevisions = projectSubjectRevisions({
+                            baseline      : liveBaseline,
+                            journalEntries: liveEntries,
+                            planeId       : journal.target.planeId,
+                            snapshot      : activeSnapshot
+                        });
+                        if (!liveRevisions.valid) {
+                            return {refused: true, code: liveRevisions.code};
+                        }
+
+                        const {expectedMembershipRevision, expectedAdmissionRevision} = liveRevisions.getNext(subject);
+                        const built = buildLifecycleOperation({
+                            expectedAdmissionRevision,
+                            expectedMembershipRevision,
+                            subject,
+                            transition
+                        });
+                        if (!built.valid) {
+                            return {refused: true, code: built.code};
+                        }
+
+                        return {operation: built.operation};
+                    }
+                });
+            } catch (error) {
                 flushMetadata();
                 throw error;
             }
+
+            if (prepared?.state === 'refused') {
+                if (prepared.code === 'snapshot-stale' && typeof readSnapshot === 'function' && attempt === 0) {
+                    const refreshed = await refreshSnapshot();
+                    if (refreshed.state !== 'available') {
+                        flushMetadata();
+                        return {state: 'unavailable', code: refreshed.code, operations, seatId: transition.seatId, transitionId: transition.id};
+                    }
+                    activeSnapshot = refreshed.snapshot;
+                    continue;
+                }
+                flushMetadata();
+                const terminalState = prepared.code === 'snapshot-stale' || prepared.code === 'baseline-missing'
+                    ? 'unavailable'
+                    : 'refused';
+                return {state: terminalState, code: prepared.code, operations, seatId: transition.seatId, transitionId: transition.id};
+            }
+
+            entry = describeRetained(prepared);
+            break;
         }
 
-        if (!retainedByOpId.has(transition.id)) {
-            revisions.advanceMembership(subject);
-            retainedByOpId.set(transition.id, entry);
-        }
+        retainedByOpId.set(transition.id, entry);
         retainedIds.set(transition.id, entry.operation.operationId);
-        operations.push(describeRetained(entry));
+        operations.push(entry);
     }
 
     flushMetadata();

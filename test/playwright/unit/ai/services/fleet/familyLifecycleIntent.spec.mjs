@@ -420,7 +420,9 @@ test.describe('AC-1: define/recreate lifecycle intent retention and real MC admi
         const renamed = renameSeatRow('alice', 'alice-v2');
         expect(renamed.bindingIncarnation).toBe(baselineIncarnation);
 
-        const pending = FleetRegistryService.beginAgentRemoval('alice-v2');
+        const pending = FleetRegistryService.beginAgentRemoval('alice-v2', {
+            subject: prepared.operation.bindings[0].subject
+        });
         expect(pending.incarnation).toBe(baselineIncarnation);
         const retired = FleetRegistryService.completeAgentRemoval({
             cleanupUnresolved: false,
@@ -586,6 +588,126 @@ test.describe('AC-2: single same-incarnation rekey, queue serialization, and pen
         expect(FleetRegistryService.getAgent('alice-renamed')).toBeNull();
         expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'rekey')).toBe(false);
     });
+
+    test('interleaved manual confirm retained while forge subject proof is awaiting binds lifecycle op to live queue position and admits both in real MC', async () => {
+        defineSeat('alice');
+        const {prepared}      = await establishAndAdmitBaseline();
+        const baselineBinding = prepared.operation.bindings[0];
+
+        // Define a second seat on the same subject whose bind starts with subject: null, requiring async forge proof
+        const twin = defineSeat('alice-twin', {githubUsername: 'alice', credential: 'fixture-alice'});
+
+        let releaseForge;
+        let enteredForge;
+        const forgeEntered = new Promise(resolve => { enteredForge = resolve; });
+        const forgeGate    = new Promise(resolve => { releaseForge = resolve; });
+
+        const deferredForge = async (url, init) => {
+            enteredForge();
+            await forgeGate;
+            return forgeResponse(url, init);
+        };
+
+        const retainPromise = FleetRegistryService.retainPublicationLifecycleIntents({
+            journal     : openJournal(),
+            readSnapshot: readLiveSnapshot,
+            fetchFn     : deferredForge
+        });
+
+        await forgeEntered;
+
+        // Interleave a manual confirm act for the SAME subject while forge subject proof is still in flight
+        const confirmOp = {
+            kind                      : 'confirm',
+            operationId               : 'op-interleaved-confirm-1',
+            effectiveAt               : Date.now(),
+            binding                   : baselineBinding,
+            expectedMembershipRevision: 1,
+            expectedAdmissionRevision : 0,
+            family                    : 'gpt',
+            model                     : null,
+            newFamily                 : false,
+            operatorPrincipal         : 'owner:github:tobiu',
+            unattestedReason          : 'Interleaved manual confirmation during forge probe.'
+        };
+        openJournal().prepare({operation: confirmOp, retryToken: 'interleaved-confirm-retry-1'});
+
+        releaseForge();
+        const retained = await retainPromise;
+        expect(retained.state).toBe('retained');
+        expect(retained.operations).toHaveLength(1);
+        const twinBind = retained.operations[0];
+        expect(twinBind.operation).toMatchObject({
+            kind                      : 'bind',
+            expectedMembershipRevision: 1,
+            expectedAdmissionRevision : 1,
+            binding                   : {seatId: 'alice-twin', incarnation: twin.bindingIncarnation}
+        });
+
+        // Out-of-order dispatch before interleaved confirm is refused by the journal
+        expect(() => openJournal().recordDispatch(twinBind.operation.operationId)).toThrow('operation-out-of-order');
+
+        // Dispatch and admit both in exact queue order against real SQLite MC
+        await dispatchAndAdmit(confirmOp.operationId);
+        await dispatchAndAdmit(twinBind.operation.operationId);
+
+        let snap = readLiveSnapshot();
+        let subj = snap.snapshot.subjects.find(s => s.subject.providerUserId === '101');
+        expect(subj.membershipRevision).toBe(2);
+        expect(subj.admissionRevision).toBe(1);
+
+        // Second interleaving arm: manual act prepared, admitted in MC, AND reconciled while forge proof awaits with live readSnapshot
+        const third = defineSeat('alice-third', {githubUsername: 'alice', credential: 'fixture-alice'});
+        let releaseSecondForge;
+        let enteredSecondForge;
+        const secondEntered = new Promise(resolve => { enteredSecondForge = resolve; });
+        const secondGate    = new Promise(resolve => { releaseSecondForge = resolve; });
+
+        const secondRetainPromise = FleetRegistryService.retainPublicationLifecycleIntents({
+            journal     : openJournal(),
+            readSnapshot: readLiveSnapshot,
+            fetchFn     : async (url, init) => {
+                enteredSecondForge();
+                await secondGate;
+                return forgeResponse(url, init);
+            }
+        });
+
+        await secondEntered;
+
+        const confirmOp2 = {
+            kind                      : 'confirm',
+            operationId               : 'op-interleaved-confirm-2',
+            effectiveAt               : Date.now(),
+            binding                   : baselineBinding,
+            expectedMembershipRevision: 2,
+            expectedAdmissionRevision : 1,
+            family                    : 'gpt',
+            model                     : null,
+            newFamily                 : false,
+            operatorPrincipal         : 'owner:github:tobiu',
+            unattestedReason          : 'Admitted during second forge probe.'
+        };
+        openJournal().prepare({operation: confirmOp2, retryToken: 'interleaved-confirm-retry-2'});
+        await dispatchAndAdmit(confirmOp2.operationId);
+
+        releaseSecondForge();
+        const secondRetained = await secondRetainPromise;
+        expect(secondRetained.state).toBe('retained');
+        const thirdBind = secondRetained.operations.find(op => op.operation.binding.seatId === 'alice-third');
+        expect(thirdBind.operation).toMatchObject({
+            kind                      : 'bind',
+            expectedMembershipRevision: 2,
+            expectedAdmissionRevision : 2,
+            binding                   : {seatId: 'alice-third', incarnation: third.bindingIncarnation}
+        });
+
+        await dispatchAndAdmit(thirdBind.operation.operationId);
+        snap = readLiveSnapshot();
+        subj = snap.snapshot.subjects.find(s => s.subject.providerUserId === '101');
+        expect(subj.membershipRevision).toBe(3);
+        expect(subj.admissionRevision).toBe(2);
+    });
 });
 
 test.describe('AC-3: managed removal authority, refusals, grant non-authority, FleetManager.removeAgent, and fail-closed registry', () => {
@@ -601,7 +723,8 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
             incarnation: alice.bindingIncarnation,
             removalId  : p1.removalId,
             seatId     : 'alice',
-            state      : 'pending'
+            state      : 'pending',
+            subject    : null
         });
         expect(p2).toEqual(p1);
         expect(p3).toEqual(p1);
@@ -612,7 +735,7 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
     });
 
-    test('completeAgentRemoval refuses mismatched, unresolved, unsupported, malformed, and stale-replayed removals without mutating state', () => {
+    test('completeAgentRemoval refuses unproved-subject, mismatched, unresolved, unsupported, malformed, and stale-replayed removals without mutating state', async () => {
         expect(FleetRegistryService.completeAgentRemoval({
             cleanupUnresolved: false,
             completedAt      : 1000,
@@ -632,6 +755,18 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
             removalId        : pending.removalId,
             seatId           : 'alice'
         };
+
+        // Must refuse erasing custody while subject proof is still missing
+        expect(FleetRegistryService.completeAgentRemoval(valid)).toEqual({state: 'refused', code: 'removal-subject-unproved'});
+        expect(FleetRegistryService.getAgent('alice')).not.toBeNull();
+        expect(FleetRegistryService.resolveCredential('alice')).toBe('fixture-alice');
+        expect(FleetRegistryService.getPendingRemovals()).toHaveLength(1);
+        expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
+
+        expect(await FleetRegistryService.captureSeatPublicationSubject('alice', {fetchFn: forgeResponse})).toMatchObject({
+            state  : 'available',
+            subject: {providerUserId: '101', providerUsername: 'alice'}
+        });
 
         const refusals = [
             [{...valid, removalId: 'wrong-removal-id'}, 'removal-id-mismatch'],
@@ -748,6 +883,62 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         const retireOp = finalRetain.operations.find(op => op.operation.kind === 'retire');
         expect(retireOp.operation.removal).toEqual(retireTransitions[0].removal);
         await dispatchAndAdmit(retireOp.operation.operationId);
+
+        const snap = readLiveSnapshot();
+        const subj = snap.snapshot.subjects.find(s => s.subject.providerUserId === '101');
+        expect(subj.membershipRevision).toBe(2);
+        expect(subj.source.memberships[0].until).not.toBeNull();
+    });
+
+    test('FleetManager.removeAgent before first retention pass leaves removal pending with custody intact on forge outage, then captures subject before erasure so bind and retire retain and admit in order', async () => {
+        await establishAndAdmitBaseline({seedEmptyRegistry: true});
+        const alice = defineSeat('alice');
+
+        FleetManager.lifecycleService = {
+            getRegistry: () => FleetRegistryService,
+            stop       : async id => ({success: true, id, state: 'stopped', cleanupUnresolved: false})
+        };
+
+        // First attempt: forge temporarily unavailable -> must leave seat, PAT, and pending removal intact with zero retire emitted
+        await expect(FleetManager.removeAgent('alice', {
+            fetchFn: async () => ({ok: false, status: 503, json: async () => ({})})
+        })).rejects.toThrow(/subject proof unavailable.*leaving removal pending/);
+
+        expect(FleetRegistryService.getAgent('alice')).not.toBeNull();
+        expect(FleetRegistryService.resolveCredential('alice')).toBe('fixture-alice');
+        const pendingAfterOutage = FleetRegistryService.getPendingRemovals();
+        expect(pendingAfterOutage).toHaveLength(1);
+        expect(pendingAfterOutage[0]).toMatchObject({seatId: 'alice', incarnation: alice.bindingIncarnation});
+        expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
+
+        // Retry after forge recovers: proves subject BEFORE erasing row/PAT, reuses exact pending removalId, emits retire
+        const removed = await FleetManager.removeAgent('alice', {fetchFn: forgeResponse});
+        expect(removed).toEqual({success: true, id: 'alice'});
+        expect(FleetRegistryService.getAgent('alice')).toBeNull();
+        expect(FleetRegistryService.resolveCredential('alice')).toBeNull();
+        expect(FleetRegistryService.getPendingRemovals()).toEqual([]);
+
+        // Simulate restart after PAT erasure, then run first retention pass with ZERO forge access
+        simulateRegistryRestart();
+        const retained = await FleetRegistryService.retainPublicationLifecycleIntents({
+            journal: openJournal(),
+            fetchFn: () => { throw new Error('proved subject preserved before PAT erasure needs no forge call'); }
+        });
+        expect(retained.state).toBe('retained');
+        expect(retained.operations.map(op => ({
+            kind                      : op.operation.kind,
+            incarnation               : op.operation.binding.incarnation,
+            providerUserId            : op.operation.binding.subject.providerUserId,
+            expectedMembershipRevision: op.operation.expectedMembershipRevision,
+            removalId                 : op.operation.removal?.operationId ?? null
+        }))).toEqual([
+            {kind: 'bind',   incarnation: alice.bindingIncarnation, providerUserId: '101', expectedMembershipRevision: 0, removalId: null},
+            {kind: 'retire', incarnation: alice.bindingIncarnation, providerUserId: '101', expectedMembershipRevision: 1, removalId: pendingAfterOutage[0].removalId}
+        ]);
+
+        for (const entry of retained.operations) {
+            await dispatchAndAdmit(entry.operation.operationId);
+        }
 
         const snap = readLiveSnapshot();
         const subj = snap.snapshot.subjects.find(s => s.subject.providerUserId === '101');
