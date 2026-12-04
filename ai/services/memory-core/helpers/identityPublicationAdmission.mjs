@@ -9,6 +9,7 @@ import {readIdentityPublicationAuthorityInTransaction, verifyIdentityPublication
 import {resolveForwardFamilyBoundary}                                                          from './identityPublicationTiming.mjs';
 import {validateIdentityFamilyIntroduction}                                                    from './identityPublicationVocabulary.mjs';
 import {readIdentityFoundingSourceInTransaction}                                               from './identityFoundingStorage.mjs';
+import {readSubjectBindingRecords, SUBJECT_BINDING_RECORD}                                     from './subjectBinding.mjs';
 import {createEmbodiedEpisodeNode, IDENTITY_NODE_TYPES}                                        from '../../../graph/identitySchema.mjs';
 
 /**
@@ -475,6 +476,21 @@ export function readIdentityPublicationSnapshot(db, {bootText, target, operation
                     : {state: 'not-found', operationId}
             };
             if (!state) return refusal('unavailable', 'membership-unknown', {publicationObservation});
+            let subjectBindings;
+            try {
+                subjectBindings = readSubjectBindingRecords(db)
+                    .filter(record => record.type === SUBJECT_BINDING_RECORD)
+                    .map(({data}) => ({
+                        identityId    : data.identityId,
+                        subject       : stableSubject(data),
+                        formerBaseUrls: [...data.formerBaseUrls]
+                    }));
+            } catch (error) {
+                if (error?.code === 'SUBJECT_BINDING_UNAVAILABLE') {
+                    return refusal('unavailable', 'subject-binding-unavailable');
+                }
+                throw error;
+            }
             const completeSubjects = new Map(subjects);
             for (const entry of founding.seed.entries) {
                 const id = familySubjectStateKey({planeId: target.planeId, subject: entry.subject});
@@ -500,7 +516,7 @@ export function readIdentityPublicationSnapshot(db, {bootText, target, operation
                             admissionId, targetAdmissionId: value.targetAdmissionId, operatorPrincipal: value.operatorPrincipal,
                             revision: value.admission.revision, family: value.family, model: value.model}))}};
             });
-            return freeze({state: 'available', publicationObservation, snapshot: {version: 1, target: {...target}, revision: state.revision,
+            return freeze({state: 'available', publicationObservation, subjectBindings, snapshot: {version: 1, target: {...target}, revision: state.revision,
                 founding     : founding.seed, foundingRevision: founding.revision, foundingProvenance: founding.provenance,
                 baselineSince: state.baseline.admittedAt, counts: {subjects: completeSubjects.size,
                     admittedSubjects: state.subjectCount, memberships: state.memberCount,

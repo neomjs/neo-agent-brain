@@ -55,6 +55,82 @@ export function parseBoundSelfIdKey(body) {
     return keys.size === 1 ? [...keys][0] : null;
 }
 
+/** @summary Checks a closed plain record after canonical serialization has rejected exotic values. */
+const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+/** @summary Checks a canonical non-empty trimmed identifier without control characters. */
+const identityText = value => typeof value === 'string' && value.length > 0 && value.trim() === value &&
+    !/[\u0000-\u001f\u007f]/u.test(value);
+
+/**
+ * @summary Validates a detached family snapshot and builds per-subject temporal projections once.
+ * @param {Object} rawSnapshot Complete snapshot from the qualified owner.
+ * @returns {{snapshot: Object, projections: Map<String, Object>, identityKeys: Map<String, String>}}
+ */
+function buildSnapshotProjections(rawSnapshot) {
+    const snapshot     = JSON.parse(stringifyCanonicalJson(rawSnapshot));
+    const projections  = new Map();
+    const identityKeys = new Map();
+
+    if (snapshot.version !== 1 || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 1 ||
+        timestamp(snapshot.baselineSince) === null || snapshot.foundingRevision !== 1 ||
+        !validateFoundingFamilySeed(snapshot.founding) || !Array.isArray(snapshot.subjects) ||
+        snapshot.counts?.subjects !== snapshot.subjects.length) {
+        throw new Error('Invalid snapshot.');
+    }
+    for (const entry of snapshot.subjects) {
+        if (!isIdentityPublicationSubject(entry.subject) || entry.source?.revision !== snapshot.revision ||
+            entry.source.baselineSince !== snapshot.baselineSince) {
+            throw new Error('Mixed observation.');
+        }
+        const key        = stringifyCanonicalJson(entry.subject);
+        const projection = buildSubjectFamilyProjection({subject: entry.subject, source: entry.source, founding: snapshot.founding});
+        if (projections.has(key) || !projection.valid) throw new Error('Invalid subject history.');
+        projections.set(key, projection);
+    }
+    for (const entry of snapshot.founding.entries) {
+        const key = stringifyCanonicalJson(entry.subject);
+        if (!projections.has(key)) throw new Error('Missing founding subject.');
+        identityKeys.set(entry.identityKey, key);
+    }
+    return {snapshot, projections, identityKeys};
+}
+
+/**
+ * @summary Validates and indexes the protected `SubjectBinding` rows carried beside one snapshot.
+ * @param {Array<Object>} rawBindings Protected `{identityId, subject, formerBaseUrls}` rows.
+ * @returns {Map<String, Object>} Detached bindings keyed by exact `identityId`.
+ */
+function indexSubjectBindings(rawBindings) {
+    const bindings   = JSON.parse(stringifyCanonicalJson(rawBindings));
+    if (!Array.isArray(bindings)) throw new Error('Malformed subject bindings.');
+    const byIdentity = new Map(), seenSubjects = new Set();
+
+    for (const item of bindings) {
+        if (!exact(item, ['identityId', 'subject', 'formerBaseUrls']) || !identityText(item.identityId) ||
+            !exact(item.subject, ['authProvider', 'providerBaseUrl', 'providerUserId']) ||
+            !isIdentityPublicationSubject(item.subject) || !Array.isArray(item.formerBaseUrls)) {
+            throw new Error('Malformed subject binding entry.');
+        }
+        const former = new Set();
+        for (const url of item.formerBaseUrls) {
+            if (typeof url !== 'string' || url === item.subject.providerBaseUrl || former.has(url) ||
+                !isIdentityPublicationSubject({...item.subject, providerBaseUrl: url})) {
+                throw new Error('Malformed formerBaseUrls entry.');
+            }
+            former.add(url);
+        }
+        const subjectKey = stringifyCanonicalJson(item.subject);
+        if (byIdentity.has(item.identityId) || seenSubjects.has(subjectKey)) {
+            throw new Error('Duplicate identity or subject binding.');
+        }
+        byIdentity.set(item.identityId, item);
+        seenSubjects.add(subjectKey);
+    }
+    return byIdentity;
+}
+
 /**
  * @summary Creates one detached decision resolver from the registered client's qualified observation.
  * @param {Object} options
@@ -64,35 +140,21 @@ export function parseBoundSelfIdKey(body) {
  * @returns {Object} Actor/review classifiers, budget grouping and the cross-family verdict.
  */
 export function createAdmittedFamilyResolver({source, providerBaseUrl, observedAt} = {}) {
-    const observationTime = timestamp(observedAt), projections = new Map(), identityKeys = new Map();
+    const observationTime = timestamp(observedAt);
+    let   projections     = new Map(), identityKeys = new Map();
     let   metadata        = {sourceState: 'unavailable', code: source?.code ?? 'family-source-unavailable',
         revision: null, foundingRevision: null, foundingDigest: null};
 
     if (source?.state === 'available') {
         try {
-            const snapshot = JSON.parse(stringifyCanonicalJson(source.snapshot));
             if (observationTime === null || !isIdentityPublicationSubject({authProvider: 'github', providerBaseUrl, providerUserId: '1'})) {
                 throw new Error('Invalid decision context.');
             }
-            if (snapshot.version !== 1 || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 1 ||
-                timestamp(snapshot.baselineSince) === null || snapshot.foundingRevision !== 1 ||
-                !validateFoundingFamilySeed(snapshot.founding) || !Array.isArray(snapshot.subjects) ||
-                snapshot.counts?.subjects !== snapshot.subjects.length) throw new Error('Invalid snapshot.');
-            for (const entry of snapshot.subjects) {
-                if (!isIdentityPublicationSubject(entry.subject) || entry.source?.revision !== snapshot.revision ||
-                    entry.source.baselineSince !== snapshot.baselineSince) throw new Error('Mixed observation.');
-                const key        = stringifyCanonicalJson(entry.subject);
-                const projection = buildSubjectFamilyProjection({subject: entry.subject, source: entry.source, founding: snapshot.founding});
-                if (projections.has(key) || !projection.valid) throw new Error('Invalid subject history.');
-                projections.set(key, projection);
-            }
-            for (const entry of snapshot.founding.entries) {
-                const key = stringifyCanonicalJson(entry.subject);
-                if (!projections.has(key)) throw new Error('Missing founding subject.');
-                identityKeys.set(entry.identityKey, key);
-            }
-            metadata = {sourceState: 'available', code: null, revision: snapshot.revision,
-                foundingRevision: snapshot.foundingRevision, foundingDigest: snapshot.founding.digest};
+            const built = buildSnapshotProjections(source.snapshot);
+            projections  = built.projections;
+            identityKeys = built.identityKeys;
+            metadata = {sourceState: 'available', code: null, revision: built.snapshot.revision,
+                foundingRevision: built.snapshot.foundingRevision, foundingDigest: built.snapshot.founding.digest};
         } catch {
             projections.clear(); identityKeys.clear();
             metadata = {...metadata, code: 'family-snapshot-invalid'};
@@ -197,4 +259,129 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
         return freeze({...result, qualified: true, code: null, crossFamily});
     };
     return Object.freeze({...metadata, classifyActor, classifyReviewer, groupReviews, resolveVerdict});
+}
+
+/**
+ * @summary Creates one detached identity-keyed family resolver from one coherent qualified observation
+ * carrying both the family snapshot and the protected `SubjectBinding` rows read in the same physical
+ * snapshot. Routing, presence, revalidation and content-publication consumers resolve `AgentIdentity`
+ * ids solely through `subjectBindings` (including `formerBaseUrls` continuity); mutable logins,
+ * `founding.entries[].identityKey`, `currentSeatId` and ordinary graph properties confer no binding.
+ * @param {Object} options
+ * @param {Object} options.source Qualified MC observation `{state, snapshot, subjectBindings}` or unavailability.
+ * @param {Date|String|Number} [options.observedAt=Date.now()] Evaluation instant; history is not projected beyond it.
+ * @returns {Object} Single-observation identity classifier and pair comparator.
+ */
+export function createAdmittedIdentityFamilyResolver({source, observedAt = Date.now()} = {}) {
+    const observationTime = timestamp(observedAt);
+    let   projections     = new Map(), bindingsByIdentity = new Map();
+    let   metadata        = {sourceState: 'unavailable', code: source?.code ?? 'family-source-unavailable',
+        revision: null, foundingRevision: null, foundingDigest: null};
+
+    if (source?.state === 'available') {
+        if (observationTime === null) {
+            metadata = {...metadata, code: 'family-time-unavailable'};
+        } else if (!Object.hasOwn(source, 'subjectBindings') || source.subjectBindings === null || source.subjectBindings === undefined) {
+            metadata = {...metadata, code: 'subject-binding-unavailable'};
+        } else {
+            let built;
+            try {
+                built = buildSnapshotProjections(source.snapshot);
+            } catch {
+                metadata = {...metadata, code: 'family-snapshot-invalid'};
+            }
+            if (built) {
+                try {
+                    bindingsByIdentity = indexSubjectBindings(source.subjectBindings);
+                    projections        = built.projections;
+                    metadata           = {sourceState: 'available', code: null, revision: built.snapshot.revision,
+                        foundingRevision: built.snapshot.foundingRevision, foundingDigest: built.snapshot.founding.digest};
+                } catch {
+                    projections.clear(); bindingsByIdentity.clear();
+                    metadata = {...metadata, code: 'family-subject-bindings-invalid'};
+                }
+            }
+        }
+    }
+
+    /** @summary Classifies one `AgentIdentity` id at an instant no later than this observation. */
+    const classifyIdentity = (identityId, at = observationTime) => {
+        const time = timestamp(at);
+        let   resolved = {state: 'unavailable', family: null}, code = metadata.code;
+
+        if (metadata.sourceState === 'available') {
+            if (!identityText(identityId)) {
+                resolved = {state: 'invalid-identity', family: null};
+                code     = 'family-identity-invalid';
+            } else if (time === null || time > observationTime) {
+                resolved = {state: 'unavailable', family: null};
+                code     = 'family-time-unavailable';
+            } else {
+                const binding = bindingsByIdentity.get(identityId);
+                if (!binding) {
+                    resolved = {state: 'subject-unbound', family: null};
+                    code     = 'family-subject-unbound';
+                } else {
+                    const matchedProjections = [];
+                    const seenKeys           = new Set();
+                    const candidates         = [binding.subject, ...binding.formerBaseUrls.map(url => ({...binding.subject, providerBaseUrl: url}))];
+
+                    for (const candidate of candidates) {
+                        const key = stringifyCanonicalJson(candidate);
+                        if (seenKeys.has(key)) continue;
+                        seenKeys.add(key);
+                        const projection = projections.get(key);
+                        if (projection) matchedProjections.push(projection);
+                    }
+
+                    if (matchedProjections.length === 0) {
+                        resolved = {state: 'membership-unknown', family: null};
+                        code     = 'family-membership-unknown';
+                    } else {
+                        const outcomes = matchedProjections.map(projection => familyAt(projection, time));
+                        const nonEmpty = outcomes.filter(outcome => outcome.state !== 'empty-membership' && outcome.state !== 'membership-unknown');
+
+                        if (nonEmpty.length === 0) {
+                            const state = outcomes.some(outcome => outcome.state === 'empty-membership') ? 'empty-membership' : 'membership-unknown';
+                            resolved = {state, family: null};
+                            code     = 'family-' + state;
+                        } else {
+                            const unclassified = nonEmpty.find(outcome => outcome.state !== 'classified');
+                            if (unclassified) {
+                                resolved = {state: unclassified.state, family: null};
+                                code     = 'family-' + unclassified.state;
+                            } else {
+                                const families = [...new Set(nonEmpty.map(outcome => outcome.family))];
+                                if (families.length === 1) {
+                                    resolved = {state: 'classified', family: families[0]};
+                                    code     = null;
+                                } else {
+                                    resolved = {state: 'ambiguous-seats', family: null};
+                                    code     = 'family-ambiguous-seats';
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return freeze({...metadata, identityId: typeof identityId === 'string' ? identityId : null,
+            ...resolved, classified: resolved.state === 'classified', code});
+    };
+
+    /** @summary Classifies two identities from this single coherent observation for cross-family checks. */
+    const classifyPair = (firstIdentityId, secondIdentityId, at = observationTime) => {
+        const first  = classifyIdentity(firstIdentityId, at),
+              second = classifyIdentity(secondIdentityId, at);
+
+        return freeze({
+            ...metadata,
+            first,
+            second,
+            distinct: Boolean(first.classified && second.classified && first.family !== second.family)
+        });
+    };
+
+    return Object.freeze({...metadata, classifyIdentity, classifyPair});
 }

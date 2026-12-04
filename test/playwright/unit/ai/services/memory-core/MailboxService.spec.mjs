@@ -38,6 +38,53 @@ import {
 } from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 // Pure as well: storage constants only.
 import {SQLITE_IN_CLAUSE_BATCH_SIZE} from '../../../../../../ai/graph/storage/constants.mjs';
+import {compileFoundingFamilySeed}    from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {familyMembershipKey}          from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+
+function buildAdmittedFamilySource(entries = []) {
+    const target      = {planeId: 'mailbox-service-fixture', dataRoot: '/fixture/mailbox-service'};
+    const withSubject = entries.map((entry, index) => ({
+        ...entry,
+        subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: String(entry.providerUserId ?? (5000 + index))}
+    }));
+    const founding = compileFoundingFamilySeed({
+        identities: withSubject.map(entry => ({id: entry.id, type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: entry.family}})),
+        subjects  : withSubject.map(entry => ({identityKey: entry.id, subject: entry.subject}))
+    });
+    const revision = 1 + withSubject.length;
+    const subjects = withSubject.map((entry, index) => {
+        const binding   = {subject: {...entry.subject, providerUsername: entry.id.replace(/^@/, '')}, seatId: `seat-${entry.subject.providerUserId}`, incarnation: `inc-${entry.subject.providerUserId}`};
+        const bindingId = familyMembershipKey({planeId: target.planeId, ...binding});
+        return {
+            subject           : entry.subject,
+            membershipRevision: 1,
+            admissionRevision : 1,
+            bindings          : [{bindingId, binding, currentSeatId: binding.seatId}],
+            source            : {
+                baselineSince: 10,
+                revision,
+                memberships : [{bindingId, since: 10, until: null}],
+                declarations: [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
+                corrections : []
+            }
+        };
+    });
+    return {
+        state          : 'available',
+        subjectBindings: withSubject.map(entry => ({identityId: entry.id, subject: entry.subject, formerBaseUrls: []})),
+        snapshot       : {
+            version           : 1,
+            target,
+            revision,
+            baselineSince     : 10,
+            founding,
+            foundingRevision  : 1,
+            foundingProvenance: {sourceRevision: 'reviewed-fixture', installedAt: 1, issuer: 'fixture-fleet', lineageHead: 'identity-family-lineage-head-' + 'a'.repeat(64)},
+            counts            : {subjects: subjects.length, admittedSubjects: subjects.length, memberships: subjects.length, declarations: subjects.length, corrections: 0},
+            subjects
+        }
+    };
+}
 
 test.describe.configure({ mode: 'serial' });
 
@@ -103,6 +150,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
 
     test.beforeEach(async () => {
         // Ensure a clean slate per test
+        MailboxService.familySourceReader = null;
         MailboxService.clearRelatedPullRequestStateCache();
         if (GraphService.db) {
             GraphService.db.nodes.clear();
@@ -120,6 +168,10 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         GraphService.upsertNode({ id: '@alice', type: 'AgentIdentity', name: 'Alice', properties: {accountType: 'agent'} });
         GraphService.upsertNode({ id: '@bob', type: 'AgentIdentity', name: 'Bob', properties: {accountType: 'agent'} });
         GraphService.upsertNode({ id: 'AGENT:*', type: 'BroadcastSentinel', name: 'Broadcast', properties: {} });
+    });
+
+    test.afterEach(() => {
+        MailboxService.familySourceReader = null;
     });
 
     function persistMessageNode(messageId) {
@@ -6162,43 +6214,52 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         });
 
         test('additional Claude identity routes by canonical identity while family alias stays ambiguous', async () => {
-            GraphService.upsertNode({
-                id        : '@neo-opus-4-7',
-                type      : 'AgentIdentity',
-                name      : 'Claude Opus 4.7',
-                properties: {accountType: 'agent', modelFamily: 'claude'}
-            });
-            GraphService.upsertNode({
-                id        : '@neo-opus-grace',
-                type      : 'AgentIdentity',
-                name      : 'Neo Claude Opus',
-                properties: {accountType: 'agent', modelFamily: 'claude'}
-            });
+            MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-opus-4-7',   family: 'claude', providerUserId: '5010'},
+                {id: '@neo-opus-grace', family: 'claude', providerUserId: '5011'}
+            ]);
 
-            await RequestContextService.run({ agentIdentityNodeId: '@neo-opus-grace' }, async () => {
-                await PermissionService.grantPermission({ to: '@neo-opus-4-7', scope: 'CAN_REPLY_TO' });
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: '@neo-opus-4-7' }, async () => {
-                const res = await MailboxService.addMessage({
-                    to     : '@neo-opus-grace',
-                    subject: 'additional Claude direct ping',
-                    body   : 'Canonical same-family Claude address must remain routable.'
+            try {
+                GraphService.upsertNode({
+                    id        : '@neo-opus-4-7',
+                    type      : 'AgentIdentity',
+                    name      : 'Claude Opus 4.7',
+                    properties: {accountType: 'agent', modelFamily: 'claude'}
+                });
+                GraphService.upsertNode({
+                    id        : '@neo-opus-grace',
+                    type      : 'AgentIdentity',
+                    name      : 'Neo Claude Opus',
+                    properties: {accountType: 'agent', modelFamily: 'claude'}
                 });
 
-                expect(res.status).toBe('sent');
-                await expect(MailboxService.addMessage({
-                    to     : 'AGENT:claude/opus',
-                    subject: 'ambiguous Claude ping',
-                    body   : 'Family alias must fail closed once two Claude identities exist.'
-                })).rejects.toThrow(/Ambiguous 'to' alias.*modelFamily='claude'/);
-            });
+                await RequestContextService.run({ agentIdentityNodeId: '@neo-opus-grace' }, async () => {
+                    await PermissionService.grantPermission({ to: '@neo-opus-4-7', scope: 'CAN_REPLY_TO' });
+                });
 
-            const inbox = await RequestContextService.run({ agentIdentityNodeId: '@neo-opus-grace' }, async () => {
-                return await MailboxService.listMessages({ box: 'inbox' });
-            });
+                await RequestContextService.run({ agentIdentityNodeId: '@neo-opus-4-7' }, async () => {
+                    const res = await MailboxService.addMessage({
+                        to     : '@neo-opus-grace',
+                        subject: 'additional Claude direct ping',
+                        body   : 'Canonical same-family Claude address must remain routable.'
+                    });
 
-            expect(inbox.messages.map(message => message.subject)).toContain('additional Claude direct ping');
+                    expect(res.status).toBe('sent');
+                    await expect(MailboxService.addMessage({
+                        to     : 'AGENT:claude/opus',
+                        subject: 'ambiguous Claude ping',
+                        body   : 'Family alias must fail closed once two Claude identities exist.'
+                    })).rejects.toThrow(/Ambiguous 'to' alias.*modelFamily='claude'/);
+                });
+
+                const inbox = await RequestContextService.run({ agentIdentityNodeId: '@neo-opus-grace' }, async () => {
+                    return await MailboxService.listMessages({ box: 'inbox' });
+                });
+
+                expect(inbox.messages.map(message => message.subject)).toContain('additional Claude direct ping');
+            } finally {
+                MailboxService.familySourceReader = null;
+            }
         });
 
         test('`AGENT:@login` prefixed form normalizes to bare `@login` SENT_TO target', async () => {
@@ -6627,124 +6688,152 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
     // ------------------------------------------------------------------
     test.describe('#11417 add_message reject/resolve invalid `to:`', () => {
         test('rejects unrecognized AGENT:<family>/<model> alias with explicit error', async () => {
-            await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-                await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-            });
+            MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@alice', family: 'gpt', providerUserId: '5020'}
+            ]);
 
-            await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-                await expect(MailboxService.addMessage({
-                    to     : 'AGENT:nonsense/blob',
-                    subject: 'Should reject',
-                    body   : 'Pre-#11417 this stored as to: null and orphaned the message.'
-                })).rejects.toThrow(/Unrecognized 'to' format.*AGENT:nonsense\/blob/);
-            });
+            try {
+                await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
+                    await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
+                });
+
+                await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+                    await expect(MailboxService.addMessage({
+                        to     : 'AGENT:nonsense/blob',
+                        subject: 'Should reject',
+                        body   : 'Pre-#11417 this stored as to: null and orphaned the message.'
+                    })).rejects.toThrow(/Unrecognized 'to' format.*AGENT:nonsense\/blob/);
+                });
+            } finally {
+                MailboxService.familySourceReader = null;
+            }
         });
 
         test('resolves AGENT:<family>/<model> alias when exactly one AgentIdentity matches', async () => {
-            // Seed an AgentIdentity with a unique modelFamily so the alias-resolve path can hit.
-            GraphService.upsertNode({
-                id        : '@neo-test-agent',
-                type      : 'AgentIdentity',
-                name      : 'Test Agent',
-                properties: { modelFamily: 'testfamily', accountType: 'agent' }
-            });
+            MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-test-agent', family: 'testfamily', providerUserId: '5021'}
+            ]);
 
-            await RequestContextService.run({ agentIdentityNodeId: '@neo-test-agent' }, async () => {
-                await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-            });
-
-            const res = await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-                return MailboxService.addMessage({
-                    to     : 'AGENT:testfamily/anymodel',
-                    subject: 'Alias-resolve path',
-                    body   : 'AGENT:<family>/<model> should resolve when unambiguous.'
+            try {
+                // Seed an AgentIdentity with a unique modelFamily so the alias-resolve path can hit.
+                GraphService.upsertNode({
+                    id        : '@neo-test-agent',
+                    type      : 'AgentIdentity',
+                    name      : 'Test Agent',
+                    properties: { modelFamily: 'testfamily', accountType: 'agent' }
                 });
-            });
 
-            expect(res.status).toBe('sent');
-
-            // Verify the SENT_TO edge points at the resolved canonical identity, not null.
-            let sentTo;
-            for (const edge of GraphService.db.edges.items) {
-                if (edge.source === res.messageId && edge.type === 'SENT_TO') {
-                    sentTo = edge.target;
-                }
-            }
-            expect(sentTo).toBe('@neo-test-agent');
-
-            // Verify the MESSAGE node's to: property also carries the resolved canonical form,
-            // not the alias and not null.
-            const messageNode = GraphService.db.nodes.get(res.messageId);
-            expect(messageNode.properties.to).toBe('@neo-test-agent');
-        });
-
-        test('rejects ambiguous AGENT:<family>/<model> alias when multiple AgentIdentities match', async () => {
-            // Seed two AgentIdentities with the same modelFamily so the alias-resolve path
-            // finds multiple candidates and rejects rather than picking arbitrarily.
-            GraphService.upsertNode({
-                id        : '@neo-test-a',
-                type      : 'AgentIdentity',
-                name      : 'Test A',
-                properties: { modelFamily: 'multifam', accountType: 'agent' }
-            });
-            GraphService.upsertNode({
-                id        : '@neo-test-b',
-                type      : 'AgentIdentity',
-                name      : 'Test B',
-                properties: { modelFamily: 'multifam', accountType: 'agent' }
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-                await expect(MailboxService.addMessage({
-                    to     : 'AGENT:multifam/anymodel',
-                    subject: 'Ambiguous',
-                    body   : 'Multiple AgentIdentities match modelFamily=multifam'
-                })).rejects.toThrow(/Ambiguous 'to' alias.*multifam/);
-            });
-        });
-
-        test('#14750 rostered residents resolve era-chain-first: a spoofed flat node property neither matches nor masks', async () => {
-            // A rostered resident's graph node carries a WRONG flat modelFamily. The family fact
-            // must read through the identity trail (era chain → currentEra.family), so:
-            // (a) the alias for the TRUE family still finds the node;
-            // (b) the alias for the SPOOFED family does NOT match it (the flat property is
-            //     no longer the read for rostered residents).
-            GraphService.upsertNode({
-                id        : '@neo-gemini-julia',
-                type      : 'AgentIdentity',
-                name      : 'Gemini Pro',
-                properties: { modelFamily: 'spoofed-family', accountType: 'agent' }
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: '@neo-gemini-julia' }, async () => {
-                await PermissionService.grantPermission({to: '@alice', scope: 'CAN_REPLY_TO'});
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-                const res = await MailboxService.addMessage({
-                    to     : 'AGENT:gemini/pro',
-                    subject: 'era-chain resolution',
-                    body   : 'The identity trail, not the node property, owns the family fact.'
+                await RequestContextService.run({ agentIdentityNodeId: '@neo-test-agent' }, async () => {
+                    await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
                 });
+
+                const res = await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+                    return MailboxService.addMessage({
+                        to     : 'AGENT:testfamily/anymodel',
+                        subject: 'Alias-resolve path',
+                        body   : 'AGENT:<family>/<model> should resolve when unambiguous.'
+                    });
+                });
+
                 expect(res.status).toBe('sent');
 
+                // Verify the SENT_TO edge points at the resolved canonical identity, not null.
                 let sentTo;
                 for (const edge of GraphService.db.edges.items) {
                     if (edge.source === res.messageId && edge.type === 'SENT_TO') {
                         sentTo = edge.target;
                     }
                 }
-                expect(sentTo).toBe('@neo-gemini-julia');
+                expect(sentTo).toBe('@neo-test-agent');
 
-                await expect(MailboxService.addMessage({
-                    to     : 'AGENT:spoofed-family/pro',
-                    subject: 'spoof must not resolve',
-                    body   : 'A flat property divergence cannot re-route a rostered resident.'
-                })).rejects.toThrow(/Unrecognized 'to' format/);
-            });
+                // Verify the MESSAGE node's to: property also carries the resolved canonical form,
+                // not the alias and not null.
+                const messageNode = GraphService.db.nodes.get(res.messageId);
+                expect(messageNode.properties.to).toBe('@neo-test-agent');
+            } finally {
+                MailboxService.familySourceReader = null;
+            }
         });
 
-        test('#14750 runtime-provisioned identities (unrostered) keep resolving via the flat node property — the second retirement witness', async () => {
+        test('rejects ambiguous AGENT:<family>/<model> alias when multiple AgentIdentities match', async () => {
+            MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-test-a', family: 'multifam', providerUserId: '5022'},
+                {id: '@neo-test-b', family: 'multifam', providerUserId: '5023'}
+            ]);
+
+            try {
+                // Seed two AgentIdentities with the same modelFamily so the alias-resolve path
+                // finds multiple candidates and rejects rather than picking arbitrarily.
+                GraphService.upsertNode({
+                    id        : '@neo-test-a',
+                    type      : 'AgentIdentity',
+                    name      : 'Test A',
+                    properties: { modelFamily: 'multifam', accountType: 'agent' }
+                });
+                GraphService.upsertNode({
+                    id        : '@neo-test-b',
+                    type      : 'AgentIdentity',
+                    name      : 'Test B',
+                    properties: { modelFamily: 'multifam', accountType: 'agent' }
+                });
+
+                await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+                    await expect(MailboxService.addMessage({
+                        to     : 'AGENT:multifam/anymodel',
+                        subject: 'Ambiguous',
+                        body   : 'Multiple AgentIdentities match modelFamily=multifam'
+                    })).rejects.toThrow(/Ambiguous 'to' alias.*multifam/);
+                });
+            } finally {
+                MailboxService.familySourceReader = null;
+            }
+        });
+
+        test('#14750 rostered residents resolve via admitted family source: a spoofed flat node property neither matches nor masks', async () => {
+            MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-gemini-julia', family: 'gemini', providerUserId: '5024'}
+            ]);
+
+            try {
+                GraphService.upsertNode({
+                    id        : '@neo-gemini-julia',
+                    type      : 'AgentIdentity',
+                    name      : 'Gemini Pro',
+                    properties: { modelFamily: 'spoofed-family', accountType: 'agent' }
+                });
+
+                await RequestContextService.run({ agentIdentityNodeId: '@neo-gemini-julia' }, async () => {
+                    await PermissionService.grantPermission({to: '@alice', scope: 'CAN_REPLY_TO'});
+                });
+
+                await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+                    const res = await MailboxService.addMessage({
+                        to     : 'AGENT:gemini/pro',
+                        subject: 'admitted-family resolution',
+                        body   : 'The admitted family snapshot + SubjectBinding, not the node property, owns the family fact.'
+                    });
+                    expect(res.status).toBe('sent');
+
+                    let sentTo;
+                    for (const edge of GraphService.db.edges.items) {
+                        if (edge.source === res.messageId && edge.type === 'SENT_TO') {
+                            sentTo = edge.target;
+                        }
+                    }
+                    expect(sentTo).toBe('@neo-gemini-julia');
+
+                    await expect(MailboxService.addMessage({
+                        to     : 'AGENT:spoofed-family/pro',
+                        subject: 'spoof must not resolve',
+                        body   : 'A flat property divergence cannot re-route a bound identity.'
+                    })).rejects.toThrow(/Unrecognized 'to' format/);
+                });
+            } finally {
+                MailboxService.familySourceReader = null;
+            }
+        });
+
+        test('#14750 / #1513 unbound runtime identities never resolve via flat modelFamily, and unavailable source fails closed', async () => {
             GraphService.upsertNode({
                 id        : '@runtime-provisioned-x',
                 type      : 'AgentIdentity',
@@ -6756,14 +6845,33 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                 await PermissionService.grantPermission({to: '@alice', scope: 'CAN_REPLY_TO'});
             });
 
-            await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-                const res = await MailboxService.addMessage({
-                    to     : 'AGENT:provisioned-fam/any',
-                    subject: 'fallback resolution',
-                    body   : 'Graph-only identities read their own node property until era chains exist for them.'
+            try {
+                // Available observation that does NOT bind @runtime-provisioned-x must not fall back to flat modelFamily
+                MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                    {id: '@alice', family: 'gpt', providerUserId: '5025'}
+                ]);
+
+                await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+                    await expect(MailboxService.addMessage({
+                        to     : 'AGENT:provisioned-fam/any',
+                        subject: 'unbound flat property refused',
+                        body   : 'Unbound graph-only identities must not resolve via flat modelFamily.'
+                    })).rejects.toThrow(/Unrecognized 'to' format/);
                 });
-                expect(res.status).toBe('sent');
-            });
+
+                // Unavailable family source must fail closed by code rather than falling back to flat node properties
+                MailboxService.familySourceReader = () => ({state: 'unavailable', code: 'publication-restore-fenced'});
+
+                await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+                    await expect(MailboxService.addMessage({
+                        to     : 'AGENT:provisioned-fam/any',
+                        subject: 'unavailable source fails closed',
+                        body   : 'Unavailable source must fail closed with its named code.'
+                    })).rejects.toMatchObject({code: 'publication-restore-fenced'});
+                });
+            } finally {
+                MailboxService.familySourceReader = null;
+            }
         });
     });
 
@@ -7127,6 +7235,10 @@ test.describe('Neo.ai.services.memory-core.MailboxService — open policy mode (
         GraphService.upsertNode({ id: '@bob', type: 'AgentIdentity', name: 'Bob', properties: {accountType: 'agent'} });
         GraphService.upsertNode({ id: '@charlie', type: 'AgentIdentity', name: 'Charlie', properties: {accountType: 'agent'} });
         GraphService.upsertNode({ id: 'AGENT:*', type: 'BroadcastSentinel', name: 'Broadcast', properties: {} });
+    });
+
+    test.afterEach(() => {
+        MailboxService.familySourceReader = null;
     });
 
     test('first-contact DM succeeds without grant or prior history', async () => {
@@ -9275,6 +9387,12 @@ test.describe('Neo.ai.services.memory-core.MailboxService — TTL Sweeper (#1033
         }
 
         test.beforeEach(() => {
+            MailboxService.familySourceReader = () => buildAdmittedFamilySource([
+                {id: '@neo-gemini-maryam', family: 'gemini', providerUserId: '6001'},
+                {id: '@neo-gemini-pro',    family: 'gemini', providerUserId: '6002'},
+                {id: '@neo-opus-ada',      family: 'claude', providerUserId: '6003'}
+            ]);
+
             GraphService.upsertNode({
                 id        : '@tobiu',
                 type      : 'AgentIdentity',
@@ -9299,6 +9417,10 @@ test.describe('Neo.ai.services.memory-core.MailboxService — TTL Sweeper (#1033
                 name      : 'Ada',
                 properties: {accountType: 'agent', modelFamily: 'claude'}
             });
+        });
+
+        test.afterEach(() => {
+            MailboxService.familySourceReader = null;
         });
 
         test('AC-1: a requestPublish Task with every field validates and returns messageId and revisionDigest, while missing/unknown fields, unknown channel/format, or non-operator recipients are refused with named reasons', async () => {

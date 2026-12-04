@@ -200,6 +200,26 @@ paths:
                     type: string
                   publicationObservation:
                     $ref: '#/components/schemas/IdentityPublicationObservation'
+                  subjectBindings:
+                    type: array
+                    description: Protected provider-subject to AgentIdentity bindings read in the same physical snapshot as the family history.
+                    items:
+                      type: object
+                      required: [identityId, subject, formerBaseUrls]
+                      additionalProperties: false
+                      properties:
+                        identityId: {type: string}
+                        subject:
+                          type: object
+                          required: [authProvider, providerBaseUrl, providerUserId]
+                          additionalProperties: false
+                          properties:
+                            authProvider: {type: string}
+                            providerBaseUrl: {type: string}
+                            providerUserId: {type: string}
+                        formerBaseUrls:
+                          type: array
+                          items: {type: string}
                   snapshot:
                     type: object
                     required: [version, target, revision, founding, foundingRevision, foundingProvenance, baselineSince, counts, subjects]

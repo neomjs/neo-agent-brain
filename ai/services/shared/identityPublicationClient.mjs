@@ -4,7 +4,8 @@ import {normalizeAgentIdentity, normalizeExpectedPlaneTarget, normalizeSecureMcp
 import {isSetupRunId}                                                                               from '../fleet/setupRunRecord.mjs';
 import {stringifyCanonicalJson}                                                                     from './canonicalJson.mjs';
 import {familyAdmissionKey, familyLineageHead, familyMembershipKey, familySubjectStateKey}          from './identityPublicationKeys.mjs';
-import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationBinding, isIdentityPublicationIdentifier} from './identityPublicationOperation.mjs';
+import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationBinding, isIdentityPublicationIdentifier,
+    isIdentityPublicationSubject} from './identityPublicationOperation.mjs';
 import {buildFamilyProjection}                                                                      from '../../graph/identityFamilyProjection.mjs';
 import {validateFoundingFamilySeed}                                                                 from '../../graph/identityFoundingSeed.mjs';
 
@@ -37,7 +38,46 @@ const SOURCE_REFUSALS = new Set(['publication-graph-unavailable', 'publication-t
     'publication-history-unavailable', 'publication-lineage-unbound', 'membership-unknown',
     'lineage-reservation-conflict', 'lineage-rotation-required', 'lineage-key-conflict', 'lineage-missing',
     'publication-boot-unavailable', 'founding-source-conflict', 'founding-source-unavailable',
-    'founding-history-unreconciled', 'founding-input-invalid']);
+    'founding-history-unreconciled', 'founding-input-invalid', 'subject-binding-unavailable']);
+
+/**
+ * @summary Validates the protected provider-subject to `AgentIdentity` bindings read beside a family snapshot.
+ * Enforces unique identities, unique current subjects and valid distinct `formerBaseUrls` without coercion.
+ * @param {*} value Remote `subjectBindings` array.
+ * @returns {Object} Detached frozen `subjectBindings` or an explicit invalid result.
+ */
+export function validateIdentitySubjectBindings(value) {
+    try {
+        const canonical = stringifyCanonicalJson(value);
+        if (!Array.isArray(value)) throw new Error('Malformed subject bindings.');
+        const identities = new Set(), subjects = new Set();
+        for (const item of value) {
+            if (!exact(item, ['identityId', 'subject', 'formerBaseUrls']) ||
+                typeof item.identityId !== 'string' || !item.identityId || item.identityId.trim() !== item.identityId ||
+                /[\u0000-\u001f\u007f]/u.test(item.identityId) || !exact(item.subject, ['authProvider', 'providerBaseUrl', 'providerUserId']) ||
+                !isIdentityPublicationSubject(item.subject) || !Array.isArray(item.formerBaseUrls)) {
+                throw new Error('Malformed subject binding entry.');
+            }
+            const former = new Set();
+            for (const url of item.formerBaseUrls) {
+                if (typeof url !== 'string' || url === item.subject.providerBaseUrl || former.has(url) ||
+                    !isIdentityPublicationSubject({...item.subject, providerBaseUrl: url})) {
+                    throw new Error('Malformed formerBaseUrls entry.');
+                }
+                former.add(url);
+            }
+            const subjectKey = stringifyCanonicalJson(item.subject);
+            if (identities.has(item.identityId) || subjects.has(subjectKey)) {
+                throw new Error('Duplicate identity or subject binding.');
+            }
+            identities.add(item.identityId);
+            subjects.add(subjectKey);
+        }
+        return {valid: true, subjectBindings: freeze(JSON.parse(canonical))};
+    } catch {
+        return {valid: false, code: 'family-subject-bindings-invalid'};
+    }
+}
 
 /**
  * @summary Validates one complete founding-and-admitted observation against an independently held target.
@@ -306,6 +346,33 @@ class IdentityPublicationClient extends Base {
                 ? result.code : 'family-source-unavailable');
             const checked = validateIdentityPublicationSnapshot(result.snapshot, this.expectedTarget);
             return checked.valid ? Object.freeze({state: 'available', snapshot: checked.snapshot}) : unavailable(checked.code);
+        } catch (error) {
+            return unavailable(this.closed || this.isDestroying || this.isDestroyed ? 'family-source-closed' :
+                ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(code =>
+                    error?.code === code || error?.planeBlockerCode === code) ?? 'family-source-unavailable');
+        }
+    }
+
+    /**
+     * @summary Reads one complete committed family snapshot together with the protected `SubjectBinding`
+     * rows read in the same physical MC transaction. Fails closed when `subjectBindings` are absent or malformed.
+     * @returns {Promise<Object>} Available `{state, snapshot, subjectBindings}` or bounded unavailability.
+     */
+    async readRoutingSnapshot() {
+        const state = await this.connect();
+        if (state.state !== 'bound') return state;
+        try {
+            const result = await this.planeClient.callTool('get_identity_publication_snapshot', {});
+            if (this.closed || this.isDestroying || this.isDestroyed) return unavailable('family-source-closed');
+            if (result?.state !== 'available') return unavailable(result?.state === 'unavailable' && SOURCE_REFUSALS.has(result.code)
+                ? result.code : 'family-source-unavailable');
+            const checked = validateIdentityPublicationSnapshot(result.snapshot, this.expectedTarget);
+            if (!checked.valid) return unavailable(checked.code);
+            if (!Object.hasOwn(result, 'subjectBindings')) return unavailable('subject-binding-unavailable');
+            const bindings = validateIdentitySubjectBindings(result.subjectBindings);
+            return bindings.valid
+                ? Object.freeze({state: 'available', snapshot: checked.snapshot, subjectBindings: bindings.subjectBindings})
+                : unavailable(bindings.code);
         } catch (error) {
             return unavailable(this.closed || this.isDestroying || this.isDestroyed ? 'family-source-closed' :
                 ['viewer-binding-unavailable', 'plane-binding-unavailable'].find(code =>

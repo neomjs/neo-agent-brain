@@ -664,13 +664,27 @@ async function boot() {
             // is this process's own inbox, never an implicit broad read on the plane.
             observeMessages    : args => planeClient.listMessages({...args, observer: args.observer ?? {scope: 'own'}}),
             setOperatorPresence: args => planeClient.callTool('set_operator_presence', args)
+        });
+
+        // Plane mode holds no independently declared remote target (`{planeId, dataRoot}`) on `fleet.*`,
+        // so outbound publication family checks stay explicitly unavailable rather than borrowing the
+        // host graph or trusting an untargeted snapshot.
+        FleetControlBridge.publishFamilySource = () => ({
+            state: 'unavailable',
+            code : 'family-source-configuration-unavailable'
         })
     } else {
         Promise.all([
             import('../memory-core/MailboxService.mjs'),
             import('../memory-core/GraphService.mjs'),
-            import('../memory-core/OperatorPresenceService.mjs')
-        ]).then(([{default: MailboxService}, {default: GraphService}, {default: OperatorPresenceService}]) => {
+            import('../memory-core/OperatorPresenceService.mjs'),
+            import('../memory-core/IdentityPublicationService.mjs')
+        ]).then(([
+            {default: MailboxService},
+            {default: GraphService},
+            {default: OperatorPresenceService},
+            {default: IdentityPublicationService}
+        ]) => {
             wireFleetActivityReadSource({
                 contentRoot          : AiConfig.fleet.contentRoot,
                 listMessages         : MailboxService.listMessages.bind(MailboxService),
@@ -697,7 +711,11 @@ async function boot() {
                 editPublishRequest    : MailboxService.editPublishRequest.bind(MailboxService),
                 observeMessages       : args => MailboxService.listMessages({...args, observer: args.observer ?? {scope: 'own'}}),
                 setOperatorPresence   : OperatorPresenceService.setOperatorPresence.bind(OperatorPresenceService)
-            })
+            });
+
+            // Production injection for Fleet content publishExecutor cross-family checks: one
+            // coherent physical snapshot + SubjectBinding observation per evaluation.
+            FleetControlBridge.publishFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot()
         }).catch(error => console.warn('[fleet] activity source not wired:', error?.message ?? error))
     }
 

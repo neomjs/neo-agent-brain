@@ -226,6 +226,13 @@ detached, deeply frozen `snapshot` with these separate coordinates:
 | `counts` | `subjects` counts the founding/admitted union; `admittedSubjects` counts the persisted admitted subjects. `memberships`, `declarations` and `corrections` count retained history. |
 | `subjects` | Stable provider tuples, per-subject counters, binding incarnations and complete temporal `source` arrays. Founding-only subjects have zero counters and empty binding/history arrays. |
 
+Beside `snapshot` and `publicationObservation`, `readIdentityPublicationSnapshot` projects the
+protected `SubjectBinding` rows (`subjectBindings`: `{identityId, subject, formerBaseUrls}`) inside
+the same physical SQLite transaction. Routing and publication consumers join graph `AgentIdentity`
+ids solely through that protected relation (never through mutable logins, `founding.entries[].identityKey`,
+`currentSeatId`, `identityRoots.mjs` or flat `modelFamily`/`family` properties); a corrupt `SubjectBinding`
+row fails closed as `subject-binding-unavailable`.
+
 Consumers compose each subject's `source` with the same response's `founding` through
 `buildSubjectFamilyProjection`. The reader validates every protected row before returning any subject;
 this node-based protocol refuses unexpected protected edges. Missing or malformed history, mismatched
@@ -381,6 +388,28 @@ installed provisioning nor the complete live Fleet census.
 | Does a positive nested boolean override unavailable evidence? | Focus printed ready despite an unavailable enclosing verdict. Explicit unavailability now dominates. | [Focus rendering controls](../../test/playwright/unit/ai/services/graph/focusV1Section.spec.mjs) |
 | Can separate authenticated calls form one decision? Change endpoints and credentials during a retry. | The old retry/read/mutation sequence switched acquisitions. Capture one endpoint pair and credential. | [Operation transport controls](../../test/playwright/unit/ai/services/github-workflow/GraphqlService.spec.mjs) |
 | Does a missing row mean an empty source? Omit commit messages or supply null/unknown-state review rows. | The old readers could discard them and authorize from the smaller population. Reject incomplete disclosure/history; preserve a truly complete zero-approval population as a known negative. | [Decision controls](../../test/playwright/unit/ai/services/github-workflow/PullRequestFamilyDecisions.spec.mjs) and temporal resolver controls above |
+
+## Routing and publication consumers
+
+All five routing, presence, revalidation and content-publication consumers resolve current model
+families through [`createAdmittedIdentityFamilyResolver`](../../ai/services/graph/admittedFamilyResolution.mjs)
+from one coherent qualified observation (`{state: 'available', snapshot, subjectBindings}`):
+
+| Consumer | Resolution surface | Unavailability & refusal contract |
+| --- | --- | --- |
+| [MailboxService](../../ai/services/memory-core/MailboxService.mjs) family aliases (`AGENT:<family>/<model>`) | Reads one coherent MC observation (`IdentityPublicationService.getIdentityPublicationSnapshot()`) against durable `AgentIdentity` rows (`accountType === 'agent'`). | Fails closed with the named source code when unavailable; preserves exact family vocabulary and zero/multiple-match refusals. |
+| [MailboxService](../../ai/services/memory-core/MailboxService.mjs) `requestPublish` & `attestPublishRevision` | Classifies author and reviewer together (`classifyPair`) from one coherent observation on both initial admission and revision attestation. | Refuses `refused: attestation` on unavailable/unbound/unconfirmed/ambiguous/empty history and `refused: same-family` when both resolve to the same admitted family. |
+| [WakeSubscriptionService](../../ai/services/memory-core/WakeSubscriptionService.mjs) `who_is_online` | Classifies member `AgentIdentity` rows from one coherent MC observation per call. | Family-filtered calls (`{family}`) throw the named unavailability code instead of returning an empty population; unfiltered calls project `family: null` for unclassified or unavailable rows without falling back to flat fields or `identityRoots.mjs`. |
+| [FleetControlBridge](../../ai/services/fleet/FleetControlBridge.mjs) / [publishExecutor](../../ai/services/fleet/publishExecutor.mjs) (`devFleetServer.mjs`) | Injects `createAdmittedPublishFamilyResolver` (`resolvePair`) into `createPublishExecutor`; host mode binds `IdentityPublicationService.getIdentityPublicationSnapshot()`, while untargeted plane mode stays explicitly unavailable (`family-source-configuration-unavailable`). | Refuses `refused: attestation` on unavailable/unclassified/same-family comparisons without altering publish permission rules. |
+| [revalidationSweep.mjs](../../ai/scripts/lifecycle/revalidationSweep.mjs) | Acquires one qualified remote MC snapshot + live member participation via `IdentityPublicationClient` (`AiConfig.seat.{planeBase,planeBearer,planeTarget}` + authenticated viewer) and resolves active same-family targets. | Fails closed with the named unavailability code (`family-source-configuration-unavailable`, `subject-binding-unavailable`, `member-population-unavailable`, etc.); never falls back to static `identityRoots.mjs`. |
+
+### Routing and publication remedies
+
+- **`subject-binding-unavailable`:** Inspect and repair the protected `SubjectBinding` relation (`ai/scripts/maintenance/subjectBindings.mjs`) or upgrade the target plane so `get_identity_publication_snapshot` serves validated `subjectBindings` beside `snapshot`.
+- **`family-subject-unbound` / `family-membership-unknown`:** Bind the `AgentIdentity` to its verified provider subject through the protected binding path (`subjectBindings.mjs`) and admit its baseline/declaration through the protected family publisher; a reused login never inherits a prior subject's family.
+- **`family-unconfirmed-seat` / `family-ambiguous-seats` / `family-empty-membership`:** Confirm the active seat's family, reconcile conflicting simultaneous seats (including across `formerBaseUrls` moves), or bind an active seat; unclassified identities never match aliases, filters, or cross-family attestations.
+- **`family-source-uninitialized` / `family-source-configuration-unavailable`:** Provision MC identity publication (`NEO_IDENTITY_PUBLICATION_BOOT` + `NEO_IDENTITY_PUBLICATION_FOUNDING`) and supply explicit remote plane coordinates (`NEO_SEAT_PLANE_BASE`, `NEO_MCP_REMOTE_TOKEN`, `NEO_SEAT_PLANE_TARGET`) with an authenticated viewer.
+- **`member-population-unavailable`:** Restore healthy `who_is_online` member reads on the bound plane before running `revalidationSweep.mjs`.
 
 ## Test Pollution Hazard
 

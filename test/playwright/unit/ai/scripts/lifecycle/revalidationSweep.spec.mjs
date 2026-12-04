@@ -25,7 +25,123 @@ import {
     resolveIdentityForFamily,
     revalidationSweep
 } from '../../../../../../ai/scripts/lifecycle/revalidationSweep.mjs';
-import {IDENTITIES} from '../../../../../../ai/graph/identityRoots.mjs';
+import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {familyMembershipKey}       from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+
+const TARGET = {planeId: 'revalidation-sweep-fixture', dataRoot: '/fixture/revalidation-sweep'};
+
+/**
+ * @summary Builds a coherent admitted-family observation (`{source, members}`) matching the
+ * live member population without importing or falling back to `identityRoots.mjs`.
+ */
+function buildQualifiedObservation(entries = []) {
+    const
+        withSubject = entries.map((entry, index) => ({
+            ...entry,
+            subject: {
+                authProvider   : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                providerUserId : String(entry.providerUserId ?? (1000 + index))
+            }
+        })),
+        founding = compileFoundingFamilySeed({
+            identities: withSubject.map(entry => ({
+                id        : entry.id,
+                type      : 'AgentIdentity',
+                properties: {accountType: 'agent', modelFamily: entry.family}
+            })),
+            subjects: withSubject.map(entry => ({
+                identityKey: entry.id,
+                subject    : entry.subject
+            }))
+        }),
+        revision = 1 + withSubject.length,
+        subjects = withSubject.map((entry, index) => {
+            const binding = {
+                subject    : {...entry.subject, providerUsername: entry.id.replace(/^@/, '')},
+                seatId     : `seat-${entry.subject.providerUserId}`,
+                incarnation: `inc-${entry.subject.providerUserId}`
+            };
+            const bindingId = familyMembershipKey({planeId: TARGET.planeId, ...binding});
+            return {
+                subject           : entry.subject,
+                membershipRevision: 1,
+                admissionRevision : 1,
+                bindings          : [{bindingId, binding, currentSeatId: binding.seatId}],
+                source            : {
+                    baselineSince: 10,
+                    revision,
+                    memberships : [{bindingId, since: 10, until: null}],
+                    declarations: [{
+                        admissionId      : `admission-${entry.subject.providerUserId}`,
+                        bindingId,
+                        operatorPrincipal: 'operator',
+                        since            : 10,
+                        revision         : 2 + index,
+                        family           : entry.family,
+                        model            : null
+                    }],
+                    corrections: []
+                }
+            };
+        }),
+        subjectBindings = withSubject.map(entry => ({
+            identityId    : entry.id,
+            subject       : entry.subject,
+            formerBaseUrls: []
+        })),
+        members = withSubject.map(entry => ({
+            id        : entry.id,
+            type      : 'AgentIdentity',
+            properties: {
+                accountType        : 'agent',
+                participationStatus: entry.participationStatus ?? 'active',
+                since              : entry.since ?? null
+            }
+        }));
+
+    return {
+        source: {
+            state: 'available',
+            subjectBindings,
+            snapshot: {
+                version           : 1,
+                target            : TARGET,
+                revision,
+                baselineSince     : 10,
+                founding,
+                foundingRevision  : 1,
+                foundingProvenance: {
+                    sourceRevision: 'reviewed-fixture',
+                    installedAt   : 1,
+                    issuer        : 'fixture-fleet',
+                    lineageHead   : 'identity-family-lineage-head-' + 'a'.repeat(64)
+                },
+                counts: {
+                    subjects        : subjects.length,
+                    admittedSubjects: subjects.length,
+                    memberships     : subjects.length,
+                    declarations    : subjects.length,
+                    corrections     : 0
+                },
+                subjects
+            }
+        },
+        members
+    };
+}
+
+function buildStandardRosterContext({geminiSince = '2026-05-18T00:00:00.000Z'} = {}) {
+    return buildQualifiedObservation([
+        {id: '@neo-gemini-julia',    family: 'gemini', providerUserId: '2001', since: geminiSince},
+        {id: '@neo-gemini-maryam',   family: 'gemini', providerUserId: '2002', since: geminiSince},
+        {id: '@neo-opus-ada',        family: 'claude', providerUserId: '3001'},
+        {id: '@neo-opus-grace',      family: 'claude', providerUserId: '3002'},
+        {id: '@neo-opus-vega',       family: 'claude', providerUserId: '3003'},
+        {id: '@neo-fable-mnemosyne', family: 'claude', providerUserId: '3004'},
+        {id: '@neo-fable-clio',      family: 'claude', providerUserId: '3005'}
+    ]);
+}
 
 test.describe('Neo.ai.scripts.revalidationSweep', () => {
     test.describe('parseArgs (commander-backed)', () => {
@@ -124,54 +240,77 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
 
     test.describe('resolveIdentityForFamily', () => {
         test('resolves gemini family to @neo-gemini-julia and fans out to both active Gemini identities', () => {
-            const identity = resolveIdentityForFamily('gemini');
+            const context  = buildStandardRosterContext();
+            const identity = resolveIdentityForFamily('gemini', context);
             expect(identity.id).toBe('@neo-gemini-julia');
             expect(identity.properties.modelFamily).toBe('gemini');
-            expect(resolveIdentitiesForFamily('gemini').map(entry => entry.id)).toEqual([
+            expect(resolveIdentitiesForFamily('gemini', context).map(entry => entry.id)).toEqual([
                 '@neo-gemini-julia',
                 '@neo-gemini-maryam'
             ]);
         });
 
         test('resolves claude family to @neo-opus-ada', () => {
-            const identity = resolveIdentityForFamily('claude');
+            const context  = buildStandardRosterContext();
+            const identity = resolveIdentityForFamily('claude', context);
             expect(identity.id).toBe('@neo-opus-ada');
         });
 
         test('fans out to all active Claude identities without double-counting the family', () => {
-            const claudeIdentities = IDENTITIES.filter(identity =>
-                identity.type === 'AgentIdentity' &&
-                identity.properties?.modelFamily === 'claude'
-            );
+            const context          = buildStandardRosterContext();
+            const claudeIdentities = resolveIdentitiesForFamily('claude', context);
 
-            expect(claudeIdentities.map(identity => identity.id)).toEqual(expect.arrayContaining([
-                '@neo-opus-ada',
-                '@neo-opus-grace',
-                '@neo-opus-vega'
-            ]));
-            expect(resolveIdentityForFamily('claude').id).toBe('@neo-opus-ada');
-            // resolveIdentitiesForFamily returns ACTIVE identities only, in identityRoots order. The
-            // two fable-family identities (Mnemosyne, Clio) were reactivated 2026-07-02 when Claude
-            // Fable 5 access was restored, so the active claude fan-out is ada/grace/vega/fable/fable-clio.
-            expect(resolveIdentitiesForFamily('claude').map(identity => identity.id)).toEqual([
+            expect(claudeIdentities.map(identity => identity.id)).toEqual([
                 '@neo-opus-ada',
                 '@neo-opus-grace',
                 '@neo-opus-vega',
                 '@neo-fable-mnemosyne',
                 '@neo-fable-clio'
             ]);
-            expect(claudeIdentities.find(identity => identity.id === '@neo-opus-grace')?.properties.participationStatus)
-                .toBe('active');
-            expect(claudeIdentities.find(identity => identity.id === '@neo-opus-vega')?.properties.participationStatus)
-                .toBe('active');
-            expect(claudeIdentities.find(identity => identity.id === '@neo-fable-mnemosyne')?.properties.participationStatus)
-                .toBe('active');
-            expect(claudeIdentities.find(identity => identity.id === '@neo-fable-clio')?.properties.participationStatus)
-                .toBe('active');
+            expect(resolveIdentityForFamily('claude', context).id).toBe('@neo-opus-ada');
+            expect(claudeIdentities.every(identity => identity.properties.participationStatus === 'active')).toBe(true);
+            expect(claudeIdentities.every(identity => identity.properties.modelFamily === 'claude')).toBe(true);
         });
 
         test('throws on unknown family', () => {
-            expect(() => resolveIdentityForFamily('unknown-family')).toThrow(/No AgentIdentity/);
+            const context = buildStandardRosterContext();
+            expect(() => resolveIdentityForFamily('unknown-family', context)).toThrow(/No AgentIdentity/);
+        });
+
+        test('fails closed on missing or unavailable source and missing members instead of falling back to identityRoots', () => {
+            const context = buildStandardRosterContext();
+
+            try {
+                resolveIdentitiesForFamily('gemini');
+                expect.unreachable('Expected family-source-uninitialized');
+            } catch (error) {
+                expect(error.code).toBe('family-source-uninitialized');
+            }
+
+            try {
+                resolveIdentityForFamily('claude', {
+                    source : {state: 'unavailable', code: 'publication-restore-fenced'},
+                    members: context.members
+                });
+                expect.unreachable('Expected publication-restore-fenced');
+            } catch (error) {
+                expect(error.code).toBe('publication-restore-fenced');
+            }
+
+            try {
+                resolveIdentitiesForFamily('gemini', {source: context.source, members: null});
+                expect.unreachable('Expected member-population-unavailable');
+            } catch (error) {
+                expect(error.code).toBe('member-population-unavailable');
+            }
+
+            // Flat modelFamily on an unbound member row never confers family membership
+            const unboundWithFlat = [
+                ...context.members,
+                {id: '@unbound-spoof', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'spoof-fam', participationStatus: 'active'}}
+            ];
+            expect(() => resolveIdentitiesForFamily('spoof-fam', {source: context.source, members: unboundWithFlat}))
+                .toThrow(/No AgentIdentity/);
         });
     });
 
@@ -209,6 +348,7 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
 
     test.describe('revalidationSweep end-to-end (mock io)', () => {
         test('emits DRY_RUN_WOULD_NOTIFY for matching candidates without posting', async () => {
+            const {source: familySource, members} = buildStandardRosterContext();
             const fakeIo = {
                 searchIssues: () => [
                     { number: 11796, title: 'Epic A', body: '## Unresolved Liveness\n- `gemini`: bench since X' },
@@ -221,7 +361,9 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 since : '2026-05-18T00:00:00.000Z',
                 until : '2026-06-01T00:00:00.000Z',
                 dryRun: true,
-                io    : fakeIo
+                io    : fakeIo,
+                familySource,
+                members
             });
             expect(result.candidates).toBe(2);
             expect(result.matches).toBe(1);
@@ -231,6 +373,7 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
         });
 
         test('calls postComment and emits NOTIFIED when not dry-run', async () => {
+            const {source: familySource, members} = buildStandardRosterContext();
             const postedNumbers = [];
             const fakeIo        = {
                 searchIssues: () => [
@@ -246,13 +389,16 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 since : '2026-05-18T00:00:00.000Z',
                 until : '2026-06-01T00:00:00.000Z',
                 dryRun: false,
-                io    : fakeIo
+                io    : fakeIo,
+                familySource,
+                members
             });
             expect(postedNumbers).toEqual([11796]);
             expect(result.results[0].action).toBe('NOTIFIED');
         });
 
-        test('falls back to identityRoots.mjs since when --since omitted', async () => {
+        test('uses live member participationSince when --since omitted', async () => {
+            const {source: familySource, members} = buildStandardRosterContext({geminiSince: '2026-05-20T00:00:00.000Z'});
             let   captured = null;
             const fakeIo   = {
                 searchIssues: (args) => { captured = args; return []; },
@@ -262,19 +408,12 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 family: 'gemini',
                 until : '2026-06-01T00:00:00.000Z',
                 dryRun: true,
-                io    : fakeIo
+                io    : fakeIo,
+                familySource,
+                members
             });
 
-            // the fallback is the family representative's own roots row (the first active gemini identity in
-            // roots order), read from the roots here rather than pinned as a date the roster may change
-            const representative = IDENTITIES.find(node =>
-                node.type === 'AgentIdentity' &&
-                node.properties.modelFamily === 'gemini' &&
-                node.properties.participationStatus === 'active'
-            );
-
-            expect(representative.properties.since).toBeTruthy();
-            expect(captured.since).toBe(representative.properties.since);
+            expect(captured.since).toBe('2026-05-20T00:00:00.000Z');
         });
 
         test('throws when family is omitted', async () => {
@@ -282,14 +421,20 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 .rejects.toThrow(/requires --family/);
         });
 
-        test('throws when neither --since nor identityRoots since is present (active family)', async () => {
-            // claude is currently `active`; a same-family sibling activation is
+        test('throws when neither --since nor member participationSince is present (active family)', async () => {
+            const {source: familySource, members} = buildStandardRosterContext();
+            // claude is currently `active` with since: null; a same-family sibling activation is
             // not a family reactivation window unless --since is explicit.
-            await expect(revalidationSweep({ family: 'claude', io: { searchIssues: () => [], postComment: () => {} } }))
-                .rejects.toThrow(/no participationStatus\.since/);
+            await expect(revalidationSweep({
+                family: 'claude',
+                io    : { searchIssues: () => [], postComment: () => {} },
+                familySource,
+                members
+            })).rejects.toThrow(/no participationStatus\.since/);
         });
 
         test('notifies all active identities when a multi-active family sweep is explicit', async () => {
+            const {source: familySource, members} = buildStandardRosterContext();
             const fakeIo = {
                 searchIssues: () => [
                     { number: 12400, title: 'Claude family liveness', body: '## Unresolved Liveness\n- `claude`: bench since X' }
@@ -301,16 +446,17 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 since : '2026-05-18T00:00:00.000Z',
                 until : '2026-06-01T00:00:00.000Z',
                 dryRun: true,
-                io    : fakeIo
+                io    : fakeIo,
+                familySource,
+                members
             });
             expect(result.identityLogin).toBe('@neo-opus-ada');
-            // Active claude fan-out: the two fable-family identities were reactivated 2026-07-02, so
-            // they are now notified alongside ada/grace/vega in a multi-active family sweep.
             expect(result.identityLogins).toEqual(['@neo-opus-ada', '@neo-opus-grace', '@neo-opus-vega', '@neo-fable-mnemosyne', '@neo-fable-clio']);
             expect(result.results[0].notification).toContain('@neo-opus-ada, @neo-opus-grace, @neo-opus-vega, @neo-fable-mnemosyne, @neo-fable-clio');
         });
 
         test('returns empty results when no candidates match', async () => {
+            const {source: familySource, members} = buildStandardRosterContext();
             const fakeIo = {
                 searchIssues: () => [
                     { number: 1, title: 'No liveness', body: '## Other\nbody' }
@@ -321,11 +467,29 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 family: 'gemini',
                 since : '2026-05-18T00:00:00.000Z',
                 dryRun: true,
-                io    : fakeIo
+                io    : fakeIo,
+                familySource,
+                members
             });
             expect(result.candidates).toBe(1);
             expect(result.matches).toBe(0);
             expect(result.results).toEqual([]);
+        });
+
+        test('fails closed by code when family source is unavailable', async () => {
+            let searched = false;
+            await expect(revalidationSweep({
+                family      : 'gemini',
+                since       : '2026-05-18T00:00:00.000Z',
+                dryRun      : true,
+                familySource: {state: 'unavailable', code: 'publication-not-provisioned'},
+                members     : buildStandardRosterContext().members,
+                io          : {
+                    searchIssues: () => { searched = true; return []; },
+                    postComment : () => {}
+                }
+            })).rejects.toMatchObject({code: 'publication-not-provisioned'});
+            expect(searched).toBe(false);
         });
     });
 });

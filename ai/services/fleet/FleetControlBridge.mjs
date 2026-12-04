@@ -21,7 +21,11 @@ import {normalizeMailboxObserver} from '../memory-core/helpers/mailboxObservatio
 
 import {createFleetCockpitStatus, createNotWiredCapability} from './fleetCockpitStatus.mjs';
 import {sameOperatorPresence, writeOperatorPresenceRecord}  from './operatorPresenceRecord.mjs';
-import {createPublishExecutor, createPublishSwitchStore}    from './publishExecutor.mjs';
+import {
+    createAdmittedPublishFamilyResolver,
+    createPublishExecutor,
+    createPublishSwitchStore
+} from './publishExecutor.mjs';
 import {FLEET_COCKPIT_SOURCES}                              from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
@@ -745,6 +749,13 @@ class FleetControlBridge extends Base {
      */
     identityResolver = null
     /**
+     * Qualified admitted-family snapshot reader wired at server boot (`() => Promise<source> | source`).
+     * Consumed by {@link getPublishExecutor} to construct a coherent per-evaluation `resolveIdentityFamily`
+     * resolver without static-roster or flat-field fallbacks.
+     * @member {Function|null} publishFamilySource=null
+     */
+    publishFamilySource = null
+    /**
      * Remote-tenant collaborator seam. Defaults (via {@link getTenantService}) to the
      * `FleetTenantService` singleton; inject a stub in tests. A plain field, mirroring `registry` /
      * `manager`.
@@ -806,7 +817,21 @@ class FleetControlBridge extends Base {
     }
 
     /**
-     * @returns {Object|null} the outbound social publish executor (injected or bound to composeWriter + custodyDir).
+     * @summary Builds a coherent admitted-family resolver for outbound content publication checks.
+     * Fails closed when no qualified {@link #publishFamilySource} has been wired.
+     * @returns {Function}
+     * @protected
+     */
+    getPublishIdentityFamilyResolver() {
+        return createAdmittedPublishFamilyResolver({
+            readFamilySource: typeof this.publishFamilySource === 'function'
+                ? this.publishFamilySource
+                : () => ({state: 'unavailable', code: 'family-source-uninitialized'})
+        });
+    }
+
+    /**
+     * @returns {Object|null} the outbound social publish executor (injected or bound to composeWriter + custodyDir + admitted family resolver).
      * @protected
      */
     getPublishExecutor() {
@@ -825,15 +850,18 @@ class FleetControlBridge extends Base {
                 !this._defaultPublishExecutor ||
                 this._defaultPublishExecutorMailbox !== this.composeWriter ||
                 this._defaultPublishExecutorCustodyDir !== custodyDir ||
-                this._defaultPublishExecutorSwitchStore !== switchStore
+                this._defaultPublishExecutorSwitchStore !== switchStore ||
+                this._defaultPublishExecutorFamilySource !== this.publishFamilySource
             ) {
-                this._defaultPublishExecutorMailbox     = this.composeWriter;
-                this._defaultPublishExecutorCustodyDir  = custodyDir;
-                this._defaultPublishExecutorSwitchStore = switchStore;
-                this._defaultPublishExecutor            = createPublishExecutor({
-                    mailbox: this.composeWriter,
+                this._defaultPublishExecutorMailbox      = this.composeWriter;
+                this._defaultPublishExecutorCustodyDir   = custodyDir;
+                this._defaultPublishExecutorSwitchStore  = switchStore;
+                this._defaultPublishExecutorFamilySource = this.publishFamilySource;
+                this._defaultPublishExecutor             = createPublishExecutor({
+                    mailbox              : this.composeWriter,
                     custodyDir,
-                    switchStore
+                    switchStore,
+                    resolveIdentityFamily: this.getPublishIdentityFamilyResolver()
                 });
             }
             return this._defaultPublishExecutor;
@@ -1959,7 +1987,9 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     reply(params = {}) {
-        const executor   = this.getPublishExecutor() ?? createPublishExecutor(),
+        const executor   = this.getPublishExecutor() ?? createPublishExecutor({
+                  resolveIdentityFamily: this.getPublishIdentityFamilyResolver()
+              }),
               safeParams = (params && typeof params === 'object' && !Array.isArray(params))
                   ? {
                       ...(typeof params.inReplyTo === 'string' ? {inReplyTo: params.inReplyTo} : {}),
