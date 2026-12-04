@@ -1,7 +1,6 @@
 import crypto                                 from 'node:crypto';
 import fs                                     from 'node:fs';
 import path                                   from 'node:path';
-import * as yaml                              from 'js-yaml';
 import {acquireFileLease, FileLeaseHeldError} from '../../daemons/shared/fileLease.mjs';
 import {stringifyCanonicalJson}               from '../shared/canonicalJson.mjs';
 import {familyLineageHead}                    from '../shared/identityPublicationKeys.mjs';
@@ -36,8 +35,7 @@ const
     RESERVATION_KEYS = ['attemptId', 'kid', 'originRunId'],
     BASE64URL_RE     = /^[A-Za-z0-9_-]+$/,
     FINGERPRINT_RE   = /^sha256:[a-f0-9]{64}$/,
-    SAFE_CODE_RE     = /^[a-z0-9][a-z0-9-]{0,63}$/,
-    NON_SIGNER_SVCS  = ['mc-server', 'kb-server', 'orchestrator', 'ingress'];
+    SAFE_CODE_RE     = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 const hasExactKeys = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
     [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
@@ -243,51 +241,6 @@ export function writePrivateCustodyFile({filePath, target, issuer, kid, privateK
     const verified = inspectPrivateCustodyFile({expectedFingerprint: derived.fingerprint, expectedIssuer: issuer, expectedKid: kid, expectedPublicKey: derived.publicKey, expectedTarget: normalized, filePath, uid});
     if (verified.state !== 'valid') throw codedError(`writePrivateCustodyFile: post-write verification failed (${verified.code}).`, verified.code);
     return verified;
-}
-
-/**
- * @summary Verifies Compose mount direction and interim-phase safety for class-9 publication custody.
- * @param {Object} options
- * @returns {Readonly<{valid: Boolean, problems: String[]}>}
- */
-export function verifyComposePublicationMounts({composeText} = {}) {
-    const problems = [];
-    if (typeof composeText !== 'string' || !composeText.trim()) {
-        return Object.freeze({problems: Object.freeze(['composeText must be a non-empty YAML string']), valid: false});
-    }
-
-    let doc;
-    try {
-        const composeTags = ['!override', '!reset'].flatMap(tag => [
-            yaml.defineMappingTag(tag, {create: yaml.mapTag.create, addPair: yaml.mapTag.addPair, has: yaml.mapTag.has, keys: yaml.mapTag.keys, get: yaml.mapTag.get}),
-            yaml.defineSequenceTag(tag, {create: yaml.seqTag.create, addItem: yaml.seqTag.addItem}),
-            yaml.defineScalarTag(tag, {resolve: source => source})
-        ]);
-        doc = yaml.load(composeText, {schema: yaml.YAML11_SCHEMA.withTags(composeTags)});
-    } catch (error) {
-        return Object.freeze({problems: Object.freeze([`compose YAML unreadable: ${error.message}`]), valid: false});
-    }
-
-    const
-        services    = doc?.services ?? {},
-        secrets     = doc?.secrets ?? {},
-        secretName  = 'fleet-identity-publication-signer',
-        mcEnv       = services['mc-server']?.environment ?? {},
-        fleetEnv    = services['fleet-server']?.environment ?? {},
-        secretNames = list => (Array.isArray(list) ? list : []).map(item => typeof item === 'string' ? item : item?.source);
-
-    if (mcEnv.NEO_IDENTITY_PUBLICATION_BOOT !== '${NEO_IDENTITY_PUBLICATION_BOOT:-null}') problems.push('mc-server must declare NEO_IDENTITY_PUBLICATION_BOOT defaulting to null');
-    if (Object.hasOwn(mcEnv, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE') || Object.hasOwn(mcEnv, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE')) problems.push('mc-server must never receive private signer env vars');
-    if (fleetEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE !== '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE:-}') problems.push('fleet-server must declare NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE defaulting to empty for interim phase 1');
-    if (!secretNames(services['fleet-server']?.secrets).includes(secretName)) problems.push(`fleet-server must mount Docker secret '${secretName}'`);
-    if (secrets[secretName]?.file !== '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}') problems.push(`top-level secret '${secretName}' must default to /dev/null for interim phase 1`);
-
-    for (const svc of NON_SIGNER_SVCS) {
-        if (secretNames(services[svc]?.secrets).includes(secretName)) problems.push(`service '${svc}' must never mount private secret '${secretName}'`);
-        if ((Array.isArray(services[svc]?.volumes) ? services[svc].volumes : []).some(v => JSON.stringify(v).includes(secretName))) problems.push(`service '${svc}' must never bind-mount private signer custody`);
-    }
-
-    return Object.freeze({problems: Object.freeze(problems), valid: problems.length === 0});
 }
 
 /**

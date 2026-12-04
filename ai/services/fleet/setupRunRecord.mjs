@@ -81,6 +81,9 @@ function describeClass9Problem(class9) {
     if (!Array.isArray(class9.retired) || class9.retired.some(entry => !isObject(entry))) {
         return 'class9.retired must be an array of objects';
     }
+    if (class9.failure !== undefined && class9.failure !== null && !isObject(class9.failure)) {
+        return 'class9.failure must be an object or null';
+    }
     if (containsForbiddenSecretField(class9)) return 'class9 contains forbidden secret material';
     return null;
 }
@@ -397,6 +400,40 @@ export function withClass9(record, class9) {
     }
 
     return {...record, class9: class9 === null ? null : structuredClone(class9)};
+}
+
+/**
+ * @summary A new record carrying or clearing a bounded `class9.failure` disposition when required
+ * publication provisioning refuses or cannot reach the plane. Preserves existing `class9.current` and
+ * `class9.retired` entries and clears an empty `class9` section when `failure` is `null`.
+ * @param {Object}      record
+ * @param {Object|null} failure `{state, code, reason, failedAt}` or `null` to clear.
+ * @returns {Object}
+ */
+export function withClass9Failure(record, failure) {
+    if (failure !== null && !isObject(failure)) {
+        throw new Error('withClass9Failure: failure must be an object or null.');
+    }
+
+    const
+        current = record?.class9?.current ?? null,
+        retired = Array.isArray(record?.class9?.retired) ? record.class9.retired : [];
+
+    if (failure === null) {
+        if (!record?.class9) {
+            return record;
+        }
+
+        if (current === null && retired.length === 0) {
+            const {class9: _removed, ...rest} = record;
+
+            return rest;
+        }
+
+        return withClass9(record, {current, retired});
+    }
+
+    return withClass9(record, {current, retired, failure});
 }
 
 /**

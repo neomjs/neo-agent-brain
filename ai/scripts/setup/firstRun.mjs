@@ -751,7 +751,7 @@ export async function answerQuestions({evaluate, answers, record, recordPath, ho
 /**
  * @summary One run: read or create the record, evaluate, answer, perform, re-evaluate, print, exit.
  * @param {String[]} [argv=process.argv.slice(2)]
- * @param {Object} [io] `{stdout, stderr, stdin, env, isTTY}` — injectable for the spec.
+ * @param {Object} [io] `{stdout, stderr, stdin, env, isTTY, host, observers, performEffects, publication}` — injectable for the spec.
  * @returns {Promise<Number>} The exit code.
  */
 export async function main(argv = process.argv.slice(2), io = {}) {
@@ -791,7 +791,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
 
     const named = {planeId: options.planeId, dataRoot: options.dataRoot, endpoint: options.endpoint};
 
-    let target, host = createHost(), observers, answers = {};
+    let target, host = io.host ?? createHost(), observers, answers = {};
 
     if (fake) {
         // the fake host: a recording runner (docker calls in `fake-run.json`, simulated launchd state in
@@ -988,7 +988,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         };
         answers = fakeHost.answers;
     } else {
-        observers = productionObservers({layout, host});
+        observers = io.observers ?? productionObservers({layout, host});
     }
 
     const desiredProviderKey  = options.providerKey ?? fake?.consentOverride?.['provider-key'] ?? null;
@@ -1065,7 +1065,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     evaluation = await evaluate();
     const
         publication = io.publication ?? (options.fakeHost ? null : {
-            setupRoot,
+            setupRoot  : options.setupRoot,
             readLineage: async () => {
                 const patPath = findConsent(record, 'plane-credential')?.answer ?? null;
                 const pat     = patPath ? (await host.fsModule.readFile(patPath, 'utf8')).trim() : '';
@@ -1078,7 +1078,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
             }
         });
 
-    record     = await performEffects({
+    record     = await (io.performEffects ?? performEffects)({
         record, recordPath, host, layout, target, evaluation,
         report          : line => stderr.write(`${line}\n`),
         configSourcePath: path.join(brainRoot, 'ai/configBase.mjs'),

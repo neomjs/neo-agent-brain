@@ -7,12 +7,13 @@ import fs                                                        from 'node:fs/p
 import os                                                        from 'node:os';
 import path                                                      from 'node:path';
 import {fileURLToPath}                                           from 'node:url';
+import * as yaml                                                 from 'js-yaml';
 
 import {productionObservers} from '../../../../../../ai/scripts/setup/firstRun.mjs';
 import {
     DEFAULT_PUBLICATION_ISSUER, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
     buildBootDescriptor, deriveEd25519Spki, expectedLineageHead, inspectPrivateCustodyFile,
-    provisionFamilyPublicationTrust, resolveOriginalProvisioningRun, verifyComposePublicationMounts, writePrivateCustodyFile
+    provisionFamilyPublicationTrust, resolveOriginalProvisioningRun, writePrivateCustodyFile
 } from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, RECIPE_VERSION, STEP_STATUSES, evaluateRecipe} from '../../../../../../ai/services/fleet/firstRunRecipe.mjs';
 import {EFFECT_IDS, createHost, persistSetupRecord, recordConsent}   from '../../../../../../ai/services/fleet/hostEffects.mjs';
@@ -621,21 +622,33 @@ test.describe('familyPublicationProvisioning', () => {
         });
     });
 
-    test('real Compose overlay passes mount verification and negative leaks/missing phase-1 defaults fail closed', async () => {
-        const composeText = await fs.readFile(composeOverlay, 'utf8');
-        expect(verifyComposePublicationMounts({composeText})).toEqual({problems: [], valid: true});
+    test('Compose overlay pins private signer secret exclusively to fleet-server and phase-1 defaults on mc-server', async () => {
+        const
+            composeText = await fs.readFile(composeOverlay, 'utf8'),
+            composeTags = ['!override', '!reset'].flatMap(tag => [
+                yaml.defineMappingTag(tag, {create: yaml.mapTag.create, addPair: yaml.mapTag.addPair, has: yaml.mapTag.has, keys: yaml.mapTag.keys, get: yaml.mapTag.get}),
+                yaml.defineSequenceTag(tag, {create: yaml.seqTag.create, addItem: yaml.seqTag.addItem}),
+                yaml.defineScalarTag(tag, {resolve: source => source})
+            ]),
+            doc         = yaml.load(composeText, {schema: yaml.YAML11_SCHEMA.withTags(composeTags)}),
+            services    = doc?.services ?? {},
+            secrets     = doc?.secrets ?? {},
+            secretName  = 'fleet-identity-publication-signer',
+            secretNames = list => (Array.isArray(list) ? list : []).map(item => typeof item === 'string' ? item : item?.source);
 
-        const mutations = [
-            composeText.replace('      NEO_IDENTITY_PUBLICATION_BOOT: ${NEO_IDENTITY_PUBLICATION_BOOT:-null}\n    secrets:\n      - mcp-auth-token\n      - gemini-api-key\n', '      NEO_IDENTITY_PUBLICATION_BOOT: ${NEO_IDENTITY_PUBLICATION_BOOT:-null}\n    secrets:\n      - mcp-auth-token\n      - gemini-api-key\n      - fleet-identity-publication-signer\n'),
-            composeText.replace('NEO_IDENTITY_PUBLICATION_BOOT: ${NEO_IDENTITY_PUBLICATION_BOOT:-null}', 'NEO_IDENTITY_PUBLICATION_BOOT: ${NEO_IDENTITY_PUBLICATION_BOOT:-null}\n      NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: /run/secrets/fleet-identity-publication-signer'),
-            composeText.replace('    secrets:\n      - mcp-auth-token\n      - gemini-api-key\n    # N=1 tenant bootstrap', '    secrets:\n      - mcp-auth-token\n      - gemini-api-key\n      - fleet-identity-publication-signer\n    # N=1 tenant bootstrap'),
-            composeText.replace('      - *host-edge-state-bind\n', '      - *host-edge-state-bind\n      - ./secrets/fleet-identity-publication-signer.json:/tmp/leak:ro\n'),
-            composeText.replace('${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}', '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE}'),
-            composeText.replace('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: ${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE:-}', 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: /run/secrets/fleet-identity-publication-signer')
-        ];
+        expect(services['fleet-server']?.environment?.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE).toBe('${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE:-}');
+        expect(secretNames(services['fleet-server']?.secrets)).toContain(secretName);
+        expect(secrets[secretName]?.file).toBe('${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}');
 
-        for (const mutated of mutations) expect(verifyComposePublicationMounts({composeText: mutated}).valid).toBe(false);
-        expect(verifyComposePublicationMounts({composeText: mutations[0]}).problems.join('\n')).toContain('mc-server');
+        expect(services['mc-server']?.environment?.NEO_IDENTITY_PUBLICATION_BOOT).toBe('${NEO_IDENTITY_PUBLICATION_BOOT:-null}');
+        expect(Object.hasOwn(services['mc-server']?.environment ?? {}, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE')).toBe(false);
+        expect(Object.hasOwn(services['mc-server']?.environment ?? {}, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE')).toBe(false);
+
+        for (const svc of ['mc-server', 'kb-server', 'orchestrator', 'ingress']) {
+            expect(secretNames(services[svc]?.secrets), svc).not.toContain(secretName);
+            const volumes = Array.isArray(services[svc]?.volumes) ? services[svc].volumes : [];
+            expect(volumes.some(v => JSON.stringify(v).includes(secretName)), svc).toBe(false);
+        }
     });
 
     test('recipe asks zero extra credential questions, setupRunRecord rejects privateKey fields, and planeWitnessClient.publicationLineage calls get_identity_publication_lineage', async () => {

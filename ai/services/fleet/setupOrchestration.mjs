@@ -24,10 +24,10 @@ import {
     provisionFamilyPublicationTrust
 }                                                                                             from './familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                from './firstRunRecipe.mjs';
-import {EFFECT_IDS, applyEffect, effectInputKey, readForgeStatus, renderEnvFile, settleReceipt} from './hostEffects.mjs';
-import {presets}                                                                                from './placementPresets.mjs';
-import {createPlaneWitnessClient}                                                               from './planeWitnessClient.mjs';
-import {RECEIPT_OUTCOMES, compositionKey, contentDigest, findConsent, findReceipt}              from './setupRunRecord.mjs';
+import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, settleReceipt} from './hostEffects.mjs';
+import {presets}                                                                                                    from './placementPresets.mjs';
+import {createPlaneWitnessClient}                                                                                   from './planeWitnessClient.mjs';
+import {RECEIPT_OUTCOMES, compositionKey, contentDigest, findConsent, findReceipt, withClass9Failure}               from './setupRunRecord.mjs';
 import {performVerify, verifyExits}                                                             from './verifyEffect.mjs';
 import {
     resolveWakeSetupPaths,
@@ -304,9 +304,17 @@ export async function performEffects({record, recordPath, host, layout, target, 
 
     if (consented?.publicationCustodyRefusal &&
         (!selected || selected.has(EFFECT_IDS.writeEnv) || selected.has(EFFECT_IDS.composeUp) || selected.has(EFFECT_IDS.verify))) {
-        report(`existing publication custody refused before replacing carrier or composing (${consented.publicationCustodyRefusal.code}): ${consented.publicationCustodyRefusal.reason}`);
+        const reason = `existing publication custody refused before replacing carrier or composing (${consented.publicationCustodyRefusal.code}): ${consented.publicationCustodyRefusal.reason}`;
+        report(reason);
 
-        return current;
+        return persistClass9Failure({
+            record: current,
+            recordPath,
+            host,
+            state : 'refused',
+            code  : consented.publicationCustodyRefusal.code,
+            reason
+        });
     }
 
     const publicationAdmitted = Boolean(
@@ -338,12 +346,30 @@ export async function performEffects({record, recordPath, host, layout, target, 
             : null;
 
         if (preWriteLineage && preWriteLineage.kind !== 'unprovisioned' && preWriteLineage.kind !== 'unavailable') {
-            report(`existing plane publication state (${preWriteLineage.kind}: ${preWriteLineage.code ?? 'bound'}) refused before replacing absent carrier or recomposing`);
+            const reason = `existing plane publication state (${preWriteLineage.kind}: ${preWriteLineage.code ?? 'bound'}) refused before replacing absent carrier or recomposing`;
+            report(reason);
+            current = await persistClass9Failure({
+                record: current,
+                recordPath,
+                host,
+                state : preWriteLineage.kind,
+                code  : preWriteLineage.code ?? 'bound',
+                reason
+            });
             return false;
         }
 
         if (planeAlreadyUp && preWriteLineage?.kind !== 'unprovisioned') {
-            report(`existing running plane publication lineage could not be proved unprovisioned (${preWriteLineage?.code ?? 'plane-lineage-unavailable'}) with absent carrier; refusing before write-env or compose-up`);
+            const reason = `existing running plane publication lineage could not be proved unprovisioned (${preWriteLineage?.code ?? 'plane-lineage-unavailable'}) with absent carrier; refusing before write-env or compose-up`;
+            report(reason);
+            current = await persistClass9Failure({
+                record: current,
+                recordPath,
+                host,
+                state : preWriteLineage?.kind ?? 'unavailable',
+                code  : preWriteLineage?.code ?? 'plane-lineage-unavailable',
+                reason
+            });
             return false;
         }
 
@@ -366,9 +392,19 @@ export async function performEffects({record, recordPath, host, layout, target, 
             current = pubResult.record;
         }
         if (pubResult.state !== 'bound') {
-            report(`family publication trust provisioning stopped (${pubResult.state}: ${pubResult.code})`);
+            const reason = `family publication trust provisioning stopped (${pubResult.state}: ${pubResult.code})`;
+            report(reason);
+            current = await persistClass9Failure({
+                record: current,
+                recordPath,
+                host,
+                state : pubResult.state,
+                code  : pubResult.code,
+                reason
+            });
             return {ok: false};
         }
+        current = await clearClass9Failure({record: current, recordPath, host});
         mutated = true;
         return {ok: true};
     };
@@ -750,4 +786,41 @@ export async function settlePending({record, recordPath, host, evaluation}) {
     }
 
     return current;
+}
+
+/**
+ * @summary Persists a bounded `class9.failure` disposition onto the setup record so terminal evaluation fails closed.
+ * @param {Object} options
+ * @returns {Promise<Object>}
+ * @private
+ */
+async function persistClass9Failure({record, recordPath, host, state, code, reason}) {
+    const updated = withClass9Failure(record, {
+        state,
+        code    : code ?? null,
+        reason,
+        failedAt: new Date(host.now()).toISOString()
+    });
+
+    await persistSetupRecord(recordPath, updated, host);
+
+    return updated;
+}
+
+/**
+ * @summary Clears any previously persisted `class9.failure` disposition once publication trust is bound.
+ * @param {Object} options
+ * @returns {Promise<Object>}
+ * @private
+ */
+async function clearClass9Failure({record, recordPath, host}) {
+    if (!record?.class9?.failure) {
+        return record;
+    }
+
+    const updated = withClass9Failure(record, null);
+
+    await persistSetupRecord(recordPath, updated, host);
+
+    return updated;
 }
