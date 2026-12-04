@@ -85,18 +85,21 @@ export async function admitOpenWorkWake(args) {
         throw new Error(`Refused open-work observation: ${observation.to} is not a registered agent or human identity.`)
     }
 
-    const {task, ...message} = composeOpenWorkWake(observation);
+    const
+        {task, ...message} = composeOpenWorkWake(observation),
+        admissionKey = task?.id ?? JSON.stringify(['external-issue-reply', observation.to, observation.repo,
+            observation.number, observation.episode]);
 
     // A repeat answers the first receipt, even while that write is in flight; a failed write keeps nothing
-    if (admissions.has(task.id)) return admissions.get(task.id);
+    if (admissions.has(admissionKey)) return admissions.get(admissionKey);
 
     const admission = RequestContextService.run(
         {agentIdentityNodeId: SYSTEM_SENDER.id, principalClass: 'system', sessionId: 'open-work-wakes'},
-        () => MailboxService.addMessage({...message, task: {...task, observedBy}}, {deferProjection: true})
+        () => MailboxService.addMessage(task ? {...message, task: {...task, observedBy}} : message, {deferProjection: true})
     );
 
-    admissions.set(task.id, admission);
-    admission.catch(() => admissions.get(task.id) === admission && admissions.delete(task.id));
+    admissions.set(admissionKey, admission);
+    admission.catch(() => admissions.get(admissionKey) === admission && admissions.delete(admissionKey));
     admissions.size > MAX_ADMISSIONS && admissions.delete(admissions.keys().next().value);
 
     return admission

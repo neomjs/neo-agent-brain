@@ -339,9 +339,11 @@ export function createGithubGraphqlQuery({token, fetchImpl = globalThis.fetch, a
  * @summary The producer's state as one JSON file, written atomically. Only an absent file is a first
  * pulse; a file that exists but cannot be read or parsed throws, so its history is never overwritten.
  * @param {String} filePath
+ * @param {Object} [options]
+ * @param {Boolean} [options.fsync=false] Sync the file and directory before acknowledging a durable checkpoint.
  * @returns {{load: Function, save: Function}}
  */
-export function fileStore(filePath) {
+export function fileStore(filePath, {fsync = false} = {}) {
     return {
         load() {
             let text;
@@ -355,7 +357,7 @@ export function fileStore(filePath) {
 
             return JSON.parse(text)
         },
-        save: state => writeFileAtomicSync(filePath, JSON.stringify(state))
+        save: state => writeFileAtomicSync(filePath, JSON.stringify(state), {fsync})
     }
 }
 

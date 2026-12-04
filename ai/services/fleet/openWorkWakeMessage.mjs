@@ -24,6 +24,7 @@ export const OPEN_WORK_WAKE_REASONS = Object.freeze({
     'triage-outside'    : 'an untouched outside contributor pull request has finished CI',
     'approve-runs'      : 'an outside contributor pull request has workflow runs awaiting approval',
     'respond-comment'   : 'an outside comment on the pull request awaits a reply',
+    'external-issue-reply': 'a new reply on an enrolled external issue',
     'post-merge'        : 'your pull request was merged',
     unblocked           : 'a merge unblocked your ticket',
     closeout            : 'every sub of this issue is closed: close it, or file the missing subs',
@@ -59,6 +60,7 @@ const
     REPO          = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/,
     ISSUE         = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}#[1-9]\d{0,9}$/,
     OID           = /^[0-9a-f]{40}$/,
+    ISSUE_COMMENT = /^issuecomment-[1-9]\d{0,19}$/,
     EVIDENCE_KEY  = /^[0-9a-f]{64}$/,
     INSTANT       = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/,
     IDENTITY      = /^@[A-Za-z0-9._-]{1,100}$/,
@@ -132,6 +134,7 @@ function validEpisode({repo, number, head, kind, episode, unblocks}) {
         return cut > 0 && episode.slice(cut + 1) === unblocks &&
             validEpisode({repo, number, head, kind: 'post-merge', episode: episode.slice(0, cut)})
     }
+    if (kind === 'external-issue-reply') return ISSUE_COMMENT.test(episode);
     if (kind !== 'post-merge') return INSTANT.test(episode);
 
     const pulse = episode.slice(episode.lastIndexOf('#') + 1);
@@ -152,8 +155,8 @@ export function validateOpenWorkObservation(args) {
 
     if (typeof repo !== 'string' || !REPO.test(repo)) errors.push('repo must be owner/name');
     if (!Number.isSafeInteger(number) || number < 1) errors.push('number must be a positive integer');
-    if (kind === 'closeout') {
-        if (head !== null) errors.push('head must be null for closeout');
+    if (kind === 'closeout' || kind === 'external-issue-reply') {
+        if (head !== null) errors.push(`head must be null for ${kind}`);
     } else if (typeof head !== 'string' || !OID.test(head)) {
         errors.push('head must be a full 40-character lowercase commit id');
     }
@@ -175,7 +178,9 @@ export function validateOpenWorkObservation(args) {
             ? 'episode must be the merge transition of this pull request and head'
             : kind === 'unblocked'
                 ? 'episode must be the merge transition of this pull request and head, then the unblocked issue'
-                : 'episode must be the ISO instant the action was first observed')
+                : kind === 'external-issue-reply'
+                    ? 'episode must be a GitHub issue comment anchor'
+                    : 'episode must be the ISO instant the action was first observed')
     }
 
     if (failedChecks !== null) {
@@ -243,6 +248,19 @@ function failingOf(names, snapshot = false) {
  * @returns {Object} An `addMessage` payload.
  */
 export function composeOpenWorkWake(observation) {
+    if (observation.kind === 'external-issue-reply') {
+        const {repo, number, episode, to} = observation;
+
+        return {
+            to,
+            subject: `[external-issue-reply] ${repo}#${number}`,
+            body: `A new reply arrived on this enrolled GitHub issue.\nhttps://github.com/${repo}/issues/${number}#${episode}`,
+            relatedTickets: [`${repo}#${number}`],
+            priority: 'normal',
+            wakeSuppressed: false
+        }
+    }
+
     const
         {repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder = null} = observation,
         pr                                                                             = `${repo}#${number}`,
