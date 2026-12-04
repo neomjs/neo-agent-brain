@@ -144,6 +144,16 @@ function defaultIsHeldFresh({holder}) {
  * @returns {Object|null}
  */
 export function readFileLeaseHolder(lockPath, fsImpl = fs) {
+    return inspectFileLeaseHolder(lockPath, fsImpl) ?? null;
+}
+
+/**
+ * @summary Reads the holder and distinguishes a missing lease from an unjudgeable record.
+ * @param {String} lockPath
+ * @param {Object} fsImpl
+ * @returns {Object|null|undefined} Holder, null for unjudgeable state, or undefined for a missing lease.
+ */
+function inspectFileLeaseHolder(lockPath, fsImpl) {
     try {
         const parsed = JSON.parse(fsImpl.readFileSync(lockPath, 'utf8'));
 
@@ -155,7 +165,7 @@ export function readFileLeaseHolder(lockPath, fsImpl = fs) {
             ? parsed
             : null;
     } catch (err) {
-        return null;
+        return err.code === 'ENOENT' ? undefined : null;
     }
 }
 
@@ -166,6 +176,7 @@ export function readFileLeaseHolder(lockPath, fsImpl = fs) {
  * claimant enters the lifecycle guard and re-inspects INSIDE the critical section:
  *  - held by a DIFFERENT token whose lease the injected `isHeldFresh` reads as live → throws the
  *    injected held-error (refuse, no takeover);
+ *  - missing after the initial conflict → retry the exclusive claim without unlinking;
  *  - stale by the injected liveness, or OUR token → unlinked inside the guard and re-claimed;
  *  - corrupt → the `onCorrupt` policy decides: `'refuse'` (fail-closed held-error) or
  *    `'reclaim'`.
@@ -320,7 +331,9 @@ export function acquireFileLease({
             }
 
             try {
-                const holder = readFileLeaseHolder(lockPath, fsImpl);
+                const holder = inspectFileLeaseHolder(lockPath, fsImpl);
+
+                if (holder === undefined) continue;
 
                 if (holder && holder.ownerToken !== token && isHeldFresh({holder, now: now()})) {
                     throw heldError({lockPath, holder, requester: {owner, pid}});
