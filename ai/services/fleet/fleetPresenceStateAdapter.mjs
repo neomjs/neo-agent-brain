@@ -187,6 +187,24 @@ export function participationOf(row) {
 }
 
 /**
+ * @summary A presence row's display facts (`{family, displayName}`) as the plane reports them.
+ * Ignores raw `@identity` fallbacks in `row.name` so an un-named node does not overwrite the
+ * registry login with its handle.
+ * @param {Object} row One `who_is_online` agent row.
+ * @returns {{family: String|null, displayName: String|null}}
+ */
+export function identityDisplayOf(row) {
+    const family   = typeof row?.family === 'string' ? row.family.trim() : '',
+          name     = typeof row?.name === 'string' ? row.name.trim() : '',
+          identity = typeof row?.identity === 'string' ? row.identity.trim() : ''
+
+    return {
+        family     : family || null,
+        displayName: name && name !== identity ? name : null
+    }
+}
+
+/**
  * @summary Reads the fleet-wide presence snapshot: one band row per registered agent plus a
  * capability envelope declaring whether the presence producer answered.
  *
@@ -218,9 +236,11 @@ export function participationOf(row) {
  *     producer timestamp becomes the single snapshot bound for both `beaconFacetAtBound` and `capability.capturedAt`.
  * @returns {Promise<{capability: Object, states: Object[], operatorPresence: Object|null}>} `operatorPresence` is
  *     {@link operatorPresenceOf} of an answered report, else `null`. `states` rows:
- *     `{agentId, presence, beacon, lastSeenAt, confidence, source, participation, participationRead}` (+ `reason`
- *     when `presence` is `unknown`, or `{validationState, since}` when the plane vouched stale validation);
+ *     `{agentId, presence, beacon, lastSeenAt, confidence, source, identityDisplay, participation, participationRead}`
+ *     (+ `reason` when `presence` is `unknown`, or `{validationState, since}` when the plane vouched stale validation);
  *     `beacon` is one of {@link PRESENCE_BEACON_FACETS}, evaluated at the same bound as the grade.
+ *     `identityDisplay` is {@link identityDisplayOf} for the seat's row (`null` when the report never
+ *     answered or holds no row for the seat).
  *     `participation` is the identity node's ({@link participationOf}), read from the seat's row even when its
  *     band is out of vocabulary. It is `null` with `participationRead: {state: 'read'}` where an answered report
  *     holds no row for the seat (no node), and `null` with `{state: 'unread', reason}` where the report never
@@ -239,13 +259,14 @@ export async function readFleetPresenceSnapshot({
     // ONE resolved bound: the same instant the envelope declares as `capturedAt` is the
     // instant every beacon horizon is evaluated against — bound and declaration can never
     // drift apart by clock skew or a second `new Date()`
-    let capturedAtIso     = toIsoString(explicitBound ? capturedAt : new Date()),
-        capturedAtMs      = new Date(capturedAtIso).getTime(),
-        byIdentity        = null,
-        participationById = null,
-        operatorPresence  = null,
-        readReasonCode    = null,
-        readReason        = hasReader
+    let capturedAtIso       = toIsoString(explicitBound ? capturedAt : new Date()),
+        capturedAtMs        = new Date(capturedAtIso).getTime(),
+        byIdentity          = null,
+        participationById   = null,
+        identityDisplayById = null,
+        operatorPresence    = null,
+        readReasonCode      = null,
+        readReason          = hasReader
             ? null
             : 'no presence truth source exists for this mode: no who_is_online reader was injected'
 
@@ -265,15 +286,17 @@ export async function readFleetPresenceSnapshot({
                     }
                 }
 
-                byIdentity        = new Map()
-                participationById = new Map()
-                operatorPresence  = operatorPresenceOf(payload)
+                byIdentity          = new Map()
+                participationById   = new Map()
+                identityDisplayById = new Map()
+                operatorPresence    = operatorPresenceOf(payload)
 
                 for (const row of payload.agents) {
                     if (typeof row?.identity !== 'string') continue
 
-                    // participation is its own observation, taken before the band check below
+                    // participation and display facts are independent observations, taken before the band check below
                     participationById.set(row.identity, participationOf(row))
+                    identityDisplayById.set(row.identity, identityDisplayOf(row))
 
                     // Out-of-vocabulary rows are skipped, not admitted: a producer emitting a band
                     // this contract does not know must not leak an open enum to every consumer —
@@ -318,6 +341,7 @@ export async function readFleetPresenceSnapshot({
             rowReason         = readReason,
             validationState   = null,
             since             = null,
+            identityDisplay   = null,
             // a report that never answered leaves every seat's participation unread; an answered one
             // without this seat's row has no identity node for it, the open-set case
             participation     = null,
@@ -327,6 +351,8 @@ export async function readFleetPresenceSnapshot({
             const identity = presenceIdentityFor(agent),
                   row      = byIdentity.get(identity),
                   observed = participationById.get(identity)
+
+            identityDisplay = identityDisplayById.get(identity) ?? null
 
             if (observed?.status) {
                 participation = observed
@@ -356,6 +382,7 @@ export async function readFleetPresenceSnapshot({
             lastSeenAt,
             confidence: presence === 'unknown' ? 'none' : 'observed',
             source    : PRESENCE_SOURCE_LABEL,
+            identityDisplay,
             participation,
             participationRead
         }

@@ -13,69 +13,130 @@ setup({
     }
 });
 
-import {test, expect}              from '@playwright/test';
-import Neo                         from 'neo.mjs/src/Neo.mjs';
-import * as core                   from 'neo.mjs/src/core/_export.mjs';
-import {IDENTITIES}                from '../../../../../../ai/graph/identityRoots.mjs';
-import {resolveIdentityDisplay}    from '../../../../../../ai/services/fleet/resolveIdentityDisplay.mjs';
-import {resolveResidentFamilyById} from '../../../../../../ai/services/graph/agentFamilyResolution.mjs';
+import {readFileSync}                                    from 'node:fs';
+import path                                              from 'node:path';
+import {test, expect}                                    from '@playwright/test';
+import Neo                                               from 'neo.mjs/src/Neo.mjs';
+import * as core                                         from 'neo.mjs/src/core/_export.mjs';
+import {resolveIdentityDisplay, UNKNOWN_IDENTITY_FAMILY} from '../../../../../../ai/services/fleet/resolveIdentityDisplay.mjs';
+
+const resolverSourcePath = path.resolve(
+    import.meta.dirname,
+    '../../../../../../ai/services/fleet/resolveIdentityDisplay.mjs'
+);
 
 /**
- * The ONE fleet↔identity join seam: fleet-registry agents (GitHub usernames, unprefixed) resolve
- * onto their identity-root display facts. Assertions compare against the LIVE roots rather than
- * pinning designation literals, so a model-rotation PR (the `identityRoots.spec` pins those) never
- * breaks this seam's contract.
+ * The ONE fleet↔identity display join seam: reads display family from the connected plane
+ * (pre-joined `planeIdentity`, `presence` rows, or `identityNodes`), falling back only to a
+ * declared single-vendor harness and otherwise emitting `'unknown'` explicitly.
  */
-test.describe('ai/services/fleet/resolveIdentityDisplay — the fleet↔identity display join', () => {
-    const agentNodes = IDENTITIES.filter(node => node.type === 'AgentIdentity' && node.properties?.accountType === 'agent');
+test.describe('ai/services/fleet/resolveIdentityDisplay — plane-sourced fleet↔identity display join', () => {
+    test('does not import static identityRoots or agentFamilyResolution', () => {
+        const source = readFileSync(resolverSourcePath, 'utf8');
 
-    test('resolves every named maintainer to its root family, and never to a participation fact — unprefixed and @-prefixed inputs alike', () => {
-        agentNodes.forEach(node => {
-            const login    = node.id.replace(/^@/, ''),
-                  expected = {
-                      // era-chain-first with the identity-level modelFamily fallback — the same
-                      // read the service performs (the flat `family` duplicate is retired)
-                      family   : resolveResidentFamilyById(node.id) ?? node.properties.modelFamily ?? null,
-                      engineTag: null
-                  };
-
-            expect(resolveIdentityDisplay(login)).toEqual(expected);
-            expect(resolveIdentityDisplay(node.id)).toEqual(expected);
-            const harnessType = expected.family === 'gpt' ? 'claude-desktop' : 'codex-desktop';
-            expect(resolveIdentityDisplay(login, {harnessType})).toEqual(expected);
-            expect(resolveIdentityDisplay(node.id, {harnessType})).toEqual(expected)
-        })
+        expect(source).not.toMatch(/identityRoots/);
+        expect(source).not.toMatch(/IDENTITIES/);
+        expect(source).not.toMatch(/resolveResidentFamilyById/);
+        expect(source).not.toMatch(/agentFamilyResolution/);
     });
 
-    test('family is real for the full roster; engineTag is ALWAYS null — no truthful flat current-engine source exists', () => {
-        agentNodes.forEach(node => {
-            const {family, engineTag} = resolveIdentityDisplay(node.id);
+    test('resolves an outside operator roster from planeIdentity, presence, and identityNodes without leaking local team seeds', () => {
+        const externalRoster = [
+            {login: 'acme-alpha', id: '@acme-alpha', family: 'claude', conflictingHarness: 'codex-desktop'},
+            {login: 'acme-beta',  id: '@acme-beta',  family: 'gemini', conflictingHarness: 'claude-code'},
+            {login: 'acme-gamma', id: '@acme-gamma', family: 'gpt',    conflictingHarness: 'antigravity'}
+        ];
 
-            expect(typeof family).toBe('string');
-            expect(family.length).toBeGreaterThan(0);
-            // engine is session/era metadata: a flat identity literal would publish baseline facts
-            // as current and go stale on any unmanaged engine boost — null is the honest value
-            // until the era layer (or a managed modelAssignment projection) supplies truth
-            expect(engineTag).toBeNull()
-        })
-    });
+        // 1. Pre-joined planeIdentity (from fleetPresenceStateAdapter entry.identityDisplay)
+        for (const seat of externalRoster) {
+            expect(resolveIdentityDisplay(seat.login, {
+                planeIdentity: {family: seat.family, displayName: seat.login},
+                harnessType  : seat.conflictingHarness
+            })).toEqual({family: seat.family, engineTag: null});
+        }
 
-    test('an agent without an identity root resolves to null facts — unclassified/tagless, never guessed', () => {
-        expect(resolveIdentityDisplay('freshly-defined-fleet-agent')).toEqual({family: null, engineTag: null})
-    });
+        // 2. Plane who_is_online payload ({agents: [...]}) and adapter output ({states: [...]})
+        const presencePayload = {
+            agents: externalRoster.map(seat => ({identity: seat.id, family: seat.family, state: 'online'}))
+        };
+        const presenceStates = {
+            states: externalRoster.map(seat => ({
+                agentId        : seat.login,
+                identityDisplay: {family: seat.family, displayName: seat.login}
+            }))
+        };
 
-    test('an unseeded agent uses its declared harness only for display family', () => {
-        for (const [harnessType, family] of [
-            ['codex-desktop', 'gpt'], ['claude-code', 'claude'], ['kimi-code', 'kimi'],
-            ['antigravity', 'gemini'], ['opencode', null], ['native-neo', null], ['unknown', null]
-        ]) {
-            expect(resolveIdentityDisplay('freshly-defined-fleet-agent', {harnessType})).toEqual({family, engineTag: null});
+        for (const seat of externalRoster) {
+            expect(resolveIdentityDisplay(seat.login, {
+                presence   : presencePayload,
+                harnessType: seat.conflictingHarness
+            })).toEqual({family: seat.family, engineTag: null});
+
+            expect(resolveIdentityDisplay(seat.id, {
+                presence   : presenceStates,
+                harnessType: seat.conflictingHarness
+            })).toEqual({family: seat.family, engineTag: null});
+        }
+
+        // 3. Plane-read AgentIdentity graph nodes
+        const identityNodes = [
+            {id: '@acme-alpha', type: 'AgentIdentity', properties: {modelFamily: 'claude', githubLogin: 'acme-alpha'}},
+            {id: '@acme-beta',  type: 'AgentIdentity', properties: {modelFamily: 'gemini', githubLogin: '@acme-beta'}},
+            {id: '@acme-gamma-node', type: 'AgentIdentity', properties: {modelFamily: 'gpt', githubLogin: 'acme-gamma'}}
+        ];
+
+        for (const seat of externalRoster) {
+            expect(resolveIdentityDisplay(seat.login, {
+                identityNodes,
+                harnessType: seat.conflictingHarness
+            })).toEqual({family: seat.family, engineTag: null});
+        }
+
+        // Local team handles absent from the outside operator's plane must NOT resolve from static seeds
+        for (const localHandle of ['neo-gpt-euclid', '@neo-opus-ada', 'neo-gemini-julia']) {
+            expect(resolveIdentityDisplay(localHandle, {
+                presence     : presencePayload,
+                identityNodes,
+                harnessType  : 'opencode'
+            })).toEqual({family: UNKNOWN_IDENTITY_FAMILY, engineTag: null});
         }
     });
 
-    test('non-string / absent input degrades to null facts, never throws', () => {
-        expect(resolveIdentityDisplay(null)).toEqual({family: null, engineTag: null});
-        expect(resolveIdentityDisplay(undefined)).toEqual({family: null, engineTag: null});
-        expect(resolveIdentityDisplay(42)).toEqual({family: null, engineTag: null})
+    test('falls back to a declared single-vendor harness only when the plane has no answer', () => {
+        for (const [harnessType, family] of [
+            ['codex-desktop', 'gpt'],
+            ['claude-code', 'claude'],
+            ['kimi-code', 'kimi'],
+            ['antigravity', 'gemini']
+        ]) {
+            expect(resolveIdentityDisplay('freshly-defined-fleet-agent', {harnessType})).toEqual({
+                family,
+                engineTag: null
+            });
+        }
+    });
+
+    test('any-provider, unknown, or absent harness and unanswered plane rows emit explicit unknown — never null or empty string', () => {
+        expect(UNKNOWN_IDENTITY_FAMILY).toBe('unknown');
+
+        for (const harnessType of ['opencode', 'native-neo', 'unknown-harness', undefined, null]) {
+            const result = resolveIdentityDisplay('freshly-defined-fleet-agent', {harnessType});
+
+            expect(result).toEqual({family: 'unknown', engineTag: null});
+            expect(result.family).not.toBeNull();
+            expect(result.family).not.toBe('');
+        }
+
+        // Omitted options and plane row with family: null
+        expect(resolveIdentityDisplay('freshly-defined-fleet-agent')).toEqual({family: 'unknown', engineTag: null});
+        expect(resolveIdentityDisplay('acme-alpha', {
+            planeIdentity: {family: null, displayName: 'Alpha'},
+            harnessType  : 'opencode'
+        })).toEqual({family: 'unknown', engineTag: null});
+
+        // Non-string / absent inputs degrade cleanly to explicit unknown
+        for (const badId of [null, undefined, 42, '   ']) {
+            expect(resolveIdentityDisplay(badId)).toEqual({family: 'unknown', engineTag: null});
+        }
     });
 });

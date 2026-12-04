@@ -1074,8 +1074,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         const dto = await FleetControlBridge.fleetRoster();
 
         // the resolver was consulted once per agent, keyed by githubUsername
-        expect(calls).toContainEqual(['resolveIdentityDisplay', 'neo-gpt-euclid', {harnessType: 'codex'}]);
-        expect(calls).toContainEqual(['resolveIdentityDisplay', 'guest-agent', {harnessType: 'claude-code'}]);
+        expect(calls).toContainEqual(['resolveIdentityDisplay', 'neo-gpt-euclid', {harnessType: 'codex', planeIdentity: null}]);
+        expect(calls).toContainEqual(['resolveIdentityDisplay', 'guest-agent', {harnessType: 'claude-code', planeIdentity: null}]);
 
         expect(dto.rows).toHaveLength(2);
         expect(dto.rows[0]).toMatchObject({
@@ -1099,32 +1099,82 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         expect(dto.capabilities.runtime.state).toBe('wired');
     });
 
-    test('fleetRoster defaults the resolver to the identity-roots join when not injected — family real, engineTag honestly null', async () => {
-        registryStub.listAgents        = () => [{id: 'neo-gpt-euclid', githubUsername: 'neo-gpt-euclid', harnessType: 'codex'}];
-        managerStub.fleetRepoStatus    = () => [];
-        managerStub.fleetRuntimeStatus = () => [];
+    test('fleetRoster reads non-Neo display facts from the presence plane without leaking local team seeds', async () => {
+        registryStub.listAgents = () => [
+            {id: 'alpha',  githubUsername: 'acme-alpha',     harnessType: 'opencode'},
+            {id: 'beta',   githubUsername: 'acme-beta',      harnessType: 'codex-desktop', displayName: 'Registry Beta'},
+            {id: 'euclid', githubUsername: 'neo-gpt-euclid', harnessType: 'opencode'},
+            {id: 'euclid-desk', githubUsername: 'neo-gpt-euclid', harnessType: 'claude-desktop'}
+        ];
+        managerStub.fleetRepoStatus     = () => [];
+        managerStub.fleetRuntimeStatus  = () => [];
+        managerStub.fleetPresenceStatus = () => readFleetPresenceSnapshot({
+            agents      : registryStub.listAgents(),
+            readPresence: async () => ({agents: [
+                {identity: '@acme-alpha', state: 'online', name: 'Alpha', family: 'claude', signals: {}},
+                {identity: '@acme-beta',  state: 'online', name: 'Plane Beta', family: 'gemini', signals: {}}
+            ]})
+        });
 
-        const [row] = (await FleetControlBridge.fleetRoster()).rows;
+        const rows = (await FleetControlBridge.fleetRoster()).rows;
 
-        // compare against the LIVE root: family is the stable identity fact the roots CAN answer;
-        // engineTag stays null until a truthful current-engine source exists (session/era metadata)
-        expect(row.family).toBe('gpt');
-        expect(row.engineTag).toBeNull();
+        // Plane facts flow to the DTO (`family` and missing `displayName`), while an explicit registry displayName wins
+        expect(rows[0]).toMatchObject({id: 'alpha', family: 'claude', displayName: 'Alpha', engineTag: null});
+        expect(rows[1]).toMatchObject({id: 'beta',  family: 'gemini', displayName: 'Registry Beta', engineTag: null});
+
+        // A local team handle absent from the connected plane gets NO static-root answer:
+        // any-provider yields explicit 'unknown'; single-vendor harness uses its declared family
+        expect(rows[2]).toMatchObject({id: 'euclid',      family: 'unknown', engineTag: null});
+        expect(rows[3]).toMatchObject({id: 'euclid-desk', family: 'claude',  engineTag: null});
     });
 
-    test('fleetRoster derives unseeded families from the current definition and preserves seeded identity', async () => {
-        const guest = {id: 'new-seat', githubUsername: 'unseeded-seat', harnessType: 'codex-desktop'};
+    test('fleetRoster emits explicit unknown family when the plane cannot answer and no single-vendor harness applies', async () => {
         registryStub.listAgents = () => [
-            guest,
-            {id: 'any-provider', githubUsername: 'unseeded-open', harnessType: 'opencode'},
-            {id: 'known', githubUsername: 'neo-gpt-euclid', harnessType: 'claude-desktop'}
+            {id: 'unanswered', githubUsername: 'unanswered-seat', harnessType: 'opencode'},
+            {id: 'absent',     githubUsername: 'absent-seat',     harnessType: 'native-neo'}
         ];
         managerStub.fleetRepoStatus    = () => [];
         managerStub.fleetRuntimeStatus = () => [];
 
+        const unreadRows = (await FleetControlBridge.fleetRoster()).rows;
+
+        expect(unreadRows.map(({id, family, engineTag}) => [id, family, engineTag])).toEqual([
+            ['unanswered', 'unknown', null],
+            ['absent',     'unknown', null]
+        ]);
+
+        managerStub.fleetPresenceStatus = () => readFleetPresenceSnapshot({
+            agents      : registryStub.listAgents(),
+            readPresence: async () => ({agents: []})
+        });
+
+        const absentRows = (await FleetControlBridge.fleetRoster()).rows;
+
+        expect(absentRows.map(({id, family, engineTag}) => [id, family, engineTag])).toEqual([
+            ['unanswered', 'unknown', null],
+            ['absent',     'unknown', null]
+        ]);
+    });
+
+    test('fleetRoster derives families from declared single-vendor harnesses when the plane is absent and lets plane family override harness', async () => {
+        const guest = {id: 'new-seat', githubUsername: 'unseeded-seat', harnessType: 'codex-desktop'};
+        registryStub.listAgents = () => [
+            guest,
+            {id: 'any-provider', githubUsername: 'unseeded-open', harnessType: 'opencode'},
+            {id: 'plane-owned',  githubUsername: 'acme-claude',   harnessType: 'codex-desktop'}
+        ];
+        managerStub.fleetRepoStatus     = () => [];
+        managerStub.fleetRuntimeStatus  = () => [];
+        managerStub.fleetPresenceStatus = () => readFleetPresenceSnapshot({
+            agents      : registryStub.listAgents(),
+            readPresence: async () => ({agents: [
+                {identity: '@acme-claude', state: 'online', name: 'Acme Claude', family: 'claude', signals: {}}
+            ]})
+        });
+
         const rows = (await FleetControlBridge.fleetRoster()).rows;
         expect(rows.map(({id, family}) => [id, family])).toEqual([
-            ['new-seat', 'gpt'], ['any-provider', null], ['known', 'gpt']
+            ['new-seat', 'gpt'], ['any-provider', 'unknown'], ['plane-owned', 'claude']
         ]);
         expect(rows[0].engineTag).toBeNull();
         expect(rows[0].participationStatus).toBeNull();

@@ -741,11 +741,9 @@ class FleetControlBridge extends Base {
     publishSwitchStore = null
 
     /**
-     * Identity-display resolver seam — maps a fleet agent onto its identity-root display facts
+     * Identity-display resolver seam — maps a fleet agent onto its plane-sourced display facts
      * (`{family, engineTag}`) for the {@link #fleetRoster} assembler join. Defaults (via
-     * {@link getIdentityResolver}) to `resolveIdentityDisplay` over the flat identity roots; inject
-     * a stub in tests. A plain injectable field, mirroring `registry` / `manager` — and the single
-     * re-point site when the EmbodiedEpisode era schema supersedes the flat roots.
+     * {@link getIdentityResolver}) to `resolveIdentityDisplay`; inject a stub in tests.
      * @member {Function|null} identityResolver=null
      */
     identityResolver = null
@@ -2260,31 +2258,30 @@ class FleetControlBridge extends Base {
      * @summary READ-OBSERVE: the assembled fleet-roster cockpit snapshot — the DTO the FM cockpit's
      * fleet grid renders from. This is the **assembler** the ratified fleet↔identity join design places Brain-side:
      * it gathers the shipped reads (`listAgents` roster + `fleetStatus` repo state +
-     * `fleetRuntimeStatus` live process truth), joins each agent onto its identity-root display
-     * facts through the ONE {@link #getIdentityResolver} seam (`family` as era/display attribute,
-     * `engineTag` as current-model metadata — read-only, era-swap re-points the resolver, zero Body
-     * diff), stamps the launch-derived truth per agent (`launchable` = the family is in the
+     * `fleetRuntimeStatus` live process truth), joins each agent onto its plane-sourced display
+     * facts through the ONE {@link #getIdentityResolver} seam (`family` from the connected plane or
+     * single-vendor harness, `engineTag` as current-model metadata), stamps the launch-derived truth
+     * per agent (`launchable` = the family is in the
      * launch-templated subset; `authMode` = `'marker' | 'in-app' | 'env-key' | null` — both DERIVED at read
      * time from the launch seam, never a second hand-maintained list, so a family becomes
      * cockpit-launchable exactly when its template lands; `launchRefusal` = why the start verb refuses the
      * seat, or `null`: the seat's own refusal from the same {@link launchRefusalOf} the verb reads, else the reason of
      * the lifecycle's `startGate` while the Fleet refuses every Start), stamps each seat's participation
-     * from its identity node as the presence report carries it (`participationRead` says whether that report
+     * and display facts from the presence report (`participationRead` says whether that report
      * answered), and hands the enriched agents to the Body-side pure map (`createFleetCockpitStatus` — which never
      * imports `ai/graph` or the Brain launch seam; the hemisphere boundary holds, the Body only hoists what arrives
      * stamped). The same gate rides the DTO once as `startGate`, since a seat's own refusal hides it on that row.
      *
      * Rides the authenticated `registryBridge` as a **read** verb; it carries NO lifecycle-write /
-     * restart authority (the R3 read-observe ÷ lifecycle-write seam). An agent without an identity
-     * root can use its declared harness family; unknown families remain unclassified. Activity
-     * stays on its own {@link #fleetActivity} verb. Lane stamps read the lanes that source holds
+     * restart authority (the R3 read-observe ÷ lifecycle-write seam). A seat absent from the plane
+     * can use its declared single-vendor harness family; unknown families emit `'unknown'` explicitly.
+     * Activity stays on its own {@link #fleetActivity} verb. Lane stamps read the lanes that source holds
      * (`readHeldLaneSnapshot`) synchronously; this read never requests another page of its own.
      * @returns {Object} the serializable cockpit DTO `{sources, capabilities, startGate, operatorPresence, rows, events}`.
      */
     async fleetRoster() {
         const
             me             = this,
-            registry       = me.getRegistry(),
             manager        = me.getManager(),
             resolve        = me.getIdentityResolver(),
             presenceWrites = me.operatorPresenceWrites;
@@ -2312,12 +2309,13 @@ class FleetControlBridge extends Base {
             presenceById = new Map((presence?.states ?? []).map(entry => [entry.agentId, entry])),
             startGate    = manager.getLifecycleService().startGate();
 
-        const agents = (registry.listAgents() ?? []).map(agent => {
+        const agents = (me.getRegistry().listAgents() ?? []).map(agent => {
             const entry = presenceById.get(agent.id);
 
             return {
                 ...agent,
-                ...resolve(agent.githubUsername ?? agent.id, {harnessType: agent.harnessType}),
+                ...(!agent.displayName && entry?.identityDisplay?.displayName ? {displayName: entry.identityDisplay.displayName} : {}),
+                ...resolve(agent.githubUsername ?? agent.id, {harnessType: agent.harnessType, planeIdentity: entry?.identityDisplay ?? null}),
                 participationStatus: entry?.participation?.status ?? null,
                 participationReason: entry?.participation?.reason ?? null,
                 participationSince : entry?.participation?.since ?? null,
