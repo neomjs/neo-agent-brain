@@ -150,11 +150,11 @@ test.describe('ai/daemons/wake/daemon delegation boundary', () => {
             }
         });
 
-        // Wait a microtask tick to confirm beforeDispatch did not run eagerly before attempt #1 finishes.
+        // Wait a microtask tick to confirm beforeDispatch did not run eagerly before the first attempt finishes.
         await Promise.resolve();
         expect(events).toEqual(['first:spawn-start']);
 
-        // Flip presence stale while attempt #1 still holds the serialized deliveryPromise slot.
+        // Flip presence stale while the first attempt still holds the serialized deliveryPromise slot.
         presenceFresh = false;
         releaseFirst();
 
