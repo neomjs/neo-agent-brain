@@ -18,12 +18,14 @@ import {
     ROTATION_SUPERSEDED,
     SESSION_ROTATE_EVENT_TYPE,
     SYSTEM_EVENTS_UNAVAILABLE,
+    SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
     buildRotationEnvelope,
+    isPreActivationSystemEventsFailure,
     isPreKeystrokeFailure,
     isPreSessionFailure
 } from '../../../../../../ai/daemons/wake/sessionRotation.mjs';
 
-const PRE_ACTIVATION_600 = '1306:1518: execution error: System Events unavailable before activation: Application isn’t running. (-600) (-2700)';
+const PRE_ACTIVATION_600 = `1306:1518: execution error: ${SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION}: Application isn’t running. (-600) (-2700)`;
 const PROMPT             = '/context-recovery Fresh session for @neo-opus-grace';
 
 const wakeRecord = (overrides = {}) => ({
@@ -126,15 +128,18 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         const addressedScript = buildOsascriptArgs({appName: 'Claude', digest: 'ping', instancePid: 4242}).join('\n');
         const bundleScript    = buildOsascriptArgs({appName: 'Claude', digest: 'ping', instancePid: null}).join('\n');
 
-        expect(addressedScript).toContain('System Events unavailable before activation: ');
-        expect(addressedScript.indexOf('System Events unavailable before activation: '))
+        const marker = `${SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION}: `;
+
+        expect(addressedScript).toContain(marker);
+        expect(addressedScript.indexOf(marker))
             .toBeLessThan(addressedScript.indexOf('set savedClipboard'));
         expect(addressedScript).toContain('if errMsg is "Exact target process missing" or errMsg is "Exact target process changed" then error errMsg number errNum');
 
-        expect(bundleScript).toContain('System Events unavailable before activation: ');
-        expect(bundleScript.indexOf('System Events unavailable before activation: '))
+        expect(bundleScript).toContain(marker);
+        expect(bundleScript.indexOf(marker))
             .toBeLessThan(bundleScript.indexOf('set savedClipboard'));
 
+        expect(isPreActivationSystemEventsFailure(PRE_ACTIVATION_600)).toBe(true);
         expect(isPreKeystrokeFailure(PRE_ACTIVATION_600)).toBe(true);
         expect(isPreSessionFailure(PRE_ACTIVATION_600)).toBe(true);
 

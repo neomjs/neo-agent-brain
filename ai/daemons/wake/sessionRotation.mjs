@@ -97,7 +97,7 @@ export const SYSTEM_EVENTS_UNAVAILABLE = 'system-events-unavailable';
  * cannot answer.
  * @type {String}
  */
-export const SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION = 'System Events unavailable before activation:';
+export const SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION = 'System Events unavailable before activation';
 
 /**
  * How soon the receiver asks a deferred rotation again, instead of at its next periodic re-drain.
@@ -289,7 +289,7 @@ export function seatHolderKey(record) {
  * @returns {Boolean}
  */
 export function isPreActivationSystemEventsFailure(reason) {
-    return /System Events unavailable before activation/i.test(String(reason ?? ''))
+    return String(reason ?? '').toLowerCase().includes(SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION.toLowerCase())
 }
 
 /**

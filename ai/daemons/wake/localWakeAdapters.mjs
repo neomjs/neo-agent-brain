@@ -25,6 +25,7 @@ import {
     ROTATION_EXPIRED,
     ROTATION_SCREEN_LOCKED,
     SYSTEM_EVENTS_UNAVAILABLE,
+    SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
     evaluateHumanInput,
     isPreActivationSystemEventsFailure,
     isPreSessionFailure,
@@ -909,7 +910,7 @@ export function processAutomationIdLines(indent = '  ') {
         '-e', `${indent}  end tell`,
         '-e', `${indent}on error errMsg number errNum`,
         '-e', `${indent}  if errMsg is "Exact target process missing" or errMsg is "Exact target process changed" then error errMsg number errNum`,
-        '-e', `${indent}  error "System Events unavailable before activation: " & errMsg & " (" & errNum & ")"`,
+        '-e', `${indent}  error "${SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION}: " & errMsg & " (" & errNum & ")"`,
         '-e', `${indent}end try`
     ];
 }
@@ -980,7 +981,7 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
             '-e', '  try',
             '-e', '    tell application "System Events" to get count of application processes',
             '-e', '  on error errMsg number errNum',
-            '-e', '    error "System Events unavailable before activation: " & errMsg & " (" & errNum & ")"',
+            '-e', `    error "${SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION}: " & errMsg & " (" & errNum & ")"`,
             '-e', '  end try'
         ]),
         '-e', '  try',

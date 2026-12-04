@@ -70,15 +70,17 @@ const SYSTEM_EVENTS_PROC_NAME  = 'System Events';
  * }}
  */
 export function readSystemEventsHostState({platform = process.platform, spawnSyncFn = spawnSync} = {}) {
+    const emptyState = status => ({
+        status,
+        pids                : [],
+        states              : {},
+        registrationReadable: false,
+        registeredPid       : null,
+        stuckPids           : []
+    });
+
     if (platform !== 'darwin') {
-        return {
-            status              : 'unsupported',
-            pids                : [],
-            states              : {},
-            registrationReadable: false,
-            registeredPid       : null,
-            stuckPids           : []
-        };
+        return emptyState('unsupported');
     }
 
     const pgrepResult = spawnSyncFn('pgrep', ['-x', SYSTEM_EVENTS_PROC_NAME], {
@@ -87,36 +89,15 @@ export function readSystemEventsHostState({platform = process.platform, spawnSyn
     });
 
     if (!pgrepResult || pgrepResult.error || pgrepResult.signal) {
-        return {
-            status              : 'unreadable',
-            pids                : [],
-            states              : {},
-            registrationReadable: false,
-            registeredPid       : null,
-            stuckPids           : []
-        };
+        return emptyState('unreadable');
     }
 
     if (pgrepResult.status === 1) {
-        return {
-            status              : 'absent',
-            pids                : [],
-            states              : {},
-            registrationReadable: false,
-            registeredPid       : null,
-            stuckPids           : []
-        };
+        return emptyState('absent');
     }
 
     if (pgrepResult.status !== 0) {
-        return {
-            status              : 'unreadable',
-            pids                : [],
-            states              : {},
-            registrationReadable: false,
-            registeredPid       : null,
-            stuckPids           : []
-        };
+        return emptyState('unreadable');
     }
 
     const pids = String(pgrepResult.stdout || '')
@@ -125,14 +106,7 @@ export function readSystemEventsHostState({platform = process.platform, spawnSyn
         .filter(pid => Number.isInteger(pid) && pid > 0);
 
     if (pids.length === 0) {
-        return {
-            status              : 'absent',
-            pids                : [],
-            states              : {},
-            registrationReadable: false,
-            registeredPid       : null,
-            stuckPids           : []
-        };
+        return emptyState('absent');
     }
 
     const states = {};
