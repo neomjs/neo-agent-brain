@@ -242,8 +242,8 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
         })));
     }
 
-    /** @summary Validates and retains one non-baseline operation inside the active journal transaction. */
-    function prepareInTransaction(operation, retryToken, entries, save, records) {
+    /** @summary Validates a non-baseline intent and derives its durable retry key once. */
+    function checkIntent(operation, retryToken) {
         const checked = validateIdentityPublicationOperation(operation);
         if (!checked.valid) throw refused(checked.code);
         operation = checked.operation;
@@ -252,13 +252,18 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
         if (manual ? !isIdentityPublicationIdentifier(retryToken) : retryToken !== null) throw refused('invalid-retry-token');
         const intentKey = manual ? familyIntentKey({planeId: target.planeId, principal: operation.operatorPrincipal,
             seatId: operation.binding.seatId, retryToken}) : null;
+        return {checked, intentKey};
+    }
 
-        const byId     = entries.find(entry => entry.checked.operation.operationId === operation.operationId);
-        const byIntent = intentKey && entries.find(entry => entry.record.intentKey === intentKey);
+    /** @summary Retains the validated intent against the current journal transaction. */
+    function prepareInTransaction({checked, intentKey}, entries, save, records) {
+        const {operation} = checked;
+        const byId        = entries.find(entry => entry.checked.operation.operationId === operation.operationId);
+        const byIntent    = intentKey && entries.find(entry => entry.record.intentKey === intentKey);
         if (byId && byIntent && byId !== byIntent) throw refused('intent-conflict');
         const prior = byId || byIntent;
         if (prior) {
-            const sameOperation = manual
+            const sameOperation = intentKey
                 ? manualIntent(prior.checked.operation) === manualIntent(operation)
                 : prior.checked.digest === checked.digest;
             if (prior.record.intentKey !== intentKey || !sameOperation) throw refused('intent-conflict');
@@ -304,17 +309,12 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
                     const built = build(snapshotEntries(entries));
                     if (built?.skip) return built.entry;
                     if (built?.refused) return {state: 'refused', code: built.code};
-                    return prepareInTransaction(built?.operation, retryToken, entries, save, records);
+                    return prepareInTransaction(checkIntent(built?.operation, retryToken), entries, save, records);
                 });
             }
 
-            const checked = validateIdentityPublicationOperation(operation);
-            if (!checked.valid) throw refused(checked.code);
-            if (checked.operation.kind === 'baseline') throw refused('baseline-requires-qualified-capture');
-            const manual = DECLARATION.has(checked.operation.kind);
-            if (manual ? !isIdentityPublicationIdentifier(retryToken) : retryToken !== null) throw refused('invalid-retry-token');
-
-            return transact((entries, save, records) => prepareInTransaction(checked.operation, retryToken, entries, save, records));
+            const intent = checkIntent(operation, retryToken);
+            return transact((entries, save, records) => prepareInTransaction(intent, entries, save, records));
         },
 
         /** @summary Reads the status and exact logical bytes retained for an original operation. */

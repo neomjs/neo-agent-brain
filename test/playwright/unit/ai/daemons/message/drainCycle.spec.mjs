@@ -146,6 +146,42 @@ test.describe('Neo.ai.daemons.message.drainCycle', () => {
         expect(jobs[1]).toEqual({name: 'message-graph-integrity-repair', result: 'repaired'});
     });
 
+    test('skips tracking message-graph-integrity-repair during cadence cooldown', async () => {
+        let   clock       = 1000;
+        let   repairCalls = 0;
+        const tracked     = [];
+
+        const afterCycle = createMessageGraphIntegrityRepairCadence({
+            async repairMessageGraphIntegrity() {
+                repairCalls++;
+                return {scanned: 0, intact: 0, repaired: 0, failed: 0, cohortStamped: 0, deferredCandidateCount: 0};
+            }
+        }, {intervalMs: 60_000, now: () => clock});
+
+        const loop = startMessageDrainLoop({
+            getConfig   : () => ({dir: tmpDir, batchSize: 5, maxRetries: 0, backoffBaseMs: 1, pollIntervalMs: 10}),
+            getProcessor: () => async () => ({drained: 0, failed: 0, deferred: 0}),
+            afterCycle,
+            now         : () => clock,
+            trackJob    : async (name, fn) => {
+                tracked.push(name);
+                return fn();
+            }
+        });
+
+        try {
+            await expect.poll(() => tracked.filter(n => n === 'message-wal-drain').length).toBeGreaterThanOrEqual(4);
+            expect(repairCalls).toBe(1);
+            expect(tracked.filter(n => n === 'message-graph-integrity-repair')).toHaveLength(1);
+
+            clock += 60_000;
+            await expect.poll(() => repairCalls).toBe(2);
+            expect(tracked.filter(n => n === 'message-graph-integrity-repair')).toHaveLength(2);
+        } finally {
+            loop.stop();
+        }
+    });
+
     test('without a replay processor, the cycle skips WAL reads instead of doing active no-op work', async () => {
         await seed('MESSAGE:deferred');
 

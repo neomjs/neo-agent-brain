@@ -4,27 +4,15 @@ import os             from 'node:os';
 import path           from 'node:path';
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import {setup}                                  from '../../../../setup.mjs';
-import FleetRegistryService                     from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
-import {openFamilyPublicationJournal}           from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
-import {stringifyCanonicalJson}                 from '../../../../../../ai/services/shared/canonicalJson.mjs';
-import {familyLineageHead, familyMembershipKey} from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {setup}                                                         from '../../../../setup.mjs';
+import FleetRegistryService                                            from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import {openFamilyPublicationJournal}                                  from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {familyMembershipKey}                                           from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {issuer, lineage, observation, target, writePublicationJournal} from './fixtures/familyPublicationFixture.mjs';
 
 setup();
 
-const target  = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'}, issuer = 'fleet-issuer';
-const lineage = {issuer, reservation: {attemptId: 'first-attempt', kid: 'key-a',
-    originRunId: '11111111-1111-4111-8111-111111111111'}, fingerprint: 'sha256:' + 'a'.repeat(64)};
-lineage.head = familyLineageHead({planeId: target.planeId, ...lineage});
-
 let root, directory, source, requested;
-
-/** @summary Supplies a qualified complete absence or selected receipt from the isolated plane. */
-function observation(revision = 0, receipt = {state: 'not-requested'}, plane = target) {
-    return {state: 'available', publicationObservation: {version: 1, target: plane, revision,
-        baseline: revision === 0 ? 'absent' : 'present', lineage,
-        founding: {revision: 1, digest: 'sha256:' + 'b'.repeat(64)}, receipt}};
-}
 
 /** @summary Reopens the real journal from disk under the same independently held owner binding. */
 function journal() {
@@ -51,14 +39,13 @@ function forgeResponse(url, {headers, redirect}) {
 
 /** @summary Enters baseline preparation through the actual registry owner. */
 function prepare(fetchFn = forgeResponse) {
-    return FleetRegistryService.preparePublicationBaseline({journal: journal(), expectedLineage: lineage, fetchFn});
+    return FleetRegistryService.preparePublicationBaseline({journal: journal(), expectedLineage: lineage(), fetchFn});
 }
 
 test.beforeEach(() => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-publication-baseline-')));
     directory = path.join(root, 'journal');
-    fs.mkdirSync(directory, {mode: 0o700});
-    fs.writeFileSync(path.join(directory, 'publication-intents.json'), stringifyCanonicalJson({version: 1, target, issuer, entries: []}) + '\n', {mode: 0o600});
+    writePublicationJournal(directory);
     FleetRegistryService.dataDir = root;
     source = () => observation();
     requested = [];
@@ -80,7 +67,7 @@ test('captures every registry binding and retains the exact operation after reop
         {seatId: 'bob', subject: {authProvider: 'gitlab', providerBaseUrl: 'https://gitlab.example/api/v4', providerUserId: '12', providerUsername: 'bob'}}
     ]);
     expect(new Set(result.operation.bindings.map(binding => binding.incarnation)).size).toBe(2);
-    expect(requested).toEqual([{expectedLineage: lineage}]);
+    expect(requested).toEqual([{expectedLineage: lineage()}]);
 
     define('carol');
     expect(await prepare(() => {throw new Error('an existing baseline does not re-probe forge accounts');})).toEqual(result);
@@ -158,7 +145,7 @@ test('a dispatched baseline recovers only its selected qualified receipt and hol
         bindingIds       : prepared.operation.bindings.map(binding => familyMembershipKey({planeId: target.planeId, ...binding}))};
     source = () => observation(1, {state: 'found', operationId, digest: prepared.digest, result: receipt});
     expect(await prepare()).toMatchObject({state: 'accepted', canonicalOperation: prepared.canonicalOperation, receipt});
-    expect(requested.at(-1)).toEqual({expectedLineage: lineage, operationId});
+    expect(requested.at(-1)).toEqual({expectedLineage: lineage(), operationId});
     expect(journal().recordDispatch(following.operationId)).toMatchObject({state: 'dispatched'});
 });
 

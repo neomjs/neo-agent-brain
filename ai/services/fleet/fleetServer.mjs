@@ -1401,9 +1401,6 @@ export async function startFleetServer(options={}) {
     // server's independently observed plane target and real SeatOperatorRegistry-backed FleetRegistryService.
     // Fail-soft when journal/snapshot/issuer dependencies are not provisioned on this composition.
     const
-        observedTarget  = app.fleetObservedPlane?.planeId && app.fleetObservedPlane?.dataRoot
-            ? {planeId: app.fleetObservedPlane.planeId, dataRoot: app.fleetObservedPlane.dataRoot}
-            : null,
         manualFamilyAct = options.manualFamilyAct ?? null,
         manualBridge    = options.bridge ?? FleetControlBridge,
         manualHandler   = wireManualFamilyActHandler({

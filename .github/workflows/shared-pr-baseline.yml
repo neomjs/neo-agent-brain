@@ -29,3 +29,7 @@ jobs:
       team_roster_repository: neomjs/neo-agent-brain
       team_roster_path: ai/graph/agentCoAuthorEmails.mjs
       guides: true
+      guards: |
+        [
+          {"name":"file sizes","run":"npm run ai:check-file-sizes -- --base \"$BASE_SHA\" --pr-body-file \"$BODY_FILE\""}
+        ]

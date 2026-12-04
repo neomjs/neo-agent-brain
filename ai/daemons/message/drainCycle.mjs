@@ -143,6 +143,7 @@ export function createMessageGraphIntegrityRepairCadence(mailboxService, {interv
 
     hook.getLastSummary = () => lastSummary;
     hook.getDigest      = () => ({...digest});
+    hook.isDue          = () => !running && (lastRunAt === null || now() - lastRunAt >= intervalMs);
 
     return hook;
 }
@@ -298,7 +299,7 @@ export function startMessageDrainLoop({getConfig, getProcessor = () => null, log
                 log('INFO', `Message WAL drain cycle: ${JSON.stringify(summary)}`);
             }
 
-            if (afterCycle) {
+            if (afterCycle && (typeof afterCycle.isDue !== 'function' || afterCycle.isDue())) {
                 await trackJob('message-graph-integrity-repair', () => afterCycle(summary));
             }
         } catch (error) {
