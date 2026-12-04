@@ -2,8 +2,11 @@ import {test, expect} from '@playwright/test';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
 import {setup} from '../../../../setup.mjs';
-import IdentityPublicationClient, {createIdentityPublicationClient, validateIdentityPublicationSnapshot}
-    from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
+import IdentityPublicationClient, {
+    createIdentityPublicationClient,
+    validateIdentityPublicationLineage,
+    validateIdentityPublicationSnapshot
+} from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
 import * as publicationClient from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
 import {familyAdmissionKey, familyLineageHead, familyMembershipKey}
     from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
@@ -449,4 +452,172 @@ test('closing a publication observation during proof prevents a late tool read',
         expect(calls.some(call => call.name === 'get_identity_publication_snapshot')).toBe(false);
         expect(sessions[0]).toMatchObject({closed: 1, terminated: 1});
     } finally {release(); await client.close(); client.destroy();}
+});
+
+/** @summary Builds a bound `get_identity_publication_lineage` wire witness matching `expectedLineage()`. */
+function boundLineageResponse(patch = {}) {
+    const lineage = expectedLineage();
+    return {
+        state      : 'bound',
+        target     : {...target},
+        issuer     : lineage.issuer,
+        reservation: {...lineage.reservation},
+        head       : lineage.head,
+        fingerprint: lineage.fingerprint,
+        ...patch
+    };
+}
+
+test('validateIdentityPublicationLineage accepts a bound witness and returns detached frozen trust', () => {
+    const input  = boundLineageResponse();
+    const result = validateIdentityPublicationLineage(input, target);
+
+    expect(result).toEqual({
+        valid        : true,
+        verifierTrust: {
+            state  : 'available',
+            target,
+            issuer : 'issuer-a',
+            lineage: expectedLineage(),
+            keys   : [{kid: 'key-a', fingerprint: expectedLineage().fingerprint}]
+        }
+    });
+    expect(Object.isFrozen(result.verifierTrust)).toBe(true);
+    expect(Object.isFrozen(result.verifierTrust.keys)).toBe(true);
+    expect(Object.isFrozen(result.verifierTrust.keys[0])).toBe(true);
+    expect(Object.isFrozen(result.verifierTrust.lineage.reservation)).toBe(true);
+
+    input.reservation.kid = 'mutated-after';
+    expect(result.verifierTrust.keys[0].kid).toBe('key-a');
+});
+
+test('validateIdentityPublicationLineage fails closed on reserved, fenced, conflict, unadmitted, target-mismatch, and malformed payloads', () => {
+    const reservedHead = familyLineageHead({
+        planeId    : target.planeId,
+        issuer     : 'issuer-a',
+        reservation: expectedLineage().reservation,
+        fingerprint: null
+    });
+
+    for (const [label, payload, expectedCode] of [
+        ['reserved', {
+            state      : 'reserved',
+            target     : {...target},
+            issuer     : 'issuer-a',
+            reservation: expectedLineage().reservation,
+            head       : reservedHead,
+            fingerprint: null
+        }, 'publication-lineage-unbound'],
+        ['fenced', {state: 'fenced', target: {...target}, code: 'publication-restore-fenced'}, 'publication-restore-fenced'],
+        ['conflict key', {state: 'conflict', target: {...target}, code: 'lineage-key-conflict'}, 'lineage-key-conflict'],
+        ['conflict reservation', {state: 'conflict', target: {...target}, code: 'lineage-reservation-conflict'}, 'lineage-reservation-conflict'],
+        ['conflict rotation', {state: 'conflict', target: {...target}, code: 'lineage-rotation-required'}, 'lineage-rotation-required'],
+        ['unadmitted not provisioned', {state: 'unadmitted', target: {...target}, code: 'publication-not-provisioned'}, 'publication-not-provisioned'],
+        ['unadmitted lineage missing', {state: 'unadmitted', target: {...target}, code: 'lineage-missing'}, 'lineage-missing'],
+        ['unadmitted unrecognized code', {state: 'unadmitted', target: {...target}, code: 'arbitrary-untrusted-text'}, 'publication-lineage-unbound'],
+        ['target planeId mismatch', boundLineageResponse({target: {...target, planeId: 'other-plane'}}), 'family-lineage-target-mismatch'],
+        ['target dataRoot mismatch', boundLineageResponse({target: {...target, dataRoot: '/other'}}), 'family-lineage-target-mismatch'],
+        ['null payload', null, 'family-lineage-invalid'],
+        ['array payload', [], 'family-lineage-invalid'],
+        ['extra root key', boundLineageResponse({extra: true}), 'family-lineage-invalid'],
+        ['missing head', (() => {const v = boundLineageResponse(); delete v.head; return v;})(), 'family-lineage-invalid'],
+        ['extra target key', boundLineageResponse({target: {...target, extra: 1}}), 'family-lineage-invalid'],
+        ['bad head digest', boundLineageResponse({head: 'identity-family-lineage-head-' + '0'.repeat(64)}), 'family-lineage-invalid'],
+        ['bad fingerprint', boundLineageResponse({fingerprint: 'sha256:bad'}), 'family-lineage-invalid'],
+        ['bad originRunId', boundLineageResponse({reservation: {...expectedLineage().reservation, originRunId: 'not-a-uuid'}}), 'family-lineage-invalid'],
+        ['empty attemptId', boundLineageResponse({reservation: {...expectedLineage().reservation, attemptId: ''}}), 'family-lineage-invalid'],
+        ['invalid issuer', boundLineageResponse({issuer: ''}), 'family-lineage-invalid'],
+        ['invalid kid', boundLineageResponse({reservation: {...expectedLineage().reservation, kid: ''}}), 'family-lineage-invalid']
+    ]) {
+        expect(validateIdentityPublicationLineage(payload, target), label).toEqual({valid: false, code: expectedCode});
+    }
+
+    expect(validateIdentityPublicationLineage(boundLineageResponse(), {planeId: 'p', dataRoot: 'relative'}))
+        .toEqual({valid: false, code: 'family-lineage-invalid'});
+});
+
+test('IdentityPublicationClient#readLineage reads live bound trust without caching across calls', async () => {
+    let remote = boundLineageResponse();
+    const {client, calls} = fixture({response: () => remote});
+    try {
+        const first = await client.readLineage();
+        expect(first).toEqual({
+            state  : 'available',
+            target,
+            issuer : 'issuer-a',
+            lineage: expectedLineage(),
+            keys   : [{kid: 'key-a', fingerprint: expectedLineage().fingerprint}]
+        });
+        expect(Object.isFrozen(first)).toBe(true);
+        expect(Object.isFrozen(first.keys[0])).toBe(true);
+
+        remote = {state: 'fenced', target: {...target}, code: 'publication-restore-fenced'};
+        expect(await client.readLineage()).toEqual({state: 'unavailable', code: 'publication-restore-fenced'});
+
+        remote = boundLineageResponse();
+        expect((await client.readLineage()).state).toBe('available');
+        expect(calls.filter(call => call.name === 'connect')).toHaveLength(1);
+        expect(calls.filter(call => call.name === 'get_identity_publication_lineage')).toHaveLength(3);
+    } finally {await client.close(); client.destroy();}
+});
+
+test('IdentityPublicationClient#readLineage fails closed on non-bound, mismatched, malformed, reconnect-drift, and closed states', async () => {
+    for (const [label, remote, expectedCode] of [
+        ['reserved', {
+            state      : 'reserved',
+            target     : {...target},
+            issuer     : 'issuer-a',
+            reservation: expectedLineage().reservation,
+            head       : familyLineageHead({planeId: target.planeId, issuer: 'issuer-a', reservation: expectedLineage().reservation, fingerprint: null}),
+            fingerprint: null
+        }, 'publication-lineage-unbound'],
+        ['fenced', {state: 'fenced', target: {...target}, code: 'publication-restore-fenced'}, 'publication-restore-fenced'],
+        ['conflict', {state: 'conflict', target: {...target}, code: 'lineage-key-conflict'}, 'lineage-key-conflict'],
+        ['unadmitted', {state: 'unadmitted', target: {...target}, code: 'lineage-missing'}, 'lineage-missing'],
+        ['target-mismatch', boundLineageResponse({target: {...target, dataRoot: '/other'}}), 'family-lineage-target-mismatch'],
+        ['malformed', boundLineageResponse({head: 'forged'}), 'family-lineage-invalid'],
+        ['empty object', {}, 'publication-lineage-unbound'],
+        ['null response', null, 'family-source-unavailable']
+    ]) {
+        const {client} = fixture({response: () => remote});
+        try {
+            expect(await client.readLineage(), label).toEqual({state: 'unavailable', code: expectedCode});
+        } finally {await client.close(); client.destroy();}
+    }
+
+    // Reconnect re-proves identity and plane before repeating get_identity_publication_lineage
+    for (const options of [{identities: [identity, '@other']}, {targets: [target, {...target, dataRoot: '/other'}]}]) {
+        const {client, calls} = fixture({...options, response: () => {throw Object.assign(new Error('Session invalid'), {code: 404});}});
+        try {
+            expect((await client.readLineage()).state).toBe('unavailable');
+            expect(calls.filter(call => call.name === 'get_identity_publication_lineage')).toHaveLength(1);
+            expect(calls.filter(call => call.name === 'list_permissions')).toHaveLength(2);
+        } finally {await client.close(); client.destroy();}
+    }
+
+    // Closed client refuses reads immediately
+    const {client: closedClient, sessions} = fixture({response: () => boundLineageResponse()});
+    expect(await closedClient.connect()).toEqual({state: 'bound'});
+    await closedClient.close();
+    closedClient.destroy();
+    expect(await closedClient.readLineage()).toEqual({state: 'unavailable', code: 'family-source-closed'});
+    expect(sessions[0]).toMatchObject({closed: 1, terminated: 1});
+
+    // Closing mid-proof prevents late get_identity_publication_lineage read
+    let entered, release;
+    const reached = new Promise(resolve => {entered = resolve;}), pending = new Promise(resolve => {release = resolve;});
+    const {client: midCloseClient, calls: midCalls, sessions: midSessions} = fixture({
+        probe   : async () => {entered(); await pending;},
+        response: () => boundLineageResponse()
+    });
+    const reading = midCloseClient.readLineage();
+    await reached;
+    try {
+        const closing = midCloseClient.close();
+        release();
+        await closing;
+        expect(await reading).toEqual({state: 'unavailable', code: 'family-source-closed'});
+        expect(midCalls.some(call => call.name === 'get_identity_publication_lineage')).toBe(false);
+        expect(midSessions[0]).toMatchObject({closed: 1, terminated: 1});
+    } finally {release(); await midCloseClient.close(); midCloseClient.destroy();}
 });

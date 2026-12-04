@@ -15,6 +15,7 @@ import * as issuerModule from '../../../../../../ai/services/fleet/familyPublica
 import {
     PLANE_IDENTITY_PUBLICATION_PATH,
     assertNonComposedFleetHasNoPublicationCustody,
+    createComposedVerifierTrustReader,
     createFamilyPublicationIssuer,
     loadClass9SignerCustody,
     resolveComposedFleetPublicationCustody,
@@ -1451,8 +1452,17 @@ test('AC-3: composed startFleetServer boots cleanly with valid custody, logs saf
 
         expect(() => composedServer.createFamilyPublicationIssuer({
             journal,
-            authorize: async () => ({authorized: true})
+            authorize           : async () => ({authorized: true}),
+            resolveVerifierTrust: null
         })).toThrow('invalid-issuer-binding');
+
+        const defaultTrustIssuer = composedServer.createFamilyPublicationIssuer({
+            journal,
+            authorize: async () => ({authorized: true})
+        });
+        expect(await defaultTrustIssuer.issue({operationId: baseline.operationId, expectedLineage: lineage}))
+            .toMatchObject({state: 'refused', code: 'verifier-trust-unavailable'});
+        expect(journal.read(baseline.operationId).state).toBe('prepared');
 
         const serverIssuer = composedServer.createFamilyPublicationIssuer({
             journal,
@@ -1957,8 +1967,18 @@ test('RA-2: binds every signing key to independently qualified verifier trust ge
 
         expect(() => composedServer.createFamilyPublicationIssuer({
             journal,
-            authorize: async () => ({authorized: true})
+            authorize           : async () => ({authorized: true}),
+            resolveVerifierTrust: null
         })).toThrow('invalid-issuer-binding');
+
+        const defaultServerIssuer = composedServer.createFamilyPublicationIssuer({
+            journal,
+            authorize: async () => ({authorized: true})
+        });
+        expect(await defaultServerIssuer.issue({operationId: baseline.operationId, expectedLineage: lineage}))
+            .toMatchObject({state: 'refused', code: 'verifier-trust-unavailable'});
+        expect(journal.read(baseline.operationId).state).toBe('prepared');
+        expect(mcPostCount).toBe(0);
 
         let serverTrustImpl = () => buildVerifierTrust({lineage, keys: [{kid: 'kid-1', publicKey: key1.publicKey}]});
         let serverClockCalls = 0;
@@ -2007,4 +2027,627 @@ test('RA-2: binds every signing key to independently qualified verifier trust ge
         FleetManager.managedRoot = priorManagedRoot;
         FleetControlBridge.deploymentStateSource = priorBridgeDs;
     }
+});
+
+test('createComposedVerifierTrustReader enforces required resolvers, fails closed when unconfigured, and closes cleanly', async () => {
+    expect(() => createComposedVerifierTrustReader({
+        target                : {planeId: 'p', dataRoot: 'relative'},
+        resolvePlaneCredential: () => 'tok',
+        resolveViewerClaim    : async () => ({agentIdentityNodeId: '@viewer'})
+    })).toThrow('invalid-target');
+
+    expect(() => createComposedVerifierTrustReader({
+        target                : TARGET,
+        resolvePlaneCredential: null,
+        resolveViewerClaim    : async () => ({agentIdentityNodeId: '@viewer'})
+    })).toThrow('verifier-trust-reader-required');
+
+    expect(() => createComposedVerifierTrustReader({
+        target                : TARGET,
+        resolvePlaneCredential: () => 'tok',
+        resolveViewerClaim    : null
+    })).toThrow('verifier-trust-reader-required');
+
+    const key1 = generateCustodyKey('kid-1');
+    const lineage = makeLineage({kid: 'kid-1', fingerprint: key1.fingerprint});
+    let credential = '';
+    let viewerClaim = {agentIdentityNodeId: '@viewer'};
+    let sessionCloseCount = 0;
+
+    // Missing planeBase -> verifier-trust-unavailable
+    const emptyBaseReader = createComposedVerifierTrustReader({
+        planeBase             : '',
+        allowPlainHttpHosts   : [],
+        target                : TARGET,
+        resolvePlaneCredential: () => 'class3-token',
+        resolveViewerClaim    : async () => ({agentIdentityNodeId: '@viewer'})
+    });
+    expect(await emptyBaseReader.read()).toEqual({state: 'unavailable', code: 'verifier-trust-unavailable'});
+    await emptyBaseReader.close();
+
+    const reader = createComposedVerifierTrustReader({
+        planeBase             : 'https://plane.example.test',
+        allowPlainHttpHosts   : [],
+        target                : TARGET,
+        resolvePlaneCredential: () => credential,
+        resolveViewerClaim    : async () => viewerClaim,
+        createSession         : () => ({
+            client: {
+                async connect() {},
+                async close() {sessionCloseCount++;},
+                async callTool({name}) {
+                    if (name === 'list_permissions') return {structuredContent: {identity: '@viewer'}};
+                    if (name === 'healthcheck') return {structuredContent: {plane: {id: TARGET.planeId, dataRoot: TARGET.dataRoot}}};
+                    return {
+                        structuredContent: {
+                            state      : 'bound',
+                            target     : {...TARGET},
+                            issuer     : lineage.issuer,
+                            reservation: {...lineage.reservation},
+                            head       : lineage.head,
+                            fingerprint: lineage.fingerprint
+                        }
+                    };
+                }
+            },
+            transport: {async terminateSession() {}}
+        })
+    });
+
+    try {
+        // Missing class-3 plane bearer -> verifier-trust-unavailable
+        expect(await reader.read()).toEqual({state: 'unavailable', code: 'verifier-trust-unavailable'});
+
+        // Throwing credential resolver -> verifier-trust-unavailable
+        const throwingReader = createComposedVerifierTrustReader({
+            planeBase             : 'https://plane.example.test',
+            allowPlainHttpHosts   : [],
+            target                : TARGET,
+            resolvePlaneCredential: () => {throw new Error('aliased');},
+            resolveViewerClaim    : async () => ({agentIdentityNodeId: '@viewer'})
+        });
+        expect(await throwingReader.read()).toEqual({state: 'unavailable', code: 'verifier-trust-unavailable'});
+        await throwingReader.close();
+
+        // Missing viewer claim -> verifier-trust-unavailable
+        credential = 'class3-token';
+        viewerClaim = {agentIdentityNodeId: ''};
+        expect(await reader.read()).toEqual({state: 'unavailable', code: 'verifier-trust-unavailable'});
+
+        // Bound lineage -> available verifierTrust
+        viewerClaim = {agentIdentityNodeId: '@viewer'};
+        expect(await reader.read()).toEqual({
+            state  : 'available',
+            target : TARGET,
+            issuer : ISSUER,
+            lineage,
+            keys   : [{kid: 'kid-1', fingerprint: key1.fingerprint}]
+        });
+
+        await reader.close();
+        expect(sessionCloseCount).toBe(1);
+        expect(await reader.read()).toEqual({state: 'unavailable', code: 'verifier-trust-unavailable'});
+    } finally {
+        await reader.close();
+    }
+});
+
+test('end-to-end composed startFleetServer acquires live verifier trust from MC get_identity_publication_lineage via loopback /mc/* forwarder', () => {
+    const e2eDir = path.join(tmpRoot, 'e2e-composed-trust');
+    fs.mkdirSync(e2eDir, {recursive: true});
+
+    const script = `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import http from 'node:http';
+        import path from 'node:path';
+        import {registerHooks} from 'node:module';
+        import {generateKeyPairSync} from 'node:crypto';
+        import {parse} from 'acorn';
+        import Database from 'better-sqlite3';
+
+        const rootUrl = ${JSON.stringify(ROOT_URL)}, e2eDir = ${JSON.stringify(e2eDir)};
+        const url = rel => new URL(rel, rootUrl).href;
+
+        await import('neo.mjs/src/Neo.mjs');
+        await import('neo.mjs/src/core/_export.mjs');
+
+        const RequestContextService = (await import(url('ai/mcp/server/shared/services/RequestContextService.mjs'))).default;
+        const {stringifyCanonicalJson: canonical} = await import(url('ai/services/shared/canonicalJson.mjs'));
+        const {familyLineageHead} = await import(url('ai/services/shared/identityPublicationKeys.mjs'));
+        const {compileIdentityPublicationBoot} = await import(url('ai/services/memory-core/helpers/identityPublicationBoot.mjs'));
+        const {compileFoundingFamilySeed} = await import(url('ai/graph/identityFoundingSeed.mjs'));
+        const {consumeIdentityPublicationBoot, readIdentityPublicationLineage} = await import(url('ai/services/memory-core/helpers/identityPublicationLineage.mjs'));
+        const {admitIdentityPublication, readIdentityPublicationSnapshot} = await import(url('ai/services/memory-core/helpers/identityPublicationAdmission.mjs'));
+        const {installIdentityFoundingSource} = await import(url('ai/services/memory-core/helpers/identityFoundingStorage.mjs'));
+        const {fenceIdentityPublication} = await import(url('ai/services/memory-core/helpers/identityPublicationFence.mjs'));
+        const {openFamilyPublicationJournal} = await import(url('ai/services/fleet/familyPublicationJournal.mjs'));
+        const {PLANE_IDENTITY_PUBLICATION_PATH} = await import(url('ai/services/fleet/familyPublicationIssuer.mjs'));
+        const FleetControlBridge = (await import(url('ai/services/fleet/FleetControlBridge.mjs'))).default;
+        const FleetManager = (await import(url('ai/services/fleet/FleetManager.mjs'))).default;
+        const {startFleetServer} = await import(url('ai/services/fleet/fleetServer.mjs'));
+
+        let db = new Database(':memory:');
+        const initSchema = database => {
+            database.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL); CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT NOT NULL);');
+        };
+        initSchema(db);
+
+        const target = {planeId: 'mc-fleet-e2e', dataRoot: path.join(e2eDir, 'plane-root')};
+        const issuerId = 'fleet-issuer-e2e';
+        const key1 = generateKeyPairSync('ed25519');
+        const keyOther = generateKeyPairSync('ed25519');
+        const priv1B64 = key1.privateKey.export({format: 'der', type: 'pkcs8'}).toString('base64url');
+        const pub1B64  = key1.publicKey.export({format: 'der', type: 'spki'}).toString('base64url');
+        const privOtherB64 = keyOther.privateKey.export({format: 'der', type: 'pkcs8'}).toString('base64url');
+        const reservation = {attemptId: 'e2e-attempt', kid: 'e2e-kid-1', originRunId: '123e4567-e89b-42d3-a456-426614174000'};
+        const reserveText = canonical({version: 1, target, issuer: issuerId, reservation, trust: null});
+        const boundText = canonical({version: 1, target, issuer: issuerId, reservation, trust: [{kid: reservation.kid, publicKey: pub1B64}]});
+        const expectedLineage = {
+            issuer     : issuerId,
+            reservation: {...reservation},
+            fingerprint: compileIdentityPublicationBoot(boundText, target).descriptor.trust[0].fingerprint
+        };
+        expectedLineage.head = familyLineageHead({planeId: target.planeId, ...expectedLineage});
+
+        const seed = compileFoundingFamilySeed({
+            identities: [{id: '@founder', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}],
+            subjects  : [{identityKey: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: 'founder'}}]
+        });
+        const foundingText = canonical({sourceRevision: 'e2e-founding-rev', seed});
+        const config = {
+            identityPublicationBoot    : null,
+            identityPublicationFounding: null,
+            plane                      : {id: target.planeId, dataRoot: target.dataRoot},
+            transport                  : 'streamable-http',
+            mcpHttpHost                : '127.0.0.1',
+            mcpListenHost              : '127.0.0.1',
+            mcpHttpPort                : 0,
+            fleet                      : {cockpitOrigins: ['http://127.0.0.1:8080']},
+            orchestrator               : {wakeDispatch: {}},
+            auth                       : {
+                mode                   : 'github-pat',
+                githubApiBaseUrl       : 'https://forge.fixture',
+                patCacheTtlSeconds     : 60,
+                patStaleGraceSeconds   : 0,
+                patDiskCachePath       : '',
+                patValidationTimeoutMs : 1000,
+                allowedUsers           : [],
+                pinFirstProviderSubject: false,
+                host                   : null,
+                issuerUrl              : null,
+                trustProxyIdentity     : false
+            }
+        };
+
+        let installedResolve;
+        let installedPromise = new Promise(resolve => {installedResolve = resolve;});
+        let lineageReadCalls = 0;
+        const noop = new Proxy({}, {get: (_t, prop) => prop === 'then' ? undefined : () => undefined});
+        const health = new Proxy({recordStartupDependency() {}, ensureHealthy: () => {throw new Error('stub');}},
+            {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        const graph = new Proxy({
+            async ready() {},
+            consumeIdentityPublicationBoot: (text, resolvedTarget) => consumeIdentityPublicationBoot(db, text, resolvedTarget),
+            installIdentityFoundingSource: opts => {const r = installIdentityFoundingSource(db, opts); installedResolve(); return r;},
+            admitIdentityPublication: (token, opts) => admitIdentityPublication(db, token, opts),
+            readIdentityPublicationSnapshot: opts => readIdentityPublicationSnapshot(db, opts),
+            readIdentityPublicationLineage: (text, resolvedTarget) => {
+                lineageReadCalls++;
+                return readIdentityPublicationLineage(db, text, resolvedTarget);
+            }
+        }, {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        const memory = new Proxy({addMemory: async () => ({ok: true})}, {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        const permissions = new Proxy({listPermissions: async () => ({identity: '@' + RequestContextService.getUserId()})},
+            {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        Object.assign(globalThis, {
+            compositionConfig: config, compositionGraph: graph, compositionHealth: health,
+            compositionMemory: memory, compositionPermissions: permissions, compositionNoop: noop
+        });
+
+        const serverUrl  = url('ai/mcp/server/memory-core/Server.mjs');
+        const toolsUrl   = url('ai/mcp/server/memory-core/toolService.mjs');
+        const serviceUrl = url('ai/services/memory-core/IdentityPublicationService.mjs');
+        const keep = new Set([
+            '../BaseServer.mjs', './toolService.mjs', '../../ToolService.mjs',
+            '../shared/services/AuthService.mjs', '../shared/services/AuthMiddleware.mjs',
+            '../shared/services/RequestContextService.mjs', '../../../services/memory-core/IdentityPublicationService.mjs'
+        ]);
+        const stubs = new Map();
+        for (const parent of [serverUrl, toolsUrl]) {
+            const ast = parse(fs.readFileSync(new URL(parent), 'utf8'), {ecmaVersion: 'latest', sourceType: 'module'});
+            for (const decl of ast.body.filter(node => node.type === 'ImportDeclaration')) {
+                const spec = decl.source.value;
+                if (!spec.startsWith('.') || keep.has(spec)) continue;
+                const expr = name => {
+                    if (spec.endsWith('config.mjs') || name === 'Memory_Config') return 'globalThis.compositionConfig';
+                    if (spec.endsWith('/GraphService.mjs') || name === 'Memory_GraphService') return 'globalThis.compositionGraph';
+                    if ((spec.endsWith('/HealthService.mjs') && name === 'default') || name === 'Memory_HealthService') return 'globalThis.compositionHealth';
+                    if (spec.endsWith('/MemoryService.mjs')) return 'globalThis.compositionMemory';
+                    if (spec.endsWith('/PermissionService.mjs')) return 'globalThis.compositionPermissions';
+                    if (name === 'hostedCommunityToolNames') return 'new Set()';
+                    if (name === 'getHostedCommunityBoundaryRejection') return '() => null';
+                    if (name === 'areHostedCommunityToolsVisible') return '() => true';
+                    return name === 'default' || spec.endsWith('/services.mjs') ? 'globalThis.compositionNoop' : '() => undefined';
+                };
+                stubs.set(parent + '|' + spec, decl.specifiers.map(item => item.type === 'ImportDefaultSpecifier'
+                    ? 'export default ' + expr('default') + ';'
+                    : 'export const ' + item.imported.name + ' = ' + expr(item.imported.name) + ';').join(';'));
+            }
+        }
+        stubs.set(serviceUrl + '|../../mcp/server/memory-core/config.mjs', 'export default globalThis.compositionConfig;');
+        stubs.set(serviceUrl + '|./GraphService.mjs', 'export default globalThis.compositionGraph;');
+        const hooks = registerHooks({resolve(spec, ctx, next) {
+            const code = stubs.get(ctx.parentURL + '|' + spec);
+            return code === undefined ? next(spec, ctx) : {url: 'data:text/javascript,' + encodeURIComponent(code), shortCircuit: true};
+        }});
+
+        const actualFetch = globalThis.fetch;
+        globalThis.fetch = async (input, options) => {
+            const addr = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+            if (addr.href === 'https://forge.fixture/user') {
+                return new Response(JSON.stringify({id: 42, login: 'fixture-operator'}), {status: 200});
+            }
+            assert.equal(addr.hostname, '127.0.0.1');
+            return actualFetch(input, options);
+        };
+
+        const makeFleetTree = ({dataDir, agentsRoot, signerPath, planeBase, planeBearer}) => ({
+            publicUrl    : 'http://127.0.0.1:0/fleet',
+            allowedHosts : ['127.0.0.1', 'localhost'],
+            mcpHttpHost  : '127.0.0.1',
+            mcpListenHost: '127.0.0.1',
+            plane        : {id: target.planeId, dataRoot: target.dataRoot, standalone: false},
+            auth         : {
+                mode                   : 'github-pat',
+                host                   : null,
+                issuerUrl              : null,
+                trustProxyIdentity     : false,
+                pinFirstProviderSubject: false,
+                githubApiBaseUrl       : 'https://forge.fixture',
+                patCacheTtlSeconds     : 60,
+                patStaleGraceSeconds   : 0,
+                patDiskCachePath       : '',
+                patValidationTimeoutMs : 5000,
+                allowedUsers           : [],
+                providerBootstrapPat   : '',
+                providerBootstrapPatFile: ''
+            },
+            orchestrator : {
+                deploymentStateBridge: {snapshotPath: '', staleAfterMs: 120000, maxSnapshotBytes: 256 * 1024}
+            },
+            fleet        : {
+                port                         : 0,
+                dataDir,
+                agentsRoot,
+                contentRoot                  : '',
+                planeBase,
+                planeBearer,
+                planeInternalHosts           : [],
+                planeBearerFile              : '',
+                planeCredentialFd            : null,
+                planeAdmissionBearer         : '',
+                planeAdmissionBearerFile     : '',
+                planeBearerClass             : '',
+                admissionTokenFile           : '',
+                viewerMcAuthorization        : '',
+                viewerMcAuthorizationFile    : '',
+                bearer                       : '',
+                signingKey                   : '',
+                identityPublicationSignerFile: signerPath,
+                bearerHandshake              : false,
+                openWorkWakes                : false,
+                cockpitOrigins               : ['http://127.0.0.1:8080'],
+                wakeReceiverManifestPath     : '',
+                wakeReceiverStateDir         : '',
+                wakeReceiverBase             : '',
+                wakeSelfBase                 : ''
+            }
+        });
+
+        const priorManagedRoot = FleetManager.managedRoot;
+        const priorBridgeDs = FleetControlBridge.deploymentStateSource;
+        const quiet = {info() {}, warn() {}, error() {}};
+
+        let server, transport, service, pubClient, forwarder;
+        let currentMcPort = 0;
+        let forwardMcpRequests = 0;
+        let forwardPostCount = 0;
+        let deleteSessionCount = 0;
+        const composedServers = [];
+
+        try {
+            const Server = (await import(serverUrl)).default;
+            class ComposedE2eServer extends Server {
+                static config = {className: 'Test.Unit.MemoryCore.FleetComposedVerifierTrustMcServer'};
+                async boot() {}
+                startHeapObservation() {}
+                startResolvedConfigReport() {}
+            }
+            Neo.setupClass(ComposedE2eServer);
+            transport = (await import(url('ai/mcp/server/shared/services/TransportService.mjs'))).default;
+            service = (await import(serviceUrl)).default;
+            const {createIdentityPublicationClient} = await import(url('ai/services/shared/identityPublicationClient.mjs'));
+
+            const bootMc = async (bootText, founding = null) => {
+                for (const mcp of transport.mcpServers.values()) await mcp.close();
+                await server?.mcpServer?.close();
+                if (transport.httpServer?.listening) await new Promise(resolve => transport.httpServer.close(resolve));
+                transport.httpServer = null;
+                transport.transports.clear();
+                transport.mcpServers.clear();
+                server?.destroy();
+                server = Neo.create(ComposedE2eServer);
+                await server.ready();
+                Object.assign(server, {
+                    aiConfig: config,
+                    logger  : quiet,
+                    loadCustomConfig: async () => {
+                        config.identityPublicationBoot     = bootText;
+                        config.identityPublicationFounding = founding;
+                    },
+                    getPlaneMembers: () => [{path: 'storagePaths.graph', resolved: target.dataRoot + '/graph.sqlite', default: target.dataRoot + '/graph.sqlite'}],
+                    runHealthcheckAndLogStatus: async () => {},
+                    logSiblingConcurrency() {},
+                    buildRequestContext: async auth => ({userId: auth.userId, username: auth.username})
+                });
+                await Server.prototype.boot.call(server);
+                await server.identityPublicationStartup;
+                currentMcPort = transport.httpServer.address().port;
+            };
+
+            forwarder = http.createServer((req, res) => {
+                const reqUrl = new URL(req.url, 'http://127.0.0.1');
+                let targetPath = null;
+                if (reqUrl.pathname === '/mc/mcp') {
+                    targetPath = '/mcp' + reqUrl.search;
+                    forwardMcpRequests++;
+                    if (req.method === 'DELETE') deleteSessionCount++;
+                } else if (reqUrl.pathname === PLANE_IDENTITY_PUBLICATION_PATH) {
+                    targetPath = '/identity/family-publications' + reqUrl.search;
+                    if (req.method === 'POST') forwardPostCount++;
+                }
+                if (!targetPath) {
+                    res.writeHead(404).end();
+                    return;
+                }
+                const upstream = http.request({
+                    hostname: '127.0.0.1',
+                    port    : currentMcPort,
+                    path    : targetPath,
+                    method  : req.method,
+                    headers : {...req.headers, host: '127.0.0.1:' + currentMcPort}
+                }, upstreamRes => {
+                    res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+                    upstreamRes.pipe(res);
+                });
+                upstream.on('error', () => {
+                    if (!res.headersSent) res.writeHead(502).end();
+                    else res.destroy();
+                });
+                req.pipe(upstream);
+            });
+            await new Promise(resolve => forwarder.listen(0, '127.0.0.1', resolve));
+            const ingressBase = 'http://127.0.0.1:' + forwarder.address().port;
+
+            await bootMc(reserveText);
+            await bootMc(boundText, foundingText);
+            await installedPromise;
+
+            pubClient = createIdentityPublicationClient({
+                baseUrl         : ingressBase + '/mc/mcp',
+                credential      : 'fixture-pat',
+                expectedIdentity: '@fixture-operator',
+                expectedTarget  : target
+            });
+
+            const jDir = path.join(e2eDir, 'journal');
+            const sFile = path.join(e2eDir, 'signer.json');
+            const fleetDir = path.join(e2eDir, 'fleet-data');
+            const agentsDir = path.join(e2eDir, 'agents');
+            fs.mkdirSync(jDir, {recursive: true});
+            fs.mkdirSync(fleetDir, {recursive: true});
+            fs.mkdirSync(agentsDir, {recursive: true});
+            fs.writeFileSync(path.join(jDir, 'publication-intents.json'),
+                canonical({version: 1, target, issuer: issuerId, entries: []}) + '\\n', {mode: 0o600});
+            const writeSigner = (kid, privB64) => {
+                fs.writeFileSync(sFile, canonical({version: 1, target, issuer: issuerId, kid, privateKey: privB64}) + '\\n', {mode: 0o600});
+            };
+            writeSigner(reservation.kid, priv1B64);
+
+            const journal = openFamilyPublicationJournal({
+                directory                 : jDir,
+                target,
+                issuer                    : issuerId,
+                readPublicationObservation: req => pubClient.readPublicationObservation(req)
+            });
+
+            const subj1 = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: 'u1', providerUsername: 'ada'};
+            const subj2 = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: 'u2', providerUsername: 'grace'};
+            const b1 = {subject: subj1, seatId: 'seat-1', incarnation: 'inc-1'};
+            const b2 = {subject: subj2, seatId: 'seat-2', incarnation: 'inc-2'};
+
+            const retainedBaseline = await journal.prepareBaseline({
+                expectedLineage,
+                capture: retain => retain([b1])
+            });
+            const opBaseline = retainedBaseline.operation;
+
+            let clockCalls = 0;
+            let deliveryRecordCalls = 0;
+            const retainedEvidence = new Map();
+            const countingEvidence = {
+                read  : opId => retainedEvidence.get(opId) ?? null,
+                record: (opId, entry) => {deliveryRecordCalls++; retainedEvidence.set(opId, entry);}
+            };
+
+            const startComposedFleet = async ({planeBearer}) => {
+                const srv = await startFleetServer({
+                    host            : '127.0.0.1',
+                    port            : 0,
+                    aiConfig        : makeFleetTree({dataDir: fleetDir, agentsRoot: agentsDir, signerPath: sFile, planeBase: ingressBase, planeBearer}),
+                    planeGuard      : () => ({planeId: target.planeId, dataRoot: target.dataRoot}),
+                    logger          : quiet,
+                    authService     : {setupPreCors() {}, async setup() {}},
+                    transportService: {computeAllowedHosts: () => ['127.0.0.1'], installCors() {}}
+                });
+                composedServers.push(srv);
+                return srv;
+            };
+
+            // (c1) Negative unavailable path: composed startFleetServer without class-3 planeBearer -> verifier-trust-unavailable
+            const noBearerServer = await startComposedFleet({planeBearer: ''});
+            const noBearerIssuer = noBearerServer.createFamilyPublicationIssuer({
+                journal,
+                authorize       : async () => ({authorized: true}),
+                deliveryEvidence: countingEvidence,
+                clock           : () => {clockCalls++; return Date.now();}
+            });
+            const noBearerRes = await noBearerIssuer.issue({operationId: opBaseline.operationId, expectedLineage});
+            assert.equal(noBearerRes.state, 'refused');
+            assert.equal(noBearerRes.code, 'verifier-trust-unavailable');
+            assert.equal(journal.read(opBaseline.operationId).state, 'prepared');
+            assert.equal(clockCalls, 0);
+            assert.equal(deliveryRecordCalls, 0);
+            assert.equal(forwardPostCount, 0);
+            assert.equal(lineageReadCalls, 0);
+            await new Promise((resolve, reject) => noBearerServer.close(err => err ? reject(err) : resolve()));
+
+            // (a) Positive path: zero resolveVerifierTrust & endpoint overrides, live MC get_identity_publication_lineage -> 201 accepted
+            const liveServer = await startComposedFleet({planeBearer: 'fixture-pat'});
+            const liveIssuer = liveServer.createFamilyPublicationIssuer({
+                journal,
+                authorize       : async () => ({authorized: true}),
+                deliveryEvidence: countingEvidence,
+                clock           : () => {clockCalls++; return Date.now();}
+            });
+            const status = await liveIssuer.getStatus();
+            assert.equal(status.endpoint, ingressBase + PLANE_IDENTITY_PUBLICATION_PATH);
+
+            const mcpBeforePositive = forwardMcpRequests;
+            const resBaseline = await liveIssuer.issue({operationId: opBaseline.operationId, expectedLineage});
+            assert.equal(resBaseline.state, 'accepted');
+            assert.equal(journal.read(opBaseline.operationId).state, 'accepted');
+            assert.ok(lineageReadCalls >= 1);
+            assert.ok(forwardMcpRequests > mcpBeforePositive);
+            assert.equal(forwardPostCount, 1);
+            assert.equal(clockCalls, 1);
+
+            while (Date.now() <= resBaseline.receipt.admittedAt) await new Promise(r => setTimeout(r, 2));
+
+            // (b) Negative mismatch path: valid local signer with different kid not in MC bound lineage -> signer-not-trusted-by-verifier
+            const opBind = {
+                kind                      : 'bind',
+                operationId               : 'e2e-bind',
+                effectiveAt               : Math.max(resBaseline.receipt.admittedAt + 1, opBaseline.effectiveAt + 1),
+                binding                   : b2,
+                expectedMembershipRevision: 0,
+                expectedAdmissionRevision : 0
+            };
+            journal.prepare({operation: opBind});
+            writeSigner('e2e-kid-untrusted', privOtherB64);
+
+            const clockBeforeMismatch = clockCalls;
+            const evidenceBeforeMismatch = deliveryRecordCalls;
+            const postsBeforeMismatch = forwardPostCount;
+            const lineageBeforeMismatch = lineageReadCalls;
+
+            const mismatchRes = await liveIssuer.issue({operationId: opBind.operationId, expectedLineage});
+            assert.equal(mismatchRes.state, 'refused');
+            assert.equal(mismatchRes.code, 'signer-not-trusted-by-verifier');
+            assert.equal(journal.read(opBind.operationId).state, 'prepared');
+            assert.equal(clockCalls, clockBeforeMismatch);
+            assert.equal(deliveryRecordCalls, evidenceBeforeMismatch);
+            assert.equal(forwardPostCount, postsBeforeMismatch);
+            assert.equal(lineageReadCalls, lineageBeforeMismatch + 1);
+
+            // (c2) Negative unavailable path: live MC lineage fenced -> publication-restore-fenced with 0 dispatches/signings/POSTs
+            writeSigner(reservation.kid, priv1B64);
+            db.transaction(() => fenceIdentityPublication(db, {...target, operation: 'e2e-fence', source: 'fixture'})).immediate();
+
+            const fencedRes = await liveIssuer.issue({operationId: opBind.operationId, expectedLineage});
+            assert.equal(fencedRes.state, 'refused');
+            assert.equal(fencedRes.code, 'publication-restore-fenced');
+            assert.equal(journal.read(opBind.operationId).state, 'prepared');
+            assert.equal(clockCalls, clockBeforeMismatch);
+            assert.equal(deliveryRecordCalls, evidenceBeforeMismatch);
+            assert.equal(forwardPostCount, postsBeforeMismatch);
+
+            // (d) Teardown check: server.close() disposes composed verifier-trust client cleanly
+            const deletesBeforeClose = deleteSessionCount;
+            await new Promise((resolve, reject) => liveServer.close(err => err ? reject(err) : resolve()));
+            for (let i = 0; i < 20 && deleteSessionCount === deletesBeforeClose; i++) {
+                await new Promise(r => setTimeout(r, 10));
+            }
+            assert.ok(deleteSessionCount > deletesBeforeClose);
+
+            const mcpBeforeClosedRead = forwardMcpRequests;
+            const afterCloseRes = await liveIssuer.issue({operationId: opBind.operationId, expectedLineage});
+            assert.equal(afterCloseRes.state, 'refused');
+            assert.equal(afterCloseRes.code, 'verifier-trust-unavailable');
+            assert.equal(journal.read(opBind.operationId).state, 'prepared');
+            assert.equal(forwardMcpRequests, mcpBeforeClosedRead);
+            assert.equal(clockCalls, clockBeforeMismatch);
+            assert.equal(deliveryRecordCalls, evidenceBeforeMismatch);
+            assert.equal(forwardPostCount, postsBeforeMismatch);
+
+            // (c3) Negative unavailable path: live MC lineage reserved -> publication-lineage-unbound with 0 dispatches/signings/POSTs
+            db.close();
+            db = new Database(':memory:');
+            initSchema(db);
+            await bootMc(reserveText);
+
+            const reservedServer = await startComposedFleet({planeBearer: 'fixture-pat'});
+            const reservedIssuer = reservedServer.createFamilyPublicationIssuer({
+                journal,
+                authorize       : async () => ({authorized: true}),
+                deliveryEvidence: countingEvidence,
+                clock           : () => {clockCalls++; return Date.now();}
+            });
+            const reservedRes = await reservedIssuer.issue({operationId: opBind.operationId, expectedLineage});
+            assert.equal(reservedRes.state, 'refused');
+            assert.equal(reservedRes.code, 'publication-lineage-unbound');
+            assert.equal(journal.read(opBind.operationId).state, 'prepared');
+            assert.equal(clockCalls, clockBeforeMismatch);
+            assert.equal(deliveryRecordCalls, evidenceBeforeMismatch);
+            assert.equal(forwardPostCount, postsBeforeMismatch);
+            await new Promise((resolve, reject) => reservedServer.close(err => err ? reject(err) : resolve()));
+        } finally {
+            for (const srv of composedServers) {
+                if (srv.listening) {
+                    await new Promise(resolve => srv.close(resolve));
+                }
+            }
+            await pubClient?.close();
+            pubClient?.destroy();
+            for (const mcp of transport?.mcpServers?.values() ?? []) await mcp.close();
+            await server?.mcpServer?.close();
+            if (transport?.httpServer?.listening) await new Promise(resolve => transport.httpServer.close(resolve));
+            if (forwarder?.listening) {
+                await new Promise(resolve => {
+                    forwarder.close(resolve);
+                    forwarder.closeAllConnections?.();
+                });
+            }
+            server?.destroy();
+            service?.destroy();
+            hooks.deregister();
+            if (db.open) db.close();
+            globalThis.fetch = actualFetch;
+            FleetManager.managedRoot = priorManagedRoot;
+            FleetControlBridge.deploymentStateSource = priorBridgeDs;
+        }
+    `;
+
+    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+        cwd     : REPO_ROOT,
+        encoding: 'utf8',
+        timeout : 30000,
+        env     : {
+            ...process.env,
+            NEO_AGENT_IDENTITY: 'fixture-operator'
+        }
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr + result.stdout).toBe(0);
 });

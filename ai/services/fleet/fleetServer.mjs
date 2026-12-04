@@ -33,6 +33,7 @@ import {isEntryModule}                                      from '../shared/isEn
 import {resolveFleetViewerClaim}                            from './fleetLaunchContract.mjs';
 import {dispatchFleetS1Request, FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
 import {
+    createComposedVerifierTrustReader,
     createFamilyPublicationIssuer,
     resolveComposedFleetPublicationCustody,
     resolveFamilyPublicationEndpoint
@@ -1325,12 +1326,24 @@ export async function startFleetServer(options={}) {
         })
         : Object.freeze({provisioned: false});
 
+    const publicationVerifierTrust = publicationCustody
+        ? createComposedVerifierTrustReader({
+            planeBase             : aiConfig.fleet.planeBase,
+            allowPlainHttpHosts   : aiConfig.fleet.planeInternalHosts,
+            target                : publicationCustody.target,
+            resolvePlaneCredential: () => assertFleetPlaneBearerClass({aiConfig}),
+            resolveViewerClaim    : options.resolveViewerClaim ?? resolveFleetViewerClaim,
+            fetchImpl             : options.fetchImpl ?? globalThis.fetch,
+            createSession         : options.createSession ?? null
+        })
+        : null;
+
     app.familyPublicationStatus = publicationStatus;
     app.createFamilyPublicationIssuer = publicationCustody
         ? ({
             journal,
             authorize,
-            resolveVerifierTrust = options.resolveVerifierTrust,
+            resolveVerifierTrust = options.resolveVerifierTrust ?? publicationVerifierTrust.read,
             deliveryEvidence = options.deliveryEvidence ?? null,
             endpoint = null,
             fetchImpl = globalThis.fetch,
@@ -1412,6 +1425,7 @@ export async function startFleetServer(options={}) {
         server.close = callback => {
             app.fleetWakeFanout.dispose();
             app.fleetWakeArming.close().catch(() => {/* session teardown is best-effort on shutdown */});
+            publicationVerifierTrust?.close().catch(() => {/* verifier trust teardown is best-effort on shutdown */});
             return originalClose(callback)
         };
 

@@ -2,6 +2,7 @@ import crypto                   from 'node:crypto';
 import fs                       from 'node:fs';
 import path                     from 'node:path';
 import {stringifyCanonicalJson} from '../shared/canonicalJson.mjs';
+import {createIdentityPublicationClient} from '../shared/identityPublicationClient.mjs';
 import {familyLineageHead}      from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier,
         validateIdentityPublicationOperation}                       from '../shared/identityPublicationOperation.mjs';
@@ -1036,4 +1037,124 @@ export function createFamilyPublicationIssuer(options = {}) {
             });
         }
     });
+}
+
+/**
+ * @summary Builds composed Fleet's live verifier-trust reader backed by Memory Core's authenticated
+ * `get_identity_publication_lineage` MCP read. Establishes one target- and viewer-bound
+ * {@link IdentityPublicationClient} lazily, executes a fresh lineage read on every signing and
+ * re-signing without caching trust, fails closed when plane base, class-3 plane bearer, viewer
+ * identity, or consumed lineage is unavailable, and exposes `close()` for single-owner teardown.
+ * @param {Object} options
+ * @param {String} [options.planeBase=''] Resolved plane ingress base URL from the entrypoint.
+ * @param {String[]} [options.allowPlainHttpHosts=[]] Deployment-declared confidential plain-HTTP hosts.
+ * @param {Object} options.target Bound `{planeId, dataRoot}` target.
+ * @param {Function} options.resolvePlaneCredential Returns the class-3 plane bearer or throws on alias.
+ * @param {Function} options.resolveViewerClaim Async reader returning `{agentIdentityNodeId}`.
+ * @param {Function} [options.fetchImpl=globalThis.fetch] Transport seam for isolated tests.
+ * @param {Function|null} [options.createSession=null] MCP session seam for isolated tests.
+ * @returns {{read: Function, close: Function}}
+ */
+export function createComposedVerifierTrustReader({
+    planeBase             = '',
+    allowPlainHttpHosts   = [],
+    target,
+    resolvePlaneCredential,
+    resolveViewerClaim,
+    fetchImpl     = globalThis.fetch,
+    createSession = null
+} = {}) {
+    const normalizedTarget = normalizeExpectedPlaneTarget(target);
+    if (!normalizedTarget) {
+        throw refused('invalid-target', 'Composed verifier trust reader requires a valid plane target.');
+    }
+    if (typeof resolvePlaneCredential !== 'function' || typeof resolveViewerClaim !== 'function') {
+        throw refused('verifier-trust-reader-required', 'Composed verifier trust reader requires plane credential and viewer resolvers.');
+    }
+
+    const
+        resolvedPlaneBase   = typeof planeBase === 'string' ? planeBase.trim() : '',
+        resolvedPlainHosts  = Array.isArray(allowPlainHttpHosts) ? [...allowPlainHttpHosts] : [];
+
+    let
+        activeClient = null,
+        activeKey    = null,
+        closed       = false;
+
+    const failClosed = (code = 'verifier-trust-unavailable') => freeze({state: 'unavailable', code});
+
+    async function read() {
+        if (closed) return failClosed();
+        if (!resolvedPlaneBase) return failClosed();
+
+        let credential;
+        try {
+            credential = resolvePlaneCredential();
+        } catch {
+            return failClosed();
+        }
+        if (typeof credential !== 'string' || !credential || credential.trim() !== credential) {
+            return failClosed();
+        }
+
+        let viewer;
+        try {
+            viewer = await resolveViewerClaim();
+        } catch {
+            return failClosed();
+        }
+        if (closed) return failClosed();
+
+        const expectedIdentity = typeof viewer?.agentIdentityNodeId === 'string' ? viewer.agentIdentityNodeId.trim() : '';
+        if (!expectedIdentity) return failClosed();
+
+        const
+            mcBaseUrl = `${resolvedPlaneBase.replace(/\/+$/, '')}/mc/mcp`,
+            key       = `${mcBaseUrl}\0${credential}\0${expectedIdentity}`;
+
+        let client = activeClient;
+        if (!client || activeKey !== key) {
+            const stale = client;
+            activeClient = null;
+            activeKey    = null;
+            await stale?.close?.().catch(() => {});
+            if (closed) return failClosed();
+            try {
+                client = createIdentityPublicationClient({
+                    allowPlainHttpHosts: resolvedPlainHosts,
+                    baseUrl            : mcBaseUrl,
+                    createSession,
+                    credential,
+                    expectedIdentity,
+                    expectedTarget     : normalizedTarget,
+                    fetchImpl
+                });
+            } catch {
+                return failClosed();
+            }
+            const previous = activeClient;
+            activeClient = client;
+            activeKey    = key;
+            if (previous && previous !== client) {
+                previous.close().catch(() => {});
+            }
+        }
+
+        const result = await client.readLineage();
+        if (closed) {
+            await client.close().catch(() => {});
+            return failClosed();
+        }
+        return result;
+    }
+
+    async function close() {
+        closed = true;
+        const closing = activeClient;
+        activeClient = null;
+        activeKey    = null;
+        await closing?.close?.();
+    }
+
+    return Object.freeze({close, read});
 }
