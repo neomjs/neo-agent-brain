@@ -46,21 +46,26 @@ const hasExactKeys = (value, keys) => Boolean(value) && typeof value === 'object
 const validAttemptId = value => typeof value === 'string' && value.length > 0 &&
     value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value);
 
-const safeCode = (value, fallback) => typeof value === 'string' && SAFE_CODE_RE.test(value) ? value : fallback;
-
+const safeCode   = (value, fallback) => typeof value === 'string' && SAFE_CODE_RE.test(value) ? value : fallback;
 const codedError = (message, code) => Object.assign(new Error(message), {code});
+const isSafeNode = (stat, uid, isDir) => !stat.isSymbolicLink() && (isDir ? stat.isDirectory() : stat.isFile()) && stat.uid === uid && !(stat.mode & 0o077);
 
-const targetsEqual = (left, right) => {
+const planeTarget = value => value && typeof value === 'object' && !Array.isArray(value) &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
+    Object.keys(value).every(k => k === 'planeId' || k === 'dataRoot' || k === 'endpoint')
+    ? normalizeExpectedPlaneTarget({planeId: value.planeId, dataRoot: value.dataRoot}) : null;
+
+const sameTarget = (left, right) => {
     const a = normalizeExpectedPlaneTarget(left), b = normalizeExpectedPlaneTarget(right);
     return Boolean(a && b && a.planeId === b.planeId && a.dataRoot === b.dataRoot);
 };
 
-function extractPlaneTarget(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value) ||
-        ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
-    if (!Object.keys(value).every(k => k === 'planeId' || k === 'dataRoot' || k === 'endpoint')) return null;
-    return normalizeExpectedPlaneTarget({planeId: value.planeId, dataRoot: value.dataRoot});
-}
+const validCustodyBinding = (filePath, target, issuer, kid, uid) => {
+    const normalized = normalizeExpectedPlaneTarget(target);
+    return typeof filePath === 'string' && path.isAbsolute(filePath) && normalized &&
+        isIdentityPublicationIdentifier(issuer) && isIdentityPublicationIdentifier(kid) && Number.isInteger(uid)
+        ? normalized : null;
+};
 
 const reservationsEqual = (left, right) => hasExactKeys(left, RESERVATION_KEYS) && hasExactKeys(right, RESERVATION_KEYS) &&
     left.attemptId === right.attemptId && left.kid === right.kid && left.originRunId === right.originRunId;
@@ -71,74 +76,43 @@ const readClass9Section = record => ({
 });
 
 const attemptMatchesLineage = (attempt, lineage, target) => Boolean(
-    attempt && targetsEqual(attempt.target, target) &&
-    attempt.issuer === lineage.issuer &&
-    attempt.attemptId === lineage.reservation.attemptId &&
-    attempt.kid === lineage.reservation.kid &&
+    attempt && sameTarget(attempt.target, target) && attempt.issuer === lineage.issuer &&
+    attempt.attemptId === lineage.reservation.attemptId && attempt.kid === lineage.reservation.kid &&
     attempt.originRunId === lineage.reservation.originRunId
 );
-
-const defaultIsPidAlive = pid => {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
-};
 
 function defaultGenerateKeyPair() {
     return crypto.generateKeyPairSync('ed25519').privateKey.export({format: 'der', type: 'pkcs8'}).toString('base64url');
 }
 
 /**
- * @summary Computes the expected MC lineage head for a phase-1 reservation (`fingerprint: null`).
+ * @summary Computes the expected MC lineage head for a reserved (`fingerprint: null`) or bound generation.
  * @param {Object} options
  * @returns {String}
  */
-export function expectedReservationHead({target, issuer, attemptId, kid, originRunId}) {
+export function expectedLineageHead({target, issuer, attemptId, kid, originRunId, fingerprint = null}) {
     const normalized = normalizeExpectedPlaneTarget(target);
-    if (!normalized) throw new TypeError('expectedReservationHead: invalid target.');
-    return familyLineageHead({fingerprint: null, issuer, planeId: normalized.planeId, reservation: {attemptId, kid, originRunId}});
-}
-
-/**
- * @summary Computes the expected MC lineage head for a phase-2 bound generation (`fingerprint`).
- * @param {Object} options
- * @returns {String}
- */
-export function expectedBoundHead({target, issuer, attemptId, kid, originRunId, fingerprint}) {
-    const normalized = normalizeExpectedPlaneTarget(target);
-    if (!normalized) throw new TypeError('expectedBoundHead: invalid target.');
+    if (!normalized) throw new TypeError('expectedLineageHead: invalid target.');
     return familyLineageHead({fingerprint, issuer, planeId: normalized.planeId, reservation: {attemptId, kid, originRunId}});
 }
 
-function buildBootDescriptor({target, issuer, attemptId, kid, originRunId, trust}, label) {
+/**
+ * @summary Builds and validates canonical phase-1 (`publicKey: null`) or phase-2 bound-trust verifier boot JSON.
+ * @param {Object} options
+ * @returns {String}
+ */
+export function buildBootDescriptor({target, issuer, attemptId, kid, originRunId, publicKey = null}) {
     const normalized = normalizeExpectedPlaneTarget(target);
-    if (!normalized) throw new TypeError(`${label}: invalid target.`);
+    if (!normalized) throw new TypeError('buildBootDescriptor: invalid target.');
     const canonical = stringifyCanonicalJson({
         issuer,
         reservation: {attemptId, kid, originRunId},
         target     : {dataRoot: normalized.dataRoot, planeId: normalized.planeId},
-        trust,
+        trust      : publicKey === null ? null : [{kid, publicKey}],
         version    : 1
     });
     compileIdentityPublicationBoot(canonical, normalized);
     return canonical;
-}
-
-/**
- * @summary Builds and validates canonical phase-1 verifier reservation JSON (`trust: null`).
- * @param {Object} options
- * @returns {String}
- */
-export function buildReservationBootDescriptor({target, issuer, attemptId, kid, originRunId}) {
-    return buildBootDescriptor({target, issuer, attemptId, kid, originRunId, trust: null}, 'buildReservationBootDescriptor');
-}
-
-/**
- * @summary Builds and validates canonical phase-2 verifier bound-trust JSON (`trust: [{kid, publicKey}]`).
- * @param {Object} options
- * @returns {String}
- */
-export function buildBoundTrustBootDescriptor({target, issuer, attemptId, kid, originRunId, publicKey}) {
-    return buildBootDescriptor({target, issuer, attemptId, kid, originRunId, trust: [{kid, publicKey}]}, 'buildBoundTrustBootDescriptor');
 }
 
 /**
@@ -159,17 +133,14 @@ export function deriveEd25519Spki(privateKeyDerBase64Url) {
         const publicKeyObj = crypto.createPublicKey(privateKey);
         if (publicKeyObj.type !== 'public' || publicKeyObj.asymmetricKeyType !== 'ed25519') return null;
         const spkiDer = publicKeyObj.export({format: 'der', type: 'spki'});
-
-        const probe = crypto.randomBytes(32);
+        const probe   = crypto.randomBytes(32);
         if (!crypto.verify(null, probe, publicKeyObj, crypto.sign(null, probe, privateKey))) return null;
 
         return Object.freeze({
             fingerprint: `sha256:${crypto.createHash('sha256').update(spkiDer).digest('hex')}`,
             publicKey  : spkiDer.toString('base64url')
         });
-    } catch {
-        return null;
-    }
+    } catch { return null; }
 }
 
 /**
@@ -178,35 +149,20 @@ export function deriveEd25519Spki(privateKeyDerBase64Url) {
  * @param {Object} options
  * @returns {Readonly<Object>}
  */
-export function inspectPrivateCustodyFile({
-    filePath,
-    expectedTarget,
-    expectedIssuer,
-    expectedKid,
-    expectedFingerprint = null,
-    expectedPublicKey = null,
-    uid = process.getuid?.()
-} = {}) {
-    const
-        fail   = (state, code) => Object.freeze({code, state}),
-        target = normalizeExpectedPlaneTarget(expectedTarget);
+export function inspectPrivateCustodyFile({filePath, expectedTarget, expectedIssuer, expectedKid, expectedFingerprint = null, expectedPublicKey = null, uid = process.getuid?.()} = {}) {
+    const fail = (state, code) => Object.freeze({code, state}), target = validCustodyBinding(filePath, expectedTarget, expectedIssuer, expectedKid, uid);
+    if (!target) return fail('invalid', 'custody-binding-invalid');
 
-    if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || !target ||
-        !isIdentityPublicationIdentifier(expectedIssuer) || !isIdentityPublicationIdentifier(expectedKid) ||
-        !Number.isInteger(uid)) return fail('invalid', 'custody-binding-invalid');
-
-    let dirStat;
-    try { dirStat = fs.lstatSync(path.dirname(filePath)); }
-    catch (error) { return fail(error?.code === 'ENOENT' ? 'missing' : 'invalid', error?.code === 'ENOENT' ? 'custody-missing' : 'custody-dir-unreadable'); }
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== uid || (dirStat.mode & 0o077)) {
-        return fail('invalid', 'custody-mode-unsafe');
+    try {
+        if (!isSafeNode(fs.lstatSync(path.dirname(filePath)), uid, true)) return fail('invalid', 'custody-mode-unsafe');
+    } catch (error) {
+        return fail(error?.code === 'ENOENT' ? 'missing' : 'invalid', error?.code === 'ENOENT' ? 'custody-missing' : 'custody-dir-unreadable');
     }
 
     let fd, raw;
     try {
         fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o077)) return fail('invalid', 'custody-mode-unsafe');
+        if (!isSafeNode(fs.fstatSync(fd), uid, false)) return fail('invalid', 'custody-mode-unsafe');
         raw = fs.readFileSync(fd, 'utf8');
     } catch (error) {
         if (error?.code === 'ENOENT') return fail('missing', 'custody-missing');
@@ -223,7 +179,7 @@ export function inspectPrivateCustodyFile({
     } catch { return fail('invalid', 'custody-invalid'); }
 
     if (!hasExactKeys(parsed, CUSTODY_KEYS) || parsed.version !== CUSTODY_VERSION) return fail('invalid', 'custody-invalid');
-    if (!targetsEqual(parsed.target, target)) return fail('mismatch', 'custody-target-mismatch');
+    if (!sameTarget(parsed.target, target)) return fail('mismatch', 'custody-target-mismatch');
     if (parsed.issuer !== expectedIssuer) return fail('mismatch', 'custody-issuer-mismatch');
     if (parsed.kid !== expectedKid) return fail('mismatch', 'custody-kid-mismatch');
 
@@ -232,15 +188,7 @@ export function inspectPrivateCustodyFile({
     if (expectedFingerprint !== null && derived.fingerprint !== expectedFingerprint) return fail('mismatch', 'custody-fingerprint-mismatch');
     if (expectedPublicKey !== null && derived.publicKey !== expectedPublicKey) return fail('mismatch', 'custody-public-key-mismatch');
 
-    return Object.freeze({
-        filePath,
-        fingerprint: derived.fingerprint,
-        issuer     : parsed.issuer,
-        kid        : parsed.kid,
-        publicKey  : derived.publicKey,
-        state      : 'valid',
-        target     : Object.freeze({dataRoot: target.dataRoot, planeId: target.planeId})
-    });
+    return Object.freeze({filePath, fingerprint: derived.fingerprint, issuer: parsed.issuer, kid: parsed.kid, publicKey: derived.publicKey, state: 'valid', target});
 }
 
 /**
@@ -250,21 +198,15 @@ export function inspectPrivateCustodyFile({
  * @returns {Readonly<Object>}
  */
 export function writePrivateCustodyFile({filePath, target, issuer, kid, privateKeyDerBase64Url, uid = process.getuid?.()} = {}) {
-    const normalized = normalizeExpectedPlaneTarget(target);
-    if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || !normalized ||
-        !isIdentityPublicationIdentifier(issuer) || !isIdentityPublicationIdentifier(kid) || !Number.isInteger(uid)) {
-        throw codedError('writePrivateCustodyFile: invalid custody arguments.', 'custody-binding-invalid');
-    }
+    const normalized = validCustodyBinding(filePath, target, issuer, kid, uid);
+    if (!normalized) throw codedError('writePrivateCustodyFile: invalid custody arguments.', 'custody-binding-invalid');
 
     const derived = deriveEd25519Spki(privateKeyDerBase64Url);
     if (!derived) throw codedError('writePrivateCustodyFile: invalid Ed25519 PKCS8 key.', 'custody-key-invalid');
 
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, {recursive: true, mode: 0o700});
-    const dirStat = fs.lstatSync(dir);
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== uid || (dirStat.mode & 0o077)) {
-        throw codedError('writePrivateCustodyFile: custody directory mode or ownership is unsafe.', 'custody-mode-unsafe');
-    }
+    if (!isSafeNode(fs.lstatSync(dir), uid, true)) throw codedError('writePrivateCustodyFile: custody directory mode or ownership is unsafe.', 'custody-mode-unsafe');
 
     try {
         const existing = fs.lstatSync(filePath);
@@ -272,9 +214,7 @@ export function writePrivateCustodyFile({filePath, target, issuer, kid, privateK
             existing.isSymbolicLink() ? 'writePrivateCustodyFile: refusing symlink custody path.' : 'writePrivateCustodyFile: refusing to overwrite existing custody file.',
             existing.isSymbolicLink() ? 'custody-mode-unsafe' : 'custody-already-exists'
         );
-    } catch (error) {
-        if (error?.code !== 'ENOENT') throw error;
-    }
+    } catch (error) { if (error?.code !== 'ENOENT') throw error; }
 
     const
         payload  = stringifyCanonicalJson({issuer, kid, privateKey: privateKeyDerBase64Url, target: {dataRoot: normalized.dataRoot, planeId: normalized.planeId}, version: CUSTODY_VERSION}),
@@ -293,19 +233,14 @@ export function writePrivateCustodyFile({filePath, target, issuer, kid, privateK
         if (tmpFd !== null) try { fs.closeSync(tmpFd); } catch {}
         if (error?.code === 'EEXIST') throw codedError('writePrivateCustodyFile: custody file already exists.', 'custody-already-exists');
         throw error;
-    } finally {
-        try { fs.unlinkSync(tmpPath); } catch {}
-    }
+    } finally { try { fs.unlinkSync(tmpPath); } catch {} }
 
     try {
         const dirFd = fs.openSync(dir, fs.constants.O_RDONLY);
         try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
     } catch {}
 
-    const verified = inspectPrivateCustodyFile({
-        expectedFingerprint: derived.fingerprint, expectedIssuer: issuer, expectedKid: kid,
-        expectedPublicKey  : derived.publicKey, expectedTarget: normalized, filePath, uid
-    });
+    const verified = inspectPrivateCustodyFile({expectedFingerprint: derived.fingerprint, expectedIssuer: issuer, expectedKid: kid, expectedPublicKey: derived.publicKey, expectedTarget: normalized, filePath, uid});
     if (verified.state !== 'valid') throw codedError(`writePrivateCustodyFile: post-write verification failed (${verified.code}).`, verified.code);
     return verified;
 }
@@ -341,27 +276,15 @@ export function verifyComposePublicationMounts({composeText} = {}) {
         fleetEnv    = services['fleet-server']?.environment ?? {},
         secretNames = list => (Array.isArray(list) ? list : []).map(item => typeof item === 'string' ? item : item?.source);
 
-    if (mcEnv.NEO_IDENTITY_PUBLICATION_BOOT !== '${NEO_IDENTITY_PUBLICATION_BOOT:-null}') {
-        problems.push('mc-server must declare NEO_IDENTITY_PUBLICATION_BOOT defaulting to null');
-    }
-    if (Object.hasOwn(mcEnv, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE') || Object.hasOwn(mcEnv, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE')) {
-        problems.push('mc-server must never receive private signer env vars');
-    }
-    if (fleetEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE !== '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE:-}') {
-        problems.push('fleet-server must declare NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE defaulting to empty for interim phase 1');
-    }
-    if (!secretNames(services['fleet-server']?.secrets).includes(secretName)) {
-        problems.push(`fleet-server must mount Docker secret '${secretName}'`);
-    }
-    if (secrets[secretName]?.file !== '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}') {
-        problems.push(`top-level secret '${secretName}' must default to /dev/null for interim phase 1`);
-    }
+    if (mcEnv.NEO_IDENTITY_PUBLICATION_BOOT !== '${NEO_IDENTITY_PUBLICATION_BOOT:-null}') problems.push('mc-server must declare NEO_IDENTITY_PUBLICATION_BOOT defaulting to null');
+    if (Object.hasOwn(mcEnv, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE') || Object.hasOwn(mcEnv, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE')) problems.push('mc-server must never receive private signer env vars');
+    if (fleetEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE !== '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE:-}') problems.push('fleet-server must declare NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE defaulting to empty for interim phase 1');
+    if (!secretNames(services['fleet-server']?.secrets).includes(secretName)) problems.push(`fleet-server must mount Docker secret '${secretName}'`);
+    if (secrets[secretName]?.file !== '${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}') problems.push(`top-level secret '${secretName}' must default to /dev/null for interim phase 1`);
 
     for (const svc of NON_SIGNER_SVCS) {
         if (secretNames(services[svc]?.secrets).includes(secretName)) problems.push(`service '${svc}' must never mount private secret '${secretName}'`);
-        if ((Array.isArray(services[svc]?.volumes) ? services[svc].volumes : []).some(v => JSON.stringify(v).includes(secretName))) {
-            problems.push(`service '${svc}' must never bind-mount private signer custody`);
-        }
+        if ((Array.isArray(services[svc]?.volumes) ? services[svc].volumes : []).some(v => JSON.stringify(v).includes(secretName))) problems.push(`service '${svc}' must never bind-mount private signer custody`);
     }
 
     return Object.freeze({problems: Object.freeze(problems), valid: problems.length === 0});
@@ -376,7 +299,7 @@ export function verifyComposePublicationMounts({composeText} = {}) {
 export function classifyPlaneLineage(lineage, expectedTarget) {
     const out = (kind, code, extra = {}) => Object.freeze({...(code !== undefined ? {code} : {}), kind, ...extra});
     if (!lineage || typeof lineage !== 'object' || Array.isArray(lineage)) return out('unavailable', 'lineage-observation-invalid');
-    if (lineage.target !== undefined && !targetsEqual(lineage.target, expectedTarget)) return out('refused', 'target-mismatch');
+    if (lineage.target !== undefined && !sameTarget(lineage.target, expectedTarget)) return out('refused', 'target-mismatch');
 
     if (lineage.state === 'fenced') return out('fenced', safeCode(lineage.code, 'publication-restore-fenced'));
     if (lineage.state === 'conflict') return out('refused', safeCode(lineage.code, 'lineage-conflict'));
@@ -386,31 +309,120 @@ export function classifyPlaneLineage(lineage, expectedTarget) {
     }
     if (lineage.state !== 'reserved' && lineage.state !== 'bound') return out('unavailable', 'lineage-observation-invalid');
 
-    if (!targetsEqual(lineage.target, expectedTarget) || !isIdentityPublicationIdentifier(lineage.issuer) ||
-        !hasExactKeys(lineage.reservation, RESERVATION_KEYS) || !validAttemptId(lineage.reservation.attemptId) ||
-        !isIdentityPublicationIdentifier(lineage.reservation.kid) || !isSetupRunId(lineage.reservation.originRunId)) {
-        return out('refused', 'lineage-observation-invalid');
-    }
-
     const expectedFingerprint = lineage.state === 'reserved' ? null : lineage.fingerprint;
-    if ((lineage.state === 'reserved' && lineage.fingerprint !== null) ||
-        (lineage.state === 'bound' && (typeof lineage.fingerprint !== 'string' || !FINGERPRINT_RE.test(lineage.fingerprint)))) {
+    if (!sameTarget(lineage.target, expectedTarget) || !isIdentityPublicationIdentifier(lineage.issuer) ||
+        !hasExactKeys(lineage.reservation, RESERVATION_KEYS) || !validAttemptId(lineage.reservation.attemptId) ||
+        !isIdentityPublicationIdentifier(lineage.reservation.kid) || !isSetupRunId(lineage.reservation.originRunId) ||
+        (lineage.state === 'reserved' ? lineage.fingerprint !== null : (typeof lineage.fingerprint !== 'string' || !FINGERPRINT_RE.test(lineage.fingerprint)))) {
         return out('refused', 'lineage-observation-invalid');
     }
 
-    const expectedHead = familyLineageHead({fingerprint: expectedFingerprint, issuer: lineage.issuer, planeId: expectedTarget.planeId, reservation: lineage.reservation});
-    if (lineage.head !== expectedHead) return out('refused', 'lineage-head-invalid');
+    const head = familyLineageHead({fingerprint: expectedFingerprint, issuer: lineage.issuer, planeId: expectedTarget.planeId, reservation: lineage.reservation});
+    if (lineage.head !== head) return out('refused', 'lineage-head-invalid');
 
     return Object.freeze({
         kind   : lineage.state,
         lineage: Object.freeze({
-            fingerprint: expectedFingerprint,
-            head       : lineage.head,
-            issuer     : lineage.issuer,
+            fingerprint: expectedFingerprint, head: lineage.head, issuer: lineage.issuer,
             reservation: Object.freeze({...lineage.reservation}),
             target     : Object.freeze({dataRoot: expectedTarget.dataRoot, planeId: expectedTarget.planeId})
         })
     });
+}
+
+/**
+ * @summary Calls `readLineage` and classifies the response against `expectedTarget`, failing closed as `unavailable` if reading throws.
+ * @param {Function} readLineage
+ * @param {Object} expectedTarget `{planeId, dataRoot}`.
+ * @returns {Promise<Readonly<Object>>}
+ */
+export async function observePlaneLineage(readLineage, expectedTarget) {
+    try { return classifyPlaneLineage(await readLineage(), expectedTarget); }
+    catch { return Object.freeze({code: 'lineage-observation-unavailable', kind: 'unavailable'}); }
+}
+
+/**
+ * @summary Distinguishes positively proved first provisioning (`absent`) from pair-checked existing trust
+ * (`bound`/`reserved`) and unproved existing custody or malformed carrier configuration (`refused`).
+ * @param {Object} options
+ * @returns {{state: 'absent'|'reserved'|'bound'|'refused', env: Object|null, code: String|null, reason: String|null}}
+ */
+export function inspectPreservedPublicationEnv({envFile, target, secretsDir, record} = {}) {
+    const refuse     = (code, reason) => ({code, env: null, reason, state: 'refused'});
+    const boundEnv   = (bootJson, signerHostFile, signerFile = PUBLICATION_SIGNER_CONTAINER_PATH) => ({
+        code  : null,
+        env   : {NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: signerFile, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile, NEO_IDENTITY_PUBLICATION_BOOT: bootJson},
+        reason: null,
+        state : 'bound'
+    });
+    const normalized = planeTarget(target);
+
+    let text = null;
+    if (typeof envFile === 'string' && envFile.length > 0) {
+        try { text = fs.readFileSync(envFile, 'utf8'); }
+        catch (error) {
+            if (error?.code !== 'ENOENT') return refuse('carrier-unreadable', `cannot read existing env carrier to verify publication custody: ${error?.message ?? String(error)}`);
+        }
+    }
+
+    if (text) {
+        const
+            readVar        = name => text.match(new RegExp(`^${name}=(.*)$`, 'm'))?.[1]?.trim() ?? '',
+            bootJson       = readVar('NEO_IDENTITY_PUBLICATION_BOOT'),
+            signerHostFile = readVar('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE'),
+            signerFile     = readVar('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE'),
+            hasBoot        = Boolean(bootJson && bootJson !== 'null'),
+            hasSignerHost  = Boolean(signerHostFile && signerHostFile !== '/dev/null'),
+            hasSignerFile  = Boolean(signerFile);
+
+        if (hasBoot || hasSignerHost || hasSignerFile) {
+            if (!normalized) return refuse('target-invalid', 'existing publication trust in env carrier cannot be verified without bound target coordinates');
+            if (!hasBoot) return refuse('carrier-publication-malformed', 'env carrier binds a publication signer path without a valid NEO_IDENTITY_PUBLICATION_BOOT descriptor');
+
+            let compiled;
+            try { compiled = compileIdentityPublicationBoot(bootJson, normalized); }
+            catch (error) { return refuse('carrier-publication-malformed', `env carrier holds malformed NEO_IDENTITY_PUBLICATION_BOOT: ${error?.message ?? String(error)}`); }
+            if (!compiled?.descriptor) return refuse('carrier-publication-malformed', 'env carrier NEO_IDENTITY_PUBLICATION_BOOT did not compile to a valid descriptor');
+
+            if (!compiled.descriptor.trust?.length) {
+                if (hasSignerHost || hasSignerFile) return refuse('carrier-publication-malformed', 'reservation boot carrier unexpectedly binds private signer mount entries');
+                if (!record?.class9?.current?.generate) return {code: null, env: {NEO_IDENTITY_PUBLICATION_BOOT: bootJson}, reason: null, state: 'reserved'};
+            } else {
+                if (!hasSignerHost || !hasSignerFile) return refuse('custody-binding-missing', 'env carrier carries bound publication trust without signer mount paths');
+                const custody = inspectPrivateCustodyFile({
+                    expectedFingerprint: compiled.descriptor.trust[0].fingerprint, expectedIssuer: compiled.descriptor.issuer,
+                    expectedKid        : compiled.descriptor.trust[0].kid, expectedTarget: normalized, filePath: signerHostFile
+                });
+                return custody.state === 'valid'
+                    ? boundEnv(bootJson, custody.filePath, signerFile)
+                    : refuse(custody.code, `existing bound publication trust in env carrier cannot be proved against private custody (${custody.code})`);
+            }
+        }
+    }
+
+    const attempt = record?.class9?.current;
+    if (attempt?.generate) {
+        if (!normalized || !secretsDir || !sameTarget(attempt.target, normalized)) return refuse('target-mismatch', 'recorded class-9 generation does not match target coordinates');
+        const custody = inspectPrivateCustodyFile({
+            expectedFingerprint: attempt.generate.fingerprint, expectedIssuer: attempt.issuer, expectedKid: attempt.kid,
+            expectedPublicKey  : attempt.generate.publicKey, expectedTarget: normalized,
+            filePath           : attempt.generate.custodyPath ?? path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME)
+        });
+        if (custody.state !== 'valid') return refuse(custody.code, `recorded class-9 generation custody cannot be proved (${custody.code})`);
+        return boundEnv(buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalized}), custody.filePath);
+    }
+
+    if (typeof secretsDir === 'string' && secretsDir.length > 0) {
+        try {
+            if (fs.lstatSync(path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME))) {
+                return refuse('carrier-missing-with-existing-custody', 'private publication custody exists on disk while env carrier and run record carry no bound publication trust');
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT') return refuse('custody-unreadable', `cannot inspect existing private publication custody file: ${error?.message ?? String(error)}`);
+        }
+    }
+
+    return {code: null, env: null, reason: null, state: 'absent'};
 }
 
 /**
@@ -421,7 +433,7 @@ export function classifyPlaneLineage(lineage, expectedTarget) {
  */
 export async function resolveOriginalProvisioningRun({setupRoot, currentRecord, currentRecordPath, planeLineage, target, fsModule} = {}) {
     const
-        normalizedTarget = extractPlaneTarget(target),
+        normalizedTarget = planeTarget(target),
         originRunId      = planeLineage?.reservation?.originRunId ?? null,
         refuse           = code => Object.freeze({code, originRunId, state: 'refused'});
 
@@ -441,15 +453,13 @@ export async function resolveOriginalProvisioningRun({setupRoot, currentRecord, 
         originRecord = loaded.record;
     }
 
-    if (!targetsEqual(extractPlaneTarget(originRecord.target), normalizedTarget)) return refuse('origin-record-target-mismatch');
+    if (!sameTarget(planeTarget(originRecord.target), normalizedTarget)) return refuse('origin-record-target-mismatch');
 
     const section = readClass9Section(originRecord);
-    if (attemptMatchesLineage(section.current, planeLineage, normalizedTarget)) {
-        return Object.freeze({attempt: section.current, disposition: 'current', isCurrentRun, originRecord, originRecordPath, originRunId, state: 'resolved'});
-    }
-    const retiredMatch = section.retired.find(entry => attemptMatchesLineage(entry, planeLineage, normalizedTarget)) ?? null;
-    if (retiredMatch) {
-        return Object.freeze({attempt: retiredMatch, disposition: 'retired', isCurrentRun, originRecord, originRecordPath, originRunId, state: 'resolved'});
+    for (const [disposition, candidate] of [['current', section.current], ...section.retired.map(entry => ['retired', entry])]) {
+        if (attemptMatchesLineage(candidate, planeLineage, normalizedTarget)) {
+            return Object.freeze({attempt: candidate, disposition, isCurrentRun, originRecord, originRecordPath, originRunId, state: 'resolved'});
+        }
     }
     return refuse('origin-attempt-missing');
 }
@@ -457,19 +467,9 @@ export async function resolveOriginalProvisioningRun({setupRoot, currentRecord, 
 /**
  * @summary Serializes class-9 create-once provisioning decisions across distinct run IDs and processes
  * targeting the same `(setupRoot, planeId, dataRoot)` using Brain's canonical `fileLease.mjs` primitive.
- * @param {Object} options
- * @param {Function} fn
- * @returns {Promise<*>}
+ * @private
  */
-export async function withProvisioningLock({
-    setupRoot,
-    target,
-    timeoutMs = 15000,
-    staleMs = 60000,
-    pid = process.pid,
-    isAlive = defaultIsPidAlive,
-    onBeforeRelease = null
-}, fn) {
+async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, staleMs = 60000}, fn) {
     fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
     const
         key      = crypto.createHash('sha256').update(`${target.planeId}\0${target.dataRoot}`, 'utf8').digest('hex').slice(0, 16),
@@ -480,12 +480,12 @@ export async function withProvisioningLock({
     while (!lease) {
         try {
             lease = acquireFileLease({
-                dir        : setupRoot,
-                filename,
-                owner      : 'class9-provisioning',
-                pid,
-                onCorrupt  : 'refuse',
-                isHeldFresh: ({holder, now}) => (now - Date.parse(holder.lastPulse || holder.startedAt)) <= staleMs || isAlive(holder.pid)
+                dir        : setupRoot, filename, owner: 'class9-provisioning', onCorrupt: 'refuse',
+                isHeldFresh: ({holder, now}) => {
+                    if ((now - Date.parse(holder.lastPulse || holder.startedAt)) <= staleMs) return true;
+                    if (!Number.isInteger(holder.pid) || holder.pid <= 0) return false;
+                    try { process.kill(holder.pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+                }
             });
         } catch (error) {
             if (!(error instanceof FileLeaseHeldError)) throw error;
@@ -494,12 +494,7 @@ export async function withProvisioningLock({
         }
     }
 
-    try {
-        return await fn({lockPath: lease.lockPath, token: lease.ownerToken});
-    } finally {
-        if (typeof onBeforeRelease === 'function') await onBeforeRelease({lockPath: lease.lockPath, token: lease.ownerToken});
-        lease.release();
-    }
+    try { return await fn(); } finally { lease.release(); }
 }
 
 /**
@@ -509,39 +504,24 @@ export async function withProvisioningLock({
  * @returns {Promise<Readonly<Object>>}
  */
 export async function provisionFamilyPublicationTrust({
-    setupRoot,
-    record,
-    recordPath,
-    target,
-    secretsDir,
-    host,
-    readLineage,
-    applyVerifierBoot,
-    issuer = DEFAULT_PUBLICATION_ISSUER,
-    generateKeyPair = defaultGenerateKeyPair,
-    mintAttemptId = () => crypto.randomUUID(),
-    mintKid = () => `gen-${crypto.randomUUID()}`,
-    uid = process.getuid?.()
+    setupRoot, record, recordPath, target, secretsDir, host, readLineage, applyVerifierBoot,
+    needsBootSync = null, issuer = DEFAULT_PUBLICATION_ISSUER, generateKeyPair = defaultGenerateKeyPair,
+    mintAttemptId = () => crypto.randomUUID(), mintKid = () => `gen-${crypto.randomUUID()}`, uid = process.getuid?.()
 } = {}) {
-    const normalizedTarget = extractPlaneTarget(target);
-    if (typeof setupRoot !== 'string' || !path.isAbsolute(setupRoot) ||
-        typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir) ||
-        typeof recordPath !== 'string' || !path.isAbsolute(recordPath) ||
-        !normalizedTarget || !record || !isSetupRunId(record.runId) ||
-        !isIdentityPublicationIdentifier(issuer) ||
-        typeof readLineage !== 'function' || typeof applyVerifierBoot !== 'function' ||
+    const normalizedTarget = planeTarget(target);
+    if (typeof setupRoot !== 'string' || !path.isAbsolute(setupRoot) || typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir) ||
+        typeof recordPath !== 'string' || !path.isAbsolute(recordPath) || !normalizedTarget || !record || !isSetupRunId(record.runId) ||
+        !isIdentityPublicationIdentifier(issuer) || typeof readLineage !== 'function' || typeof applyVerifierBoot !== 'function' ||
         !host?.fsModule || typeof host.now !== 'function') {
         return Object.freeze({code: 'provisioning-input-invalid', state: 'refused'});
     }
 
     if (describeBinding(record, {recipeVersion: record.recipeVersion, target: normalizedTarget}) !== 'bound' ||
-        !targetsEqual(extractPlaneTarget(record.target), normalizedTarget)) {
+        !sameTarget(planeTarget(record.target), normalizedTarget)) {
         return Object.freeze({code: 'target-mismatch', state: 'refused'});
     }
 
-    const
-        stamp       = () => new Date(host.now()).toISOString(),
-        custodyPath = path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
+    const stamp = () => new Date(host.now()).toISOString(), custodyPath = path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
 
     try {
         return await withProvisioningLock({setupRoot, target: normalizedTarget}, async () => {
@@ -555,60 +535,66 @@ export async function provisionFamilyPublicationTrust({
             let originRecord, originRecordPath, isCurrentRun, section, attempt;
 
             const stop = (code, state = 'refused', att = attempt) => Object.freeze({
-                ...(att ? {attemptId: att.attemptId, originRunId: att.originRunId} : {}),
-                code,
-                record: activeRecord,
-                state
+                ...(att ? {attemptId: att.attemptId, originRunId: att.originRunId} : {}), code, record: activeRecord, state
             });
-
             const boundResult = (bootJson, custody, head, reconciled) => Object.freeze({
-                attemptId  : attempt.attemptId,
-                bootJson,
-                custodyPath: custody.filePath,
-                fingerprint: custody.fingerprint,
-                head,
-                issuer     : attempt.issuer,
-                kid        : attempt.kid,
-                originRunId: attempt.originRunId,
-                reconciled,
-                record     : activeRecord,
-                state      : 'bound'
+                attemptId: attempt.attemptId, bootJson, custodyPath: custody.filePath, fingerprint: custody.fingerprint,
+                head, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, reconciled, record: activeRecord, state: 'bound'
             });
-
             const saveAttempt = async () => {
                 section.current = attempt;
-                const updated = withClass9(isCurrentRun ? activeRecord : originRecord, section);
+                const updated   = withClass9(isCurrentRun ? activeRecord : originRecord, section);
                 await persistSetupRecord(originRecordPath, updated, host);
                 originRecord = updated;
                 if (isCurrentRun) activeRecord = updated;
             };
-
-            const observeLineage = async () => {
-                try { return classifyPlaneLineage(await readLineage(), normalizedTarget); }
-                catch { return Object.freeze({code: 'lineage-observation-unavailable', kind: 'unavailable'}); }
-            };
-
-            const applyBoot = async ({bootJson, phase, signerHostFile, signerContainerFile}) => {
-                const res = await applyVerifierBoot({bootJson, phase, record: activeRecord, signerContainerFile, signerHostFile});
-                if (res?.record && res.record.runId === activeRecord.runId) activeRecord = res.record;
-                return res;
-            };
-
             const checkCustody = (expectedFingerprint, expectedPublicKey, filePath) => inspectPrivateCustodyFile({
                 expectedFingerprint, expectedIssuer: attempt.issuer, expectedKid: attempt.kid,
                 expectedPublicKey, expectedTarget: normalizedTarget, filePath, uid
             });
+            const stageGenerate = (custody, filePath) => ({
+                ...attempt.generate, custodyPath: filePath, failureCode: null, fingerprint: custody.fingerprint,
+                outcome: 'staged', publicKey: custody.publicKey, stagedAt: attempt.generate?.stagedAt ?? stamp()
+            });
+            const makeConsume = fields => ({
+                consumedAt: null, dispatchedAt: attempt.consume?.dispatchedAt ?? stamp(),
+                expectedPreviousHead: attempt.consume?.expectedPreviousHead ?? attempt.reserve.witnessedHead ?? attempt.reserve.intendedNextHead,
+                failureCode: null, intendedNextHead: null, outcome: 'dispatched', witnessedFingerprint: null, witnessedHead: null, ...fields
+            });
+            const applyPhase = async ({phase, bootJson, custody = null, expectedHead, mismatchCode, failStage = null, failFallback}) => {
+                const isBind = phase === 'bind';
+                try {
+                    const res = await applyVerifierBoot({
+                        bootJson, phase, record: activeRecord,
+                        signerContainerFile: isBind ? PUBLICATION_SIGNER_CONTAINER_PATH : '',
+                        signerHostFile     : isBind ? custody.filePath : null
+                    });
+                    if (res?.record && res.record.runId === activeRecord.runId) activeRecord = res.record;
+                } catch (error) {
+                    const code = safeCode(error?.code, failFallback);
+                    if (failStage) {
+                        attempt[failStage] = {...attempt[failStage], failureCode: code, outcome: 'failed'};
+                        await saveAttempt();
+                    }
+                    return {ok: false, result: stop(code)};
+                }
+                const w = await observePlaneLineage(readLineage, normalizedTarget);
+                if (w.kind === 'fenced') return {ok: false, result: stop(w.code, 'fenced')};
+                const expectedKind = isBind ? 'bound' : 'reserved';
+                const matches      = w.kind === expectedKind && w.lineage.issuer === attempt.issuer &&
+                    reservationsEqual(w.lineage.reservation, {attemptId: attempt.attemptId, kid: attempt.kid, originRunId: attempt.originRunId}) &&
+                    w.lineage.fingerprint === (isBind ? custody.fingerprint : null) && w.lineage.head === expectedHead;
+                if (!matches) {
+                    return {ok: false, result: stop(w.kind === 'unavailable' ? w.code : mismatchCode, w.kind === 'unavailable' ? 'unavailable' : 'refused')};
+                }
+                return {ok: true, witness: w};
+            };
 
-            const initial = await observeLineage();
-            if (initial.kind === 'fenced' || initial.kind === 'refused' || initial.kind === 'unavailable') {
-                return stop(initial.code, initial.kind, null);
-            }
+            const initial = await observePlaneLineage(readLineage, normalizedTarget);
+            if (initial.kind === 'fenced' || initial.kind === 'refused' || initial.kind === 'unavailable') return stop(initial.code, initial.kind, null);
 
             if (initial.kind === 'bound' || initial.kind === 'reserved') {
-                const resolved = await resolveOriginalProvisioningRun({
-                    currentRecord: activeRecord, currentRecordPath: recordPath, fsModule: host.fsModule,
-                    planeLineage : initial.lineage, setupRoot, target: normalizedTarget
-                });
+                const resolved = await resolveOriginalProvisioningRun({currentRecord: activeRecord, currentRecordPath: recordPath, fsModule: host.fsModule, planeLineage: initial.lineage, setupRoot, target: normalizedTarget});
                 if (resolved.state !== 'resolved') return Object.freeze({code: resolved.code, originRunId: resolved.originRunId, record: activeRecord, state: 'refused'});
                 if (resolved.disposition === 'retired') return stop('generation-retired', 'refused', resolved.attempt);
 
@@ -623,42 +609,36 @@ export async function provisionFamilyPublicationTrust({
 
                     let reconciled = false;
                     if (attempt.generate.outcome !== 'staged' || attempt.generate.fingerprint !== custody.fingerprint) {
-                        attempt.generate = {...attempt.generate, fingerprint: custody.fingerprint, outcome: 'staged', publicKey: custody.publicKey, stagedAt: attempt.generate.stagedAt ?? stamp()};
-                        reconciled = true;
+                        attempt.generate = stageGenerate(custody, attempt.generate.custodyPath);
+                        reconciled       = true;
                     }
                     if (attempt.consume?.outcome !== 'consumed' || attempt.consume.witnessedHead !== initial.lineage.head) {
-                        attempt.consume = {
-                            consumedAt          : stamp(),
-                            dispatchedAt        : attempt.consume?.dispatchedAt ?? stamp(),
-                            expectedPreviousHead: attempt.consume?.expectedPreviousHead ?? attempt.reserve.witnessedHead ?? attempt.reserve.intendedNextHead,
-                            failureCode         : null,
-                            intendedNextHead    : initial.lineage.head,
-                            outcome             : 'consumed',
-                            witnessedFingerprint: initial.lineage.fingerprint,
-                            witnessedHead       : initial.lineage.head
-                        };
-                        reconciled = true;
+                        attempt.consume = makeConsume({consumedAt: stamp(), intendedNextHead: initial.lineage.head, outcome: 'consumed', witnessedFingerprint: initial.lineage.fingerprint, witnessedHead: initial.lineage.head});
+                        reconciled      = true;
                     }
                     if (reconciled) await saveAttempt();
-                    const boundBootJson = buildBoundTrustBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalizedTarget});
+
+                    const boundBootJson = buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalizedTarget});
+                    if (typeof needsBootSync === 'function' && await needsBootSync(boundBootJson)) {
+                        const sync = await applyPhase({phase: 'bind', bootJson: boundBootJson, custody, expectedHead: initial.lineage.head, mismatchCode: 'bound-sync-witness-mismatch', failFallback: 'publication-sync-failed'});
+                        if (!sync.ok) return sync.result;
+                    }
                     return boundResult(boundBootJson, custody, initial.lineage.head, reconciled);
                 }
 
-                // initial.kind === 'reserved': reconcile lost reserve acknowledgement if still dispatched.
                 if (attempt.reserve.intendedNextHead !== initial.lineage.head) return stop('reservation-head-mismatch');
                 if (attempt.reserve.outcome !== 'witnessed' || attempt.reserve.witnessedHead !== initial.lineage.head) {
                     attempt.reserve = {...attempt.reserve, failureCode: null, outcome: 'witnessed', witnessedAt: stamp(), witnessedHead: initial.lineage.head};
                     await saveAttempt();
                 }
             } else {
-                // Phase 1 verifier-first reservation.
                 originRecord     = activeRecord;
                 originRecordPath = recordPath;
                 isCurrentRun     = true;
                 section          = readClass9Section(originRecord);
 
                 if (section.current) {
-                    if (!targetsEqual(section.current.target, normalizedTarget)) return stop('target-mismatch', 'refused', null);
+                    if (!sameTarget(section.current.target, normalizedTarget)) return stop('target-mismatch', 'refused', null);
                     if (section.current.generate !== null) return stop('generation-lineage-missing', 'refused', section.current);
                     attempt         = structuredClone(section.current);
                     attempt.reserve = {...attempt.reserve, dispatchedAt: attempt.reserve.dispatchedAt ?? stamp(), failureCode: null, outcome: 'dispatched'};
@@ -667,37 +647,23 @@ export async function provisionFamilyPublicationTrust({
                     if (!validAttemptId(attemptId) || !isIdentityPublicationIdentifier(kid)) return stop('provisioning-input-invalid', 'refused', null);
                     attempt = {
                         attemptId, consume: null, generate: null, issuer, kid, originRunId,
-                        reserve: {
-                            dispatchedAt    : stamp(), expectedPreviousHead: null, failureCode: null,
-                            intendedNextHead: expectedReservationHead({attemptId, issuer, kid, originRunId, target: normalizedTarget}),
-                            outcome         : 'dispatched', witnessedAt: null, witnessedHead: null
-                        },
-                        target: {dataRoot: normalizedTarget.dataRoot, planeId: normalizedTarget.planeId}
+                        reserve: {dispatchedAt: stamp(), expectedPreviousHead: null, failureCode: null, intendedNextHead: expectedLineageHead({attemptId, issuer, kid, originRunId, target: normalizedTarget}), outcome: 'dispatched', witnessedAt: null, witnessedHead: null},
+                        target : {dataRoot: normalizedTarget.dataRoot, planeId: normalizedTarget.planeId}
                     };
                 }
 
                 await saveAttempt();
-                const reserveBootJson = buildReservationBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, target: normalizedTarget});
-                try {
-                    await applyBoot({bootJson: reserveBootJson, phase: 'reserve', signerContainerFile: '', signerHostFile: null});
-                } catch (error) {
-                    attempt.reserve = {...attempt.reserve, failureCode: safeCode(error?.code, 'reserve-apply-failed'), outcome: 'failed'};
-                    await saveAttempt();
-                    return stop(attempt.reserve.failureCode);
-                }
+                const reserveBootJson = buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, target: normalizedTarget});
+                const resObs = await applyPhase({
+                    phase: 'reserve', bootJson: reserveBootJson, expectedHead: attempt.reserve.intendedNextHead,
+                    mismatchCode: 'reservation-witness-mismatch', failStage: 'reserve', failFallback: 'reserve-apply-failed'
+                });
+                if (!resObs.ok) return resObs.result;
 
-                const w = await observeLineage();
-                if (w.kind === 'fenced') return stop(w.code, 'fenced');
-                if (w.kind !== 'reserved' || w.lineage.issuer !== attempt.issuer ||
-                    !reservationsEqual(w.lineage.reservation, {attemptId: attempt.attemptId, kid: attempt.kid, originRunId: attempt.originRunId}) ||
-                    w.lineage.head !== attempt.reserve.intendedNextHead) {
-                    return stop(w.kind === 'unavailable' ? w.code : 'reservation-witness-mismatch', w.kind === 'unavailable' ? 'unavailable' : 'refused');
-                }
-                attempt.reserve = {...attempt.reserve, failureCode: null, outcome: 'witnessed', witnessedAt: stamp(), witnessedHead: w.lineage.head};
+                attempt.reserve = {...attempt.reserve, failureCode: null, outcome: 'witnessed', witnessedAt: stamp(), witnessedHead: resObs.witness.lineage.head};
                 await saveAttempt();
             }
 
-            // Phase 2: Create-once private key generation (or pair-check resume), then trust bind.
             let custody;
             if (attempt.generate === null) {
                 if (fs.existsSync(custodyPath)) return stop('custody-unexpected-existing');
@@ -710,50 +676,37 @@ export async function provisionFamilyPublicationTrust({
                     await saveAttempt();
                     return stop(attempt.generate.failureCode);
                 }
-                attempt.generate = {...attempt.generate, failureCode: null, fingerprint: custody.fingerprint, outcome: 'staged', publicKey: custody.publicKey, stagedAt: stamp()};
+                attempt.generate = stageGenerate(custody, custodyPath);
                 await saveAttempt();
             } else {
-                custody = checkCustody(attempt.generate.fingerprint, attempt.generate.publicKey, attempt.generate.custodyPath ?? custodyPath);
+                const filePath = attempt.generate.custodyPath ?? custodyPath;
+                custody = checkCustody(attempt.generate.fingerprint, attempt.generate.publicKey, filePath);
                 if (custody.state !== 'valid') return stop(custody.code);
                 if (attempt.generate.outcome !== 'staged' || attempt.generate.fingerprint !== custody.fingerprint) {
-                    attempt.generate = {...attempt.generate, failureCode: null, fingerprint: custody.fingerprint, outcome: 'staged', publicKey: custody.publicKey, stagedAt: attempt.generate.stagedAt ?? stamp()};
+                    attempt.generate = stageGenerate(custody, filePath);
                     await saveAttempt();
                 }
             }
 
             const
-                boundBootJson     = buildBoundTrustBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalizedTarget}),
-                intendedBoundHead = expectedBoundHead({attemptId: attempt.attemptId, fingerprint: custody.fingerprint, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, target: normalizedTarget});
+                boundBootJson     = buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalizedTarget}),
+                intendedBoundHead = expectedLineageHead({attemptId: attempt.attemptId, fingerprint: custody.fingerprint, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, target: normalizedTarget});
 
-            attempt.consume = {
-                consumedAt          : null, dispatchedAt: attempt.consume?.dispatchedAt ?? stamp(),
-                expectedPreviousHead: attempt.reserve.witnessedHead ?? attempt.reserve.intendedNextHead,
-                failureCode         : null, intendedNextHead: intendedBoundHead, outcome: 'dispatched', witnessedFingerprint: null, witnessedHead: null
-            };
+            attempt.consume = makeConsume({intendedNextHead: intendedBoundHead});
             await saveAttempt();
 
-            try {
-                await applyBoot({bootJson: boundBootJson, phase: 'bind', signerContainerFile: PUBLICATION_SIGNER_CONTAINER_PATH, signerHostFile: custody.filePath});
-            } catch (error) {
-                attempt.consume = {...attempt.consume, failureCode: safeCode(error?.code, 'consume-apply-failed'), outcome: 'failed'};
-                await saveAttempt();
-                return stop(attempt.consume.failureCode);
-            }
+            const bindObs = await applyPhase({
+                phase: 'bind', bootJson: boundBootJson, custody, expectedHead: intendedBoundHead,
+                mismatchCode: 'consume-agreement-mismatch', failStage: 'consume', failFallback: 'consume-apply-failed'
+            });
+            if (!bindObs.ok) return bindObs.result;
 
-            const boundWitness = await observeLineage();
-            if (boundWitness.kind === 'fenced') return stop(boundWitness.code, 'fenced');
-            if (boundWitness.kind !== 'bound' || boundWitness.lineage.issuer !== attempt.issuer ||
-                !reservationsEqual(boundWitness.lineage.reservation, {attemptId: attempt.attemptId, kid: attempt.kid, originRunId: attempt.originRunId}) ||
-                boundWitness.lineage.fingerprint !== custody.fingerprint || boundWitness.lineage.head !== intendedBoundHead) {
-                return stop(boundWitness.kind === 'unavailable' ? boundWitness.code : 'consume-agreement-mismatch', boundWitness.kind === 'unavailable' ? 'unavailable' : 'refused');
-            }
-
-            const finalCustody = checkCustody(boundWitness.lineage.fingerprint, custody.publicKey, custody.filePath);
+            const finalCustody = checkCustody(bindObs.witness.lineage.fingerprint, custody.publicKey, custody.filePath);
             if (finalCustody.state !== 'valid') return stop(finalCustody.code);
 
-            attempt.consume = {...attempt.consume, consumedAt: stamp(), failureCode: null, outcome: 'consumed', witnessedFingerprint: boundWitness.lineage.fingerprint, witnessedHead: boundWitness.lineage.head};
+            attempt.consume = {...attempt.consume, consumedAt: stamp(), failureCode: null, outcome: 'consumed', witnessedFingerprint: bindObs.witness.lineage.fingerprint, witnessedHead: bindObs.witness.lineage.head};
             await saveAttempt();
-            return boundResult(boundBootJson, finalCustody, boundWitness.lineage.head, false);
+            return boundResult(boundBootJson, finalCustody, bindObs.witness.lineage.head, false);
         });
     } catch (error) {
         return Object.freeze({code: safeCode(error?.code, 'provisioning-lock-failed'), record, state: 'refused'});

@@ -16,16 +16,11 @@
  * preset is checked against arrives as `configSourcePath`, from the entrypoint.
  */
 
-import fs                                                                                   from 'node:fs';
 import path                                                                                 from 'node:path';
 import {composeCredentialEffects, credentialEnvEntries, presetEnvRefusals, secretFileNames} from './credentialStep.mjs';
-import {compileIdentityPublicationBoot}                                                     from '../memory-core/helpers/identityPublicationBoot.mjs';
 import {
-    PUBLICATION_SIGNER_CONTAINER_PATH,
-    PUBLICATION_SIGNER_SECRET_NAME,
-    buildBoundTrustBootDescriptor,
-    classifyPlaneLineage,
-    inspectPrivateCustodyFile,
+    inspectPreservedPublicationEnv,
+    observePlaneLineage,
     provisionFamilyPublicationTrust
 }                                                                                             from './familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                from './firstRunRecipe.mjs';
@@ -39,7 +34,7 @@ import {
     selectWakeRecordsStateDir
 } from './wakeReceiverSetup.mjs';
 
-export {compositionKey};
+export {compositionKey, inspectPreservedPublicationEnv};
 
 /**
  * The order the effects run in, whichever renderer runs them: the recipe's effect steps as it lists them,
@@ -72,104 +67,6 @@ const HOST_FILE_EFFECTS = Object.freeze(EFFECT_ORDER.slice(0, EFFECT_ORDER.index
  */
 export function composeContextOf(layout) {
     return {project: layout.composeProject, cwd: layout.composeDir, envFile: layout.envFile, composeFiles: layout.composeFiles, profiles: layout.composeProfiles ?? []};
-}
-
-/**
- * @summary Distinguishes positively proved first provisioning (`absent`) from pair-checked existing trust
- * (`bound`/`reserved`) and unproved existing custody or malformed carrier configuration (`refused`).
- * Shared by {@link consentedInputs}, {@link performEffects}, and host-file observers so ordinary updates
- * preserve bound trust, settle to the exact same input keys, and refuse before overwriting an unproved carrier.
- * @param {Object} options
- * @param {String|null} options.envFile
- * @param {Object|null} options.target `{planeId, dataRoot}`
- * @param {String|null} options.secretsDir
- * @param {Object|null} options.record
- * @returns {{state: 'absent'|'reserved'|'bound'|'refused', env: Object|null, code: String|null, reason: String|null}}
- */
-export function inspectPreservedPublicationEnv({envFile, target, secretsDir, record} = {}) {
-    const
-        refuse   = (code, reason) => ({code, env: null, reason, state: 'refused'}),
-        boundEnv = (bootJson, signerHostFile, signerFile = PUBLICATION_SIGNER_CONTAINER_PATH) => ({
-            code: null,
-            env : {
-                NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE     : signerFile,
-                NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile,
-                NEO_IDENTITY_PUBLICATION_BOOT                  : bootJson
-            },
-            reason: null,
-            state : 'bound'
-        });
-
-    let text = null;
-    if (typeof envFile === 'string' && envFile.length > 0) {
-        try { text = fs.readFileSync(envFile, 'utf8'); }
-        catch (error) {
-            if (error?.code !== 'ENOENT') return refuse('carrier-unreadable', `cannot read existing env carrier to verify publication custody: ${error?.message ?? String(error)}`);
-        }
-    }
-
-    if (typeof text === 'string' && text.length > 0) {
-        const
-            readVar        = name => text.match(new RegExp(`^${name}=(.*)$`, 'm'))?.[1]?.trim() ?? '',
-            bootJson       = readVar('NEO_IDENTITY_PUBLICATION_BOOT'),
-            signerHostFile = readVar('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE'),
-            signerFile     = readVar('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE'),
-            hasBoot        = Boolean(bootJson && bootJson !== 'null'),
-            hasSignerHost  = Boolean(signerHostFile && signerHostFile !== '/dev/null'),
-            hasSignerFile  = Boolean(signerFile);
-
-        if (hasBoot || hasSignerHost || hasSignerFile) {
-            if (!target?.planeId || !target?.dataRoot) return refuse('target-invalid', 'existing publication trust in env carrier cannot be verified without bound target coordinates');
-            if (!hasBoot) return refuse('carrier-publication-malformed', 'env carrier binds a publication signer path without a valid NEO_IDENTITY_PUBLICATION_BOOT descriptor');
-
-            let compiled;
-            try { compiled = compileIdentityPublicationBoot(bootJson, {dataRoot: target.dataRoot, planeId: target.planeId}); }
-            catch (error) { return refuse('carrier-publication-malformed', `env carrier holds malformed NEO_IDENTITY_PUBLICATION_BOOT: ${error?.message ?? String(error)}`); }
-            if (!compiled?.descriptor) return refuse('carrier-publication-malformed', 'env carrier NEO_IDENTITY_PUBLICATION_BOOT did not compile to a valid descriptor');
-
-            if (!compiled.descriptor.trust?.length) {
-                if (hasSignerHost || hasSignerFile) return refuse('carrier-publication-malformed', 'reservation boot carrier unexpectedly binds private signer mount entries');
-                if (!record?.class9?.current?.generate) return {code: null, env: {NEO_IDENTITY_PUBLICATION_BOOT: bootJson}, reason: null, state: 'reserved'};
-            } else {
-                if (!hasSignerHost || !hasSignerFile) return refuse('custody-binding-missing', 'env carrier carries bound publication trust without signer mount paths');
-                const firstTrust = compiled.descriptor.trust[0];
-                const custody    = inspectPrivateCustodyFile({
-                    expectedFingerprint: firstTrust.fingerprint, expectedIssuer: compiled.descriptor.issuer, expectedKid: firstTrust.kid,
-                    expectedTarget     : {dataRoot: target.dataRoot, planeId: target.planeId}, filePath: signerHostFile
-                });
-                if (custody.state !== 'valid') return refuse(custody.code, `existing bound publication trust in env carrier cannot be proved against private custody (${custody.code})`);
-                return boundEnv(bootJson, custody.filePath, signerFile);
-            }
-        }
-    }
-
-    const attempt = record?.class9?.current;
-    if (attempt?.generate) {
-        if (!target?.planeId || !target?.dataRoot || !secretsDir || attempt.target?.planeId !== target.planeId || attempt.target?.dataRoot !== target.dataRoot) {
-            return refuse('target-mismatch', 'recorded class-9 generation does not match target coordinates');
-        }
-        const custody = inspectPrivateCustodyFile({
-            expectedFingerprint: attempt.generate.fingerprint, expectedIssuer: attempt.issuer, expectedKid: attempt.kid,
-            expectedPublicKey  : attempt.generate.publicKey, expectedTarget: {dataRoot: target.dataRoot, planeId: target.planeId},
-            filePath           : attempt.generate.custodyPath ?? path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME)
-        });
-        if (custody.state !== 'valid') return refuse(custody.code, `recorded class-9 generation custody cannot be proved (${custody.code})`);
-        return boundEnv(buildBoundTrustBootDescriptor({
-            attemptId  : attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid,
-            originRunId: attempt.originRunId, publicKey: custody.publicKey, target: {dataRoot: target.dataRoot, planeId: target.planeId}
-        }), custody.filePath);
-    }
-
-    if (typeof secretsDir === 'string' && secretsDir.length > 0) {
-        let existingStat = null;
-        try { existingStat = fs.lstatSync(path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME)); }
-        catch (error) {
-            if (error?.code !== 'ENOENT') return refuse('custody-unreadable', `cannot inspect existing private publication custody file: ${error?.message ?? String(error)}`);
-        }
-        if (existingStat) return refuse('carrier-missing-with-existing-custody', 'private publication custody exists on disk while env carrier and run record carry no bound publication trust');
-    }
-
-    return {code: null, env: null, reason: null, state: 'absent'};
 }
 
 /**
@@ -436,14 +333,9 @@ export async function performEffects({record, recordPath, host, layout, target, 
                 ? {dataRoot: target.dataRoot, planeId: target.planeId}
                 : null;
 
-        let preWriteLineage = null;
-        if (typeof publication.readLineage === 'function' && expectedTarget) {
-            try {
-                preWriteLineage = classifyPlaneLineage(await publication.readLineage(), expectedTarget);
-            } catch {
-                preWriteLineage = {code: 'plane-lineage-unavailable', kind: 'unavailable', lineage: null};
-            }
-        }
+        const preWriteLineage = typeof publication.readLineage === 'function' && expectedTarget
+            ? await observePlaneLineage(publication.readLineage, expectedTarget)
+            : null;
 
         if (preWriteLineage && preWriteLineage.kind !== 'unprovisioned' && preWriteLineage.kind !== 'unavailable') {
             report(`existing plane publication state (${preWriteLineage.kind}: ${preWriteLineage.code ?? 'bound'}) refused before replacing absent carrier or recomposing`);
@@ -635,38 +527,19 @@ export async function provisionPublicationInSetup({
         return {record: composeRes.record};
     };
 
-    const result = await provisionFamilyPublicationTrust({
-        applyVerifierBoot: applyPhaseBoot, host, readLineage, record, recordPath, secretsDir: layout.secretsDir, setupRoot, target,
+    return provisionFamilyPublicationTrust({
+        applyVerifierBoot: applyPhaseBoot,
+        host,
+        needsBootSync    : async bootJson => !(await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '')).includes(`NEO_IDENTITY_PUBLICATION_BOOT=${bootJson}`),
+        readLineage,
+        record,
+        recordPath,
+        secretsDir       : layout.secretsDir,
+        setupRoot,
+        target,
         ...(generateKeyPair ? {generateKeyPair} : {}), ...(issuer ? {issuer} : {}),
         ...(mintAttemptId ? {mintAttemptId} : {}), ...(mintKid ? {mintKid} : {}), ...(uid !== undefined ? {uid} : {})
     });
-
-    if (result.state === 'bound' && result.bootJson && result.custodyPath) {
-        const currentEnvText = await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '');
-        if (!currentEnvText.includes(`NEO_IDENTITY_PUBLICATION_BOOT=${result.bootJson}`)) {
-            const stopSync = (state, code, rec) => Object.freeze({attemptId: result.attemptId, code, originRunId: result.originRunId, record: rec, state});
-            try {
-                const synced = await applyPhaseBoot({
-                    bootJson           : result.bootJson, phase: 'bind', record: result.record,
-                    signerContainerFile: PUBLICATION_SIGNER_CONTAINER_PATH, signerHostFile: result.custodyPath
-                });
-                let fresh;
-                try { fresh = classifyPlaneLineage(await readLineage(), {dataRoot: target.dataRoot, planeId: target.planeId}); }
-                catch { fresh = {code: 'lineage-observation-unavailable', kind: 'unavailable'}; }
-
-                if (fresh.kind === 'fenced') return stopSync('fenced', fresh.code, synced.record);
-                if (fresh.kind !== 'bound' || fresh.lineage.head !== result.head || fresh.lineage.fingerprint !== result.fingerprint ||
-                    fresh.lineage.issuer !== result.issuer || fresh.lineage.reservation?.kid !== result.kid) {
-                    return stopSync(fresh.kind === 'unavailable' ? 'unavailable' : 'refused', fresh.kind === 'unavailable' ? fresh.code : 'bound-sync-witness-mismatch', synced.record);
-                }
-                return Object.freeze({...result, record: synced.record});
-            } catch (error) {
-                return stopSync('refused', error?.code ?? 'publication-sync-failed', result.record);
-            }
-        }
-    }
-
-    return result;
 }
 
 /**
