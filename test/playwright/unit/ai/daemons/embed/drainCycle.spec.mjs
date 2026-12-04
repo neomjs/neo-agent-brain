@@ -838,9 +838,9 @@ test.describe('Neo.ai.daemons.embed.drainCycle', () => {
                 expect(resolutions, 'cadence prune still never resolves collection when empty').toBe(0);
 
                 await seed('wake-on-work');
-                await expect.poll(() => collection.store.has('wake-on-work'), {timeout: 5000}).toBe(true);
+                await expect.poll(() => pruneCalls, {timeout: 5000}).toBeGreaterThanOrEqual(3);
+                expect(collection.store.has('wake-on-work')).toBe(true);
                 expect(resolutions).toBeGreaterThanOrEqual(1);
-                expect(pruneCalls).toBeGreaterThanOrEqual(3);
             } finally {
                 loop.stop();
             }
