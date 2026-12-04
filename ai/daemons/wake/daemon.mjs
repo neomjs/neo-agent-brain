@@ -35,13 +35,13 @@ import {writeFileAtomicSync}                     from '../../services/shared/ato
 import memoryCoreConfig                          from '../../mcp/server/memory-core/config.mjs';
 import {assertConfigFresh}                       from '../../scripts/setup/initServerConfigs.mjs';
 import {buildWakeDigest, getHighestWakePriority} from './wakeDigestBuilder.mjs';
-import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK}       from '../shared/daemonExit.mjs';
-import nodeCrypto                                from 'node:crypto';
+import {enforceDaemonSingleton, installDaemonExitHandlers} from '../shared/daemonSingleton.mjs';
+import nodeCrypto                                            from 'node:crypto';
 
-import fs                             from 'fs-extra';
-import path                           from 'path';
-import {fileURLToPath}                from 'url';
-import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
+import fs              from 'fs-extra';
+import path            from 'path';
+import {fileURLToPath} from 'url';
+import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -59,7 +59,6 @@ import {
 } from './queries.mjs';
 import {normalizeAgentIdentityNodeId}                    from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {participationByIdentity, readAgentIdentityNodes} from '../../graph/agentIdentityParticipation.mjs';
-import {readProcessCommand}                              from './instanceResolver.mjs';
 import {
     HEARTBEAT_PULSE_ENTITY_TYPE,
     match,
@@ -402,107 +401,23 @@ function pruneTerminalDeliveryFailures(subscriptions) {
 }
 
 let PID_FILE;  // assigned in initConfigDerivedState() (← DAEMON_DATA_DIR); the one-shot log prune runs there too
-const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+/**
+ * @summary Enforces the single-instance PID lock and installs exit/signal cleanup.
+ * @protected
+ */
 async function enforceSingleton() {
-    if (fs.existsSync(PID_FILE)) {
-        try {
-            const oldPid = parseInt(fs.readFileSync(PID_FILE, 'utf8'), 10);
-            if (!isNaN(oldPid) && oldPid > 0 && oldPid !== process.pid) {
-                let isAlive = false;
-                try {
-                    process.kill(oldPid, 0);
-                    isAlive = true;
-                } catch (e) {
-                    // Process is not alive
-                }
+    const {releasePidFile} = await enforceDaemonSingleton({
+        pidFile     : PID_FILE,
+        logPrefix   : '[Wake Daemon]',
+        isOwnCommand: cmd => cmd.includes('daemons/wake/daemon.mjs'),
+        writeLog
+    });
 
-                if (isAlive) {
-                    const cmd = await readProcessCommand(oldPid);
-                    if (cmd !== null) {
-                        if (cmd.includes('daemons/wake/daemon.mjs')) {
-                            writeLog('INFO', `[Wake Daemon] Found existing instance (PID: ${oldPid}). Sending SIGTERM...`);
-                            process.kill(oldPid, 'SIGTERM');
-                        } else {
-                            writeLog('INFO', `[Wake Daemon] Stale PID file found. PID ${oldPid} used by a different process. Proceeding.`);
-                            isAlive = false;
-                        }
-                    } else {
-                        writeLog('INFO', `[Wake Daemon] Could not verify process name. Sending SIGTERM to PID ${oldPid} to be safe...`);
-                        process.kill(oldPid, 'SIGTERM');
-                    }
-                }
-
-                if (isAlive) {
-                    // Wait up to 3s for graceful exit
-                    let alive = true;
-                    for (let i = 0; i < 30; i++) {
-                        await wait(100);
-                        try {
-                            process.kill(oldPid, 0);
-                        } catch (e) {
-                            alive = false;
-                            break;
-                        }
-                    }
-                    if (alive) {
-                        writeLog('INFO', `[Wake Daemon] PID ${oldPid} did not exit after 3s. Escalating to SIGKILL...`);
-                        try {
-                            process.kill(oldPid, 'SIGKILL');
-                        } catch (e) {}
-                    }
-                }
-
-                try {
-                    fs.unlinkSync(PID_FILE);
-                } catch (e) {}
-            }
-        } catch (e) {
-            writeLog('ERROR', `[Wake Daemon] Failed to check existing PID file: ${e.message || e}`);
-        }
-    }
-
-    // Write new PID using atomic wx claim
-    try {
-        fs.writeFileSync(PID_FILE, process.pid.toString(), { encoding: 'utf8', flag: 'wx' });
-    } catch (e) {
-        if (e.code === 'EEXIST') {
-            writeLog('ERROR', `[Wake Daemon] Failed to claim PID file (EEXIST). Another instance started simultaneously. Exiting.`);
-            process.exit(1);
-        } else {
-            throw e;
-        }
-    }
-
-    // Cleanup on exit. `releasePidFile` is separated from `cleanup` deliberately: an `exit` listener
-    // must RELEASE without exiting, because `cleanup` now takes an exit code. See the measured
-    // bare-retains / explicit-overrides asymmetry in `../shared/daemonExit.mjs`.
-    let   cleanedUp      = false;
-    const releasePidFile = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        try {
-            if (fs.existsSync(PID_FILE)) {
-                const currentPid = parseInt(fs.readFileSync(PID_FILE, 'utf8'), 10);
-                if (currentPid === process.pid) {
-                    fs.unlinkSync(PID_FILE);
-                }
-            }
-        } catch (e) {}
-    };
-    const cleanup = (exitCode = DAEMON_EXIT_OK) => {
-        releasePidFile();
-        process.exit(exitCode);
-    };
-
-    // Each registration passes its code EXPLICITLY. `process.on('SIGINT', cleanup)` would invoke the
-    // listener with the SIGNAL NAME, handing `'SIGINT'` to `process.exit`.
-    process.on('SIGINT',  () => cleanup(DAEMON_EXIT_OK));
-    process.on('SIGTERM', () => cleanup(DAEMON_EXIT_OK));
-    process.on('exit', releasePidFile);
-    process.on('uncaughtException', (err) => {
-        writeLog('ERROR', `[Wake Daemon] Uncaught exception: ${err && err.stack ? err.stack : err}`);
-        cleanup(DAEMON_EXIT_CRASH);
+    installDaemonExitHandlers({
+        releasePidFile,
+        writeLog,
+        logPrefix: '[Wake Daemon]'
     });
 }
 

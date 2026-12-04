@@ -1,0 +1,260 @@
+/**
+ * @module ai/daemons/shared/daemonSingleton
+ * @summary Shared PID-file singleton enforcement and shutdown/exit handler wiring for long-lived daemons.
+ *
+ * Consolidates the four sibling daemon PID locks (`embed`, `message`, `wake`, `orchestrator`)
+ * behind explicit policy options rather than silently flattening behavioral differences such as
+ * `wx` atomic creation vs overwrite, wait/poll timings, `SIGKILL` escalation, or `ps`-error
+ * fallback. Uses `execFileSync` with an argv array so PID inspection never touches a shell.
+ */
+import {execFileSync}                     from 'node:child_process';
+import fs                                 from 'fs-extra';
+import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK} from './daemonExit.mjs';
+
+/**
+ * @summary Reads the command line for a running process using `ps` without shell interpolation.
+ * @param {Number} pid
+ * @returns {String}
+ */
+function defaultReadProcessCommand(pid) {
+    return execFileSync('ps', ['-p', String(pid), '-o', 'command='], {encoding: 'utf8'}).trim();
+}
+
+/**
+ * @summary Removes a stale or corrupt PID file, ignoring `ENOENT` races.
+ * @param {Object} fsImpl
+ * @param {String} pidFile
+ */
+function safeUnlink(fsImpl, pidFile) {
+    try {
+        fsImpl.unlinkSync(pidFile);
+    } catch (e) {
+        if (e?.code !== 'ENOENT') {
+            // Best-effort reclaim; subsequent write/wx claim determines outcome
+        }
+    }
+}
+
+/**
+ * @summary Parses a positive integer PID from raw PID-file text, returning `NaN` for corrupt values.
+ * @param {String} raw
+ * @returns {Number}
+ */
+function parsePid(raw) {
+    const trimmed = String(raw).trim();
+    return /^\d+$/.test(trimmed) ? parseInt(trimmed, 10) : NaN;
+}
+
+/**
+ * @summary Enforces a single-instance PID lock and returns an own-PID-guarded release handle.
+ * @param {Object} options
+ * @param {String} options.pidFile Target PID lock path.
+ * @param {String} options.logPrefix Prefix included in diagnostic log messages.
+ * @param {Function} options.isOwnCommand Predicate `(cmd: String) => Boolean` identifying this daemon.
+ * @param {Function} [options.writeLog] Logger `(level: String, msg: String) => void`.
+ * @param {Boolean} [options.atomicCreate=true] Claim using `{flag: 'wx'}` after reclaiming stale files.
+ * @param {Number} [options.waitTimeoutMs=3000] Grace period before escalation or timeout error.
+ * @param {Number} [options.pollIntervalMs=100] Poll interval while waiting for prior instance exit.
+ * @param {Boolean} [options.escalateSigkill=true] Send `SIGKILL` on timeout instead of throwing.
+ * @param {Boolean} [options.fallbackTerminateOnPsError=true] Send `SIGTERM` when `ps` fails instead of rethrowing.
+ * @param {Number} [options.pid=process.pid] Current process PID seam for deterministic tests.
+ * @param {Object} [options.fsImpl=fs] Filesystem seam for deterministic tests.
+ * @param {Function} [options.kill] Signal/probe seam `(pid, signal) => void`.
+ * @param {Function} [options.readProcessCommand] Command-lookup seam `(pid) => String`.
+ * @param {Function} [options.sleep] Async delay seam `(ms) => Promise<void>`.
+ * @param {Function} [options.exit] Process exit seam `(code) => void`.
+ * @returns {Promise<{releasePidFile: Function}>}
+ */
+export async function enforceDaemonSingleton({
+    pidFile,
+    logPrefix,
+    isOwnCommand,
+    writeLog,
+    atomicCreate               = true,
+    waitTimeoutMs              = 3000,
+    pollIntervalMs             = 100,
+    escalateSigkill            = true,
+    fallbackTerminateOnPsError = true,
+    pid                        = process.pid,
+    fsImpl                     = fs,
+    kill                       = (p, sig) => process.kill(p, sig),
+    readProcessCommand         = defaultReadProcessCommand,
+    sleep                      = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    exit                       = code => process.exit(code)
+}) {
+    if (!pidFile) {
+        throw new Error('enforceDaemonSingleton requires options.pidFile');
+    }
+
+    if (fsImpl.existsSync(pidFile)) {
+        try {
+            const raw    = fsImpl.readFileSync(pidFile, 'utf8');
+            const oldPid = parsePid(raw);
+
+            if (Number.isNaN(oldPid) || oldPid <= 0 || oldPid === pid) {
+                writeLog?.('WARN', `${logPrefix} Corrupt or stale same-PID lock file (${String(raw).trim() || 'empty'}); reclaiming.`);
+                if (atomicCreate) {
+                    safeUnlink(fsImpl, pidFile);
+                }
+            } else {
+                let isAlive = false;
+                try {
+                    kill(oldPid, 0);
+                    isAlive = true;
+                } catch {
+                    // Prior PID is no longer alive
+                }
+
+                if (isAlive) {
+                    let shouldWait = false;
+                    let psFailed   = false;
+                    let cmd;
+
+                    try {
+                        cmd = readProcessCommand(oldPid);
+                    } catch (psErr) {
+                        if (!fallbackTerminateOnPsError) {
+                            throw psErr;
+                        }
+                        psFailed = true;
+                        writeLog?.('WARN', `${logPrefix} Could not verify process name for PID ${oldPid}. Sending SIGTERM to be safe...`);
+                        try {
+                            kill(oldPid, 'SIGTERM');
+                            shouldWait = true;
+                        } catch {
+                            // Process exited before SIGTERM
+                        }
+                    }
+
+                    if (!psFailed) {
+                        if (isOwnCommand(cmd)) {
+                            writeLog?.('INFO', `${logPrefix} Found existing instance (PID: ${oldPid}). Sending SIGTERM...`);
+                            try {
+                                kill(oldPid, 'SIGTERM');
+                                shouldWait = true;
+                            } catch {
+                                // Process exited before SIGTERM
+                            }
+                        } else {
+                            writeLog?.('INFO', `${logPrefix} Stale PID file found. PID ${oldPid} used by a different process. Proceeding.`);
+                        }
+                    }
+
+                    if (shouldWait) {
+                        const maxPolls = Math.max(1, Math.ceil(waitTimeoutMs / pollIntervalMs));
+                        let   alive    = true;
+
+                        for (let i = 0; i < maxPolls; i++) {
+                            await sleep(pollIntervalMs);
+                            try {
+                                kill(oldPid, 0);
+                            } catch {
+                                alive = false;
+                                break;
+                            }
+                        }
+
+                        if (alive) {
+                            if (escalateSigkill) {
+                                writeLog?.('WARN', `${logPrefix} PID ${oldPid} did not exit after ${waitTimeoutMs}ms. Escalating to SIGKILL...`);
+                                try {
+                                    kill(oldPid, 'SIGKILL');
+                                } catch {
+                                    // Process exited before SIGKILL
+                                }
+                            } else {
+                                throw new Error(`Existing daemon process ${oldPid} did not exit within ${waitTimeoutMs}ms`);
+                            }
+                        }
+                    }
+                }
+
+                if (atomicCreate) {
+                    safeUnlink(fsImpl, pidFile);
+                }
+            }
+        } catch (e) {
+            if (e?.code !== 'ENOENT') {
+                writeLog?.('ERROR', `${logPrefix} Failed to check existing PID file: ${e?.message || e}`);
+            }
+        }
+    }
+
+    if (atomicCreate) {
+        try {
+            fsImpl.writeFileSync(pidFile, String(pid), {encoding: 'utf8', flag: 'wx'});
+        } catch (e) {
+            if (e?.code === 'EEXIST') {
+                writeLog?.('ERROR', `${logPrefix} Failed to claim PID file (EEXIST). Another instance started simultaneously. Exiting.`);
+                exit(DAEMON_EXIT_CRASH);
+                return {releasePidFile: () => {}};
+            }
+            throw e;
+        }
+    } else {
+        fsImpl.writeFileSync(pidFile, String(pid), 'utf8');
+    }
+
+    let   released       = false;
+    const releasePidFile = () => {
+        if (released) return;
+        released = true;
+        try {
+            if (fsImpl.existsSync(pidFile)) {
+                const currentPid = parsePid(fsImpl.readFileSync(pidFile, 'utf8'));
+                if (currentPid === pid) {
+                    fsImpl.unlinkSync(pidFile);
+                }
+            }
+        } catch {
+            // Best-effort release on exit
+        }
+    };
+
+    return {releasePidFile};
+}
+
+/**
+ * @summary Installs SIGINT, SIGTERM, exit, and uncaughtException handlers preserving exit attribution.
+ * @param {Object} [options]
+ * @param {Function} [options.releasePidFile] Own-PID-guarded lock release callback.
+ * @param {Function} [options.onShutdown] Optional synchronous shutdown hook invoked before PID release.
+ * @param {Function} [options.writeLog] Logger `(level: String, msg: String) => void`.
+ * @param {String} [options.logPrefix='[Daemon]'] Prefix included in uncaught-exception logs.
+ * @param {Object} [options.processRef=process] Process/EventEmitter target for listener registration.
+ * @param {Function} [options.exit] Process exit seam `(code) => void`.
+ * @returns {{cleanup: Function}}
+ */
+export function installDaemonExitHandlers({
+    releasePidFile,
+    onShutdown,
+    writeLog,
+    logPrefix  = '[Daemon]',
+    processRef = process,
+    exit       = code => processRef.exit(code)
+} = {}) {
+    let cleanedUp = false;
+
+    const cleanup = (exitCode = DAEMON_EXIT_OK) => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+
+        try {
+            onShutdown?.();
+        } finally {
+            releasePidFile?.();
+        }
+
+        exit(exitCode);
+    };
+
+    processRef.on('SIGINT',  () => cleanup(DAEMON_EXIT_OK));
+    processRef.on('SIGTERM', () => cleanup(DAEMON_EXIT_OK));
+    processRef.on('exit',    () => releasePidFile?.());
+    processRef.on('uncaughtException', err => {
+        writeLog?.('ERROR', `${logPrefix} Uncaught exception: ${err?.stack || err}`);
+        cleanup(DAEMON_EXIT_CRASH);
+    });
+
+    return {cleanup};
+}

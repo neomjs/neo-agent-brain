@@ -32,12 +32,11 @@ import * as core        from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager  from 'neo.mjs/src/manager/Instance.mjs';
 import memoryCoreConfig from '../../mcp/server/memory-core/config.mjs';
 
-import fs         from 'fs-extra';
-import path       from 'path';
-import {execSync} from 'child_process';
+import fs   from 'fs-extra';
+import path from 'path';
 
-import StorageRouter                       from '../../services/memory-core/managers/StorageRouter.mjs';
-import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK} from '../shared/daemonExit.mjs';
+import StorageRouter                                       from '../../services/memory-core/managers/StorageRouter.mjs';
+import {enforceDaemonSingleton, installDaemonExitHandlers} from '../shared/daemonSingleton.mjs';
 import {startEmbedDrainLoops}              from './drainCycle.mjs';
 import {acquireDrainLock}                  from './drainLock.mjs';
 import {getMissingMemoryWalLeaves}         from '../../services/memory-core/helpers/memoryWalStore.mjs';
@@ -185,118 +184,22 @@ function writeLog(level, message) {
 // One-shot prune at startup; reaper for archived logs older than retention window
 pruneOldLogs();
 
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-
 /**
- * Enforces the one-instance-per-data-dir singleton contract: takes over from a live prior
- * instance (SIGTERM → 3s grace → SIGKILL), ignores recycled PIDs owned by foreign processes,
- * claims the PID file atomically (`wx`), and installs exit/signal cleanup. Mirrors the wake
- * daemon's lock verbatim — an interrupted drain cycle is safe by WAL construction, so cleanup
- * exits immediately rather than awaiting the in-flight cycle.
+ * Enforces the one-instance-per-data-dir singleton contract and installs exit/signal cleanup.
  * @protected
  */
 async function enforceSingleton() {
-    const pidFile = getPidFile();
+    const {releasePidFile} = await enforceDaemonSingleton({
+        pidFile     : getPidFile(),
+        logPrefix   : '[Embed Daemon]',
+        isOwnCommand: cmd => cmd.includes('daemons/embed/daemon.mjs'),
+        writeLog
+    });
 
-    if (fs.existsSync(pidFile)) {
-        try {
-            const oldPid = parseInt(fs.readFileSync(pidFile, 'utf8'), 10);
-            if (!isNaN(oldPid) && oldPid > 0 && oldPid !== process.pid) {
-                let isAlive = false;
-                try {
-                    process.kill(oldPid, 0);
-                    isAlive = true;
-                } catch (e) {
-                    // Process is not alive
-                }
-
-                if (isAlive) {
-                    try {
-                        // Use ps -p to verify the PID hasn't been recycled by a non-daemon process
-                        const cmd = execSync(`ps -p ${oldPid} -o command=`).toString().trim();
-                        if (cmd.includes('daemons/embed/daemon.mjs')) {
-                            writeLog('INFO', `[Embed Daemon] Found existing instance (PID: ${oldPid}). Sending SIGTERM...`);
-                            process.kill(oldPid, 'SIGTERM');
-                        } else {
-                            writeLog('INFO', `[Embed Daemon] Stale PID file found. PID ${oldPid} used by a different process. Proceeding.`);
-                            isAlive = false; // We won't wait for it to exit
-                        }
-                    } catch (psErr) {
-                        writeLog('INFO', `[Embed Daemon] Could not verify process name. Sending SIGTERM to PID ${oldPid} to be safe...`);
-                        process.kill(oldPid, 'SIGTERM');
-                    }
-                }
-
-                if (isAlive) {
-                    // Wait up to 3s for graceful exit
-                    let alive = true;
-                    for (let i = 0; i < 30; i++) {
-                        await wait(100);
-                        try {
-                            process.kill(oldPid, 0);
-                        } catch (e) {
-                            alive = false;
-                            break;
-                        }
-                    }
-                    if (alive) {
-                        writeLog('INFO', `[Embed Daemon] PID ${oldPid} did not exit after 3s. Escalating to SIGKILL...`);
-                        try {
-                            process.kill(oldPid, 'SIGKILL');
-                        } catch (e) {}
-                    }
-                }
-
-                try {
-                    fs.unlinkSync(pidFile);
-                } catch (e) {}
-            }
-        } catch (e) {
-            writeLog('ERROR', `[Embed Daemon] Failed to check existing PID file: ${e.message || e}`);
-        }
-    }
-
-    // Write new PID using atomic wx claim
-    try {
-        fs.writeFileSync(pidFile, process.pid.toString(), {encoding: 'utf8', flag: 'wx'});
-    } catch (e) {
-        if (e.code === 'EEXIST') {
-            writeLog('ERROR', '[Embed Daemon] Failed to claim PID file (EEXIST). Another instance started simultaneously. Exiting.');
-            process.exit(1);
-        } else {
-            throw e;
-        }
-    }
-
-    // Cleanup on exit. `releasePidFile` is separated from `cleanup` deliberately: an `exit` listener
-    // must RELEASE without exiting, because `cleanup` now takes an exit code. See the measured
-    // bare-retains / explicit-overrides asymmetry in `../shared/daemonExit.mjs`.
-    let   cleanedUp      = false;
-    const releasePidFile = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        try {
-            if (fs.existsSync(pidFile)) {
-                const currentPid = parseInt(fs.readFileSync(pidFile, 'utf8'), 10);
-                if (currentPid === process.pid) {
-                    fs.unlinkSync(pidFile);
-                }
-            }
-        } catch (e) {}
-    };
-    const cleanup = (exitCode = DAEMON_EXIT_OK) => {
-        releasePidFile();
-        process.exit(exitCode);
-    };
-
-    // Each registration passes its code EXPLICITLY. `process.on('SIGINT', cleanup)` would invoke the
-    // listener with the SIGNAL NAME, handing `'SIGINT'` to `process.exit`.
-    process.on('SIGINT',  () => cleanup(DAEMON_EXIT_OK));
-    process.on('SIGTERM', () => cleanup(DAEMON_EXIT_OK));
-    process.on('exit', releasePidFile);
-    process.on('uncaughtException', err => {
-        writeLog('ERROR', `[Embed Daemon] Uncaught exception: ${err && err.stack ? err.stack : err}`);
-        cleanup(DAEMON_EXIT_CRASH);
+    installDaemonExitHandlers({
+        releasePidFile,
+        writeLog,
+        logPrefix: '[Embed Daemon]'
     });
 }
 

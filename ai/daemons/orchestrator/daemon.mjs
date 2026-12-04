@@ -29,7 +29,6 @@ import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 import {fileURLToPath}                                                   from 'url';
 import fs                                                                from 'fs-extra';
 import path                                                              from 'path';
-import {execSync}                                                        from 'child_process';
 import AiConfig                                                          from '../../config.mjs';
 import ConceptService                                                    from '../../services/ConceptService.mjs';
 import Orchestrator, {rotateLogFileIfNewDay}                             from './Orchestrator.mjs';
@@ -37,7 +36,7 @@ import {acquireAuthorityLease, AUTHORITY_LEASE_TTL_MS}                   from '.
 import {assertAuthorityProfile, isTaskOwnedByProfile}                    from './taskAuthority.mjs';
 import {describeStarvationReceiptReachability}                           from './scheduling/heavyMaintenanceStarvationWatchdog.mjs';
 import {assertConfigFresh}                                               from '../../scripts/setup/initServerConfigs.mjs';
-import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK}                               from '../shared/daemonExit.mjs';
+import {enforceDaemonSingleton, installDaemonExitHandlers}               from '../shared/daemonSingleton.mjs';
 import Tier1ConfigBase, {PLANE_MEMBER_PATHS as TIER1_PLANE_MEMBER_PATHS} from '../../configBase.mjs';
 import {
     assertPlaneCoherence,
@@ -119,34 +118,7 @@ function writeLog(level, message) {
     }
 }
 
-function processCommand(pid) {
-    return execSync(`ps -p ${pid} -o command=`).toString().trim();
-}
-
-async function waitForExit(pid, timeoutMs) {
-    const start = Date.now();
-
-    while (Date.now() - start < timeoutMs) {
-        try {
-            process.kill(pid, 0);
-        } catch (e) {
-            return true;
-        }
-        await new Promise(resolve => setTimeout(resolve, 250));
-    }
-
-    return false;
-}
-
-function removePidFile() {
-    const pidFile = pidFilePath();
-
-    try {
-        if (fs.existsSync(pidFile) && parseInt(fs.readFileSync(pidFile, 'utf8'), 10) === process.pid) {
-            fs.unlinkSync(pidFile);
-        }
-    } catch (e) {}
-}
+let releasePidFile = null;
 
 /**
  * @summary Reconciles the persisted daemon PID file and claims it for this process.
@@ -160,70 +132,28 @@ function removePidFile() {
  * @returns {Promise<void>}
  */
 export async function enforceSingleton({pidFile = pidFilePath()} = {}) {
-
-    if (fs.existsSync(pidFile)) {
-        try {
-            const oldPid = parseInt(fs.readFileSync(pidFile, 'utf8'), 10);
-            if (!Number.isNaN(oldPid) && oldPid > 0 && oldPid !== process.pid) {
-                let isAlive = false;
-
-                try {
-                    process.kill(oldPid, 0);
-                    isAlive = true;
-                } catch (e) {}
-
-                if (isAlive) {
-                    const cmd = processCommand(oldPid);
-
-                    if (isOrchestratorDaemonCommand(cmd)) {
-                        writeLog('INFO', `[Orchestrator] Found existing instance (PID: ${oldPid}). Sending SIGTERM...`);
-                        process.kill(oldPid, 'SIGTERM');
-                        if (!await waitForExit(oldPid, 5000)) {
-                            throw new Error(`Existing orchestrator process ${oldPid} did not exit within 5000ms`);
-                        }
-                    } else {
-                        writeLog('INFO', `[Orchestrator] Stale PID file found for PID ${oldPid}; proceeding.`);
-                    }
-                }
-            }
-        } catch (e) {
-            writeLog('ERROR', `[Orchestrator] Failed singleton check: ${e.message}`);
-        }
-    }
-
-    fs.writeFileSync(pidFile, process.pid.toString(), 'utf8');
+    ({releasePidFile} = await enforceDaemonSingleton({
+        pidFile,
+        logPrefix                 : '[Orchestrator]',
+        isOwnCommand              : isOrchestratorDaemonCommand,
+        writeLog,
+        atomicCreate              : false,
+        waitTimeoutMs             : 5000,
+        pollIntervalMs            : 250,
+        escalateSigkill           : false,
+        fallbackTerminateOnPsError: false
+    }));
 }
 
 /**
- * @summary Installs the shutdown handlers, and makes a crash exit non-zero.
- *
- * `cleanup` used to call a bare `process.exit()` — exit code **0** — from every caller including the
- * `uncaughtException` arm, so a crash was reported to the container runtime as SUCCESS. A restart
- * policy brings the daemon back either way, which is why this survived: the loss is not availability
- * but attribution. An external plane showed `restartCount: 12` with `exitCode: 0` and `error: null`,
- * next to a self-heal ledger with zero events, because nothing keyed on a non-zero exit ever fired.
- *
- * Every registration below passes its code EXPLICITLY, and that is load-bearing rather than stylistic:
- * `process.on('SIGINT', cleanup)` invokes the listener with the **signal name**, so a positional
- * `cleanup(code = 0)` would receive `'SIGTERM'` and hand a string to `process.exit`. Wrapping each
- * registration is what keeps the signal path at 0 while the crash path reports failure.
- *
- * A signal-initiated stop exits **0** deliberately — an operator stopping the daemon is success, and
- * flattening both paths to non-zero would make every graceful shutdown look like a crash.
+ * @summary Installs the shutdown handlers, and makes a crash exit non-zero via {@link installDaemonExitHandlers}.
  */
 function setupCleanupHandlers() {
-    const cleanup = (exitCode = DAEMON_EXIT_OK) => {
-        Orchestrator.stop();
-        removePidFile();
-        process.exit(exitCode);
-    };
-
-    process.on('SIGINT',  () => cleanup(DAEMON_EXIT_OK));
-    process.on('SIGTERM', () => cleanup(DAEMON_EXIT_OK));
-    process.on('exit', removePidFile);
-    process.on('uncaughtException', err => {
-        writeLog('ERROR', `[Orchestrator] Uncaught exception: ${err && err.stack ? err.stack : err}`);
-        cleanup(DAEMON_EXIT_CRASH);
+    installDaemonExitHandlers({
+        releasePidFile,
+        onShutdown: () => Orchestrator.stop(),
+        writeLog,
+        logPrefix : '[Orchestrator]'
     });
 }
 
