@@ -1,14 +1,13 @@
-import crypto                             from 'node:crypto';
-import fs                                 from 'node:fs';
-import path                               from 'node:path';
-import * as yaml                          from 'js-yaml';
-import {writeFileAtomicSync}              from '../shared/atomicFileWrite.mjs';
-import {stringifyCanonicalJson}           from '../shared/canonicalJson.mjs';
-import {familyLineageHead}                from '../shared/identityPublicationKeys.mjs';
-import {isIdentityPublicationIdentifier}  from '../shared/identityPublicationOperation.mjs';
-import {compileIdentityPublicationBoot}   from '../memory-core/helpers/identityPublicationBoot.mjs';
-import {persistSetupRecord}               from './hostEffects.mjs';
-import {normalizeExpectedPlaneTarget}     from './mcpWireParsing.mjs';
+import crypto                            from 'node:crypto';
+import fs                                from 'node:fs';
+import path                              from 'node:path';
+import * as yaml                         from 'js-yaml';
+import {stringifyCanonicalJson}          from '../shared/canonicalJson.mjs';
+import {familyLineageHead}               from '../shared/identityPublicationKeys.mjs';
+import {isIdentityPublicationIdentifier} from '../shared/identityPublicationOperation.mjs';
+import {compileIdentityPublicationBoot}  from '../memory-core/helpers/identityPublicationBoot.mjs';
+import {persistSetupRecord}              from './hostEffects.mjs';
+import {normalizeExpectedPlaneTarget}    from './mcpWireParsing.mjs';
 import {
     describeBinding,
     isSetupRunId,
@@ -294,7 +293,7 @@ export function inspectPrivateCustodyFile({
 
     let parsed;
     try {
-        const trimmed   = raw.trim();
+        const trimmed = raw.trim();
         parsed          = JSON.parse(trimmed);
         const canonical = stringifyCanonicalJson(parsed);
         if (raw !== canonical && raw !== canonical + '\n') throw new Error();
@@ -381,6 +380,7 @@ export function writePrivateCustodyFile({
         if (existingStat.isSymbolicLink()) {
             throw Object.assign(new Error('writePrivateCustodyFile: refusing symlink custody path.'), {code: 'custody-mode-unsafe'});
         }
+        throw Object.assign(new Error('writePrivateCustodyFile: refusing to overwrite existing custody file.'), {code: 'custody-already-exists'});
     } catch (error) {
         if (error?.code !== 'ENOENT') throw error;
     }
@@ -392,7 +392,36 @@ export function writePrivateCustodyFile({
         target    : {dataRoot: normalized.dataRoot, planeId: normalized.planeId},
         version   : CUSTODY_VERSION
     });
-    writeFileAtomicSync(filePath, payload + '\n', {fsync: true, mode: 0o600});
+    const
+        noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0,
+        tmpPath  = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+
+    let tmpFd = null;
+    try {
+        tmpFd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
+        fs.writeFileSync(tmpFd, payload + '\n', 'utf8');
+        fs.fsyncSync(tmpFd);
+        fs.closeSync(tmpFd);
+        tmpFd = null;
+        fs.linkSync(tmpPath, filePath);
+    } catch (error) {
+        if (tmpFd !== null) {
+            try { fs.closeSync(tmpFd); } catch {}
+        }
+        if (error?.code === 'EEXIST') {
+            throw Object.assign(new Error('writePrivateCustodyFile: custody file already exists.'), {code: 'custody-already-exists'});
+        }
+        throw error;
+    } finally {
+        try { fs.unlinkSync(tmpPath); } catch {}
+    }
+
+    try {
+        const dirFd = fs.openSync(dir, fs.constants.O_RDONLY);
+        try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch {
+        // Directory fsync is best-effort on platforms that disallow O_RDONLY directory sync.
+    }
 
     const verified = inspectPrivateCustodyFile({
         expectedFingerprint: derived.fingerprint,
@@ -428,7 +457,7 @@ export function verifyComposePublicationMounts({composeText} = {}) {
     try {
         // Handle Compose-specific `!override` and `!reset` tags cleanly without mutating the document.
         const composeTagNames = ['!override', '!reset'];
-        const composeTags = composeTagNames.flatMap(tagName => [
+        const composeTags     = composeTagNames.flatMap(tagName => [
             yaml.defineMappingTag(tagName, {
                 create : yaml.mapTag.create,
                 addPair: yaml.mapTag.addPair,
@@ -481,7 +510,7 @@ export function verifyComposePublicationMounts({composeText} = {}) {
         if (svcSecrets.includes(secretName)) {
             problems.push(`service '${serviceName}' must never mount private secret '${secretName}'`);
         }
-        const svcVolumes = Array.isArray(services[serviceName]?.volumes) ? services[serviceName].volumes : [];
+        const svcVolumes  = Array.isArray(services[serviceName]?.volumes) ? services[serviceName].volumes : [];
         const leaksSigner = svcVolumes.some(vol => JSON.stringify(vol).includes('fleet-identity-publication-signer'));
         if (leaksSigner) {
             problems.push(`service '${serviceName}' must never bind-mount private signer custody`);
@@ -498,7 +527,7 @@ export function verifyComposePublicationMounts({composeText} = {}) {
  * @param {Object} expectedTarget `{planeId, dataRoot}`.
  * @returns {Readonly<Object>} Normalized classification `{kind, code?, lineage?}`.
  */
-function classifyPlaneLineage(lineage, expectedTarget) {
+export function classifyPlaneLineage(lineage, expectedTarget) {
     if (!lineage || typeof lineage !== 'object' || Array.isArray(lineage)) {
         return freeze({code: 'lineage-observation-invalid', kind: 'unavailable'});
     }
@@ -618,26 +647,26 @@ export async function resolveOriginalProvisioningRun({
     const section = readClass9Section(originRecord);
     if (attemptMatchesLineage(section.current, planeLineage, normalizedTarget)) {
         return freeze({
-            attempt         : section.current,
-            disposition     : 'current',
+            attempt    : section.current,
+            disposition: 'current',
             isCurrentRun,
             originRecord,
             originRecordPath,
             originRunId,
-            state           : 'resolved'
+            state      : 'resolved'
         });
     }
 
     const retiredMatch = section.retired.find(entry => attemptMatchesLineage(entry, planeLineage, normalizedTarget)) ?? null;
     if (retiredMatch) {
         return freeze({
-            attempt         : retiredMatch,
-            disposition     : 'retired',
+            attempt    : retiredMatch,
+            disposition: 'retired',
             isCurrentRun,
             originRecord,
             originRecordPath,
             originRunId,
-            state           : 'resolved'
+            state      : 'resolved'
         });
     }
 
@@ -648,6 +677,82 @@ export async function resolveOriginalProvisioningRun({
 function defaultGenerateKeyPair() {
     const {privateKey} = crypto.generateKeyPairSync('ed25519');
     return privateKey.export({format: 'der', type: 'pkcs8'}).toString('base64url');
+}
+
+/** @summary Checks whether a numeric OS process id is currently alive on this host. */
+function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return error?.code === 'EPERM';
+    }
+}
+
+/**
+ * @summary Serializes class-9 create-once provisioning decisions across distinct run IDs and coordinators
+ * targeting the same `(setupRoot, planeId, dataRoot)` using an exclusive `O_CREAT | O_EXCL` lock file.
+ * @param {Object} options
+ * @param {String} options.setupRoot
+ * @param {{planeId: String, dataRoot: String}} options.target
+ * @param {Number} [options.timeoutMs=15000]
+ * @param {Number} [options.staleMs=60000]
+ * @param {Function} fn
+ * @returns {Promise<*>}
+ */
+async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, staleMs = 60000}, fn) {
+    fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
+    const
+        key      = crypto.createHash('sha256').update(`${target.planeId}\0${target.dataRoot}`, 'utf8').digest('hex').slice(0, 16),
+        lockPath = path.join(setupRoot, `.class9-provisioning-${key}.lock`),
+        noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0,
+        deadline = Date.now() + timeoutMs;
+
+    let acquired = false;
+    while (!acquired) {
+        try {
+            const fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
+            try {
+                fs.writeFileSync(fd, JSON.stringify({acquiredAt: Date.now(), pid: process.pid}) + '\n', 'utf8');
+                fs.fsyncSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
+            acquired = true;
+        } catch (error) {
+            if (error?.code !== 'EEXIST') throw error;
+
+            let reclaimed = false;
+            try {
+                const stat = fs.lstatSync(lockPath);
+                if (!stat.isSymbolicLink() && Date.now() - stat.mtimeMs > staleMs) {
+                    const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+                    if (!isPidAlive(meta?.pid)) {
+                        fs.unlinkSync(lockPath);
+                        reclaimed = true;
+                    }
+                }
+            } catch {
+                // Lock disappeared or could not be inspected; retry cleanly.
+            }
+
+            if (!reclaimed) {
+                if (Date.now() >= deadline) {
+                    throw Object.assign(new Error('provisionFamilyPublicationTrust: timed out waiting for create-once lock.'), {
+                        code: 'provisioning-lock-timeout'
+                    });
+                }
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+        }
+    }
+
+    try {
+        return await fn();
+    } finally {
+        try { fs.unlinkSync(lockPath); } catch {}
+    }
 }
 
 /**
@@ -704,7 +809,14 @@ export async function provisionFamilyPublicationTrust({
         stamp       = () => new Date(host.now()).toISOString(),
         custodyPath = path.join(secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
 
-    let activeRecord = record;
+    try {
+        return await withProvisioningLock({setupRoot, target: normalizedTarget}, async () => {
+            let   activeRecord = record;
+            const freshSelf    = await readSetupRecord(recordPath, {fsModule: host.fsModule});
+            if (freshSelf.record && !freshSelf.problem && freshSelf.record.runId === record.runId &&
+                (freshSelf.record.class9?.current || !record.class9?.current)) {
+                activeRecord = freshSelf.record;
+            }
 
     /** @summary Persists updated `class9` state onto the authoritative origin record without clobbering sibling receipt history. */
     async function saveOriginClass9(originRecord, originRecordPath, isCurrentRun, nextClass9) {
@@ -925,12 +1037,12 @@ export async function provisionFamilyPublicationTrust({
 
             attempt = {
                 attemptId,
-                consume    : null,
-                generate   : null,
+                consume : null,
+                generate: null,
                 issuer,
                 kid,
                 originRunId,
-                reserve    : {
+                reserve : {
                     dispatchedAt        : stamp(),
                     expectedPreviousHead: null,
                     failureCode         : null,
@@ -1033,11 +1145,11 @@ export async function provisionFamilyPublicationTrust({
         try {
             const privateKeyDerBase64Url = await generateKeyPair();
             custody = writePrivateCustodyFile({
-                filePath              : custodyPath,
-                issuer                : attempt.issuer,
-                kid                   : attempt.kid,
+                filePath: custodyPath,
+                issuer  : attempt.issuer,
+                kid     : attempt.kid,
                 privateKeyDerBase64Url,
-                target                : normalizedTarget,
+                target  : normalizedTarget,
                 uid
             });
         } catch (error) {
@@ -1210,4 +1322,12 @@ export async function provisionFamilyPublicationTrust({
         record     : activeRecord,
         state      : 'bound'
     });
+        });
+    } catch (error) {
+        return freeze({
+            code : safeCode(error?.code, 'provisioning-lock-failed'),
+            record,
+            state: 'refused'
+        });
+    }
 }

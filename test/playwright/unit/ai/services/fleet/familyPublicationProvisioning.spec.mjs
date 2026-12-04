@@ -1,11 +1,11 @@
-import {expect, test}  from '@playwright/test';
-import Database        from 'better-sqlite3';
+import {expect, test}                                from '@playwright/test';
+import Database                                      from 'better-sqlite3';
 import {createPrivateKey, generateKeyPairSync, sign} from 'node:crypto';
-import fsSync          from 'node:fs';
-import fs              from 'node:fs/promises';
-import os              from 'node:os';
-import path            from 'node:path';
-import {fileURLToPath} from 'node:url';
+import fsSync                                        from 'node:fs';
+import fs                                            from 'node:fs/promises';
+import os                                            from 'node:os';
+import path                                          from 'node:path';
+import {fileURLToPath}                               from 'node:url';
 
 import {productionObservers} from '../../../../../../ai/scripts/setup/firstRun.mjs';
 import {
@@ -24,10 +24,14 @@ import {
     writePrivateCustodyFile
 } from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, RECIPE_VERSION, STEP_STATUSES, evaluateRecipe} from '../../../../../../ai/services/fleet/firstRunRecipe.mjs';
-import {EFFECT_IDS, createHost, persistSetupRecord, recordConsent}    from '../../../../../../ai/services/fleet/hostEffects.mjs';
+import {EFFECT_IDS, createHost, persistSetupRecord, recordConsent}   from '../../../../../../ai/services/fleet/hostEffects.mjs';
 import {presets}                                                     from '../../../../../../ai/services/fleet/placementPresets.mjs';
 import {createPlaneWitnessClient}                                    from '../../../../../../ai/services/fleet/planeWitnessClient.mjs';
-import {performEffects, provisionPublicationInSetup}                 from '../../../../../../ai/services/fleet/setupOrchestration.mjs';
+import {
+    inspectPreservedPublicationEnv,
+    performEffects,
+    provisionPublicationInSetup
+} from '../../../../../../ai/services/fleet/setupOrchestration.mjs';
 import {
     RECEIPT_OUTCOMES,
     RETIRE_REASONS,
@@ -54,6 +58,7 @@ const
     composeOverlay   = path.join(brainRoot, 'deploy/cloud/docker-compose.local-agent-os.yml'),
     RUN_A            = '0f1e2d3c-4b5a-4968-8777-6655443322aa',
     RUN_B            = '1a2b3c4d-5e6f-4789-9abc-def012345678',
+    RUN_C            = '2b3c4d5e-6f7a-4890-abcd-ef0123456789',
     NOW              = Date.UTC(2026, 11, 4, 6, 0, 0),
     PAT              = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
     FORGE_CLI        = 'ai/scripts/fleet/forgeConnections.mjs',
@@ -87,7 +92,7 @@ function parseEnvLines(envText) {
 /** @summary Scripted forge-connection CLI answerer for local compose-up setup runs. */
 function scriptedForge() {
     const declared = {authProvider: 'github', endpoint: 'https://api.github.com'};
-    let store = null;
+    let   store    = null;
 
     return ([command, ...options]) => {
         if (command === 'init') {
@@ -151,7 +156,8 @@ async function createSetupFixture({runId = RUN_A, preset = 'local-small', deskto
         wakeTemplatePath: path.join(brainRoot, 'deploy', 'host', 'com.neomjs.agent-os-wake.plist')
     };
 
-    const mountedDir = () => path.join(stateRoot, desktopWake === 'enabled' ? 'wake-receiver' : 'wake-receiver-disabled', 'records');
+    const mountedDir     = () => path.join(stateRoot, desktopWake === 'enabled' ? 'wake-receiver' : 'wake-receiver-disabled', 'records');
+    let   lastMountedDir = null;
 
     const host = createHost({
         fsModule: fs,
@@ -165,7 +171,7 @@ async function createSetupFixture({runId = RUN_A, preset = 'local-small', deskto
                 return {stdout: composeLog.length > 0 ? 'cid-mc-1\n' : '', stderr: ''};
             }
             if (command === 'docker' && args[0] === 'inspect') {
-                return {stdout: JSON.stringify([{Destination: '/app/wake-receiver-records', Source: mountedDir()}]), stderr: ''};
+                return {stdout: JSON.stringify([{Destination: '/app/wake-receiver-records', Source: lastMountedDir ?? mountedDir()}]), stderr: ''};
             }
             if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
                 const
@@ -176,9 +182,12 @@ async function createSetupFixture({runId = RUN_A, preset = 'local-small', deskto
                     rawBoot    = parsedEnv.NEO_IDENTITY_PUBLICATION_BOOT ?? null;
 
                 bootText = rawBoot === 'null' ? null : rawBoot;
+                if (parsedEnv.NEO_WAKE_RECEIVER_RECORDS_HOST_DIR) {
+                    lastMountedDir = parsedEnv.NEO_WAKE_RECEIVER_RECORDS_HOST_DIR;
+                }
 
                 const diskSnapshot = await fs.readFile(recordPath, 'utf8').then(JSON.parse, () => null);
-                let mcWitness = null;
+                let   mcWitness    = null;
                 if (bootText !== null) {
                     mcWitness = consumeIdentityPublicationBoot(db, bootText, mcTarget);
                 }
@@ -289,24 +298,24 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
         const fixture = await createSetupFixture();
         try {
             const
-                custodyPath   = path.join(fixture.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
-                reports       = [];
-            let   mintCalls     = 0;
-            let   diskAtMint    = null;
-            let   custodyAtMint = null;
+                custodyPath = path.join(fixture.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
+                reports     = [];
+            let mintCalls     = 0;
+            let diskAtMint    = null;
+            let custodyAtMint = null;
 
             const record = await performEffects({
-                record          : fixture.record,
-                recordPath      : fixture.recordPath,
-                host            : fixture.host,
-                layout          : fixture.layout,
+                record           : fixture.record,
+                recordPath       : fixture.recordPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
                 target,
-                evaluation      : await fixture.evaluateHost(fixture.record),
-                evaluate        : fixture.evaluateHost,
-                report          : msg => reports.push(msg),
+                evaluation       : await fixture.evaluateHost(fixture.record),
+                evaluate         : fixture.evaluateHost,
+                report           : msg => reports.push(msg),
                 configSourcePath,
                 createPlaneClient: fixture.planeClientFactory,
-                publication     : {
+                publication      : {
                     setupRoot      : fixture.setupRoot,
                     readLineage    : fixture.readLineage,
                     mintAttemptId  : () => 'attempt-fresh-1',
@@ -443,8 +452,8 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             expect(preUpgradeEvaluation.steps.find(s => s.id === EFFECT_IDS.writeEnv).status).toBe(STEP_STATUSES.ok);
             expect(preUpgradeEvaluation.steps.find(s => s.id === EFFECT_IDS.composeUp).status).toBe(STEP_STATUSES.ok);
 
-            let mintCalls = 0;
-            const reports = [];
+            let   mintCalls = 0;
+            const reports   = [];
             record = await performEffects({
                 record           : record,
                 recordPath       : fixture.recordPath,
@@ -473,10 +482,10 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             expect(findReceipt(record, EFFECT_IDS.verify).outcome).toBe(RECEIPT_OUTCOMES.accepted);
 
             // Subsequent ordinary update AFTER bound (switching local-small -> local-full) preserves bound trust and never re-mints
-            const boundEnvBefore   = await fs.readFile(fixture.layout.envFile, 'utf8');
-            const boundBootBefore  = parseEnvLines(boundEnvBefore).NEO_IDENTITY_PUBLICATION_BOOT;
-            const boundSignerHost  = parseEnvLines(boundEnvBefore).NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE;
-            const boundHeadBefore  = record.class9.current.consume.witnessedHead;
+            const boundEnvBefore  = await fs.readFile(fixture.layout.envFile, 'utf8');
+            const boundBootBefore = parseEnvLines(boundEnvBefore).NEO_IDENTITY_PUBLICATION_BOOT;
+            const boundSignerHost = parseEnvLines(boundEnvBefore).NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE;
+            const boundHeadBefore = record.class9.current.consume.witnessedHead;
 
             record = (await recordConsent({stepId: 'preset', answer: 'local-full', record, recordPath: fixture.recordPath, host: fixture.host})).record;
             const afterConsentEval = await fixture.evaluateHost(record);
@@ -512,7 +521,7 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             // Brand-new update run ID (fresh recordB with no class9) changing desktop-wake triggers real write-env + compose-up
             // and MUST preserve bound trust on disk without clearing it during write-env/compose-up
             const runBPath = setupRecordPath(fixture.setupRoot, RUN_B);
-            let recordB    = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixture.host.now});
+            let   recordB  = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixture.host.now});
             recordB        = (await recordConsent({stepId: 'preset', answer: 'local-full', record: recordB, recordPath: runBPath, host: fixture.host})).record;
             recordB        = (await recordConsent({stepId: 'plane-credential', answer: fixture.patPath, record: recordB, recordPath: runBPath, host: fixture.host})).record;
             recordB        = (await recordConsent({stepId: 'desktop-wake', answer: 'enabled', record: recordB, recordPath: runBPath, host: fixture.host})).record;
@@ -586,8 +595,8 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             });
             await persistSetupRecord(fixture.recordPath, parked, fixture.host);
 
-            let mintCalls = 0;
-            const result = await provisionPublicationInSetup({
+            let   mintCalls = 0;
+            const result    = await provisionPublicationInSetup({
                 setupRoot      : fixture.setupRoot,
                 record         : parked,
                 recordPath     : fixture.recordPath,
@@ -614,8 +623,8 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
     test('AC-2: recovers lost reserve ack under a brand-new runId (RUN_B !== originRunId) via originRecord without opening a new reservation', async () => {
         const fixture = await createSetupFixture();
         try {
-            const attemptId = 'attempt-lost-ack';
-            const kid       = 'gen-lost-ack';
+            const attemptId   = 'attempt-lost-ack';
+            const kid         = 'gen-lost-ack';
             const reserveBoot = buildReservationBootDescriptor({
                 attemptId,
                 issuer     : DEFAULT_PUBLICATION_ISSUER,
@@ -654,14 +663,14 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
 
             // Brand-new runId RUN_B with an empty recordB (no class9)
             const runBPath = setupRecordPath(fixture.setupRoot, RUN_B);
-            let recordB    = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixture.host.now});
+            let   recordB  = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixture.host.now});
             await persistSetupRecord(runBPath, recordB, fixture.host);
             recordB = (await recordConsent({stepId: 'preset', answer: 'local-small', record: recordB, recordPath: runBPath, host: fixture.host})).record;
             recordB = (await recordConsent({stepId: 'plane-credential', answer: fixture.patPath, record: recordB, recordPath: runBPath, host: fixture.host})).record;
             recordB = (await recordConsent({stepId: 'desktop-wake', answer: 'declined', record: recordB, recordPath: runBPath, host: fixture.host})).record;
 
-            let mintCalls = 0;
-            const result = await provisionPublicationInSetup({
+            let   mintCalls = 0;
+            const result    = await provisionPublicationInSetup({
                 setupRoot      : fixture.setupRoot,
                 record         : recordB,
                 recordPath     : runBPath,
@@ -730,8 +739,8 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             originRecord = withClass9(originRecord, {
                 current: {
                     attemptId,
-                    consume    : null,
-                    generate   : {
+                    consume : null,
+                    generate: {
                         custodyPath,
                         dispatchedAt: '2026-12-04T06:00:05.000Z',
                         failureCode : null,
@@ -759,7 +768,7 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             await persistSetupRecord(fixture.recordPath, originRecord, fixture.host);
 
             // Same-run resume refuses custody-missing without minting
-            let mintCalls = 0;
+            let   mintCalls  = 0;
             const sameRunRes = await provisionPublicationInSetup({
                 setupRoot      : fixture.setupRoot,
                 record         : originRecord,
@@ -822,8 +831,8 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             const originA = withClass9(fixtureA.record, {
                 current: {
                     attemptId,
-                    consume    : null,
-                    generate   : {
+                    consume : null,
+                    generate: {
                         custodyPath,
                         dispatchedAt: '2026-12-04T06:00:05.000Z',
                         failureCode : null,
@@ -851,7 +860,7 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             await persistSetupRecord(fixtureA.recordPath, originA, fixtureA.host);
 
             const runBPath = setupRecordPath(fixtureA.setupRoot, RUN_B);
-            let recordB    = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureA.host.now});
+            let   recordB  = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureA.host.now});
             recordB        = (await recordConsent({stepId: 'preset', answer: 'local-small', record: recordB, recordPath: runBPath, host: fixtureA.host})).record;
             recordB        = (await recordConsent({stepId: 'plane-credential', answer: fixtureA.patPath, record: recordB, recordPath: runBPath, host: fixtureA.host})).record;
             recordB        = (await recordConsent({stepId: 'desktop-wake', answer: 'declined', record: recordB, recordPath: runBPath, host: fixtureA.host})).record;
@@ -942,7 +951,7 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             await persistSetupRecord(fixtureB.recordPath, originB, fixtureB.host);
 
             const runBPath = setupRecordPath(fixtureB.setupRoot, RUN_B);
-            let recordB    = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureB.host.now});
+            let   recordB  = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureB.host.now});
             recordB        = (await recordConsent({stepId: 'preset', answer: 'local-small', record: recordB, recordPath: runBPath, host: fixtureB.host})).record;
             recordB        = (await recordConsent({stepId: 'plane-credential', answer: fixtureB.patPath, record: recordB, recordPath: runBPath, host: fixtureB.host})).record;
             recordB        = (await recordConsent({stepId: 'desktop-wake', answer: 'declined', record: recordB, recordPath: runBPath, host: fixtureB.host})).record;
@@ -1032,7 +1041,7 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
             await persistSetupRecord(fixtureC.recordPath, originC, fixtureC.host);
 
             const runBPath = setupRecordPath(fixtureC.setupRoot, RUN_B);
-            let recordB    = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureC.host.now});
+            let   recordB  = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureC.host.now});
             recordB        = (await recordConsent({stepId: 'preset', answer: 'local-small', record: recordB, recordPath: runBPath, host: fixtureC.host})).record;
             recordB        = (await recordConsent({stepId: 'plane-credential', answer: fixtureC.patPath, record: recordB, recordPath: runBPath, host: fixtureC.host})).record;
             recordB        = (await recordConsent({stepId: 'desktop-wake', answer: 'declined', record: recordB, recordPath: runBPath, host: fixtureC.host})).record;
@@ -1362,8 +1371,8 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
                 fenceIdentityPublication(fixture.db, {...mcTarget, operation: 'fixture-restore', source: 'fixture', at: 100})
             ).immediate();
 
-            let mintCalls = 0;
-            const res = await provisionFamilyPublicationTrust({
+            let   mintCalls = 0;
+            const res       = await provisionFamilyPublicationTrust({
                 setupRoot        : fixture.setupRoot,
                 record           : fixture.record,
                 recordPath       : fixture.recordPath,
@@ -1461,5 +1470,779 @@ test.describe('familyPublicationProvisioning (AC-1, AC-2, AC-3)', () => {
         expect(await client.publicationLineage()).toEqual({state: 'unadmitted', code: 'publication-not-provisioned'});
         expect(toolCalls).toEqual([{name: 'get_identity_publication_lineage', args: {}}]);
         await client.close();
+    });
+});
+
+test.describe('familyPublicationProvisioning (Cycle-1 RA-1..RA-4)', () => {
+    test('RA-1: effect-gate containment stops cleanly on blocked earlier effect, failed compose-up, and blocked verify gates with zero publication writes or key generation', async () => {
+        // Sub-case (a1): effectIds: ['compose-up'] when write-env is still pending
+        const fixturePendingEnv = await createSetupFixture();
+        try {
+            const
+                custodyPath = path.join(fixturePendingEnv.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
+                reports     = [];
+            let   readCalls = 0, mintCalls = 0;
+
+            const afterSecrets = await performEffects({
+                record           : fixturePendingEnv.record,
+                recordPath       : fixturePendingEnv.recordPath,
+                host             : fixturePendingEnv.host,
+                layout           : fixturePendingEnv.layout,
+                target,
+                evaluation       : await fixturePendingEnv.evaluateHost(fixturePendingEnv.record),
+                evaluate         : fixturePendingEnv.evaluateHost,
+                effectIds        : [EFFECT_IDS.writeSecrets],
+                report           : msg => reports.push(msg),
+                configSourcePath,
+                createPlaneClient: null
+            });
+            expect(reports).toEqual([]);
+            expect(fsSync.existsSync(fixturePendingEnv.layout.envFile)).toBe(false);
+
+            const afterComposeOnly = await performEffects({
+                record           : afterSecrets,
+                recordPath       : fixturePendingEnv.recordPath,
+                host             : fixturePendingEnv.host,
+                layout           : fixturePendingEnv.layout,
+                target,
+                evaluation       : await fixturePendingEnv.evaluateHost(afterSecrets),
+                evaluate         : fixturePendingEnv.evaluateHost,
+                effectIds        : [EFFECT_IDS.composeUp],
+                report           : msg => reports.push(msg),
+                configSourcePath,
+                createPlaneClient: null,
+                publication      : {
+                    setupRoot      : fixturePendingEnv.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixturePendingEnv.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+
+            expect(reports).toHaveLength(1);
+            expect(reports[0]).toContain(EFFECT_IDS.writeEnv);
+            expect(readCalls).toBe(0);
+            expect(mintCalls).toBe(0);
+            expect(fixturePendingEnv.composeLog).toHaveLength(0);
+            expect(fsSync.existsSync(fixturePendingEnv.layout.envFile)).toBe(false);
+            expect(fsSync.existsSync(custodyPath)).toBe(false);
+            expect(afterComposeOnly.class9).toBeUndefined();
+        } finally {
+            await fixturePendingEnv.cleanup();
+        }
+
+        // Sub-case (a2): write-secrets is reconcile-required (interrupted pending receipt)
+        const fixtureReconcile = await createSetupFixture();
+        try {
+            const
+                custodyPath = path.join(fixtureReconcile.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
+                reports     = [];
+            let   readCalls = 0, mintCalls = 0;
+
+            const interrupted = withReceipt(fixtureReconcile.record, {
+                effectId   : EFFECT_IDS.writeSecrets,
+                outcome    : RECEIPT_OUTCOMES.pending,
+                inputDigest: 'pending-secrets-digest',
+                attemptedAt: '2026-12-04T06:00:00.000Z'
+            });
+            await persistSetupRecord(fixtureReconcile.recordPath, interrupted, fixtureReconcile.host);
+
+            const evalReconcile = await fixtureReconcile.evaluateHost(interrupted);
+            expect(evalReconcile.steps.find(s => s.id === EFFECT_IDS.writeSecrets).status).toBe(STEP_STATUSES.reconcileRequired);
+
+            await performEffects({
+                record           : interrupted,
+                recordPath       : fixtureReconcile.recordPath,
+                host             : fixtureReconcile.host,
+                layout           : fixtureReconcile.layout,
+                target,
+                evaluation       : evalReconcile,
+                evaluate         : fixtureReconcile.evaluateHost,
+                report           : msg => reports.push(msg),
+                configSourcePath,
+                createPlaneClient: null,
+                publication      : {
+                    setupRoot      : fixtureReconcile.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixtureReconcile.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+
+            expect(reports).toHaveLength(1);
+            expect(reports[0]).toContain(EFFECT_IDS.writeSecrets);
+            expect(readCalls).toBe(0);
+            expect(mintCalls).toBe(0);
+            expect(fixtureReconcile.composeLog).toHaveLength(0);
+            expect(fsSync.existsSync(fixtureReconcile.layout.envFile)).toBe(false);
+            expect(fsSync.existsSync(custodyPath)).toBe(false);
+        } finally {
+            await fixtureReconcile.cleanup();
+        }
+
+        // Sub-case (b): compose-up fails (receipt.outcome === 'failed') -> zero later publication writes/mint/compose
+        const fixtureFailedCompose = await createSetupFixture();
+        try {
+            const
+                custodyPath = path.join(fixtureFailedCompose.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
+                reports     = [];
+            let   composeAttempts = 0, readCalls = 0, mintCalls = 0;
+
+            const failingHost = createHost({
+                fsModule: fixtureFailedCompose.host.fsModule,
+                platform: fixtureFailedCompose.host.platform,
+                uid     : fixtureFailedCompose.host.uid,
+                now     : fixtureFailedCompose.host.now,
+                run     : async (command, args, options) => {
+                    if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
+                        composeAttempts++;
+                        throw new Error('simulated docker compose up failure');
+                    }
+                    return fixtureFailedCompose.host.run(command, args, options);
+                }
+            });
+
+            const res = await performEffects({
+                record           : fixtureFailedCompose.record,
+                recordPath       : fixtureFailedCompose.recordPath,
+                host             : failingHost,
+                layout           : fixtureFailedCompose.layout,
+                target,
+                evaluation       : await fixtureFailedCompose.evaluateHost(fixtureFailedCompose.record),
+                evaluate         : fixtureFailedCompose.evaluateHost,
+                report           : msg => reports.push(msg),
+                configSourcePath,
+                createPlaneClient: null,
+                publication      : {
+                    setupRoot      : fixtureFailedCompose.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixtureFailedCompose.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+
+            expect(findReceipt(res, EFFECT_IDS.composeUp)?.outcome).toBe(RECEIPT_OUTCOMES.failed);
+            expect(composeAttempts).toBe(1);
+            expect(readCalls).toBe(0);
+            expect(mintCalls).toBe(0);
+            expect(fsSync.existsSync(custodyPath)).toBe(false);
+            const envAfter = await fs.readFile(fixtureFailedCompose.layout.envFile, 'utf8');
+            expect(envAfter).not.toContain('NEO_IDENTITY_PUBLICATION_BOOT');
+            expect(res.class9).toBeUndefined();
+        } finally {
+            await fixtureFailedCompose.cleanup();
+        }
+
+        // Sub-case (c1 & c2): effectIds: ['verify'] when register-forge is pending, or served-plane is not ok
+        const fixtureVerifyGate = await createSetupFixture();
+        try {
+            const custodyPath = path.join(fixtureVerifyGate.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
+            let   readCalls   = 0, mintCalls = 0;
+
+            // Bring plane up without registering forge
+            let rec = await performEffects({
+                record           : fixtureVerifyGate.record,
+                recordPath       : fixtureVerifyGate.recordPath,
+                host             : fixtureVerifyGate.host,
+                layout           : fixtureVerifyGate.layout,
+                target,
+                evaluation       : await fixtureVerifyGate.evaluateHost(fixtureVerifyGate.record),
+                evaluate         : fixtureVerifyGate.evaluateHost,
+                effectIds        : [EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp],
+                report           : () => {},
+                configSourcePath,
+                createPlaneClient: null
+            });
+            expect(fixtureVerifyGate.composeLog).toHaveLength(1);
+
+            const evalForgePending = await fixtureVerifyGate.evaluateHost(rec);
+            expect(evalForgePending.steps.find(s => s.id === EFFECT_IDS.registerForge).status).toBe(STEP_STATUSES.pending);
+
+            const reportsC1 = [];
+            rec = await performEffects({
+                record           : rec,
+                recordPath       : fixtureVerifyGate.recordPath,
+                host             : fixtureVerifyGate.host,
+                layout           : fixtureVerifyGate.layout,
+                target,
+                evaluation       : evalForgePending,
+                evaluate         : fixtureVerifyGate.evaluateHost,
+                effectIds        : [EFFECT_IDS.verify],
+                report           : msg => reportsC1.push(msg),
+                configSourcePath,
+                createPlaneClient: fixtureVerifyGate.planeClientFactory,
+                publication      : {
+                    setupRoot      : fixtureVerifyGate.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixtureVerifyGate.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+            expect(reportsC1).toHaveLength(1);
+            expect(reportsC1[0]).toContain(EFFECT_IDS.registerForge);
+            expect(readCalls).toBe(0);
+            expect(mintCalls).toBe(0);
+            expect(fixtureVerifyGate.composeLog).toHaveLength(1);
+            expect(fsSync.existsSync(custodyPath)).toBe(false);
+
+            // Register forge cleanly, then fail served-plane gate on verify
+            rec = await performEffects({
+                record           : rec,
+                recordPath       : fixtureVerifyGate.recordPath,
+                host             : fixtureVerifyGate.host,
+                layout           : fixtureVerifyGate.layout,
+                target,
+                evaluation       : await fixtureVerifyGate.evaluateHost(rec),
+                evaluate         : fixtureVerifyGate.evaluateHost,
+                effectIds        : [EFFECT_IDS.registerForge],
+                report           : () => {},
+                configSourcePath,
+                createPlaneClient: null
+            });
+
+            const evalServedFailed = await evaluateRecipe({
+                target,
+                record   : rec,
+                presets,
+                now      : fixtureVerifyGate.host.now,
+                observers: {
+                    ...productionObservers({
+                        layout: fixtureVerifyGate.layout,
+                        host  : fixtureVerifyGate.host,
+                        probe : async () => ({
+                            host        : {complete: true, availableBytes: 64 * 1024 ** 3, pressure: 'ok'},
+                            guest       : null,
+                            observed    : {},
+                            runningPlane: {project: fixtureVerifyGate.layout.composeProject}
+                        }),
+                        healthcheck: async () => null,
+                        validate   : async ({preset: chosenPreset}) => ({
+                            provider : {ok: true, model: 'm'},
+                            embedding: {ok: true, dimension: chosenPreset.vectorDimension}
+                        })
+                    })
+                }
+            });
+            expect(evalServedFailed.steps.find(s => s.id === EFFECT_IDS.registerForge).status).toBe(STEP_STATUSES.ok);
+            expect(evalServedFailed.steps.find(s => s.id === 'served-plane').status).toBe(STEP_STATUSES.failed);
+
+            const reportsC2 = [];
+            await performEffects({
+                record           : rec,
+                recordPath       : fixtureVerifyGate.recordPath,
+                host             : fixtureVerifyGate.host,
+                layout           : fixtureVerifyGate.layout,
+                target,
+                evaluation       : evalServedFailed,
+                effectIds        : [EFFECT_IDS.verify],
+                report           : msg => reportsC2.push(msg),
+                configSourcePath,
+                createPlaneClient: fixtureVerifyGate.planeClientFactory,
+                publication      : {
+                    setupRoot      : fixtureVerifyGate.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixtureVerifyGate.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+
+            expect(reportsC2).toHaveLength(1);
+            expect(reportsC2[0]).toContain('served-plane');
+            expect(readCalls).toBe(0);
+            expect(mintCalls).toBe(0);
+            expect(fixtureVerifyGate.composeLog).toHaveLength(1);
+            expect(fsSync.existsSync(custodyPath)).toBe(false);
+        } finally {
+            await fixtureVerifyGate.cleanup();
+        }
+    });
+
+    test('RA-2: preserves bound .env byte-for-byte and refuses before write-env/compose-up on missing/mismatched custody or malformed carrier, returning absent only on genuine first provisioning', async () => {
+        const fixture = await createSetupFixture();
+        try {
+            const custodyPath = path.join(fixture.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
+
+            // Genuine first provisioning before any .env or class9 record -> absent
+            expect(inspectPreservedPublicationEnv({
+                envFile   : fixture.layout.envFile,
+                target,
+                secretsDir: fixture.layout.secretsDir,
+                record    : fixture.record
+            })).toEqual({code: null, env: null, reason: null, state: 'absent'});
+
+            // Complete RUN_A to bind trust
+            const boundRecord = await performEffects({
+                record           : fixture.record,
+                recordPath       : fixture.recordPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
+                target,
+                evaluation       : await fixture.evaluateHost(fixture.record),
+                evaluate         : fixture.evaluateHost,
+                report           : () => {},
+                configSourcePath,
+                createPlaneClient: fixture.planeClientFactory,
+                publication      : {
+                    setupRoot    : fixture.setupRoot,
+                    readLineage  : fixture.readLineage,
+                    mintAttemptId: () => 'attempt-ra2-1',
+                    mintKid      : () => 'gen-ra2-1'
+                }
+            });
+            expect(boundRecord.class9.current.consume.outcome).toBe('consumed');
+
+            const
+                boundEnvBytes = await fs.readFile(fixture.layout.envFile),
+                custodyBackup = await fs.readFile(custodyPath),
+                composeCount0 = fixture.composeLog.length,
+                runBPath      = setupRecordPath(fixture.setupRoot, RUN_B);
+
+            let recordB = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixture.host.now});
+            recordB     = (await recordConsent({stepId: 'preset', answer: 'local-full', record: recordB, recordPath: runBPath, host: fixture.host})).record;
+            recordB     = (await recordConsent({stepId: 'plane-credential', answer: fixture.patPath, record: recordB, recordPath: runBPath, host: fixture.host})).record;
+            recordB     = (await recordConsent({stepId: 'desktop-wake', answer: 'declined', record: recordB, recordPath: runBPath, host: fixture.host})).record;
+
+            // (a1) Missing custody file -> refuses BEFORE write-env and compose-up, preserves .env byte-for-byte
+            await fs.rm(custodyPath);
+            let   readCalls      = 0, mintCalls = 0;
+            const missingReports = [];
+            await performEffects({
+                record           : recordB,
+                recordPath       : runBPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
+                target,
+                evaluation       : await fixture.evaluateHost(recordB),
+                evaluate         : fixture.evaluateHost,
+                report           : msg => missingReports.push(msg),
+                configSourcePath,
+                createPlaneClient: fixture.planeClientFactory,
+                publication      : {
+                    setupRoot      : fixture.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixture.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+            expect(missingReports).toHaveLength(1);
+            expect(missingReports[0]).toContain('custody-missing');
+            expect((await fs.readFile(fixture.layout.envFile)).equals(boundEnvBytes)).toBe(true);
+            expect(fixture.composeLog).toHaveLength(composeCount0);
+            expect(mintCalls).toBe(0);
+            expect(readCalls).toBe(0);
+
+            // (a2) Mismatched custody key -> refuses custody-fingerprint-mismatch, preserves .env byte-for-byte
+            writePrivateCustodyFile({
+                filePath              : custodyPath,
+                target                : mcTarget,
+                issuer                : DEFAULT_PUBLICATION_ISSUER,
+                kid                   : 'gen-ra2-1',
+                privateKeyDerBase64Url: mintEd25519Base64Url()
+            });
+            const mismatchReports = [];
+            await performEffects({
+                record           : recordB,
+                recordPath       : runBPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
+                target,
+                evaluation       : await fixture.evaluateHost(recordB),
+                evaluate         : fixture.evaluateHost,
+                report           : msg => mismatchReports.push(msg),
+                configSourcePath,
+                createPlaneClient: fixture.planeClientFactory,
+                publication      : {
+                    setupRoot      : fixture.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixture.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+            expect(mismatchReports).toHaveLength(1);
+            expect(mismatchReports[0]).toContain('custody-fingerprint-mismatch');
+            expect((await fs.readFile(fixture.layout.envFile)).equals(boundEnvBytes)).toBe(true);
+            expect(fixture.composeLog).toHaveLength(composeCount0);
+            expect(mintCalls).toBe(0);
+            expect(readCalls).toBe(0);
+
+            // Restore valid custody, then test (b1) malformed NEO_IDENTITY_PUBLICATION_BOOT in .env
+            await fs.writeFile(custodyPath, custodyBackup, {mode: 0o600});
+            const malformedText = boundEnvBytes.toString('utf8').replace(
+                /^NEO_IDENTITY_PUBLICATION_BOOT=.*$/m,
+                'NEO_IDENTITY_PUBLICATION_BOOT={not-valid-json'
+            );
+            await fs.writeFile(fixture.layout.envFile, malformedText, {mode: 0o600});
+            const malformedBytes = Buffer.from(malformedText, 'utf8');
+
+            expect(inspectPreservedPublicationEnv({
+                envFile   : fixture.layout.envFile,
+                target,
+                secretsDir: fixture.layout.secretsDir,
+                record    : recordB
+            })).toMatchObject({state: 'refused', code: 'carrier-publication-malformed', env: null});
+
+            const malformedReports = [];
+            await performEffects({
+                record           : recordB,
+                recordPath       : runBPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
+                target,
+                evaluation       : await fixture.evaluateHost(recordB),
+                evaluate         : fixture.evaluateHost,
+                report           : msg => malformedReports.push(msg),
+                configSourcePath,
+                createPlaneClient: fixture.planeClientFactory,
+                publication      : {
+                    setupRoot      : fixture.setupRoot,
+                    readLineage    : async () => { readCalls++; return fixture.readLineage(); },
+                    generateKeyPair: () => { mintCalls++; return mintEd25519Base64Url(); }
+                }
+            });
+            expect(malformedReports).toHaveLength(1);
+            expect(malformedReports[0]).toContain('carrier-publication-malformed');
+            expect((await fs.readFile(fixture.layout.envFile)).equals(malformedBytes)).toBe(true);
+            expect(fixture.composeLog).toHaveLength(composeCount0);
+            expect(mintCalls).toBe(0);
+            expect(readCalls).toBe(0);
+
+            // Signer host file without NEO_IDENTITY_PUBLICATION_BOOT -> refused (never absent)
+            await fs.writeFile(
+                fixture.layout.envFile,
+                `NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=${custodyPath}\nNEO_IDENTITY_PUBLICATION_BOOT=null\n`,
+                {mode: 0o600}
+            );
+            expect(inspectPreservedPublicationEnv({
+                envFile   : fixture.layout.envFile,
+                target,
+                secretsDir: fixture.layout.secretsDir,
+                record    : recordB
+            })).toMatchObject({state: 'refused', code: 'carrier-publication-malformed', env: null});
+
+            // (b2) Genuine first provisioning carrier with unset defaults and no class9 generation -> absent
+            await fs.writeFile(
+                fixture.layout.envFile,
+                'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE=\nNEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=/dev/null\nNEO_IDENTITY_PUBLICATION_BOOT=null\n',
+                {mode: 0o600}
+            );
+            expect(inspectPreservedPublicationEnv({
+                envFile   : fixture.layout.envFile,
+                target,
+                secretsDir: fixture.layout.secretsDir,
+                record    : recordB
+            })).toEqual({code: null, env: null, reason: null, state: 'absent'});
+        } finally {
+            await fixture.cleanup();
+        }
+    });
+
+    test('RA-3: normal fresh-run update settles write-env and compose-up to ok through productionObservers + evaluateRecipe and verifies fresh consumed-generation agreement (with negative mismatch control)', async () => {
+        const fixture = await createSetupFixture({desktopWake: 'declined'});
+        try {
+            const custodyPath = path.join(fixture.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME);
+            await performEffects({
+                record           : fixture.record,
+                recordPath       : fixture.recordPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
+                target,
+                evaluation       : await fixture.evaluateHost(fixture.record),
+                evaluate         : fixture.evaluateHost,
+                report           : () => {},
+                configSourcePath,
+                createPlaneClient: fixture.planeClientFactory,
+                publication      : {
+                    setupRoot    : fixture.setupRoot,
+                    readLineage  : fixture.readLineage,
+                    mintAttemptId: () => 'attempt-ra3-1',
+                    mintKid      : () => 'gen-ra3-1'
+                }
+            });
+
+            const
+                boundEnvBefore  = parseEnvLines(await fs.readFile(fixture.layout.envFile, 'utf8')),
+                boundBootBefore = boundEnvBefore.NEO_IDENTITY_PUBLICATION_BOOT,
+                boundSignerHost = boundEnvBefore.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE,
+                runBPath        = setupRecordPath(fixture.setupRoot, RUN_B);
+
+            // Fresh RUN_B updating desktop-wake ('declined' -> 'enabled') over previously bound trust
+            let recordB = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixture.host.now});
+            recordB     = (await recordConsent({stepId: 'preset', answer: 'local-small', record: recordB, recordPath: runBPath, host: fixture.host})).record;
+            recordB     = (await recordConsent({stepId: 'plane-credential', answer: fixture.patPath, record: recordB, recordPath: runBPath, host: fixture.host})).record;
+            recordB     = (await recordConsent({stepId: 'desktop-wake', answer: 'enabled', record: recordB, recordPath: runBPath, host: fixture.host})).record;
+
+            const observers = productionObservers({
+                layout: fixture.layout,
+                host  : fixture.host,
+                probe : async () => ({
+                    host        : {complete: true, availableBytes: 64 * 1024 ** 3, pressure: 'ok'},
+                    guest       : null,
+                    observed    : {},
+                    runningPlane: fixture.composeLog.length > 0 ? {project: fixture.layout.composeProject} : null
+                }),
+                healthcheck: async () => ({plane: {id: target.planeId, dataRoot: target.dataRoot}, status: 'healthy'}),
+                validate   : async ({preset: chosenPreset}) => ({
+                    provider : {ok: true, model: 'm'},
+                    embedding: {ok: true, dimension: chosenPreset.vectorDimension}
+                })
+            });
+            const evaluateReal = rec => evaluateRecipe({target, record: rec, presets, now: fixture.host.now, observers});
+
+            const reportsB = [];
+            const updatedB = await performEffects({
+                record           : recordB,
+                recordPath       : runBPath,
+                host             : fixture.host,
+                layout           : fixture.layout,
+                target,
+                evaluation       : await evaluateReal(recordB),
+                evaluate         : evaluateReal,
+                effectIds        : [EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp],
+                report           : msg => reportsB.push(msg),
+                configSourcePath,
+                createPlaneClient: fixture.planeClientFactory,
+                publication      : {
+                    setupRoot      : fixture.setupRoot,
+                    readLineage    : fixture.readLineage,
+                    generateKeyPair: () => { throw new Error('normal update must never re-mint bound trust'); }
+                }
+            });
+            expect(reportsB).toEqual([]);
+
+            // Evaluate with REAL productionObservers (real envCarrier, runningPlane, and consentedInputs inputKeys)
+            const
+                settledEval  = await evaluateReal(updatedB),
+                writeEnvStep = settledEval.steps.find(s => s.id === EFFECT_IDS.writeEnv),
+                composeStep  = settledEval.steps.find(s => s.id === EFFECT_IDS.composeUp),
+                writeEnvObs  = await observers.envCarrier(target, {record: updatedB}),
+                composeObs   = await observers.runningPlane(target, {record: updatedB});
+
+            expect(writeEnvStep.status).toBe(STEP_STATUSES.ok);
+            expect(writeEnvStep.earlierInput).toBeUndefined();
+            expect(writeEnvStep.receipt).toBe(RECEIPT_OUTCOMES.accepted);
+            expect(composeStep.status).toBe(STEP_STATUSES.ok);
+            expect(composeStep.earlierInput).toBeUndefined();
+            expect(composeStep.receipt).toBe(RECEIPT_OUTCOMES.accepted);
+            expect(findReceipt(updatedB, EFFECT_IDS.writeEnv).inputKey).toBe(writeEnvObs.inputKey);
+            expect(findReceipt(updatedB, EFFECT_IDS.composeUp).inputKey).toBe(composeObs.inputKey);
+
+            const envAfterRunB = parseEnvLines(await fs.readFile(fixture.layout.envFile, 'utf8'));
+            expect(envAfterRunB.NEO_IDENTITY_PUBLICATION_BOOT).toBe(boundBootBefore);
+            expect(envAfterRunB.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE).toBe(boundSignerHost);
+            expect(envAfterRunB.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE).toBe(PUBLICATION_SIGNER_CONTAINER_PATH);
+            expect(envAfterRunB.NEO_WAKE_RECEIVER_RECORDS_HOST_DIR).toBe(path.join(fixture.stateRoot, 'wake-receiver', 'records'));
+
+            // Negative control: stale carrier triggers applyPhaseBoot sync, and mismatched post-sync readLineage() is refused with bound-sync-witness-mismatch
+            const staleCarrierText = (await fs.readFile(fixture.layout.envFile, 'utf8'))
+                .split(/\r?\n/)
+                .filter(line => !line.startsWith('NEO_IDENTITY_PUBLICATION_BOOT=') &&
+                    !line.startsWith('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=') &&
+                    !line.startsWith('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE='))
+                .join('\n');
+            await fs.writeFile(fixture.layout.envFile, staleCarrierText, {mode: 0o600});
+
+            const liveBound         = await fixture.readLineage();
+            let   lineageCall       = 0;
+            const mismatchedSyncRes = await provisionPublicationInSetup({
+                setupRoot  : fixture.setupRoot,
+                record     : updatedB,
+                recordPath : runBPath,
+                host       : fixture.host,
+                layout     : fixture.layout,
+                target,
+                readLineage: async () => {
+                    lineageCall++;
+                    if (lineageCall === 1) return liveBound;
+                    // Post-sync fresh observation disagrees on kid/head -> must refuse bound-sync-witness-mismatch
+                    return {
+                        ...liveBound,
+                        reservation: {...liveBound.reservation, kid: 'gen-stale-mismatch'}
+                    };
+                },
+                generateKeyPair: () => { throw new Error('sync must not mint'); }
+            });
+            expect(lineageCall).toBe(2);
+            expect(mismatchedSyncRes).toMatchObject({state: 'refused', code: 'bound-sync-witness-mismatch'});
+
+            // Positive sync control: when stale carrier is synced and post-sync readLineage agrees, settles bound
+            await fs.writeFile(fixture.layout.envFile, staleCarrierText, {mode: 0o600});
+            const syncedRes = await provisionPublicationInSetup({
+                setupRoot      : fixture.setupRoot,
+                record         : updatedB,
+                recordPath     : runBPath,
+                host           : fixture.host,
+                layout         : fixture.layout,
+                target,
+                readLineage    : async () => liveBound,
+                generateKeyPair: () => { throw new Error('sync must not mint'); }
+            });
+            expect(syncedRes).toMatchObject({
+                state      : 'bound',
+                kid        : 'gen-ra3-1',
+                head       : liveBound.head,
+                fingerprint: liveBound.fingerprint
+            });
+            expect(fsSync.existsSync(custodyPath)).toBe(true);
+            expect(parseEnvLines(await fs.readFile(fixture.layout.envFile, 'utf8')).NEO_IDENTITY_PUBLICATION_BOOT).toBe(boundBootBefore);
+        } finally {
+            await fixture.cleanup();
+        }
+    });
+
+    test('RA-4: writePrivateCustodyFile refuses overwrite with custody-already-exists and concurrent RUN_B/RUN_C recovery serializes create-once to 1 generation, 1 dispatch, and identical bound state', async () => {
+        // Part (a): Direct writePrivateCustodyFile non-overwrite test
+        const fixtureA = await createSetupFixture();
+        try {
+            const
+                custodyPath = path.join(fixtureA.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
+                key1        = mintEd25519Base64Url(),
+                key2        = mintEd25519Base64Url();
+
+            const first = writePrivateCustodyFile({
+                filePath              : custodyPath,
+                target                : mcTarget,
+                issuer                : DEFAULT_PUBLICATION_ISSUER,
+                kid                   : 'gen-ra4-direct',
+                privateKeyDerBase64Url: key1
+            });
+            expect(first.state).toBe('valid');
+
+            const beforeBytes = await fs.readFile(custodyPath);
+            let   caught      = null;
+            try {
+                writePrivateCustodyFile({
+                    filePath              : custodyPath,
+                    target                : mcTarget,
+                    issuer                : DEFAULT_PUBLICATION_ISSUER,
+                    kid                   : 'gen-ra4-direct',
+                    privateKeyDerBase64Url: key2
+                });
+            } catch (error) {
+                caught = error;
+            }
+            expect(caught).not.toBeNull();
+            expect(caught.code).toBe('custody-already-exists');
+            expect((await fs.readFile(custodyPath)).equals(beforeBytes)).toBe(true);
+            const entries = await fs.readdir(fixtureA.layout.secretsDir);
+            expect(entries).toEqual([PUBLICATION_SIGNER_SECRET_NAME]);
+        } finally {
+            await fixtureA.cleanup();
+        }
+
+        // Part (b): Concurrent recovery across RUN_B and RUN_C from RUN_A reservation (generate === null, custody absent)
+        const fixtureB = await createSetupFixture();
+        try {
+            const
+                attemptId   = 'attempt-ra4-concurrent',
+                kid         = 'gen-ra4-concurrent',
+                custodyPath = path.join(fixtureB.layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME),
+                reserveBoot = buildReservationBootDescriptor({
+                    attemptId,
+                    issuer     : DEFAULT_PUBLICATION_ISSUER,
+                    kid,
+                    originRunId: RUN_A,
+                    target     : mcTarget
+                }),
+                reserved    = consumeIdentityPublicationBoot(fixtureB.db, reserveBoot, mcTarget);
+            fixtureB.setBootText(reserveBoot);
+
+            const originRecord = withClass9(fixtureB.record, {
+                current: {
+                    attemptId,
+                    consume    : null,
+                    generate   : null,
+                    issuer     : DEFAULT_PUBLICATION_ISSUER,
+                    kid,
+                    originRunId: RUN_A,
+                    reserve    : {
+                        dispatchedAt        : '2026-12-04T06:00:00.000Z',
+                        expectedPreviousHead: null,
+                        failureCode         : null,
+                        intendedNextHead    : reserved.head,
+                        outcome             : 'witnessed',
+                        witnessedAt         : '2026-12-04T06:00:02.000Z',
+                        witnessedHead       : reserved.head
+                    },
+                    target     : mcTarget
+                },
+                retired: []
+            });
+            await persistSetupRecord(fixtureB.recordPath, originRecord, fixtureB.host);
+
+            const
+                runBPath = setupRecordPath(fixtureB.setupRoot, RUN_B),
+                runCPath = setupRecordPath(fixtureB.setupRoot, RUN_C),
+                recordB  = createSetupRecord({runId: RUN_B, target, recipeVersion: RECIPE_VERSION, now: fixtureB.host.now}),
+                recordC  = createSetupRecord({runId: RUN_C, target, recipeVersion: RECIPE_VERSION, now: fixtureB.host.now});
+            await persistSetupRecord(runBPath, recordB, fixtureB.host);
+            await persistSetupRecord(runCPath, recordC, fixtureB.host);
+
+            let   generateDispatches = 0;
+            const spyFs              = {
+                ...fs,
+                rename: async (src, dst) => {
+                    if (path.resolve(dst) === path.resolve(fixtureB.recordPath)) {
+                        const snapshot = JSON.parse(await fs.readFile(src, 'utf8'));
+                        if (snapshot?.class9?.current?.generate?.outcome === 'dispatched') {
+                            generateDispatches++;
+                        }
+                    }
+                    return fs.rename(src, dst);
+                }
+            };
+            const spyHost = createHost({
+                fsModule: spyFs,
+                platform: fixtureB.host.platform,
+                uid     : fixtureB.host.uid,
+                now     : fixtureB.host.now,
+                run     : fixtureB.host.run
+            });
+
+            let   mintCalls              = 0, winnerCustodyBytes = null;
+            const delayedGenerateKeyPair = async () => {
+                mintCalls++;
+                await new Promise(resolve => setTimeout(resolve, 40));
+                return mintEd25519Base64Url();
+            };
+            const applyVerifierBoot = async ({bootJson}) => {
+                consumeIdentityPublicationBoot(fixtureB.db, bootJson, mcTarget);
+                fixtureB.setBootText(bootJson);
+                if (!winnerCustodyBytes && fsSync.existsSync(custodyPath)) {
+                    winnerCustodyBytes = await fs.readFile(custodyPath);
+                }
+                return {};
+            };
+
+            const [resB, resC] = await Promise.all([
+                provisionFamilyPublicationTrust({
+                    setupRoot      : fixtureB.setupRoot,
+                    record         : recordB,
+                    recordPath     : runBPath,
+                    target,
+                    secretsDir     : fixtureB.layout.secretsDir,
+                    host           : spyHost,
+                    readLineage    : fixtureB.readLineage,
+                    applyVerifierBoot,
+                    generateKeyPair: delayedGenerateKeyPair
+                }),
+                provisionFamilyPublicationTrust({
+                    setupRoot      : fixtureB.setupRoot,
+                    record         : recordC,
+                    recordPath     : runCPath,
+                    target,
+                    secretsDir     : fixtureB.layout.secretsDir,
+                    host           : spyHost,
+                    readLineage    : fixtureB.readLineage,
+                    applyVerifierBoot,
+                    generateKeyPair: delayedGenerateKeyPair
+                })
+            ]);
+
+            expect(mintCalls).toBe(1);
+            expect(generateDispatches).toBe(1);
+            expect(winnerCustodyBytes).not.toBeNull();
+            expect((await fs.readFile(custodyPath)).equals(winnerCustodyBytes)).toBe(true);
+
+            expect(resB).toMatchObject({state: 'bound', originRunId: RUN_A, kid});
+            expect(resC).toMatchObject({state: 'bound', originRunId: RUN_A, kid});
+            expect(resB.fingerprint).toBe(resC.fingerprint);
+            expect(resB.kid).toBe(resC.kid);
+            expect(resB.head).toBe(resC.head);
+        } finally {
+            await fixtureB.cleanup();
+        }
     });
 });
