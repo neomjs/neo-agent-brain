@@ -23,7 +23,9 @@ import RequestContextService                                from '../../mcp/serv
 import TransportService                                     from '../../mcp/server/shared/services/TransportService.mjs';
 import FleetControlBridge                                   from './FleetControlBridge.mjs';
 import FleetManager                                         from './FleetManager.mjs';
+import FleetRegistryService                                 from './FleetRegistryService.mjs';
 import ForgeConnectionRegistryService                       from './ForgeConnectionRegistryService.mjs';
+import {wireManualFamilyActHandler}                         from './familyManualAct.mjs';
 import {FORGE_PROVIDER_NAMES}                               from './forgeProviders.mjs';
 import {createFleetWakeFanout}                              from './fleetWakeFanout.mjs';
 import {createFleetWakeReceiver}                            from './fleetWakeReceiver.mjs';
@@ -300,11 +302,13 @@ export async function createFleetServerApp({
     maxBodyBytes      = 1024 * 1024,
     wakeFanout        = null
 }={}) {
-    planeGuard({aiConfig});
+    const observedPlane = planeGuard({aiConfig});
 
     const
         app          = express(),
         mcpServerUrl = resolveFleetResourceUrl(aiConfig);
+
+    app.fleetObservedPlane = observedPlane ?? null;
 
     app.enable('strict routing');
     app.disable('x-powered-by');
@@ -1284,6 +1288,32 @@ export async function startFleetServer(options={}) {
     // the listener can dispatch, so a refused composition never mutates the singleton's runtime root.
     FleetManager.managedRoot = aiConfig.fleet.agentsRoot;
 
+    // Compose the typed manual family confirm/correct producer onto FleetControlBridge using the
+    // server's independently observed plane target and real SeatOperatorRegistry-backed FleetRegistryService.
+    // Fail-soft when journal/snapshot/issuer dependencies are not provisioned on this composition.
+    const
+        observedTarget  = app.fleetObservedPlane?.planeId && app.fleetObservedPlane?.dataRoot
+            ? {planeId: app.fleetObservedPlane.planeId, dataRoot: app.fleetObservedPlane.dataRoot}
+            : null,
+        manualFamilyAct = options.manualFamilyAct ?? null,
+        manualBridge    = options.bridge ?? FleetControlBridge,
+        manualHandler   = wireManualFamilyActHandler({
+            bridge           : manualBridge,
+            clock            : manualFamilyAct?.clock,
+            createOperationId: manualFamilyAct?.createOperationId,
+            issueOperation   : manualFamilyAct?.issueOperation ?? null,
+            journal          : manualFamilyAct?.journal ?? null,
+            readSnapshot     : manualFamilyAct?.readSnapshot ?? null,
+            registry         : manualFamilyAct?.registry ?? FleetRegistryService,
+            target           : observedTarget
+        });
+
+    app.manualFamilyActHandler = manualHandler;
+
+    logger.info(manualHandler
+        ? `[FleetServer] manual family act handler wired (${observedTarget.planeId})`
+        : '[FleetServer] manual family act handler unwired — confirmSeatFamily/correctSeatFamily answer unavailable');
+
     app.fleetWakeArming = options.wakeArmingContext ?? createWakeArmingContext({
         fanout: app.fleetWakeFanout,
         aiConfig,
@@ -1309,6 +1339,9 @@ export async function startFleetServer(options={}) {
         const originalClose = server.close.bind(server);
 
         server.close = callback => {
+            if (manualHandler && manualBridge.manualFamilyActHandler === manualHandler) {
+                manualBridge.manualFamilyActHandler = null;
+            }
             app.fleetWakeFanout.dispose();
             app.fleetWakeArming.close().catch(() => {/* session teardown is best-effort on shutdown */});
             return originalClose(callback)

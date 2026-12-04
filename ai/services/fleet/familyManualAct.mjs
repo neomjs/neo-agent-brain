@@ -283,6 +283,41 @@ export function createManualFamilyActHandler({
         }
     }
 
+    /** @summary Reads an already-retained manual act for `(principal, seatId, retryToken)` if present. */
+    function readRetainedIntent(principal, seatId, retryToken) {
+        if (typeof journal.readByIntent !== 'function') return {entry: null, ok: true};
+        try {
+            return {entry: journal.readByIntent({principal, retryToken, seatId}), ok: true};
+        } catch (error) {
+            return {code: safeCode(error?.code, 'journal-unavailable'), ok: false};
+        }
+    }
+
+    /** @summary Reconciles a recovered retained entry against the caller's semantic intent. */
+    function resolveRetainedIntent(entry, kind, params, principal, seatId) {
+        if (!matchesPriorSemanticIntent(entry.operation, kind, params, principal)) {
+            return {
+                response: boundedResponse({code: 'intent-conflict', kind, seatId, status: 'conflict'}),
+                state   : 'done'
+            };
+        }
+        if (entry.state === 'accepted') {
+            return {
+                response: boundedResponse({
+                    code       : null,
+                    digest     : entry.digest,
+                    kind,
+                    operationId: entry.operation.operationId,
+                    receipt    : entry.receipt,
+                    seatId,
+                    status     : 'accepted'
+                }),
+                state: 'done'
+            };
+        }
+        return {retained: entry, state: 'retained'};
+    }
+
     /** @summary Shared typed execution path for `confirmSeatFamily` and `correctSeatFamily`. */
     async function execute(kind, params, admission) {
         const checkedParams = validateManualParams(kind, params);
@@ -307,125 +342,143 @@ export function createManualFamilyActHandler({
         }
 
         // Recover an existing retained manual intent for (principal, seatId, retryToken) if present.
-        let prior = null;
-        if (typeof journal.readByIntent === 'function') {
-            try {
-                prior = journal.readByIntent({principal, retryToken: params.retryToken, seatId});
-            } catch (error) {
-                return boundedResponse({code: safeCode(error?.code, 'journal-unavailable'), kind, seatId, status: 'unavailable'});
-            }
+        let retained = null;
+        const initialLookup = readRetainedIntent(principal, seatId, params.retryToken);
+        if (!initialLookup.ok) {
+            return boundedResponse({code: initialLookup.code, kind, seatId, status: 'unavailable'});
+        }
+        if (initialLookup.entry) {
+            const resolved = resolveRetainedIntent(initialLookup.entry, kind, params, principal, seatId);
+            if (resolved.state === 'done') return resolved.response;
+            retained = resolved.retained;
         }
 
-        let candidateOperation;
-        if (prior) {
-            if (!matchesPriorSemanticIntent(prior.operation, kind, params, principal)) {
-                return boundedResponse({code: 'intent-conflict', kind, seatId, status: 'conflict'});
-            }
-            if (prior.state === 'accepted') {
-                return boundedResponse({
-                    code       : null,
-                    digest     : prior.digest,
-                    kind,
-                    operationId: prior.operation.operationId,
-                    receipt    : prior.receipt,
-                    seatId,
-                    status     : 'accepted'
-                });
-            }
-            // Rebuild with prior binding/revisions so journal.prepare verifies exact logical bytes.
-            candidateOperation = {...prior.operation};
-        } else {
-            let snapshotResult;
+        if (!retained) {
+            let snapshotResult = null;
+            let snapshotError  = null;
             try {
                 snapshotResult = await readSnapshot();
             } catch (error) {
-                return boundedResponse({code: safeCode(error?.code, 'family-source-unavailable'), kind, seatId, status: 'unavailable'});
+                snapshotError = error;
             }
-            if (snapshotResult?.state !== 'available') {
-                return boundedResponse({
-                    code  : safeCode(snapshotResult?.code, 'family-source-unavailable'),
+
+            // Re-check retained intent after asynchronous snapshot acquisition so a simultaneous
+            // identical request recovers the winning act even if the snapshot saw an advanced revision.
+            const postSnapshotLookup = readRetainedIntent(principal, seatId, params.retryToken);
+            if (!postSnapshotLookup.ok) {
+                return boundedResponse({code: postSnapshotLookup.code, kind, seatId, status: 'unavailable'});
+            }
+            if (postSnapshotLookup.entry) {
+                const resolved = resolveRetainedIntent(postSnapshotLookup.entry, kind, params, principal, seatId);
+                if (resolved.state === 'done') return resolved.response;
+                retained = resolved.retained;
+            } else {
+                if (snapshotError) {
+                    return boundedResponse({
+                        code  : safeCode(snapshotError?.code, 'family-source-unavailable'),
+                        kind,
+                        seatId,
+                        status: 'unavailable'
+                    });
+                }
+                if (snapshotResult?.state !== 'available') {
+                    return boundedResponse({
+                        code  : safeCode(snapshotResult?.code, 'family-source-unavailable'),
+                        kind,
+                        seatId,
+                        status: 'unavailable'
+                    });
+                }
+                const checkedSnapshot = validateIdentityPublicationSnapshot(snapshotResult.snapshot, normalizedTarget);
+                if (!checkedSnapshot.valid) {
+                    return boundedResponse({
+                        code  : checkedSnapshot.code,
+                        kind,
+                        seatId,
+                        status: checkedSnapshot.code === 'family-snapshot-target-mismatch' ? 'refused' : 'unavailable'
+                    });
+                }
+
+                const bindingLookup = findActiveAdmittedBinding(checkedSnapshot.snapshot, seatId);
+                if (bindingLookup.status !== 'found') {
+                    return boundedResponse({code: bindingLookup.code, kind, seatId, status: bindingLookup.status});
+                }
+                const {entry, subjectRecord} = bindingLookup.active;
+
+                if (kind === 'correct') {
+                    const original = subjectRecord.source.declarations.find(item => item.admissionId === params.targetAdmissionId);
+                    if (!original) {
+                        return boundedResponse({code: 'correction-target-not-found', kind, seatId, status: 'refused'});
+                    }
+                    if (original.bindingId !== entry.bindingId) {
+                        return boundedResponse({code: 'correction-binding-mismatch', kind, seatId, status: 'refused'});
+                    }
+                    if (original.operatorPrincipal !== principal) {
+                        return boundedResponse({code: 'correction-principal-mismatch', kind, seatId, status: 'refused'});
+                    }
+                }
+
+                const effectiveAt = clock();
+                const operationId = createOperationId(kind);
+                if (!isValidTimestamp(effectiveAt)) {
+                    return boundedResponse({code: 'clock-unavailable', kind, seatId, status: 'unavailable'});
+                }
+                if (!isIdentityPublicationIdentifier(operationId)) {
+                    return boundedResponse({code: 'invalid-operation-id', kind, seatId, status: 'unavailable'});
+                }
+
+                // Use the seat's current admitted key so post-rekey declarations bind cleanly at MC.
+                const admittedBinding = {
+                    incarnation: entry.binding.incarnation,
+                    seatId     : entry.currentSeatId,
+                    subject    : entry.binding.subject
+                };
+
+                const candidateOperation = {
+                    binding                   : admittedBinding,
+                    effectiveAt,
+                    expectedAdmissionRevision : subjectRecord.admissionRevision,
+                    expectedMembershipRevision: subjectRecord.membershipRevision,
+                    family                    : params.family,
                     kind,
-                    seatId,
-                    status: 'unavailable'
-                });
-            }
-            const checkedSnapshot = validateIdentityPublicationSnapshot(snapshotResult.snapshot, normalizedTarget);
-            if (!checkedSnapshot.valid) {
-                return boundedResponse({
-                    code  : checkedSnapshot.code,
-                    kind,
-                    seatId,
-                    status: checkedSnapshot.code === 'family-snapshot-target-mismatch' ? 'refused' : 'unavailable'
-                });
-            }
+                    model                     : params.model,
+                    newFamily                 : params.newFamily,
+                    operationId,
+                    operatorPrincipal         : principal,
+                    unattestedReason          : params.unattestedReason,
+                    ...(kind === 'correct' ? {reason: params.reason, targetAdmissionId: params.targetAdmissionId} : {})
+                };
 
-            const bindingLookup = findActiveAdmittedBinding(checkedSnapshot.snapshot, seatId);
-            if (bindingLookup.status !== 'found') {
-                return boundedResponse({code: bindingLookup.code, kind, seatId, status: bindingLookup.status});
-            }
-            const {entry, subjectRecord} = bindingLookup.active;
-
-            if (kind === 'correct') {
-                const original = subjectRecord.source.declarations.find(item => item.admissionId === params.targetAdmissionId);
-                if (!original) {
-                    return boundedResponse({code: 'correction-target-not-found', kind, seatId, status: 'refused'});
+                const validatedOp = validateIdentityPublicationOperation(candidateOperation);
+                if (!validatedOp.valid) {
+                    return boundedResponse({code: safeCode(validatedOp.code, 'invalid-operation'), kind, seatId, status: 'refused'});
                 }
-                if (original.bindingId !== entry.bindingId) {
-                    return boundedResponse({code: 'correction-binding-mismatch', kind, seatId, status: 'refused'});
+
+                try {
+                    retained = journal.prepare({operation: candidateOperation, retryToken: params.retryToken});
+                } catch (error) {
+                    const code = safeCode(error?.code, 'journal-unavailable');
+                    if (code === 'intent-conflict') {
+                        const raceLookup = readRetainedIntent(principal, seatId, params.retryToken);
+                        if (!raceLookup.ok) {
+                            return boundedResponse({code: raceLookup.code, kind, seatId, status: 'unavailable'});
+                        }
+                        if (raceLookup.entry) {
+                            const resolved = resolveRetainedIntent(raceLookup.entry, kind, params, principal, seatId);
+                            if (resolved.state === 'done') return resolved.response;
+                            retained = resolved.retained;
+                        }
+                    }
+                    if (!retained) {
+                        return boundedResponse({
+                            code,
+                            kind,
+                            seatId,
+                            status: code === 'intent-conflict' ? 'conflict' : 'unavailable'
+                        });
+                    }
                 }
-                if (original.operatorPrincipal !== principal) {
-                    return boundedResponse({code: 'correction-principal-mismatch', kind, seatId, status: 'refused'});
-                }
             }
-
-            const effectiveAt = clock();
-            const operationId = createOperationId(kind);
-            if (!isValidTimestamp(effectiveAt)) {
-                return boundedResponse({code: 'clock-unavailable', kind, seatId, status: 'unavailable'});
-            }
-            if (!isIdentityPublicationIdentifier(operationId)) {
-                return boundedResponse({code: 'invalid-operation-id', kind, seatId, status: 'unavailable'});
-            }
-
-            // Use the seat's current admitted key so post-rekey declarations bind cleanly at MC.
-            const admittedBinding = {
-                incarnation: entry.binding.incarnation,
-                seatId     : entry.currentSeatId,
-                subject    : entry.binding.subject
-            };
-
-            candidateOperation = {
-                binding                   : admittedBinding,
-                effectiveAt,
-                expectedAdmissionRevision : subjectRecord.admissionRevision,
-                expectedMembershipRevision: subjectRecord.membershipRevision,
-                family                    : params.family,
-                kind,
-                model                     : params.model,
-                newFamily                 : params.newFamily,
-                operationId,
-                operatorPrincipal         : principal,
-                unattestedReason          : params.unattestedReason,
-                ...(kind === 'correct' ? {reason: params.reason, targetAdmissionId: params.targetAdmissionId} : {})
-            };
-
-            const validatedOp = validateIdentityPublicationOperation(candidateOperation);
-            if (!validatedOp.valid) {
-                return boundedResponse({code: safeCode(validatedOp.code, 'invalid-operation'), kind, seatId, status: 'refused'});
-            }
-        }
-
-        let retained;
-        try {
-            retained = journal.prepare({operation: candidateOperation, retryToken: params.retryToken});
-        } catch (error) {
-            const code = safeCode(error?.code, 'journal-unavailable');
-            return boundedResponse({
-                code,
-                kind,
-                seatId,
-                status: code === 'intent-conflict' ? 'conflict' : 'unavailable'
-            });
         }
 
         if (retained.state === 'accepted') {
@@ -518,4 +571,51 @@ export function createManualFamilyActHandler({
             return execute('correct', params, admission);
         }
     });
+}
+
+/**
+ * @summary Composes and wires the typed manual family confirmation/correction handler onto a
+ * FleetControlBridge instance at composed-Fleet boot. Leaves the seam explicitly unwired (`null`)
+ * when required plane/journal/snapshot/issuer dependencies are absent (honest `unavailable`).
+ * @param {Object} options
+ * @param {Object} options.bridge FleetControlBridge owner receiving `manualFamilyActHandler`.
+ * @param {Object|null} options.target Independently observed `{planeId, dataRoot}` target.
+ * @param {Object|null} options.registry Seat operator registry exposing `operatesSeat(principal, seatId)`.
+ * @param {Object|null} options.journal Opened `openFamilyPublicationJournal` instance.
+ * @param {Function|null} options.readSnapshot Qualified Memory Core snapshot reader.
+ * @param {Function|null} options.issueOperation Issuance boundary receiving retained act + fresh `authorize`.
+ * @param {Function} [options.clock] Optional shared wall-clock seam.
+ * @param {Function} [options.createOperationId] Optional operation-id generator seam.
+ * @returns {Readonly<Object>|null} Wired handler, or `null` when unwired.
+ */
+export function wireManualFamilyActHandler({
+    bridge,
+    target,
+    registry,
+    journal,
+    readSnapshot,
+    issueOperation,
+    clock,
+    createOperationId
+} = {}) {
+    if (!bridge || typeof bridge !== 'object') {
+        throw Object.assign(new Error('Manual family act wiring requires a FleetControlBridge target.'), {
+            code: 'invalid-manual-family-handler-binding'
+        });
+    }
+    if (!target || !registry || !journal || !readSnapshot || !issueOperation) {
+        bridge.manualFamilyActHandler = null;
+        return null;
+    }
+    const handler = createManualFamilyActHandler({
+        ...(clock ? {clock} : {}),
+        ...(createOperationId ? {createOperationId} : {}),
+        issueOperation,
+        journal,
+        readSnapshot,
+        registry,
+        target
+    });
+    bridge.manualFamilyActHandler = handler;
+    return handler;
 }

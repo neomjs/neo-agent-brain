@@ -16,14 +16,15 @@ import path                                              from 'node:path';
 import Neo                                               from 'neo.mjs/src/Neo.mjs';
 import * as core                                         from 'neo.mjs/src/core/_export.mjs';
 import FleetControlBridge                                from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import FleetManager                                      from '../../../../../../ai/services/fleet/FleetManager.mjs';
 import FleetRegistryService                              from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
 import ForgeConnectionRegistryService                    from '../../../../../../ai/services/fleet/ForgeConnectionRegistryService.mjs';
 import SeatOperatorRegistryService                       from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
-import {createManualFamilyActHandler}                    from '../../../../../../ai/services/fleet/familyManualAct.mjs';
+import {createManualFamilyActHandler,
+        wireManualFamilyActHandler}                      from '../../../../../../ai/services/fleet/familyManualAct.mjs';
 import {openFamilyPublicationJournal}                    from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
-import {dispatchFleetRequest}                            from '../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
 import {dispatchFleetS1Request}                          from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
-import {createFleetRequestContext, createFleetServerApp} from '../../../../../../ai/services/fleet/fleetServer.mjs';
+import {startFleetServer}                                from '../../../../../../ai/services/fleet/fleetServer.mjs';
 import {buildSeatTokenRegistry, mintSeatToken,
         writeSeatTokenRegistry}                              from '../../../../../../ai/mcp/server/shared/helpers/seatToken.mjs';
 import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
@@ -257,8 +258,8 @@ function receiptFor(operation, revision = 2) {
     };
 }
 
-/** @summary Starts an isolated Express Fleet server app over real AuthService + dispatchFleetS1Request. */
-async function startFleetHttpServer({authMiddleware = null, auth = {}, dispatch = null} = {}) {
+/** @summary Starts an isolated composed Fleet HTTP server over real AuthService + dispatchFleetS1Request. */
+async function startFleetHttpServer({authMiddleware = null, auth = {}, dispatch = null, manualFamilyAct = null} = {}) {
     const aiConfig = {
         allowedHosts: null,
         authMiddleware,
@@ -276,26 +277,39 @@ async function startFleetHttpServer({authMiddleware = null, auth = {}, dispatch 
             ...auth
         },
         fleet        : {
-            cockpitOrigins: ['http://localhost:8080', 'http://127.0.0.1:8080'],
-            dataDir       : fleetDir,
-            port          : 8083
+            agentsRoot        : agentsDir,
+            cockpitOrigins    : ['http://localhost:8080', 'http://127.0.0.1:8080'],
+            dataDir           : fleetDir,
+            planeBase         : '',
+            planeInternalHosts: [],
+            port              : 8083,
+            wakeSelfBase      : ''
         },
         mcpHttpHost  : '127.0.0.1',
         mcpListenHost: '127.0.0.1',
-        plane        : {id: TARGET.planeId},
+        orchestrator : {
+            deploymentStateBridge: {
+                maxSnapshotBytes: 256 * 1024,
+                snapshotPath    : '',
+                staleAfterMs    : 120_000
+            }
+        },
+        plane        : {dataRoot: TARGET.dataRoot, id: TARGET.planeId},
         publicUrl    : 'https://agent-os.example.test/mc/mcp'
     };
 
-    const app = await createFleetServerApp({
+    const server = await startFleetServer({
         aiConfig,
         dispatch  : dispatch ?? ((request, context) => dispatchFleetS1Request(request, FleetControlBridge, context)),
+        host      : '127.0.0.1',
         logger,
-        planeGuard() {}
-    });
-
-    const server = await new Promise((resolve, reject) => {
-        const candidate = app.listen(0, '127.0.0.1', () => resolve(candidate));
-        candidate.once('error', reject);
+        manualFamilyAct,
+        planeGuard: ({aiConfig: cfg}) => ({
+            dataRoot    : cfg.plane.dataRoot,
+            fleetDataDir: cfg.fleet.dataDir,
+            planeId     : cfg.plane.id
+        }),
+        port      : 0
     });
 
     return {
@@ -332,13 +346,15 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
         journalFile = path.join(journalDir, 'publication-intents.json');
 
         savedState = {
-            bridgeHandler     : FleetControlBridge.manualFamilyActHandler,
-            bridgeManager     : FleetControlBridge.manager,
-            bridgeRegistry    : FleetControlBridge.registry,
-            forgeDataDir      : ForgeConnectionRegistryService.dataDir,
-            operatorDataDir   : SeatOperatorRegistryService.dataDir,
-            registryAgentsRoot: FleetRegistryService.agentsRoot,
-            registryDataDir   : FleetRegistryService.dataDir
+            bridgeDeploymentState: FleetControlBridge.deploymentStateSource,
+            bridgeHandler        : FleetControlBridge.manualFamilyActHandler,
+            bridgeManager        : FleetControlBridge.manager,
+            bridgeRegistry       : FleetControlBridge.registry,
+            forgeDataDir         : ForgeConnectionRegistryService.dataDir,
+            managerRoot          : FleetManager.managedRoot,
+            operatorDataDir      : SeatOperatorRegistryService.dataDir,
+            registryAgentsRoot   : FleetRegistryService.agentsRoot,
+            registryDataDir      : FleetRegistryService.dataDir
         };
 
         FleetRegistryService.dataDir           = fleetDir;
@@ -347,6 +363,7 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
         FleetRegistryService.loadedDir         = null;
         SeatOperatorRegistryService.dataDir    = fleetDir;
         ForgeConnectionRegistryService.dataDir = fleetDir;
+        FleetControlBridge.deploymentStateSource  = null;
         FleetControlBridge.manualFamilyActHandler = null;
         FleetControlBridge.manager                = null;
         FleetControlBridge.registry               = null;
@@ -354,10 +371,12 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
 
     test.afterEach(() => {
         globalThis.fetch                          = nativeFetch;
+        FleetControlBridge.deploymentStateSource  = savedState.bridgeDeploymentState;
         FleetControlBridge.manualFamilyActHandler = savedState.bridgeHandler;
         FleetControlBridge.manager                = savedState.bridgeManager;
         FleetControlBridge.registry               = savedState.bridgeRegistry;
         ForgeConnectionRegistryService.dataDir    = savedState.forgeDataDir;
+        FleetManager.managedRoot                  = savedState.managerRoot;
         SeatOperatorRegistryService.dataDir       = savedState.operatorDataDir;
         FleetRegistryService.agentsRoot           = savedState.registryAgentsRoot;
         FleetRegistryService.dataDir              = savedState.registryDataDir;
@@ -366,25 +385,15 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
         fs.rmSync(tempRoot, {force: true, recursive: true});
     });
 
-    test('AC-1: HTTP /fleet admits registered forge PAT -> server-stamps principal, while refusing possession-only, seat-token, OIDC, and unregistered PAT before bridge', async () => {
-        const {principal} = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
-        const journal     = await initJournalWithBaseline();
-        const issued      = [];
-        let   clockTick   = TIMESTAMP + 100;
-
-        FleetControlBridge.manualFamilyActHandler = createManualFamilyActHandler({
-            clock            : () => ++clockTick,
-            createOperationId: kind => `op-${kind}-http-1`,
-            issueOperation   : async payload => {
-                issued.push(payload);
-                journal.recordDispatch(payload.operationId);
-                return {state: 'accepted', receipt: receiptFor(payload.operation, 2)};
-            },
-            journal,
-            readSnapshot: async () => ({state: 'available', snapshot: buildSnapshot()}),
-            registry    : FleetRegistryService,
-            target      : TARGET
+    test('AC-1: Composed startFleetServer wires manual handler from observed plane, admits registered forge PAT for confirm & correct, cleans up on close, and refuses unauthorized callers before bridge', async () => {
+        const {principal}  = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
+        const observations = new Map();
+        const journal      = await initJournalWithBaseline({
+            readPublicationObservation: async ({operationId}) => observations.get(operationId) ?? {state: 'unavailable'}
         });
+        const issued       = [];
+        let   clockTick    = TIMESTAMP + 100;
+        let   snapshotObj  = buildSnapshot();
 
         const VALID_PAT = 'pat-registered-owner';
         const UNREG_PAT = 'pat-unregistered-owner';
@@ -407,19 +416,35 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
             return nativeFetch(input, init);
         };
 
-        // 1. Registered GitHub PAT via real HTTP /fleet -> AuthService -> createFleetRequestContext -> S1 -> Bridge -> Handler
-        const patServer = await startFleetHttpServer();
+        // 1. Registered GitHub PAT via composed startFleetServer -> AuthService -> S1 -> Bridge -> Handler
+        const patServer = await startFleetHttpServer({
+            manualFamilyAct: {
+                clock            : () => ++clockTick,
+                createOperationId: kind => `op-${kind}-http-1`,
+                issueOperation   : async payload => {
+                    issued.push(payload);
+                    const revision = payload.operation.kind === 'confirm' ? 2 : 3;
+                    journal.recordDispatch(payload.operationId);
+                    observations.set(payload.operationId, buildObservation(payload.operation, revision));
+                    await journal.reconcile(payload.operationId, buildLineage());
+                    return {state: 'accepted', receipt: receiptFor(payload.operation, revision)};
+                },
+                journal,
+                readSnapshot: async () => ({state: 'available', snapshot: snapshotObj})
+            }
+        });
+        expect(FleetControlBridge.manualFamilyActHandler).not.toBeNull();
         try {
-            const okResponse = await nativeFetch(`${patServer.baseUrl}/fleet`, {
+            const confirmResponse = await nativeFetch(`${patServer.baseUrl}/fleet`, {
                 body   : JSON.stringify(createFleetWireRequest('confirmSeatFamily', confirmParams())),
                 headers: {Authorization: `Bearer ${VALID_PAT}`, 'Content-Type': 'application/json'},
                 method : 'POST'
             });
-            expect(okResponse.status).toBe(200);
-            const okEnvelope = await okResponse.json();
-            expect(okEnvelope.ok).toBe(true);
-            expect(okEnvelope.state).toBe(FLEET_WIRE_RESPONSE_STATES.ok);
-            expect(okEnvelope.result).toMatchObject({
+            expect(confirmResponse.status).toBe(200);
+            const confirmEnvelope = await confirmResponse.json();
+            expect(confirmEnvelope.ok).toBe(true);
+            expect(confirmEnvelope.state).toBe(FLEET_WIRE_RESPONSE_STATES.ok);
+            expect(confirmEnvelope.result).toMatchObject({
                 code       : null,
                 kind       : 'confirm',
                 operationId: 'op-confirm-http-1',
@@ -428,9 +453,49 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
             });
             expect(issued).toHaveLength(1);
             expect(issued[0].operation.operatorPrincipal).toBe(principal);
+
+            // Advance snapshot with the admitted confirmation so correctSeatFamily targets it end-to-end
+            const confirmAdmissionId = confirmEnvelope.result.receipt.admissionId;
+            snapshotObj = buildSnapshot({
+                admissionRevision: 1,
+                declarations     : [{
+                    admissionId      : confirmAdmissionId,
+                    bindingId        : confirmEnvelope.result.receipt.bindingIds[0],
+                    family           : 'claude',
+                    model            : 'claude-opus-4-7',
+                    operatorPrincipal: principal,
+                    revision         : 2,
+                    since            : issued[0].operation.effectiveAt
+                }]
+            });
+
+            const correctResponse = await nativeFetch(`${patServer.baseUrl}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest('correctSeatFamily', correctParams({
+                    family           : 'gpt',
+                    model            : 'gpt-5',
+                    targetAdmissionId: confirmAdmissionId
+                }))),
+                headers: {Authorization: `Bearer ${VALID_PAT}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            });
+            expect(correctResponse.status).toBe(200);
+            const correctEnvelope = await correctResponse.json();
+            expect(correctEnvelope.ok).toBe(true);
+            expect(correctEnvelope.state).toBe(FLEET_WIRE_RESPONSE_STATES.ok);
+            expect(correctEnvelope.result).toMatchObject({
+                code       : null,
+                kind       : 'correct',
+                operationId: 'op-correct-http-1',
+                seatId     : 'seat-a',
+                status     : 'accepted'
+            });
+            expect(issued).toHaveLength(2);
+            expect(issued[1].operation.operatorPrincipal).toBe(principal);
+            expect(issued[1].operation.targetAdmissionId).toBe(confirmAdmissionId);
         } finally {
             await patServer.close();
         }
+        expect(FleetControlBridge.manualFamilyActHandler).toBeNull();
 
         // 2. Unregistered forge endpoint -> refused at S1 before reaching FleetControlBridge
         const unregBridgeCalls = [];
@@ -546,6 +611,99 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
                 await server.close();
             }
         }
+    });
+
+    test('AC-1: Composed startFleetServer without manualFamilyAct answers unavailable for valid admitted requests, fails closed on forged/invalid input, and wireManualFamilyActHandler requires a bridge', async () => {
+        let missingBridgeError = null;
+        try {
+            wireManualFamilyActHandler({target: TARGET});
+        } catch (error) {
+            missingBridgeError = error;
+        }
+        expect(missingBridgeError?.code).toBe('invalid-manual-family-handler-binding');
+
+        setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
+        const VALID_PAT = 'pat-registered-owner';
+        globalThis.fetch = async (input, init) => {
+            if (String(input) === 'https://api.github.test/user' &&
+                init.headers.Authorization === `Bearer ${VALID_PAT}`) {
+                return new Response(JSON.stringify({id: 1001, login: 'seat-a', name: 'Owner'}), {
+                    status : 200,
+                    headers: {'content-type': 'application/json', 'x-oauth-scopes': 'repo'}
+                });
+            }
+            return nativeFetch(input, init);
+        };
+
+        const unwiredServer = await startFleetHttpServer();
+        expect(FleetControlBridge.manualFamilyActHandler).toBeNull();
+        try {
+            for (const method of ['confirmSeatFamily', 'correctSeatFamily']) {
+                const params = method === 'confirmSeatFamily' ? confirmParams() : correctParams();
+                const res    = await nativeFetch(`${unwiredServer.baseUrl}/fleet`, {
+                    body   : JSON.stringify(createFleetWireRequest(method, params)),
+                    headers: {Authorization: `Bearer ${VALID_PAT}`, 'Content-Type': 'application/json'},
+                    method : 'POST'
+                });
+                expect(res.status, method).toBe(200);
+                const envelope = await res.json();
+                expect(envelope.ok, method).toBe(true);
+                expect(envelope.state, method).toBe(FLEET_WIRE_RESPONSE_STATES.ok);
+                expect(envelope.result, method).toMatchObject({
+                    code  : 'manual-family-handler-not-wired',
+                    kind  : method === 'confirmSeatFamily' ? 'confirm' : 'correct',
+                    seatId: 'seat-a',
+                    status: 'unavailable'
+                });
+            }
+
+            // Forged provenance and invalid input must fail closed before unwired fallback
+            const forgedRes = await nativeFetch(`${unwiredServer.baseUrl}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest('confirmSeatFamily', confirmParams({
+                    operatorPrincipal: 'owner:forged:1001'
+                }))),
+                headers: {Authorization: `Bearer ${VALID_PAT}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            });
+            expect((await forgedRes.json()).result).toMatchObject({
+                code  : 'forged-provenance',
+                kind  : 'confirm',
+                seatId: 'seat-a',
+                status: 'refused'
+            });
+
+            const invalidTokenRes = await nativeFetch(`${unwiredServer.baseUrl}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest('confirmSeatFamily', confirmParams({
+                    retryToken: '   '
+                }))),
+                headers: {Authorization: `Bearer ${VALID_PAT}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            });
+            expect((await invalidTokenRes.json()).result).toMatchObject({
+                code  : 'invalid-retry-token',
+                kind  : 'confirm',
+                seatId: 'seat-a',
+                status: 'refused'
+            });
+
+            const invalidShapeRes = await nativeFetch(`${unwiredServer.baseUrl}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest('confirmSeatFamily', {
+                    ...confirmParams(),
+                    unexpectedField: true
+                })),
+                headers: {Authorization: `Bearer ${VALID_PAT}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            });
+            expect((await invalidShapeRes.json()).result).toMatchObject({
+                code  : 'invalid-input',
+                kind  : 'confirm',
+                seatId: 'seat-a',
+                status: 'refused'
+            });
+        } finally {
+            await unwiredServer.close();
+        }
+        expect(FleetControlBridge.manualFamilyActHandler).toBeNull();
     });
 
     test('AC-1: Forged provenance, direct seat-token/missing-principal admission, and wrong targets are refused fail-closed on both wired and unwired bridge', async () => {
@@ -1212,5 +1370,328 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
         }), {ownerPrincipal: principalA})).toMatchObject({status: 'refused', code: 'other-operator'});
 
         expect(issuerCalls).toBe(callsBeforeTransfer);
+    });
+
+    test('AC-2: Simultaneous identical first-attempt requests interleaved across readSnapshot recover the accepted winner without preparing a second operation', async () => {
+        const {principal}  = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
+        const observations = new Map();
+        const journal      = await initJournalWithBaseline({
+            readPublicationObservation: async ({operationId}) => observations.get(operationId) ?? {state: 'unavailable'}
+        });
+
+        let clockTick  = TIMESTAMP + 700;
+        let idCounter  = 0;
+        let issueCalls = 0;
+        const gates    = [];
+
+        const handler = createManualFamilyActHandler({
+            clock            : () => ++clockTick,
+            createOperationId: kind => `op-${kind}-interleaved-${++idCounter}`,
+            issueOperation   : async payload => {
+                issueCalls++;
+                journal.recordDispatch(payload.operationId);
+                observations.set(payload.operationId, buildObservation(payload.operation, 2));
+                await journal.reconcile(payload.operationId, buildLineage());
+                return {state: 'accepted', receipt: receiptFor(payload.operation, 2)};
+            },
+            journal,
+            readSnapshot: () => new Promise(resolve => {
+                gates.push(resolve);
+            }),
+            registry: FleetRegistryService,
+            target  : TARGET
+        });
+
+        const params     = confirmParams({retryToken: 'retry-concurrent-accepted'});
+        const admission  = {ownerPrincipal: principal};
+        const req1       = handler.confirmSeatFamily(params, admission);
+        while (gates.length < 1) await Promise.resolve();
+        const req2       = handler.confirmSeatFamily(params, admission);
+        while (gates.length < 2) await Promise.resolve();
+
+        // Both requests passed the pre-snapshot intent check; release request 1 with rev 0 and let it settle.
+        gates[0]({state: 'available', snapshot: buildSnapshot({admissionRevision: 0})});
+        const res1 = await req1;
+        expect(res1).toMatchObject({
+            code       : null,
+            kind       : 'confirm',
+            operationId: 'op-confirm-interleaved-1',
+            seatId     : 'seat-a',
+            status     : 'accepted'
+        });
+
+        const admittedOp = journal.read(res1.operationId).operation;
+        const rev1Snap   = buildSnapshot({
+            admissionRevision: 1,
+            declarations     : [{
+                admissionId      : res1.receipt.admissionId,
+                bindingId        : res1.receipt.bindingIds[0],
+                family           : admittedOp.family,
+                model            : admittedOp.model,
+                operatorPrincipal: principal,
+                revision         : 2,
+                since            : admittedOp.effectiveAt
+            }]
+        });
+
+        // Release request 2 with the advanced snapshot (admissionRevision: 1).
+        gates[1]({state: 'available', snapshot: rev1Snap});
+        const res2 = await req2;
+
+        expect(res2).toEqual(res1);
+        expect(issueCalls).toBe(1);
+        const persisted = JSON.parse(fs.readFileSync(journalFile, 'utf8'));
+        expect(persisted.entries).toHaveLength(2);
+    });
+
+    test('AC-2: Simultaneous identical requests recover a still-dispatched winner after readSnapshot and on concurrent prepare intent-conflict without a second journal entry', async () => {
+        const {principal}  = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
+        const observations = new Map();
+        const realJournal  = await initJournalWithBaseline({
+            readPublicationObservation: async ({operationId}) => observations.get(operationId) ?? {state: 'unavailable'}
+        });
+
+        // Part A: Winner is still dispatched/pending when request 2 finishes readSnapshot() with an advanced snapshot.
+        let clockTick  = TIMESTAMP + 800;
+        let idCounter  = 0;
+        let issueCalls = 0;
+        const issued   = [];
+        const gates    = [];
+
+        const dispatchedHandler = createManualFamilyActHandler({
+            clock            : () => ++clockTick,
+            createOperationId: kind => `op-${kind}-pending-race-${++idCounter}`,
+            issueOperation   : async payload => {
+                issueCalls++;
+                issued.push(payload);
+                realJournal.recordDispatch(payload.operationId);
+                return {code: 'awaiting-mc', state: 'pending'};
+            },
+            journal     : realJournal,
+            readSnapshot: () => new Promise(resolve => {
+                gates.push(resolve);
+            }),
+            registry: FleetRegistryService,
+            target  : TARGET
+        });
+
+        const paramsA   = confirmParams({retryToken: 'retry-concurrent-dispatched'});
+        const admission = {ownerPrincipal: principal};
+        const reqA1     = dispatchedHandler.confirmSeatFamily(paramsA, admission);
+        while (gates.length < 1) await Promise.resolve();
+        const reqA2     = dispatchedHandler.confirmSeatFamily(paramsA, admission);
+        while (gates.length < 2) await Promise.resolve();
+
+        gates[0]({state: 'available', snapshot: buildSnapshot({admissionRevision: 0})});
+        const resA1 = await reqA1;
+        expect(resA1).toMatchObject({
+            code       : 'awaiting-mc',
+            kind       : 'confirm',
+            operationId: 'op-confirm-pending-race-1',
+            seatId     : 'seat-a',
+            status     : 'pending'
+        });
+
+        // Request 2 receives an advanced snapshot revision while the winner is still dispatched.
+        const opA1 = realJournal.read(resA1.operationId).operation;
+        gates[1]({
+            state   : 'available',
+            snapshot: buildSnapshot({
+                admissionRevision: 1,
+                declarations     : [{
+                    admissionId      : familyAdmissionKey({planeId: TARGET.planeId, issuer: ISSUER, operationId: opA1.operationId, kind: 'confirm'}),
+                    bindingId        : familyMembershipKey({planeId: TARGET.planeId, ...opA1.binding}),
+                    family           : opA1.family,
+                    model            : opA1.model,
+                    operatorPrincipal: principal,
+                    revision         : 2,
+                    since            : opA1.effectiveAt
+                }]
+            })
+        });
+        const resA2 = await reqA2;
+
+        expect(resA2.operationId).toBe(resA1.operationId);
+        expect(resA2.digest).toBe(resA1.digest);
+        expect(resA2.status).toBe('pending');
+        expect(issueCalls).toBe(2);
+        expect(issued[1].operationId).toBe(resA1.operationId);
+        expect(issued[1].digest).toBe(resA1.digest);
+        expect(issued[1].phase).toBe('dispatched');
+        expect(JSON.parse(fs.readFileSync(journalFile, 'utf8')).entries).toHaveLength(2);
+
+        // Reconcile the dispatched entry so the seat queue is clear for Part B.
+        observations.set(opA1.operationId, buildObservation(opA1, 2));
+        await realJournal.reconcile(opA1.operationId, buildLineage());
+
+        // Part B: Narrower race where a concurrent prepare lands after the post-snapshot check,
+        // triggering catch (intent-conflict) around journal.prepare and recovering the winning act.
+        const prepareErrors = [];
+        const spyJournal    = {
+            prepare(arg) {
+                try {
+                    return realJournal.prepare(arg);
+                } catch (error) {
+                    prepareErrors.push(error?.code);
+                    throw error;
+                }
+            },
+            read        : id => realJournal.read(id),
+            readByIntent: arg => realJournal.readByIntent(arg)
+        };
+
+        const winnerOp = {
+            binding                   : opA1.binding,
+            effectiveAt               : TIMESTAMP + 901,
+            expectedAdmissionRevision : 0,
+            expectedMembershipRevision: 1,
+            family                    : 'claude',
+            kind                      : 'confirm',
+            model                     : 'claude-opus-4-7',
+            newFamily                 : false,
+            operationId               : 'op-confirm-narrow-winner',
+            operatorPrincipal         : principal,
+            unattestedReason          : null
+        };
+        let   winnerPrepared = false;
+        let   narrowCalls    = 0;
+        const narrowHandler  = createManualFamilyActHandler({
+            clock: () => {
+                // Inject the concurrent winner between post-snapshot lookup and journal.prepare.
+                if (!winnerPrepared) {
+                    winnerPrepared = true;
+                    realJournal.prepare({operation: winnerOp, retryToken: 'retry-narrow-race'});
+                    realJournal.recordDispatch(winnerOp.operationId);
+                }
+                return TIMESTAMP + 902;
+            },
+            createOperationId: kind => `op-${kind}-narrow-loser`,
+            issueOperation   : async payload => {
+                narrowCalls++;
+                observations.set(payload.operationId, buildObservation(payload.operation, 2));
+                await realJournal.reconcile(payload.operationId, buildLineage());
+                return {state: 'accepted', receipt: receiptFor(payload.operation, 2)};
+            },
+            journal: spyJournal,
+            // Schema-valid snapshot at admissionRevision 1 differs from winnerOp's 0 so journal.prepare throws intent-conflict.
+            readSnapshot: async () => ({
+                state   : 'available',
+                snapshot: buildSnapshot({
+                    admissionRevision: 1,
+                    declarations     : [{
+                        admissionId      : familyAdmissionKey({planeId: TARGET.planeId, issuer: ISSUER, operationId: opA1.operationId, kind: 'confirm'}),
+                        bindingId        : familyMembershipKey({planeId: TARGET.planeId, ...opA1.binding}),
+                        family           : opA1.family,
+                        model            : opA1.model,
+                        operatorPrincipal: principal,
+                        revision         : 2,
+                        since            : opA1.effectiveAt
+                    }]
+                })
+            }),
+            registry: FleetRegistryService,
+            target  : TARGET
+        });
+
+        const narrowRes      = await narrowHandler.confirmSeatFamily(confirmParams({retryToken: 'retry-narrow-race'}), admission);
+        const retainedWinner = realJournal.read(winnerOp.operationId);
+
+        expect(prepareErrors).toEqual(['intent-conflict']);
+        expect(narrowCalls).toBe(1);
+        expect(narrowRes).toMatchObject({
+            code       : null,
+            digest     : retainedWinner.digest,
+            kind       : 'confirm',
+            operationId: winnerOp.operationId,
+            receipt    : receiptFor(winnerOp, 2),
+            seatId     : 'seat-a',
+            status     : 'accepted'
+        });
+        expect(JSON.parse(fs.readFileSync(journalFile, 'utf8')).entries).toHaveLength(3);
+    });
+
+    test('AC-2: Simultaneous interleaved requests with the same retryToken and conflicting semantic intent return intent-conflict without preparing or issuing a second operation', async () => {
+        const {principal}  = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
+        const observations = new Map();
+        const journal      = await initJournalWithBaseline({
+            readPublicationObservation: async ({operationId}) => observations.get(operationId) ?? {state: 'unavailable'}
+        });
+
+        let clockTick  = TIMESTAMP + 1000;
+        let idCounter  = 0;
+        let issueCalls = 0;
+        const gates    = [];
+
+        const handler = createManualFamilyActHandler({
+            clock            : () => ++clockTick,
+            createOperationId: kind => `op-${kind}-conflict-race-${++idCounter}`,
+            issueOperation   : async payload => {
+                issueCalls++;
+                journal.recordDispatch(payload.operationId);
+                observations.set(payload.operationId, buildObservation(payload.operation, 2));
+                await journal.reconcile(payload.operationId, buildLineage());
+                return {state: 'accepted', receipt: receiptFor(payload.operation, 2)};
+            },
+            journal,
+            readSnapshot: () => new Promise(resolve => {
+                gates.push(resolve);
+            }),
+            registry: FleetRegistryService,
+            target  : TARGET
+        });
+
+        const admission = {ownerPrincipal: principal};
+        const req1      = handler.confirmSeatFamily(confirmParams({
+            family    : 'gpt',
+            model     : 'gpt-5',
+            retryToken: 'retry-concurrent-conflict'
+        }), admission);
+        while (gates.length < 1) await Promise.resolve();
+
+        const req2 = handler.confirmSeatFamily(confirmParams({
+            family    : 'claude',
+            model     : 'claude-opus-4-7',
+            retryToken: 'retry-concurrent-conflict'
+        }), admission);
+        while (gates.length < 2) await Promise.resolve();
+
+        gates[0]({state: 'available', snapshot: buildSnapshot({admissionRevision: 0})});
+        const res1 = await req1;
+        expect(res1).toMatchObject({
+            code       : null,
+            kind       : 'confirm',
+            operationId: 'op-confirm-conflict-race-1',
+            seatId     : 'seat-a',
+            status     : 'accepted'
+        });
+
+        const op1      = journal.read(res1.operationId).operation;
+        const rev1Snap = buildSnapshot({
+            admissionRevision: 1,
+            declarations     : [{
+                admissionId      : res1.receipt.admissionId,
+                bindingId        : res1.receipt.bindingIds[0],
+                family           : op1.family,
+                model            : op1.model,
+                operatorPrincipal: principal,
+                revision         : 2,
+                since            : op1.effectiveAt
+            }]
+        });
+
+        gates[1]({state: 'available', snapshot: rev1Snap});
+        const res2 = await req2;
+
+        expect(res2).toMatchObject({
+            code       : 'intent-conflict',
+            digest     : null,
+            kind       : 'confirm',
+            operationId: null,
+            receipt    : null,
+            seatId     : 'seat-a',
+            status     : 'conflict'
+        });
+        expect(issueCalls).toBe(1);
+        expect(JSON.parse(fs.readFileSync(journalFile, 'utf8')).entries).toHaveLength(2);
     });
 });
