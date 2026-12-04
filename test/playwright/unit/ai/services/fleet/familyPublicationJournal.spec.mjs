@@ -5,15 +5,14 @@ import os             from 'node:os';
 import path           from 'node:path';
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import {setup}                                                      from '../../../../setup.mjs';
-import {openFamilyPublicationJournal}                               from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
-import {stringifyCanonicalJson}                                     from '../../../../../../ai/services/shared/canonicalJson.mjs';
-import {familyAdmissionKey, familyLineageHead, familyMembershipKey} from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
-import {validateIdentityPublicationOperation}                       from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
+import {setup}                                                         from '../../../../setup.mjs';
+import {openFamilyPublicationJournal}                                  from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {familyAdmissionKey, familyMembershipKey}                       from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {validateIdentityPublicationOperation}                          from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
+import {issuer, lineage, observation, target, writePublicationJournal} from './fixtures/familyPublicationFixture.mjs';
 
 setup();
 
-const target  = {planeId: 'test-plane', dataRoot: '/test/served-root'}, issuer = 'issuer-a';
 const subject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com',
     providerUserId: 'stable-42', providerUsername: 'original-login'};
 const binding   = {subject, seatId: 'seat-a', incarnation: 'inc-a'};
@@ -38,49 +37,30 @@ function logical(kind, patch = {}) {
     }
 }
 
-/** @summary Derives an independently known lineage for the test plane. */
-function lineage(attemptId = 'attempt-a') {
-    const value = {issuer, reservation: {attemptId, kid: 'key-a', originRunId: '11111111-1111-4111-8111-111111111111'},
-        fingerprint: 'sha256:' + 'a'.repeat(64)};
-    return {...value, head: familyLineageHead({planeId: target.planeId, ...value})};
-}
-
 /** @summary Builds a detached qualified observation for the selected operation, with its original receipt. */
 function observed(operation, revision) {
     const {operationId, kind} = operation, baseline = kind === 'baseline';
     const declaration         = kind === 'confirm' || kind === 'correct';
     const bindings            = baseline ? operation.bindings : [operation.binding];
-    return {state: 'available', publicationObservation: {version: 1, target: {...target}, revision, baseline: 'present',
-        lineage: lineage(), founding: {revision: 1, digest: 'sha256:' + 'b'.repeat(64)}, receipt: {
+    return observation(revision, {
             state : 'found', operationId, digest: validateIdentityPublicationOperation(operation).digest,
             result: {operationId, kind, revision, admittedAt: timestamp + revision,
                 membershipRevision: baseline ? null : operation.expectedMembershipRevision + Number(!declaration),
                 admissionRevision : baseline ? null : operation.expectedAdmissionRevision + Number(declaration),
                 bindingIds        : bindings.map(binding => familyMembershipKey({planeId: target.planeId, ...binding})),
                 admissionId       : declaration ? familyAdmissionKey({planeId: target.planeId, issuer, operationId, kind}) : null}
-        }}};
+    });
 }
 
 /** @summary Uses the real qualified-baseline path to retain fixture bindings. */
 async function prepareFixtureBaseline(journal = reopen()) {
-    source = () => ({state: 'available', publicationObservation: absentObservation()});
+    source = () => observation();
     return journal.prepareBaseline({expectedLineage: lineage(), capture: retain => retain([binding])});
-}
-
-/** @summary The independently bound absence proof used by disposable fixtures. */
-function absentObservation() {
-    return {...observed(logical('baseline'), 1).publicationObservation,
-        revision: 0, baseline: 'absent', receipt: {state: 'not-requested'}};
 }
 
 /** @summary Opens a fresh owner over the same file, without retaining local journal state. */
 function reopen() {
     return openFamilyPublicationJournal({directory, target, issuer, readPublicationObservation: request => source(request)});
-}
-
-/** @summary Provisions an isolated file with the exact canonical custody schema. */
-function writeState(value) {
-    fs.writeFileSync(file, stringifyCanonicalJson(value) + '\n', {mode: 0o600});
 }
 
 /** @summary Settles the fixture baseline so unrelated tests exercise their own boundary. */
@@ -93,9 +73,8 @@ async function establishBaseline(journal) {
 
 test.beforeEach(() => {
     directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'family-publication-journal-')));
-    file = path.join(directory, 'publication-intents.json');
+    file = writePublicationJournal(directory);
     source = () => {throw new Error('fixture observation not set');};
-    writeState({version: 1, target, issuer, entries: []});
 });
 
 test.afterEach(() => fs.rmSync(directory, {force: true, recursive: true}));
@@ -148,7 +127,7 @@ test('recovers the exact dispatch after the preparing process exits without an a
     const modules = {neo: import.meta.resolve('neo.mjs/src/Neo.mjs'), core: import.meta.resolve('neo.mjs/src/core/_export.mjs'),
         journal: new URL('../../../../../../ai/services/fleet/familyPublicationJournal.mjs', import.meta.url).href};
     execFileSync(process.execPath, ['--input-type=module', '-e', script,
-        JSON.stringify({modules, options: {directory, target, issuer}, publicationObservation: absentObservation(), bindings: [binding]})]);
+        JSON.stringify({modules, options: {directory, target, issuer}, publicationObservation: observation().publicationObservation, bindings: [binding]})]);
 
     const pending     = reopen().readBaseline();
     const {operation} = pending, {operationId} = operation;
@@ -237,17 +216,18 @@ test('two observers may recover an acknowledgement once without conflicting over
 
 test('missing, corrupt and exposed custody never seeds a new baseline', async () => {
     fs.unlinkSync(file);
+    expect(() => reopen().prepare({operation: logical('baseline')})).toThrow('baseline-requires-qualified-capture');
     await expect(prepareFixtureBaseline()).rejects.toThrow('journal-missing');
     expect(fs.existsSync(file)).toBe(false);
 
-    writeState({version: 2, target, issuer, entries: []});
+    writePublicationJournal(directory, {version: 2, target, issuer, entries: []});
     await expect(prepareFixtureBaseline()).rejects.toThrow('journal-invalid');
 
-    writeState({version: 1, target, issuer, entries: []});
+    writePublicationJournal(directory);
     const journal = reopen(), {operation} = await prepareFixtureBaseline(journal);
     const state   = JSON.parse(fs.readFileSync(file, 'utf8'));
     state.entries[0].digest = '0'.repeat(64);
-    writeState(state);
+    writePublicationJournal(directory, state);
     expect(() => reopen().recordDispatch(operation.operationId)).toThrow('journal-invalid');
 
     fs.chmodSync(file, 0o644);
