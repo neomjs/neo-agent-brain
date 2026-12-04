@@ -4,13 +4,11 @@ import os             from 'node:os';
 import path           from 'node:path';
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import {setup}                                                                   from '../../../../setup.mjs';
-import FleetRegistryService                                                      from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
-import {openFamilyPublicationJournal}                                            from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
-import {stringifyCanonicalJson}                                                  from '../../../../../../ai/services/shared/canonicalJson.mjs';
-import {familyLineageHead, familyMembershipKey}                                  from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
-import {IDENTITY_PUBLICATION_MAX_OPERATION_BYTES}                                from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
-import {IDENTITY_PUBLICATION_MAX_COMPACT_BYTES, identityPublicationCompactBound} from '../../../../../../ai/services/shared/identityPublicationSignature.mjs';
+import {setup}                                  from '../../../../setup.mjs';
+import FleetRegistryService                     from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import {openFamilyPublicationJournal}           from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {stringifyCanonicalJson}                 from '../../../../../../ai/services/shared/canonicalJson.mjs';
+import {familyLineageHead, familyMembershipKey} from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 setup();
 
@@ -197,8 +195,6 @@ for (const seatCount of [128, 129]) {
         const result = await prepare();
         if (seatCount === 128) {
             expect(result.operation.bindings).toHaveLength(128);
-            expect(identityPublicationCompactBound(Buffer.byteLength(result.canonicalOperation, 'utf8')))
-                .toBeLessThanOrEqual(IDENTITY_PUBLICATION_MAX_COMPACT_BYTES);
         } else {
             expect(result).toEqual({state: 'refused', code: 'baseline-capacity-exceeded',
                 details: {seatId: 'seat-128', seatCount, limit: 128, remedy: 'correct-or-retire'}});
@@ -206,7 +202,5 @@ for (const seatCount of [128, 129]) {
             expect(journal().readBaseline()).toBeNull();
         }
         expect(fs.readFileSync(path.join(root, 'registry.json'), 'utf8')).toBe(before);
-        expect(identityPublicationCompactBound(IDENTITY_PUBLICATION_MAX_OPERATION_BYTES)).toBe(588887);
-        expect(identityPublicationCompactBound(IDENTITY_PUBLICATION_MAX_OPERATION_BYTES + 1)).toBeGreaterThan(588887);
     });
 }

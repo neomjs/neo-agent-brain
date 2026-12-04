@@ -8,7 +8,6 @@ import {validateIdentityPublicationObservation}               from '../shared/id
 import {familyIntentKey, familyMembershipKey, familyQueueKey} from '../shared/identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier, validateIdentityPublicationOperation}
     from '../shared/identityPublicationOperation.mjs';
-import {IDENTITY_PUBLICATION_MAX_COMPACT_BYTES, identityPublicationCompactBound} from '../shared/identityPublicationSignature.mjs';
 import {normalizeExpectedPlaneTarget}                                            from './mcpWireParsing.mjs';
 
 /**
@@ -232,10 +231,6 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
             return {state: 'refused', code: checked.code, details: {seatId: bindings[entryIndex]?.seatId ?? null,
                 seatCount: bindings.length, limit: IDENTITY_PUBLICATION_LIMITS.baselineBindings, remedy: 'correct-or-retire'}};
         }
-        const wireBytes = identityPublicationCompactBound(Buffer.byteLength(checked.canonicalOperation, 'utf8'));
-        if (wireBytes > IDENTITY_PUBLICATION_MAX_COMPACT_BYTES) return {state: 'refused', code: 'baseline-wire-capacity-exceeded',
-            details: {seatId: bindings.at(-1)?.seatId ?? null, seatCount: bindings.length,
-                limit: IDENTITY_PUBLICATION_MAX_COMPACT_BYTES, wireBytes, remedy: 'correct-or-retire'}};
         return retain(checked, null, records, save);
     }
 
