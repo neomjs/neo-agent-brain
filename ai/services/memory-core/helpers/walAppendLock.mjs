@@ -1,4 +1,5 @@
-import fs   from 'fs/promises';
+import fs           from 'fs/promises';
+import {isPidAlive} from '../../../daemons/shared/fileLease.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/walAppendLock
@@ -38,22 +39,6 @@ const DEFAULT_ACQUIRE_TIMEOUT_MS = 5000;
 
 /** Spin interval while a live holder finishes its millisecond append. */
 const DEFAULT_RETRY_INTERVAL_MS = 15;
-
-/**
- * @summary Default process-liveness probe. `process.kill(pid, 0)` sends no signal but performs the
- * existence/permission check: `ESRCH` → dead (reclaimable); `EPERM` → alive but unsignalable (a real
- * holder we must NOT displace).
- * @param {Number} pid
- * @returns {Boolean}
- */
-function defaultIsAlive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return err.code === 'EPERM';
-    }
-}
 
 /**
  * Reads the lock file's RAW bytes, or `null` when absent (raced away). The raw string is used both to
@@ -151,7 +136,7 @@ export async function withAppendLock(filePath, fn, {
     acquireTimeoutMs = DEFAULT_ACQUIRE_TIMEOUT_MS,
     retryIntervalMs  = DEFAULT_RETRY_INTERVAL_MS,
     fs: fsImpl       = fs,
-    isAlive          = defaultIsAlive,
+    isAlive          = isPidAlive,
     sleep            = defaultSleep,
     log              = () => {}
 } = {}) {
