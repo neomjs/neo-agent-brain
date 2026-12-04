@@ -89,10 +89,13 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
         ])).toHaveLength(1);
     });
 
-    test('verifies mechanical-only patches strictly for EOL, trailing horizontal whitespace, and EOF newline', () => {
-        expect(isMechanicalOnlyPatch('@@ -1,2 +1,2 @@\n-const a = 1;\r\n+const a = 1;\n-const b = 2;   \n+const b = 2;')).toBe(true);
+    test('verifies mechanical-only patches strictly for EOL and EOF newline while rejecting trailing whitespace', () => {
+        expect(isMechanicalOnlyPatch('@@ -1,2 +1,2 @@\n-const a = 1;\r\n+const a = 1;\n-const b = 2;\r\n+const b = 2;')).toBe(true);
         expect(isMechanicalOnlyPatch('@@ -1,1 +1,1 @@\n-const a = 1;\n\\ No newline at end of file\n+const a = 1;')).toBe(true);
 
+        // Trailing whitespace can be semantically significant (Markdown hard breaks, string literals, snapshots)
+        expect(isMechanicalOnlyPatch('@@ -1,1 +1,1 @@\n-line with hard break  \n+line with hard break')).toBe(false);
+        expect(isMechanicalOnlyPatch('@@ -1,1 +1,1 @@\n-const s = "abc   ";\n+const s = "abc";')).toBe(false);
         expect(isMechanicalOnlyPatch('@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;')).toBe(false);
         expect(isMechanicalOnlyPatch('@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 2;')).toBe(false);
         expect(isMechanicalOnlyPatch('Binary files a/x.png and b/x.png differ')).toBe(false);
@@ -100,12 +103,44 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
     });
 
     test('classifies base-only merges, mechanical maintenance, semantic conflict merges, and spoofed titles/markers accurately', () => {
-        // Base-only merge (matching P2 blobs) -> base-only-merge
+        // Contribution-preserving base-only merge (disjoint from branch changes + matches base delta + matching P2 blobs) -> base-only-merge
         expect(classifyRepairCommit({
             oid         : OID_2,
             parents     : {totalCount: 2, oids: [OID_1, BASE]},
-            diffEvidence: {complete: true, merge: {baseParentVerified: true, filesComplete: true, everyChangedFileMatchesBaseParent: true}}
+            diffEvidence: {complete: true, merge: {
+                baseParentVerified               : true,
+                disjointFromBranchChanges        : true,
+                everyChangedFileMatchesBaseParent: true,
+                filesComplete                    : true,
+                matchesBaseDeltaExactly          : true
+            }}
         })).toEqual({classification: 'base-only-merge', code: null});
+
+        // Semantic conflict resolution choosing base parent verbatim (-X theirs: overlaps contributor branch changes) -> content
+        expect(classifyRepairCommit({
+            oid         : OID_2,
+            parents     : {totalCount: 2, oids: [OID_1, BASE]},
+            diffEvidence: {complete: true, merge: {
+                baseParentVerified               : true,
+                disjointFromBranchChanges        : false,
+                everyChangedFileMatchesBaseParent: true,
+                filesComplete                    : true,
+                matchesBaseDeltaExactly          : true
+            }}
+        })).toEqual({classification: 'content', code: null});
+
+        // Semantic conflict resolution choosing branch parent verbatim (-s ours: drops base delta) -> content
+        expect(classifyRepairCommit({
+            oid         : OID_2,
+            parents     : {totalCount: 2, oids: [OID_1, BASE]},
+            diffEvidence: {complete: true, merge: {
+                baseParentVerified               : true,
+                disjointFromBranchChanges        : true,
+                everyChangedFileMatchesBaseParent: true,
+                filesComplete                    : true,
+                matchesBaseDeltaExactly          : false
+            }}
+        })).toEqual({classification: 'content', code: null});
 
         // Base-only merge (clean 3-way tree match) -> base-only-merge
         expect(classifyRepairCommit({
@@ -125,13 +160,21 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
         expect(classifyRepairCommit({
             oid         : OID_2,
             parents     : {totalCount: 2, oids: [OID_1, OID_3]},
-            diffEvidence: {complete: true, merge: {baseParentVerified: false, filesComplete: true, everyChangedFileMatchesBaseParent: true}}
+            diffEvidence: {complete: true, merge: {
+                baseParentVerified               : false,
+                disjointFromBranchChanges        : true,
+                everyChangedFileMatchesBaseParent: true,
+                filesComplete                    : true,
+                matchesBaseDeltaExactly          : true
+            }}
         })).toEqual({classification: 'content', code: null});
 
         // 1-parent commit titled "Merge branch 'dev'" -> content
         expect(classifyRepairCommit({
             oid         : OID_2,
             message     : "Merge branch 'dev'",
+            author      : ADA,
+            committer   : ADA,
             parents     : {totalCount: 1, oids: [OID_1]},
             diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}
         })).toEqual({classification: 'content', code: null});
@@ -141,24 +184,67 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
             author           : ADA,
             body             : `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: OID_2, previousHead: OID_1, operation: 'mechanical'})} -->`
         });
+        const wrongPrevReceipt = parseAssistancePushRecord({
+            authorAssociation: 'MEMBER',
+            author           : ADA,
+            body             : `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: OID_2, previousHead: BASE, operation: 'mechanical'})} -->`
+        });
+        const wrongActorReceipt = parseAssistancePushRecord({
+            authorAssociation: 'MEMBER',
+            author           : EMMY,
+            body             : `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: OID_2, previousHead: OID_1, operation: 'mechanical'})} -->`
+        });
 
-        // Mechanical patch + verified mechanical receipt -> mechanical
+        // Pure CRLF->LF patch + operation-bound mechanical receipt (matching head, previousHead, actor) -> mechanical
         expect(classifyRepairCommit({
             oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
             parents     : {totalCount: 1, oids: [OID_1]},
-            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;  \n+const x = 1;'}]}
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;\r\n+const x = 1;'}]}
         }, {assistanceReceipts: [mechReceipt]})).toEqual({classification: 'mechanical', code: null});
+
+        // Trailing-whitespace change even WITH valid mechanical receipt -> content
+        expect(classifyRepairCommit({
+            oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
+            parents     : {totalCount: 1, oids: [OID_1]},
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-hard break  \n+hard break'}]}
+        }, {assistanceReceipts: [mechReceipt]})).toEqual({classification: 'content', code: null});
+
+        // Receipt for wrong previousHead -> content
+        expect(classifyRepairCommit({
+            oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
+            parents     : {totalCount: 1, oids: [OID_1]},
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;\r\n+const x = 1;'}]}
+        }, {assistanceReceipts: [wrongPrevReceipt]})).toEqual({classification: 'content', code: null});
+
+        // Receipt from different actor than pushing committer -> content
+        expect(classifyRepairCommit({
+            oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
+            parents     : {totalCount: 1, oids: [OID_1]},
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;\r\n+const x = 1;'}]}
+        }, {assistanceReceipts: [wrongActorReceipt]})).toEqual({classification: 'content', code: null});
 
         // Mechanical patch WITHOUT verified receipt -> content
         expect(classifyRepairCommit({
             oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
             parents     : {totalCount: 1, oids: [OID_1]},
-            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;  \n+const x = 1;'}]}
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;\r\n+const x = 1;'}]}
         })).toEqual({classification: 'content', code: null});
 
         // Mechanical receipt over semantic code edit -> content
         expect(classifyRepairCommit({
             oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
             parents     : {totalCount: 1, oids: [OID_1]},
             diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-const x = 1;\n+const x = 2;'}]}
         }, {assistanceReceipts: [mechReceipt]})).toEqual({classification: 'content', code: null});
@@ -171,16 +257,18 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
         });
         expect(classifyRepairCommit({
             oid         : OID_2,
+            author      : ADA,
+            committer   : ADA,
             parents     : {totalCount: 1, oids: [OID_1]},
             diffEvidence: {complete: true, filesComplete: true, files: []}
         }, {assistanceReceipts: [contentReceipt]})).toEqual({classification: 'content', code: null});
 
         // Missing diff evidence -> unavailable
-        expect(classifyRepairCommit({oid: OID_2, parents: {totalCount: 1, oids: [OID_1]}}))
+        expect(classifyRepairCommit({oid: OID_2, author: ADA, committer: ADA, parents: {totalCount: 1, oids: [OID_1]}}))
             .toEqual({classification: 'unavailable', code: 'repair-diff-unavailable'});
     });
 
-    test('evaluateOutsideRepairCommits handles opener/web-flow, mixed benign+content commits, and fails closed on incomplete evidence', () => {
+    test('evaluateOutsideRepairCommits handles opener/web-flow, mixed benign+content commits, and fails closed on incomplete evidence or unlinked committer', () => {
         // Opener commit committed via GitHub web-flow -> clean complete empty repair
         expect(evaluateOutsideRepairCommits({
             opener              : OPENER,
@@ -207,9 +295,9 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
             commitsTotalCount: 3,
             commitsComplete  : true,
             commits          : [
-                {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
-                {oid: OID_2, author: EMMY,   parents: {totalCount: 2, oids: [OID_1, BASE]}, diffEvidence: {complete: true, merge: {baseParentVerified: true, cleanThreeWayTreeMatch: true}}},
-                {oid: OID_3, author: ADA,    parents: {totalCount: 1, oids: [OID_2]}, diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}}
+                {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+                {oid: OID_2, author: EMMY,   committer: EMMY,   parents: {totalCount: 2, oids: [OID_1, BASE]}, diffEvidence: {complete: true, merge: {baseParentVerified: true, cleanThreeWayTreeMatch: true}}},
+                {oid: OID_3, author: ADA,    committer: ADA,    parents: {totalCount: 1, oids: [OID_2]}, diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}}
             ],
             resolveActorIdentity: resolveActor
         });
@@ -224,11 +312,11 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
             state                  : 'complete'
         });
 
-        // Fail-closed matrix
+        // Fail-closed matrix (including unlinked GitHub committer on an opener-authored commit)
         const baseArgs = {
             opener              : OPENER,
             headRefOid          : OID_1,
-            commits             : [{oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}}],
+            commits             : [{oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}}],
             commitsComplete     : true,
             commitsTotalCount   : 1,
             resolveActorIdentity: resolveActor
@@ -237,15 +325,27 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
         expect(evaluateOutsideRepairCommits({...baseArgs, commitsComplete: false})).toMatchObject({state: 'unavailable', code: 'repair-commit-history-unavailable'});
         expect(evaluateOutsideRepairCommits({...baseArgs, commitsTotalCount: 2})).toMatchObject({state: 'unavailable', code: 'repair-commit-history-truncated'});
         expect(evaluateOutsideRepairCommits({...baseArgs, headRefOid: OID_2})).toMatchObject({state: 'unavailable', code: 'repair-commit-head-mismatch'});
-        expect(evaluateOutsideRepairCommits({...baseArgs, commits: [{oid: OID_1, author: {__typename: 'User', login: 'ghost'}, parents: {totalCount: 1, oids: [BASE]}}]}))
+        expect(evaluateOutsideRepairCommits({...baseArgs, commits: [{oid: OID_1, author: {__typename: 'User', login: 'ghost'}, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}}]}))
             .toMatchObject({state: 'unavailable', code: 'repair-commit-identity-unavailable'});
+        // Opener-authored commit with missing or unlinked GitHub committer must fail closed (not treated as opener-only)
+        expect(evaluateOutsideRepairCommits({...baseArgs, commits: [{oid: OID_1, author: OPENER, committer: null, parents: {totalCount: 1, oids: [BASE]}}]}))
+            .toMatchObject({state: 'unavailable', code: 'repair-commit-identity-unavailable'});
+        const unlinkedGraphql = extractPullRequestCommits({
+            totalCount: 1,
+            pageInfo  : {hasNextPage: false},
+            nodes     : [{commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: null}}}]
+        });
+        expect(unlinkedGraphql.commits[0].committer).toEqual({__typename: null, databaseId: null, login: null});
+        expect(evaluateOutsideRepairCommits({...baseArgs, commits: unlinkedGraphql.commits}))
+            .toMatchObject({state: 'unavailable', code: 'repair-commit-identity-unavailable'});
+
         expect(evaluateOutsideRepairCommits({
             ...baseArgs,
             headRefOid       : OID_2,
             commitsTotalCount: 2,
             commits          : [
-                {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
-                {oid: OID_2, author: {__typename: 'User', databaseId: 999, login: 'unknown-member'}, parents: {totalCount: 1, oids: [OID_1]},
+                {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+                {oid: OID_2, author: {__typename: 'User', databaseId: 999, login: 'unknown-member'}, committer: {__typename: 'User', databaseId: 999, login: 'unknown-member'}, parents: {totalCount: 1, oids: [OID_1]},
                     diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}}
             ]
         })).toMatchObject({state: 'unavailable', code: 'repair-author-family-unclassified'});
@@ -301,13 +401,14 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
         expect(restCalls).toEqual([]);
         expect(untouched).toHaveLength(1);
 
-        // Merge commit verified via REST compare + p2 tree
+        // Disjoint contribution-preserving base-only merge verified via REST merge-base + branch/base compare + p2 tree
+        const MERGE_BASE = '0'.repeat(40);
         const mergeExtracted = extractPullRequestCommits({
             totalCount: 2,
             pageInfo  : {hasNextPage: false},
             nodes     : [
-                {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}},
-                {commit: {oid: OID_2, message: "Merge branch 'dev'", parents: {totalCount: 2, nodes: [{oid: OID_1}, {oid: BASE}]}, author: {user: ADA}}}
+                {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: MERGE_BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}},
+                {commit: {oid: OID_2, message: "Merge branch 'dev'", parents: {totalCount: 2, nodes: [{oid: OID_1}, {oid: BASE}]}, author: {user: ADA}, committer: {user: ADA}}}
             ]
         });
         const enrichedMerge = await enrichOutsideCommitsWithDiffEvidence({
@@ -319,13 +420,35 @@ test.describe('ai/services/graph/outsideCommitRepair (#1765)', () => {
             rest      : async path => {
                 restCalls.push(path);
                 if (path === `/repos/neomjs/neo/compare/${BASE}...${BASE}`) return {status: 'identical'};
-                if (path === `/repos/neomjs/neo/compare/${OID_1}...${OID_2}`) return {files: [{filename: 'a.mjs', status: 'modified', sha: 'sha-a'}]};
-                if (path === `/repos/neomjs/neo/git/trees/${BASE}?recursive=1`) return {truncated: false, tree: [{type: 'blob', path: 'a.mjs', sha: 'sha-a'}]};
+                if (path === `/repos/neomjs/neo/compare/${OID_1}...${OID_2}`) return {files: [{filename: 'base-only.mjs', status: 'modified', sha: 'sha-base'}]};
+                if (path === `/repos/neomjs/neo/compare/${OID_1}...${BASE}`) return {merge_base_commit: {sha: MERGE_BASE}};
+                if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${OID_1}`) return {files: [{filename: 'contrib.mjs', status: 'modified'}]};
+                if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${BASE}`) return {files: [{filename: 'base-only.mjs', status: 'modified'}]};
+                if (path === `/repos/neomjs/neo/git/trees/${BASE}?recursive=1`) return {truncated: false, tree: [{type: 'blob', path: 'base-only.mjs', sha: 'sha-base'}]};
                 throw new Error('unexpected path ' + path);
             }
         });
-        expect(restCalls).toHaveLength(3);
+        expect(restCalls).toHaveLength(6);
         expect(classifyRepairCommit(enrichedMerge[1])).toEqual({classification: 'base-only-merge', code: null});
+
+        // Semantic conflict choice taking base parent verbatim (-X theirs on overlapping shared.mjs) -> content!
+        const conflictTheirs = await enrichOutsideCommitsWithDiffEvidence({
+            owner     : 'neomjs',
+            repo      : 'neo',
+            baseRefOid: BASE,
+            commits   : mergeExtracted.commits,
+            opener    : OPENER,
+            rest      : async path => {
+                if (path === `/repos/neomjs/neo/compare/${BASE}...${BASE}`) return {status: 'identical'};
+                if (path === `/repos/neomjs/neo/compare/${OID_1}...${OID_2}`) return {files: [{filename: 'shared.mjs', status: 'modified', sha: 'sha-base-shared'}]};
+                if (path === `/repos/neomjs/neo/compare/${OID_1}...${BASE}`) return {merge_base_commit: {sha: MERGE_BASE}};
+                if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${OID_1}`) return {files: [{filename: 'shared.mjs', status: 'modified'}]};
+                if (path === `/repos/neomjs/neo/compare/${MERGE_BASE}...${BASE}`) return {files: [{filename: 'shared.mjs', status: 'modified'}]};
+                if (path === `/repos/neomjs/neo/git/trees/${BASE}?recursive=1`) return {truncated: false, tree: [{type: 'blob', path: 'shared.mjs', sha: 'sha-base-shared'}]};
+                throw new Error('unexpected path ' + path);
+            }
+        });
+        expect(classifyRepairCommit(conflictTheirs[1])).toEqual({classification: 'content', code: null});
     });
 
     test('outsideCommitRepair.mjs and openWorkHolder.mjs import zero Node-only modules for Fleet browser safety', () => {

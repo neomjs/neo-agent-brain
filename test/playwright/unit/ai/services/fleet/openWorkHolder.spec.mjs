@@ -324,7 +324,13 @@ test.describe('openWorkHolder — an outside PR that names a model needs an appr
         expect(holderOf(plain({outsideRepair: repair([NEW_SEAT]), ...approved(NEW_SEAT)}), {seatFamilies: {...families, [NEW_SEAT]: 'unknown'}})).toEqual(review);
         // Same-family peer of repairing seat MUST route to rotation/review
         expect(holderOf(plain({outsideRepair: repair([CLAUDE]), ...approved('@neo-opus-ada')}), {seatFamilies: {...families, '@neo-opus-ada': 'claude'}})).toEqual(review);
-        // Different-family peer approves -> operator/merge
+        // Prior-head cross-family approval (onHead: false) MUST NOT certify merge; routes Round-2 re-review to the prior reviewer
+        expect(holderOf(plain({
+            outsideRepair: repair([CLAUDE]),
+            reviews      : [{reviewer: GPT, state: 'APPROVED', onHead: false}],
+            opinions     : [{reviewer: GPT, state: 'APPROVED', onHead: false}]
+        }), {seatFamilies: families})).toEqual({role: 'reviewer', kind: 'review', ids: [GPT]});
+        // Different-family peer approves on current head -> operator/merge
         expect(holderOf(plain({outsideRepair: repair([CLAUDE]), ...approved(GPT)}), {seatFamilies: families})).toEqual(merge);
         // Unavailable or stale-head repair evidence fails closed -> unknown
         expect(holderOf(plain({outsideRepair: {state: 'unavailable', head: CI_HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: 'repair-diff-unavailable'}, ...approved(GPT)}), {seatFamilies: families}))

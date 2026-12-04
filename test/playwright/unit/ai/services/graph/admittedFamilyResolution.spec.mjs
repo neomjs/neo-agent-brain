@@ -9,7 +9,12 @@ import {familyMembershipKey}       from '../../../../../../ai/services/shared/id
 const API     = 'https://api.github.com', TARGET = {planeId: 'resolver-fixture', dataRoot: '/fixture/resolver'};
 const subject = (id, base = API, provider = 'github') => ({authProvider: provider, providerBaseUrl: base, providerUserId: String(id)});
 const actor   = (id, login = 'actor-' + id) => ({__typename: 'User', databaseId: id, login});
-const review  = (id, at, state = 'APPROVED') => ({author: actor(id), submittedAt: new Date(at).toISOString(), state});
+const review  = (id, at, state = 'APPROVED', commitOid = null) => ({
+    author     : actor(id),
+    submittedAt: new Date(at).toISOString(),
+    state,
+    ...(commitOid ? {commit: {oid: commitOid}} : {})
+});
 const pr      = (overrides = {}) => ({author: actor(1), createdAt: new Date(10).toISOString(), authorAssociation: 'MEMBER',
     reviews: [review(2, 35)], ...overrides});
 
@@ -143,7 +148,7 @@ test('outside disclosure unions all named families and preserves asymmetric trun
     const resolver = resolve(observation([{id: 1, families: [[10, 'gpt']]}, {id: 2, families: [[10, 'claude']]},
         {id: 3, families: [[10, 'gemini']]}]));
     const input = pr({author: actor(99), authorAssociation: 'CONTRIBUTOR', headRefOid: HEAD,
-        commits: [{oid: HEAD, author: actor(99), parents: {totalCount: 1, oids: ['0'.repeat(40)]}}],
+        commits: [{oid: HEAD, author: actor(99), committer: actor(99), parents: {totalCount: 1, oids: ['0'.repeat(40)]}}],
         commitsComplete: true, body: 'AI assistance: Claude and GPT', reviews: [review(2, 35)]});
     expect(resolver.resolveVerdict(input)).toMatchObject({outside: true, authorFamilies: ['claude', 'gpt'], crossFamily: false});
     expect(resolver.resolveVerdict({...input, reviews: [review(3, 35)]}).crossFamily).toBe(true);
@@ -262,44 +267,55 @@ test('outside maintainer repair authors join authorFamilies, exclude repairing s
             ...extra
         });
 
-    // AC-1: Undisclosed outside PR + Claude (id 2) content repair -> id 2 excluded, authorFamilies = ['claude'], peer Claude (id 3) blocked, GPT (id 1) passes
+    // AC-1: Undisclosed outside PR + Claude (id 2) content repair -> id 2 excluded, authorFamilies = ['claude'], peer Claude (id 3) blocked, GPT (id 1) passes on current head
     const repaired = basePr([
-        {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
-        {oid: OID_2, author: actor(2, 'renamed-claude'), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: contentDiff}
+        {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+        {oid: OID_2, author: actor(2, 'renamed-claude'), committer: actor(2, 'renamed-claude'), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: contentDiff}
     ]);
-    expect(resolver.resolveVerdict({...repaired, reviews: [review(2, 35)]})).toMatchObject({
-        qualified        : true,
-        outside          : true,
-        authorFamilies   : ['claude'],
-        repairAuthorIds  : ['2'],
+    expect(resolver.resolveVerdict({...repaired, reviews: [review(2, 35, 'APPROVED', OID_2)]})).toMatchObject({
+        qualified         : true,
+        outside           : true,
+        authorFamilies    : ['claude'],
+        repairAuthorIds   : ['2'],
         repairAuthorLogins: ['renamed-claude'],
-        excludedApprovers: ['actor-2'],
+        excludedApprovers : ['actor-2'],
+        crossFamily       : false
+    });
+    expect(resolver.resolveVerdict({...repaired, reviews: [review(3, 35, 'APPROVED', OID_2)]}).crossFamily).toBe(false);
+    // Prior-head cross-family approval on a repaired outside PR is stale and cannot qualify; on-head approval qualifies
+    expect(resolver.resolveVerdict({...repaired, reviews: [review(1, 35, 'APPROVED', OID_1)]})).toMatchObject({
+        qualified        : true,
+        approvingFamilies: [],
+        staleApprovers   : ['actor-1'],
         crossFamily      : false
     });
-    expect(resolver.resolveVerdict({...repaired, reviews: [review(3, 35)]}).crossFamily).toBe(false);
-    expect(resolver.resolveVerdict({...repaired, reviews: [review(1, 35)]})).toMatchObject({qualified: true, crossFamily: true});
+    expect(resolver.resolveVerdict({...repaired, reviews: [review(1, 35, 'APPROVED', OID_2)]})).toMatchObject({
+        qualified     : true,
+        staleApprovers: [],
+        crossFamily   : true
+    });
 
-    // AC-2: Disclosed GPT + Claude content repair -> union ['claude', 'gpt'] requires Gemini (id 4)
+    // AC-2: Disclosed GPT + Claude content repair -> union ['claude', 'gpt'] requires Gemini (id 4) on current head
     const unioned = basePr([
-        {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
-        {oid: OID_2, author: actor(2), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: contentDiff}
+        {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+        {oid: OID_2, author: actor(2), committer: actor(2), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: contentDiff}
     ], OID_2, {body: 'AI assistance: GPT'});
-    expect(resolver.resolveVerdict({...unioned, reviews: [review(1, 35)]})).toMatchObject({authorFamilies: ['claude', 'gpt'], crossFamily: false});
-    expect(resolver.resolveVerdict({...unioned, reviews: [review(4, 35)]}).crossFamily).toBe(true);
+    expect(resolver.resolveVerdict({...unioned, reviews: [review(1, 35, 'APPROVED', OID_2)]})).toMatchObject({authorFamilies: ['claude', 'gpt'], crossFamily: false});
+    expect(resolver.resolveVerdict({...unioned, reviews: [review(4, 35, 'APPROVED', OID_2)]}).crossFamily).toBe(true);
 
-    // AC-3: Base-only merge + verified mechanical-only repair add NO family; semantic merge DOES count
+    // AC-3: Base-only merge + verified mechanical-only (CRLF) repair add NO family; semantic merge DOES count
     const mechReceipt = {
         kind: 'push', head: OID_3, previousHead: OID_2, operation: 'mechanical',
         author: actor(1), offerCommentId: null, consentCommentId: null
     };
     const benignOnly = basePr([
-        {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
-        {oid: OID_2, author: actor(2), committedDate: new Date(22).toISOString(), parents: {totalCount: 2, oids: [OID_1, BASE]},
+        {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+        {oid: OID_2, author: actor(2), committer: actor(2), committedDate: new Date(22).toISOString(), parents: {totalCount: 2, oids: [OID_1, BASE]},
             diffEvidence: {complete: true, merge: {baseParentVerified: true, cleanThreeWayTreeMatch: true}}},
-        {oid: OID_3, author: actor(1), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_2]},
-            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-x  \n+x'}]}}
+        {oid: OID_3, author: actor(1), committer: actor(1), committedDate: new Date(25).toISOString(), parents: {totalCount: 1, oids: [OID_2]},
+            diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-x\r\n+x'}]}}
     ], OID_3, {assistanceReceipts: [mechReceipt]});
-    expect(resolver.resolveVerdict({...benignOnly, reviews: [review(2, 35)]})).toMatchObject({
+    expect(resolver.resolveVerdict({...benignOnly, reviews: [review(2, 35, 'APPROVED', OID_3)]})).toMatchObject({
         qualified        : true,
         authorFamilies   : [],
         repairAuthorIds  : [],
@@ -307,13 +323,21 @@ test('outside maintainer repair authors join authorFamilies, exclude repairing s
         crossFamily      : null
     });
 
-    // AC-3/AC-4: Missing commit identity, head mismatch, or truncated commit history fails closed
-    expect(resolver.resolveVerdict({...repaired, headRefOid: OID_3})).toMatchObject({
+    // AC-3/AC-4: Missing/unlinked committer identity, head mismatch, or truncated commit history fails closed
+    const unlinkedCommitter = basePr([
+        {oid: OID_1, author: OPENER, committer: {__typename: null, databaseId: null, login: null}, parents: {totalCount: 1, oids: [BASE]}}
+    ], OID_1);
+    expect(resolver.resolveVerdict({...unlinkedCommitter, reviews: [review(1, 35, 'APPROVED', OID_1)]})).toMatchObject({
+        qualified                : false,
+        repairEvidenceUnavailable: true,
+        code                     : 'repair-commit-identity-unavailable'
+    });
+    expect(resolver.resolveVerdict({...repaired, headRefOid: OID_3, reviews: [review(1, 35, 'APPROVED', OID_3)]})).toMatchObject({
         qualified                : false,
         repairEvidenceUnavailable: true,
         code                     : 'repair-commit-head-mismatch'
     });
-    expect(resolver.resolveVerdict({...repaired, commitsComplete: false})).toMatchObject({
+    expect(resolver.resolveVerdict({...repaired, commitsComplete: false, reviews: [review(1, 35, 'APPROVED', OID_2)]})).toMatchObject({
         qualified                : false,
         repairEvidenceUnavailable: true,
         code                     : 'repair-commit-history-unavailable'

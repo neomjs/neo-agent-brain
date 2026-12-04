@@ -181,6 +181,7 @@ function snapshotQuery(name, includeOutside = false) {
               author {
                 __typename
                 ${includeOutside ? '... on Node { id }' : ''}
+                ${includeOutside ? '... on User { databaseId }' : ''}
                 login
               }
             }

@@ -412,24 +412,27 @@ test.describe('PullRequestService admitted family decision boundary', () => {
         } finally {await client.close(); client.destroy();}
     });
 
-    test('listFamilyReviewSummaries applies content-repair author exclusion and mechanical-only exemption via REST (#1765)', async () => {
+    test('listFamilyReviewSummaries applies content-repair author exclusion, strict mechanical exemption, and on-head approval checks (#1765)', async () => {
         const outsideAuthor = {__typename: 'User', databaseId: 99, login: 'outside'};
+        const gptMaintainer = {__typename: 'User', databaseId: 20, login: 'neo-opus-vega'};
         const OID_1 = '1'.repeat(40), BASE = '0'.repeat(40);
-        const makePr = (repairActor, comments = []) => ({
+        const makePr = (repairActor, comments = [], reviewCommitOid = HEAD) => ({
             ...pullRequest(),
             body             : '',
             baseRefOid       : BASE,
             authorAssociation: 'CONTRIBUTOR',
             author           : outsideAuthor,
+            reviews          : {nodes: [{state: 'APPROVED', author: reviewer,
+                submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: reviewCommitOid}}], pageInfo: {hasPreviousPage: false}},
             comments         : {nodes: comments, pageInfo: {hasPreviousPage: false}},
             commitMessages   : {
                 totalCount: 2,
                 pageInfo  : {hasNextPage: false},
                 nodes     : [
                     {commit: {oid: OID_1, message: 'feat: outside', committedDate: '2026-07-29T02:00:00.000Z', authoredDate: '2026-07-29T02:00:00.000Z',
-                        parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: outsideAuthor}}},
+                        parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: outsideAuthor}, committer: {user: outsideAuthor}}},
                     {commit: {oid: HEAD, message: 'fix: follow-up', committedDate: '2026-07-29T06:30:00.000Z', authoredDate: '2026-07-29T06:30:00.000Z',
-                        parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: repairActor}}}
+                        parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: repairActor}, committer: {user: repairActor}}}
                 ]
             }
         });
@@ -459,7 +462,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                 crossFamily      : false
             });
 
-            // Same reviewer pushed verified mechanical-only trailing-whitespace cleanup with neo-assistance:v1 receipt -> NOT excluded
+            // Same reviewer pushed verified mechanical-only CRLF normalization with bound neo-assistance:v1 receipt -> NOT excluded
             const mechReceipt = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: HEAD, previousHead: OID_1, operation: 'mechanical'})} -->`;
             const mechBatch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, {
                 query : async () => ({viewer, repository: {pullRequests: {nodes: [makePr(reviewer, [{
@@ -468,7 +471,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                 rest  : async (method, path) => {
                     expect(method).toBe('GET');
                     if (path === `/repos/neomjs/neo/commits/${HEAD}`) {
-                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-const a = 1;  \n+const a = 1;'}]};
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-const a = 1;\r\n+const a = 1;'}]};
                     }
                     throw new Error('unexpected REST ' + path);
                 },
@@ -484,6 +487,52 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                 excludedApprovers: [],
                 approvingFamilies: ['gemini'],
                 crossFamily      : null
+            });
+
+            // Trailing whitespace with mechanical receipt stays content (not exempt)
+            const trailingWsBatch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, {
+                query : async () => ({viewer, repository: {pullRequests: {nodes: [makePr(reviewer, [{
+                    authorAssociation: 'MEMBER', author: reviewer, createdAt: '2026-07-29T06:35:00.000Z', body: mechReceipt
+                }])]}}}),
+                rest  : async (method, path) => {
+                    expect(method).toBe('GET');
+                    if (path === `/repos/neomjs/neo/commits/${HEAD}`) {
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-const a = 1;  \n+const a = 1;'}]};
+                    }
+                    throw new Error('unexpected REST ' + path);
+                },
+                source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
+                now   : () => new Date(at(8)),
+                readFamilySource: () => client.readSnapshot()
+            });
+            expect(trailingWsBatch[0].familyVerdict).toMatchObject({
+                qualified        : true,
+                authorFamilies   : ['gemini'],
+                repairAuthorIds  : ['30'],
+                excludedApprovers: ['neo-gpt-emmy'],
+                crossFamily      : false
+            });
+
+            // Cross-family reviewer (gemini) who approved prior head OID_1 on GPT-repaired HEAD is stale; current HEAD qualifies
+            const staleBatch = await service.listFamilyReviewSummaries({repo: 'neomjs/neo'}, {
+                query : async () => ({viewer, repository: {pullRequests: {nodes: [makePr(gptMaintainer, [], OID_1)]}}}),
+                rest  : async (method, path) => {
+                    expect(method).toBe('GET');
+                    if (path === `/repos/neomjs/neo/commits/${HEAD}`) {
+                        return {files: [{filename: 'src/a.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b'}]};
+                    }
+                    throw new Error('unexpected REST ' + path);
+                },
+                source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
+                now   : () => new Date(at(8)),
+                readFamilySource: () => client.readSnapshot()
+            });
+            expect(staleBatch[0].familyVerdict).toMatchObject({
+                qualified        : true,
+                authorFamilies   : ['gpt'],
+                approvingFamilies: [],
+                staleApprovers   : ['neo-gpt-emmy'],
+                crossFamily      : false
             });
         } finally {await client.close(); client.destroy();}
     });

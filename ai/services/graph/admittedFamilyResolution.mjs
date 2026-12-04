@@ -221,6 +221,7 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
             repairAuthorLogins     : [],
             repairAuthorFamilies   : [],
             repairEvidenceUnavailable: false,
+            staleApprovers         : [],
             unclassifiedApprovers  : [], approvalsTruncated: Boolean(pr.approvalsTruncated), crossFamily: null};
         const refuse = code => freeze({...result, code});
         if (metadata.sourceState !== 'available') return freeze(result);
@@ -280,16 +281,30 @@ export function createAdmittedFamilyResolver({source, providerBaseUrl, observedA
             !review || !['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state))) {
             return refuse('approval-history-unavailable');
         }
+        const approvalCommitOid = review => {
+            const oid = review?.commit?.oid ?? review?.oid ?? null;
+            return typeof oid === 'string' && oid.trim() ? oid.trim().toLowerCase() : null;
+        };
         const approvals = pr.reviews.filter(review => review?.state === 'APPROVED')
-            .map(classifyReviewer);
+            .map(review => ({...classifyReviewer(review), commitOid: approvalCommitOid(review)}));
         if (approvals.length === 0) {
             return result.approvalsTruncated ? refuse('approval-history-unavailable') :
                 freeze({...result, qualified: true, code: null, crossFamily: false});
         }
         const excludedIds = new Set(result.repairAuthorIds);
+        const headOid = typeof pr.headRefOid === 'string' && pr.headRefOid.trim() ? pr.headRefOid.trim().toLowerCase() : null;
+        const requireCurrentHead = outside && Boolean(headOid) &&
+            (result.repairAuthorIds.length > 0 || approvals.some(review => Boolean(review.commitOid)));
         const excludedApprovals = approvals.filter(review => review.databaseId && excludedIds.has(review.databaseId));
-        const eligibleApprovals = approvals.filter(review => !(review.databaseId && excludedIds.has(review.databaseId)));
+        const nonRepairApprovals = approvals.filter(review => !(review.databaseId && excludedIds.has(review.databaseId)));
+        const staleApprovals = requireCurrentHead
+            ? nonRepairApprovals.filter(review => review.commitOid !== headOid)
+            : [];
+        const eligibleApprovals = requireCurrentHead
+            ? nonRepairApprovals.filter(review => review.commitOid === headOid)
+            : nonRepairApprovals;
         result.excludedApprovers = [...new Set(excludedApprovals.map(review => review.login).filter(Boolean))].sort();
+        result.staleApprovers    = [...new Set(staleApprovals.map(review => review.login).filter(Boolean))].sort();
         if (eligibleApprovals.length === 0) {
             return result.approvalsTruncated ? refuse('approval-history-unavailable') :
                 freeze({...result, qualified: true, code: null, crossFamily: false});

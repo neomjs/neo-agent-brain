@@ -632,16 +632,26 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
             : outside
                 ? [...new Set([...disclosedFamilies, ...repairAuthorFamilies])].sort()
                 : [],
-        reviews        = Array.isArray(pr?.reviews) ? pr.reviews : [],
-        approvals      = reviews.filter(review => review?.state === 'APPROVED'),
-        excludedIdSet  = new Set(repairAuthorIds),
-        excluded       = [],
-        eligible       = [];
+        approvalCommitOid = review => {
+            const oid = review?.commit?.oid ?? review?.oid ?? null;
+            return typeof oid === 'string' && oid.trim() ? oid.trim().toLowerCase() : null;
+        },
+        headOid           = typeof pr?.headRefOid === 'string' && pr.headRefOid.trim() ? pr.headRefOid.trim().toLowerCase() : null,
+        reviews           = Array.isArray(pr?.reviews) ? pr.reviews : [],
+        approvals         = reviews.filter(review => review?.state === 'APPROVED'),
+        requireCurrentHead = outside && Boolean(headOid) &&
+            (repairAuthorIds.length > 0 || approvals.some(review => Boolean(approvalCommitOid(review)))),
+        excludedIdSet     = new Set(repairAuthorIds),
+        excluded          = [],
+        stale             = [],
+        eligible          = [];
 
     for (const review of approvals) {
         const reviewerId = canonicalLogin(review?.author?.login);
         if (reviewerId && excludedIdSet.has(reviewerId)) {
             excluded.push(review?.author?.login);
+        } else if (requireCurrentHead && approvalCommitOid(review) !== headOid) {
+            stale.push(review?.author?.login);
         } else {
             eligible.push(review);
         }
@@ -661,10 +671,13 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         // the one the swarm chose.
         approvingFamilies     = [...new Set(resolved.filter(item => item.classified).map(item => item.family))],
         unclassifiedApprovers = resolved.filter(item => !item.classified).map(item => item.login).filter(Boolean),
-        excludedApprovers     = [...new Set(excluded.filter(Boolean))].sort();
+        excludedApprovers     = [...new Set(excluded.filter(Boolean))].sort(),
+        staleApprovers        = [...new Set(stale.filter(Boolean))].sort();
 
     let crossFamily;
-    if (authorFamilies.length === 0 && repairAuthorIds.length === 0) {
+    if (eligible.length === 0 && (approvals.length > 0 && requireCurrentHead || repairAuthorIds.length > 0)) {
+        crossFamily = false;
+    } else if (authorFamilies.length === 0 && repairAuthorIds.length === 0) {
         crossFamily = null;
     } else if (eligible.length === 0) {
         crossFamily = false;
@@ -685,6 +698,7 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         repairEvidenceUnavailable,
         repairEvidenceCode,
         excludedApprovers,
+        staleApprovers,
         approvingFamilies,
         unclassifiedApprovers,
         approvalsTruncated       : Boolean(pr?.approvalsTruncated),
@@ -704,8 +718,7 @@ export function resolveCrossFamilyVerdict(pr, agentFamilies = getCoreSwarmAgentF
         // repair diff may add an author family or exclude an approver, so they degrade any non-false
         // result. A known same-family miss (`false`) stands, since more excluded families/seats can
         // never rescue an already-excluded approval.
-        crossFamily: (authorFamilies.length === 0 && repairAuthorIds.length === 0) ||
-            (crossFamily === false && Boolean(pr?.approvalsTruncated)) ||
+        crossFamily: (crossFamily === false && Boolean(pr?.approvalsTruncated)) ||
             (crossFamily !== false && (unreadCommits || repairEvidenceUnavailable))
             ? null
             : crossFamily

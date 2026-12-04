@@ -157,8 +157,8 @@ export function collectAssistancePushRecords(comments = []) {
 }
 
 /**
- * @summary Verifies that a unified diff patch performs ONLY mechanical line-ending (`CRLF`↔`LF`),
- * trailing horizontal whitespace, or final EOF newline normalization — zero semantic token edits,
+ * @summary Verifies that a unified diff patch performs ONLY mechanical line-ending (`CRLF`↔`LF`)
+ * or final EOF newline normalization — zero trailing-whitespace edits, zero semantic token edits,
  * line insertions, or line deletions.
  * @param {String} patch
  * @returns {Boolean}
@@ -169,7 +169,7 @@ export function isMechanicalOnlyPatch(patch) {
 
     const
         lines      = patch.split('\n'),
-        normalize  = line => line.replace(/\r$/, '').replace(/[ \t]+$/, '');
+        normalize  = line => line.replace(/\r$/, '');
 
     let sawHunk = false, sawChange = false, i = 0;
 
@@ -224,9 +224,11 @@ export function isMechanicalOnlyPatch(patch) {
  * @param {Object} commit Normalized commit carrying `{oid, parents, diffEvidence}`.
  * @param {Object} [options]
  * @param {Array<Object>} [options.assistanceReceipts=[]] Verified `neo-assistance:v1` push receipts.
+ * @param {Array<Object>|null} [options.nonOpenerActors=null] Non-opener pushing actors on `commit`.
+ * @param {Function|null} [options.actorsEqual=null] Actor equality predicate matching the caller's identity mode.
  * @returns {Readonly<{classification: 'base-only-merge'|'mechanical'|'content'|'unavailable', code: String|null}>}
  */
-export function classifyRepairCommit(commit, {assistanceReceipts = []} = {}) {
+export function classifyRepairCommit(commit, {assistanceReceipts = [], nonOpenerActors = null, actorsEqual = null} = {}) {
     const oid = typeof commit?.oid === 'string' && COMMIT_OID_RE.test(commit.oid) ? commit.oid.toLowerCase() : null;
     if (!oid) return freeze({classification: 'unavailable', code: 'repair-commit-oid-invalid'});
 
@@ -251,8 +253,10 @@ export function classifyRepairCommit(commit, {assistanceReceipts = []} = {}) {
         parentCount = commit?.parents?.totalCount,
         parentOids  = Array.isArray(commit?.parents?.oids) ? commit.parents.oids : [];
 
-    // 1. Verified base-only merge: exact 2-parent merge where parent[1] is verified on base AND
-    // either exact clean 3-way tree match OR every file changed against parent[0] matches parent[1] verbatim.
+    // 1. Verified contribution-preserving base-only merge: exact 2-parent merge where parent[1] is
+    // verified on base AND either exact clean 3-way tree match OR every file changed against
+    // parent[0] matches parent[1] verbatim with zero overlap against contributor branch changes
+    // since merge-base and exact equality to base's delta (excluding -X theirs / -s ours choices).
     if (parentCount === 2 && parentOids.length === 2) {
         const merge = diffEvidence.merge;
         if (!merge || typeof merge !== 'object') {
@@ -262,19 +266,43 @@ export function classifyRepairCommit(commit, {assistanceReceipts = []} = {}) {
             return freeze({classification: 'unavailable', code: merge.code ?? 'repair-merge-diff-truncated'});
         }
         if (merge.baseParentVerified === true &&
-            (merge.cleanThreeWayTreeMatch === true || merge.everyChangedFileMatchesBaseParent === true)) {
+            (merge.cleanThreeWayTreeMatch === true ||
+                (merge.everyChangedFileMatchesBaseParent === true &&
+                    merge.disjointFromBranchChanges === true &&
+                    merge.matchesBaseDeltaExactly === true))) {
             return freeze({classification: 'base-only-merge', code: null});
         }
-        // Merge commit with semantic conflict resolution, extra edits, or non-base parent remains content.
+        // Merge commit with semantic conflict resolution, parent selection over contributor/base changes,
+        // extra edits, or non-base parent remains content.
         return freeze({classification: 'content', code: null});
     }
 
     // 2. Verified mechanical hygiene / metadata: requires BOTH verified mechanical-only diff AND
-    // verified public mechanical operation evidence (marker alone never overrides semantic changes).
-    const hasVerifiedMechanicalReceipt = diffEvidence.verifiedMechanicalReceipt === true ||
-        matchingReceipts.some(receipt => receipt.operation === 'mechanical');
+    // an operation-bound public mechanical push receipt matching this commit's head, exact parent
+    // previousHead, and pushing actor (marker alone never overrides semantic changes).
+    const
+        sameActorFn = typeof actorsEqual === 'function'
+            ? actorsEqual
+            : (a, b) => Boolean(
+                (a?.databaseId && b?.databaseId && a.databaseId === b.databaseId) ||
+                (a?.login && b?.login && a.login.toLowerCase() === b.login.toLowerCase())
+            ),
+        fallbackActor = commit?.committer && !isGitHubWebFlow(commit.committer) ? commit.committer : commit?.author,
+        pushingActors = Array.isArray(nonOpenerActors) && nonOpenerActors.length > 0
+            ? nonOpenerActors
+            : [fallbackActor].map(normalizeCommitActor).filter(actor => actor.databaseId || actor.login),
+        parentHead = parentCount === 1 && parentOids.length === 1 && typeof parentOids[0] === 'string'
+            ? parentOids[0].toLowerCase()
+            : null,
+        hasBoundMechanicalReceipt = Boolean(parentHead && pushingActors.length > 0) &&
+            matchingReceipts.some(receipt => {
+                const receiptAuthor = normalizeCommitActor(receipt.author);
+                return receipt.operation === 'mechanical' &&
+                    receipt.previousHead?.toLowerCase() === parentHead &&
+                    pushingActors.every(actor => sameActorFn(receiptAuthor, actor));
+            });
 
-    if (hasVerifiedMechanicalReceipt) {
+    if (hasBoundMechanicalReceipt) {
         if (diffEvidence.filesComplete !== true || !Array.isArray(diffEvidence.files)) {
             return freeze({classification: 'unavailable', code: 'repair-diff-truncated'});
         }
@@ -375,9 +403,12 @@ export function evaluateOutsideRepairCommits({
         if (mode === 'admitted' ? !author.databaseId : !author.login) {
             return empty('unavailable', 'repair-commit-identity-unavailable');
         }
+        if (!committer) {
+            return empty('unavailable', 'repair-commit-identity-unavailable');
+        }
 
         const candidates = [author];
-        if (committer && !isGitHubWebFlow(committer)) {
+        if (!isGitHubWebFlow(committer)) {
             if (mode === 'admitted' ? !committer.databaseId : !committer.login) {
                 return empty('unavailable', 'repair-commit-identity-unavailable');
             }
@@ -389,7 +420,11 @@ export function evaluateOutsideRepairCommits({
         const nonOpener = candidates.filter(actor => !actorsEqual(actor, normalizedOpener));
         if (nonOpener.length === 0) continue;
 
-        const classified = classifyRepairCommit(commit, {assistanceReceipts});
+        const classified = classifyRepairCommit(commit, {
+            actorsEqual,
+            assistanceReceipts,
+            nonOpenerActors: nonOpener
+        });
         if (classified.classification === 'unavailable') {
             return empty('unavailable', classified.code);
         }

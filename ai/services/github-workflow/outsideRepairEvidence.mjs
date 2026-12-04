@@ -35,7 +35,7 @@ export function normalizeGraphqlCommitNode(node) {
         author       : normalizeCommitActor(authorActor),
         authoredDate : typeof commit.authoredDate === 'string' ? commit.authoredDate : null,
         committedDate: typeof commit.committedDate === 'string' ? commit.committedDate : null,
-        committer    : committerUser ? normalizeCommitActor(committerUser) : null,
+        committer    : Object.hasOwn(commit, 'committer') ? normalizeCommitActor(committerUser) : null,
         ...(commit.diffEvidence ? {diffEvidence: commit.diffEvidence} : {}),
         message      : typeof commit.message === 'string' ? commit.message : null,
         oid,
@@ -166,6 +166,75 @@ export async function enrichOutsideCommitsWithDiffEvidence({
                     continue;
                 }
 
+                const parentCompare = await rest(`/repos/${owner}/${repo}/compare/${p1}...${p2}`);
+                const mergeBase     = typeof parentCompare?.merge_base_commit?.sha === 'string' &&
+                    COMMIT_OID_RE.test(parentCompare.merge_base_commit.sha)
+                    ? parentCompare.merge_base_commit.sha.toLowerCase()
+                    : null;
+
+                if (!mergeBase) {
+                    result.push({
+                        ...commit,
+                        diffEvidence: {
+                            complete: true,
+                            merge   : {
+                                baseParentVerified,
+                                code         : 'repair-merge-base-unreadable',
+                                filesComplete: false
+                            }
+                        }
+                    });
+                    continue;
+                }
+
+                const [branchCompare, baseDiffCompare] = await Promise.all([
+                    rest(`/repos/${owner}/${repo}/compare/${mergeBase}...${p1}`),
+                    rest(`/repos/${owner}/${repo}/compare/${mergeBase}...${p2}`)
+                ]);
+
+                if (!branchCompare || !Array.isArray(branchCompare.files) ||
+                    !baseDiffCompare || !Array.isArray(baseDiffCompare.files)) {
+                    result.push({
+                        ...commit,
+                        diffEvidence: {
+                            complete: true,
+                            merge   : {
+                                baseParentVerified,
+                                code         : 'repair-merge-ancestry-unreadable',
+                                filesComplete: false
+                            }
+                        }
+                    });
+                    continue;
+                }
+
+                if (branchCompare.files.length >= REST_FILES_LIMIT || baseDiffCompare.files.length >= REST_FILES_LIMIT) {
+                    result.push({
+                        ...commit,
+                        diffEvidence: {
+                            complete: true,
+                            merge   : {
+                                baseParentVerified,
+                                code         : 'repair-merge-diff-truncated',
+                                filesComplete: false
+                            }
+                        }
+                    });
+                    continue;
+                }
+
+                const filePathsOf = files => new Set(
+                    files.flatMap(file => [file?.filename, file?.previous_filename].filter(name => typeof name === 'string' && name.length > 0))
+                );
+                const
+                    branchFiles               = filePathsOf(branchCompare.files),
+                    baseFiles                 = filePathsOf(baseDiffCompare.files),
+                    mergeFiles                = filePathsOf(mergeCompare.files),
+                    disjointFromBranchChanges = [...baseFiles].every(file => !branchFiles.has(file)) &&
+                        [...mergeFiles].every(file => !branchFiles.has(file)),
+                    matchesBaseDeltaExactly   = mergeFiles.size === baseFiles.size &&
+                        [...baseFiles].every(file => mergeFiles.has(file));
+
                 let everyChangedFileMatchesBaseParent = false;
                 let filesComplete                     = true;
 
@@ -196,8 +265,10 @@ export async function enrichOutsideCommitsWithDiffEvidence({
                         merge   : {
                             baseParentVerified,
                             code: filesComplete ? null : 'repair-merge-tree-truncated',
+                            disjointFromBranchChanges,
                             everyChangedFileMatchesBaseParent,
-                            filesComplete
+                            filesComplete,
+                            matchesBaseDeltaExactly
                         }
                     }
                 });

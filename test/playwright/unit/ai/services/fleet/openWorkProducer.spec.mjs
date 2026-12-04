@@ -486,7 +486,7 @@ test.describe('openWorkProducer — each seat reads its own work with its own PA
         const outside = calls.find(call => call.kind === 'outside').document;
         expect(outside).toMatch(/\bcontexts\s*\(/);
         expect(outside.match(/\bcomments\s*\(/g)).toHaveLength(1);
-        expect(outside).toMatch(/comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*id\s+url\s+body\s+updatedAt\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+Node\s*\{\s*id\s*\}\s+login\s*\}/);
+        expect(outside).toMatch(/comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*id\s+url\s+body\s+updatedAt\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+Node\s*\{\s*id\s*\}\s+\.\.\.\s+on\s+User\s*\{\s*databaseId\s*\}\s+login\s*\}/);
         expect(outside).not.toBe(queryDocuments.OPEN_WORK_SNAPSHOT);
         expect(outside).toBe(queryDocuments.OPEN_WORK_OUTSIDE_SNAPSHOT);
     });
@@ -1677,7 +1677,7 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
             open   : [[]],
             outside: [[outsidePr({
                 number : 301,
-                commits: [{commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}}]
+                commits: [{commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}}]
             })]]
         });
         const untouchedProducer = createOpenWorkProducer({
@@ -1696,8 +1696,8 @@ test.describe('openWorkProducer — parent closeout transition read, cursor pagi
             outside: [[outsidePr({
                 number : 302,
                 commits: [
-                    {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}},
-                    {commit: {oid: HEAD,  message: 'fix: semantic tweak', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}}}
+                    {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}},
+                    {commit: {oid: HEAD,  message: 'fix: semantic tweak', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}, committer: {user: ADA}}}
                 ]
             })]]
         });

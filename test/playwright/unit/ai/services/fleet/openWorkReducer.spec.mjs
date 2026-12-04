@@ -1501,26 +1501,28 @@ test.describe('openWorkReducer — outside repair evidence projection (#1765)', 
             BASE   = 'b'.repeat(40),
             OPENER = {__typename: 'User', databaseId: 99, login: 'contributor'},
             ADA    = {__typename: 'User', databaseId: 201, login: 'neo-opus-ada'},
-            baseOutside = (commitNodes, {hasNextPage = false, totalCount = commitNodes.length, enriched = null} = {}) => ({
+            GPT    = {__typename: 'User', databaseId: 101, login: 'neo-gpt'},
+            baseOutside = (commitNodes, {hasNextPage = false, totalCount = commitNodes.length, enriched = null, reviewer = ADA, reviewCommitOid = HEAD} = {}) => ({
                 ...node({number: 99, head: HEAD, rollup: 'SUCCESS', verdict: 'APPROVED', reviewers: [], login: 'contributor', body: 'Plain PR.',
-                    reviews: [{state: 'APPROVED', submittedAt: '2026-11-16T08:00:00Z', author: ADA, commit: {oid: HEAD}}]}),
-                authorAssociation: 'CONTRIBUTOR',
-                author           : OPENER,
-                baseRefOid       : BASE,
-                commitMessages   : {totalCount, pageInfo: {hasNextPage}, nodes: commitNodes},
+                    reviews: [{state: 'APPROVED', submittedAt: '2026-11-16T08:00:00Z', author: reviewer, commit: {oid: reviewCommitOid}}]}),
+                authorAssociation      : 'CONTRIBUTOR',
+                author                 : OPENER,
+                baseRefOid             : BASE,
+                closingIssuesReferences: {pageInfo: {hasNextPage: false}, nodes: []},
+                commitMessages         : {totalCount, pageInfo: {hasNextPage}, nodes: commitNodes},
                 ...(enriched ? {_enrichedCommits: enriched} : {}),
-                commits          : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}}}]}
+                commits                : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}}}]}
             });
 
-        const contentRow = normalizePullRequest(baseOutside([
-            {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}},
-            {commit: {oid: HEAD, message: 'fix: semantics', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}}}
-        ], {
-            enriched: [
-                {oid: OID_1, author: OPENER, parents: {totalCount: 1, oids: [BASE]}},
-                {oid: HEAD, author: ADA, parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}}
-            ]
-        }), identities);
+        const contentCommits = [
+            {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}},
+            {commit: {oid: HEAD, message: 'fix: semantics', parents: {totalCount: 1, nodes: [{oid: OID_1}]}, author: {user: ADA}, committer: {user: ADA}}}
+        ];
+        const enrichedContent = [
+            {oid: OID_1, author: OPENER, committer: OPENER, parents: {totalCount: 1, oids: [BASE]}},
+            {oid: HEAD, author: ADA, committer: ADA, parents: {totalCount: 1, oids: [OID_1]}, diffEvidence: {complete: true, filesComplete: true, files: [{status: 'modified', patchTruncated: false, patch: '@@ -1 +1 @@\n-a\n+b'}]}}
+        ];
+        const contentRow = normalizePullRequest(baseOutside(contentCommits, {enriched: enrichedContent}), identities);
         expect(contentRow.outsideRepair).toEqual({
             code                : null,
             head                : HEAD,
@@ -1532,9 +1534,17 @@ test.describe('openWorkReducer — outside repair evidence projection (#1765)', 
         expect(contentRow.opinions[0]).toMatchObject({reviewer: '@neo-opus-ada', reviewerId: '201', state: 'APPROVED', onHead: true});
         expect(holderOf(contentRow, {seatFamilies: {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'}})).toEqual({role: 'rotation', kind: 'review', ids: []});
 
+        // On-head parity with PullRequestService: stale prior-head GPT approval routes Round-2 re-review (never operator/merge); on-head GPT approval routes to operator/merge
+        const staleGptRow = normalizePullRequest(baseOutside(contentCommits, {enriched: enrichedContent, reviewer: GPT, reviewCommitOid: OID_1}), identities);
+        expect(staleGptRow.opinions[0]).toMatchObject({reviewer: '@neo-gpt', reviewerId: '101', state: 'APPROVED', onHead: false});
+        expect(holderOf(staleGptRow, {seatFamilies: {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'}})).toEqual({role: 'reviewer', kind: 'review', ids: ['@neo-gpt']});
+
+        const freshGptRow = normalizePullRequest(baseOutside(contentCommits, {enriched: enrichedContent, reviewer: GPT, reviewCommitOid: HEAD}), identities);
+        expect(holderOf(freshGptRow, {seatFamilies: {'@neo-opus-ada': 'claude', '@neo-gpt': 'gpt'}})).toEqual({role: 'operator', kind: 'merge', ids: []});
+
         // Truncated commit window -> outsideRepair unavailable -> holderOf returns unknown
         const truncatedRow = normalizePullRequest(baseOutside([
-            {commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}}}
+            {commit: {oid: HEAD, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, author: {user: OPENER}, committer: {user: OPENER}}}
         ], {hasNextPage: true, totalCount: 2}), identities);
         expect(truncatedRow.outsideRepair).toMatchObject({state: 'unavailable', code: 'repair-commit-history-unavailable'});
         expect(holderOf(truncatedRow, {seatFamilies: {'@neo-opus-ada': 'claude'}})).toEqual({role: 'unknown', kind: null, ids: []});

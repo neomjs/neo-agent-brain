@@ -139,7 +139,9 @@ export function validateMergeReady(pr = {}) {
         const author = crossFamilyVerdict.outside
             ? (crossFamilyVerdict.authorFamily
                 ? `the outside pull request names '${crossFamilyVerdict.authorFamily}'`
-                : `the outside pull request has excluded repair author(s) [${(crossFamilyVerdict.excludedApprovers || crossFamilyVerdict.repairAuthorLogins || []).join(', ') || 'maintainer'}]`)
+                : crossFamilyVerdict.staleApprovers?.length && !crossFamilyVerdict.excludedApprovers?.length
+                    ? `the outside pull request has only prior-head approval(s) [${crossFamilyVerdict.staleApprovers.join(', ')}] not anchored to the current head`
+                    : `the outside pull request has excluded repair author(s) [${(crossFamilyVerdict.excludedApprovers || crossFamilyVerdict.repairAuthorLogins || []).join(', ') || 'maintainer'}]`)
             : `author family '${crossFamilyVerdict.authorFamily}'`;
 
         blockers.push(`cross-family review mandate unsatisfied: ${author}, approving families [${(crossFamilyVerdict.approvingFamilies || []).join(', ') || 'none'}]. pull-request-workflow.md §6.1 requires at least one APPROVED review from a different model family; GitHub's reviewDecision cannot express this, so an APPROVED badge is not evidence of it.`);
