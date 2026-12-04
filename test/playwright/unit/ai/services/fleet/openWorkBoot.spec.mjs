@@ -1,5 +1,6 @@
-import {expect, test}                                from '@playwright/test';
-import fs                                            from 'node:fs';
+import {expect, test} from '@playwright/test';
+import fs             from 'node:fs';
+import path           from 'node:path';
 import {
     createBridgeTopicDispatch,
     didOpenWorkPulseMutate,
@@ -15,7 +16,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
     const begin = source.indexOf('        // Claim the transport before starting an observer'),
         end     = source.indexOf('        // AWAITED plane teardown', begin);
     if (begin < 0 || end < 0) throw new Error('Fleet boot statement anchors changed');
-    let wakeOptions, onPulse;
+    let wakeOptions, replyOptions, onPulse;
     const events = [], pulses = [], round = state => { pulses.push(['wake', state]) },
         seams    = {
             startFleetBridgeServer: async options => { events.push('listen'); return start?.(options) ?? {close() {}} },
@@ -31,15 +32,28 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
                 events.push(['native-pump',manifestPath]);
                 return {stop() {}}
             },
-            AiConfig                   : {fleet: {openWorkWakes: enabled, bearerHandshake: false, harnessGenerations: {checkIntervalHours: 6}}},
-            planeClient                : plane ? {addMessage() { events.push('send') }} : null,
+            AiConfig   : {fleet: {openWorkWakes: enabled, bearerHandshake: false, harnessGenerations: {checkIntervalHours: 6}}},
+            planeClient: plane ? {
+                addMessage() { events.push('send') },
+                callTool: async (name, args) => { pulses.push([name, args]); return {messageId: 'MESSAGE:fixture-reply'} }
+            } : null,
             lifecycle                  : {harnessAcquisitionContext: family => ({family, optedIn: false})},
             wireFleetHarnessAcquisition: options => {
                 events.push(['acquire', options.context('codex-desktop'), options.intervalMs]);
                 return {stop() {}}
             },
-            planeCredential                      : null,
-            FleetRegistryService                 : {}, RequestContextService: {run() {}},
+            planeCredential              : null,
+            FleetRegistryService         : {getDataDir: () => '/fixture/fleet'}, RequestContextService: {run() {}},
+            path,
+            fileStore                    : (file, options) => ({file, options}),
+            seatReaders                  : () => async () => [],
+            createExternalIssueReplyRound: options => {
+                replyOptions = options;
+                events.push('watch-replies');
+                return async () => {
+                    if (options.isEnabled()) pulses.push(['watch-replies'])
+                }
+            },
             wireFleetOpenWorkWakes               : options => { wakeOptions = options; events.push('wake'); return round },
             wireFleetOpenWorkCopy                : () => { events.push('copy'); return state => { pulses.push(['copy', state]) } },
             wireFleetOpenWorkSource              : options => { onPulse = options.onPulse; events.push('observe'); return {} },
@@ -52,7 +66,8 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
         },
         run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, nativeWakePump; ${source.slice(begin, end)} })()`);
-    return {events, pulses, config: seams.AiConfig, wakeOptions: () => wakeOptions, pulse: state => onPulse(state), run: () => run(...Object.values(seams))}
+    return {events, pulses, config: seams.AiConfig, wakeOptions: () => wakeOptions, replyOptions: () => replyOptions,
+        pulse: state => onPulse(state), run: () => run(...Object.values(seams))}
 }
 
 /** @summary Read the actual cleanup function so a refactor cannot leave one exit undrained. */
@@ -89,17 +104,29 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             await h.run();
             // the harness acquisition is wired after the observer in every mode, reading the lifecycle's context
             const acquire = ['acquire', {family: 'codex-desktop', optedIn: false}, 6 * 3_600_000];
-            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy'] : [], 'observe', acquire]);
+            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy'] : [], ...wakes ? ['watch-replies'] : [], 'observe', acquire]);
             // one pulse reaches the wake round when it is wired and the copy whenever a plane session exists
             await h.pulse(state);
-            expect(h.pulses).toEqual([...wakes ? [['wake', state]] : [], ...plane ? [['copy', state]] : []]);
+            expect(h.pulses.filter(([kind]) => kind !== 'watch-replies')).toEqual([...wakes ? [['wake', state]] : [], ...plane ? [['copy', state]] : []]);
+            expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(wakes ? 1 : 0);
             if (wakes) {
                 // the round reads routes from the shared verbose presence read, never a terse-only field
                 expect(typeof h.wakeOptions().readPresence).toBe('function');
                 expect(h.wakeOptions()).not.toHaveProperty('readUndeliverable');
                 expect(h.wakeOptions().isEnabled()).toBe(true);
+
+                const reply = h.replyOptions(), observation = {kind: 'external-issue-reply', number: 10};
+                expect(reply.watchStore.file).toBe(path.join('/fixture/fleet', 'external-issue-watches.json'));
+                expect(reply.cursorStore).toEqual({file: path.join('/fixture/fleet', 'external-issue-reply-cursors.json'), options: {fsync: true}});
+                expect(await reply.admitWake(observation)).toEqual({messageId: 'MESSAGE:fixture-reply'});
+                expect(h.pulses.at(-1)).toEqual(['admit_open_work_wake', observation]);
+
                 h.config.fleet.openWorkWakes = false;
-                expect(h.wakeOptions().isEnabled()).toBe(false)
+                expect(h.wakeOptions().isEnabled()).toBe(false);
+                await h.pulse(state);
+                expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(1)
+            } else {
+                expect(h.replyOptions()).toBeUndefined()
             }
         }
     });
