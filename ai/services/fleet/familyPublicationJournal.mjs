@@ -234,8 +234,48 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
         return retain(checked, null, records, save);
     }
 
+    /** @summary Builds a frozen detached queue-ordered snapshot of all entries inside a transaction. */
+    function snapshotEntries(entries) {
+        return Object.freeze(entries.map(entry => Object.freeze({
+            ...describe(entry),
+            queue: entry.queue
+        })));
+    }
+
+    /** @summary Validates and retains one non-baseline operation inside the active journal transaction. */
+    function prepareInTransaction(operation, retryToken, entries, save, records) {
+        const checked = validateIdentityPublicationOperation(operation);
+        if (!checked.valid) throw refused(checked.code);
+        operation = checked.operation;
+        if (operation.kind === 'baseline') throw refused('baseline-requires-qualified-capture');
+        const manual = DECLARATION.has(operation.kind);
+        if (manual ? !isIdentityPublicationIdentifier(retryToken) : retryToken !== null) throw refused('invalid-retry-token');
+        const intentKey = manual ? familyIntentKey({planeId: target.planeId, principal: operation.operatorPrincipal,
+            seatId: operation.binding.seatId, retryToken}) : null;
+
+        const byId     = entries.find(entry => entry.checked.operation.operationId === operation.operationId);
+        const byIntent = intentKey && entries.find(entry => entry.record.intentKey === intentKey);
+        if (byId && byIntent && byId !== byIntent) throw refused('intent-conflict');
+        const prior = byId || byIntent;
+        if (prior) {
+            const sameOperation = manual
+                ? manualIntent(prior.checked.operation) === manualIntent(operation)
+                : prior.checked.digest === checked.digest;
+            if (prior.record.intentKey !== intentKey || !sameOperation) throw refused('intent-conflict');
+            return describe(prior);
+        }
+        return retain(checked, intentKey, records, save);
+    }
+
     const journal = {
+        issuer,
+        target: Object.freeze({...target}),
         readBaseline,
+
+        /** @summary Returns a detached snapshot of all retained journal entries in queue order. */
+        listEntries() {
+            return transact(entries => snapshotEntries(entries));
+        },
 
         /** @summary Retains a new baseline only after a qualified absence and the registry owner's final capture. */
         async prepareBaseline({expectedLineage, capture}) {
@@ -256,31 +296,25 @@ export function openFamilyPublicationJournal({directory, target, issuer, readPub
             return capture(bindings => transact((entries, save, records) => retainBaseline(bindings, entries, save, records)));
         },
 
-        /** @summary Retains one canonical intent, or returns the original bytes of the same retry. */
-        prepare({operation, retryToken = null}) {
+        /** @summary Retains one canonical intent, or builds and retains atomically against the locked live queue. */
+        prepare({operation, build = null, retryToken = null}) {
+            if (typeof build === 'function') {
+                if (operation !== undefined) throw refused('invalid-prepare-arguments');
+                return transact((entries, save, records) => {
+                    const built = build(snapshotEntries(entries));
+                    if (built?.skip) return built.entry;
+                    if (built?.refused) return {state: 'refused', code: built.code};
+                    return prepareInTransaction(built?.operation, retryToken, entries, save, records);
+                });
+            }
+
             const checked = validateIdentityPublicationOperation(operation);
             if (!checked.valid) throw refused(checked.code);
-            operation = checked.operation;
-            if (operation.kind === 'baseline') throw refused('baseline-requires-qualified-capture');
-            const manual = DECLARATION.has(operation.kind);
+            if (checked.operation.kind === 'baseline') throw refused('baseline-requires-qualified-capture');
+            const manual = DECLARATION.has(checked.operation.kind);
             if (manual ? !isIdentityPublicationIdentifier(retryToken) : retryToken !== null) throw refused('invalid-retry-token');
-            const intentKey = manual ? familyIntentKey({planeId: target.planeId, principal: operation.operatorPrincipal,
-                seatId: operation.binding.seatId, retryToken}) : null;
 
-            return transact((entries, save, records) => {
-                const byId     = entries.find(entry => entry.checked.operation.operationId === operation.operationId);
-                const byIntent = intentKey && entries.find(entry => entry.record.intentKey === intentKey);
-                if (byId && byIntent && byId !== byIntent) throw refused('intent-conflict');
-                const prior = byId || byIntent;
-                if (prior) {
-                    const sameOperation = manual
-                        ? manualIntent(prior.checked.operation) === manualIntent(operation)
-                        : prior.checked.digest === checked.digest;
-                    if (prior.record.intentKey !== intentKey || !sameOperation) throw refused('intent-conflict');
-                    return describe(prior);
-                }
-                return retain(checked, intentKey, records, save);
-            });
+            return transact((entries, save, records) => prepareInTransaction(checked.operation, retryToken, entries, save, records));
         },
 
         /** @summary Reads the status and exact logical bytes retained for an original operation. */
