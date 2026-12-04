@@ -32,6 +32,11 @@ import {normalizeAgentIdentity}                             from './mcpWireParsi
 import {isEntryModule}                                      from '../shared/isEntryModule.mjs';
 import {resolveFleetViewerClaim}                            from './fleetLaunchContract.mjs';
 import {dispatchFleetS1Request, FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
+import {
+    createFamilyPublicationIssuer,
+    resolveComposedFleetPublicationCustody,
+    resolveFamilyPublicationEndpoint
+}                                                            from './familyPublicationIssuer.mjs';
 import {wireDeploymentStateReadSource}                      from './wireDeploymentStateReadSource.mjs';
 import {
     createFleetWireResponse,
@@ -300,11 +305,13 @@ export async function createFleetServerApp({
     maxBodyBytes      = 1024 * 1024,
     wakeFanout        = null
 }={}) {
-    planeGuard({aiConfig});
+    const observedPlane = planeGuard({aiConfig});
 
     const
         app          = express(),
         mcpServerUrl = resolveFleetResourceUrl(aiConfig);
+
+    app.fleetObservedPlane = observedPlane ?? null;
 
     app.enable('strict routing');
     app.disable('x-powered-by');
@@ -850,6 +857,36 @@ export function assertFleetViewerMcAuthorizationClass({aiConfig = AiConfig, read
 }
 
 /**
+ * @summary Resolves composed Fleet's dedicated class-9 family-publication signing custody from the
+ * resolved Tier-1 config tree, enforcing non-alias teeth against bootstrap, bridge, bearer, and
+ * launch credentials. Returns `null` when `fleet.identityPublicationSignerFile` is empty.
+ * @param {Object} [options]
+ * @param {Object} [options.aiConfig=AiConfig] Resolved Tier-1 config tree.
+ * @param {Object|null} [options.expectedTarget=null] Independently observed `{planeId, dataRoot}`.
+ * @param {String|null} [options.expectedIssuer=null] Optional independently expected stable issuer.
+ * @param {Function|null} [options.readFile=null] Optional file-read seam for non-alias checks.
+ * @param {Number} [options.uid=process.getuid?.()] Expected numeric file owner UID.
+ * @returns {Readonly<Object>|null} Sealed secret-free custody handle, or null when unprovisioned.
+ */
+export function resolveFleetFamilyPublicationCustody({
+    aiConfig       = AiConfig,
+    expectedTarget = null,
+    expectedIssuer = null,
+    readFile       = null,
+    uid            = process.getuid?.()
+} = {}) {
+    if (!aiConfig.fleet.identityPublicationSignerFile.trim()) return null;
+
+    return resolveComposedFleetPublicationCustody({
+        aiConfig,
+        expectedIssuer,
+        expectedTarget: expectedTarget ?? {planeId: aiConfig.plane.id, dataRoot: aiConfig.plane.dataRoot},
+        readFile,
+        uid
+    })
+}
+
+/**
  * @summary Derives the ONE stream/limiter key for an admitted viewer, from immutable facts only.
  *
  * The plane-proven canonical identity (`@login`, MC's own subject for the arming caller) is the
@@ -1267,6 +1304,57 @@ export async function startFleetServer(options={}) {
 
     const app = await createFleetServerApp({...options, aiConfig, logger});
 
+    // Only composed Fleet receives class-9 family-publication signing custody. An empty leaf stays
+    // honestly unprovisioned (interim composition); a configured file must pass owner-only file
+    // checks, target binding, and non-alias teeth against bootstrap, bridge, bearer, and launch
+    // credentials before the listener binds. Status and logs never expose private key bytes.
+    const observedTarget = app.fleetObservedPlane?.planeId && app.fleetObservedPlane?.dataRoot
+        ? {planeId: app.fleetObservedPlane.planeId, dataRoot: app.fleetObservedPlane.dataRoot}
+        : null;
+    const publicationCustody = resolveFleetFamilyPublicationCustody({
+        aiConfig,
+        expectedTarget: observedTarget
+    });
+    const publicationStatus = publicationCustody
+        ? Object.freeze({
+            fingerprint: publicationCustody.fingerprint,
+            issuer     : publicationCustody.issuer,
+            kid        : publicationCustody.kid,
+            provisioned: true,
+            target     : publicationCustody.target
+        })
+        : Object.freeze({provisioned: false});
+
+    app.familyPublicationStatus = publicationStatus;
+    app.createFamilyPublicationIssuer = publicationCustody
+        ? ({journal, authorize, endpoint = null, fetchImpl = globalThis.fetch, clock = Date.now} = {}) => {
+            const resolvedEndpoint = endpoint ?? resolveFamilyPublicationEndpoint(aiConfig.fleet.planeBase.trim(), {
+                allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts
+            });
+
+            return createFamilyPublicationIssuer({
+                allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts,
+                authorize,
+                clock,
+                composedFleet      : true,
+                endpoint           : resolvedEndpoint,
+                fetchImpl,
+                issuer             : publicationCustody.issuer,
+                journal,
+                resolveSigner      : () => resolveFleetFamilyPublicationCustody({
+                    aiConfig,
+                    expectedIssuer: publicationCustody.issuer,
+                    expectedTarget: publicationCustody.target
+                }),
+                target             : publicationCustody.target
+            })
+        }
+        : null;
+
+    logger.info(publicationCustody
+        ? `[FleetServer] class-9 family publication signer loaded (issuer=${publicationCustody.issuer}, kid=${publicationCustody.kid}, fingerprint=${publicationCustody.fingerprint})`
+        : '[FleetServer] class-9 family publication signer unprovisioned');
+
     // The composed service reads the orchestrator's deployment-state snapshot from the shared
     // read-only plane mount: the three leaves resolve here, at the entrypoint, and the wiring owns
     // no default. Fail-soft — an empty path leaves the seam unwired and the log says which.
@@ -1302,6 +1390,9 @@ export async function startFleetServer(options={}) {
 
             resolve(server)
         });
+
+        server.familyPublicationStatus       = app.familyPublicationStatus;
+        server.createFamilyPublicationIssuer = app.createFamilyPublicationIssuer;
 
         // Held SSE responses would keep `server.close()` waiting forever: disposal of the
         // fan-out (which ENDS every held stream) and the proven plane session must precede the

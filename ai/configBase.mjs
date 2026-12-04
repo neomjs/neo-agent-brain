@@ -517,6 +517,14 @@ class ConfigBase extends ConfigProvider {
                  */
                 signingKey     : leaf('', 'NEO_FLEET_SIGNING_KEY', 'string'),
                 /**
+                 * @summary Owner-only secret-file path for composed Fleet's dedicated class-9 Ed25519
+                 * family-publication signing custody (`{version: 1, target, issuer, kid, privateKey}`).
+                 * Empty means unprovisioned; only composed Fleet may load this custody, and never a
+                 * bootstrap, bridge, or launch credential. Not a plane member or exported to seats.
+                 * @type {string}
+                 */
+                identityPublicationSignerFile: leaf('', 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE', 'string'),
+                /**
                  * Arms the transport's browser bearer-handshake redemption (`GET /fleet/handshake`):
                  * while armed, an exact-allowlisted cockpit ORIGIN may fetch the process bearer once
                  * per page boot, which is how the Agent Institution launcher hands the secret to a

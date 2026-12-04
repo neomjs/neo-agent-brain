@@ -1202,7 +1202,13 @@ test.describe('composed deployment-state path', () => {
 
         return {
             ...config,
-            fleet       : {...config.fleet, wakeSelfBase: '', planeBase: '', planeInternalHosts: []},
+            fleet       : {
+                ...config.fleet,
+                identityPublicationSignerFile: '',
+                wakeSelfBase                 : '',
+                planeBase                    : '',
+                planeInternalHosts           : []
+            },
             orchestrator: {deploymentStateBridge: {snapshotPath, staleAfterMs: 120_000, maxSnapshotBytes: 256 * 1024}}
         }
     };

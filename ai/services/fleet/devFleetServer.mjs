@@ -73,6 +73,7 @@ import {assertFleetPlaneAdmissionBearerClass,
         assertFleetPlaneBearerClass,
         assertFleetViewerMcAuthorizationClass,
         declaresFleetPlaneBearer}                                         from './fleetServer.mjs';
+import {assertNonComposedFleetHasNoPublicationCustody}     from './familyPublicationIssuer.mjs';
 import {openPlaneCredentialChannel, planeCredentialAnswer} from './planeCredentialChannel.mjs';
 import {createPlaneFleetClient}                            from './planeFleetClient.mjs';
 import {createPlaneMailboxClient}                          from './planeMailboxClient.mjs';
@@ -224,6 +225,9 @@ export function createBridgeTopicDispatch({
  * @private
  */
 async function boot() {
+    // Only composed Fleet (`fleetServer.mjs`) may hold class-9 family-publication signing custody.
+    assertNonComposedFleetHasNoPublicationCustody({aiConfig: AiConfig});
+
     const runtimeBindStartedAt = Date.now();
     const runtime              = await bindCurrentRuntime({
         args       : process.argv.slice(2),
@@ -283,8 +287,8 @@ async function boot() {
         viewer;
 
     const
-        eventFanout         = createFleetWakeFanout(),
-        emitFleetTopic      = (topic, observedAt = null) => viewer?.agentIdentityNodeId
+        eventFanout    = createFleetWakeFanout(),
+        emitFleetTopic = (topic, observedAt = null) => viewer?.agentIdentityNodeId
             ? eventFanout.publishTopic(viewer.agentIdentityNodeId, {topic, observedAt})
             : null,
         recordOpenWorkPulse = state => {

@@ -242,6 +242,7 @@
         "fleet.harnessGenerations.claudeDesktop",
         "fleet.harnessGenerations.codexDesktop",
         "fleet.harnessGenerations.root",
+        "fleet.identityPublicationSignerFile",
         "fleet.openWorkWakes",
         "fleet.planeAdmissionBearer",
         "fleet.planeAdmissionBearerFile",
