@@ -463,4 +463,30 @@ test.describe('Neo.ai.mcp.server.knowledge-base.Server', () => {
             serverInstance.destroy()
         }
     });
+
+    test('getSupportedTransports returns streamable-http only and boot rejects custom-overlay stdio before creating McpServer', async () => {
+        const serverInstance = await createServerWithoutBoot();
+        const calls          = [];
+
+        expect(serverInstance.getSupportedTransports()).toEqual(['streamable-http']);
+
+        serverInstance.aiConfig = {transport: 'stdio'};
+        serverInstance.loadCustomConfig = async () => calls.push('loadCustomConfig');
+        serverInstance.beforeMcpServerInit = async () => calls.push('beforeMcpServerInit-SHOULD-NOT-FIRE');
+        serverInstance.createMcpServer = () => {
+            calls.push('createMcpServer-SHOULD-NOT-FIRE');
+            return {server: {setRequestHandler() {}}};
+        };
+        serverInstance.connectTransport = async () => calls.push('connectTransport-SHOULD-NOT-FIRE');
+
+        try {
+            await expect(serverInstance.boot()).rejects.toMatchObject({
+                code   : 'UNSUPPORTED_TRANSPORT',
+                message: expect.stringMatching(/Transport "stdio" is retired/)
+            });
+            expect(calls).toEqual(['loadCustomConfig']);
+        } finally {
+            serverInstance.destroy();
+        }
+    });
 });

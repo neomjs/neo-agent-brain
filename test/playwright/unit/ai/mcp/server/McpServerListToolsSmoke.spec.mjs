@@ -134,19 +134,7 @@ function getOperationsById(server) {
  * @returns {String[]} Expected default-listed operation ids.
  */
 function getDefaultListedOperationIds(server) {
-    const operationIds = getOperationIds(server);
-
-    if (server.name === 'knowledge-base') {
-        return operationIds.filter(name => name !== 'ingest_source_files');
-    }
-
-    if (server.name === 'memory-core') {
-        const hostedOnly = new Set(['admit_community_batch', 'get_community_source_health']);
-
-        return operationIds.filter(name => !hostedOnly.has(name))
-    }
-
-    return operationIds;
+    return getOperationIds(server);
 }
 
 /**

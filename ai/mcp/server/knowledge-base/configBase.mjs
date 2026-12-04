@@ -2,7 +2,8 @@ import os                                        from 'os';
 import path                                      from 'path';
 import ConfigProvider, {createConfigProxy, leaf} from '../../../ConfigProvider.mjs';
 import {fileURLToPath}                           from 'url';
-import {resolvePlaneDataRoot}                    from '../../../planeConfig.mjs';
+import {resolvePlaneDataRoot}                from '../../../planeConfig.mjs';
+import {createStreamableHttpTransportParser} from '../shared/helpers/transportValidation.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -12,7 +13,10 @@ const __dirname  = path.dirname(__filename);
 const AiConfig   = createConfigProxy(Neo.ai.Config);
 const neoRootDir = path.resolve(__dirname, '../../../../');
 // The single plane-member anchor (env-free twin resolution — the leaf machinery owns env binding).
-const planeDataRoot = resolvePlaneDataRoot({rootDir: neoRootDir});
+const planeDataRoot  = resolvePlaneDataRoot({rootDir: neoRootDir});
+const parseTransport = createStreamableHttpTransportParser({
+    serverName: 'neo-knowledge-base'
+});
 
 // Per-worker-unique Chroma test database, generated at config-load. Each Playwright worker is a
 // separate process that re-evaluates this module, so `fullyParallel` workers never share one.
@@ -49,10 +53,11 @@ class ConfigBase extends ConfigProvider {
              */
             debug: leaf(false, 'NEO_DEBUG', 'boolean'),
             /**
-             * Server transport protocol. Supported values are exactly `stdio` and `streamable-http`.
+             * Server transport protocol. Full-plane Knowledge Base supports only `streamable-http`
+             * (`stdio` is retired).
              * @type {string}
              */
-            transport: leaf('stdio', 'NEO_TRANSPORT', 'string'),
+            transport: leaf('streamable-http', 'NEO_TRANSPORT', 'string', {parse: parseTransport}),
             /**
              * Absolute path to this server's OpenAPI tool-contract file. The env binding is the
              * test-isolation seam: a parallel test run points its server instance at a scratch

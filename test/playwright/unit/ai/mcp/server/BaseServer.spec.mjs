@@ -277,6 +277,41 @@ test.describe('Neo.ai.mcp.server.BaseServer — exhaustive server transport sele
             server.destroy();
         }
     });
+
+    test('getSupportedTransports defaults to stdio and streamable-http, and boot enforces subclass restrictions after loadCustomConfig', async () => {
+        const defaultServer = createTransportServer('stdio');
+        expect(defaultServer.getSupportedTransports()).toEqual(['stdio', 'streamable-http']);
+        defaultServer.destroy();
+
+        const id    = ++_testClassCounter;
+        const calls = [];
+
+        class HttpOnlyServer extends BaseServer {
+            static config = {className: `Neo.test.mcp.server.HttpOnlyServer${id}`}
+
+            aiConfig = {transport: 'stdio'}
+
+            async initAsync() {}
+            getServerMetadata()     { return {name: 'neo-http-only-test'}; }
+            getToolService()        { return {listTools: () => ({tools: []}), callTool: async () => null}; }
+            getSupportedTransports() { return ['streamable-http']; }
+            async loadCustomConfig() { calls.push('loadCustomConfig'); }
+            async beforeMcpServerInit() { calls.push('beforeMcpServerInit-SHOULD-NOT-FIRE'); }
+            createMcpServer()       { calls.push('createMcpServer-SHOULD-NOT-FIRE'); return {}; }
+        }
+
+        const server = Neo.create(Neo.setupClass(HttpOnlyServer));
+
+        try {
+            await expect(server.boot()).rejects.toMatchObject({
+                code   : 'UNSUPPORTED_TRANSPORT',
+                message: expect.stringMatching(/Transport "stdio" is retired/)
+            });
+            expect(calls).toEqual(['loadCustomConfig']);
+        } finally {
+            server.destroy();
+        }
+    });
 });
 
 test.describe('Neo.ai.mcp.server.BaseServer — formatToolResult shapes', () => {

@@ -101,13 +101,13 @@ test.describe('Knowledge Base Config Tier-1 defaults (#11963)', () => {
         expect(config.backupPath).toBe(tier1Config.backupPath);
 
         // The Chroma endpoint is declared ONCE, at Tier-1. The KB child holds no `host` / `port` /
-        // `path` of its own any more (#288 — ADR-0019 C4), so consumers read `engines.chroma.*`
+        // `path` of its own any more, so consumers read `engines.chroma.*`
         // through the getParent() chain and there is no second name for the same coordinate to
         // disagree with. Under UNIT_TEST_MODE that endpoint is the isolated unit-test daemon.
         //
         // `collectionName` is the KB-owned survivor — it names what this server stores, which no
         // other layer decides. `path` is NOT: it is the Tier-1 client-process coordinate, and
-        // whether that path is also where Chroma physically stores data is deferred to #306.
+        // physical Chroma storage placement is tracked separately.
         expect(tier1Template.engines.chroma.host).toBe(tier1Template.engines.chroma.hostTest);
         expect(tier1Template.engines.chroma.port).toBe(tier1Template.engines.chroma.portTest);
         // The three collapsed children must be ABSENT, not merely equal to Tier-1. An
@@ -395,15 +395,17 @@ test.describe('Knowledge Base Config Tier-1 defaults (#11963)', () => {
     });
 
     test('constructs the canonical server transport values from default and env input', () => {
+        delete process.env.NEO_TRANSPORT;
+
         const defaultKB = createConfigProxy(Neo.create(ConfigProvider, {data: config._data}));
 
         try {
-            expect(defaultKB.transport).toBe('stdio');
+            expect(defaultKB.transport).toBe('streamable-http');
         } finally {
             defaultKB.destroy();
         }
 
-        process.env.NEO_TRANSPORT = 'streamable-http';
+        process.env.NEO_TRANSPORT = '  streamable-http  ';
 
         const remoteKB = createConfigProxy(Neo.create(ConfigProvider, {data: config._data}));
 
@@ -411,6 +413,27 @@ test.describe('Knowledge Base Config Tier-1 defaults (#11963)', () => {
             expect(remoteKB.transport).toBe('streamable-http');
         } finally {
             remoteKB.destroy();
+        }
+    });
+
+    test('fails closed with UNSUPPORTED_TRANSPORT when NEO_TRANSPORT is stdio, sse, or unknown', () => {
+        for (const [value, pattern] of [
+            ['stdio', /Transport "stdio" is retired/],
+            ['sse', /renamed to "streamable-http"/],
+            ['websocket', /Unsupported server transport "websocket"/]
+        ]) {
+            process.env.NEO_TRANSPORT = value;
+
+            let thrown;
+            try {
+                Neo.create(ConfigProvider, {data: config._data});
+            } catch (error) {
+                thrown = error;
+            }
+
+            expect(thrown).toBeInstanceOf(Error);
+            expect(thrown.code).toBe('UNSUPPORTED_TRANSPORT');
+            expect(thrown.message).toMatch(pattern);
         }
     });
 

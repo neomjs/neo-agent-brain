@@ -98,15 +98,17 @@ test.describe('Memory Core Config (#10010)', () => {
     });
 
     test('constructs the canonical server transport values from default and env input', () => {
+        delete process.env.NEO_TRANSPORT;
+
         const defaultMC = createConfigProxy(Neo.create(ConfigProvider, {data: config._data}));
 
         try {
-            expect(defaultMC.transport).toBe('stdio');
+            expect(defaultMC.transport).toBe('streamable-http');
         } finally {
             defaultMC.destroy();
         }
 
-        process.env.NEO_TRANSPORT = 'streamable-http';
+        process.env.NEO_TRANSPORT = '  streamable-http  ';
 
         const remoteMC = createConfigProxy(Neo.create(ConfigProvider, {data: config._data}));
 
@@ -114,6 +116,27 @@ test.describe('Memory Core Config (#10010)', () => {
             expect(remoteMC.transport).toBe('streamable-http');
         } finally {
             remoteMC.destroy();
+        }
+    });
+
+    test('fails closed with UNSUPPORTED_TRANSPORT when NEO_TRANSPORT is stdio, sse, or unknown', () => {
+        for (const [value, pattern] of [
+            ['stdio', /retired.*npx neo-memory-core/i],
+            ['sse', /renamed to "streamable-http"/],
+            ['websocket', /Unsupported server transport "websocket"/]
+        ]) {
+            process.env.NEO_TRANSPORT = value;
+
+            let thrown;
+            try {
+                Neo.create(ConfigProvider, {data: config._data});
+            } catch (error) {
+                thrown = error;
+            }
+
+            expect(thrown).toBeInstanceOf(Error);
+            expect(thrown.code).toBe('UNSUPPORTED_TRANSPORT');
+            expect(thrown.message).toMatch(pattern);
         }
     });
 
