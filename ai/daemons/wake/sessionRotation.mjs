@@ -330,6 +330,40 @@ export const SESSION_ROTATION_REASON = 'sunset_restart';
 export const TERMINAL_ROTATION_STATES = Object.freeze(['completed', 'incomplete', 'refused']);
 
 /**
+ * The receiver record states that end a rotation without typing its prompt: `failed` (a script error;
+ * past Cmd+N it is never retried, since a retry would open a second session), `skipped` (the seat's
+ * window was not resolvable) and `unknown` (the receiver stopped mid-dispatch, or an attempt outlived
+ * its timeout and may still have finished).
+ * @type {String[]}
+ */
+export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknown']);
+
+/**
+ * @summary What the receiver's record of a rotation tells the plane.
+ *
+ * - `none`: the plane read no record. Never accepted, or the records are not readable here; the window
+ *   stays the bound.
+ * - `waiting`: `pending`, which includes a deferral (`deferReason`, a locked screen among them), or
+ *   `dispatching`.
+ * - `delivered`: the prompt was typed; the fresh session's marker completes the receipt.
+ * - `ended`: one of {@link RECEIVER_ENDED_STATES}; nothing more happens on the host.
+ *
+ * @param {Object|null} record A receiver record, `{state, outcomeReason?, deferReason?, dispatchFinishedAt?}`.
+ * @returns {{answer: String, state?: String, reason?: String, at?: String}}
+ */
+export function readReceiverAnswer(record) {
+    const state = record?.state;
+
+    if (RECEIVER_ENDED_STATES.includes(state)) {
+        return {answer: 'ended', state, reason: record.outcomeReason ?? null, at: record.dispatchFinishedAt ?? record.updatedAt ?? null}
+    }
+    if (state === 'delivered')                          return {answer: 'delivered', state};
+    if (state === 'pending' || state === 'dispatching') return {answer: 'waiting', state, reason: record.deferReason ?? null};
+
+    return {answer: 'none'}
+}
+
+/**
  * The tag of the quiet self-DM a fresh session sends in reply to the handover it continues
  * (`context-recovery` step 1a). The marker names the successor, not a Memory Core session id: an MCP
  * reconnect mints a new id inside the old transcript.
@@ -397,8 +431,9 @@ export function isReceiptOpen(read) {
  *
  * Every wake delivered after a receipt starts a full-context turn in a session that has ended, and
  * that turn can only refuse. Held, the wakes stay unread and reach the fresh session, which inherits
- * the seat's watermark. The window bounds the hold: a rotation that never completes releases the
- * wakes to the old session rather than leaving the seat unreachable.
+ * the seat's watermark. A rotation the receiver's record shows ended closes its receipt on the lane's
+ * next run; otherwise the window bounds the hold, so a rotation that never completes releases the wakes
+ * to the old session rather than leaving the seat unreachable.
  *
  * @param {Object} options
  * @param {Object|null} options.read `readSunsetReceipt`'s answer.
@@ -420,7 +455,8 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * - `complete`: a successor marker replies to the receipt since the request. A Memory Core session id
  *   that changes inside the old transcript is no successor.
  * - `refuse`: the receipt never gets a rotation, with the reason recorded on it.
- * - `incomplete`: the window passed without a fresh session.
+ * - `incomplete`: the receiver's record ended the rotation (`receiver-<state>`), or the window passed
+ *   without a fresh session.
  * - `wait`: nothing to do yet: the turn that wrote the receipt is still live, the receiver has the request,
  *   or (`writer-close-pending`) a receipt after a predecessor's successor marker shows no close by the
  *   seat's newest saver. Nothing then tells the successor's own sunset from the predecessor's late writer,
@@ -435,9 +471,11 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * @param {Number} options.now
  * @param {Number} options.windowMs How long a receipt may stay open, counted from its `sentAt`.
  * @param {Number} options.minIntervalMs Minimum time between two rotation requests of one seat.
+ * @param {Object} [options.receiverAnswer] {@link readReceiverAnswer} for the receipt's record; absent when
+ *   the plane reads no records.
  * @returns {{action: String, reason?: String}}
  */
-export function decideRotation({read, now, windowMs, minIntervalMs}) {
+export function decideRotation({read, now, windowMs, minIntervalMs, receiverAnswer}) {
     const rotation = read?.receipt.sessionRotation;
 
     if (!read || TERMINAL_ROTATION_STATES.includes(rotation?.state)) return {action: 'none'};
@@ -446,6 +484,8 @@ export function decideRotation({read, now, windowMs, minIntervalMs}) {
 
     if (rotation) {
         if (read.successor)       return {action: 'complete'};
+        // a record that ended on the host closes the receipt now, not at the window's end
+        if (rotation.deliveredAt && receiverAnswer?.answer === 'ended') return {action: 'incomplete', reason: `receiver-${receiverAnswer.state}`};
         if (pastWindow)           return {action: 'incomplete', reason: rotation.deliveredAt ? 'no-fresh-session' : 'undelivered'};
         if (rotation.deliveredAt) return {action: 'wait', reason: 'receiver-has-request'};
         // a re-send answers to the guards a first send answers to

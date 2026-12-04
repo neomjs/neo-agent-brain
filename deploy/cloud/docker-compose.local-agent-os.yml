@@ -81,7 +81,7 @@ services:
       # what the receiver measured instead of `no-records`. The value is the container side of the
       # read-only bind below; the reader falls back to a home-directory convention this container
       # does not have, which is why the path is stated.
-      NEO_WAKE_RECEIVER_RECORDS_DIR: /app/wake-receiver-records
+      NEO_WAKE_RECEIVER_RECORDS_DIR: &wake-receiver-records-dir /app/wake-receiver-records
       # The graphless host-edge Orchestrator collects the GitHub-sourced Focus (v1) blocks on the
       # host and writes `<host-edge stateDir>/focus-v1-projection.json`; `mc-server` and
       # `orchestrator` bind that host-edge state directory read-only and read the admitted
@@ -96,7 +96,8 @@ services:
     # created), and the container cannot write through it. Local profile only: cloud, parity and
     # test planes own no host wake lane.
     volumes:
-      - type: bind
+      - &wake-receiver-records-bind
+        type: bind
         source: "${NEO_WAKE_RECEIVER_RECORDS_HOST_DIR:?set NEO_WAKE_RECEIVER_RECORDS_HOST_DIR to the wake receiver's --state-dir/records in the env file}"
         target: /app/wake-receiver-records
         read_only: true
@@ -134,6 +135,9 @@ services:
       # bundle, which opens a failure streak the health surface reports as an incident.
       NEO_ORCHESTRATOR_OFF_HOST_BACKUP_REQUIRED: "false"
       NEO_FOCUS_V1_PROJECTION_PATH: *host-edge-focus-v1-projection-path
+      # The session-rotation lane reads the receiver's record of a delivered request, so a rotation that
+      # failed on the host closes its receipt instead of holding the seat's wakes to the window's end.
+      NEO_WAKE_RECEIVER_RECORDS_DIR: *wake-receiver-records-dir
     secrets:
       - gemini-api-key
     # N=1 tenant bootstrap: the pull-mode sync's tiered resolver reads
@@ -143,6 +147,7 @@ services:
     volumes:
       - ./kb-config.yaml:/app/kb-config.yaml:ro
       - *host-edge-state-bind
+      - *wake-receiver-records-bind
 
   fleet-server:
     restart: unless-stopped

@@ -38,6 +38,7 @@ import {resolveVectorGenerationElectionDir}                                     
 import MailboxService                                                             from '../../services/memory-core/MailboxService.mjs';
 import WakeSubscriptionService                                                    from '../../services/memory-core/WakeSubscriptionService.mjs';
 import WebhookDeliveryService                                                     from '../../services/memory-core/WebhookDeliveryService.mjs';
+import {readWakeRecord}                                                           from '../../services/memory-core/wakeDeliveryReader.mjs';
 import OperatorPresenceService                                                    from '../../services/memory-core/OperatorPresenceService.mjs';
 import RequestContextService                                                      from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {normalizeAgentIdentityNodeId}                                             from '../../graph/normalizeAgentIdentityNodeId.mjs';
@@ -533,22 +534,24 @@ export class Orchestrator extends Base {
 
     /**
      * @summary Runs one pass of the `session-rotation` lane: each sunset receipt on this plane's graph
-     * becomes one signed `session/rotate` request to its seat's route. Throws without a graph, like
-     * the expiry sweep, so the lane records the run as failed rather than as a pass over nothing.
+     * becomes one signed `session/rotate` request to its seat's route, and a request the receiver's record
+     * shows ended closes its receipt. Throws without a graph, like the expiry sweep, so the lane records
+     * the run as failed rather than as a pass over nothing.
      * @returns {Promise<Object>} The pass's counts.
      */
     async rotateSunsetSessions() {
         await GraphService.ready();
         GraphService.requireDb('Orchestrator.rotateSunsetSessions');
         return runSessionRotation({
-            db               : GraphService.db.storage.db,
-            deliver          : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
-            operatorPresence : OperatorPresenceService.getOperatorPresence(),
-            windowMs         : AiConfig.orchestrator.sessionRotation.windowMs,
-            minIntervalMs    : AiConfig.orchestrator.sessionRotation.minIntervalMs,
-            writeLog         : this.writeLog.bind(this),
-            publishDefectNote: note => this.publishDefectNote(note),
-            waitsLogged      : this.rotationWaitsLogged
+            db                : GraphService.db.storage.db,
+            deliver           : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
+            operatorPresence  : OperatorPresenceService.getOperatorPresence(),
+            windowMs          : AiConfig.orchestrator.sessionRotation.windowMs,
+            minIntervalMs     : AiConfig.orchestrator.sessionRotation.minIntervalMs,
+            writeLog          : this.writeLog.bind(this),
+            publishDefectNote : note => this.publishDefectNote(note),
+            readRotationRecord: readWakeRecord,
+            waitsLogged       : this.rotationWaitsLogged
         })
     }
 
