@@ -174,9 +174,9 @@ function formatPullRequestStateEcho(summary = {}) {
  * `unknown` for a non-abortable adapter while the underlying serialized promise settles; later
  * dispatches still remain queued behind that real completion.
  *
- * @param {Object} record Durable receiver record.
+ * @param {Object} record Durable receiver record (optional pre-built `record.digest` overrides `formatLocalWakeDigest(record.envelope)`).
  * @param {Object} [dependencies] Injectable host effects for tests.
- * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'failed'|'skipped',outcomeReason:String}>}
+ * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'failed'|'skipped'|'deferred',outcomeReason:String}>}
  *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured. The receiver
  *   accepts either, so the reason channel is additive and no caller needs updating to keep working.
  *   A skip always names its cause ({@link skipped}).
@@ -189,8 +189,11 @@ export async function dispatchLocalWake(record, dependencies = {}) {
     const timeoutMs      = adapterConfig.attemptTimeoutMs;
     const controller     = new AbortController();
     const rotation       = isSessionRotation(record?.envelope);
-    // A rotation types its own first prompt; a wake types the formatted digest.
-    const digest    = rotation ? rotationPrompt(record.envelope) : formatLocalWakeDigest(record?.envelope);
+    // A rotation types its own first prompt; a caller-supplied digest preserves coalesced
+    // wording and submit nonces; otherwise format the Shape-B envelope.
+    const digest = rotation
+        ? rotationPrompt(record.envelope)
+        : (typeof record?.digest === 'string' ? record.digest : formatLocalWakeDigest(record?.envelope));
     const abortable = meta.addressType === 'webhookUrl' || ABORTABLE_ADAPTERS.has(adapter);
 
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -292,7 +295,7 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         return {outcome: 'failed', outcomeReason: `session-rotate-unsupported-adapter:${adapter}`}
     }
     if (meta.addressType === 'webhookUrl' && meta.instanceAddress) {
-        await deliverWebhook({digest, effects, meta, signal});
+        await deliverWebhook({digest, effects, meta, record, signal});
         return 'delivered';
     }
     if (adapter === 'codex-app-server') {
@@ -324,7 +327,7 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         return 'delivered';
     }
     if (adapter === 'webhook') {
-        await deliverWebhook({digest, effects, meta, signal});
+        await deliverWebhook({digest, effects, meta, record, signal});
         return 'delivered';
     }
     if (adapter === 'osascript') {
@@ -352,6 +355,7 @@ async function deliverOpenCode({digest, effects, meta, record, signal}) {
     } catch (error) {
         if (!isConnectionRefused(error) || signal.aborted) throw error;
 
+        effects.log.warn?.(`[Wake Receiver] opencode-server target refused connection for ${record.subscriptionId}; re-reading the authoritative envelope once.`);
         await new Promise(resolve => setTimeout(resolve, OPENCODE_REBIND_SETTLE_MS));
 
         const rebound = await readOpenCodeEnvelope(effects, envelopePath);
@@ -629,14 +633,15 @@ async function deliverKimiPullBridge({digest, effects, meta, record}) {
  * @summary Delivers through a configured loopback webhook adapter.
  * @private
  */
-async function deliverWebhook({digest, effects, meta, signal}) {
+async function deliverWebhook({digest, effects, meta, record, signal}) {
     const url = new URL(meta.instanceAddress || meta.url || '');
     if (!LOOPBACK_HOSTS.has(url.hostname)) throw new Error('local webhook adapter requires loopback');
 
+    const payload  = record?.subscriptionId ? {subscriptionId: record.subscriptionId, digest} : {digest};
     const response = await effects.fetch(url, {
         method : 'POST',
         headers: {'content-type': 'application/json'},
-        body   : JSON.stringify({digest}),
+        body   : JSON.stringify(payload),
         signal
     });
     if (!response.ok) throw new Error(`local webhook adapter failed with HTTP ${response.status}`);
