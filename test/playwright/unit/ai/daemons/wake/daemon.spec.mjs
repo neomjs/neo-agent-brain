@@ -6,6 +6,7 @@ import { spawn, spawnSync }                                                     
 import crypto                                                                                  from 'crypto';
 import http                                                                                    from 'http';
 import os                                                                                      from 'os';
+import { pathToFileURL }                                                                       from 'url';
 import { collapseDuplicateShapeCRoutes, getActiveHarnessPresence, getNodesData, getEdgesData } from '../../../../../../ai/daemons/wake/queries.mjs';
 import { MESSAGE_WAKE_MAX_AGE_MS }                                                             from '../../../../../../ai/services/memory-core/wakeCoalescePolicy.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE }                                                         from '../../../../../../ai/graph/storage/constants.mjs';
@@ -32,6 +33,40 @@ import { withOutboxLock }                                                       
 // window derived from `attempts x poll interval = 6s`, which a 50ms cadence collapses to 100ms. That
 // is a real cross-file behaviour change, not a flake, and it is invisible when this file is run alone.
 const FAST_POLL_MS = '50';
+
+/**
+ * @summary Builds a Node `--import` data URL that primes `better-sqlite3` for the host OS before
+ * overriding `process.platform`. Priming first prevents `better-sqlite3` from looking up a foreign
+ * prebuild binary when a test simulates another platform (e.g. `darwin` on Linux CI or `linux` on macOS).
+ *
+ * @param {String} platform Target `process.platform` value.
+ * @returns {String}
+ */
+function platformPreloadImport(platform) {
+    const pkgUrl = pathToFileURL(path.resolve('package.json')).href;
+    const source = [
+        `import { createRequire } from 'node:module';`,
+        `const Database = createRequire(${JSON.stringify(pkgUrl)})('better-sqlite3');`,
+        `new Database(':memory:').close();`,
+        `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });`
+    ].join('');
+
+    return `data:text/javascript,${encodeURIComponent(source)}`;
+}
+
+const DARWIN_PLATFORM_IMPORT = platformPreloadImport('darwin');
+
+/**
+ * @summary Spawns the wake daemon with `process.platform === 'darwin'` for macOS-mocked `osascript` tests.
+ * @param {Object} env
+ * @returns {ChildProcess}
+ */
+function spawnDarwinDaemon(env) {
+    return spawn('node', ['--import', DARWIN_PLATFORM_IMPORT, 'ai/daemons/wake/daemon.mjs'], {
+        stdio: 'pipe',
+        env
+    });
+}
 
 /**
  * @summary Resolves once the spawned daemon has read its GraphLog watermark and entered the poll loop.
@@ -2429,6 +2464,55 @@ test.describe('Wake Daemon', () => {
         expect(output).toContain(subId);
     });
 
+    test('skips osascript delivery with osascript-needs-darwin on non-darwin hosts', async () => {
+        const agentId = '@test-agent-non-darwin-osascript';
+        const subId   = insertWakeSubscription(db, {
+            agentId,
+            harnessTargetMetadata: {
+                adapter       : 'osascript',
+                appName       : 'Claude',
+                coalesceWindow: 1
+            }
+        });
+
+        const binDir = path.join(DAEMON_DIR, 'bin');
+        fs.ensureDirSync(binDir);
+        const mockOsascriptPath = path.join(binDir, 'osascript');
+        const mockOutPath       = path.join(DAEMON_DIR, 'mock_non_darwin_osascript_out.json');
+        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
+        fs.chmodSync(mockOsascriptPath, 0o755);
+
+        daemonProcess = spawn('node', ['--import', platformPreloadImport('linux'), 'ai/daemons/wake/daemon.mjs'], {
+            stdio: 'pipe',
+            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR, NEO_WAKE_DAEMON_POLL_INTERVAL_MS: FAST_POLL_MS }
+        });
+
+        const skipPromise = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Daemon did not skip osascript delivery on linux within timeout')), 10000);
+            const inspect = data => {
+                const out = data.toString();
+                if (out.includes(`Skipped delivery for ${subId} via osascript: osascript-needs-darwin:linux`)) {
+                    clearTimeout(timeout);
+                    resolve(out);
+                }
+                if (out.includes(`[Wake Daemon] Delivered ${subId}`)) {
+                    clearTimeout(timeout);
+                    reject(new Error('Daemon delivered via osascript on non-darwin host'));
+                }
+            };
+
+            daemonProcess.stdout.on('data', inspect);
+            daemonProcess.stderr.on('data', inspect);
+            daemonProcess.on('error', reject);
+        });
+
+        await waitForDaemonReady(daemonProcess);
+        insertMessageWake(db, {agentId, subject: 'Non-Darwin Osascript Skip'});
+        await skipPromise;
+
+        expect(fs.existsSync(mockOutPath)).toBe(false);
+    });
+
     test('Antigravity chorded shortcut generates correct osascript using command and shift down', async () => {
         const subId   = 'sub_' + crypto.randomUUID();
         const agentId = '@test-agent-antigravity';
@@ -2466,10 +2550,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -3634,10 +3715,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver event within timeout')), 10000);
@@ -3736,10 +3814,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : {...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR}
-        });
+        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver the default Codex wake within timeout')), 10000);
@@ -3791,10 +3866,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', 'unexpected delivery');\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : {...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR}
-        });
+        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
 
         const refusalPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the ambiguous Codex wake within timeout')), 10000);
@@ -3840,10 +3912,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', 'unexpected delivery');\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : {...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR}
-        });
+        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
 
         const refusalPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the addressed-only Codex wake within timeout')), 10000);
@@ -3888,10 +3957,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver pid-addressed event within timeout')), 10000);
@@ -4002,10 +4068,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const deliveryPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver userDataDir wake despite a live process')), 10000);
@@ -4061,10 +4124,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_AI_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         const refusalPromise = new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the dead userDataDir wake within timeout')), 10000);
@@ -4344,10 +4404,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         // Wait for the fail-closed warning log line (proxy for the deliver-or-refuse decision).
         const refusalPromise = new Promise((resolve, reject) => {
@@ -4441,10 +4498,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -4556,10 +4610,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
@@ -4615,10 +4666,7 @@ test.describe('Wake Daemon', () => {
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
-        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
-            stdio: 'pipe',
-            env  : { ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR }
-        });
+        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
         let stdoutLog = '';
 
