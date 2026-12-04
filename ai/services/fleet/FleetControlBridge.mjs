@@ -27,7 +27,7 @@ import {
     createPublishSwitchStore
 } from './publishExecutor.mjs';
 import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
-import {FLEET_COCKPIT_SOURCES}                              from '../../../src/fleet/contract/cockpit.mjs';
+import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -1993,7 +1993,7 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     reply(params = {}) {
-        const executor   = this.getPublishExecutor() ?? createPublishExecutor({
+        const executor = this.getPublishExecutor() ?? createPublishExecutor({
                   resolveIdentityFamily: this.getPublishIdentityFamilyResolver()
               }),
               safeParams = (params && typeof params === 'object' && !Array.isArray(params))
@@ -2315,7 +2315,7 @@ class FleetControlBridge extends Base {
             return {
                 ...agent,
                 ...(!agent.displayName && entry?.identityDisplay?.displayName ? {displayName: entry.identityDisplay.displayName} : {}),
-                ...resolve(agent.githubUsername ?? agent.id, {harnessType: agent.harnessType, planeIdentity: entry?.identityDisplay ?? null}),
+                ...resolve(agent.githubUsername ?? agent.id, {planeIdentity: entry?.identityDisplay ?? null}),
                 participationStatus: entry?.participation?.status ?? null,
                 participationReason: entry?.participation?.reason ?? null,
                 participationSince : entry?.participation?.since ?? null,

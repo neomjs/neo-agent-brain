@@ -26,115 +26,68 @@ const resolverSourcePath = path.resolve(
 );
 
 /**
- * The ONE fleet↔identity display join seam: reads display family from the connected plane
- * (pre-joined `planeIdentity`, `presence` rows, or `identityNodes`), falling back only to a
- * declared single-vendor harness and otherwise emitting `'unknown'` explicitly.
+ * The ONE fleet↔identity display join seam: consumes the pre-joined `planeIdentity` projection
+ * from `fleetPresenceStateAdapter` via `FleetControlBridge.fleetRoster()`, emitting `'unknown'`
+ * explicitly whenever the plane cannot answer.
  */
 test.describe('ai/services/fleet/resolveIdentityDisplay — plane-sourced fleet↔identity display join', () => {
-    test('does not import static identityRoots or agentFamilyResolution', () => {
+    test('does not import static identityRoots, agentFamilyResolution, or harness family fallback', () => {
         const source = readFileSync(resolverSourcePath, 'utf8');
 
         expect(source).not.toMatch(/identityRoots/);
         expect(source).not.toMatch(/IDENTITIES/);
         expect(source).not.toMatch(/resolveResidentFamilyById/);
         expect(source).not.toMatch(/agentFamilyResolution/);
+        expect(source).not.toMatch(/resolveHarnessFamily/);
     });
 
-    test('resolves an outside operator roster from planeIdentity, presence, and identityNodes without leaking local team seeds', () => {
+    test('resolves an outside operator roster strictly from pre-joined planeIdentity without leaking local team seeds', () => {
         const externalRoster = [
-            {login: 'acme-alpha', id: '@acme-alpha', family: 'claude', conflictingHarness: 'codex-desktop'},
-            {login: 'acme-beta',  id: '@acme-beta',  family: 'gemini', conflictingHarness: 'claude-code'},
-            {login: 'acme-gamma', id: '@acme-gamma', family: 'gpt',    conflictingHarness: 'antigravity'}
-        ];
-
-        // 1. Pre-joined planeIdentity (from fleetPresenceStateAdapter entry.identityDisplay)
-        for (const seat of externalRoster) {
-            expect(resolveIdentityDisplay(seat.login, {
-                planeIdentity: {family: seat.family, displayName: seat.login},
-                harnessType  : seat.conflictingHarness
-            })).toEqual({family: seat.family, engineTag: null});
-        }
-
-        // 2. Plane who_is_online payload ({agents: [...]}) and adapter output ({states: [...]})
-        const presencePayload = {
-            agents: externalRoster.map(seat => ({identity: seat.id, family: seat.family, state: 'online'}))
-        };
-        const presenceStates = {
-            states: externalRoster.map(seat => ({
-                agentId        : seat.login,
-                identityDisplay: {family: seat.family, displayName: seat.login}
-            }))
-        };
-
-        for (const seat of externalRoster) {
-            expect(resolveIdentityDisplay(seat.login, {
-                presence   : presencePayload,
-                harnessType: seat.conflictingHarness
-            })).toEqual({family: seat.family, engineTag: null});
-
-            expect(resolveIdentityDisplay(seat.id, {
-                presence   : presenceStates,
-                harnessType: seat.conflictingHarness
-            })).toEqual({family: seat.family, engineTag: null});
-        }
-
-        // 3. Plane-read AgentIdentity graph nodes
-        const identityNodes = [
-            {id: '@acme-alpha', type: 'AgentIdentity', properties: {modelFamily: 'claude', githubLogin: 'acme-alpha'}},
-            {id: '@acme-beta',  type: 'AgentIdentity', properties: {modelFamily: 'gemini', githubLogin: '@acme-beta'}},
-            {id: '@acme-gamma-node', type: 'AgentIdentity', properties: {modelFamily: 'gpt', githubLogin: 'acme-gamma'}}
+            {login: 'acme-alpha', family: 'claude'},
+            {login: 'acme-beta',  family: 'gemini'},
+            {login: 'acme-gamma', family: 'gpt'}
         ];
 
         for (const seat of externalRoster) {
             expect(resolveIdentityDisplay(seat.login, {
-                identityNodes,
-                harnessType: seat.conflictingHarness
+                planeIdentity: {family: seat.family, displayName: seat.login}
             })).toEqual({family: seat.family, engineTag: null});
         }
 
-        // Local team handles absent from the outside operator's plane must NOT resolve from static seeds
+        // Local team handles with no planeIdentity answer never resolve from static seeds
         for (const localHandle of ['neo-gpt-euclid', '@neo-opus-ada', 'neo-gemini-julia']) {
-            expect(resolveIdentityDisplay(localHandle, {
-                presence     : presencePayload,
-                identityNodes,
-                harnessType  : 'opencode'
-            })).toEqual({family: UNKNOWN_IDENTITY_FAMILY, engineTag: null});
-        }
-    });
-
-    test('falls back to a declared single-vendor harness only when the plane has no answer', () => {
-        for (const [harnessType, family] of [
-            ['codex-desktop', 'gpt'],
-            ['claude-code', 'claude'],
-            ['kimi-code', 'kimi'],
-            ['antigravity', 'gemini']
-        ]) {
-            expect(resolveIdentityDisplay('freshly-defined-fleet-agent', {harnessType})).toEqual({
-                family,
+            expect(resolveIdentityDisplay(localHandle, {planeIdentity: null})).toEqual({
+                family   : UNKNOWN_IDENTITY_FAMILY,
                 engineTag: null
             });
         }
     });
 
-    test('any-provider, unknown, or absent harness and unanswered plane rows emit explicit unknown — never null or empty string', () => {
+    test('absent or unclassified planeIdentity emits explicit unknown even when a single-vendor harness is passed', () => {
         expect(UNKNOWN_IDENTITY_FAMILY).toBe('unknown');
 
-        for (const harnessType of ['opencode', 'native-neo', 'unknown-harness', undefined, null]) {
-            const result = resolveIdentityDisplay('freshly-defined-fleet-agent', {harnessType});
+        for (const harnessType of ['codex', 'codex-desktop', 'claude-code', 'kimi-code', 'antigravity', 'opencode', 'native-neo', undefined, null]) {
+            const absentResult = resolveIdentityDisplay('freshly-defined-fleet-agent', {harnessType, planeIdentity: null});
 
-            expect(result).toEqual({family: 'unknown', engineTag: null});
-            expect(result.family).not.toBeNull();
-            expect(result.family).not.toBe('');
+            expect(absentResult).toEqual({family: 'unknown', engineTag: null});
+            expect(absentResult.family).not.toBeNull();
+            expect(absentResult.family).not.toBe('');
+
+            const unclassifiedResult = resolveIdentityDisplay('acme-alpha', {
+                harnessType,
+                planeIdentity: {family: null, displayName: 'Alpha'}
+            });
+
+            expect(unclassifiedResult).toEqual({family: 'unknown', engineTag: null});
         }
 
-        // Omitted options and plane row with family: null
+        // Omitted options, blank plane family, and non-string inputs all degrade cleanly to explicit unknown
         expect(resolveIdentityDisplay('freshly-defined-fleet-agent')).toEqual({family: 'unknown', engineTag: null});
-        expect(resolveIdentityDisplay('acme-alpha', {
-            planeIdentity: {family: null, displayName: 'Alpha'},
-            harnessType  : 'opencode'
-        })).toEqual({family: 'unknown', engineTag: null});
+        expect(resolveIdentityDisplay('acme-alpha', {planeIdentity: {family: '   ', displayName: 'Alpha'}})).toEqual({
+            family   : 'unknown',
+            engineTag: null
+        });
 
-        // Non-string / absent inputs degrade cleanly to explicit unknown
         for (const badId of [null, undefined, 42, '   ']) {
             expect(resolveIdentityDisplay(badId)).toEqual({family: 'unknown', engineTag: null});
         }
