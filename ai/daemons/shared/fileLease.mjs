@@ -540,20 +540,35 @@ function classifyGuardedLeaseReadError(err) {
     return {status: 'unreadable', active: false, stale: true, lease: null, error: err.message};
 }
 
-function classifyGuardedLeaseRaw(raw, {isStale}) {
-    try {
-        const lease = JSON.parse(raw);
-        const stale = Boolean(isStale(lease));
+function assertStalePredicate(isStale, fnName) {
+    if (typeof isStale !== 'function') {
+        throw new TypeError(`${fnName}: isStale predicate function is required.`);
+    }
+}
 
-        return {
-            status: stale ? 'stale' : 'active',
-            active: !stale,
-            stale,
-            lease
-        };
+function assertNonEmptyToken(token, guardErrorPrefix) {
+    if (typeof token !== 'string' || !token.trim()) {
+        throw new TypeError(`${guardErrorPrefix}: a non-empty string token is required.`);
+    }
+}
+
+function classifyGuardedLeaseRaw(raw, {isStale}) {
+    let lease;
+
+    try {
+        lease = JSON.parse(raw);
     } catch (err) {
         return {status: 'malformed', active: false, stale: true, lease: null, error: err.message};
     }
+
+    const stale = Boolean(isStale(lease));
+
+    return {
+        status: stale ? 'stale' : 'active',
+        active: !stale,
+        stale,
+        lease
+    };
 }
 
 function formatGuardedAcquireOutcome(previousStatus, lease) {
@@ -574,7 +589,11 @@ function checkGuardedLeaseOwnership(current, token, tokenField, flagName) {
         return {status: 'missing', [flagName]: false};
     }
 
-    if (!current.lease || current.lease[tokenField] !== token) {
+    const storedToken = current.lease && typeof current.lease[tokenField] === 'string'
+        ? current.lease[tokenField]
+        : '';
+
+    if (!storedToken || typeof token !== 'string' || !token.trim() || storedToken !== token) {
         return {status: 'not-owner', [flagName]: false, lease: current.lease};
     }
 
@@ -599,12 +618,18 @@ function writeExclusiveGuardedLeaseSync(leasePath, payload, fsModule) {
  * @param {Function} options.isStale Predicate `(lease) => boolean` classifying whether a parsed lease is stale.
  * @returns {Promise<Object>}
  */
-export async function inspectGuardedFileLease({leasePath, fsModule = fs, isStale}) {
+export async function inspectGuardedFileLease({leasePath, fsModule = fs, isStale} = {}) {
+    assertStalePredicate(isStale, 'inspectGuardedFileLease');
+
+    let raw;
+
     try {
-        return classifyGuardedLeaseRaw(await fsModule.readFile(leasePath, 'utf8'), {isStale});
+        raw = await fsModule.readFile(leasePath, 'utf8');
     } catch (err) {
         return classifyGuardedLeaseReadError(err);
     }
+
+    return classifyGuardedLeaseRaw(raw, {isStale});
 }
 
 /**
@@ -612,12 +637,18 @@ export async function inspectGuardedFileLease({leasePath, fsModule = fs, isStale
  * @param {Object} options See {@link inspectGuardedFileLease}.
  * @returns {Object}
  */
-export function inspectGuardedFileLeaseSync({leasePath, fsModule = fs, isStale}) {
+export function inspectGuardedFileLeaseSync({leasePath, fsModule = fs, isStale} = {}) {
+    assertStalePredicate(isStale, 'inspectGuardedFileLeaseSync');
+
+    let raw;
+
     try {
-        return classifyGuardedLeaseRaw(fsModule.readFileSync(leasePath, 'utf8'), {isStale});
+        raw = fsModule.readFileSync(leasePath, 'utf8');
     } catch (err) {
         return classifyGuardedLeaseReadError(err);
     }
+
+    return classifyGuardedLeaseRaw(raw, {isStale});
 }
 
 /**
@@ -630,7 +661,9 @@ export function inspectGuardedFileLeaseSync({leasePath, fsModule = fs, isStale})
  * @param {Function} options.isStale Predicate `(lease) => boolean` classifying whether an existing lease is stale.
  * @returns {Promise<Object>}
  */
-export async function acquireGuardedFileLease({leasePath, lease, fsModule = fs, guardStaleAfterMs, isStale}) {
+export async function acquireGuardedFileLease({leasePath, lease, fsModule = fs, guardStaleAfterMs, isStale} = {}) {
+    assertStalePredicate(isStale, 'acquireGuardedFileLease');
+
     const payload = JSON.stringify(lease, null, 2);
 
     try {
@@ -689,7 +722,9 @@ export async function acquireGuardedFileLease({leasePath, lease, fsModule = fs, 
  * @param {Object} options See {@link acquireGuardedFileLease}.
  * @returns {Object}
  */
-export function acquireGuardedFileLeaseSync({leasePath, lease, fsModule = fs, guardStaleAfterMs, isStale}) {
+export function acquireGuardedFileLeaseSync({leasePath, lease, fsModule = fs, guardStaleAfterMs, isStale} = {}) {
+    assertStalePredicate(isStale, 'acquireGuardedFileLeaseSync');
+
     const payload = JSON.stringify(lease, null, 2);
 
     try {
@@ -750,9 +785,12 @@ async function runGuardedTokenMutation({
     flagName,
     fsModule   = fs,
     guardStaleAfterMs,
-    isStale,
+    isStale    = () => false,
     guardErrorPrefix
 }, onOwned) {
+    assertNonEmptyToken(token, guardErrorPrefix);
+    assertStalePredicate(isStale, guardErrorPrefix);
+
     const guardEntry = await enterLifecycleGuard({leasePath, fsModule, guardStaleAfterMs});
     if (!guardEntry) {
         throw new Error(`${guardErrorPrefix} could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
@@ -780,9 +818,12 @@ function runGuardedTokenMutationSync({
     flagName,
     fsModule   = fs,
     guardStaleAfterMs,
-    isStale,
+    isStale    = () => false,
     guardErrorPrefix
 }, onOwned) {
+    assertNonEmptyToken(token, guardErrorPrefix);
+    assertStalePredicate(isStale, guardErrorPrefix);
+
     const guardEntry = enterLifecycleGuardSync({leasePath, fsModule, guardStaleAfterMs});
     if (!guardEntry) {
         throw new Error(`${guardErrorPrefix} could not enter the lifecycle guard: ${lifecycleGuardPath(leasePath)}`);
@@ -854,7 +895,11 @@ export function releaseGuardedFileLeaseSync(options) {
  * @param {String} [options.guardErrorPrefix='File lease renewal'] Prefix for guard-contention errors.
  * @returns {Promise<Object>}
  */
-export async function renewGuardedFileLease(options) {
+export async function renewGuardedFileLease(options = {}) {
+    if (typeof options.buildRenewedLease !== 'function') {
+        throw new TypeError('renewGuardedFileLease: buildRenewedLease factory function is required.');
+    }
+
     return runGuardedTokenMutation(
         {guardErrorPrefix: 'File lease renewal', ...options, flagName: 'renewed'},
         async (current, fsModule) => {
@@ -873,7 +918,11 @@ export async function renewGuardedFileLease(options) {
  * @param {Object} options See {@link renewGuardedFileLease}.
  * @returns {Object}
  */
-export function renewGuardedFileLeaseSync(options) {
+export function renewGuardedFileLeaseSync(options = {}) {
+    if (typeof options.buildRenewedLease !== 'function') {
+        throw new TypeError('renewGuardedFileLeaseSync: buildRenewedLease factory function is required.');
+    }
+
     return runGuardedTokenMutationSync(
         {guardErrorPrefix: 'File lease renewal', ...options, flagName: 'renewed'},
         (current, fsModule) => {

@@ -827,4 +827,69 @@ test.describe('guarded file lease core (sync + async)', () => {
             globalThis.Date = RealDate;
         }
     });
+
+    test('guarded mutators fail closed when caller token, stored token, or isStale predicate is missing (sync + async)', async () => {
+        const dir       = await fs.mkdtemp(path.join(os.tmpdir(), 'guarded-lease-preconditions-'));
+        const leasePath = path.join(dir, 'lease.json');
+        const original  = JSON.stringify({owner: 'holder-without-token', pid: 42}, null, 2);
+
+        try {
+            await fs.writeFile(leasePath, original, 'utf8');
+
+            // Omitted or blank caller token fails before mutating even when stored lease also lacks token
+            await expect(releaseGuardedFileLease({leasePath})).rejects.toThrow(TypeError);
+            expect(() => releaseGuardedFileLeaseSync({leasePath})).toThrow(TypeError);
+            await expect(releaseGuardedFileLease({leasePath, token: '   '})).rejects.toThrow(TypeError);
+            expect(() => releaseGuardedFileLeaseSync({leasePath, token: ''})).toThrow(TypeError);
+
+            await expect(renewGuardedFileLease({
+                leasePath,
+                buildRenewedLease: current => ({...current, renewed: true})
+            })).rejects.toThrow(TypeError);
+            expect(() => renewGuardedFileLeaseSync({
+                leasePath,
+                buildRenewedLease: current => ({...current, renewed: true})
+            })).toThrow(TypeError);
+
+            // Valid caller token against a stored lease lacking a token field returns not-owner without mutating
+            await expect(releaseGuardedFileLease({leasePath, token: 'caller-token'}))
+                .resolves.toMatchObject({status: 'not-owner', released: false});
+            expect(releaseGuardedFileLeaseSync({leasePath, token: 'caller-token'}))
+                .toMatchObject({status: 'not-owner', released: false});
+            await expect(renewGuardedFileLease({
+                leasePath,
+                token            : 'caller-token',
+                buildRenewedLease: current => ({...current, renewed: true})
+            })).resolves.toMatchObject({status: 'not-owner', renewed: false});
+            expect(renewGuardedFileLeaseSync({
+                leasePath,
+                token            : 'caller-token',
+                buildRenewedLease: current => ({...current, renewed: true})
+            })).toMatchObject({status: 'not-owner', renewed: false});
+
+            // Omitted isStale fails closed at acquire/inspect and never treats a valid file as malformed
+            await expect(acquireGuardedFileLease({leasePath, lease: {owner: 'attacker', token: 't2'}}))
+                .rejects.toThrow(TypeError);
+            expect(() => acquireGuardedFileLeaseSync({leasePath, lease: {owner: 'attacker', token: 't2'}}))
+                .toThrow(TypeError);
+            await expect(inspectGuardedFileLease({leasePath})).rejects.toThrow(TypeError);
+            expect(() => inspectGuardedFileLeaseSync({leasePath})).toThrow(TypeError);
+
+            // Throwing isStale predicate propagates instead of misclassifying a valid JSON file as malformed
+            const boom = () => {
+                throw new Error('predicate-boom');
+            };
+            await expect(inspectGuardedFileLease({leasePath, isStale: boom})).rejects.toThrow('predicate-boom');
+            expect(() => inspectGuardedFileLeaseSync({leasePath, isStale: boom})).toThrow('predicate-boom');
+            await expect(acquireGuardedFileLease({leasePath, lease: {owner: 'attacker'}, isStale: boom}))
+                .rejects.toThrow('predicate-boom');
+            expect(() => acquireGuardedFileLeaseSync({leasePath, lease: {owner: 'attacker'}, isStale: boom}))
+                .toThrow('predicate-boom');
+
+            // Lease file remains completely intact after every refused operation
+            expect(await fs.readFile(leasePath, 'utf8')).toBe(original);
+        } finally {
+            await fs.remove(dir);
+        }
+    });
 });
