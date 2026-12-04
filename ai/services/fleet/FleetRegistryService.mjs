@@ -548,6 +548,13 @@ class FleetRegistryService extends Base {
         }
         if (this.registryUnreadable) throw this.registryMutationRefusal('defineAgent');
 
+        // Establish the empty registry before the first credential write. A failed create can
+        // leave credentials behind, and absence would then be indistinguishable from lost custody.
+        if (!fs.existsSync(this.registryPath())) {
+            mutation.assertCurrent();
+            writeFileAtomicSync(this.registryPath(), '{"agents":{}}', {fsync: true});
+        }
+
         // the operator before anything else is written: a create never succeeds without it recorded
         const claimed = SeatOperatorRegistryService.claim({principal: admission?.ownerPrincipal ?? null, seatId: agentId});
 
