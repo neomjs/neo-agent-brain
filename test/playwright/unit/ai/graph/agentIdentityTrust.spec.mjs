@@ -20,6 +20,7 @@ import * as core                       from 'neo.mjs/src/core/_export.mjs';
 import {TRUST_TIERS, TRUST_TIER_ORDER} from '../../../../../ai/graph/trustTiers.mjs';
 import {
     TRUST_TIER_RANKS,
+    buildConservativeTrustByLogin,
     normalizeTrustLogin,
     readGraphIdentityTrustByLogin,
     resolveGraphNodeTrustTier,
@@ -30,8 +31,10 @@ import {
 } from '../../../../../ai/graph/agentIdentityTrust.mjs';
 import GraphService            from '../../../../../ai/services/memory-core/GraphService.mjs';
 import MemoryService           from '../../../../../ai/services/memory-core/MemoryService.mjs';
+import StorageRouter           from '../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
 import SessionService          from '../../../../../ai/services/memory-core/SessionService.mjs';
 import WakeSubscriptionService from '../../../../../ai/services/memory-core/WakeSubscriptionService.mjs';
+import RequestContextService   from '../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
 import {
     buildConceptTouchMeasurement,
     readTaggedConceptGraph,
@@ -463,6 +466,212 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         } finally {
             await client.close();
             client.destroy();
+            db.close();
+        }
+    });
+
+    test('RA-1: conflicting current logins resolve conservatively regardless of row order across local, remote, and concept readers; dormant ambiguous former-login never falls through to reclaimed exact row', async () => {
+        const externalRow = {
+            id        : '@conflict-ext',
+            label     : 'AgentIdentity',
+            properties: {accountType: 'agent', githubLogin: '@Shared-Login', trustTier: TRUST_TIERS.EXTERNAL}
+        };
+        const peerRow = {
+            id        : '@conflict-peer',
+            label     : 'AgentIdentity',
+            properties: {accountType: 'agent', githubLogin: 'shared-login', trustTier: TRUST_TIERS.PEER_TRUSTED}
+        };
+        const unclassifiedRow = {
+            id        : '@conflict-uncl',
+            label     : 'AgentIdentity',
+            properties: {accountType: 'agent', githubLogin: '@Partial-Login', trustTier: TRUST_TIERS.UNCLASSIFIED}
+        };
+        const peerPartialRow = {
+            id        : '@conflict-partial-peer',
+            label     : 'AgentIdentity',
+            properties: {accountType: 'agent', githubLogin: 'partial-login', trustTier: TRUST_TIERS.PEER_TRUSTED}
+        };
+        const positiveRow = {
+            id        : '@clean-peer',
+            label     : 'AgentIdentity',
+            properties: {accountType: 'agent', githubLogin: '@clean-peer', trustTier: TRUST_TIERS.PEER_TRUSTED}
+        };
+        const negativeRow = {
+            id        : '@clean-ext',
+            label     : 'AgentIdentity',
+            properties: {accountType: 'agent', githubLogin: '@clean-ext', trustTier: TRUST_TIERS.EXTERNAL}
+        };
+
+        const forwardNodes = [externalRow, peerRow, unclassifiedRow, peerPartialRow, positiveRow, negativeRow];
+        const reverseNodes = [peerRow, externalRow, peerPartialRow, unclassifiedRow, positiveRow, negativeRow];
+
+        for (const ordered of [forwardNodes, reverseNodes]) {
+            const localMap   = trustByLogin(ordered);
+            const conceptMap = trustByNodeKeys(ordered);
+
+            expect(localMap.get('shared-login')).toBe(TRUST_TIERS.EXTERNAL);
+            expect(classifyAuthorTrust('Shared-Login', {trustByLogin: localMap})).toBe(TRUST_TIERS.EXTERNAL);
+            expect(localMap.has('partial-login')).toBe(false);
+            expect(localMap.get('clean-peer')).toBe(TRUST_TIERS.PEER_TRUSTED);
+            expect(localMap.get('clean-ext')).toBe(TRUST_TIERS.EXTERNAL);
+
+            expect(conceptMap.get('shared-login')).toBe(TRUST_TIERS.EXTERNAL);
+            expect(conceptMap.get('partial-login')).toBe(TRUST_TIERS.UNCLASSIFIED);
+            expect(conceptMap.get('clean-peer')).toBe(TRUST_TIERS.PEER_TRUSTED);
+            expect(conceptMap.get('clean-ext')).toBe(TRUST_TIERS.EXTERNAL);
+            expect(resolveAggregateTrustTier(
+                [{id: 'm1', type: 'MESSAGE', properties: {from: '@SHARED-LOGIN'}}],
+                {identityNodes: ordered}
+            )).toBe(TRUST_TIERS.EXTERNAL);
+
+            // Remote projection agrees in both row orders
+            const projectedAgents = ordered.map(node => ({
+                identity   : node.id,
+                githubLogin: node.properties.githubLogin,
+                trustTier  : node.properties.trustTier
+            }));
+            const client = createVerboseClient({
+                whoIsOnline: () => ({agents: projectedAgents})
+            });
+
+            try {
+                const remoteMap = await client.readIdentityTrustByLogin({maxAgeMs: 0});
+
+                expect(remoteMap.get('shared-login')).toBe(TRUST_TIERS.EXTERNAL);
+                expect(classifyAuthorTrust('shared-login', {trustByLogin: remoteMap})).toBe(TRUST_TIERS.EXTERNAL);
+                expect(remoteMap.has('partial-login')).toBe(false);
+                expect(remoteMap.get('clean-peer')).toBe(TRUST_TIERS.PEER_TRUSTED);
+                expect(remoteMap.get('clean-ext')).toBe(TRUST_TIERS.EXTERNAL);
+                expect(buildConservativeTrustByLogin(projectedAgents)).toEqual(localMap);
+            } finally {
+                await client.close();
+                client.destroy();
+            }
+        }
+
+        // Dormant former-login ambiguity with a reclaimed exact row must stay unclassified;
+        // active exact-only mode still resolves the reclaimed exact row.
+        const db = createGraphDb();
+
+        try {
+            seedIdentity(db, '@reclaimed', {
+                accountType: 'human',
+                githubLogin: 'reclaimed',
+                trustTier  : TRUST_TIERS.OWNER
+            });
+            seedIdentity(db, '@claim-a', {
+                accountType : 'agent',
+                githubLogin : 'claim-a',
+                formerLogins: ['@reclaimed'],
+                trustTier   : TRUST_TIERS.PEER_TRUSTED
+            });
+            seedIdentity(db, '@claim-b', {
+                accountType : 'agent',
+                githubLogin : 'claim-b',
+                formerLogins: ['@reclaimed'],
+                trustTier   : TRUST_TIERS.PEER_TRUSTED
+            });
+
+            expect(resolveGraphNodeTrustTier(db, '@reclaimed', {
+                allowFormerLogins : true,
+                preferFormerLogins: true
+            })).toBe(TRUST_TIERS.UNCLASSIFIED);
+
+            expect(resolveGraphNodeTrustTier(db, '@reclaimed', {
+                allowFormerLogins : false,
+                preferFormerLogins: false
+            })).toBe(TRUST_TIERS.OWNER);
+        } finally {
+            db.close();
+        }
+    });
+
+    test('RA-2: MemoryService.queryMemories bounds identity roster reads to one snapshot per query and observes newly inserted identities on the next query', async () => {
+        const db          = createGraphDb();
+        const origMem     = StorageRouter.getMemoryCollection;
+        const origMiniSum = MemoryService._getMiniSummariesByIds;
+
+        try {
+            for (let i = 0; i < 20; i++) {
+                seedIdentity(db, `@peer-${i}`, {
+                    accountType: 'agent',
+                    githubLogin: `peer-${i}`,
+                    trustTier  : TRUST_TIERS.PEER_TRUSTED
+                });
+            }
+
+            let   agentIdentityReads = 0;
+            const originalPrepare    = db.prepare.bind(db);
+            db.prepare = function(sql, ...rest) {
+                if (typeof sql === 'string' && sql.includes(`json_extract(data, '$.label') = 'AgentIdentity'`)) {
+                    agentIdentityReads++;
+                }
+                return originalPrepare(sql, ...rest);
+            };
+
+            GraphService.db = {storage: {db}, nodes: new Map()};
+
+            const rows = [
+                {id: 'm0', agentIdentity: '@peer-0'},
+                {id: 'm1', agentIdentity: '@peer-1'},
+                {id: 'm2', agentIdentity: '@peer-2'},
+                {id: 'm3', agentIdentity: '@late-joiner'}
+            ];
+
+            StorageRouter.getMemoryCollection = async () => ({
+                query: async () => ({
+                    ids      : [rows.map(r => r.id)],
+                    distances: [[0.1, 0.2, 0.3, 0.4]],
+                    metadatas: [rows.map((r, idx) => ({
+                        sessionId    : `s-${idx}`,
+                        timestamp    : 1700000000000 + idx,
+                        prompt       : `p-${idx}`,
+                        thought      : `t-${idx}`,
+                        response     : `r-${idx}`,
+                        type         : 'agent-interaction',
+                        agentIdentity: r.agentIdentity,
+                        userId       : 'peer-0'
+                    }))]
+                })
+            });
+            MemoryService._getMiniSummariesByIds = () => new Map();
+
+            const firstRes = await RequestContextService.run({agentIdentityNodeId: '@peer-0', userId: 'peer-0'}, () =>
+                MemoryService.queryMemories({
+                    query       : 'bounded roster read probe',
+                    nResults    : 4,
+                    minTrustTier: TRUST_TIERS.PEER_TRUSTED,
+                    detail      : 'full'
+                })
+            );
+
+            expect(firstRes.results.map(r => r.id)).toEqual(['m0', 'm1', 'm2']);
+            expect(firstRes.results.every(r => r.trustTier === TRUST_TIERS.PEER_TRUSTED)).toBe(true);
+            expect(agentIdentityReads).toBe(1);
+
+            // Live graph update is visible on the next query, still using exactly 1 roster read
+            seedIdentity(db, '@late-joiner', {
+                accountType: 'agent',
+                githubLogin: 'late-joiner',
+                trustTier  : TRUST_TIERS.PEER_TRUSTED
+            });
+            agentIdentityReads = 0;
+
+            const secondRes = await RequestContextService.run({agentIdentityNodeId: '@peer-0', userId: 'peer-0'}, () =>
+                MemoryService.queryMemories({
+                    query       : 'bounded roster read probe',
+                    nResults    : 4,
+                    minTrustTier: TRUST_TIERS.PEER_TRUSTED,
+                    detail      : 'full'
+                })
+            );
+
+            expect(secondRes.results.map(r => r.id)).toEqual(['m0', 'm1', 'm2', 'm3']);
+            expect(secondRes.results[3].trustTier).toBe(TRUST_TIERS.PEER_TRUSTED);
+            expect(agentIdentityReads).toBe(1);
+        } finally {
+            StorageRouter.getMemoryCollection    = origMem;
+            MemoryService._getMiniSummariesByIds = origMiniSum;
             db.close();
         }
     });

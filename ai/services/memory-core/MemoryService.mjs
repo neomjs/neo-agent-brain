@@ -38,7 +38,7 @@ import aiConfig                                                 from '../../mcp/
 import {readSecretCarrier}                                      from '../shared/secretCarrier.mjs';
 import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {TRUST_TIERS, TRUST_TIER_ORDER}                          from '../../graph/trustTiers.mjs';
-import {resolveGraphNodeTrustTier}                              from '../../graph/agentIdentityTrust.mjs';
+import {readSafeAgentIdentityNodes, resolveGraphNodeTrustTier}  from '../../graph/agentIdentityTrust.mjs';
 import {normalizeAgentIdentityNodeId}                           from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {isSubjectSelectionActive}                               from './helpers/subjectBinding.mjs';
 
@@ -470,20 +470,24 @@ class MemoryService extends Base {
      * cannot be read), only exact node matches resolve and former spellings confer no tier.
      *
      * @param {Object} metadata Chroma metadata row.
+     * @param {Object} [trustContext] Optional per-query pre-read identity snapshot `{nodes, confersFormer}`.
      * @returns {String} Trust tier, or `unclassified` when no matching graph node exists.
      */
-    static resolveMemoryTrustTier(metadata) {
+    static resolveMemoryTrustTier(metadata, trustContext = null) {
         const rawId = typeof metadata?.agentIdentity === 'string' ? metadata.agentIdentity.trim() : '';
 
         if (!rawId) {
             return TRUST_TIERS.UNCLASSIFIED;
         }
 
-        const confersFormer = formerLoginsConferTrust();
+        const
+            nodes         = Array.isArray(trustContext?.nodes) ? trustContext.nodes : null,
+            confersFormer = typeof trustContext?.confersFormer === 'boolean' ? trustContext.confersFormer : formerLoginsConferTrust();
 
-        return resolveGraphNodeTrustTier(GraphService.db?.storage?.db, rawId, {
+        return resolveGraphNodeTrustTier(nodes ? null : GraphService.db?.storage?.db, rawId, {
             allowFormerLogins : confersFormer,
-            preferFormerLogins: confersFormer
+            preferFormerLogins: confersFormer,
+            nodes
         });
     }
 
@@ -491,14 +495,15 @@ class MemoryService extends Base {
      * @summary Returns true when a row satisfies the optional minimum trust threshold.
      * @param {Object} metadata Chroma metadata row.
      * @param {String|undefined} minTrustTier Optional minimum accepted trust tier.
+     * @param {Object} [trustContext] Optional per-query pre-read identity snapshot `{nodes, confersFormer}`.
      * @returns {Boolean}
      */
-    static matchesMinTrustTier(metadata, minTrustTier) {
+    static matchesMinTrustTier(metadata, minTrustTier, trustContext = null) {
         if (!minTrustTier) {
             return true;
         }
 
-        return this.trustTierRanks.get(this.resolveMemoryTrustTier(metadata)) <= this.trustTierRanks.get(minTrustTier);
+        return this.trustTierRanks.get(this.resolveMemoryTrustTier(metadata, trustContext)) <= this.trustTierRanks.get(minTrustTier);
     }
 
     /**
@@ -2825,12 +2830,17 @@ class MemoryService extends Base {
                 if (compositeScores) compositeScores = live.map(i => compositeScores[i]);
             }
 
+            const trustContext = {
+                nodes        : readSafeAgentIdentityNodes(GraphService.db?.storage?.db),
+                confersFormer: formerLoginsConferTrust()
+            };
+
             if ((userId && policy === 'legacy') || minTrustTier) {
                 const filteredIndices = [];
                 for (let i = 0; i < metadatas.length; i++) {
                     const metaUserId  = metadatas[i]?.userId;
                     const tenantMatch = !userId || policy !== 'legacy' || !metaUserId || metaUserId === userId || metaUserId === SHARED_USER_ID;
-                    const trustMatch  = this.constructor.matchesMinTrustTier(metadatas[i], minTrustTier);
+                    const trustMatch  = this.constructor.matchesMinTrustTier(metadatas[i], minTrustTier, trustContext);
 
                     if (tenantMatch && trustMatch) {
                         filteredIndices.push(i);
@@ -2891,7 +2901,7 @@ class MemoryService extends Base {
                     ? Number(Number(compositeScores[index]).toFixed(6))
                     : undefined;
                 const rowIdentity = metadata.agentIdentity || null;
-                const trustTier   = this.constructor.resolveMemoryTrustTier(metadata);
+                const trustTier   = this.constructor.resolveMemoryTrustTier(metadata, trustContext);
                 const timestamp   = resolveRowTimestamp(metadata);
 
                 if (timestamp === null) {
@@ -2934,8 +2944,8 @@ class MemoryService extends Base {
                         sessionId,
                         minTrustTier,
                         sharedUserId       : SHARED_USER_ID,
-                        resolveTrustTier   : metadata      => this.constructor.resolveMemoryTrustTier(metadata),
-                        matchesMinTrustTier: (metadata, m) => this.constructor.matchesMinTrustTier(metadata, m)
+                        resolveTrustTier   : metadata      => this.constructor.resolveMemoryTrustTier(metadata, trustContext),
+                        matchesMinTrustTier: (metadata, m) => this.constructor.matchesMinTrustTier(metadata, m, trustContext)
                     }),
                     emit: retrievalEvent => logger.info?.('[MemoryService] concept-walk retrieval', retrievalEvent)
                 });

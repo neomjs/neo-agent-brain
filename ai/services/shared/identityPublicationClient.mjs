@@ -6,10 +6,9 @@ import {stringifyCanonicalJson}                                                 
 import {familyAdmissionKey, familyLineageHead, familyMembershipKey, familySubjectStateKey} from './identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationBinding, isIdentityPublicationIdentifier,
     isIdentityPublicationSubject} from './identityPublicationOperation.mjs';
-import {buildFamilyProjection}                 from '../../graph/identityFamilyProjection.mjs';
-import {validateFoundingFamilySeed}            from '../../graph/identityFoundingSeed.mjs';
-import {TRUST_TIERS}                           from '../../graph/trustTiers.mjs';
-import {TRUST_TIER_RANKS, normalizeTrustLogin} from '../../graph/agentIdentityTrust.mjs';
+import {buildFamilyProjection}         from '../../graph/identityFamilyProjection.mjs';
+import {validateFoundingFamilySeed}    from '../../graph/identityFoundingSeed.mjs';
+import {buildConservativeTrustByLogin} from '../../graph/agentIdentityTrust.mjs';
 
 /**
  * @module ai/services/shared/identityPublicationClient
@@ -530,15 +529,7 @@ class IdentityPublicationClient extends Base {
             const result = await this.planeClient.callTool('who_is_online', {verbose: true});
             if (this.closed || this.isDestroying || this.isDestroyed || !Array.isArray(result?.agents)) return null;
 
-            const map = new Map();
-            for (const agent of result.agents) {
-                const login = normalizeTrustLogin(agent?.githubLogin);
-                const tier  = typeof agent?.trustTier === 'string' ? agent.trustTier : '';
-
-                if (login && TRUST_TIER_RANKS.has(tier) && tier !== TRUST_TIERS.UNCLASSIFIED) {
-                    map.set(login, tier);
-                }
-            }
+            const map = buildConservativeTrustByLogin(result.agents);
 
             this.trustByLoginCache = {map, fetchedAt: Date.now()};
             return new Map(map);

@@ -38,7 +38,27 @@ export function trustTierOf(node) {
 }
 
 /**
- * @summary Maps canonical `AgentIdentity` node ids (`@handle`) to their recorded trust tiers.
+ * @summary Merges a `(key, tier)` claim conservatively using `TRUST_TIER_RANKS` (higher rank =
+ * lower / more-restrictive trust), guaranteeing order-independent conflict resolution.
+ * @param {Map<String, String>} map Target map.
+ * @param {String} key Normalized lookup key.
+ * @param {String} tier Validated `TRUST_TIERS` value.
+ * @returns {void}
+ * @private
+ */
+function mergeConservativeTrust(map, key, tier) {
+    if (!key) return;
+
+    const existing = map.get(key);
+
+    if (!existing || TRUST_TIER_RANKS.get(tier) > TRUST_TIER_RANKS.get(existing)) {
+        map.set(key, tier);
+    }
+}
+
+/**
+ * @summary Maps canonical `AgentIdentity` node ids (`@handle`) to their recorded trust tiers,
+ * merging duplicate ids conservatively (more-restrictive tier wins regardless of row order).
  * @param {Object[]} [nodes=[]] Parsed `AgentIdentity` node records.
  * @returns {Map<String, String>} Canonical identity id → trust tier.
  */
@@ -47,29 +67,46 @@ export function trustByIdentity(nodes = []) {
 
     for (const node of nodes || []) {
         if (typeof node?.id !== 'string' || !node.id.trim()) continue;
-        map.set(normalizeAgentIdentityNodeId(node.id), trustTierOf(node));
+        mergeConservativeTrust(map, normalizeAgentIdentityNodeId(node.id), trustTierOf(node));
     }
 
     return map
 }
 
 /**
- * @summary Maps current normalized `githubLogin` values to trust tiers for non-unclassified nodes.
+ * @summary Builds an order-independent, conservatively merged `githubLogin → trustTier` map from
+ * local `AgentIdentity` nodes or remote `who_is_online({verbose: true})` rows.
+ *
+ * Every row carrying a non-empty `githubLogin` participates (including `unclassified` / invalid
+ * tiers). Conflicting claims for the same normalized login resolve to the more-restrictive tier
+ * in `TRUST_TIER_ORDER` regardless of row order, so a conflict never elevates trust. Entries
+ * resolving to `unclassified` are omitted from the returned map so callers treat them as unanswered.
  *
  * `formerLogins` are never mapped here: a released GitHub login can be registered by an outside
  * party and confers no content-trust standing of its own.
  *
- * @param {Object[]} [nodes=[]] Parsed `AgentIdentity` node records.
- * @returns {Map<String, String>} Normalized bare lowercase login → trust tier.
+ * @param {Object[]} [records=[]] `AgentIdentity` node records (`{properties: {githubLogin, trustTier}}`)
+ *   or projected remote rows (`{githubLogin, trustTier}`).
+ * @returns {Map<String, String>} Normalized bare lowercase login → non-unclassified trust tier.
  */
-export function trustByLogin(nodes = []) {
+export function buildConservativeTrustByLogin(records = []) {
+    const merged = new Map();
+
+    for (const record of records || []) {
+        const rawLogin = record?.properties ? record.properties.githubLogin : record?.githubLogin;
+        const rawTier  = record?.properties ? record.properties.trustTier   : record?.trustTier;
+        const login    = normalizeTrustLogin(rawLogin);
+
+        if (!login) continue;
+
+        const tier = TRUST_TIER_RANKS.has(rawTier) ? rawTier : TRUST_TIERS.UNCLASSIFIED;
+        mergeConservativeTrust(merged, login, tier);
+    }
+
     const map = new Map();
 
-    for (const node of nodes || []) {
-        const login = normalizeTrustLogin(node?.properties?.githubLogin);
-        const tier  = trustTierOf(node);
-
-        if (login && tier !== TRUST_TIERS.UNCLASSIFIED) {
+    for (const [login, tier] of merged) {
+        if (tier !== TRUST_TIERS.UNCLASSIFIED) {
             map.set(login, tier);
         }
     }
@@ -78,30 +115,33 @@ export function trustByLogin(nodes = []) {
 }
 
 /**
- * @summary Maps node ids, bare ids, and `githubLogin` variants to each node's trust tier.
+ * @summary Maps current normalized `githubLogin` values to conservatively merged non-unclassified trust tiers.
  * @param {Object[]} [nodes=[]] Parsed `AgentIdentity` node records.
- * @returns {Map<String, String>} Key variants → trust tier.
+ * @returns {Map<String, String>} Normalized bare lowercase login → trust tier.
+ */
+export function trustByLogin(nodes = []) {
+    return buildConservativeTrustByLogin(nodes)
+}
+
+/**
+ * @summary Maps normalized node ids and `githubLogin` keys to conservatively merged trust tiers.
+ *
+ * Keys are normalized via {@link normalizeTrustLogin} so mixed-case or `@`-prefixed claims for the
+ * same identity merge under the same conservative (more-restrictive wins) policy as {@link trustByLogin}.
+ *
+ * @param {Object[]} [nodes=[]] Parsed `AgentIdentity` node records.
+ * @returns {Map<String, String>} Normalized lowercase bare keys → trust tier.
  */
 export function trustByNodeKeys(nodes = []) {
     const map = new Map();
 
     for (const node of nodes || []) {
         const tier  = trustTierOf(node);
-        const id    = typeof node?.id === 'string' ? node.id.trim() : '';
-        const login = typeof node?.properties?.githubLogin === 'string' ? node.properties.githubLogin.trim() : '';
+        const idKey = normalizeTrustLogin(node?.id);
+        const lgKey = normalizeTrustLogin(node?.properties?.githubLogin);
 
-        for (const key of [
-            id,
-            id.replace(/^@/, ''),
-            normalizeAgentIdentityNodeId(id),
-            login,
-            login.replace(/^@/, ''),
-            normalizeTrustLogin(login)
-        ]) {
-            if (key && !map.has(key)) {
-                map.set(key, tier);
-            }
-        }
+        if (idKey) mergeConservativeTrust(map, idKey, tier);
+        if (lgKey) mergeConservativeTrust(map, lgKey, tier);
     }
 
     return map
@@ -197,21 +237,23 @@ export function resolveGraphNodeTrustTier(db, identity, {
         return TRUST_TIERS.UNCLASSIFIED
     }
 
-    const findExact  = () => identityNodes.find(node => normalizeAgentIdentityNodeId(node.id) === canonicalId) || null;
-    const findFormer = () => {
-        if (!allowFormerLogins) return null;
-
-        const matches = identityNodes.filter(node =>
+    const formerMatches = allowFormerLogins
+        ? identityNodes.filter(node =>
             Array.isArray(node?.properties?.formerLogins) &&
             node.properties.formerLogins.some(login => normalizeAgentIdentityNodeId(login) === canonicalId)
-        );
+        )
+        : [];
 
-        return matches.length === 1 ? matches[0] : null
-    };
+    if (formerMatches.length > 1) {
+        return TRUST_TIERS.UNCLASSIFIED
+    }
 
-    const matchedNode = preferFormerLogins
-        ? (findFormer() || findExact())
-        : (findExact() || findFormer());
+    const exactMatches = identityNodes.filter(node => normalizeAgentIdentityNodeId(node.id) === canonicalId);
+    const exactNode    = exactMatches.length === 1 ? exactMatches[0] : null;
+    const formerNode   = formerMatches.length === 1 ? formerMatches[0] : null;
+    const matchedNode  = preferFormerLogins
+        ? (formerNode || exactNode)
+        : (exactNode || formerNode);
 
     return matchedNode ? trustTierOf(matchedNode) : TRUST_TIERS.UNCLASSIFIED
 }
