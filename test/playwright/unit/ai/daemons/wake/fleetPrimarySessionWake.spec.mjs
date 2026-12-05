@@ -7,6 +7,7 @@ import {WakeReceiverState}                                                      
 import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, enrollNativeWake, readNativeWakeOptIn, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {
     ACTIVE_TURN_UNAVAILABLE_REASON,
+    CODEX_HOOK_DIAGNOSTIC_REASONS,
     NATIVE_DIAGNOSTIC_REASONS,
     primaryWakeSpoolPath,
     stagePrimaryWake,
@@ -911,4 +912,91 @@ test('busy-to-idle with pending admission clears holdStartedAt, failed .hold.jso
     await runDrain();
     expect(sent).toHaveLength(2);
     await fs.rm(holdPath, {recursive: true, force: true});
+});
+
+test('Codex hook admission denials write closed native-recipient:codex-hook-* diagnostics onto pending .status and clear on verified delivery (#2108)', async () => {
+    for (const reason of CODEX_HOOK_DIAGNOSTIC_REASONS) {
+        expect(NATIVE_DIAGNOSTIC_REASONS).toContain(reason)
+    }
+
+    const seat     = '@codex-hook-seat', family = 'codex-desktop', sub = 'WAKE_SUB:codex-hook-diag';
+    const home     = path.join(tempDir, 'home'), workspace = tempDir, appBundle = path.join(tempDir, 'gen', 'Codex.app');
+    const threadId = randomUUID(), generation = '701:birth';
+    const config   = {agentId: 'codex-hook-seat', family, instanceHome: home, appBundle, projectRoot: workspace, hookNodePath: '/bin/node', hookModulePath: '/opt/hook.mjs'};
+    const route    = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
+
+    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
+    await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
+
+    let   activityState  = 'busy';
+    let   admissionReply = {verified: false, reason: 'codex-hook-modified'};
+    let   turnStarted    = false;
+    const sent           = [];
+
+    const codexTransport = {
+        listCodexWakeTargets    : async () => [{threadId, root: true, startedAt: 1000, workspaceRoot: workspace, receiptOffset: {offset: 10, device: 1, inode: 1, boundaryHash: 'a'.repeat(64)}}],
+        readCodexWakeTarget     : async () => ({threadId, root: true, startedAt: 1000, workspaceRoot: workspace, receiptOffset: {offset: 10, device: 1, inode: 1, boundaryHash: 'a'.repeat(64)}}),
+        readCodexWakeActivity   : async () => ({state: activityState}),
+        verifyCodexWakeAdmission: async () => admissionReply,
+        sendCodexSessionWake    : async req => { sent.push(req); return {state: 'enqueued', threadId, queueId: randomUUID(), receiptOffset: {offset: 10}} },
+        readCodexWakeReceipt    : async () => turnStarted ? {state: 'turn-started', threadId, turnId: 't-1'} : {state: 'unknown'}
+    };
+
+    const accept = async (eventId, urgent) => (await state.accept({
+        subscriptionId: sub, eventId, route, metadata: {urgent},
+        envelope      : {eventType: 'wake/digest', agentIdentity: seat, subscriptionId: sub, payload: {totalEvents: 1, urgent,
+            breakdown: {sent_to_me: {count: 1, highestPriority: urgent ? 'high' : 'normal', latest: {priority: urgent ? 'high' : 'normal', sentAt: '2026-12-05T14:00:00.000Z', subject: eventId}}}}}
+    })).record;
+
+    const record     = await accept('codex-modified', false);
+    const normalPath = primaryWakeSpoolPath(stateDir, seat);
+    const runDrain   = () => drainFleetPrimaryWakeRecord({
+        state, stateDir, manifestPath, subscriptionId: sub, route,
+        dispatch: (rec, opts) => dispatchFleetPrimarySessionWake(rec, {
+            ...opts,
+            codexTransport,
+            inspectResident: async () => ({generation, pid: 701, startedAt: 'birth', workspaceRoot: workspace})
+        })
+    });
+
+    await stagePrimaryWake(record, {state, stateDir});
+
+    // 1. Busy Codex seat stays on ordinary awaiting-readiness (never misclassified as a hook block).
+    await runDrain();
+    expect(JSON.parse(await fs.readFile(normalPath + '.status', 'utf8')).reason).toBe('native-recipient:awaiting-readiness');
+    expect(await stagePrimaryWake(record, {state, stateDir})).toEqual({status: 'pending', reason: 'native-recipient:awaiting-readiness'});
+
+    // 2. Idle Codex seat surfaces each closed codex-hook-* denial accurately and refuses raw vendor strings.
+    activityState = 'idle';
+    for (const reason of ['codex-hook-modified', 'codex-hook-untrusted', 'codex-hook-awaiting-presence', 'codex-hook-disabled', 'codex-hook-missing', 'codex-hook-inventory-unavailable']) {
+        admissionReply = {verified: false, reason};
+        await runDrain();
+        expect(JSON.parse(await fs.readFile(normalPath + '.status', 'utf8')).reason).toBe(`native-recipient:${reason}`);
+        expect(await stagePrimaryWake(record, {state, stateDir})).toEqual({status: 'pending', reason: `native-recipient:${reason}`})
+    }
+
+    // Hostile/unrecognized reason is dropped fail-closed to awaiting-readiness.
+    admissionReply = {verified: false, reason: 'raw /Users/secret/vendor error'};
+    await runDrain();
+    expect(JSON.parse(await fs.readFile(normalPath + '.status', 'utf8')).reason).toBe('native-recipient:awaiting-readiness');
+
+    // 3. Once admission passes and delivery settles, .status is cleared and .result is written.
+    admissionReply = {verified: true, hookHash: 'sha256:ok'};
+    await runDrain();
+    expect(sent).toHaveLength(1);
+    const nonce = /^\[NEO_WAKE_V1:([0-9a-f-]{36})\]/.exec(sent[0].text)[1];
+    expect((await consumeNativeWakePrompt({
+        manifestPath,
+        stateDir,
+        agentId        : config.agentId,
+        family,
+        threadId,
+        nonce,
+        codexTransport,
+        inspectResident: async () => ({generation, pid: 701, startedAt: 'birth', workspaceRoot: workspace})
+    })).admitted).toBe(true);
+    turnStarted = true;
+    await runDrain();
+    await expect(fs.stat(normalPath + '.status')).rejects.toThrow();
+    expect((await stagePrimaryWake(record, {state, stateDir})).status).toBe('delivered')
 });

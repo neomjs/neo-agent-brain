@@ -570,7 +570,8 @@ async function boot() {
             listActiveSubscriptionObservations: readActiveWakeSubscriptionObservations,
             // Same mode-independent receiver-manifest coordinate as the plane branch — the signed
             // host receiver is host-bound truth either way (see the plane-branch comment).
-            wakeReceiverManifestPath          : AiConfig.fleet.wakeReceiverManifestPath
+            wakeReceiverManifestPath: AiConfig.fleet.wakeReceiverManifestPath,
+            wakeReceiverStateDir    : AiConfig.fleet.wakeReceiverStateDir
         };
 
         const rawLocalPlaneBase = AiConfig.fleet.localPlaneBase.trim();

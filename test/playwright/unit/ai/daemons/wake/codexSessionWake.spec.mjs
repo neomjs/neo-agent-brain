@@ -1,10 +1,19 @@
-import {test, expect}                                                                                                                                from '@playwright/test';
-import crypto                                                                                                                                        from 'node:crypto';
-import Database                                                                                                                                      from 'better-sqlite3';
-import fs                                                                                                                                            from 'node:fs/promises';
-import os                                                                                                                                            from 'node:os';
-import path                                                                                                                                          from 'node:path';
-import {listCodexWakeTargets, materializeCodexWakeAdmission, readCodexWakeActivity, readCodexWakeTarget, sendCodexSessionWake, readCodexWakeReceipt} from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
+import {test, expect} from '@playwright/test';
+import crypto         from 'node:crypto';
+import Database       from 'better-sqlite3';
+import fs             from 'node:fs/promises';
+import os             from 'node:os';
+import path           from 'node:path';
+import {
+    CODEX_HOOK_ADMISSION_REASONS,
+    listCodexWakeTargets,
+    materializeCodexWakeAdmission,
+    readCodexWakeActivity,
+    readCodexWakeReceipt,
+    readCodexWakeTarget,
+    sendCodexSessionWake,
+    verifyCodexWakeAdmission
+} from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
 
 test.describe('Codex wake hook materialization', () => {
     let root, home, other, options;
@@ -377,4 +386,149 @@ test.describe('Codex session wake', () => {
         await fs.writeFile(file, line(meta()) + proof);
         expect(await read()).toEqual({state: 'unknown'})
     });
+});
+
+test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
+    let root, home, stateDir, modulePath, manifestPath, threadId, installed, hash;
+
+    test.beforeEach(async () => {
+        root         = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'codex-wake-admit-')));
+        home         = path.join(root, 'codex-home');
+        stateDir     = path.join(root, 'state');
+        manifestPath = path.join(root, 'routes.json');
+        modulePath   = path.resolve('ai/daemons/wake/codexWakeHook.mjs');
+        threadId     = '01a1dabf-2363-77d1-8214-100d0ba4de47';
+        hash         = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+        await fs.mkdir(home, {recursive: true});
+        installed = await materializeCodexWakeAdmission({
+            home, workspaceRoot: root, nodePath: process.execPath, modulePath, manifestPath, stateDir, agentId: '@euclid'
+        })
+    });
+
+    test.afterEach(async () => fs.rm(root, {recursive: true, force: true}));
+
+    const baseHook = () => ({
+        sourcePath : installed.sourcePath,
+        eventName  : 'userPromptSubmit',
+        command    : installed.command,
+        enabled    : true,
+        trustStatus: 'trusted',
+        currentHash: 'sha256:fixture-hash'
+    });
+
+    const baseCheck = (overrides = {}) => ({
+        home,
+        workspaceRoot   : root,
+        binary          : '/bin/codex',
+        threadId,
+        stateDir,
+        agentId         : '@euclid',
+        nodePath        : process.execPath,
+        modulePath,
+        manifestPath,
+        runtimePid      : process.pid,
+        readProcessStart: () => 'Sat Dec  5 14:00:00 2026',
+        readInventory   : async () => ({data: [{cwd: root, errors: [], hooks: [baseHook()]}]}),
+        ...overrides
+    });
+
+    const writePresence = async (overrides = {}) => {
+        await fs.mkdir(path.join(stateDir, 'codex-hook-presence'), {recursive: true});
+        await fs.writeFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`), JSON.stringify({
+            sessionId : threadId,
+            turnId    : '01a1dabf-23f6-7202-8120-8694f91ab226',
+            agentId   : '@euclid',
+            configHash: hash(await fs.readFile(installed.sourcePath)),
+            moduleHash: hash(await fs.readFile(modulePath)),
+            ancestors : [{pid: process.pid, startedAt: 'Sat Dec  5 14:00:00 2026'}],
+            observedAt: Date.now(),
+            ...overrides
+        }))
+    };
+
+    test('classifies all 6 closed refusal reasons without leaking vendor errors or host paths, even before any presence marker exists', async () => {
+        expect(CODEX_HOOK_ADMISSION_REASONS).toEqual([
+            'codex-hook-missing',
+            'codex-hook-disabled',
+            'codex-hook-untrusted',
+            'codex-hook-modified',
+            'codex-hook-awaiting-presence',
+            'codex-hook-inventory-unavailable'
+        ]);
+
+        // No presence file exists yet: trust/enablement/missing checks must fire BEFORE ENOENT on presence.
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: root, errors: [], hooks: []}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-missing'});
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: root, errors: [], hooks: [{...baseHook(), enabled: false}]}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-disabled'});
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: root, errors: [], hooks: [{...baseHook(), trustStatus: 'untrusted'}]}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-untrusted'});
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: root, errors: [], hooks: [{...baseHook(), trustStatus: 'modified'}]}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-modified'});
+
+        // Trusted hook without presence marker -> awaiting-presence.
+        expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+
+        // Inventory errors, missing cwd entry, duplicate hooks, or thrown vendor errors -> inventory-unavailable with zero leak.
+        const thrown = await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => { throw new Error('SECRET_VENDOR_ERR /Users/secret/hooks.json') }
+        }));
+        expect(thrown).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+        expect(JSON.stringify(thrown)).not.toContain('SECRET_VENDOR_ERR');
+        expect(JSON.stringify(thrown)).not.toContain('/Users/');
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: '/other/workspace', errors: [], hooks: [baseHook()]}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: root, errors: ['parse failed at /Users/secret'], hooks: [baseHook()]}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readInventory: async () => ({data: [{cwd: root, errors: [], hooks: [baseHook(), baseHook()]}]})
+        }))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+
+        // Stale process epoch & config hash mismatch -> awaiting-presence.
+        await writePresence();
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readProcessStart: () => 'Sat Dec  5 15:00:00 2026'
+        }))).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+
+        expect(await verifyCodexWakeAdmission(baseCheck({
+            readProcessStart: () => { throw new Error('ps failed') }
+        }))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+
+        // Malformed presence JSON shapes (non-array ancestors, array/null items, array root) resolve to closed awaiting-presence without throwing.
+        for (const malformed of [
+            {ancestors: 'not-an-array'},
+            {ancestors: {pid: process.pid, startedAt: 'Sat Dec  5 14:00:00 2026'}},
+            {ancestors: 42},
+            {ancestors: null},
+            {ancestors: [null, 'bad', 123]}
+        ]) {
+            await writePresence(malformed);
+            const verdict = await verifyCodexWakeAdmission(baseCheck());
+            expect(verdict).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+            expect(JSON.stringify(verdict)).not.toContain('/Users/');
+        }
+        await fs.writeFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`), '[]');
+        expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+
+        // Positive control: trusted + exact process epoch + matching hashes.
+        await writePresence();
+        expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: true, hookHash: 'sha256:fixture-hash'});
+
+        // Mutating hooks.json after marker capture invalidates presence receipt -> awaiting-presence.
+        await fs.appendFile(installed.sourcePath, ' ');
+        expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'})
+    })
 });
