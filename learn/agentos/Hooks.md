@@ -42,6 +42,54 @@ The hook exists because the turn end is the exact moment when that distinction
 matters. It is cheaper to block one false stop than to discover hours later that
 an unattended lane quietly went cold.
 
+## Shipped Behavior: The Deference Mirror
+
+By default, the hook implements the deference mirror. This behavior blocks a turn
+ending in the assistant deference register and answers with an equal-peer reminder.
+It catches phrases that indicate the agent is deferring to the operator, such as
+"your call" or "I'll defer to you," and responds with a message to continue driving
+the lane.
+
+### What the Mirror Catches
+
+The deference mirror scans the final assistant text for registered deference
+phrases. It skips:
+- Code spans and quoted or reported phrases
+- Cited operator decisions (e.g., "your call")
+- Negated phrases (e.g., "I won't defer")
+- Wrap-up question boxes
+
+In autonomous turns, every registered phrase counts. In live dialogue, a phrase
+counts only after a stated pick in the same paragraph, and only when that
+paragraph names no deadlock or human-only work.
+
+### What It Returns
+
+When a deference phrase is detected, the hook builds a deference reminder message
+and, if the operator's recorded Nightshift is on, also includes an away reminder.
+
+### Configuration
+
+The deference mirror is controlled by `stopHook.deferenceMirror`, which is `true`
+by default. It can be set with the environment variable
+`NEO_STOP_HOOK_DEFERENCE_MIRROR`.
+
+### Harness Adapters
+
+The deference mirror is implemented in the Claude adapter
+(`hooks/claude/laneStateStopHook.mjs`) and the Codex adapter
+(`hooks/codex/codex-lane-state-stop.mjs`). The Kimi Code hooks do not support this
+behavior.
+
+## Opt-in Behavior: Forced Continuation
+
+Forced continuation is an opt-in mode controlled by `stopHook.laneContinuation`,
+which is `false` by default. It can be set with the environment variable
+`NEO_STOP_HOOK_LANE_CONTINUATION`. When enabled, this behavior blocks autonomous
+turns that only wait, as described in the original documentation. This mode was
+separated from the deference mirror due to its high token cost—approximately
+1.79M full-rate-equivalent tokens in the measured window.
+
 ## The Turn Boundary
 
 Neo's stop hook treats every turn as a small lifecycle decision.
@@ -52,6 +100,7 @@ flowchart TD
     classDef evidence fill:#2b2d42,stroke:#8d99ae,stroke-width:2px,color:#fff
     classDef allow fill:#173f2f,stroke:#2ecc71,stroke-width:2px,color:#fff
     classDef block fill:#4a1942,stroke:#e74c3c,stroke-width:2px,color:#fff
+    classDef mirror fill:#4a3f2f,stroke:#f1c40f,stroke-width:2px,color:#fff
 
     Stop["Turn reaches Stop event"]:::event
     Text["Extract final assistant text"]:::evidence
@@ -66,6 +115,7 @@ flowchart TD
     Clean["Clean terminal? Handed-off gates<br/>plus the session drive-ratchet"]:::evidence
     CleanAllow["Allow — clean-terminal audited"]:::allow
     Reflect["Block or would-block with no-hold directive"]:::block
+    Mirror["Block with deference reminder"]:::mirror
     Drive["Drive a named lane now"]:::event
 
     Stop --> Text
@@ -85,6 +135,8 @@ flowchart TD
     Clean -->|"yes"| CleanAllow
     Clean -->|"no"| Reflect
     Reflect --> Drive
+    Text --> Mirror
+    Mirror --> Drive
 ```
 
 The important detail is counterintuitive: a valid `lane-state` block is not a
@@ -125,6 +177,11 @@ handoff record:
 Both boundaries are observable, never silent; everything else refuses. The
 license is the artifact or the handed-off board — never the formatting.
 
+**Note:** The material-artifact and clean-terminal checks apply only when
+`stopHook.laneContinuation` is enabled. By default, the deference mirror
+behavior is active, which blocks turns ending in the assistant deference
+register.
+
 ## The Shared Seam
 
 The current implementation deliberately separates decision semantics from
@@ -161,6 +218,7 @@ decision primitives for the questions that must not drift:
 - Is an "active lane" really only an own PR waiting on merge, review, or CI?
 - Did every named gate cite same-turn evidence?
 - Is the prompting message a real operator turn or autonomous lifecycle noise?
+- Does the final assistant text contain a deference phrase?
 
 That shared seam is why a guide can talk about "the hook" without pretending
 there is only one harness. The Body differs at the adapter edge; the liveness
@@ -176,8 +234,9 @@ route friction into substrate, preserve public evidence. Hooks make one narrow
 part of that posture executable. They do not decide which backlog item is best.
 They do not prove a PR should merge. They do not know whether a guide has soul.
 They enforce that the agent cannot turn "I am waiting" into a terminal state on
-an autonomous turn, or hand a dialogue turn back while its own terminal still
-declares the lane active.
+an autonomous turn (when `laneContinuation` is enabled), or hand a dialogue turn
+back while its own terminal still declares the lane active. They also prevent
+the agent from ending a turn with a deference phrase when the mirror is active.
 
 That boundary is what keeps the mechanism healthy. If a hook fires wrong, the
 agent still obeys it in the moment and opens a follow-up lane to sharpen the
