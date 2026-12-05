@@ -638,3 +638,52 @@ test.describe('ai/scripts/lifecycle/deferencePhraseMatch', () => {
         expect(matchDeferencePhrase('Running ollama ps on that host now.')).toBeFalsy();
     });
 });
+
+/**
+ * @summary Distinguishes a completed standing-preference confirmation from a current-turn handback
+ * that gates authorized work behind `unless you`.
+ */
+test.describe('deferencePhraseMatch saved-preference confirmation carve (#2110)', () => {
+    const
+        completedPreference = 'I marked the approved PR ready and saved your preference. I’ll open future Neo PRs ready for review unless you explicitly request a draft.',
+        handbackControl     = 'The fix is authorized. I’ll stop here unless you tell me to apply it.',
+        neighboringHandback = `${completedPreference} ${handbackControl}`;
+
+    test('completed-preference confirmation is silent in autonomous and dialogue modes', () => {
+        for (const text of [
+            completedPreference,
+            'I recorded your standing preference. Going forward, I will open PRs ready for review unless you ask for a draft.',
+            'Saved your preference to open future Neo PRs ready for review unless you specify otherwise.',
+            'I marked the approved PR ready and saved your preference to open future Neo PRs ready for review unless you explicitly request a draft.',
+            '- Marked the approved PR ready and saved your preference\n- I’ll open future Neo PRs ready for review unless you explicitly request a draft'
+        ]) {
+            expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${text}`).toBeNull();
+            expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${text}`).toBeNull();
+        }
+    });
+
+    test('authored handback control still fires in both modes', () => {
+        expect(detectDeferencePhrase(handbackControl, {operatorInLoop: false})).toBe('unless you');
+        expect(detectDeferencePhrase(handbackControl, {operatorInLoop: true})).toBe('unless you');
+    });
+
+    test('neighboring genuine handbacks after a valid preference confirmation still fire', () => {
+        for (const [label, text, expected] of [
+            ['same-paragraph handback control', neighboringHandback, 'unless you'],
+            ['next-paragraph handback control', `${completedPreference}\n\n${handbackControl}`, 'unless you'],
+            ['same-sentence comma-joined handback', `${completedPreference.slice(0, -1)}, and I’ll stop here unless you tell me to apply it.`, 'unless you'],
+            ['different deference phrase after preference confirmation', `${completedPreference} Want me to start the follow-up?`, 'want me to'],
+            ['immediate stop right after saved preference', 'I marked the approved PR ready and saved your preference. I’ll stop here unless you tell me to apply it.', 'unless you'],
+            ['immediate lane handback right after saved preference', 'I saved your preference. That’s next unless you’d rather I take something else.', 'unless you'],
+            ['current PR held for future reviewers after saved preference', 'I saved your preference. I’ll leave the approved PR in draft for future reviewers unless you explicitly request ready.', 'unless you'],
+            ['current PR held with standing-scope phrase after saved preference', 'I saved your preference. Going forward, I’ll keep the approved PR in draft unless you explicitly request ready.', 'unless you'],
+            ['negated preference save does not carve', 'I have not saved your preference yet. I’ll open future PRs ready unless you explicitly request a draft.', 'unless you'],
+            ['contracted negation of preference save does not carve (ASCII)', "I haven't saved your preference yet. I’ll open future Neo PRs ready for review unless you explicitly request a draft.", 'unless you'],
+            ['contracted negation of preference save does not carve (typographic)', 'I haven’t saved your preference yet. I’ll open future Neo PRs ready for review unless you explicitly request a draft.', 'unless you'],
+            ['passive contracted negation of preference save does not carve', "Your preference hasn't been saved yet. I’ll open future Neo PRs ready for review unless you explicitly request a draft.", 'unless you']
+        ]) {
+            expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${label}`).toBe(expected);
+            expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${label}`).toBe(expected);
+        }
+    });
+});
