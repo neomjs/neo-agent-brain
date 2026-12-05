@@ -357,6 +357,22 @@ test.describe('ai/scripts/lifecycle/stopHookDecision — shared no-hold decision
         expect(decision.phrase).toBe('your move');
         expect(decision.reason).toContain('deference phrase "your move"');
     });
+
+    test('decideDeferenceStopHookAction: completed saved-preference confirmation allows while controls and neighboring handbacks block (#2110)', () => {
+        const
+            completedPreference = 'I marked the approved PR ready and saved your preference. I’ll open future Neo PRs ready for review unless you explicitly request a draft.',
+            handbackControl     = 'The fix is authorized. I’ll stop here unless you tell me to apply it.',
+            neighboringHandback = `${completedPreference} ${handbackControl}`;
+
+        for (const operatorInLoop of [false, true]) {
+            expect(decideDeferenceStopHookAction(completedPreference, {enforcing: true, operatorInLoop}), `preference operatorInLoop=${operatorInLoop}`)
+                .toBeNull();
+            expect(decideDeferenceStopHookAction(handbackControl, {enforcing: true, operatorInLoop}), `control operatorInLoop=${operatorInLoop}`)
+                .toMatchObject({action: 'block', phrase: 'unless you'});
+            expect(decideDeferenceStopHookAction(neighboringHandback, {enforcing: true, operatorInLoop}), `neighboring operatorInLoop=${operatorInLoop}`)
+                .toMatchObject({action: 'block', phrase: 'unless you'});
+        }
+    });
 });
 
 /**
