@@ -12,13 +12,18 @@ import {
 } from './inspectAppBundle.mjs';
 
 const
-    MANAGED_PREFS_PREFIX  = '/Library/Managed Preferences/',
-    POLICY_WINDOW_RADIUS  = 1024,
-    ESCAPED_POLICY_DOMAIN = CLAUDE_DESKTOP_POLICY_DOMAIN.replace(/\./g, '\\.'),
+    MANAGED_PREFS_PREFIX = '/Library/Managed Preferences/',
+    POLICY_WINDOW_RADIUS = 1024,
     // Matches a single-identifier machine-level plist path — template (`${dh()}` / `${dh}`) or concatenation
     // (`+ dh() + ".plist"` / `+ dh + ".plist"`) — excluding multi-segment or single-expression user subpaths.
     DYNAMIC_TEMPLATE_PATH_PATTERN = /`\/Library\/Managed Preferences\/\$\{\s*([A-Za-z_$][\w$]*)(\s*\(\s*\))?\s*\}\.plist`/g,
     DYNAMIC_CONCAT_PATH_PATTERN   = /(['"])\/Library\/Managed Preferences\/\1\s*\+\s*([A-Za-z_$][\w$]*)(\s*\(\s*\))?\s*\+\s*(['"])\.plist\4/g,
+    // Static binding extractors for value (`id = "..."`), arrow/fn-expression (`id = () => "..."`), and
+    // function declaration (`function id(){ return "..." }`), checked by exact equality against the domain.
+    VALUE_BINDING_PATTERN         = /(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=\s*(['"`])([a-z0-9.-]+)\2(?!\s*[+./])/g,
+    ARROW_EXPR_BINDING_PATTERN    = /(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=\s*\(\s*\)\s*=>\s*(['"`])([a-z0-9.-]+)\2(?!\s*[+./])/g,
+    FN_EXPR_BINDING_PATTERN       = /(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=\s*(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{\s*return\s+(['"`])([a-z0-9.-]+)\2(?!\s*[+./])\s*;?\s*\}/g,
+    FN_DECL_BINDING_PATTERN       = /(?:^|[^\w$.])function\s+([A-Za-z_$][\w$]*)\s*\(\s*\)\s*\{\s*return\s+(['"`])([a-z0-9.-]+)\2(?!\s*[+./])\s*;?\s*\}/g,
     // The updater contract: the desktop policy domain, the policy key, and the startup-gate log line.
     ASAR_MARKERS                  = Object.freeze([
         CLAUDE_DESKTOP_POLICY_DOMAIN,
@@ -39,18 +44,17 @@ const
  * @returns {Boolean}
  */
 function bindsDesktopPolicyDomain(windowText, identifier, isCall) {
-    const
-        escapedId   = identifier.replace(/\$/g, '\\$'),
-        domainLit   = `(['"\`])${ESCAPED_POLICY_DOMAIN}\\1(?!\\s*[+./])`,
-        returnBody  = `\\{\\s*return\\s+${domainLit}\\s*;?\\s*\\}`,
-        bindingBody = isCall
-            ? `(?:(?:\\(\\s*\\)\\s*=>\\s*(?:${domainLit}|${returnBody}))|function\\s*\\(\\s*\\)\\s*${returnBody})`
-            : domainLit,
-        assignRegex = new RegExp(`(?:^|[^\\w$.])${escapedId}\\s*=\\s*${bindingBody}`);
+    const patterns = isCall
+        ? [ARROW_EXPR_BINDING_PATTERN, FN_EXPR_BINDING_PATTERN, FN_DECL_BINDING_PATTERN]
+        : [VALUE_BINDING_PATTERN];
 
-    if (assignRegex.test(windowText)) return true;
+    for (const pattern of patterns) {
+        for (const [, boundId, , boundDomain] of windowText.matchAll(pattern)) {
+            if (boundId === identifier && boundDomain === CLAUDE_DESKTOP_POLICY_DOMAIN) return true
+        }
+    }
 
-    return isCall && new RegExp(`(?:^|[^\\w$.])function\\s+${escapedId}\\s*\\(\\s*\\)\\s*${returnBody}`).test(windowText)
+    return false
 }
 
 /**
