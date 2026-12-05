@@ -314,9 +314,9 @@ function isFirstPersonAttributionContext(phrase, text, startIndex) {
 
 const
     SAVED_PREFERENCE_CONFIRMATION = /\b(?:saved|recorded|stored|updated|noted|persisted|remembered|logged)\s+(?:your|the|that|this)\s+(?:[a-z-]+\s+){0,2}(?:preference|default|setting)\b|\b(?:your|the|that|this)\s+(?:[a-z-]+\s+){0,2}(?:preference|default|setting)\s+(?:is|has\s+been)\s+(?:saved|recorded|stored|updated|noted|persisted)\b/i,
-    NEGATED_PREFERENCE_SAVE       = /\b(?:not|never|n['’]t)\s+(?:yet\s+)?(?:saved|recorded|stored|updated|noted|persisted|remembered|logged)\b/i,
-    STANDING_POLICY_SCOPE         = /\b(?:future|going\s+forward|from\s+now\s+on|by\s+default|hereafter|subsequent|upcoming)\b|\b(?:preference|default|setting)\s+to\b/i,
-    CURRENT_TURN_STOP_OR_DEFER    = /\b(?:stop(?:ping)?|paus(?:e|ing)|wait(?:ing)?|hold(?:ing)?|defer(?:ring)?|park(?:ing)?|leav(?:e|ing)\s+(?:it|this|that)|stay(?:ing)?\s+here|that['’]s\s+next|next\s+(?:is|up)|my\s+next\s+lane)\b/i,
+    NEGATED_PREFERENCE_SAVE       = /\b(?:not|never|\w+n['’]t)\s+(?:yet\s+)?(?:have\s+)?(?:been\s+)?(?:saved|recorded|stored|updated|noted|persisted|remembered|logged)\b/i,
+    STANDING_POLICY_SCOPE         = /\b(?:going\s+forward|from\s+now\s+on|by\s+default|hereafter)\b|\b(?:preference|default|setting)\s+to\b|^\s*(?:all\s+|any\s+)?(?:future|subsequent|upcoming)\s+(?!reviewers?\b|readers?\b|maintainers?\b|contributors?\b|users?\b|authors?\b|reference\b)[a-z]|\b(?:open|create|file|submit|start|mark|format|write|post|send|handle|run|use|apply|follow|treat|make)\s+(?:all\s+|any\s+)?(?:future|subsequent|upcoming)\s+(?!reviewers?\b|readers?\b|maintainers?\b|contributors?\b|users?\b|authors?\b|reference\b)[a-z]/i,
+    CURRENT_TURN_STOP_OR_DEFER    = /\b(?:stop(?:ping)?|paus(?:e|ing)|wait(?:ing)?|hold(?:ing)?|defer(?:ring)?|park(?:ing)?|leav(?:e|ing)\s+(?:it|this|that|the)\b|keep(?:ing)?\s+(?:it|this|that|the\s+(?:[a-z-]+\s+){0,2}(?:pr|pull\s+request|fix|patch|change|branch|issue|ticket|work|task|lane))\b|stay(?:ing)?\s+here|that['’]s\s+next|next\s+(?:is|up)|my\s+next\s+lane|(?:this|that|the\s+(?:approved|current|existing|open|pending))\s+(?:pr|pull\s+request|fix|patch|change|branch|issue|ticket))\b/i,
     EXPLICIT_OVERRIDE_SUFFIX      = /^\s+(?:(?:explicitly|specifically)\s+)?(?:request(?!\s+(?:me|that\s+i)\b)|ask\s+for\b|specify\b|opt\s+for\b|(?:ask|say|tell\s+me|note)\s+otherwise\b|override\b)/i;
 
 /**
@@ -390,11 +390,17 @@ function isSavedPreferencePolicyContext(phrase, text, startIndex, endIndex) {
         currentBefore = text.slice(currentClause.start, startIndex),
         currentAfter  = text.slice(endIndex, currentClause.end),
         prevClause    = clauseIndex > 0 ? clauses[clauseIndex - 1].text : '',
-        hasAnchor     = clause => SAVED_PREFERENCE_CONFIRMATION.test(clause) && !NEGATED_PREFERENCE_SAVE.test(clause);
+        hasAnchor     = clause => SAVED_PREFERENCE_CONFIRMATION.test(clause) && !NEGATED_PREFERENCE_SAVE.test(clause),
+        inlineMatch   = hasAnchor(currentBefore) ? SAVED_PREFERENCE_CONFIRMATION.exec(currentBefore) : null;
 
-    return (hasAnchor(currentBefore) || hasAnchor(prevClause)) &&
-           STANDING_POLICY_SCOPE.test(currentBefore) &&
-           !CURRENT_TURN_STOP_OR_DEFER.test(currentBefore) &&
+    if (!inlineMatch && !hasAnchor(prevClause)) {
+        return false;
+    }
+
+    const policyBefore = inlineMatch ? currentBefore.slice(inlineMatch.index) : currentBefore;
+
+    return STANDING_POLICY_SCOPE.test(policyBefore) &&
+           !CURRENT_TURN_STOP_OR_DEFER.test(policyBefore) &&
            EXPLICIT_OVERRIDE_SUFFIX.test(currentAfter);
 }
 

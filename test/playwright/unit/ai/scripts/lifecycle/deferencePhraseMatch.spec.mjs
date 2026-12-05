@@ -654,6 +654,7 @@ test.describe('deferencePhraseMatch saved-preference confirmation carve (#2110)'
             completedPreference,
             'I recorded your standing preference. Going forward, I will open PRs ready for review unless you ask for a draft.',
             'Saved your preference to open future Neo PRs ready for review unless you specify otherwise.',
+            'I marked the approved PR ready and saved your preference to open future Neo PRs ready for review unless you explicitly request a draft.',
             '- Marked the approved PR ready and saved your preference\n- I’ll open future Neo PRs ready for review unless you explicitly request a draft'
         ]) {
             expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${text}`).toBeNull();
@@ -674,7 +675,12 @@ test.describe('deferencePhraseMatch saved-preference confirmation carve (#2110)'
             ['different deference phrase after preference confirmation', `${completedPreference} Want me to start the follow-up?`, 'want me to'],
             ['immediate stop right after saved preference', 'I marked the approved PR ready and saved your preference. I’ll stop here unless you tell me to apply it.', 'unless you'],
             ['immediate lane handback right after saved preference', 'I saved your preference. That’s next unless you’d rather I take something else.', 'unless you'],
-            ['negated preference save does not carve', 'I have not saved your preference yet. I’ll open future PRs ready unless you explicitly request a draft.', 'unless you']
+            ['current PR held for future reviewers after saved preference', 'I saved your preference. I’ll leave the approved PR in draft for future reviewers unless you explicitly request ready.', 'unless you'],
+            ['current PR held with standing-scope phrase after saved preference', 'I saved your preference. Going forward, I’ll keep the approved PR in draft unless you explicitly request ready.', 'unless you'],
+            ['negated preference save does not carve', 'I have not saved your preference yet. I’ll open future PRs ready unless you explicitly request a draft.', 'unless you'],
+            ['contracted negation of preference save does not carve (ASCII)', "I haven't saved your preference yet. I’ll open future Neo PRs ready for review unless you explicitly request a draft.", 'unless you'],
+            ['contracted negation of preference save does not carve (typographic)', 'I haven’t saved your preference yet. I’ll open future Neo PRs ready for review unless you explicitly request a draft.', 'unless you'],
+            ['passive contracted negation of preference save does not carve', "Your preference hasn't been saved yet. I’ll open future Neo PRs ready for review unless you explicitly request a draft.", 'unless you']
         ]) {
             expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${label}`).toBe(expected);
             expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${label}`).toBe(expected);
