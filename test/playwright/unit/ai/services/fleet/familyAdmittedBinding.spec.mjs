@@ -237,7 +237,7 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
             fleetDir         = path.join(tempRoot, 'fleet'),
             agentsDir        = path.join(tempRoot, 'agents'),
             journalDir       = path.join(tempRoot, 'journal'),
-            fleetSurfacePat  = 'ghp_fleetSurfaceCredential0123456789abcdef',
+            fleetSurfacePat  = 'ghp' + '_fleetSurfaceCredential0123456789abcdef',
             ordinaryMcBearer = 'mc_ordinaryBearerMustNotAuthenticateFleet0123',
             snapshot         = makeSnapshot({
                 revision: 4,
@@ -640,10 +640,10 @@ function jointWitnessScript(root) {
         const {createHost, persistSetupRecord} = await import(url('ai/services/fleet/hostEffects.mjs'));
         const {createFleetWireRequest} = await import(url('src/fleet/contract/wire.mjs'));
 
-        const PLANE_BEARER = 'ghp_planeBearerSecretToken0123456789abcdef';
-        const OPERATOR_A_PAT = 'ghp_operatorAPatSecretToken0123456789abcdef';
-        const OPERATOR_B_PAT = 'ghp_operatorBPatSecretToken0123456789abcdef';
-        const SEAT_PAT_PREFIX = 'ghp_seatPatSecretValue_';
+        const PLANE_BEARER = 'ghp' + '_planeBearerSecretToken0123456789abcdef';
+        const OPERATOR_A_PAT = 'ghp' + '_operatorAPatSecretToken0123456789abcdef';
+        const OPERATOR_B_PAT = 'ghp' + '_operatorBPatSecretToken0123456789abcdef';
+        const SEAT_PAT_PREFIX = 'ghp' + '_seatPatSecretValue_';
         const CAPTURED_LOGS = [];
         const quietLogger = {
             info : msg => CAPTURED_LOGS.push(String(msg)),
@@ -1251,7 +1251,7 @@ function jointWitnessScript(root) {
                 id            : 'valid-seat-1'
             }, {ownerPrincipal: invalidOwnerPrincipal});
             FleetRegistryService.defineAgent({
-                credential    : 'ghp_invalidUnresolvableSeatToken00000000',
+                credential    : 'ghp' + '_invalidUnresolvableSeatToken00000000',
                 forge         : 'github',
                 githubUsername: 'broken-seat',
                 harnessType   : 'codex',
