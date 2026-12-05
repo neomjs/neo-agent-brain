@@ -110,3 +110,36 @@ export function initializeFamilyPublicationJournal({directory, target, issuer, u
         lease.release();
     }
 }
+
+/**
+ * @summary Read-only verification of existing journal custody on a previously bound plane.
+ * Never creates a missing directory or replacement journal file; missing, corrupt, foreign-owned,
+ * or target/issuer-mismatched custody fails closed.
+ * @param {Object} options
+ * @param {String} options.directory Absolute owner-controlled custody directory.
+ * @param {Object} options.target Independently held planeId and dataRoot.
+ * @param {String} options.issuer Stable publication issuer.
+ * @param {Number} [options.uid=process.getuid?.()] Expected numeric owner UID.
+ * @returns {Readonly<{file: String, state: 'verified'}>}
+ */
+export function verifyFamilyPublicationJournalCustody({directory, target, issuer, uid = process.getuid?.()} = {}) {
+    target = normalizeExpectedPlaneTarget(target);
+    if (typeof directory !== 'string' || !path.isAbsolute(directory) || !target || !isIdentityPublicationIdentifier(issuer) ||
+        !Number.isInteger(uid)) throw refused('invalid-journal-binding');
+
+    let dirStat;
+    try {
+        dirStat = fs.lstatSync(directory);
+    } catch (error) {
+        throw refused(error?.code === 'ENOENT' ? 'journal-missing' : 'journal-custody-unproved');
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== uid || (dirStat.mode & 0o077) ||
+        fs.realpathSync(directory) !== path.resolve(directory)) {
+        throw refused('journal-custody-unproved');
+    }
+
+    const file  = path.join(directory, 'publication-intents.json');
+    const state = readJournal(file, uid);
+    assertJournalHeader(state, target, issuer);
+    return Object.freeze({file, state: 'verified'});
+}

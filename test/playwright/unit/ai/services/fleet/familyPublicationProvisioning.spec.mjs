@@ -9,7 +9,8 @@ import path                                                      from 'node:path
 import {fileURLToPath}                                           from 'node:url';
 import * as yaml                                                 from 'js-yaml';
 
-import {productionObservers} from '../../../../../../ai/scripts/setup/firstRun.mjs';
+import {hostLayout, productionObservers} from '../../../../../../ai/scripts/setup/firstRun.mjs';
+import {initializeFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
 import {
     DEFAULT_PUBLICATION_ISSUER, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
     buildBootDescriptor, deriveEd25519Spki, expectedLineageHead, inspectPrivateCustodyFile,
@@ -95,7 +96,7 @@ function makeClass9Section({attemptId, kid, originRunId = RUN_A, reservedHead, r
 
 async function seedReservedOrigin(fixture, {
     attemptId, kid, originRunId = RUN_A, reserveOutcome = 'witnessed', withCustody = false,
-    withBoundMc = false, generate = null, consume = null, buildSections = null, transformOrigin = null
+    withBoundMc = false, withJournal = withBoundMc, generate = null, consume = null, buildSections = null, transformOrigin = null
 }) {
     const
         custodyPath = fixture.custodyPath,
@@ -105,6 +106,13 @@ async function seedReservedOrigin(fixture, {
 
     const custody   = withCustody ? writeCustody(custodyPath, kid) : null;
     let   boundBoot = null, boundWitness = null;
+    if (withJournal && fixture.layout?.familyPublicationDir) {
+        initializeFamilyPublicationJournal({
+            directory: fixture.layout.familyPublicationDir,
+            issuer   : DEFAULT_PUBLICATION_ISSUER,
+            target   : mcTarget
+        });
+    }
     if (withBoundMc) {
         boundBoot    = buildBootDescriptor({attemptId, issuer: DEFAULT_PUBLICATION_ISSUER, kid, originRunId, publicKey: custody.publicKey, target: mcTarget});
         boundWitness = consumeIdentityPublicationBoot(fixture.db, boundBoot, mcTarget);
@@ -201,7 +209,7 @@ async function expectBlockedEffects(fixture, {
 /** @summary Creates a disposable host setup environment backed by real filesystem + real SQLite MC. */
 async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWake = 'declined'} = {}) {
     const
-        root       = await fs.mkdtemp(path.join(os.tmpdir(), 'family-pub-prov-')),
+        root       = fsSync.realpathSync(await fs.mkdtemp(path.join(os.tmpdir(), 'family-pub-prov-'))),
         stateRoot  = path.join(root, 'state'),
         setupRoot  = path.join(stateRoot, 'setup'),
         recordPath = setupRecordPath(setupRoot, runId),
@@ -215,6 +223,7 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
     const layout = {
         homeDir: path.join(root, 'home'), stateRoot, repoRoot: brainRoot, nodeBin: process.execPath,
         envFile: path.join(stateRoot, 'config', 'local-agent-os.env'), secretsDir: path.join(stateRoot, 'secrets'),
+        fleetDataDir: path.join(stateRoot, 'fleet'), familyPublicationDir: path.join(stateRoot, 'fleet', 'family-publication'),
         composeDir: path.join(brainRoot, 'deploy', 'cloud'), composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml'],
         composeProject: 'neo-local-agent-os', wakeTemplatePath: path.join(brainRoot, 'deploy', 'host', 'com.neomjs.agent-os-wake.plist')
     };
@@ -1081,33 +1090,45 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
         });
     });
 
-    test('authorized provisioner initializes Fleet publication journal custody before phase-2 bind, stays idempotent on retry, and refuses corrupt custody fail-closed', async () => {
+    test('hostLayout + provisionPublicationInSetup initialize Fleet publication journal custody automatically before phase-2 bind, verify read-only on already-bound reruns, and refuse missing/corrupt/foreign custody without recreating files', async () => {
         await withFixture(async fixture => {
             const
-                fleetDataDir = path.join(fsSync.realpathSync(fixture.stateRoot), 'fleet-data'),
-                journalDir   = path.join(fleetDataDir, 'family-publication'),
-                journalPath  = path.join(journalDir, 'publication-intents.json');
-            let journalPresentAtBind = false;
+                cliLayout   = hostLayout({homeDir: fixture.layout.homeDir, stateRoot: fixture.stateRoot}),
+                journalDir  = cliLayout.familyPublicationDir,
+                journalPath = path.join(journalDir, 'publication-intents.json');
 
-            const bound = await provisionFamilyPublicationTrust({
-                applyVerifierBoot: async ({bootJson, phase, record: phaseRecord}) => {
-                    if (phase === 'bind') {
-                        journalPresentAtBind = fsSync.existsSync(journalPath);
+            expect(cliLayout.fleetDataDir).toBe(path.join(fixture.stateRoot, 'fleet'));
+            expect(journalDir).toBe(path.join(fixture.stateRoot, 'fleet', 'family-publication'));
+
+            let journalPresentAtBind = false;
+            const observingHost = createHost({
+                fsModule: fixture.host.fsModule,
+                now     : fixture.host.now,
+                platform: fixture.host.platform,
+                run     : async (command, args) => {
+                    if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
+                        const envIdx  = args.indexOf('--env-file');
+                        const envText = await fs.readFile(envIdx >= 0 ? args[envIdx + 1] : cliLayout.envFile, 'utf8');
+                        if (envText.includes('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=')) {
+                            journalPresentAtBind = fsSync.existsSync(journalPath);
+                        }
                     }
-                    consumeIdentityPublicationBoot(fixture.db, bootJson, mcTarget);
-                    fixture.setBootText(bootJson);
-                    return {record: phaseRecord};
+                    return fixture.host.run(command, args);
                 },
-                host            : fixture.host,
-                journalDirectory: journalDir,
-                mintAttemptId   : () => 'attempt-journal-custody-1',
-                mintKid         : () => 'gen-journal-custody-1',
-                readLineage     : fixture.readLineage,
-                record          : fixture.record,
-                recordPath      : fixture.recordPath,
-                secretsDir      : fixture.layout.secretsDir,
-                setupRoot       : fixture.setupRoot,
-                target          : mcTarget
+                uid: fixture.host.uid
+            });
+
+            // Provision through real setup orchestration with NO explicit journalDirectory override
+            const bound = await provisionPublicationInSetup({
+                host         : observingHost,
+                layout       : cliLayout,
+                mintAttemptId: () => 'attempt-journal-custody-1',
+                mintKid      : () => 'gen-journal-custody-1',
+                readLineage  : fixture.readLineage,
+                record       : fixture.record,
+                recordPath   : fixture.recordPath,
+                setupRoot    : fixture.setupRoot,
+                target
             });
 
             expect(bound.state).toBe('bound');
@@ -1121,12 +1142,41 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
                 version: 1
             });
 
-            // Idempotent re-run on already-bound plane keeps existing journal intact
-            const rerun = await provisionFamilyPublicationTrust({
-                applyVerifierBoot: async () => { throw new Error('already-bound rerun must not re-apply boot'); },
+            // Idempotent re-run on already-bound plane verifies existing journal read-only
+            const rerun = await provisionPublicationInSetup({
+                host       : fixture.host,
+                layout     : cliLayout,
+                readLineage: fixture.readLineage,
+                record     : bound.record,
+                recordPath : fixture.recordPath,
+                setupRoot  : fixture.setupRoot,
+                target
+            });
+            expect(rerun.state).toBe('bound');
+
+            // Missing journal file on an already-bound plane MUST refuse journal-missing without recreating it
+            const savedBytes = await fs.readFile(journalPath, 'utf8');
+            await fs.unlink(journalPath);
+            const missingFileRefused = await provisionPublicationInSetup({
+                host       : fixture.host,
+                layout     : cliLayout,
+                readLineage: fixture.readLineage,
+                record     : bound.record,
+                recordPath : fixture.recordPath,
+                setupRoot  : fixture.setupRoot,
+                target
+            });
+            expect(missingFileRefused.state).toBe('refused');
+            expect(missingFileRefused.code).toBe('journal-missing');
+            expect(fsSync.existsSync(journalPath)).toBe(false);
+
+            // Missing journal directory on an already-bound plane MUST refuse journal-missing without recreating directory or file
+            await fs.rm(journalDir, {force: true, recursive: true});
+            const missingDirRefused = await provisionFamilyPublicationTrust({
+                applyVerifierBoot: async () => { throw new Error('missing journal must fail before boot sync'); },
                 host             : fixture.host,
                 journalDirectory : journalDir,
-                needsBootSync    : async () => false,
+                needsBootSync    : async () => true,
                 readLineage      : fixture.readLineage,
                 record           : bound.record,
                 recordPath       : fixture.recordPath,
@@ -1134,9 +1184,14 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
                 setupRoot        : fixture.setupRoot,
                 target           : mcTarget
             });
-            expect(rerun.state).toBe('bound');
+            expect(missingDirRefused.state).toBe('refused');
+            expect(missingDirRefused.code).toBe('journal-missing');
+            expect(fsSync.existsSync(journalDir)).toBe(false);
+            expect(fsSync.existsSync(journalPath)).toBe(false);
 
-            // Corrupt existing journal custody fails closed without mutating the file
+            // Restore directory & test corrupt existing journal custody fails closed without mutating the file
+            await fs.mkdir(journalDir, {mode: 0o700, recursive: true});
+            await fs.chmod(journalDir, 0o700);
             const corruptBytes = '{corrupt-journal\n';
             await fs.writeFile(journalPath, corruptBytes, {mode: 0o600});
             const refused = await provisionFamilyPublicationTrust({
@@ -1178,6 +1233,19 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             expect(foreignRefused.state).toBe('refused');
             expect(foreignRefused.code).toBe('journal-invalid');
             expect(await fs.readFile(journalPath, 'utf8')).toBe(foreignBytes);
+
+            // Restoring original valid journal allows already-bound rerun to verify cleanly again
+            await fs.writeFile(journalPath, savedBytes, {mode: 0o600});
+            const restored = await provisionPublicationInSetup({
+                host       : fixture.host,
+                layout     : cliLayout,
+                readLineage: fixture.readLineage,
+                record     : bound.record,
+                recordPath : fixture.recordPath,
+                setupRoot  : fixture.setupRoot,
+                target
+            });
+            expect(restored.state).toBe('bound');
         });
     });
 });

@@ -180,28 +180,31 @@ export function parseArgs(argv, env = process.env) {
 export function hostLayout({stateRoot, homeDir, wakeHost, wakePort, runtime} = {}) {
     const
         resolvedHome             = homeDir ? path.resolve(homeDir) : os.homedir(),
+        fleetDataDir             = path.join(stateRoot, 'fleet'),
         wakeStateDir             = path.join(stateRoot, 'wake-receiver'),
         receiverlessWakeStateDir = path.join(stateRoot, 'wake-receiver-disabled');
 
     return {
-        homeDir         : resolvedHome,
+        homeDir             : resolvedHome,
         stateRoot,
-        repoRoot        : brainRoot,
-        nodeBin         : process.execPath,
-        envFile         : path.join(stateRoot, 'config', 'local-agent-os.env'),
-        secretsDir      : path.join(stateRoot, 'secrets'),
-        composeDir      : path.join(brainRoot, 'deploy', 'cloud'),
-        composeFiles    : COMPOSE_FILES,
-        composeProject  : COMPOSE_PROJECT,
-        composeProfiles : COMPOSE_PROFILES,
-        target          : PROFILE_TARGET,
+        repoRoot            : brainRoot,
+        nodeBin             : process.execPath,
+        envFile             : path.join(stateRoot, 'config', 'local-agent-os.env'),
+        secretsDir          : path.join(stateRoot, 'secrets'),
+        fleetDataDir,
+        familyPublicationDir: path.join(fleetDataDir, 'family-publication'),
+        composeDir          : path.join(brainRoot, 'deploy', 'cloud'),
+        composeFiles        : COMPOSE_FILES,
+        composeProject      : COMPOSE_PROJECT,
+        composeProfiles     : COMPOSE_PROFILES,
+        target              : PROFILE_TARGET,
         wakeStateDir,
         receiverlessWakeStateDir,
-        wakeManifestPath: path.join(wakeStateDir, 'manifest.json'),
-        wakePlistPath   : path.join(resolvedHome, 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME),
-        wakeTemplatePath: path.join(brainRoot, 'deploy', 'host', WAKE_RECEIVER_PLIST_NAME),
-        wakeHost        : wakeHost ?? WAKE_RECEIVER_DEFAULT_HOST,
-        wakePort        : wakePort ?? WAKE_RECEIVER_DEFAULT_PORT,
+        wakeManifestPath    : path.join(wakeStateDir, 'manifest.json'),
+        wakePlistPath       : path.join(resolvedHome, 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME),
+        wakeTemplatePath    : path.join(brainRoot, 'deploy', 'host', WAKE_RECEIVER_PLIST_NAME),
+        wakeHost            : wakeHost ?? WAKE_RECEIVER_DEFAULT_HOST,
+        wakePort            : wakePort ?? WAKE_RECEIVER_DEFAULT_PORT,
         ...(runtime ? {runtime} : {})
     };
 }
@@ -1065,8 +1068,9 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     evaluation = await evaluate();
     const
         publication = io.publication ?? (options.fakeHost ? null : {
-            setupRoot  : options.setupRoot,
-            readLineage: async () => {
+            journalDirectory: layout.familyPublicationDir,
+            setupRoot       : options.setupRoot,
+            readLineage     : async () => {
                 const patPath = findConsent(record, 'plane-credential')?.answer ?? null;
                 const pat     = patPath ? (await host.fsModule.readFile(patPath, 'utf8')).trim() : '';
                 const client  = createPlaneWitnessClient({endpoint: target.endpoint, credential: pat});

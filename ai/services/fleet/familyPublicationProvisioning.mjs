@@ -6,7 +6,10 @@ import {stringifyCanonicalJson}               from '../shared/canonicalJson.mjs'
 import {familyLineageHead}                    from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier}      from '../shared/identityPublicationOperation.mjs';
 import {compileIdentityPublicationBoot}       from '../memory-core/helpers/identityPublicationBoot.mjs';
-import {initializeFamilyPublicationJournal}   from './familyPublicationJournalCustody.mjs';
+import {
+    initializeFamilyPublicationJournal,
+    verifyFamilyPublicationJournalCustody
+}                                             from './familyPublicationJournalCustody.mjs';
 import {persistSetupRecord}                   from './hostEffects.mjs';
 import {normalizeExpectedPlaneTarget}         from './mcpWireParsing.mjs';
 import {
@@ -577,9 +580,9 @@ export async function provisionFamilyPublicationTrust({
 
                     if (journalDirectory) {
                         try {
-                            initializeFamilyPublicationJournal({directory: journalDirectory, issuer: attempt.issuer, target: normalizedTarget, uid});
+                            verifyFamilyPublicationJournalCustody({directory: journalDirectory, issuer: attempt.issuer, target: normalizedTarget, uid});
                         } catch (error) {
-                            return stop(safeCode(error?.code, 'journal-initialization-failed'));
+                            return stop(safeCode(error?.code, 'journal-custody-unproved'));
                         }
                     }
 

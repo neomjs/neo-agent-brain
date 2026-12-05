@@ -37,31 +37,25 @@ export {
 const LIFECYCLE_KINDS = new Set(['baseline', 'bind', 'rekey', 'retire']);
 
 /**
- * @summary Builds a lookup of latest snapshot-reflected `rekey` positions per incarnation so an
- * earlier `rekey` in a chain (`A -> B -> C`) clears only once the qualified MC snapshot actually
- * reflects that step or a later `rekey` in the same chain (never on a historical journal receipt).
+ * @summary Checks whether a journal `rekey` entry is proved reflected by the current qualified
+ * Memory Core snapshot's monotonic `membershipRevision`. Name matching alone is insufficient when
+ * an incarnation renames in a cycle (`A -> B -> A`), because an earlier revision can carry the
+ * same seat name as a later unapplied rename. Only an `accepted` journal entry whose verified MC
+ * receipt proved admission at `expectedMembershipRevision + 1` can be proved reflected by a
+ * snapshot at or beyond that revision; unaccepted (`prepared`/`dispatched`) entries never clear
+ * on a coincidental subject revision bump or matching seat name.
  * @private
  */
-function buildReflectedRekeyIndex(items, admittedByIncarnation) {
-    const reflected = new Map();
-    for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.kind !== 'rekey') continue;
-        const admitted = admittedByIncarnation.get(item.incarnation);
-        if (admitted && (admitted.retired || admitted.currentSeatId === item.newSeatId)) {
-            reflected.set(item.incarnation, i);
-        }
-    }
-    return reflected;
-}
-
-/** @summary Checks whether a `rekey` transition is reflected in the current qualified MC snapshot. */
-function isRekeyReflected({incarnation, newSeatId}, index, admittedByIncarnation, reflectedRekeyIndex) {
-    const admitted = admittedByIncarnation.get(incarnation);
+function isJournalRekeyReflected(item, admittedByIncarnation) {
+    const op       = item.operation;
+    const admitted = admittedByIncarnation.get(op.binding.incarnation);
     if (!admitted) return false;
-    if (admitted.retired || admitted.currentSeatId === newSeatId) return true;
-    const latestReflected = reflectedRekeyIndex.get(incarnation);
-    return latestReflected !== undefined && latestReflected >= index;
+    if (admitted.retired) return true;
+    if (item.state !== 'accepted') return false;
+    const targetRev = op.expectedMembershipRevision + 1;
+    if (item.receipt && item.receipt.membershipRevision !== targetRev) return false;
+    if (admitted.membershipRevision < targetRev) return false;
+    return admitted.membershipRevision > targetRev || admitted.currentSeatId === op.newSeatId;
 }
 
 /** @summary Reads Fleet's current pending removals and lifecycle transitions fail-closed. */
@@ -125,18 +119,17 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
     }
     const {pendingRemovals, transitions} = regState;
 
-    const journalOps = entries.map(item => ({
-        incarnation: item.operation?.binding?.incarnation ?? null,
-        kind       : item.operation?.kind ?? null,
-        newSeatId  : item.operation?.newSeatId ?? null
-    }));
-    const journalReflectedRekeys    = buildReflectedRekeyIndex(journalOps, admittedByIncarnation);
-    const transitionReflectedRekeys = buildReflectedRekeyIndex(transitions, admittedByIncarnation);
+    const journalByOpId = new Map();
+    for (const item of entries) {
+        if (item.operation?.operationId) {
+            journalByOpId.set(item.operation.operationId, item);
+        }
+    }
 
     let pendingBaseline = null, pendingRetirement = null, pendingReplacement = null;
 
-    for (let i = 0; i < entries.length; i++) {
-        const item = entries[i], op = item.operation;
+    for (const item of entries) {
+        const op = item.operation;
         if (op.kind === 'baseline') {
             if (item.state !== 'accepted') {
                 pendingBaseline ??= {
@@ -153,7 +146,8 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
         }
         const phase = item.state === 'accepted' ? 'unobserved-in-snapshot' : item.state;
         if (op.kind === 'retire') {
-            if (admittedByIncarnation.get(op.binding.incarnation)?.retired === true) continue;
+            const admitted = admittedByIncarnation.get(op.binding.incarnation);
+            if (admitted?.retired === true && admitted.membershipRevision >= op.expectedMembershipRevision + 1) continue;
             const matches = (activeIncarnation && op.binding.incarnation === activeIncarnation) ||
                 op.binding.seatId === seatId;
             if (matches && !pendingRetirement) {
@@ -170,7 +164,7 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
             continue;
         }
         if (op.kind === 'rekey') {
-            if (isRekeyReflected({incarnation: op.binding.incarnation, newSeatId: op.newSeatId}, i, admittedByIncarnation, journalReflectedRekeys)) {
+            if (isJournalRekeyReflected(item, admittedByIncarnation)) {
                 continue;
             }
             const matches = (activeIncarnation && op.binding.incarnation === activeIncarnation) ||
@@ -190,7 +184,8 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
             continue;
         }
         if (op.kind === 'bind') {
-            if (admittedByIncarnation.has(op.binding.incarnation)) continue;
+            const admitted = admittedByIncarnation.get(op.binding.incarnation);
+            if (admitted && admitted.membershipRevision >= op.expectedMembershipRevision + 1) continue;
             const matches = (activeIncarnation && op.binding.incarnation === activeIncarnation) ||
                 op.binding.seatId === seatId;
             if (matches && !pendingReplacement) {
@@ -226,12 +221,20 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
         }
     }
 
-    for (let i = 0; i < transitions.length; i++) {
-        const transition = transitions[i];
-        const admitted   = admittedByIncarnation.get(transition.incarnation) ?? null;
+    for (const transition of transitions) {
+        const admitted = admittedByIncarnation.get(transition.incarnation) ?? null;
         if (transition.kind === 'bind' && admitted) continue;
-        if (transition.kind === 'rekey' && isRekeyReflected(transition, i, admittedByIncarnation, transitionReflectedRekeys)) continue;
         if (transition.kind === 'retire' && admitted?.retired) continue;
+        if (transition.kind === 'rekey') {
+            if (admitted?.retired) continue;
+            const retainedEntry = transition.retainedOperationId ? journalByOpId.get(transition.retainedOperationId) : null;
+            if (retainedEntry && retainedEntry.operation.kind === 'rekey' &&
+                retainedEntry.operation.binding.incarnation === transition.incarnation &&
+                retainedEntry.operation.newSeatId === transition.newSeatId &&
+                isJournalRekeyReflected(retainedEntry, admittedByIncarnation)) {
+                continue;
+            }
+        }
 
         const phase = transition.retainedOperationId ? 'prepared' : 'unretained';
         if (transition.kind === 'retire' && !pendingRetirement) {
@@ -367,8 +370,9 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
                 for (const entry of subjectRecord.bindings) {
                     const member = membershipById.get(entry.bindingId);
                     admittedByIncarnation.set(entry.binding.incarnation, {
-                        currentSeatId: entry.currentSeatId,
-                        retired      : member?.until !== null
+                        currentSeatId     : entry.currentSeatId,
+                        membershipRevision: subjectRecord.membershipRevision,
+                        retired           : member?.until !== null
                     });
                     if (member?.until === null && entry.currentSeatId === seatId) {
                         activeMatches.push({entry, subjectRecord});

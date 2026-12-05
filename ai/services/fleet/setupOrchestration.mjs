@@ -547,9 +547,14 @@ export async function provisionPublicationInSetup({
     setupRoot, record, recordPath, host, layout, target, readLineage,
     journalDirectory = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
 } = {}) {
-    const resolvedJournalDir = journalDirectory ?? (typeof layout?.fleetDataDir === 'string' && path.isAbsolute(layout.fleetDataDir)
-        ? path.join(layout.fleetDataDir, 'family-publication')
-        : null);
+    const resolvedJournalDir = journalDirectory
+        ?? (typeof layout?.familyPublicationDir === 'string' && path.isAbsolute(layout.familyPublicationDir)
+            ? layout.familyPublicationDir
+            : typeof layout?.fleetDataDir === 'string' && path.isAbsolute(layout.fleetDataDir)
+                ? path.join(layout.fleetDataDir, 'family-publication')
+                : typeof layout?.stateRoot === 'string' && path.isAbsolute(layout.stateRoot)
+                    ? path.join(layout.stateRoot, 'fleet', 'family-publication')
+                    : null);
     const fail           = (msg, code) => Object.assign(new Error(msg), {code});
     const applyPhaseBoot = async ({bootJson, phase, record: phaseRecord, signerContainerFile, signerHostFile}) => {
         const publicationEnv = phase === 'bind'

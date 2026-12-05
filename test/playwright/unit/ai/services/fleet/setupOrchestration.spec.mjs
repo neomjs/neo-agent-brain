@@ -81,7 +81,7 @@ const forgeCommands = calls => calls.filter(call => call.args.includes(FORGE_CLI
  */
 async function consentedRun({preset = 'local-small', forge = scriptedForge(), desktopWake = 'declined'} = {}) {
     const
-        root       = await fs.mkdtemp(path.join(os.tmpdir(), 'setup-orchestration-')),
+        root       = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'setup-orchestration-'))),
         stateRoot  = path.join(root, 'state'),
         homeDir    = path.join(root, 'home'),
         recordPath = setupRecordPath(path.join(stateRoot, 'setup'), RUN_ID),

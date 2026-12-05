@@ -879,6 +879,226 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
             binding: null, code: 'binding-retired', pending: null, status: 'refused'
         });
     });
+
+    test('keeps rekey cycles (A -> B -> A) and unaccepted rekeys pending until the qualified MC snapshot proves the target membershipRevision', async () => {
+        const
+            journalDir = path.join(tempRoot, 'journal-rekey-cycle'),
+            subjectAOp = {...SUBJECT_A, providerUsername: 'seat-a-login'},
+            rev1SnapA  = makeSnapshot({
+                revision: 1,
+                subjects: [
+                    makeSubjectRecord({
+                        currentSeatId     : 'seat-a',
+                        incarnation       : 'inc-a-1',
+                        membershipRevision: 1,
+                        planeRevision     : 1,
+                        seatId            : 'seat-a',
+                        subject           : SUBJECT_A,
+                        until             : null
+                    })
+                ]
+            }),
+            rev2SnapB  = makeSnapshot({
+                revision: 2,
+                subjects: [
+                    makeSubjectRecord({
+                        currentSeatId     : 'seat-b',
+                        incarnation       : 'inc-a-1',
+                        membershipRevision: 2,
+                        planeRevision     : 2,
+                        seatId            : 'seat-a',
+                        subject           : SUBJECT_A,
+                        until             : null
+                    })
+                ]
+            }),
+            rev3SnapA  = makeSnapshot({
+                revision: 3,
+                subjects: [
+                    makeSubjectRecord({
+                        currentSeatId     : 'seat-a',
+                        incarnation       : 'inc-a-1',
+                        membershipRevision: 3,
+                        planeRevision     : 3,
+                        seatId            : 'seat-a',
+                        subject           : SUBJECT_A,
+                        until             : null
+                    })
+                ]
+            });
+
+        writePublicationJournal(journalDir);
+        fs.chmodSync(journalDir, 0o700);
+
+        const obsMap  = new Map();
+        const journal = openFamilyPublicationJournal({
+            directory                 : journalDir,
+            issuer                    : FIXTURE_ISSUER,
+            readPublicationObservation: async ({operationId}) => obsMap.get(operationId) ?? fixtureObservation(0),
+            target                    : FIXTURE_TARGET
+        });
+
+        const preparedBase = await journal.prepareBaseline({
+            capture        : accept => accept([{incarnation: 'inc-a-1', seatId: 'seat-a', subject: subjectAOp}]),
+            expectedLineage: fixtureLineage()
+        });
+        journal.recordDispatch(preparedBase.operation.operationId);
+        obsMap.set(preparedBase.operation.operationId, fixtureObservation(1, {
+            digest     : preparedBase.digest,
+            operationId: preparedBase.operation.operationId,
+            result     : {
+                admissionId       : null,
+                admissionRevision : null,
+                admittedAt        : 1_700_000_000_500,
+                bindingIds        : [familyMembershipKey({incarnation: 'inc-a-1', planeId: FIXTURE_TARGET.planeId, subject: SUBJECT_A})],
+                kind              : 'baseline',
+                membershipRevision: null,
+                operationId       : preparedBase.operation.operationId,
+                revision          : 1
+            },
+            state: 'found'
+        }));
+        expect((await journal.reconcile(preparedBase.operation.operationId, fixtureLineage())).state).toBe('accepted');
+
+        let currentSnap    = rev1SnapA;
+        let regTransitions = [
+            {
+                effectiveAt        : 1_700_000_010_000,
+                id                 : 'tr-cycle-1',
+                incarnation        : 'inc-a-1',
+                kind               : 'rekey',
+                newSeatId          : 'seat-b',
+                retainedOperationId: null,
+                seatId             : 'seat-a',
+                subject            : subjectAOp
+            },
+            {
+                effectiveAt        : 1_700_000_020_000,
+                id                 : 'tr-cycle-2',
+                incarnation        : 'inc-a-1',
+                kind               : 'rekey',
+                newSeatId          : 'seat-a',
+                retainedOperationId: null,
+                seatId             : 'seat-b',
+                subject            : subjectAOp
+            }
+        ];
+
+        const reader = createAdmittedBindingReader({
+            journal,
+            readSnapshot: async () => ({snapshot: currentSnap, state: 'available'}),
+            registry    : {
+                getPendingRemovals       : () => [],
+                getPublicationTransitions: () => regTransitions
+            },
+            target: FIXTURE_TARGET
+        });
+
+        // 1. Unretained A -> B -> A cycle MUST NOT clear just because rev-1 snapshot still names seat-a
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', operationKind: 'rekey', phase: 'unretained', seatId: 'seat-b'},
+            status : 'pending'
+        });
+
+        // 2. Retain rekey #1 (seat-a -> seat-b, rev 1 -> 2) as prepared (UNACCEPTED) — even if snapshot reaches rev 3 with seat-a, an unaccepted rekey must NEVER clear
+        const rekey1 = journal.prepare({
+            operation: {
+                binding                   : {incarnation: 'inc-a-1', seatId: 'seat-a', subject: subjectAOp},
+                effectiveAt               : 1_700_000_010_000,
+                expectedAdmissionRevision : 0,
+                expectedMembershipRevision: 1,
+                kind                      : 'rekey',
+                newSeatId                 : 'seat-b',
+                operationId               : 'op-rekey-cycle-1'
+            }
+        });
+        regTransitions[0] = {...regTransitions[0], retainedOperationId: 'op-rekey-cycle-1'};
+        currentSnap = rev3SnapA;
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', operationId: 'op-rekey-cycle-1', operationKind: 'rekey', phase: 'prepared', seatId: 'seat-b'},
+            status : 'pending'
+        });
+
+        // 3. Accept BOTH cycle steps in journal: A -> B (expectedRev 1 -> 2) and B -> A (expectedRev 2 -> 3)
+        journal.recordDispatch('op-rekey-cycle-1');
+        obsMap.set('op-rekey-cycle-1', fixtureObservation(2, {
+            digest     : rekey1.digest,
+            operationId: 'op-rekey-cycle-1',
+            result     : {
+                admissionId       : null,
+                admissionRevision : 0,
+                admittedAt        : 1_700_000_010_500,
+                bindingIds        : [familyMembershipKey({incarnation: 'inc-a-1', planeId: FIXTURE_TARGET.planeId, subject: SUBJECT_A})],
+                kind              : 'rekey',
+                membershipRevision: 2,
+                operationId       : 'op-rekey-cycle-1',
+                revision          : 2
+            },
+            state: 'found'
+        }));
+        expect((await journal.reconcile('op-rekey-cycle-1', fixtureLineage())).state).toBe('accepted');
+
+        const rekey2 = journal.prepare({
+            operation: {
+                binding                   : {incarnation: 'inc-a-1', seatId: 'seat-b', subject: subjectAOp},
+                effectiveAt               : 1_700_000_020_000,
+                expectedAdmissionRevision : 0,
+                expectedMembershipRevision: 2,
+                kind                      : 'rekey',
+                newSeatId                 : 'seat-a',
+                operationId               : 'op-rekey-cycle-2'
+            }
+        });
+        journal.recordDispatch('op-rekey-cycle-2');
+        obsMap.set('op-rekey-cycle-2', fixtureObservation(3, {
+            digest     : rekey2.digest,
+            operationId: 'op-rekey-cycle-2',
+            result     : {
+                admissionId       : null,
+                admissionRevision : 0,
+                admittedAt        : 1_700_000_020_500,
+                bindingIds        : [familyMembershipKey({incarnation: 'inc-a-1', planeId: FIXTURE_TARGET.planeId, subject: SUBJECT_A})],
+                kind              : 'rekey',
+                membershipRevision: 3,
+                operationId       : 'op-rekey-cycle-2',
+                revision          : 3
+            },
+            state: 'found'
+        }));
+        expect((await journal.reconcile('op-rekey-cycle-2', fixtureLineage())).state).toBe('accepted');
+        regTransitions[1] = {...regTransitions[1], retainedOperationId: 'op-rekey-cycle-2'};
+
+        // 3a. Stale rev-1 snapshot (seat-a) MUST stay pending-replacement even though currentSeatId matches rekey #2's newSeatId ('seat-a')
+        currentSnap = rev1SnapA;
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', operationId: 'op-rekey-cycle-1', operationKind: 'rekey', phase: 'unobserved-in-snapshot', seatId: 'seat-b'},
+            status : 'pending'
+        });
+
+        // 3b. Intermediate rev-2 snapshot (seat-b) reflects rekey #1, but rekey #2 (targetRev 3) stays pending-replacement
+        currentSnap = rev2SnapB;
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-b', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', operationId: 'op-rekey-cycle-2', operationKind: 'rekey', phase: 'unobserved-in-snapshot', seatId: 'seat-a'},
+            status : 'pending'
+        });
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', operationId: 'op-rekey-cycle-2', operationKind: 'rekey', phase: 'unobserved-in-snapshot', seatId: 'seat-a'},
+            status : 'pending'
+        });
+
+        // 3c. Current rev-3 snapshot (seat-a) proves both accepted rekeys are reflected -> clears cleanly to admitted
+        currentSnap = rev3SnapA;
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            binding: {admittedMembershipRevision: 3, incarnation: 'inc-a-1', seatId: 'seat-a'},
+            pending: null,
+            status : 'admitted'
+        });
+    });
 });
 
 /**
@@ -898,9 +1118,13 @@ function jointWitnessScript(root) {
     return `
         import assert from 'node:assert/strict';
         import fs from 'node:fs';
+        import fsPromises from 'node:fs/promises';
         import http from 'node:http';
         import path from 'node:path';
         import Database from 'better-sqlite3';
+
+        // This single-process witness intentionally cycles Server.prototype.boot across multiple planes/phases.
+        process.setMaxListeners(32);
 
         const rootUrl = ${JSON.stringify(rootUrl)};
         const workRoot = ${JSON.stringify(root)};
@@ -918,9 +1142,11 @@ function jointWitnessScript(root) {
         const {admitIdentityPublication, readIdentityPublicationSnapshot} = await import(url('ai/services/memory-core/helpers/identityPublicationAdmission.mjs'));
         const {installIdentityFoundingSource} = await import(url('ai/services/memory-core/helpers/identityFoundingStorage.mjs'));
         const {createAdmittedFamilyResolver} = await import(url('ai/services/graph/admittedFamilyResolution.mjs'));
-        const {provisionFamilyPublicationTrust} = await import(url('ai/services/fleet/familyPublicationProvisioning.mjs'));
+        const {hostLayout} = await import(url('ai/scripts/setup/firstRun.mjs'));
+        const {RECIPE_VERSION} = await import(url('ai/services/fleet/firstRunRecipe.mjs'));
+        const {provisionPublicationInSetup} = await import(url('ai/services/fleet/setupOrchestration.mjs'));
         const {createSetupRecord, setupRecordPath} = await import(url('ai/services/fleet/setupRunRecord.mjs'));
-        const {createHost, persistSetupRecord} = await import(url('ai/services/fleet/hostEffects.mjs'));
+        const {createHost, persistSetupRecord, recordConsent} = await import(url('ai/services/fleet/hostEffects.mjs'));
         const {createFleetWireRequest} = await import(url('src/fleet/contract/wire.mjs'));
 
         const PLANE_BEARER = 'ghp' + '_planeBearerSecretToken0123456789abcdef';
@@ -1111,57 +1337,121 @@ function jointWitnessScript(root) {
 
         let fleetServer = null, overflowFleetServer = null, mcReadClient = null;
         try {
-            // === PHASE A: Real two-phase #2034 provisioning initializes BOTH signer AND journal custody ===
-            const setupRoot  = path.join(workRoot, 'setup');
-            const secretsDir = path.join(workRoot, 'secrets');
-            const fleetDir   = path.join(workRoot, 'fleet-data');
-            const agentsDir  = path.join(workRoot, 'agents-root');
-            const journalDir = path.join(fleetDir, 'family-publication');
-            const journalFile = path.join(journalDir, 'publication-intents.json');
-            fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
-            fs.mkdirSync(secretsDir, {recursive: true, mode: 0o700});
-            fs.mkdirSync(fleetDir, {recursive: true, mode: 0o700});
+            const setupTarget = {...target, endpoint: ingressBase};
+            const parseEnvLines = envText => Object.fromEntries(
+                envText.split(/\\r?\\n/).filter(l => l && !l.startsWith('#') && l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])
+            );
+            let setupTick = 0;
+
+            /**
+             * Exercises the real hostLayout + provisionPublicationInSetup setup owner with NO manual
+             * journalDirectory override so CLI host layout binds <stateRoot>/fleet/family-publication.
+             */
+            const provisionPlaneViaSetup = async (stateRoot, runId) => {
+                const setupLayout = hostLayout({homeDir: path.join(stateRoot, 'home'), stateRoot});
+                const setupRoot   = path.join(stateRoot, 'setup');
+                const patPath     = path.join(stateRoot, 'operator', 'plane-pat');
+                const journalDir  = setupLayout.familyPublicationDir;
+                const journalFile = path.join(journalDir, 'publication-intents.json');
+                assert.equal(setupLayout.fleetDataDir, path.join(stateRoot, 'fleet'));
+                assert.equal(journalDir, path.join(stateRoot, 'fleet', 'family-publication'));
+
+                fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
+                fs.mkdirSync(path.dirname(patPath), {recursive: true, mode: 0o700});
+                fs.mkdirSync(setupLayout.secretsDir, {recursive: true, mode: 0o700});
+                fs.mkdirSync(setupLayout.fleetDataDir, {recursive: true, mode: 0o700});
+                fs.writeFileSync(patPath, PLANE_BEARER + '\\n', {mode: 0o600});
+
+                let stagedSignerHostFile = null;
+                let reserveBootJson      = null;
+                let activeBootJson       = null;
+                let journalReadyAtBind   = false;
+
+                const setupHost = createHost({
+                    fsModule: fsPromises,
+                    now     : () => Date.now() + (++setupTick * 1000),
+                    platform: () => 'darwin',
+                    run     : async (command, args) => {
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
+                            const envIdx    = args.indexOf('--env-file');
+                            const envText   = await fsPromises.readFile(envIdx >= 0 ? args[envIdx + 1] : setupLayout.envFile, 'utf8');
+                            const parsedEnv = parseEnvLines(envText);
+                            const rawBoot   = parsedEnv.NEO_IDENTITY_PUBLICATION_BOOT ?? null;
+                            const bootJson  = rawBoot === 'null' ? null : rawBoot;
+                            activeBootJson  = bootJson;
+                            if (parsedEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE) {
+                                stagedSignerHostFile = parsedEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE;
+                                journalReadyAtBind   = fs.existsSync(journalFile);
+                            } else if (bootJson) {
+                                reserveBootJson = bootJson;
+                            }
+                            await bootMc(bootJson);
+                        }
+                        return {stdout: '', stderr: ''};
+                    },
+                    uid: () => typeof process.getuid === 'function' ? process.getuid() : 501
+                });
+
+                const recordPath = setupRecordPath(setupRoot, runId);
+                let record = createSetupRecord({now: setupHost.now, recipeVersion: RECIPE_VERSION, runId, target: setupTarget});
+                await persistSetupRecord(recordPath, record, setupHost);
+                record = (await recordConsent({answer: 'local-small', host: setupHost, record, recordPath, stepId: 'preset'})).record;
+                record = (await recordConsent({answer: patPath, host: setupHost, record, recordPath, stepId: 'plane-credential'})).record;
+                record = (await recordConsent({answer: 'declined', host: setupHost, record, recordPath, stepId: 'desktop-wake'})).record;
+
+                await bootMc(null);
+                const readLineage = async () => readIdentityPublicationLineage(db, activeBootJson, target);
+                const provResult  = await provisionPublicationInSetup({
+                    host      : setupHost,
+                    layout    : setupLayout,
+                    readLineage,
+                    record,
+                    recordPath,
+                    setupRoot,
+                    supported : true,
+                    target    : setupTarget
+                });
+
+                assert.equal(provResult.state, 'bound', 'hostLayout + provisionPublicationInSetup must bind cleanly: ' + JSON.stringify(provResult));
+                assert.equal(journalReadyAtBind, true, 'authorized setup provisioner must establish journal custody before phase-2 bind');
+                assert.ok(stagedSignerHostFile && fs.existsSync(stagedSignerHostFile));
+                assert.ok(fs.existsSync(journalFile));
+                assert.equal(fs.lstatSync(journalDir).mode & 0o777, 0o700);
+                assert.equal(fs.lstatSync(journalFile).mode & 0o777, 0o600);
+
+                return {
+                    activeBootJson,
+                    journalDir,
+                    journalFile,
+                    layout: setupLayout,
+                    provResult,
+                    readLineage,
+                    recordPath,
+                    reserveBootJson,
+                    setupHost,
+                    setupRoot,
+                    stagedSignerHostFile
+                };
+            };
+
+            // === PHASE A: Real hostLayout + provisionPublicationInSetup initializes BOTH signer AND journal custody ===
+            const agentsDir = path.join(workRoot, 'agents-root');
             fs.mkdirSync(agentsDir, {recursive: true, mode: 0o700});
+            const phaseASetup = await provisionPlaneViaSetup(path.join(workRoot, 'host-state'), '11111111-1111-4111-8111-111111111111');
+            const {
+                activeBootJson,
+                journalFile,
+                layout: phaseALayout,
+                provResult,
+                readLineage: phaseAReadLineage,
+                recordPath: phaseARecordPath,
+                reserveBootJson,
+                setupHost: phaseAHost,
+                setupRoot: phaseASetupRoot,
+                stagedSignerHostFile
+            } = phaseASetup;
+            const fleetDir = phaseALayout.fleetDataDir;
 
-            const host       = createHost({now: () => Date.now()});
-            const runId      = '11111111-1111-4111-8111-111111111111';
-            const recordPath = setupRecordPath(setupRoot, runId);
-            const record     = createSetupRecord({now: () => Date.now(), recipeVersion: 2, runId, target});
-            await persistSetupRecord(recordPath, record, host);
-
-            await bootMc(null);
-            let stagedSignerHostFile = null;
-            let reserveBootJson      = null;
-            let activeBootJson       = null;
-            let journalReadyAtBind   = false;
-            const provResult = await provisionFamilyPublicationTrust({
-                applyVerifierBoot: async ({bootJson, phase, record: phaseRecord, signerHostFile}) => {
-                    activeBootJson = bootJson;
-                    if (phase === 'reserve') reserveBootJson = bootJson;
-                    if (phase === 'bind') {
-                        stagedSignerHostFile = signerHostFile;
-                        journalReadyAtBind   = fs.existsSync(journalFile);
-                    }
-                    await bootMc(bootJson);
-                    return {record: phaseRecord};
-                },
-                host,
-                journalDirectory: journalDir,
-                needsBootSync   : async bootJson => activeBootJson !== bootJson,
-                readLineage     : async () => readIdentityPublicationLineage(db, activeBootJson, target),
-                record,
-                recordPath,
-                secretsDir,
-                setupRoot,
-                target
-            });
-
-            assert.equal(provResult.state, 'bound', 'two-phase #2034 provisioning must bind cleanly');
-            assert.equal(journalReadyAtBind, true, 'authorized provisioner must establish journal custody before phase-2 bind');
-            assert.ok(stagedSignerHostFile && fs.existsSync(stagedSignerHostFile));
-            assert.ok(fs.existsSync(journalFile));
-            assert.equal(fs.lstatSync(journalDir).mode & 0o777, 0o700);
-            assert.equal(fs.lstatSync(journalFile).mode & 0o777, 0o600);
             const parsedSigner = JSON.parse(fs.readFileSync(stagedSignerHostFile, 'utf8'));
             assert.ok(typeof parsedSigner.privateKey === 'string' && parsedSigner.privateKey.length > 20);
 
@@ -1476,9 +1766,27 @@ function jointWitnessScript(root) {
             assert.equal(admittedBind.status, 'admitted');
             assert.equal(admittedBind.binding.incarnation, seat129Def.bindingIncarnation);
 
-            // === PHASE E: Startup-driven whole-capture & missing-journal refusals on fresh unbaselined plane ===
+            // === PHASE E: Already-bound missing-custody refusal, startup missing-journal refusal, and whole-capture refusals ===
             await new Promise(resolve => fleetServer.close(resolve));
             fleetServer = null;
+
+            // E0a. Previously bound plane MUST refuse missing journal custody read-only without recreating the file
+            const savedPhaseAJournal = fs.readFileSync(journalFile, 'utf8');
+            fs.unlinkSync(journalFile);
+            const missingBoundRes = await provisionPublicationInSetup({
+                host       : phaseAHost,
+                layout     : phaseALayout,
+                readLineage: phaseAReadLineage,
+                record     : provResult.record,
+                recordPath : phaseARecordPath,
+                setupRoot  : phaseASetupRoot,
+                supported  : true,
+                target     : setupTarget
+            });
+            assert.equal(missingBoundRes.state, 'refused');
+            assert.equal(missingBoundRes.code, 'journal-missing');
+            assert.equal(fs.existsSync(journalFile), false, 'previously bound run must never recreate a missing journal');
+            fs.writeFileSync(journalFile, savedPhaseAJournal, {mode: 0o600});
 
             db.close();
             db = new Database(':memory:');
@@ -1486,7 +1794,7 @@ function jointWitnessScript(root) {
             await bootMc(reserveBootJson);
             await bootMc(activeBootJson);
 
-            // E0. Missing journal fails closed at startup without creating a replacement journal
+            // E0b. Missing journal fails closed at startup without creating a replacement journal
             const missingJournalDir = path.join(workRoot, 'fleet-missing-journal');
             fs.mkdirSync(missingJournalDir, {recursive: true, mode: 0o700});
             fs.mkdirSync(path.join(missingJournalDir, 'family-publication'), {recursive: true, mode: 0o700});
@@ -1510,27 +1818,12 @@ function jointWitnessScript(root) {
                 await new Promise(resolve => missingJournalServer.close(resolve));
             }
 
-            // Helper to initialize refusal-scenario journals via the real authorized provisioner
-            const provisionJournalFor = async dir => {
-                const res = await provisionFamilyPublicationTrust({
-                    applyVerifierBoot: async () => { throw new Error('already-bound plane must not re-apply boot'); },
-                    host,
-                    journalDirectory : path.join(dir, 'family-publication'),
-                    needsBootSync    : async () => false,
-                    readLineage      : async () => readIdentityPublicationLineage(db, activeBootJson, target),
-                    record           : provResult.record,
-                    recordPath,
-                    secretsDir,
-                    setupRoot,
-                    target
-                });
-                assert.equal(res.state, 'bound');
-            };
-
-            // E1. Invalid/unresolvable credential in one seat refuses the whole baseline capture (zero admitted)
-            const invalidDir = path.join(workRoot, 'fleet-invalid');
-            fs.mkdirSync(invalidDir, {recursive: true, mode: 0o700});
-            await provisionJournalFor(invalidDir);
+            // E1. Invalid/unresolvable credential in one seat refuses the whole baseline capture on a freshly setup-provisioned plane (zero admitted)
+            db.close();
+            db = new Database(':memory:');
+            initSchema(db);
+            const invalidSetup          = await provisionPlaneViaSetup(path.join(workRoot, 'host-state-invalid'), '22222222-2222-4222-8222-222222222222');
+            const invalidDir            = invalidSetup.layout.fleetDataDir;
             const invalidOwnerPrincipal = resetFleetDataDir(invalidDir);
 
             FleetRegistryService.defineAgent({
@@ -1549,7 +1842,7 @@ function jointWitnessScript(root) {
             }, {ownerPrincipal: invalidOwnerPrincipal});
 
             const invalidFleetServer = await startFleetServer({
-                aiConfig          : makeFleetTree(invalidDir, stagedSignerHostFile),
+                aiConfig          : makeFleetTree(invalidDir, invalidSetup.stagedSignerHostFile),
                 familyPublication : {fetchFn: forgeFetch},
                 fetchImpl         : forgeFetch,
                 host              : '127.0.0.1',
@@ -1569,10 +1862,12 @@ function jointWitnessScript(root) {
                 await new Promise(resolve => invalidFleetServer.close(resolve));
             }
 
-            // E2. 129-seat overflow refuses the whole baseline capture (zero admitted)
-            const overflowDir = path.join(workRoot, 'fleet-overflow');
-            fs.mkdirSync(overflowDir, {recursive: true, mode: 0o700});
-            await provisionJournalFor(overflowDir);
+            // E2. 129-seat overflow refuses the whole baseline capture on a freshly setup-provisioned plane (zero admitted)
+            db.close();
+            db = new Database(':memory:');
+            initSchema(db);
+            const overflowSetup          = await provisionPlaneViaSetup(path.join(workRoot, 'host-state-overflow'), '33333333-3333-4333-8333-333333333333');
+            const overflowDir            = overflowSetup.layout.fleetDataDir;
             const overflowOwnerPrincipal = resetFleetDataDir(overflowDir);
 
             for (let i = 1; i <= censusCap + 1; i++) {
@@ -1586,7 +1881,7 @@ function jointWitnessScript(root) {
             }
 
             overflowFleetServer = await startFleetServer({
-                aiConfig          : makeFleetTree(overflowDir, stagedSignerHostFile),
+                aiConfig          : makeFleetTree(overflowDir, overflowSetup.stagedSignerHostFile),
                 familyPublication : {fetchFn: forgeFetch},
                 fetchImpl         : forgeFetch,
                 host              : '127.0.0.1',
