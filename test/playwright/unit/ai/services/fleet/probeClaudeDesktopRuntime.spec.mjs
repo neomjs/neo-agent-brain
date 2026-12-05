@@ -1,15 +1,18 @@
-import {test, expect}  from '@playwright/test';
-import nodeFs          from 'node:fs';
-import {createRequire} from 'node:module';
-import os              from 'node:os';
-import path            from 'node:path';
+import {test, expect}              from '@playwright/test';
+import nodeFs                      from 'node:fs';
+import {createRequire}             from 'node:module';
+import os                          from 'node:os';
+import path                        from 'node:path';
 import {probeClaudeDesktopRuntime} from '../../../../../../ai/services/fleet/probeClaudeDesktopRuntime.mjs';
 
 const fs = process.versions.electron ? createRequire(import.meta.url)('original-fs') : nodeFs;
 
 const
-    POLICY_PATH  = '/Library/Managed Preferences/com.anthropic.claudefordesktop.plist',
-    ASAR_MARKERS = [POLICY_PATH, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'];
+    POLICY_DOMAIN = 'com.anthropic.claudefordesktop',
+    POLICY_PATH   = `/Library/Managed Preferences/${POLICY_DOMAIN}.plist`,
+    POLICY_TPL    = 'dh=()=>"com.anthropic.claudefordesktop";machine:{path:`/Library/Managed Preferences/${dh()}.plist`,scope:"machine"}',
+    POLICY_CONCAT = 'dh=()=>"com.anthropic.claudefordesktop";machine:{path:"/Library/Managed Preferences/"+dh()+".plist",scope:"machine"}',
+    ASAR_MARKERS  = [POLICY_PATH, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'];
 
 /** @summary A physical Claude Desktop bundle whose `app.asar` and Electron Framework hold the given bytes. */
 function makeBundle(roots, {asar = ASAR_MARKERS.join('\n'), framework = 'user-data-dir'} = {}) {
@@ -37,7 +40,7 @@ test.describe('probeClaudeDesktopRuntime', () => {
         for (const root of roots.splice(0)) fs.rmSync(root, {recursive: true, force: true})
     });
 
-    test('admits a bundle that carries the updater gate, its policy path and the profile switch', () => {
+    test('admits a bundle that carries the updater gate, its literal policy path and the profile switch', () => {
         const {appBundle, main} = makeBundle(roots);
 
         expect(probeClaudeDesktopRuntime({binaryPath: main})).toEqual({
@@ -48,12 +51,33 @@ test.describe('probeClaudeDesktopRuntime', () => {
         })
     });
 
-    test('each missing contract marker refuses by name', () => {
-        for (const marker of ASAR_MARKERS) {
-            const {main} = makeBundle(roots, {asar: ASAR_MARKERS.filter(other => other !== marker).join('\n')});
+    test('admits builds using dynamic template or concatenation for the machine-level managed plist path', () => {
+        for (const [label, pathExpr] of [['template', POLICY_TPL], ['concat', POLICY_CONCAT]]) {
+            const {appBundle, main} = makeBundle(roots, {
+                asar: [pathExpr, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n')
+            });
 
-            expect(probeClaudeDesktopRuntime({binaryPath: main}), marker)
-                .toMatchObject({available: false, reason: `app-contract-marker-missing:${marker}`})
+            expect(probeClaudeDesktopRuntime({binaryPath: main}), label).toEqual({
+                available : true,
+                reason    : null,
+                binaryPath: fs.realpathSync(main),
+                appBundle : fs.realpathSync(appBundle)
+            })
+        }
+    });
+
+    test('each missing contract marker refuses by name', () => {
+        for (const [label, asar, expectedMissing] of [
+            ['domain+path', ['disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), `${POLICY_DOMAIN},${POLICY_PATH}`],
+            ['path only',   [POLICY_DOMAIN, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), POLICY_PATH],
+            ['domain only', ['`/Library/Managed Preferences/${dh()}.plist`', 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), POLICY_DOMAIN],
+            ['disableAutoUpdates', [POLICY_PATH, 'Auto-updates disabled by enterprise policy'].join('\n'), 'disableAutoUpdates'],
+            ['enterprise gate log', [POLICY_PATH, 'disableAutoUpdates'].join('\n'), 'Auto-updates disabled by enterprise policy']
+        ]) {
+            const {main} = makeBundle(roots, {asar});
+
+            expect(probeClaudeDesktopRuntime({binaryPath: main}), label)
+                .toMatchObject({available: false, reason: `app-contract-marker-missing:${expectedMissing}`})
         }
 
         const {main} = makeBundle(roots, {framework: 'no switch here'});
@@ -62,10 +86,30 @@ test.describe('probeClaudeDesktopRuntime', () => {
             .toMatchObject({available: false, reason: 'chromium-contract-marker-missing:user-data-dir'})
     });
 
-    test('a marker split across the scanner\'s 1 MiB chunk boundary still counts', () => {
-        const {main} = makeBundle(roots, {asar: 'x'.repeat(1024 * 1024 - 20) + ASAR_MARKERS.join('\n')});
+    test('refuses unrelated hardcoded plist domains, log-redaction regexes, and per-user-only paths', () => {
+        const base = [POLICY_DOMAIN, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'];
 
-        expect(probeClaudeDesktopRuntime({binaryPath: main})).toMatchObject({available: true, reason: null})
+        for (const [label, decoy] of [
+            ['claudecode plist', '"/Library/Managed Preferences/com.anthropic.claudecode.plist"'],
+            ['log redactor',     '/(\\/Library\\/Managed Preferences\\/)(?![^/\\n"]*\\.plist)/g'],
+            ['per-user only',    '`/Library/Managed Preferences/${user}/${dh()}.plist`']
+        ]) {
+            const {main} = makeBundle(roots, {asar: [...base, decoy].join('\n')});
+
+            expect(probeClaudeDesktopRuntime({binaryPath: main}), label)
+                .toMatchObject({available: false, reason: `app-contract-marker-missing:${POLICY_PATH}`})
+        }
+    });
+
+    test('literal and templated markers split across the scanner\'s 1 MiB chunk boundary still count', () => {
+        for (const [label, asar] of [
+            ['literal',  'x'.repeat(1024 * 1024 - 20) + ASAR_MARKERS.join('\n')],
+            ['template', 'x'.repeat(1024 * 1024 - 15) + [POLICY_TPL, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n')]
+        ]) {
+            const {main} = makeBundle(roots, {asar});
+
+            expect(probeClaudeDesktopRuntime({binaryPath: main}), label).toMatchObject({available: true, reason: null})
+        }
     });
 
     test('refuses a path that is not an app bundle\'s main executable, and a bundle without its resources', () => {

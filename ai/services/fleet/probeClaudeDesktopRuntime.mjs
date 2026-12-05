@@ -1,5 +1,8 @@
-import path                           from 'node:path';
-import {CLAUDE_DESKTOP_MANAGED_PLIST} from './claudeDesktopUpdatePolicy.mjs';
+import path from 'node:path';
+import {
+    CLAUDE_DESKTOP_MANAGED_PLIST,
+    CLAUDE_DESKTOP_POLICY_DOMAIN
+} from './claudeDesktopUpdatePolicy.mjs';
 import {
     assertExecutableFile,
     assertReadableFile,
@@ -9,21 +12,37 @@ import {
 } from './inspectAppBundle.mjs';
 
 const
-    // The updater contract: where the build reads its policy (the file the Fleet's profile writes), the
-    // policy key, and the log line of the startup gate that returns before any update check.
-    ASAR_MARKERS = Object.freeze([
-        CLAUDE_DESKTOP_MANAGED_PLIST,
+    MANAGED_PREFS_PREFIX = '/Library/Managed Preferences/',
+    POLICY_WINDOW_RADIUS = 160,
+    // Matches `/Library/Managed Preferences/${<expr>}.plist` or string concatenation (`+ <expr> + ".plist"`),
+    // rejecting unrelated hardcoded domains such as `com.anthropic.claudecode.plist` and per-user `${u}/${d}.plist`.
+    DYNAMIC_MANAGED_PLIST_PATTERN = /\/Library\/Managed Preferences\/(?:\$\{[^}\n]{1,64}\}|['"]\s*\+\s*[^+\n]{1,64}\+\s*['"])\.plist\b/,
+    // The updater contract: the desktop policy domain, the policy key, and the startup-gate log line.
+    ASAR_MARKERS                  = Object.freeze([
+        CLAUDE_DESKTOP_POLICY_DOMAIN,
         'disableAutoUpdates',
         'Auto-updates disabled by enterprise policy'
     ]),
     // The profile contract: each seat's own data folder comes from Chromium's `--user-data-dir` switch,
     // which deriveHarnessLaunchSpec passes. Signed builds ignore `CLAUDE_USER_DATA_DIR`, so it is not pinned.
-    FRAMEWORK_MARKERS = Object.freeze(['user-data-dir']);
+    FRAMEWORK_MARKERS             = Object.freeze(['user-data-dir']);
+
+/**
+ * @summary Checks whether a bounded window around `/Library/Managed Preferences/` constructs the
+ * machine-level managed plist path, either literally (`<= 6.6395.1`) or via dynamic domain interpolation
+ * (`>= 6.28899.2`, e.g. `` `/Library/Managed Preferences/${dh()}.plist` ``).
+ * @param {String} windowText UTF-8 slice surrounding one `MANAGED_PREFS_PREFIX` occurrence.
+ * @returns {Boolean}
+ */
+function hasManagedPolicyPath(windowText) {
+    return windowText.includes(CLAUDE_DESKTOP_MANAGED_PLIST) || DYNAMIC_MANAGED_PLIST_PATTERN.test(windowText)
+}
 
 /**
  * @summary Probes a Claude Desktop bundle for the contracts the Fleet's seats rely on, statically and
  * without a version allowlist: the updater's gate on the `disableAutoUpdates` policy, read from the
- * managed-preference file the Fleet's profile writes, and Chromium's `--user-data-dir` switch, which gives
+ * machine-level managed-preference file the Fleet's profile writes (matching both literal and dynamic
+ * template/concatenation path construction), and Chromium's `--user-data-dir` switch, which gives
  * each seat its own profile. A missing marker refuses by name, so a vendor build that drops a contract is
  * rejected at admission and the selected generation stays.
  * @param {Object} options
@@ -62,7 +81,15 @@ export function probeClaudeDesktopRuntime({binaryPath, fsImpl = bundleFs} = {}) 
         return unavailable('required-app-bundle-resource-unavailable', found)
     }
 
-    const asarMissing = scanBundleMarkers(appAsar, ASAR_MARKERS, fsImpl).missing;
+    const
+        asarScan    = scanBundleMarkers(appAsar, ASAR_MARKERS, fsImpl, {
+            windowMarker   : MANAGED_PREFS_PREFIX,
+            windowRadius   : POLICY_WINDOW_RADIUS,
+            windowPredicate: hasManagedPolicyPath
+        }),
+        asarMissing = asarScan.windowMatched
+            ? asarScan.missing
+            : [...asarScan.missing, CLAUDE_DESKTOP_MANAGED_PLIST];
 
     if (asarMissing.length) return unavailable(`app-contract-marker-missing:${asarMissing.join(',')}`, found);
 
