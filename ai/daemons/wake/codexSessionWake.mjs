@@ -14,42 +14,63 @@ import {promisify}                     from 'node:util';
 import {codexThreadStartMs}            from './primaryWakeSelection.mjs';
 import {CODEX_HOOK_ADMISSION_REASONS}  from './primaryWakeSpool.mjs';
 import {updateCodexHooksFile}          from '../../services/fleet/codexHooksFile.mjs';
+import {
+    buildCodexWakeHookCommand,
+    isMigratableLegacyCodexWakeCommand,
+    shellQuote,
+    verifyCodexHookLauncherCustody
+} from '../../services/fleet/codexHookLauncher.mjs';
 
 export {CODEX_HOOK_ADMISSION_REASONS};
 
 const run        = promisify(execFile), UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       MAX_HEADER = 1024 * 1024, MAX_TAIL = 4 * 1024 * 1024;
 const HOOK_STATUS = 'Neo Codex wake admission';
-const shellQuote  = value => `'${value.replaceAll("'", "'\\''")}'`;
 
 const readPidStart = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {encoding: 'utf8', timeout: 1000}).trim();
 
-function wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId}) {
+function wakeHookCommand({launcherPath, nodePath, modulePath, manifestPath, stateDir, agentId}) {
+    if (launcherPath) {
+        return buildCodexWakeHookCommand({launcherPath, manifestPath, stateDir, agentId})
+    }
     return `/usr/bin/env ELECTRON_RUN_AS_NODE=1 ${shellQuote(nodePath)} ${shellQuote(modulePath)} --manifest ${shellQuote(manifestPath)} --state-dir ${shellQuote(stateDir)} --agent-id ${shellQuote(agentId)}`
 }
 
 /**
  * @summary Merges the canary submit hook into a seat's private hook configuration without granting trust.
+ * When `launcherPath` is supplied, verifies owner-only non-symlink custody before emitting the version-free
+ * host launcher command and cleanly migrates legacy `wake-artifacts-v1` or generation-bound seat hooks.
  * @param {Object} options
  * @param {String} options.home Absolute Codex seat home.
  * @param {String} options.workspaceRoot Absolute trusted Fleet workspace.
- * @param {String} options.nodePath Absolute trusted Node binary.
- * @param {String} options.modulePath Absolute trusted admission module.
+ * @param {String} [options.nodePath] Absolute trusted Node binary (required when `launcherPath` is absent).
+ * @param {String} [options.modulePath] Absolute trusted admission module (required when `launcherPath` is absent).
+ * @param {String|null} [options.launcherPath] Canonical absolute path to `codex-hook-launcher`.
  * @param {Object} [options.previous] Prior command inputs, supplied only after the caller authenticates the
  *   previous native route for this same seat, home, workspace, family and state.
  * @returns {Promise<Object>} Installed command and source path; not a trust or runtime receipt.
  */
-export async function materializeCodexWakeAdmission({home, workspaceRoot, nodePath, modulePath, manifestPath, stateDir, agentId, previous}) {
-    if (![home, workspaceRoot, nodePath, modulePath, manifestPath, stateDir].every(value => typeof value === 'string' && path.isAbsolute(value)) || typeof agentId !== 'string' || !agentId) {
+export async function materializeCodexWakeAdmission({home, workspaceRoot, nodePath = null, modulePath = null, launcherPath = null, manifestPath, stateDir, agentId, previous}) {
+    const abs = value => typeof value === 'string' && path.isAbsolute(value);
+    if (![home, workspaceRoot, manifestPath, stateDir].every(abs) || typeof agentId !== 'string' || !agentId ||
+        (launcherPath ? ((nodePath !== null && !abs(nodePath)) || (modulePath !== null && !abs(modulePath)))
+            : (!abs(nodePath) || !abs(modulePath)))) {
         throw new Error('Codex hook materialization requires absolute trusted paths')
+    }
+    if (launcherPath) {
+        await verifyCodexHookLauncherCustody(launcherPath)
     }
     if (previous && (previous.home !== home || previous.workspaceRoot !== workspaceRoot || previous.family !== 'codex-desktop' ||
         previous.agentId !== agentId || previous.manifestPath !== manifestPath || previous.stateDir !== stateDir ||
-        ![previous.nodePath, previous.modulePath].every(value => typeof value === 'string' && path.isAbsolute(value)))) {
+        (previous.launcherPath != null && !abs(previous.launcherPath)) ||
+        (!previous.launcherPath && (!abs(previous.nodePath) || !abs(previous.modulePath))))) {
         throw new Error('Prior Codex wake hook does not match this seat')
     }
+    if (previous?.launcherPath && !launcherPath) {
+        throw new Error('Refusing to downgrade Codex wake hook from version-free launcher')
+    }
     const sourcePath = path.join(home, 'hooks.json'),
-          command    = wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId});
+          command    = wakeHookCommand({launcherPath, nodePath, modulePath, manifestPath, stateDir, agentId});
     await updateCodexHooksFile(home, hooks => {
         const groups = hooks.UserPromptSubmit ?? [];
         if (!Array.isArray(groups)) throw new Error('Invalid Codex submit hooks');
@@ -58,11 +79,18 @@ export async function materializeCodexWakeAdmission({home, workspaceRoot, nodePa
         for (const group of groups) {
             if (!Array.isArray(group?.hooks)) throw new Error('Invalid Codex hook group');
             for (const hook of group.hooks) {
+                const isLegacyOwned = Boolean(launcherPath) && isMigratableLegacyCodexWakeCommand(hook?.command, {manifestPath, stateDir, agentId});
                 if (hook?.statusMessage !== HOOK_STATUS && hook?.command !== command && (!oldCommand || hook?.command !== oldCommand) &&
-                    !(typeof hook?.command === 'string' && (hook.command.includes(modulePath) ||
-                        previous && hook.command.includes(previous.modulePath)))) continue;
+                    !isLegacyOwned &&
+                    !(typeof hook?.command === 'string' && (
+                        (modulePath && hook.command.includes(modulePath)) ||
+                        (launcherPath && hook.command.includes(launcherPath)) ||
+                        (previous?.modulePath && hook.command.includes(previous.modulePath)) ||
+                        (previous?.launcherPath && hook.command.includes(previous.launcherPath))
+                    ))) continue;
                 if (owned || hook?.statusMessage !== HOOK_STATUS || hook?.type !== 'command' ||
-                    ![command, oldCommand].includes(hook?.command) || hook?.timeout !== 10 || Object.keys(hook).length !== 4 ||
+                    (![command, oldCommand].includes(hook?.command) && !isLegacyOwned) ||
+                    hook?.timeout !== 10 || Object.keys(hook).length !== 4 ||
                     Object.keys(group).length !== 1 || group.hooks.length !== 1) {
                     throw new Error('Conflicting or ambiguous Codex wake hook')
                 }
@@ -117,33 +145,45 @@ async function queryHookInventory({binary, home, workspaceRoot}) {
 }
 
 /**
- * @summary Verifies current hook configuration and an ordinary-hook invocation from the same Desktop process epoch.
+ * @summary Verifies current hook configuration, host launcher custody (when bound), and an ordinary-hook
+ * invocation from the same Desktop process epoch against the Start-pinned `codexWakeHook.mjs` `moduleHash`.
  * Same-user host ownership is assumed; this does not defend against a malicious local user.
- * Evaluates hook inventory (`missing`, `disabled`, `modified`, `untrusted`) before inspecting the per-thread
- * presence receipt so hooks that have never executed report their trust/enablement cause rather than an
- * `ENOENT` presence failure.
- * @param {Object} options Trusted seat paths, current thread, hook command and Fleet runtime PID.
+ * Evaluates launcher custody and hook inventory (`missing`, `disabled`, `modified`, `untrusted`) before
+ * inspecting the per-thread presence receipt so hooks that have never executed report their trust/enablement
+ * cause rather than an `ENOENT` presence failure.
+ * @param {Object} options Trusted seat paths, current thread, hook command/launcher and Fleet runtime PID.
  * @returns {Promise<{verified: true, hookHash: String}|{verified: false, reason: String}>}
- *   Verified only on exact trusted inventory and matching live process epoch; otherwise returns a closed
- *   reason from {@link CODEX_HOOK_ADMISSION_REASONS}.
+ *   Verified only on exact trusted inventory, verified launcher custody (when bound), matching Start-pinned
+ *   `moduleHash`, and live process epoch; otherwise returns a closed reason from {@link CODEX_HOOK_ADMISSION_REASONS}.
  */
 export async function verifyCodexWakeAdmission(options) {
     const {
-        home, workspaceRoot, binary, threadId, stateDir, agentId, nodePath, modulePath, manifestPath, runtimePid,
+        home, workspaceRoot, binary, threadId, stateDir, agentId, nodePath, modulePath, launcherPath = null,
+        manifestPath, runtimePid,
         readInventory    = queryHookInventory,
         readProcessStart = readPidStart
     } = options ?? {};
 
     try { validate(home, threadId) } catch { return {verified: false, reason: 'codex-hook-inventory-unavailable'} }
 
-    if (![workspaceRoot, binary, stateDir, nodePath, modulePath, manifestPath].every(p => path.isAbsolute(p || '')) ||
+    if (![workspaceRoot, binary, stateDir, modulePath, manifestPath].every(p => path.isAbsolute(p || '')) ||
+        (!launcherPath && !path.isAbsolute(nodePath || '')) ||
+        (launcherPath && !path.isAbsolute(launcherPath || '')) ||
         !agentId || !Number.isSafeInteger(runtimePid) || runtimePid <= 1) {
         return {verified: false, reason: 'codex-hook-inventory-unavailable'}
     }
 
-    const
-        sourcePath = path.join(home, 'hooks.json'),
-        command    = wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId});
+    const sourcePath = path.join(home, 'hooks.json');
+    let   command;
+
+    try {
+        if (launcherPath) {
+            await verifyCodexHookLauncherCustody(launcherPath)
+        }
+        command = wakeHookCommand({launcherPath, nodePath, modulePath, manifestPath, stateDir, agentId})
+    } catch {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
 
     let inventory;
 

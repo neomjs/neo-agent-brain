@@ -1565,6 +1565,91 @@ test.describe('FleetManager native wake canary', () => {
         } finally { await removeSealed(root) }
     });
 
+    test('version-free host launcher rides primarySession through FleetManager arming and verifyCodexWakeRoute, failing closed on tamper', async () => {
+        const root         = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-wake-launcher-')));
+        const brainDir     = path.join(root, 'brain');
+        const runtimeDir   = path.join(brainDir, 'runtime');
+        const hooksDir     = path.join(brainDir, 'hooks');
+        const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+        try {
+            const
+                instanceHome = path.join(root, 'fixture', 'harness', 'codex-desktop'),
+                home         = path.join(instanceHome, 'codex-home'),
+                workspace    = path.join(root, 'fixture', 'org', 'repo'),
+                stateDir     = path.join(root, 'state'),
+                manifestPath = path.join(root, 'routes.json');
+
+            for (const dir of [home, workspace, stateDir, runtimeDir, hooksDir]) {
+                fs.mkdirSync(dir, {recursive: true, mode: 0o700})
+            }
+            fs.writeFileSync(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+            fs.writeFileSync(manifestPath, JSON.stringify({routes: {}}), {mode: 0o600});
+
+            const sealed  = await sealRuntimeGeneration(runtimeDir, {revision: 'a', codexWake: true});
+            const runtime = {...runtimeGenerationPin(await readRuntimeGenerationRecord({directory: sealed.directory})), pin: 'held'};
+            const hookMod = path.join(sealed.runtimeRoot, 'ai/daemons/wake/codexWakeHook.mjs');
+            const agent   = {
+                id: 'fixture', harnessType: 'codex-desktop', launchOwner: 'fleet',
+                seatHome: path.join(root, 'fixture'), metadata: {repo: {repoSlug: 'org/repo'}}
+            };
+            const status  = {
+                id: 'fixture', running: true, state: 'running', pid: 42, startedAt: 'birth',
+                instanceHome, launchCommand: '/app/bin', harnessGeneration: {generationId: 'g'},
+                runtimeGeneration: runtime
+            };
+            const start   = {id: 'verified-original'};
+            const record  = {cwd: workspace, pidStartedAt: 'birth', runtimeStart: start};
+            const routes  = [];
+
+            expect((await prepareFleetNativeWake({
+                agent, instanceHome, workspaceRoot: workspace, manifestPath, stateDir,
+                nodePath: sealed.executable, hookModulePath: hookMod, launcherPath
+            })).state).toBe('prepared');
+
+            const hookFile = path.join(home, 'hooks.json');
+            const before   = fs.readFileSync(hookFile, 'utf8');
+            expect(before).toContain(`'${launcherPath}' wake --manifest `);
+
+            FleetManager.lifecycleService = lifecycleWithStarts({
+                getInstanceRoot     : () => root,
+                getRegistry         : () => ({getAgent: () => agent}),
+                isRunning           : () => true,
+                status              : () => ({...status, runtimeGeneration: {...status.runtimeGeneration}}),
+                processes           : new Map([['fixture', record]]),
+                harnessGenerationsOf: () => [{id: 'g', binaryPath: '/app/bin', appBundle: '/app'}],
+                matchesRuntimeStart : (candidate, original) => candidate === record && original === start,
+                probeSeat           : () => 'live'
+            });
+            FleetManager.managedRoot = root;
+            FleetManager.wakeStateOptions = {
+                wakeReceiverBase    : 'http://127.0.0.1:3199', wakeReceiverManifestPath: manifestPath,
+                wakeReceiverStateDir: stateDir,
+                readNativeWakeOptIn : async () => ({agentId: 'fixture', family: 'codex-desktop', stateDir})
+            };
+            FleetManager.provisionAndStartFn = async () => status;
+            FleetManager.wakeArmFn = async input => { routes.push(input.primarySession); return {state: 'ready'} };
+            FleetManager.rotationArmFn = async () => null;
+
+            const result = await FleetManager.startAgent('fixture');
+            expect(result.nativeWakePreparation.state).toBe('prepared');
+            expect(routes).toHaveLength(1);
+            expect(routes[0]).toMatchObject({hookNodePath: sealed.executable, hookModulePath: hookMod, hookLauncherPath: launcherPath});
+            expect(fs.readFileSync(hookFile, 'utf8')).toBe(before);
+
+            const resident = {pid: 42, startedAt: 'birth', workspaceRoot: workspace};
+            expect(await FleetManager.verifyCodexWakeRoute(routes[0], resident)).toBe(true);
+            expect(await FleetManager.verifyCodexWakeRoute({...routes[0], hookLauncherPath: undefined}, resident)).toBe(false);
+
+            // Tampering the host launcher after arming causes verifyCodexWakeRoute to fail closed.
+            fs.chmodSync(launcherPath, 0o700);
+            expect(await FleetManager.verifyCodexWakeRoute(routes[0], resident)).toBe(false)
+        } finally {
+            try { fs.chmodSync(hooksDir, 0o700) } catch {}
+            try { fs.chmodSync(launcherPath, 0o600) } catch {}
+            await removeSealed(root)
+        }
+    });
+
     test('normal re-arm of a verified surviving Codex seat prepares and publishes its retained A hook', async () => {
         const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-wake-survivor-')));
         let retained, vintage, incompatible;

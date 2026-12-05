@@ -23,11 +23,14 @@ import {
  * @param {Boolean} [options.codexWake=false] Include a sealed test hook and its protocol declaration.
  * @param {String|null} [options.codexWire='neo-codex-primary-wake-v1'] The declared protocol, or null to omit it.
  * @param {String} [options.artifactConsumer] Stage a declared shared artifact with these consumer bytes.
+ * @param {String} [options.electronVersion='43.5.0'] Electron version recorded in the generation receipt and compatibility probe.
+ * @param {String} [options.wakeHookSource='// sealed test hook\n'] Sealed `codexWakeHook.mjs` bytes.
  * @returns {Promise<{directory: String, runtimeRoot: String, executable: String, retainedVerifier: String, record: Object}>}
  */
 export async function sealRuntimeGeneration(root, {revision = 'a', codexWake = false,
-    codexWire = 'neo-codex-primary-wake-v1', artifactConsumer} = {}) {
-    const receipt = {electronVersion: '43.5.0', owners: {
+    codexWire = 'neo-codex-primary-wake-v1', artifactConsumer, electronVersion = '43.5.0',
+    wakeHookSource = '// sealed test hook\n'} = {}) {
+    const receipt = {electronVersion, owners: {
         product: {revision: revision.repeat(40)}, brain: {revision: 'b'.repeat(40)}, engine: {revision: 'c'.repeat(40)}
     }};
     const identity         = runtimeGenerationIdentity(receipt), directory = path.join(root, identity.id);
@@ -44,7 +47,7 @@ export async function sealRuntimeGeneration(root, {revision = 'a', codexWake = f
     if (codexWake || artifactConsumer) {
         const wake = path.join(runtimeRoot, 'ai/daemons/wake');
         await fs.mkdir(wake, {recursive: true});
-        await fs.writeFile(path.join(wake, 'codexWakeHook.mjs'), '// sealed test hook\n');
+        await fs.writeFile(path.join(wake, 'codexWakeHook.mjs'), wakeHookSource);
         await fs.writeFile(path.join(wake, 'fleetPrimarySessionWake.mjs'), artifactConsumer || '// sealed test consumer\n');
         if (codexWire !== null) {
             await fs.writeFile(path.join(wake, 'codexWakeProtocol.json'), JSON.stringify({wire: codexWire}))
@@ -66,7 +69,7 @@ export async function sealRuntimeGeneration(root, {revision = 'a', codexWake = f
         executableRelativePath: path.relative(payloadRoot, executable), createdAt: '2026-10-14T00:00:00.000Z'
     });
     const record = completeRuntimeGenerationRecord(draft, {
-        platform      : process.platform, arch: process.arch, electronVersion: '43.5.0', nodeVersion: '24.19.0', moduleAbi: '148',
+        platform      : process.platform, arch: process.arch, electronVersion, nodeVersion: '24.19.0', moduleAbi: '148',
         launchProtocol: 'neo-fleet-mcp-launch/v1',
         unclassified  : 'not part of the format'
     });

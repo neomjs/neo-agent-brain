@@ -332,6 +332,39 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
             }
         } finally { await removeSealed(root) }
     });
+    test('a packaged Codex Start selects the materialized version-free host launcher across runtime revisions instead of wake-artifacts-v1', async () => {
+        const root         = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'wake-launcher-start-')));
+        const runtimeDir   = path.join(root, 'brain', 'runtime');
+        const hooksDir     = path.join(root, 'brain', 'hooks');
+        const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+        try {
+            await fs.mkdir(runtimeDir, {recursive: true});
+            await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+            await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+            for (const [revision, consumer] of [['a', 'consumer 1'], ['b', 'consumer 2 changed']]) {
+                const sealed     = await sealRuntimeGeneration(runtimeDir, {revision, artifactConsumer: consumer});
+                const generation = await readRuntimeGeneration({directory: sealed.directory});
+                const agents     = repoAgent('a');
+                agents.a.harnessType = 'codex-desktop';
+                const lifecycle = makeLifecycle({agents});
+                lifecycle.installedRuntime = {...generation, generation};
+                let actual;
+                const result = await startAgentProvisioned({
+                    lifecycleService: lifecycle, agentId: 'a', managedRoot: '/managed',
+                    ensureRepo: makeEnsureRepo(), prepareWorkspace: makePrepareWorkspace(),
+                    prepareNativeWake: async input => { actual = input; return {state: 'prepared'} }
+                });
+                expect(result.nativeWakePreparation).toEqual({state: 'prepared'});
+                expect(actual.launcherPath).toBe(launcherPath);
+                expect(actual.nodePath).toBe(generation.executable);
+                expect(actual.hookModulePath).toBe(path.join(generation.runtimeRoot, 'ai/daemons/wake/codexWakeHook.mjs'))
+            }
+        } finally {
+            await fs.chmod(hooksDir, 0o700).catch(() => {});
+            await fs.chmod(launcherPath, 0o600).catch(() => {});
+            await removeSealed(root)
+        }
+    });
     test('prepares a native wake after workspace preparation and before the first spawn', async () => {
         const events = [], agents = repoAgent('a');
         agents.a.harnessType = 'codex-desktop';

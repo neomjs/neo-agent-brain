@@ -389,3 +389,68 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         expect(failure?.message).toContain('/hooks');
     } finally { await fs.rm(root, {recursive: true, force: true}) }
 });
+
+test('version-free launcher migrates legacy inline -c declarations cleanly, keeps hooks.json byte-stable across policy updates, and fails closed on tampered launcher', async ({home}) => {
+    const root         = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-launcher-')));
+    const hooksDir     = path.join(root, 'hooks');
+    const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+    try {
+        await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+
+        // 1. Seed a legacy inline -c PreToolUse declaration + unrelated UserPromptSubmit hook in hooks.json.
+        const wake   = {hooks: [{type: 'command', command: '/usr/bin/true', statusMessage: 'Neo Codex wake admission', timeout: 10}]};
+        const native = nativeConfig(home);
+        await fs.writeFile(hookFile(home), JSON.stringify({hooks: {UserPromptSubmit: [wake]}}));
+        await reconcileCodexHelperPolicy({home, cwd: home, request: native.request});
+        expect((await helperGroup(home)).hooks[0].command).toContain('/usr/bin/python3 -I -S -c ');
+
+        // 2. Migrate cleanly onto the version-free launcher command with zero inline Python or model names.
+        const migrated = await reconcileCodexHelperPolicy({home, cwd: home, request: native.request, launcherPath});
+        expect(migrated).toEqual({enabled: true, trustStatus: 'trusted', fingerprint: 'hash-1'});
+        const command = (await helperGroup(home)).hooks[0].command;
+        expect(command).toBe(
+            `'${launcherPath}' helper-guard --home '${home}' || { echo 'Neo helper policy unavailable; refusing helper call.' >&2; exit 2; }`
+        );
+        expect(command).not.toContain('gpt-6-luna');
+        expect(command).not.toContain('fresh-helpers.py');
+        expect((await readHooks(home)).hooks.UserPromptSubmit).toEqual([wake]);
+
+        // 3. Repeat reconcile preserves hooks.json byte-for-byte and inode (trusted_hash untouched).
+        const bytesBefore = await fs.readFile(hookFile(home), 'utf8');
+        const inodeBefore = (await fs.stat(hookFile(home))).ino;
+        await reconcileCodexHelperPolicy({home, cwd: home, request: native.request, launcherPath});
+        expect(await fs.readFile(hookFile(home), 'utf8')).toBe(bytesBefore);
+        expect((await fs.stat(hookFile(home))).ino).toBe(inodeBefore);
+
+        // 4. Refuses silent downgrade from version-free launcher back to inline -c.
+        await expect(reconcileCodexHelperPolicy({home, cwd: home, request: native.request})).rejects.toThrow('downgrade');
+        expect(await fs.readFile(hookFile(home), 'utf8')).toBe(bytesBefore);
+
+        // 5. Writable, symlinked, or missing launcher fails closed before touching hooks.json or spawning Codex.
+        await fs.chmod(launcherPath, 0o700);
+        await expect(reconcileCodexHelperPolicy({home, cwd: home, request: native.request, launcherPath})).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN'});
+
+        const seatHome = path.join(root, 'seat');
+        await fs.mkdir(seatHome);
+        await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
+        let spawns = 0;
+        await expect(requireCodexHelperPolicy({
+            agent: {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot: root, cwd: seatHome, launcherPath,
+            resolveBinary: () => { spawns++; return '/bin/false' }
+        })).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN'});
+        expect(spawns).toBe(0);
+
+        const outside = path.join(root, 'outside');
+        await fs.writeFile(outside, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.unlink(launcherPath);
+        await fs.symlink(outside, launcherPath);
+        await expect(reconcileCodexHelperPolicy({home, cwd: home, request: native.request, launcherPath})).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN'});
+        expect(await fs.readFile(hookFile(home), 'utf8')).toBe(bytesBefore)
+    } finally {
+        await fs.chmod(hooksDir, 0o700).catch(() => {});
+        await fs.chmod(launcherPath, 0o600).catch(() => {});
+        await fs.rm(root, {recursive: true, force: true})
+    }
+});
