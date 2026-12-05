@@ -1001,7 +1001,7 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
             status : 'pending'
         });
 
-        // 2. Retain rekey #1 (seat-a -> seat-b, rev 1 -> 2) as prepared (UNACCEPTED) — even if snapshot reaches rev 3 with seat-a, an unaccepted rekey must NEVER clear
+        // 2. Retain first rekey (seat-a -> seat-b, rev 1 -> 2) as prepared (unaccepted): even if snapshot reaches rev 3 with seat-a, an unaccepted rekey never clears
         const rekey1 = journal.prepare({
             operation: {
                 binding                   : {incarnation: 'inc-a-1', seatId: 'seat-a', subject: subjectAOp},
@@ -1070,7 +1070,7 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
         expect((await journal.reconcile('op-rekey-cycle-2', fixtureLineage())).state).toBe('accepted');
         regTransitions[1] = {...regTransitions[1], retainedOperationId: 'op-rekey-cycle-2'};
 
-        // 3a. Stale rev-1 snapshot (seat-a) MUST stay pending-replacement even though currentSeatId matches rekey #2's newSeatId ('seat-a')
+        // 3a. Stale rev-1 snapshot (seat-a) stays pending-replacement even though currentSeatId matches the second rekey newSeatId ('seat-a')
         currentSnap = rev1SnapA;
         expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
             code   : 'pending-replacement',
@@ -1078,7 +1078,7 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
             status : 'pending'
         });
 
-        // 3b. Intermediate rev-2 snapshot (seat-b) reflects rekey #1, but rekey #2 (targetRev 3) stays pending-replacement
+        // 3b. Intermediate rev-2 snapshot (seat-b) reflects the first rekey, while the second rekey (targetRev 3) stays pending-replacement
         currentSnap = rev2SnapB;
         expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-b', target: FIXTURE_TARGET})).toMatchObject({
             code   : 'pending-replacement',
