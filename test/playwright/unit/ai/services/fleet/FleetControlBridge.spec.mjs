@@ -1100,7 +1100,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
     });
 
     test('fleetRoster forwards manager.fleetHarnessGenerations into cockpit DTO and tolerates absent producer (#2103)', async () => {
-        const summary = [{family: 'claude-desktop', optedIn: true, state: 'checked', outcome: 'rejected', selectedVersion: '6.6395.1', candidateVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist', ledgerError: null, recentRejections: []}];
+        const summary = [{family: 'claude-desktop', optedIn: true, state: 'checked', outcome: 'rejected', selectedVersion: '6.6395.1', candidateVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing', ledgerError: null, recentRejections: []}];
 
         registryStub.listAgents             = () => [{id: 'ada', githubUsername: 'neo-opus-ada', harnessType: 'claude-desktop'}];
         managerStub.fleetRepoStatus         = () => [];
@@ -1111,6 +1111,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
 
         expect(calls).toContainEqual(['fleetHarnessGenerations']);
         expect(dto.harnessGenerations).toEqual(summary);
+        expect(dto.rows[0].selectedHarnessGeneration).toBeNull();
 
         delete managerStub.fleetHarnessGenerations;
         const unwired = await FleetControlBridge.fleetRoster();

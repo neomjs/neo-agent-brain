@@ -23,15 +23,15 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                                                    from './seatGitIdentity.mjs';
-import {readSeatModelCatalog}                                  from './seatModelCatalog.mjs';
-import {startAgentProvisioned}                                 from './startAgentProvisioned.mjs';
-import {summarizeHarnessGenerations}                           from './wireFleetHarnessAcquisition.mjs';
-import {readInstalledRuntimeGeneration, readRuntimeGeneration} from './runtimeGeneration.mjs';
-import {REPLACE_SEAT_CREDENTIAL_SCOPES}                        from '../../../src/fleet/contract/wire.mjs';
-import {randomUUID}                                            from 'node:crypto';
-import path                                                    from 'node:path';
-import fs                                                      from 'node:fs/promises';
-import {isDeepStrictEqual}                                     from 'node:util';
+import {readSeatModelCatalog}                                    from './seatModelCatalog.mjs';
+import {startAgentProvisioned}                                   from './startAgentProvisioned.mjs';
+import {createSeatHarnessProjector, summarizeHarnessGenerations} from './wireFleetHarnessAcquisition.mjs';
+import {readInstalledRuntimeGeneration, readRuntimeGeneration}   from './runtimeGeneration.mjs';
+import {REPLACE_SEAT_CREDENTIAL_SCOPES}                          from '../../../src/fleet/contract/wire.mjs';
+import {randomUUID}                                              from 'node:crypto';
+import path                                                      from 'node:path';
+import fs                                                        from 'node:fs/promises';
+import {isDeepStrictEqual}                                       from 'node:util';
 import {
     stageAntigravityLaunchCensus,
     bindAntigravityLaunchGeneration,
@@ -1016,10 +1016,10 @@ class FleetManager extends Base {
     fleetRuntimeStatus() {
         const lifecycle             = this.getLifecycleService();
         const wakeGenerations       = new Map();
+        const projectSeatHarness    = createSeatHarnessProjector(lifecycle);
         const installed             = lifecycle.installedRuntime?.generation;
-        const nextRuntimeGeneration = installed ? {id: installed.id, payloadDigest: installed.payloadDigest,
-            identity: [...installed.identity]} : null;
-        const installedGeneration = installed ? readInstalledRuntimeGeneration({directory: path.dirname(installed.directory)}) : null;
+        const nextRuntimeGeneration = installed ? {id: installed.id, payloadDigest: installed.payloadDigest, identity: [...installed.identity]} : null;
+        const installedGeneration   = installed ? readInstalledRuntimeGeneration({directory: path.dirname(installed.directory)}) : null;
 
         return lifecycle.getRegistry().listAgents().map(agent => {
             const status   = lifecycle.status(agent.id),
@@ -1059,9 +1059,10 @@ class FleetManager extends Base {
 
             if (status.cleanupUnresolved) row.cleanupUnresolved = true;
             for (const key of ['failureReason', 'repos', 'dependencies', 'sessionFolder', 'windowPlacement',
-                'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'harnessGeneration', 'runtimeGeneration']) {
+                'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'runtimeGeneration']) {
                 if (status[key] != null) row[key] = status[key]
             }
+            projectSeatHarness(row, agent, status);
             if (installedGeneration)   row.installedGeneration   = installedGeneration;
             if (nextRuntimeGeneration) row.nextRuntimeGeneration = nextRuntimeGeneration;
             const harnessSettings = lifecycle.harnessSettingsFor(agent);

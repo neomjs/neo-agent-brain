@@ -74,16 +74,6 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
         presenceStatus.map(entry => [entry.agentId || entry.id, sanitizePayload(entry)])
     )
 
-    const selectedHarnessByFamily = new Map(
-        (Array.isArray(harnessGenerations) ? harnessGenerations : [])
-            .filter(entry => entry && typeof entry.family === 'string' && entry.selected?.generationId)
-            .map(entry => [entry.family, sanitizePayload({
-                generationId: entry.selected.generationId,
-                shortVersion: entry.selected.shortVersion ?? null,
-                buildVersion: entry.selected.buildVersion ?? null
-            })])
-    )
-
     const laneCapability = laneStatus == null
               ? {...createNotWiredCapability(FLEET_COCKPIT_SOURCES.a2a, 'no lane observation held in this process yet'), capturedAt: null, policy: null, scanned: null}
               : heldLaneCapability(laneStatus.a2a?.capability, FLEET_COCKPIT_SOURCES.a2a),
@@ -158,9 +148,8 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                   lane        = typeof publicAgent.githubUsername === 'string' && publicAgent.githubUsername
                       ? laneOf(laneByLogin.get(publicAgent.githubUsername), {githubForge: !gitlab})
                       : null,
-                  selectedHarnessGeneration = runtime?.selectedHarnessGeneration
-                      ?? selectedHarnessByFamily.get(publicAgent.harnessType)
-                      ?? null
+                  harnessGeneration         = runtime?.running && runtime?.harnessGeneration ? runtime.harnessGeneration : null,
+                  selectedHarnessGeneration = runtime?.selectedHarnessGeneration ?? null
 
             return {
                 id            : agentId,
@@ -238,13 +227,12 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                 // whether a Claude Desktop seat's profile rows can start new MCP children (the
                 // `launchAdmission` contract); null for every other family and before a start
                 launchAdmission       : runtime?.launchAdmission ?? null,
-                harnessGeneration     : runtime?.harnessGeneration ?? null,
+                harnessGeneration,
                 selectedHarnessGeneration,
                 harnessUpdateAvailable: Boolean(
-                    runtime?.running &&
-                    runtime?.harnessGeneration?.generationId &&
+                    harnessGeneration?.generationId &&
                     selectedHarnessGeneration?.generationId &&
-                    runtime.harnessGeneration.generationId !== selectedHarnessGeneration.generationId
+                    harnessGeneration.generationId !== selectedHarnessGeneration.generationId
                 ),
                 runtimeGeneration    : runtime?.runtimeGeneration ?? null,
                 installedGeneration  : runtime?.installedGeneration ?? null,

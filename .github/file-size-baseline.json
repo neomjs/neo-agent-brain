@@ -15,7 +15,7 @@
     "ai/scripts/setup/revisionConfigDiff.mjs": 1017,
     "ai/services/fleet/FleetControlBridge.mjs": 1095,
     "ai/services/fleet/FleetLifecycleService.mjs": 2384,
-    "ai/services/fleet/FleetManager.mjs": 1305,
+    "ai/services/fleet/FleetManager.mjs": 1306,
     "ai/services/fleet/FleetRegistryService.mjs": 1274,
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2804,
     "ai/services/fleet/publishExecutor.mjs": 1358,

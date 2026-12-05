@@ -3383,24 +3383,28 @@ test.describe('FleetManager & FleetLifecycleService harness generation wire summ
         FleetLifecycleService.processes.clear()
     });
 
-    test('summarizes admitted, rejected, not-opted-in, unreadable-ledger, and seat-behind-selected states without throwing or leaking host paths', () => {
+    test('projects wire-safe named refusal codes without leaking host paths or thrown diagnostics (#2103)', () => {
         const
-            admittedGen = {id: 'new-gen-id', shortVersion: '18.35363.2', buildVersion: '18.35363.2', provenAt: '2026-12-05T10:00:00.000Z'},
+            newId       = 'a'.repeat(64),
+            rejId       = 'b'.repeat(64),
+            oldId       = 'c'.repeat(64),
+            admittedGen = {id: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2', provenAt: '2026-12-05T10:00:00.000Z'},
             store       = {
                 list: ({family}) => {
-                    if (family === 'antigravity') throw Object.assign(new Error('corrupt json'), {code: 'ledger-invalid'});
+                    if (family === 'antigravity') throw new Error('SYNTHETIC_LEDGER_MARKER_991 reading /Users/synthetic-secret/antigravity/ledger.json');
                     if (family === 'claude-desktop') return [admittedGen];
                     return []
                 },
                 readLedger: ({family}) => {
-                    if (family === 'antigravity') throw Object.assign(new Error('corrupt json'), {code: 'ledger-invalid'});
+                    if (family === 'antigravity') throw new Error('SYNTHETIC_LEDGER_MARKER_991 reading /Users/synthetic-secret/antigravity/ledger.json');
                     if (family === 'claude-desktop') {
                         return {
                             version : 1,
-                            admitted: [{id: 'new-gen-id', shortVersion: '18.35363.2', buildVersion: '18.35363.2', at: '2026-12-05T09:00:00.000Z'}],
+                            admitted: [{id: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2', at: '2026-12-05T09:00:00.000Z'}],
                             rejected: [
-                                {id: null, shortVersion: 'File Doesn\'t Exist: /Users/secret/x/Info.plist', buildVersion: '/Users/secret/bad', at: '2026-11-13T00:00:00.000Z', reason: 'bundle-metadata-invalid'},
-                                {id: 'rej-1', shortVersion: '18.35363.0', buildVersion: '18.35363.0', at: '2026-12-04T22:00:00.000Z', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'}
+                                {id: null, shortVersion: 'File Doesn\'t Exist: /Users/synthetic-secret/x/Info.plist', buildVersion: '/Users/synthetic-secret/bad', at: '2026-11-13T00:00:00.000Z', reason: 'bundle-metadata-invalid'},
+                                {id: 'not-a-hex-id /Users/synthetic-secret/id', shortVersion: '18.35363.1', buildVersion: '18.35363.1', at: '2026-12-04T20:00:00.000Z', reason: 'SYNTHETIC_REJ_MARKER_441 /private/tmp/leak.app'},
+                                {id: rejId, shortVersion: '18.35363.0', buildVersion: '18.35363.0', at: '2026-12-04T22:00:00.000Z', reason: 'probe-refused:app-contract-marker-missing:/Users/synthetic-secret/Managed Preferences/com.anthropic.claudefordesktop.plist'}
                             ]
                         }
                     }
@@ -3411,13 +3415,13 @@ test.describe('FleetManager & FleetLifecycleService harness generation wire summ
         FleetManager.lifecycleService                = FleetLifecycleService;
         FleetLifecycleService.harnessGenerationRoot  = '/nonexistent/test-harnesses';
         FleetLifecycleService.harnessGenerationStore = store;
-        FleetLifecycleService.harnessGenerationOptIns = {antigravity: true, 'claude-desktop': true, 'codex-desktop': false};
+        FleetLifecycleService.harnessGenerationOptIns = {antigravity: true, 'claude-desktop': true, 'codex-desktop': true};
         FleetLifecycleService.harnessHostGate        = ({family}) => family === 'codex-desktop'
-            ? {ready: false, reason: 'host policy off'}
+            ? {ready: false, reason: 'SYNTHETIC_HOST_GATE_772 at /Users/synthetic-secret/host-policy.plist'}
             : {ready: true, reason: null};
         FleetLifecycleService.registry               = {
             listAgents   : () => [
-                {id: 'ada',  harnessType: 'claude-desktop', launchOwner: 'fleet'},
+                {id: 'ada',   harnessType: 'claude-desktop', launchOwner: 'fleet'},
                 {id: 'julia', harnessType: 'antigravity',    launchOwner: 'fleet'}
             ],
             getDefinition: id => id === 'ada'
@@ -3428,62 +3432,308 @@ test.describe('FleetManager & FleetLifecycleService harness generation wire summ
             state            : 'running',
             pid              : 12345,
             startedAt        : '2026-12-05T08:00:00.000Z',
-            harnessGeneration: {family: 'claude-desktop', generationId: 'old-gen-id', shortVersion: '6.6395.1', buildVersion: '6.6395.1'}
+            harnessGeneration: {family: 'claude-desktop', generationId: oldId, shortVersion: '6.6395.1', buildVersion: '6.6395.1'}
         });
 
         FleetManager.harnessAcquisitionStatusReader = () => [
-            {family: 'claude-desktop', state: 'checked', outcome: 'rejected', lastCheckAt: '2026-12-05T12:58:17.000Z', candidateVersion: '18.35363.2', selectedVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'}
+            {family: 'claude-desktop', state: 'checked', outcome: 'rejected', lastCheckAt: '2026-12-05T12:58:17.000Z', candidateVersion: '18.35363.2', selectedVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing:/Users/synthetic-secret/live.plist'},
+            {family: 'codex-desktop',  state: 'failed',  outcome: null,       lastCheckAt: '2026-12-05T12:59:00.000Z', candidateVersion: null,         selectedVersion: null,         reason: 'SYNTHETIC_ACQ_MARKER_553 /Users/synthetic-secret/codex.zip'}
         ];
 
         const
             summary  = FleetManager.fleetHarnessGenerations(),
-            byFamily = Object.fromEntries(summary.map(row => [row.family, row]));
+            byFamily = Object.fromEntries(summary.map(row => [row.family, row])),
+            runtime  = FleetManager.fleetRuntimeStatus(),
+            cockpit  = createFleetCockpitStatus({
+                agents            : FleetLifecycleService.registry.listAgents(),
+                runtimeStatus     : runtime,
+                harnessGenerations: summary
+            }),
+            wireJson = JSON.stringify(cockpit);
+
+        FleetManager.harnessAcquisitionStatusReader = () => [
+            {family: 'claude-desktop', state: 'failed', outcome: null, lastCheckAt: '2026-12-05T13:00:00.000Z', candidateVersion: '/Users/synthetic-secret/bad-ver', selectedVersion: '/Users/synthetic-secret/bad-sel', reason: 'SYNTHETIC_ACQ_MARKER_553 /Users/synthetic-secret/claude.zip'}
+        ];
+        const failedSummary = FleetManager.fleetHarnessGenerations();
+        expect(failedSummary.find(row => row.family === 'claude-desktop')).toMatchObject({
+            state           : 'failed',
+            candidateVersion: null,
+            selectedVersion : '18.35363.2',
+            reason          : 'acquisition-failed'
+        });
+        expect(JSON.stringify(failedSummary)).not.toContain('SYNTHETIC_ACQ_MARKER_553');
+        expect(JSON.stringify(failedSummary)).not.toContain('/Users/');
 
         FleetManager.harnessAcquisitionStatusReader = () => { throw new Error('reader boom') };
         expect(FleetManager.fleetHarnessGenerations().find(row => row.family === 'claude-desktop').state).toBe('pending');
         FleetManager.harnessAcquisitionStatusReader = null;
 
+        // Zero synthetic absolute paths or arbitrary thrown diagnostic text survive into roster JSON.
+        for (const forbidden of [
+            '/Users/', '/Library/', '/private/',
+            'SYNTHETIC_LEDGER_MARKER_991', 'SYNTHETIC_HOST_GATE_772',
+            'SYNTHETIC_ACQ_MARKER_553', 'SYNTHETIC_REJ_MARKER_441'
+        ]) {
+            expect(wireJson).not.toContain(forbidden)
+        }
+
         expect(byFamily['claude-desktop']).toMatchObject({
             family          : 'claude-desktop',
             optedIn         : true,
+            optInReason     : null,
             state           : 'checked',
             outcome         : 'rejected',
             candidateVersion: '18.35363.2',
             selectedVersion : '18.35363.2',
-            selected        : {generationId: 'new-gen-id', shortVersion: '18.35363.2', at: '2026-12-05T09:00:00.000Z', provenAt: '2026-12-05T10:00:00.000Z'},
+            selected        : {generationId: newId, shortVersion: '18.35363.2', at: '2026-12-05T09:00:00.000Z', provenAt: '2026-12-05T10:00:00.000Z'},
+            reason          : 'probe-refused:app-contract-marker-missing',
             ledgerError     : null
         });
         expect(byFamily['claude-desktop'].recentRejections).toEqual([
-            {id: 'rej-1', shortVersion: '18.35363.0', buildVersion: '18.35363.0', at: '2026-12-04T22:00:00.000Z', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'},
-            {id: null, shortVersion: null, buildVersion: null, at: '2026-11-13T00:00:00.000Z', reason: 'bundle-metadata-invalid'}
+            {id: rejId, shortVersion: '18.35363.0', buildVersion: '18.35363.0', at: '2026-12-04T22:00:00.000Z', reason: 'probe-refused:app-contract-marker-missing'},
+            {id: null,  shortVersion: '18.35363.1', buildVersion: '18.35363.1', at: '2026-12-04T20:00:00.000Z', reason: 'rejection-unclassified'},
+            {id: null,  shortVersion: null,         buildVersion: null,         at: '2026-11-13T00:00:00.000Z', reason: 'bundle-metadata-invalid'}
         ]);
         expect(byFamily.antigravity).toMatchObject({
             family     : 'antigravity',
             optedIn    : true,
             state      : 'unavailable',
             selected   : null,
-            ledgerError: 'ledger-invalid',
-            reason     : 'ledger-invalid'
+            ledgerError: 'ledger-unreadable',
+            reason     : 'ledger-unreadable'
         });
         expect(byFamily['codex-desktop']).toMatchObject({
-            family  : 'codex-desktop',
-            optedIn : false,
-            state   : 'not-opted-in',
-            selected: null
+            family     : 'codex-desktop',
+            optedIn    : false,
+            optInReason: 'host-gate-refused',
+            state      : 'not-opted-in',
+            selected   : null,
+            reason     : 'host-gate-refused'
         });
 
-        const
-            runtime = FleetManager.fleetRuntimeStatus(),
-            cockpit = createFleetCockpitStatus({
-                agents            : FleetLifecycleService.registry.listAgents(),
-                runtimeStatus     : runtime,
-                harnessGenerations: summary
-            }),
-            adaRow  = cockpit.rows.find(row => row.id === 'ada');
-
-        expect(adaRow.harnessGeneration).toMatchObject({generationId: 'old-gen-id', shortVersion: '6.6395.1'});
-        expect(adaRow.selectedHarnessGeneration).toMatchObject({generationId: 'new-gen-id', shortVersion: '18.35363.2'});
+        const adaRow = cockpit.rows.find(row => row.id === 'ada');
+        expect(adaRow.harnessGeneration).toMatchObject({generationId: oldId, shortVersion: '6.6395.1'});
+        expect(adaRow.selectedHarnessGeneration).toMatchObject({generationId: newId, shortVersion: '18.35363.2'});
         expect(adaRow.harnessUpdateAvailable).toBe(true);
         expect(cockpit.rows.find(row => row.id === 'julia').selectedHarnessGeneration).toBeNull()
+    });
+
+    test('derives current family state and selection from live ownership and store across opt-out and unreadable-ledger transitions after a cached success (#2103)', () => {
+        const
+            newId       = 'd'.repeat(64),
+            admittedGen = {id: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2', provenAt: '2026-12-05T10:00:00.000Z'};
+
+        let ledgerFailure = null;
+
+        FleetManager.lifecycleService                 = FleetLifecycleService;
+        FleetLifecycleService.harnessGenerationRoot   = '/nonexistent/test-harnesses';
+        FleetLifecycleService.harnessGenerationOptIns = {'claude-desktop': true};
+        FleetLifecycleService.harnessHostGate         = () => ({ready: true, reason: null});
+        FleetLifecycleService.harnessGenerationStore  = {
+            list: ({family}) => {
+                if (family === 'claude-desktop' && ledgerFailure) throw ledgerFailure;
+                return family === 'claude-desktop' ? [admittedGen] : []
+            },
+            readLedger: ({family}) => {
+                if (family === 'claude-desktop' && ledgerFailure) throw ledgerFailure;
+                return family === 'claude-desktop'
+                    ? {version: 1, admitted: [{id: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2', at: '2026-12-05T09:00:00.000Z'}], rejected: []}
+                    : {version: 1, admitted: [], rejected: []}
+            }
+        };
+        // Cached poll from an earlier successful check stays resident while ownership / store change.
+        FleetManager.harnessAcquisitionStatusReader = () => [
+            {family: 'claude-desktop', state: 'checked', outcome: 'admitted', lastCheckAt: '2026-12-05T12:00:00.000Z', candidateVersion: '18.35363.2', selectedVersion: '18.35363.2', reason: null}
+        ];
+
+        const claudeNow = () => FleetManager.fleetHarnessGenerations().find(row => row.family === 'claude-desktop');
+
+        // Baseline: opted in + readable store.
+        expect(claudeNow()).toMatchObject({
+            optedIn         : true,
+            state           : 'checked',
+            outcome         : 'admitted',
+            lastCheckAt     : '2026-12-05T12:00:00.000Z',
+            candidateVersion: '18.35363.2',
+            selectedVersion : '18.35363.2',
+            selected        : {generationId: newId, shortVersion: '18.35363.2'},
+            reason          : null,
+            ledgerError     : null
+        });
+
+        // Transition 1: host gate revokes opt-out (e.g. Claude update policy removed) after cached success.
+        FleetLifecycleService.harnessHostGate = () => ({
+            ready : false,
+            reason: '/Library/Managed Preferences/com.anthropic.claudefordesktop.plist does not set disableAutoUpdates'
+        });
+
+        const afterHostGateDrop = claudeNow();
+        expect(afterHostGateDrop).toMatchObject({
+            optedIn        : false,
+            optInReason    : 'host-policy-missing:disable-auto-updates',
+            state          : 'not-opted-in',
+            selected       : null,
+            selectedVersion: null,
+            reason         : 'host-policy-missing:disable-auto-updates',
+            // Last-check history remains available.
+            outcome         : 'admitted',
+            lastCheckAt     : '2026-12-05T12:00:00.000Z',
+            candidateVersion: '18.35363.2'
+        });
+        expect(JSON.stringify(afterHostGateDrop)).not.toContain('/Library/');
+
+        // Transition 1b: config leaf opt-out after cached success.
+        FleetLifecycleService.harnessHostGate         = () => ({ready: true, reason: null});
+        FleetLifecycleService.harnessGenerationOptIns = {'claude-desktop': false};
+        expect(claudeNow()).toMatchObject({
+            optedIn         : false,
+            optInReason     : null,
+            state           : 'not-opted-in',
+            selected        : null,
+            selectedVersion : null,
+            reason          : null,
+            outcome         : 'admitted',
+            lastCheckAt     : '2026-12-05T12:00:00.000Z',
+            candidateVersion: '18.35363.2'
+        });
+
+        // Transition 2: opted back in, then ledger becomes unreadable after cached success.
+        FleetLifecycleService.harnessGenerationOptIns = {'claude-desktop': true};
+        ledgerFailure = Object.assign(new Error('harnessGeneration: ledger-invalid — /Users/secret/claude-desktop'), {code: 'ledger-invalid'});
+
+        const afterLedgerFail = claudeNow();
+        expect(afterLedgerFail).toMatchObject({
+            optedIn        : true,
+            state          : 'unavailable',
+            selected       : null,
+            selectedVersion: null,
+            ledgerError    : 'ledger-invalid',
+            reason         : 'ledger-invalid',
+            // Last-check history remains available.
+            outcome         : 'admitted',
+            lastCheckAt     : '2026-12-05T12:00:00.000Z',
+            candidateVersion: '18.35363.2'
+        });
+        expect(JSON.stringify(afterLedgerFail)).not.toContain('/Users/');
+
+        // Transition 3: opted back in with readable store while cached poll still says not-opted-in.
+        ledgerFailure = null;
+        FleetManager.harnessAcquisitionStatusReader = () => [
+            {family: 'claude-desktop', state: 'not-opted-in', reason: '/Library/Managed Preferences/com.anthropic.claudefordesktop.plist does not set disableAutoUpdates'}
+        ];
+        expect(claudeNow()).toMatchObject({
+            optedIn        : true,
+            state          : 'pending',
+            selectedVersion: '18.35363.2',
+            selected       : {generationId: newId, shortVersion: '18.35363.2'},
+            reason         : null
+        });
+
+        FleetManager.harnessAcquisitionStatusReader = null
+    });
+
+    test('projects per-seat Start-eligible selected generation and running-only pin for managed, custom-launch, and stopped seats (#2103)', () => {
+        const
+            oldId       = 'e'.repeat(64),
+            newId       = 'f'.repeat(64),
+            admittedGen = {id: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2', provenAt: '2026-12-05T10:00:00.000Z'};
+
+        let adaCustomLaunch = false;
+
+        FleetManager.lifecycleService                 = FleetLifecycleService;
+        FleetLifecycleService.harnessGenerationRoot   = '/nonexistent/test-harnesses';
+        FleetLifecycleService.harnessGenerationOptIns = {'claude-desktop': true};
+        FleetLifecycleService.harnessHostGate         = () => ({ready: true, reason: null});
+        FleetLifecycleService.harnessGenerationStore  = {
+            list      : ({family}) => family === 'claude-desktop' ? [admittedGen] : [],
+            readLedger: ({family}) => family === 'claude-desktop'
+                ? {version: 1, admitted: [{id: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2', at: '2026-12-05T09:00:00.000Z'}], rejected: []}
+                : {version: 1, admitted: [], rejected: []}
+        };
+        // Public listAgents redacts metadata.launch; raw getDefinition exposes it (matching FleetRegistryService).
+        FleetLifecycleService.registry = {
+            listAgents: () => [
+                {id: 'ada',      harnessType: 'claude-desktop', launchOwner: 'fleet'},
+                {id: 'grace',    harnessType: 'claude-desktop', launchOwner: 'fleet'},
+                {id: 'vega',     harnessType: 'claude-desktop', launchOwner: 'fleet'},
+                {id: 'released', harnessType: 'claude-desktop', launchOwner: 'external', launchOwnerSince: '2026-12-01T00:00:00.000Z'}
+            ],
+            getDefinition: id => {
+                if (id === 'ada') {
+                    return {
+                        id, harnessType: 'claude-desktop', launchOwner: 'fleet',
+                        ...(adaCustomLaunch ? {metadata: {launch: {command: '/usr/local/bin/custom-claude'}}} : {})
+                    }
+                }
+                if (id === 'released') {
+                    return {id, harnessType: 'claude-desktop', launchOwner: 'external', launchOwnerSince: '2026-12-01T00:00:00.000Z'}
+                }
+                return {id, harnessType: 'claude-desktop', launchOwner: 'fleet'}
+            }
+        };
+
+        FleetLifecycleService.processes.set('ada', {
+            state            : 'running', pid: 1001, startedAt: '2026-12-05T08:00:00.000Z',
+            harnessGeneration: {family: 'claude-desktop', generationId: oldId, shortVersion: '6.6395.1', buildVersion: '6.6395.1'}
+        });
+        FleetLifecycleService.processes.set('grace', {
+            state            : 'running', pid: 1002, startedAt: '2026-12-05T09:30:00.000Z',
+            harnessGeneration: {family: 'claude-desktop', generationId: newId, shortVersion: '18.35363.2', buildVersion: '18.35363.2'}
+        });
+        // Stopped seat retains its prior lifecycle record with an old harnessGeneration pin.
+        FleetLifecycleService.processes.set('vega', {
+            state            : 'stopped', pid: null, startedAt: '2026-12-05T07:00:00.000Z', exitedAt: '2026-12-05T09:00:00.000Z', exitCode: 0,
+            harnessGeneration: {family: 'claude-desktop', generationId: oldId, shortVersion: '6.6395.1', buildVersion: '6.6395.1'}
+        });
+        FleetLifecycleService.processes.set('released', {
+            state            : 'running', pid: 1003, startedAt: '2026-12-05T08:00:00.000Z',
+            harnessGeneration: {family: 'claude-desktop', generationId: oldId, shortVersion: '6.6395.1', buildVersion: '6.6395.1'}
+        });
+
+        const snapshot = () => createFleetCockpitStatus({
+            agents            : FleetLifecycleService.registry.listAgents(),
+            runtimeStatus     : FleetManager.fleetRuntimeStatus(),
+            harnessGenerations: FleetManager.fleetHarnessGenerations()
+        });
+
+        const before = Object.fromEntries(snapshot().rows.map(row => [row.id, row]));
+
+        // Managed running behind selected.
+        expect(before.ada).toMatchObject({
+            harnessGeneration        : {generationId: oldId, shortVersion: '6.6395.1'},
+            selectedHarnessGeneration: {generationId: newId, shortVersion: '18.35363.2'},
+            harnessUpdateAvailable   : true
+        });
+        // Managed running current.
+        expect(before.grace).toMatchObject({
+            harnessGeneration        : {generationId: newId, shortVersion: '18.35363.2'},
+            selectedHarnessGeneration: {generationId: newId, shortVersion: '18.35363.2'},
+            harnessUpdateAvailable   : false
+        });
+        // Stopped seat retaining prior record: no running pin, next managed Start still targets selected.
+        expect(FleetLifecycleService.status('vega').harnessGeneration).toBeNull();
+        expect(before.vega).toMatchObject({
+            harnessGeneration        : null,
+            selectedHarnessGeneration: {generationId: newId, shortVersion: '18.35363.2'},
+            harnessUpdateAvailable   : false
+        });
+        // Released seat: Start refused, so no managed selected generation or update hint.
+        expect(before.released).toMatchObject({
+            harnessGeneration        : {generationId: oldId, shortVersion: '6.6395.1'},
+            selectedHarnessGeneration: null,
+            harnessUpdateAvailable   : false
+        });
+
+        // Transition: ada switches to a custom metadata.launch override while still holding its old running pin.
+        adaCustomLaunch = true;
+
+        const after = Object.fromEntries(snapshot().rows.map(row => [row.id, row]));
+        expect(after.ada).toMatchObject({
+            harnessGeneration        : {generationId: oldId, shortVersion: '6.6395.1'},
+            selectedHarnessGeneration: null,
+            harnessUpdateAvailable   : false
+        });
+        // Managed siblings remain unaffected.
+        expect(after.grace.selectedHarnessGeneration).toMatchObject({generationId: newId, shortVersion: '18.35363.2'})
     })
 });
