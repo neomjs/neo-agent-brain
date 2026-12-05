@@ -31,11 +31,101 @@ export const HARNESS_ACQUIRERS = Object.freeze({
     })
 });
 
-// Starts that run at boot finish first; a run copies, signs-checks and probes several hundred MB.
-const BOOT_DELAY_MS = 2 * 60 * 1000;
+const
+    // Starts that run at boot finish first; a run copies, signs-checks and probes several hundred MB.
+    BOOT_DELAY_MS         = 2 * 60 * 1000,
+    // 2^31 - 1: Node runs a timer longer than this after 1 ms instead, which would poll the vendor feeds in a tight loop.
+    MAX_TIMER_MS          = 2_147_483_647,
+    MAX_RECENT_REJECTIONS = 5;
 
-// 2^31 - 1: Node runs a timer longer than this after 1 ms instead, which would poll the vendor feeds in a tight loop.
-const MAX_TIMER_MS = 2_147_483_647;
+const
+    boundText   = (value, max = 300) => typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null,
+    safeVersion = value => typeof value === 'string' && value.trim() && !/[\\/]/.test(value) ? value.trim().slice(0, 64) : null;
+
+/**
+ * @summary Bounded, secret-free summary of every managed GUI family's harness generation state for
+ * read-observe Fleet wire surfaces: joins ownership/host-gate status, live `wireFleetHarnessAcquisition`
+ * check status (array or zero-arg reader callback), the newest present admitted generation, and the most
+ * recent ledger rejections (capped and stripped of host paths). An unreadable ledger or throwing reader
+ * degrades honestly without throwing.
+ * @param {Object} lifecycle `FleetLifecycleService` collaborator.
+ * @param {Array<Object>|Function|null} [acquisitionStatusOrReader=null] Live status array or zero-arg reader.
+ * @returns {Array<Object>|null} One entry per {@link HARNESS_GENERATION_FAMILIES} key, or `null` when unwired.
+ */
+export function summarizeHarnessGenerations(lifecycle, acquisitionStatusOrReader = null) {
+    if (typeof lifecycle?.harnessGenerationOwnership !== 'function' ||
+        typeof lifecycle?.getHarnessGenerationRoot !== 'function' ||
+        typeof lifecycle?.getHarnessGenerationStore !== 'function') return null;
+
+    let acquisitionStatus = null;
+
+    if (typeof acquisitionStatusOrReader === 'function') {
+        try { acquisitionStatus = acquisitionStatusOrReader() ?? null } catch {}
+    } else if (Array.isArray(acquisitionStatusOrReader)) {
+        acquisitionStatus = acquisitionStatusOrReader
+    }
+
+    const
+        acqByFamily = new Map((Array.isArray(acquisitionStatus) ? acquisitionStatus : [])
+            .filter(entry => entry && typeof entry.family === 'string')
+            .map(entry => [entry.family, entry])),
+        root        = lifecycle.getHarnessGenerationRoot(),
+        store       = lifecycle.getHarnessGenerationStore();
+
+    return Object.keys(HARNESS_GENERATION_FAMILIES).map(family => {
+        const
+            ownership = lifecycle.harnessGenerationOwnership(family),
+            acq       = acqByFamily.get(family) ?? null;
+
+        let
+            selectedEntry    = null,
+            admittedAt       = null,
+            recentRejections = [],
+            ledgerError      = null;
+
+        try {
+            const
+                admitted = store.list({root, family}),
+                ledger   = store.readLedger({root, family});
+
+            if (ownership.optedIn && admitted.length) {
+                selectedEntry = admitted[0];
+                admittedAt    = (ledger?.admitted ?? []).find(entry => entry?.id === selectedEntry.id)?.at ?? null
+            }
+
+            recentRejections = [...(ledger?.rejected ?? [])].reverse().slice(0, MAX_RECENT_REJECTIONS).map(entry => ({
+                id          : typeof entry?.id === 'string' ? entry.id : null,
+                shortVersion: safeVersion(entry?.shortVersion),
+                buildVersion: safeVersion(entry?.buildVersion),
+                at          : typeof entry?.at === 'string' ? entry.at : null,
+                reason      : boundText(entry?.reason)
+            }))
+        } catch (error) {
+            ledgerError = boundText(error?.code ?? error?.message ?? 'ledger-unreadable')
+        }
+
+        return {
+            family,
+            optedIn         : ownership.optedIn,
+            optInReason     : boundText(ownership.reason),
+            state           : acq?.state ?? (ledgerError ? 'unavailable' : ownership.optedIn ? 'pending' : 'not-opted-in'),
+            outcome         : acq?.outcome ?? null,
+            lastCheckAt     : typeof acq?.lastCheckAt === 'string' ? acq.lastCheckAt : null,
+            candidateVersion: safeVersion(acq?.candidateVersion),
+            selectedVersion : safeVersion(selectedEntry?.shortVersion) ?? safeVersion(acq?.selectedVersion),
+            selected        : selectedEntry ? {
+                generationId: selectedEntry.id,
+                shortVersion: safeVersion(selectedEntry.shortVersion),
+                buildVersion: safeVersion(selectedEntry.buildVersion),
+                at          : typeof admittedAt === 'string' ? admittedAt : null,
+                provenAt    : typeof selectedEntry.provenAt === 'string' ? selectedEntry.provenAt : null
+            } : null,
+            reason          : boundText(acq?.reason ?? ownership.reason ?? ledgerError),
+            ledgerError,
+            recentRejections
+        }
+    })
+}
 
 /**
  * @summary Wire the acquisition job: one run per family soon after boot, then one every `intervalMs`.

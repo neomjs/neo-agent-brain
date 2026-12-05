@@ -25,7 +25,7 @@ import {
 }                                                                                    from './seatGitIdentity.mjs';
 import {readSeatModelCatalog}                                  from './seatModelCatalog.mjs';
 import {startAgentProvisioned}                                 from './startAgentProvisioned.mjs';
-import {HARNESS_GENERATION_FAMILIES}                           from './harnessGeneration.mjs';
+import {summarizeHarnessGenerations}                           from './wireFleetHarnessAcquisition.mjs';
 import {readInstalledRuntimeGeneration, readRuntimeGeneration} from './runtimeGeneration.mjs';
 import {REPLACE_SEAT_CREDENTIAL_SCOPES}                        from '../../../src/fleet/contract/wire.mjs';
 import {randomUUID}                                            from 'node:crypto';
@@ -347,6 +347,13 @@ class FleetManager extends Base {
      * @member {Object|null} wakeStateOptions=null
      */
     wakeStateOptions = null
+    /**
+     * Optional read-only callback returning `wireFleetHarnessAcquisition#status()`, injected by
+     * `devFleetServer.mjs` so `fleetHarnessGenerations()` carries live acquisition outcomes and
+     * rejections alongside each family's admitted ledger. Plain field, mirroring {@link wakeStateOptions}.
+     * @member {Function|null} harnessAcquisitionStatusReader=null
+     */
+    harnessAcquisitionStatusReader = null
     /**
      * Fleet repo-status aggregator seam. Defaults (via {@link getRepoStatusFn}) to `inspectFleetRepos`;
      * inject a recording stub for tests. Plain field.
@@ -1009,7 +1016,6 @@ class FleetManager extends Base {
     fleetRuntimeStatus() {
         const lifecycle             = this.getLifecycleService();
         const wakeGenerations       = new Map();
-        const selectedByFamily      = new Map();
         const installed             = lifecycle.installedRuntime?.generation;
         const nextRuntimeGeneration = installed ? {id: installed.id, payloadDigest: installed.payloadDigest,
             identity: [...installed.identity]} : null;
@@ -1019,22 +1025,6 @@ class FleetManager extends Base {
             const status   = lifecycle.status(agent.id),
                   observed = status.state !== 'stopped' || status.pid != null || status.startedAt != null || status.exitCode != null,
                   inferred = !observed && agent.launchOwner === 'fleet';
-
-            let selectedHarnessGeneration = null;
-            if (Object.hasOwn(HARNESS_GENERATION_FAMILIES, agent.harnessType)) {
-                if (!selectedByFamily.has(agent.harnessType)) {
-                    try { selectedByFamily.set(agent.harnessType, lifecycle.selectedHarnessGeneration?.(agent.harnessType) ?? null) }
-                    catch { selectedByFamily.set(agent.harnessType, null) }
-                }
-                const selected = selectedByFamily.get(agent.harnessType);
-                if (selected) {
-                    selectedHarnessGeneration = {
-                        generationId: selected.id,
-                        shortVersion: selected.shortVersion ?? null,
-                        buildVersion: selected.buildVersion ?? null
-                    }
-                }
-            }
 
             const row = {
                 agentId   : agent.id,
@@ -1067,24 +1057,15 @@ class FleetManager extends Base {
                 row.reason = 'no fleet process record: this agent runs outside fleet supervision'
             }
 
+            if (status.cleanupUnresolved) row.cleanupUnresolved = true;
+            for (const key of ['failureReason', 'repos', 'dependencies', 'sessionFolder', 'windowPlacement',
+                'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'harnessGeneration', 'runtimeGeneration']) {
+                if (status[key] != null) row[key] = status[key]
+            }
+            if (installedGeneration)   row.installedGeneration   = installedGeneration;
+            if (nextRuntimeGeneration) row.nextRuntimeGeneration = nextRuntimeGeneration;
             const harnessSettings = lifecycle.harnessSettingsFor(agent);
-
-            if (status.failureReason != null) row.failureReason     = status.failureReason;
-            if (status.cleanupUnresolved)     row.cleanupUnresolved = true;
-            if (status.repos != null)         row.repos           = status.repos;
-            if (status.dependencies != null)  row.dependencies    = status.dependencies;
-            if (status.sessionFolder != null)   row.sessionFolder   = status.sessionFolder;
-            if (status.windowPlacement != null) row.windowPlacement = status.windowPlacement;
-            if (status.exitReason != null)      row.exitReason      = status.exitReason;
-            if (status.gitIdentity != null)     row.gitIdentity     = status.gitIdentity;
-            if (status.seatModel != null)       row.seatModel       = status.seatModel;
-            if (status.launchAdmission != null)    row.launchAdmission           = status.launchAdmission;
-            if (status.harnessGeneration != null)  row.harnessGeneration         = status.harnessGeneration;
-            if (selectedHarnessGeneration != null) row.selectedHarnessGeneration = selectedHarnessGeneration;
-            if (status.runtimeGeneration != null)  row.runtimeGeneration         = status.runtimeGeneration;
-            if (installedGeneration)               row.installedGeneration       = installedGeneration;
-            if (nextRuntimeGeneration)             row.nextRuntimeGeneration     = nextRuntimeGeneration;
-            if (harnessSettings != null)           row.harnessSettings           = harnessSettings;
+            if (harnessSettings != null) row.harnessSettings = harnessSettings;
 
             return row;
         });
@@ -1098,7 +1079,7 @@ class FleetManager extends Base {
      * @returns {Array<Object>|null}
      */
     fleetHarnessGenerations(acquisitionStatus = null) {
-        return this.getLifecycleService().harnessGenerationsSummary?.(acquisitionStatus) ?? null
+        return summarizeHarnessGenerations(this.getLifecycleService(), acquisitionStatus ?? this.harnessAcquisitionStatusReader)
     }
 
     /**

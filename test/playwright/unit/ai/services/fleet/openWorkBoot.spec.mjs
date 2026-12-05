@@ -38,7 +38,6 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
                 callTool: async (name, args) => { pulses.push([name, args]); return {messageId: 'MESSAGE:fixture-reply'} }
             } : null,
             lifecycle                  : {harnessAcquisitionContext: family => ({family, optedIn: false})},
-            FleetControlBridge         : {harnessAcquisitionStatusReader: null},
             wireFleetHarnessAcquisition: options => {
                 acquireOptions = options;
                 events.push(['acquire', options.context('codex-desktop'), options.intervalMs]);
@@ -68,7 +67,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
         },
         run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, nativeWakePump; ${source.slice(begin, end)} })()`);
-    return {events, pulses, topics, bridge: seams.FleetControlBridge, config: seams.AiConfig, wakeOptions: () => wakeOptions,
+    return {events, pulses, topics, manager: seams.FleetManager, config: seams.AiConfig, wakeOptions: () => wakeOptions,
         replyOptions: () => replyOptions, acquireOptions: () => acquireOptions,
         pulse       : state => onPulse(state), run: () => run(...Object.values(seams))}
 }
@@ -108,7 +107,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             // the harness acquisition is wired after the observer in every mode, reading the lifecycle's context
             const acquire = ['acquire', {family: 'codex-desktop', optedIn: false}, 6 * 3_600_000];
             expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy'] : [], ...wakes ? ['watch-replies'] : [], 'observe', acquire]);
-            expect(h.bridge.harnessAcquisitionStatusReader?.()).toEqual([{family: 'claude-desktop', state: 'checked', outcome: 'rejected'}]);
+            expect(h.manager.harnessAcquisitionStatusReader?.()).toEqual([{family: 'claude-desktop', state: 'checked', outcome: 'rejected'}]);
             h.acquireOptions().onUpdate();
             expect(h.topics).toEqual(['health', 'roster']);
             // one pulse reaches the wake round when it is wired and the copy whenever a plane session exists
@@ -141,20 +140,20 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         const events = [];
         let release;
         const active = new Promise(resolve => { release = resolve }),
-            bridge   = {harnessAcquisitionStatusReader: () => []},
+            manager  = {harnessAcquisitionStatusReader: () => []},
             stop     = cleanup({
                 fleetWakeStreamConsumer: {stop() { events.push('stream') }},
                 openWork               : {stop: () => { events.push('observer'); return active }},
                 wakeRound              : {stop: async () => { events.push('wake'); throw new Error('stop failure') }},
                 harnessAcquisition     : {stop() { events.push('acquisition') }},
-                FleetControlBridge     : bridge,
+                FleetManager           : manager,
                 nativeWakePump         : {stop() { events.push('native-pump') }},
                 planeClient            : {close: async () => { events.push('plane') }}
             }),
             running = stop();
         await Promise.resolve();
         expect(events).toEqual(['stream', 'observer', 'wake', 'acquisition', 'native-pump']);
-        expect(bridge.harnessAcquisitionStatusReader).toBeNull();
+        expect(manager.harnessAcquisitionStatusReader).toBeNull();
         release();
         await expect(running).rejects.toThrow('stop failure');
         expect(events.at(-1)).toBe('plane');
@@ -186,7 +185,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 AiConfig          : {fleet: {shutdownBudgetMs: 300}},
                 bridgeSupervisor  : {stop() { events.push('bridge-stop') }},
                 harnessAcquisition: {stop() { events.push('acquisition-stop') }},
-                FleetControlBridge: {harnessAcquisitionStatusReader: () => []},
+                FleetManager      : {harnessAcquisitionStatusReader: () => []},
                 runtime           : {generation: 'gen-1081'},
                 lifecycle         : {
                     listRunning       : () => [{id: 'seat-1'}],
@@ -244,7 +243,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 AiConfig          : {fleet: {shutdownBudgetMs: 300}},
                 bridgeSupervisor  : {stop() {}},
                 harnessAcquisition: null,
-                FleetControlBridge: {harnessAcquisitionStatusReader: () => []},
+                FleetManager      : {harnessAcquisitionStatusReader: () => []},
                 runtime           : {generation: 'gen-1081-fast'},
                 lifecycle         : {
                     listRunning       : () => [{id: 'seat-1'}],
@@ -332,8 +331,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                   superviseFleetBridge                 : () => ({stop() {}}),
                   FLEET_BRIDGE_STATES                  : {READY: 'ready'},
                   neuralLinkConfig                     : {port: 1},
-                  FleetManager                         : {wakeStateOptions:{wakeReceiverManifestPath:null},getTenantService: async () => ({})},
-                  FleetControlBridge                   : {harnessAcquisitionStatusReader: null},
+                  FleetManager                         : {wakeStateOptions:{wakeReceiverManifestPath:null},harnessAcquisitionStatusReader:null,getTenantService: async () => ({})},
                   AiConfig                             : {fleet: {openWorkWakes: false, bearerHandshake: false, bearer: 'supplied', harnessGenerations: {checkIntervalHours: 6}}},
                   wireFleetHarnessAcquisition          : () => ({stop() {}}),
                   planeClient                          : null,

@@ -3431,11 +3431,17 @@ test.describe('FleetManager & FleetLifecycleService harness generation wire summ
             harnessGeneration: {family: 'claude-desktop', generationId: 'old-gen-id', shortVersion: '6.6395.1', buildVersion: '6.6395.1'}
         });
 
+        FleetManager.harnessAcquisitionStatusReader = () => [
+            {family: 'claude-desktop', state: 'checked', outcome: 'rejected', lastCheckAt: '2026-12-05T12:58:17.000Z', candidateVersion: '18.35363.2', selectedVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'}
+        ];
+
         const
-            summary = FleetManager.fleetHarnessGenerations([
-                {family: 'claude-desktop', state: 'checked', outcome: 'rejected', lastCheckAt: '2026-12-05T12:58:17.000Z', candidateVersion: '18.35363.2', selectedVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'}
-            ]),
+            summary  = FleetManager.fleetHarnessGenerations(),
             byFamily = Object.fromEntries(summary.map(row => [row.family, row]));
+
+        FleetManager.harnessAcquisitionStatusReader = () => { throw new Error('reader boom') };
+        expect(FleetManager.fleetHarnessGenerations().find(row => row.family === 'claude-desktop').state).toBe('pending');
+        FleetManager.harnessAcquisitionStatusReader = null;
 
         expect(byFamily['claude-desktop']).toMatchObject({
             family          : 'claude-desktop',

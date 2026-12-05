@@ -19,7 +19,11 @@ import {
 } from './fleetMailboxMirrorAdapter.mjs';
 import {normalizeMailboxObserver} from '../memory-core/helpers/mailboxObservation.mjs';
 
-import {createFleetCockpitStatus, createNotWiredCapability} from './fleetCockpitStatus.mjs';
+import {
+    createFleetCockpitStatus,
+    createFleetRosterCapabilities,
+    createNotWiredCapability
+} from './fleetCockpitStatus.mjs';
 import {sameOperatorPresence, writeOperatorPresenceRecord}  from './operatorPresenceRecord.mjs';
 import {
     createAdmittedPublishFamilyResolver,
@@ -769,12 +773,6 @@ class FleetControlBridge extends Base {
      * @member {Object|null} manualFamilyActHandler=null
      */
     manualFamilyActHandler = null
-    /**
-     * Optional read-only callback returning `wireFleetHarnessAcquisition#status()`, injected by the
-     * Fleet server so `fleetRoster` carries live vendor harness acquisition outcomes and rejections.
-     * @member {Function|null} harnessAcquisitionStatusReader=null
-     */
-    harnessAcquisitionStatusReader = null
 
     /**
      * @returns {Object} the registry collaborator (injected stub or the default singleton).
@@ -2333,29 +2331,18 @@ class FleetControlBridge extends Base {
             }
         });
 
-        let acquisitionStatus = null;
-        if (typeof me.harnessAcquisitionStatusReader === 'function') {
-            try { acquisitionStatus = me.harnessAcquisitionStatusReader() ?? null } catch {}
-        }
-
         return createFleetCockpitStatus({
             agents,
             fleetStatus       : manager.fleetRepoStatus() ?? [],
             runtimeStatus     : manager.fleetRuntimeStatus() ?? [],
-            harnessGenerations: manager.fleetHarnessGenerations?.(acquisitionStatus) ?? null,
+            harnessGenerations: manager.fleetHarnessGenerations?.() ?? null,
             wakeStatus        : wake?.states ?? [],
             throttleStatus    : throttle?.states ?? [],
             presenceStatus    : presence?.states ?? [],
             operatorPresence  : presence?.operatorPresence ?? null,
             laneStatus        : me.activitySource?.readHeldLaneSnapshot?.() ?? null,
             startGate,
-            capabilities      : {
-                activity: createNotWiredCapability(FLEET_COCKPIT_SOURCES.activity, 'activity rides the dedicated fleetActivity verb'),
-                runtime : {source: FLEET_COCKPIT_SOURCES.runtime, state: 'wired', confidence: 'observed'},
-                wake    : wake?.capability     ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.wake, 'wake-state producer not wired'),
-                throttle: throttle?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.throttle, 'throttle-state producer not wired'),
-                presence: presence?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.presence, 'presence producer not wired')
-            }
+            capabilities      : createFleetRosterCapabilities({wake, throttle, presence})
         });
     }
 
