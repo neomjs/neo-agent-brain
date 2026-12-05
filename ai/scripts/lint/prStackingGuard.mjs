@@ -16,8 +16,7 @@
  * **Commit/body agreement is a separate concern** about squash-provenance, never about branches;
  * it reports as a warning naming the consequence rather than failing the run.
  *
- * @see ./lint-pr-stacking.mjs — the committed CLI orchestrating these helpers
- * @see .github/workflows/agent-pr-body-lint.yml — the calling workflow step
+ * @see ../agent-preflight.mjs — the author-side preflight consumer of these helpers
  */
 
 /**
@@ -90,7 +89,7 @@ export function findAgreementMismatches(commits, declared) {
  * @param {Object} params
  * @param {Array<{sha: String, ticket: String, subject: String}>} params.mismatches
  *   Output of {@link findAgreementMismatches}.
- * @param {String} params.deliveredList Comma-separated declared tickets, e.g. `#101, #102`.
+ * @param {String} params.deliveredList Comma-separated declared ticket references.
  * @returns {String}
  */
 export function buildAgreementWarning({mismatches, deliveredList}) {

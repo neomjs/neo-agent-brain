@@ -14,8 +14,8 @@ name: Brain Lint
 # Like every lint here, this job is not a required status context on `dev`: a red result is loud on the PR
 # without making it ineligible to merge.
 #
-# Each lint keeps the environment it always ran in: the three install-free lints run on the bare checkout,
-# OpenAPI Service Parity and the Engine guide check after a scripts-free install, and the lints that read
+# Each lint keeps the environment it always ran in: the install-free lints run on the bare checkout,
+# NPM Script Entrypoints, OpenAPI Service Parity and the Engine guide check after a scripts-free install, and the lints that read
 # materialized config after `npm run prepare`. Every lint step runs after an earlier one failed, so a red job
 # names each failing lint.
 
@@ -103,10 +103,26 @@ jobs:
           NEO_PUBLIC_DOCS_FORBIDDEN_TERMS: ${{ secrets.NEO_PUBLIC_DOCS_FORBIDDEN_TERMS }}
         run: npm run ai:lint-public-docs
 
+      - name: ADR Status Lint
+        if: ${{ !cancelled() }}
+        run: node ai/scripts/lint/lint-adr-status.mjs
+
+      - name: Identity Engine Coherence Lint
+        if: ${{ !cancelled() }}
+        run: node ai/scripts/lint/lint-identity-engine-coherence.mjs
+
+      - name: Retry Bounds Lint
+        if: ${{ !cancelled() }}
+        run: npm run ai:lint-retry-bounds
+
       - name: Install dependencies
         id: install
         if: ${{ !cancelled() }}
         run: npm ci --ignore-scripts
+
+      - name: NPM Script Entrypoints Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node ai/scripts/lint/lint-npm-script-entrypoints.mjs
 
       - name: OpenAPI Service Parity Lint
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
