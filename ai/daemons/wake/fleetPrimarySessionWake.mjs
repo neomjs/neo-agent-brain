@@ -36,6 +36,7 @@ import {
 import {
     ACTIVE_TURN_ADAPTER_DEPENDENCY,
     ACTIVE_TURN_UNAVAILABLE_REASON,
+    CODEX_HOOK_DIAGNOSTIC_REASONS,
     hasPrimaryWakeRecipient,
     isSpoolPointerActive,
     isUrgentWakeRecord,
@@ -398,6 +399,10 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
         home, binary, threadId, workspaceRoot:live.workspaceRoot, generation, manifestPath, stateDir, agentId:config.agentId,
         runtimePid:live.pid, nodePath:config.hookNodePath, modulePath:config.hookModulePath
     });
+    const codexAdmissionDenial = admission => {
+        const reason = typeof admission?.reason === 'string' ? `native-recipient:${admission.reason}` : null;
+        return reason && CODEX_HOOK_DIAGNOSTIC_REASONS.includes(reason) ? {root: false, reason} : null
+    };
     const urgent        = isUrgentWakeRecord(record) || prior.urgentInflight?.recordKey === record.recordKey;
     const cursorPathFor = slotUrgent => statePath + (slotUrgent ? '.urgent.cursor.json' : '.cursor.json');
     const claimPathFor  = slotUrgent => statePath + (slotUrgent ? '.urgent.claim.json' : '.claim.json');
@@ -418,11 +423,11 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                 if (!slotUrgent) {
                     if (activity.state !== 'idle') return null;
                     const admission = await verifyCodex(root);
-                    return admission?.verified === true ? root : null
+                    return admission?.verified === true ? root : codexAdmissionDenial(admission)
                 }
                 if (activity.state === 'idle') {
                     const admission = await verifyCodex(root);
-                    return admission?.verified === true ? {...root, deliveryMode: 'idle'} : null
+                    return admission?.verified === true ? {...root, deliveryMode: 'idle'} : codexAdmissionDenial(admission)
                 }
                 const hasActiveTurnAdapter = typeof codexTransport.sendCodexActiveTurnWake === 'function' &&
                     typeof codexTransport.readCodexActiveTurnReceipt === 'function';
@@ -432,7 +437,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                 const admission = await verifyCodex(root);
                 return admission?.verified === true
                     ? {...root, deliveryMode: 'active-turn', activeTurnId: activity?.turnId ?? root.activeTurnId ?? null}
-                    : null
+                    : codexAdmissionDenial(admission)
             }
             if (!slotUrgent) {
                 if (root.status !== 'CASCADE_RUN_STATUS_IDLE') {
