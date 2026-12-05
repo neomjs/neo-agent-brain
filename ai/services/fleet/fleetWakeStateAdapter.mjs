@@ -1,7 +1,13 @@
 import {spawnSync}         from 'node:child_process'
 import {redactCredentials} from './redactCredentials.mjs'
-import fs                  from 'node:fs'
-import path                from 'node:path'
+import {
+    CODEX_HOOK_DIAGNOSTIC_REASONS,
+    primaryWakeSpoolPath,
+    urgentPrimaryWakeSpoolPath
+}                          from '../../daemons/wake/primaryWakeSpool.mjs'
+import {TERMINAL_STATES} from '../../daemons/wake/receiverState.mjs'
+import fs                from 'node:fs'
+import path              from 'node:path'
 
 /**
  * @module ai/services/fleet/fleetWakeStateAdapter
@@ -37,6 +43,25 @@ import path                from 'node:path'
 export const WAKE_STATES = Object.freeze(['on', 'off', 'suppressed', 'unknown'])
 
 export const WAKE_SOURCE_LABEL = 'fleet:wakeState'
+
+/**
+ * @summary Operator-actionable wake suppression reasons keyed by the closed `codex-hook-*`
+ * admission refusal taxonomy (`CODEX_HOOK_ADMISSION_REASONS`). Bounded, secret-free, and
+ * path-free so Fleet Manager surfaces the exact required action without waiting for manual
+ * discovery of wake silence.
+ * @type {Readonly<Object>}
+ */
+export const CODEX_HOOK_WAKE_REASONS = Object.freeze({
+    'codex-hook-missing'              : 'Codex wake hook is missing: restart the seat from Fleet to re-materialize hooks.json',
+    'codex-hook-disabled'             : 'Codex wake hook is disabled: enable it in Codex Settings -> Hooks',
+    'codex-hook-untrusted'            : 'Codex wake hook is untrusted: approve it once in Codex Settings -> Hooks',
+    'codex-hook-modified'             : 'Codex wake hook is modified: re-approve it in Codex Settings -> Hooks',
+    'codex-hook-awaiting-presence'    : 'Codex wake hook is trusted but awaiting one prompt in chat to bind this session epoch',
+    'codex-hook-inventory-unavailable': 'Codex wake hook trust inventory could not be read'
+})
+
+const WAKE_RECORD_KEY_PATTERN = /^[a-f0-9]{64}$/
+const WAKE_PRINCIPAL_PATTERN  = /^@[a-z0-9][a-z0-9-]*$/
 
 /*
  * The daemon-identity marker: the wake daemon's own launch path fragment, matched against the
@@ -230,21 +255,89 @@ function readProcessCommandViaPs(pid) {
 }
 
 /**
- * @summary Maps one agent's subscription state × daemon liveness × terminal delivery state onto
- * the graduated wake taxonomy.
+ * @summary Reads one Codex seat's active primary-session spool status (urgent and normal pointers)
+ * to detect a live `native-recipient:codex-hook-*` admission block. Verifies pointer `recordKey`
+ * alignment, absence of a matching `.result` receipt, and non-terminal receiver record state so
+ * stale/delivered/skipped records never surface false blocks, and leaves ordinary busy/idle holds
+ * (`awaiting-readiness`, `stalled-active-turn`) untouched. Never throws on missing or malformed files.
+ * @param {Object} options={}
+ * @param {String|null} [options.wakeReceiverStateDir] Host wake-receiver state directory.
+ * @param {String} options.wakeIdentity Seat mailbox principal (`@neo-gpt-euclid`).
+ * @param {String|null} [options.harnessType=null] Agent harness family (skips non-Codex families).
+ * @param {Function} [options.readPrimarySessionFile] Test seam `(filePath) => String`; defaults to `fs.readFileSync`.
+ * @returns {{code: String, diagnostic: String, reason: String, urgent: Boolean}|null}
+ */
+export function readActiveCodexHookBlock({
+    wakeReceiverStateDir = null,
+    wakeIdentity = null,
+    harnessType = null,
+    readPrimarySessionFile = filePath => fs.readFileSync(filePath, 'utf8')
+} = {}) {
+    if (harnessType && harnessType !== 'codex-desktop') return null
+    if (typeof wakeReceiverStateDir !== 'string' || !path.isAbsolute(wakeReceiverStateDir) ||
+        path.normalize(wakeReceiverStateDir) !== wakeReceiverStateDir ||
+        !WAKE_PRINCIPAL_PATTERN.test(wakeIdentity || '')) return null
+
+    const readJson = filePath => {
+        try {
+            const parsed = JSON.parse(readPrimarySessionFile(filePath))
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+        } catch {
+            return null
+        }
+    }
+
+    const pointers = [
+        {path: urgentPrimaryWakeSpoolPath(wakeReceiverStateDir, wakeIdentity), urgent: true},
+        {path: primaryWakeSpoolPath(wakeReceiverStateDir, wakeIdentity),       urgent: false}
+    ]
+
+    for (const {path: pointerPath, urgent} of pointers) {
+        const pointer = readJson(pointerPath)
+        if (!pointer || !WAKE_RECORD_KEY_PATTERN.test(pointer.recordKey || '')) continue
+
+        const status = readJson(pointerPath + '.status')
+        if (!status || status.recordKey !== pointer.recordKey ||
+            !CODEX_HOOK_DIAGNOSTIC_REASONS.includes(status.reason)) continue
+
+        const result = readJson(pointerPath + '.result')
+        if (result?.recordKey === pointer.recordKey) continue
+
+        const record = readJson(path.join(wakeReceiverStateDir, 'records', `${pointer.recordKey}.json`))
+        if (!record || TERMINAL_STATES.has(record.state) ||
+            !['pending', 'dispatching'].includes(record.state) ||
+            (record.recordKey && record.recordKey !== pointer.recordKey) ||
+            (record.subscriptionId && status.subscriptionId !== record.subscriptionId) ||
+            (record.route?.agentIdentity && record.route.agentIdentity !== wakeIdentity) ||
+            (record.envelope?.agentIdentity && record.envelope.agentIdentity !== wakeIdentity)) continue
+
+        const code   = status.reason.slice('native-recipient:'.length),
+              reason = CODEX_HOOK_WAKE_REASONS[code]
+
+        if (reason) return {code, diagnostic: status.reason, reason, urgent}
+    }
+
+    return null
+}
+
+/**
+ * @summary Maps one agent's subscription state × daemon liveness × terminal delivery state × active
+ * native hook admission block onto the graduated wake taxonomy.
  *
  * The truth table is the S2 registry contract verbatim: no subscription is OBSERVED `off`; an
- * active subscription with a live daemon and no terminal failure is `on`; an active subscription
- * with a dead daemon OR a terminal failure is `suppressed` (intent on, delivery off — the
- * blind-switch incident class); and any unknown input axis makes the output `unknown`, because
- * claiming `on` or `suppressed` without all facts would fabricate precision.
+ * active subscription with a live daemon and no terminal failure or hook block is `on`; an active
+ * subscription with a dead daemon, a terminal failure, OR an active Codex wake-hook block is
+ * `suppressed` (intent on, delivery off — the blind-switch incident class); and any unknown input
+ * axis makes the output `unknown`, because claiming `on` or `suppressed` without all facts would
+ * fabricate precision.
  * @param {Object} options={}
  * @param {'active'|'none'|'unknown'} options.subscriptionState One agent's wake-subscription intent.
  * @param {Boolean|'unknown'} options.daemonAlive Daemon liveness from {@link resolveDaemonLiveness}.
  * @param {'none'|'failed'|'unknown'} [options.deliveryFailureState='none'] Terminal receipt axis.
+ * @param {Boolean} [options.nativeHookBlocked=false] True when a live Codex wake-hook admission block is observed.
  * @returns {'on'|'off'|'suppressed'|'unknown'}
  */
-export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryFailureState = 'none'}) {
+export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryFailureState = 'none', nativeHookBlocked = false}) {
     if (subscriptionState === 'none') {
         return 'off'
     }
@@ -253,7 +346,7 @@ export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryF
     }
     // Either observed failure axis is independently sufficient to prove suppression. An unreadable
     // sibling axis cannot erase that stronger fact.
-    if (daemonAlive === false || deliveryFailureState === 'failed') return 'suppressed'
+    if (daemonAlive === false || deliveryFailureState === 'failed' || nativeHookBlocked) return 'suppressed'
     if (daemonAlive === 'unknown' || deliveryFailureState !== 'none') return 'unknown'
 
     return daemonAlive ? 'on' : 'unknown'
@@ -284,6 +377,8 @@ export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryF
  * @param {String|null} [options.deliveryFailureFilePath] Daemon-owned terminal receipt path. When
  *     omitted beside a configured PID path, defaults to `wake-delivery-failures.json` in that same
  *     injected directory; no config or env is resolved here.
+ * @param {String|null} [options.wakeReceiverStateDir] Host wake-receiver state directory used to
+ *     inspect active Codex primary-session spool `.status` blocks (`native-recipient:codex-hook-*`).
  * @param {Function|null} [options.resolveDeliveryLiveness] Axis-level replacement for the PID-file
  *     liveness source: `() => {alive: Boolean|'unknown', reason: String|null}` (sync or async).
  *     When provided, the PID-file path is not consulted for liveness — the entrypoint has named a
@@ -294,6 +389,7 @@ export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryF
  *     sibling; rows must be pre-sorted newest-first per identity if order matters to the caller.
  * @param {Function} [options.readFile] Test seam for {@link resolveDaemonLiveness}.
  * @param {Function} [options.readDeliveryFailureFile] Test seam for terminal receipt reads.
+ * @param {Function} [options.readPrimarySessionFile] Test seam for {@link readActiveCodexHookBlock}.
  * @param {Function} [options.probeProcess] Test seam for {@link resolveDaemonLiveness}.
  * @param {Function} [options.readProcessCommand] Test seam for {@link resolveDaemonLiveness}.
  * @param {Date|String} [options.capturedAt] Capture timestamp.
@@ -307,10 +403,12 @@ export async function readFleetWakeStateSnapshot({
     wakeIdentityFor = agent => `@${agent.githubUsername ?? agent.id}`,
     pidFilePath = null,
     deliveryFailureFilePath = null,
+    wakeReceiverStateDir = null,
     resolveDeliveryLiveness = null,
     resolveTerminalDeliveryFailures = null,
     readFile,
     readDeliveryFailureFile,
+    readPrimarySessionFile,
     probeProcess,
     readProcessCommand,
     capturedAt = new Date()
@@ -395,10 +493,19 @@ export async function readFleetWakeStateSnapshot({
             deliveryFailureState = failures.state === 'unknown'
                 ? 'unknown'
                 : (lastDeliveryFailure ? 'failed' : 'none'),
+            codexHookBlock      = subscriptionState === 'active'
+                ? readActiveCodexHookBlock({
+                    wakeReceiverStateDir,
+                    wakeIdentity,
+                    harnessType: agent?.harnessType ?? null,
+                    ...(readPrimarySessionFile && {readPrimarySessionFile})
+                })
+                : null,
             wake = resolveAgentWakeState({
                 subscriptionState,
-                daemonAlive: liveness.alive,
-                deliveryFailureState
+                daemonAlive      : liveness.alive,
+                deliveryFailureState,
+                nativeHookBlocked: Boolean(codexHookBlock)
             })
 
         const row = {
@@ -417,6 +524,9 @@ export async function readFleetWakeStateSnapshot({
         } else if (wake === 'suppressed' && lastDeliveryFailure) {
             row.reason              = `terminal wake delivery failure: ${lastDeliveryFailure.errorClass}`
             row.lastDeliveryFailure = lastDeliveryFailure
+        } else if (wake === 'suppressed' && codexHookBlock) {
+            row.reason              = codexHookBlock.reason
+            row.codexHookDiagnostic = codexHookBlock.code
         }
 
         states.push(row)

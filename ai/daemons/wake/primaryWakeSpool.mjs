@@ -19,10 +19,11 @@ export {
     MAX_PRIMARY_WAKE_BATCH_EVENTS,
     MAX_URGENT_SPOOL_CANDIDATES
 } from './primaryWakeBatch.mjs';
-import {readPrivateWakeJson}      from './nativeWakeEnrollment.mjs';
-import {writeFileAtomic}          from '../../services/shared/atomicFileWrite.mjs';
-import {deriveAgentInstanceHome}  from '../../services/fleet/deriveAgentInstanceHome.mjs';
-import {deriveHarnessWakeAddress} from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
+import {readPrivateWakeJson}          from './nativeWakeEnrollment.mjs';
+import {CODEX_HOOK_ADMISSION_REASONS} from './codexSessionWake.mjs';
+import {writeFileAtomic}              from '../../services/shared/atomicFileWrite.mjs';
+import {deriveAgentInstanceHome}      from '../../services/fleet/deriveAgentInstanceHome.mjs';
+import {deriveHarnessWakeAddress}     from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
 
 const keyPattern = /^[a-f0-9]{64}$/;
 const uuid       = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -34,12 +35,17 @@ export const STALLED_ACTIVE_TURN_REASON     = 'native-recipient:stalled-active-t
 /** @summary Default zero-transcript-growth duration (`15m`) before a busy Antigravity root is flagged as stalled. */
 export const STALLED_ACTIVE_TURN_MS         = 15 * 60 * 1000;
 export const ROOT_START_CHANGED             = 'selection-root-start-changed';
+/** @summary Closed native-recipient diagnostic reasons emitted when Codex wake-hook admission fails. */
+export const CODEX_HOOK_DIAGNOSTIC_REASONS  = Object.freeze(
+    CODEX_HOOK_ADMISSION_REASONS.map(reason => `native-recipient:${reason}`)
+);
 export const NATIVE_DISPATCH_REASONS        = Object.freeze([
     'native-recipient:resident-unavailable',
     'native-recipient:selection-unavailable',
     `native-recipient:${ROOT_START_CHANGED}`,
     ACTIVE_TURN_UNAVAILABLE_REASON,
-    STALLED_ACTIVE_TURN_REASON
+    STALLED_ACTIVE_TURN_REASON,
+    ...CODEX_HOOK_DIAGNOSTIC_REASONS
 ]);
 export const NATIVE_DIAGNOSTIC_REASONS      = Object.freeze([
     ...NATIVE_DISPATCH_REASONS,

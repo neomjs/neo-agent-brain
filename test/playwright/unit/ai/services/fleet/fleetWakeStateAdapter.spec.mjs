@@ -18,12 +18,15 @@ import Neo            from 'neo.mjs/src/Neo.mjs'
 import * as core      from 'neo.mjs/src/core/_export.mjs'
 
 import {
+    CODEX_HOOK_WAKE_REASONS,
+    readActiveCodexHookBlock,
     readFleetWakeStateSnapshot,
     resolveAgentWakeState,
     resolveDaemonLiveness,
     WAKE_SOURCE_LABEL,
     WAKE_STATES
 } from '../../../../../../ai/services/fleet/fleetWakeStateAdapter.mjs'
+import {createFleetCockpitStatus} from '../../../../../../ai/services/fleet/fleetCockpitStatus.mjs'
 
 const enoent = () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e }
 const esrch  = () => { const e = new Error('ESRCH');  e.code = 'ESRCH';  throw e }
@@ -487,5 +490,162 @@ test.describe('fleetWakeStateAdapter — injected delivery-axis resolvers (the p
         expect(capability.state).toBe('degraded')
         expect(states[0].wake).toBe('unknown')
         expect(states[0].reason).toBe('terminal delivery resolver returned an out-of-contract value')
+    })
+})
+
+test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#2108)', () => {
+    const
+        stateDir  = '/tmp/neo-wake-state',
+        recordKey = 'a'.repeat(64),
+        subId     = 'WAKE_SUB:euclid',
+        agent     = {id: 'euclid', githubUsername: 'neo-gpt-euclid', harnessType: 'codex-desktop'},
+        sibling   = {id: 'julia',  githubUsername: 'neo-gemini-julia', harnessType: 'antigravity'};
+
+    const makeFiles = ({
+        reason = 'native-recipient:codex-hook-modified',
+        recordState = 'pending',
+        deliveredResult = false,
+        urgent = false,
+        seat = 'neo-gpt-euclid',
+        recordSeat = '@neo-gpt-euclid'
+    } = {}) => {
+        const prefix = urgent
+            ? `${stateDir}/primary-sessions/${seat}.urgent.request.json`
+            : `${stateDir}/primary-sessions/${seat}.request.json`;
+        const files = new Map([
+            [prefix, JSON.stringify({recordKey, ...(urgent ? {urgent: true} : {})})],
+            [`${prefix}.status`, JSON.stringify({recordKey, subscriptionId: subId, reason})],
+            [`${stateDir}/records/${recordKey}.json`, JSON.stringify({
+                recordKey,
+                subscriptionId: subId,
+                state         : recordState,
+                route         : {agentIdentity: recordSeat}
+            })]
+        ]);
+        if (deliveredResult) {
+            files.set(`${prefix}.result`, JSON.stringify({recordKey, subscriptionId: subId, recipient: {seat: recordSeat}}))
+        }
+        return filePath => {
+            if (!files.has(filePath)) {
+                const err = new Error('ENOENT');
+                err.code = 'ENOENT';
+                throw err
+            }
+            return files.get(filePath)
+        }
+    };
+
+    test('surfaces every closed codex-hook-* diagnostic as suppressed with actionable operator reason in both host and plane modes', async () => {
+        for (const [code, expectedReason] of Object.entries(CODEX_HOOK_WAKE_REASONS)) {
+            const readPrimarySessionFile = makeFiles({reason: `native-recipient:${code}`});
+
+            // Host mode (all axes observed).
+            const hostSnap = await readFleetWakeStateSnapshot({
+                agents                         : [agent, sibling],
+                resolveSubscriptionState       : () => 'active',
+                resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
+                resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
+                wakeReceiverStateDir           : stateDir,
+                readPrimarySessionFile
+            });
+            expect(hostSnap.capability).toMatchObject({state: 'wired', confidence: 'observed'});
+            expect(hostSnap.states[0]).toEqual({
+                agentId            : 'euclid',
+                wake               : 'suppressed',
+                confidence         : 'observed',
+                source             : WAKE_SOURCE_LABEL,
+                reason             : expectedReason,
+                codexHookDiagnostic: code
+            });
+            // Sibling Antigravity seat remains unaffected.
+            expect(hostSnap.states[1]).toEqual({
+                agentId   : 'julia',
+                wake      : 'on',
+                confidence: 'observed',
+                source    : WAKE_SOURCE_LABEL
+            });
+
+            // Plane mode (terminal delivery receipts unknown): observed hook block still surfaces suppressed loudly.
+            const planeSnap = await readFleetWakeStateSnapshot({
+                agents                         : [agent],
+                resolveSubscriptionState       : () => 'active',
+                resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
+                resolveTerminalDeliveryFailures: () => ({state: 'unknown', reason: 'terminal delivery receipts live with plane', byIdentity: new Map()}),
+                wakeReceiverStateDir           : stateDir,
+                readPrimarySessionFile
+            });
+            expect(planeSnap.states[0]).toMatchObject({
+                agentId            : 'euclid',
+                wake               : 'suppressed',
+                confidence         : 'observed',
+                reason             : expectedReason,
+                codexHookDiagnostic: code
+            });
+
+            // Flows straight through fleetCockpitStatus into roster DTO without schema change.
+            const cockpit = createFleetCockpitStatus({agents: [agent], wakeStatus: planeSnap.states});
+            expect(cockpit.rows[0].wake).toEqual({
+                source    : 'fleet:wakeState',
+                state     : 'suppressed',
+                confidence: 'observed',
+                reason    : expectedReason
+            })
+        }
+    });
+
+    test('distinguishes modified/untrusted/awaiting-presence from ordinary busy-hold, ignores raw vendor text, and clears on terminal/delivered records', async () => {
+        // Ordinary awaiting-readiness busy hold must NOT suppress wake.
+        const busySnap = await readFleetWakeStateSnapshot({
+            agents                         : [agent],
+            resolveSubscriptionState       : () => 'active',
+            resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
+            resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
+            wakeReceiverStateDir           : stateDir,
+            readPrimarySessionFile         : makeFiles({reason: 'native-recipient:awaiting-readiness'})
+        });
+        expect(busySnap.states[0]).toEqual({agentId: 'euclid', wake: 'on', confidence: 'observed', source: WAKE_SOURCE_LABEL});
+
+        // Hostile/unknown .status reason never leaks and never suppresses.
+        expect(readActiveCodexHookBlock({
+            wakeReceiverStateDir  : stateDir,
+            wakeIdentity          : '@neo-gpt-euclid',
+            harnessType           : 'codex-desktop',
+            readPrimarySessionFile: makeFiles({reason: 'native-recipient:/Users/secret/vendor'})
+        })).toBeNull();
+
+        // Urgent slot block is detected when normal slot is clear.
+        expect(readActiveCodexHookBlock({
+            wakeReceiverStateDir  : stateDir,
+            wakeIdentity          : '@neo-gpt-euclid',
+            harnessType           : 'codex-desktop',
+            readPrimarySessionFile: makeFiles({reason: 'native-recipient:codex-hook-untrusted', urgent: true})
+        })).toMatchObject({code: 'codex-hook-untrusted', urgent: true});
+
+        // Delivered (.result present) or terminal receiver record (skipped / delivered) clears automatically.
+        for (const opts of [
+            {deliveredResult: true},
+            {recordState: 'delivered'},
+            {recordState: 'skipped'},
+            {recordState: 'failed'},
+            {recordSeat: '@neo-gpt-emmy'}
+        ]) {
+            expect(readActiveCodexHookBlock({
+                wakeReceiverStateDir  : stateDir,
+                wakeIdentity          : '@neo-gpt-euclid',
+                harnessType           : 'codex-desktop',
+                readPrimarySessionFile: makeFiles(opts)
+            })).toBeNull()
+        }
+
+        // Unsubscribed seat stays off even if a lingering spool file exists.
+        const offSnap = await readFleetWakeStateSnapshot({
+            agents                         : [agent],
+            resolveSubscriptionState       : () => 'none',
+            resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
+            resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
+            wakeReceiverStateDir           : stateDir,
+            readPrimarySessionFile         : makeFiles({reason: 'native-recipient:codex-hook-modified'})
+        });
+        expect(offSnap.states[0]).toEqual({agentId: 'euclid', wake: 'off', confidence: 'observed', source: WAKE_SOURCE_LABEL})
     })
 })

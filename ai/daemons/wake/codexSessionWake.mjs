@@ -19,6 +19,23 @@ const run        = promisify(execFile), UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 const HOOK_STATUS = 'Neo Codex wake admission';
 const shellQuote  = value => `'${value.replaceAll("'", "'\\''")}'`;
 
+/**
+ * @summary Closed, secret-free refusal taxonomy returned by {@link verifyCodexWakeAdmission} when
+ * Codex wake-hook admission cannot be proved. Every failure maps onto one of these six named codes
+ * without leaking vendor error text or host paths.
+ * @type {ReadonlyArray<String>}
+ */
+export const CODEX_HOOK_ADMISSION_REASONS = Object.freeze([
+    'codex-hook-missing',
+    'codex-hook-disabled',
+    'codex-hook-untrusted',
+    'codex-hook-modified',
+    'codex-hook-awaiting-presence',
+    'codex-hook-inventory-unavailable'
+]);
+
+const readPidStart = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {encoding: 'utf8', timeout: 1000}).trim();
+
 function wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId}) {
     return `/usr/bin/env ELECTRON_RUN_AS_NODE=1 ${shellQuote(nodePath)} ${shellQuote(modulePath)} --manifest ${shellQuote(manifestPath)} --state-dir ${shellQuote(stateDir)} --agent-id ${shellQuote(agentId)}`
 }
@@ -114,32 +131,105 @@ async function queryHookInventory({binary, home, workspaceRoot}) {
 /**
  * @summary Verifies current hook configuration and an ordinary-hook invocation from the same Desktop process epoch.
  * Same-user host ownership is assumed; this does not defend against a malicious local user.
+ * Evaluates hook inventory (`missing`, `disabled`, `modified`, `untrusted`) before inspecting the per-thread
+ * presence receipt so hooks that have never executed report their trust/enablement cause rather than an
+ * `ENOENT` presence failure.
  * @param {Object} options Trusted seat paths, current thread, hook command and Fleet runtime PID.
- * @returns {Promise<Object>} Verified only on exact trusted inventory and matching live process epoch.
+ * @returns {Promise<{verified: true, hookHash: String}|{verified: false, reason: String}>}
+ *   Verified only on exact trusted inventory and matching live process epoch; otherwise returns a closed
+ *   reason from {@link CODEX_HOOK_ADMISSION_REASONS}.
  */
 export async function verifyCodexWakeAdmission(options) {
-    const {home, workspaceRoot, binary, threadId, stateDir, agentId, nodePath, modulePath, manifestPath, runtimePid,
-        readInventory = queryHookInventory} = options;
+    const {
+        home, workspaceRoot, binary, threadId, stateDir, agentId, nodePath, modulePath, manifestPath, runtimePid,
+        readInventory    = queryHookInventory,
+        readProcessStart = readPidStart
+    } = options ?? {};
+
+    try { validate(home, threadId) } catch { return {verified: false, reason: 'codex-hook-inventory-unavailable'} }
+
+    if (![workspaceRoot, binary, stateDir, nodePath, modulePath, manifestPath].every(p => path.isAbsolute(p || '')) ||
+        !agentId || !Number.isSafeInteger(runtimePid) || runtimePid <= 1) {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
+
+    const
+        sourcePath = path.join(home, 'hooks.json'),
+        command    = wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId});
+
+    let inventory;
+
     try {
-        validate(home, threadId);
-        if (![workspaceRoot, binary, stateDir, nodePath, modulePath, manifestPath].every(p => path.isAbsolute(p || '')) ||
-            !agentId || !Number.isSafeInteger(runtimePid) || runtimePid <= 1) return {verified: false};
-        const sourcePath                                    = path.join(home, 'hooks.json'), command = wakeHookCommand({nodePath, modulePath, manifestPath, stateDir, agentId});
-        const [inventory, config, moduleBytes, markerBytes] = await Promise.all([
-            readInventory({binary, home, workspaceRoot}), fs.readFile(sourcePath), fs.readFile(modulePath),
-            fs.readFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`))
-        ]);
-        const hash    = value => createHash('sha256').update(value).digest('hex'), marker = JSON.parse(markerBytes);
-        const hooks   = inventory?.data?.flatMap(entry => entry.cwd === workspaceRoot && !entry.errors?.length ? entry.hooks : []) || [];
-        const matches = hooks.filter(h => h.sourcePath === sourcePath && h.eventName === 'userPromptSubmit' && h.command === command &&
-            h.enabled === true && ['trusted', 'managed'].includes(h.trustStatus) && typeof h.currentHash === 'string' && h.currentHash);
-        if (matches.length !== 1 || marker.sessionId !== threadId || marker.agentId !== agentId || marker.configHash !== hash(config) ||
-            marker.moduleHash !== hash(moduleBytes) || !marker.turnId || !Number.isFinite(marker.observedAt)) return {verified: false};
-        const ancestor = marker.ancestors?.find(item => item.pid === runtimePid);
-        if (!ancestor) return {verified: false};
-        const currentStart = execFileSync('/bin/ps', ['-p', String(runtimePid), '-o', 'lstart='], {encoding: 'utf8', timeout: 1000}).trim();
-        return {verified: currentStart === ancestor.startedAt, hookHash: matches[0].currentHash}
-    } catch { return {verified: false} }
+        inventory = await readInventory({binary, home, workspaceRoot})
+    } catch {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
+
+    if (!Array.isArray(inventory?.data)) return {verified: false, reason: 'codex-hook-inventory-unavailable'};
+
+    const cwdEntries = inventory.data.filter(entry => entry?.cwd === workspaceRoot);
+
+    if (cwdEntries.length === 0 || cwdEntries.some(entry => Array.isArray(entry.errors) && entry.errors.length > 0)) {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
+
+    const
+        hooks   = cwdEntries.flatMap(entry => Array.isArray(entry.hooks) ? entry.hooks : []),
+        matched = hooks.filter(h => h?.sourcePath === sourcePath && h.eventName === 'userPromptSubmit' && h.command === command);
+
+    if (matched.length === 0) return {verified: false, reason: 'codex-hook-missing'};
+    if (matched.length > 1)   return {verified: false, reason: 'codex-hook-inventory-unavailable'};
+
+    const [hook] = matched;
+
+    if (hook.enabled !== true)                              return {verified: false, reason: 'codex-hook-disabled'};
+    if (hook.trustStatus === 'modified')                    return {verified: false, reason: 'codex-hook-modified'};
+    if (!['trusted', 'managed'].includes(hook.trustStatus)) return {verified: false, reason: 'codex-hook-untrusted'};
+    if (typeof hook.currentHash !== 'string' || !hook.currentHash) {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
+
+    let config, moduleBytes;
+
+    try {
+        [config, moduleBytes] = await Promise.all([fs.readFile(sourcePath), fs.readFile(modulePath)])
+    } catch {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
+
+    let marker;
+
+    try {
+        marker = JSON.parse(await fs.readFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`), 'utf8'))
+    } catch {
+        return {verified: false, reason: 'codex-hook-awaiting-presence'}
+    }
+
+    const hash = value => createHash('sha256').update(value).digest('hex');
+
+    if (!marker || typeof marker !== 'object' || marker.sessionId !== threadId || marker.agentId !== agentId ||
+        marker.configHash !== hash(config) || marker.moduleHash !== hash(moduleBytes) ||
+        !marker.turnId || !Number.isFinite(marker.observedAt)) {
+        return {verified: false, reason: 'codex-hook-awaiting-presence'}
+    }
+
+    const ancestor = marker.ancestors?.find(item => item?.pid === runtimePid);
+
+    if (!ancestor || typeof ancestor.startedAt !== 'string' || !ancestor.startedAt) {
+        return {verified: false, reason: 'codex-hook-awaiting-presence'}
+    }
+
+    let currentStart;
+
+    try {
+        currentStart = readProcessStart(runtimePid)
+    } catch {
+        return {verified: false, reason: 'codex-hook-inventory-unavailable'}
+    }
+
+    return currentStart === ancestor.startedAt
+        ? {verified: true, hookHash: hook.currentHash}
+        : {verified: false, reason: 'codex-hook-awaiting-presence'}
 }
 
 
