@@ -1,4 +1,6 @@
-import {IDENTITIES, TRUST_TIER_ORDER, TRUST_TIERS} from '../../graph/identityRoots.mjs';
+import {TRUST_TIER_ORDER, TRUST_TIERS} from '../../graph/trustTiers.mjs';
+import {readAgentIdentityNodes}        from '../../graph/agentIdentityParticipation.mjs';
+import {trustByNodeKeys}               from '../../graph/agentIdentityTrust.mjs';
 
 /**
  * @module ai/services/graph/conceptTouchMeasurement
@@ -30,17 +32,6 @@ export const VISIBILITY_TIER_ORDER = Object.freeze([
 
 const VISIBILITY_RANK = new Map(VISIBILITY_TIER_ORDER.map((tier, index) => [tier, index]));
 const TRUST_RANK      = new Map(TRUST_TIER_ORDER.map((tier, index) => [tier, index]));
-const IDENTITY_TRUST  = new Map(IDENTITIES.flatMap(identity => {
-    const trustTier = identity.properties?.trustTier || TRUST_TIERS.UNCLASSIFIED,
-          login     = identity.properties?.githubLogin;
-
-    return [
-        [identity.id, trustTier],
-        [String(identity.id || '').replace(/^@/, ''), trustTier],
-        [login, trustTier],
-        [String(login || '').replace(/^@/, ''), trustTier]
-    ].filter(([key]) => key)
-}));
 
 /**
  * @summary Normalizes graph node/edge records into the small shape this measurement consumes.
@@ -138,7 +129,15 @@ export function readTaggedConceptGraph({graphService, limit = 5000} = {}) {
         })
     }
 
-    return {nodes, edges, readAt}
+    let identityNodes = [];
+
+    try {
+        identityNodes = readAgentIdentityNodes(sqliteDb);
+    } catch {
+        identityNodes = [];
+    }
+
+    return {nodes, edges, identityNodes, readAt}
 }
 
 /**
@@ -187,7 +186,7 @@ export function resolveAggregateVisibility(records = []) {
     }
 }
 
-function resolveRecordTrustTier(record = {}) {
+function resolveRecordTrustTier(record = {}, identityTrustByKey = null) {
     const
         normalized = normalizeGraphRecord(record),
         properties = normalized.properties,
@@ -199,10 +198,12 @@ function resolveRecordTrustTier(record = {}) {
     if (TRUST_RANK.has(candidate)) return candidate;
 
     const identity = properties.agentIdentity || properties.from || properties.userId;
+    const rawKey   = typeof identity === 'string' ? identity.trim() : '';
 
-    if (IDENTITY_TRUST.has(identity)) return IDENTITY_TRUST.get(identity);
-    if (IDENTITY_TRUST.has(String(identity || '').replace(/^@/, ''))) {
-        return IDENTITY_TRUST.get(String(identity).replace(/^@/, ''))
+    if (identityTrustByKey instanceof Map && rawKey) {
+        for (const key of [rawKey, rawKey.replace(/^@/, ''), rawKey.replace(/^@/, '').toLowerCase()]) {
+            if (identityTrustByKey.has(key)) return identityTrustByKey.get(key);
+        }
     }
 
     // Edges often carry only visibility / timestamp. With no explicit provenance, they are
@@ -215,13 +216,21 @@ function resolveRecordTrustTier(record = {}) {
 /**
  * @summary Resolves the most-restrictive provenance trust tier across graph components.
  * @param {Object[]} records Source records.
+ * @param {Object} [options]
+ * @param {Map<String, String>} [options.identityTrustByKey] Precomputed key → trustTier map.
+ * @param {Object[]} [options.identityNodes] Graph `AgentIdentity` node records.
  * @returns {String} Trust tier, falling to `unclassified` only when no component carries provenance.
  */
-export function resolveAggregateTrustTier(records = []) {
+export function resolveAggregateTrustTier(records = [], {identityTrustByKey, identityNodes} = {}) {
+    const trustMap = identityTrustByKey instanceof Map
+        ? identityTrustByKey
+        : Array.isArray(identityNodes)
+            ? trustByNodeKeys(identityNodes)
+            : null;
     let trustTier = null;
 
     for (const record of records) {
-        const tier = resolveRecordTrustTier(record);
+        const tier = resolveRecordTrustTier(record, trustMap);
 
         if (!tier) continue;
 
@@ -302,14 +311,21 @@ function resolveWeightBucket(weight) {
  * @param {Object} options
  * @param {Object[]} [options.nodes=[]] Graph node records.
  * @param {Object[]} [options.edges=[]] Graph edge records.
+ * @param {Object[]} [options.identityNodes] Optional `AgentIdentity` node records.
+ * @param {Map<String, String>} [options.identityTrustByKey] Optional precomputed key → trustTier map.
  * @returns {{events: Object[], excluded: Object[]}}
  */
-export function extractConceptTouchEvents({nodes = [], edges = []} = {}) {
+export function extractConceptTouchEvents({nodes = [], edges = [], identityNodes, identityTrustByKey} = {}) {
     const
         nodeMap  = new Map(nodes.map(record => {
             const normalized = normalizeGraphRecord(record);
             return [normalized.id, normalized]
         })),
+        graphIdentities = [
+            ...nodes.filter(record => normalizeGraphRecord(record).type === 'AGENTIDENTITY'),
+            ...(Array.isArray(identityNodes) ? identityNodes : [])
+        ],
+        resolvedTrustByKey = identityTrustByKey instanceof Map ? identityTrustByKey : trustByNodeKeys(graphIdentities),
         events   = [],
         excluded = [];
 
@@ -325,7 +341,7 @@ export function extractConceptTouchEvents({nodes = [], edges = []} = {}) {
             sourceRecord = concept?.id === source?.id ? target : source,
             timestamp    = resolveEventTimestamp(rawEdge, sourceRecord),
             aggregate    = resolveAggregateVisibility([sourceRecord, rawEdge, concept].filter(Boolean)),
-            trustTier    = resolveAggregateTrustTier([sourceRecord, rawEdge, concept].filter(Boolean));
+            trustTier    = resolveAggregateTrustTier([sourceRecord, rawEdge, concept].filter(Boolean), {identityTrustByKey: resolvedTrustByKey});
 
         if (!concept || !sourceRecord) {
             excluded.push({edgeId: edge.id, reason: 'missing-endpoint'});
@@ -404,14 +420,14 @@ export function buildConceptTouchProfiles(events = []) {
 
     for (const event of events) {
         const profile = byAgent.get(event.agentId) || {
-            agentId      : event.agentId,
-            touchCount   : 0,
-            concepts     : new Set(),
-            visibilityMix: {},
-            trustTierMix : {},
+            agentId        : event.agentId,
+            touchCount     : 0,
+            concepts       : new Set(),
+            visibilityMix  : {},
+            trustTierMix   : {},
             weightBucketMix: {},
-            depths       : [],
-            events       : []
+            depths         : [],
+            events         : []
         };
 
         profile.touchCount++;
@@ -523,6 +539,8 @@ export function detectRederivationCandidates({events = [], retrievalEvents = []}
  * @param {Object} options
  * @param {Object[]} [options.nodes=[]] Graph nodes.
  * @param {Object[]} [options.edges=[]] Graph edges.
+ * @param {Object[]} [options.identityNodes] Optional `AgentIdentity` node records.
+ * @param {Map<String, String>} [options.identityTrustByKey] Optional precomputed key → trustTier map.
  * @param {Object[]} [options.retrievalEvents=[]] Optional retrieval events.
  * @param {String|Date} [options.generatedAt=new Date()] Report timestamp.
  * @returns {Object} Measurement report.
@@ -530,10 +548,12 @@ export function detectRederivationCandidates({events = [], retrievalEvents = []}
 export function buildConceptTouchMeasurement({
     nodes = [],
     edges = [],
+    identityNodes,
+    identityTrustByKey,
     retrievalEvents = [],
     generatedAt = new Date()
 } = {}) {
-    const {events, excluded} = extractConceptTouchEvents({nodes, edges});
+    const {events, excluded} = extractConceptTouchEvents({nodes, edges, identityNodes, identityTrustByKey});
 
     return {
         issue             : '#14506',

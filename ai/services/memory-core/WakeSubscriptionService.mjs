@@ -18,6 +18,7 @@ import {holdsWakes, SESSION_ROTATE_TRIGGER}                                     
 import {getActiveSessionRotateRoutes, readSunsetReceipt}                                        from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
+import {trustTierOf}                                                                            from '../../graph/agentIdentityTrust.mjs';
 import {createAdmittedIdentityFamilyResolver}                                                   from '../graph/admittedFamilyResolution.mjs';
 import {PRESENCE_STATES}                                                                        from '../fleet/fleetPresenceStateAdapter.mjs';
 import {deriveReviewLoad, REVIEW_LOAD_TRAIL_HORIZON_MS}                                         from './helpers/reviewLoadProjection.mjs';
@@ -29,13 +30,10 @@ import {
     projectIdentityWakeReachability,
     projectPullRouteVerdict
 } from './wakeDeliveryProjection.mjs';
-import {readWakeDelivery}                                            from './wakeDeliveryReader.mjs';
-import {ownOpenWorkOf}                                               from './openWorkCopyStore.mjs';
-import {isPullDigestDue, isUrgentWakeEvent, resolveCoalesceWindowMs} from './wakeCoalescePolicy.mjs';
+import {readWakeDelivery} from './wakeDeliveryReader.mjs';
+import {ownOpenWorkOf}    from './openWorkCopyStore.mjs';
 import {
-    WAKE_SETTLE_EVENT_TYPE,
-    isSettleableSourceEventId,
-    isSettleableWakeRecord
+    WAKE_SETTLE_EVENT_TYPE, isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent, resolveCoalesceWindowMs
 } from './wakeCoalescePolicy.mjs';
 import {
     activeWakeSubscriptionStatusSql,
@@ -861,8 +859,8 @@ class WakeSubscriptionService extends Base {
      *   both fields disappear on the first projection after fresh provider validation.
      */
     async whoIsOnline({family, verbose = false, now = new Date()} = {}) {
-        const nowMs             = this._coerceDate(now).getTime(),
-              familyResolver    = createAdmittedIdentityFamilyResolver({
+        const nowMs          = this._coerceDate(now).getTime(),
+              familyResolver = createAdmittedIdentityFamilyResolver({
                   source    : this._readFamilySource(),
                   observedAt: nowMs
               });
@@ -890,8 +888,8 @@ class WakeSubscriptionService extends Base {
             login && validationByLogin.set(login, entry)
         }
 
-        const projected = this._listAgentIdentityNodes(family, familyResolver)
-            .map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver));
+        const nodes     = this._listAgentIdentityNodes(family, familyResolver),
+              projected = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver));
 
         if (verbose) {
             // Read here, not in the row projection: the terse answer never pays for it.
@@ -914,9 +912,11 @@ class WakeSubscriptionService extends Base {
                 // `reviewLoad` rides the same rows: open re-review loops counted from the
                 // review-lifecycle trail, `{open: 0, returned: 0, loops: []}` when the trail holds
                 // nothing for the seat — a counted zero, never an unknown.
-                agents: projected.map(row => ({
+                agents: projected.map((row, index) => ({
                     ...row,
-                    axes      : this._unobservedComposedAxes(),
+                    githubLogin: nodes[index]?.properties?.githubLogin ?? null,
+                    trustTier  : trustTierOf(nodes[index]),
+                    axes       : this._unobservedComposedAxes(),
                     // an unreadable trail serves honest absence (null), never a fabricated zero —
                     // the load envelope above carries the degraded reason
                     reviewLoad: reviewTrail.available

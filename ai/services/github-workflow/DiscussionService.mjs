@@ -86,7 +86,7 @@ class DiscussionService extends Base {
      *          untrusted-author bodies arrive defanged, and the root carries a `contentTrust` summary
      *          (see `shared/conversationTrust.mjs`).
      */
-    async getConversation(options) {
+    async getConversation(options, dependencies = {}) {
         const {discussion_number, comment_id, since_comment_id, last_n, repo} = options || {},
               target                                                          = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
 
@@ -114,7 +114,7 @@ class DiscussionService extends Base {
             // `authorTrust`; untrusted-author bodies are defanged; root carries `contentTrust`).
             // A null resource passes through the projection untouched, preserving the
             // not-found contract below.
-            const discussion = projectConversationTrust(data?.repository?.discussion);
+            const discussion = projectConversationTrust(data?.repository?.discussion, {trustByLogin: await dependencies?.readTrustByLogin?.() ?? dependencies?.trustByLogin});
 
             if (!discussion) {
                 return {

@@ -14,6 +14,7 @@ setup({
 });
 
 import {test, expect}        from '@playwright/test';
+import Database              from 'better-sqlite3';
 import fs                    from 'fs-extra';
 import Neo                   from 'neo.mjs/src/Neo.mjs';
 import * as core             from 'neo.mjs/src/core/_export.mjs';
@@ -419,6 +420,8 @@ test.describe('SessionService summary provenance (#10292)', () => {
     let originalSessionsCollection;
     let originalStageSessionSummaryReceipt;
     let originalUpsertNode;
+    let originalDb;
+    let sqlite;
 
     let linkNodesCalls;
     let sessionUpserts;
@@ -444,6 +447,16 @@ test.describe('SessionService summary provenance (#10292)', () => {
         originalStageSessionSummaryReceipt = SessionService.stageSessionSummaryReceipt;
         originalLinkNodes                  = GraphService.linkNodes;
         originalUpsertNode                 = GraphService.upsertNode;
+        originalDb                         = GraphService.db;
+
+        // In `summarizeSession`, `AUTHORED_BY` only links identities present in the graph.
+        sqlite = new Database(':memory:');
+        sqlite.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);');
+        const insert = sqlite.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)');
+        insert.run('@tobiu', JSON.stringify({id: '@tobiu', label: 'AgentIdentity', properties: {trustTier: 'owner'}}));
+        insert.run('@neo-gpt-euclid', JSON.stringify({id: '@neo-gpt-euclid', label: 'AgentIdentity', properties: {trustTier: 'peer-trusted'}}));
+        insert.run('@neo-opus-ada', JSON.stringify({id: '@neo-opus-ada', label: 'AgentIdentity', properties: {trustTier: 'peer-trusted'}}));
+        GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
 
         SessionService.ingestAntigravityArtifacts = async () => {};
         SessionService.memoryCollection = {
@@ -512,6 +525,8 @@ test.describe('SessionService summary provenance (#10292)', () => {
         SessionService.stageSessionSummaryReceipt = originalStageSessionSummaryReceipt;
         GraphService.linkNodes                    = originalLinkNodes;
         GraphService.upsertNode                   = originalUpsertNode;
+        GraphService.db                           = originalDb;
+        sqlite?.close();
     });
 
     test('resolveSummarySourceProvenance uses the most restrictive source tier', () => {

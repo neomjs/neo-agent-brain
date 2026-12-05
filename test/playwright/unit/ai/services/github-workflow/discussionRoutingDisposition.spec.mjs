@@ -9,14 +9,21 @@ import {
 // Verbatim lines of four corpus discussions, kept because each excerpt classifies exactly as its
 // whole body does. The corpus left the engine, so the Brain no longer installs it.
 const corpusExcerpts = JSON.parse(fs.readFileSync(new URL('./discussion-corpus-excerpts.json', import.meta.url), 'utf8')).discussions;
+const TRUST_BY_LOGIN = new Map([
+    ['neo-gpt-euclid', 'peer-trusted'],
+    ['neo-opus-ada', 'peer-trusted'],
+    ['neo-opus-grace', 'peer-trusted'],
+    ['neo-fable-clio', 'peer-trusted']
+]);
 
 test.describe('discussionRoutingDisposition', () => {
     test('classifies explicit trusted convergence and evergreen signals as active', () => {
         for (const marker of ['CONVERGING', 'GRADUATION_PROPOSED', 'OQ_RESOLUTION_PENDING', 'EVERGREEN', 'REVALIDATED']) {
             const result = classifyDiscussionRoutingDisposition({
-                author: 'neo-gpt-euclid',
-                body  : `[${marker}] live scope`,
-                closed: false
+                author      : 'neo-gpt-euclid',
+                trustByLogin: TRUST_BY_LOGIN,
+                body        : `[${marker}] live scope`,
+                closed      : false
             });
 
             expect(result).toMatchObject({
@@ -29,8 +36,9 @@ test.describe('discussionRoutingDisposition', () => {
 
     test('gives explicit terminal state precedence over older active signals', () => {
         const result = classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : [
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : [
                 '[CONVERGING] prior cycle',
                 '[GRADUATED_TO_TICKET: #15100]'
             ].join('\n')
@@ -60,8 +68,9 @@ test.describe('discussionRoutingDisposition', () => {
             '## Signal Ledger (archived — nothing graduated)'
         ]) {
             const result = classifyDiscussionRoutingDisposition({
-                author: 'neo-gpt-euclid',
-                body  : [
+                author      : 'neo-gpt-euclid',
+                trustByLogin: TRUST_BY_LOGIN,
+                body        : [
                     nonAuthoritativeHeading,
                     '[SUPERSEDED] prior direction',
                     '### Prior-cycle detail',
@@ -91,8 +100,9 @@ test.describe('discussionRoutingDisposition', () => {
         ].join('\n'))).toEqual(['CONVERGING']);
 
         expect(classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : [
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : [
                 '### Examples',
                 '[SUPERSEDED] syntax example',
                 '## [SUPERSEDED] current whole-Discussion status'
@@ -122,7 +132,7 @@ test.describe('discussionRoutingDisposition', () => {
                 '[CONVERGING] current direction'
             ].join('\n')
         ]) {
-            expect(classifyDiscussionRoutingDisposition({author: 'neo-gpt-euclid', body}), body).toEqual({
+            expect(classifyDiscussionRoutingDisposition({author: 'neo-gpt-euclid', trustByLogin: TRUST_BY_LOGIN, body}), body).toEqual({
                 schemaVersion: 'discussion-routing-disposition.v1',
                 disposition  : 'active',
                 reasonCode   : 'explicit-active-marker',
@@ -137,7 +147,7 @@ test.describe('discussionRoutingDisposition', () => {
             '> ## Historical decisions\n[SUPERSEDED] current status',
             '## Current status\n[SUPERSEDED] current status'
         ]) {
-            expect(classifyDiscussionRoutingDisposition({author: 'neo-gpt-euclid', body}), body).toMatchObject({
+            expect(classifyDiscussionRoutingDisposition({author: 'neo-gpt-euclid', trustByLogin: TRUST_BY_LOGIN, body}), body).toMatchObject({
                 disposition: 'terminal',
                 reasonCode : 'terminal-marker:superseded'
             })
@@ -146,12 +156,14 @@ test.describe('discussionRoutingDisposition', () => {
 
     test('keeps partially resolved scope active and never infers whole-Discussion terminal state from one resolved OQ', () => {
         const partial = classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : 'OQ1 [RESOLVED_TO_AC]\nOQ2 [OQ_RESOLUTION_PENDING]'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : 'OQ1 [RESOLVED_TO_AC]\nOQ2 [OQ_RESOLUTION_PENDING]'
         });
         const resolved = classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : 'OQ1 [RESOLVED_TO_AC]'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : 'OQ1 [RESOLVED_TO_AC]'
         });
 
         expect(partial.disposition).toBe('active');
@@ -168,15 +180,17 @@ test.describe('discussionRoutingDisposition', () => {
         expect(findLifecycleMarkers('> **Update 2026-05-20 (Cycle-4 — `[GRADUATION_PROPOSED]`):** quorum remains open.'))
             .toContain('GRADUATION_PROPOSED');
         expect(classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : '> **Update 2026-07-12:** [GRADUATED_TO_TICKET: #15100]'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : '> **Update 2026-07-12:** [GRADUATED_TO_TICKET: #15100]'
         })).toMatchObject({
             disposition: 'terminal',
             reasonCode : 'graduated-to-ticket'
         });
         expect(classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : '> **Update 2026-07-12:** [DECLINED] superseded by evidence.'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : '> **Update 2026-07-12:** [DECLINED] superseded by evidence.'
         })).toMatchObject({
             disposition: 'terminal',
             reasonCode : 'terminal-marker:declined'
@@ -187,7 +201,7 @@ test.describe('discussionRoutingDisposition', () => {
 
     test('preserves canonical legacy graduation callouts from corpus excerpts', () => {
         for (const number of [10289, 14456]) {
-            const result = classifyDiscussionRoutingDisposition(corpusExcerpts[number]);
+            const result = classifyDiscussionRoutingDisposition({...corpusExcerpts[number], trustByLogin: TRUST_BY_LOGIN});
 
             expect(result, `discussion-${number}`).toMatchObject({
                 disposition: 'terminal',
@@ -200,7 +214,7 @@ test.describe('discussionRoutingDisposition', () => {
 
     test('preserves the canonical partially-open corpus shapes', () => {
         for (const number of [13378, 11690]) {
-            const result = classifyDiscussionRoutingDisposition(corpusExcerpts[number]);
+            const result = classifyDiscussionRoutingDisposition({...corpusExcerpts[number], trustByLogin: TRUST_BY_LOGIN});
 
             expect(result.disposition, `discussion-${number}`).toBe('active')
         }
@@ -222,33 +236,45 @@ test.describe('discussionRoutingDisposition', () => {
             'Valid lifecycle states include [CONVERGING] and [EVERGREEN].',
             'The marker [GRADUATION_PROPOSED] is recognized by tooling.'
         ]) {
-            expect(classifyDiscussionRoutingDisposition({author: 'neo-gpt-euclid', body}), body).toMatchObject({
+            expect(classifyDiscussionRoutingDisposition({author: 'neo-gpt-euclid', trustByLogin: TRUST_BY_LOGIN, body}), body).toMatchObject({
                 disposition: 'undetermined',
                 reasonCode : 'no-authoritative-lifecycle-marker'
             })
         }
 
         expect(classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : 'Status: [OQ_RESOLUTION_PENDING].'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : 'Status: [OQ_RESOLUTION_PENDING].'
         }).disposition).toBe('active');
         expect(classifyDiscussionRoutingDisposition({
-            author: 'neo-gpt-euclid',
-            body  : '[SUPERSEDED] replaced by newer authority.'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : '[SUPERSEDED] replaced by newer authority.'
         })).toMatchObject({
             disposition: 'terminal',
             reasonCode : 'terminal-marker:superseded'
         });
 
         const external = classifyDiscussionRoutingDisposition({
-            author: 'external-contributor',
-            body  : '[GRADUATION_PROPOSED]\n[GRADUATED_TO_TICKET: #9]'
+            author      : 'external-contributor',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : '[GRADUATION_PROPOSED]\n[GRADUATED_TO_TICKET: #9]'
         });
 
         expect(external).toMatchObject({
             disposition: 'undetermined',
             reasonCode : 'untrusted-or-unclassified-root-author'
-        })
+        });
+
+        // Without trustByLogin or authorTrust, even a known login fails closed
+        expect(classifyDiscussionRoutingDisposition({
+            author: 'neo-gpt-euclid',
+            body  : '[GRADUATED_TO_TICKET: #9]'
+        })).toMatchObject({
+            disposition: 'undetermined',
+            reasonCode : 'untrusted-or-unclassified-root-author'
+        });
     });
 
     test('treats GitHub closure as terminal even when marker provenance is unavailable', () => {
@@ -264,10 +290,11 @@ test.describe('discussionRoutingDisposition', () => {
 
     test('leaves comment touches and marker-free open Discussions undetermined', () => {
         const result = classifyDiscussionRoutingDisposition({
-            author   : 'neo-gpt-euclid',
-            body     : 'Open-ended exploration without a lifecycle marker.',
-            closed   : false,
-            updatedAt: '2099-01-01T00:00:00Z'
+            author      : 'neo-gpt-euclid',
+            trustByLogin: TRUST_BY_LOGIN,
+            body        : 'Open-ended exploration without a lifecycle marker.',
+            closed      : false,
+            updatedAt   : '2099-01-01T00:00:00Z'
         });
 
         expect(result).toMatchObject({

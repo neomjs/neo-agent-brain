@@ -23,8 +23,9 @@ import {
     CORPUS_GRAPH_ORIGIN,
     CORPUS_PROJECTION_ORIGIN
 } from '../graph/corpusProjectionContract.mjs';
-import {capSessionsForSweep}                       from './capSessionsForSweep.mjs';
-import {IDENTITIES, TRUST_TIERS, TRUST_TIER_ORDER} from '../../graph/identityRoots.mjs';
+import {capSessionsForSweep}                                 from './capSessionsForSweep.mjs';
+import {TRUST_TIERS, TRUST_TIER_ORDER}                       from '../../graph/trustTiers.mjs';
+import {lookupIdentityTrustTier, readGraphIdentityTrustById} from '../../graph/agentIdentityTrust.mjs';
 
 import StorageRouter from './managers/StorageRouter.mjs';
 import Json          from 'neo.mjs/src/util/Json.mjs';
@@ -211,8 +212,6 @@ class SessionService extends Base {
         writtenSessionIds: null
     }
 
-    static identityTrustTiers = new Map(IDENTITIES.map(identity => [identity.id, identity.properties?.trustTier || TRUST_TIERS.UNCLASSIFIED]))
-
     static trustTierRanks = new Map(TRUST_TIER_ORDER.map((tier, index) => [tier, index]))
 
     /**
@@ -227,32 +226,28 @@ class SessionService extends Base {
      * @returns {{sourceAgentIdentities: String[], sourceTrustTier: String, unclassifiedSourceCount: Number}}
      */
     static resolveSummarySourceProvenance(metadatas = []) {
-        const sourceAgentIdentities = new Set();
+        const sourceAgentIdentities = new Set(),
+              identityTiers         = readGraphIdentityTrustById(GraphService.db?.storage?.db);
         let   sourceTrustTier       = null,
             unclassifiedSourceCount = 0;
 
         for (const metadata of metadatas || []) {
-            const agentIdentity = typeof metadata?.agentIdentity === 'string' && metadata.agentIdentity
-                ? metadata.agentIdentity
-                : null;
-            const knownTrustTier = agentIdentity ? this.identityTrustTiers.get(agentIdentity) : null;
-            const trustTier      = agentIdentity
-                ? (knownTrustTier || TRUST_TIERS.UNCLASSIFIED)
-                : TRUST_TIERS.UNCLASSIFIED;
+            const
+                agentIdentity = typeof metadata?.agentIdentity === 'string' && metadata.agentIdentity ? metadata.agentIdentity : null,
+                trustTier     = lookupIdentityTrustTier(identityTiers, agentIdentity);
 
             if (agentIdentity) {
                 sourceAgentIdentities.add(agentIdentity);
             }
 
-            if (!knownTrustTier) {
+            if (trustTier === TRUST_TIERS.UNCLASSIFIED) {
                 unclassifiedSourceCount++;
             }
 
-            if (
-                sourceTrustTier === null ||
-                (this.trustTierRanks.get(trustTier) ?? this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED)) >
-                (this.trustTierRanks.get(sourceTrustTier) ?? this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED))
-            ) {
+            const highestRank = this.trustTierRanks.get(trustTier) ?? this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED),
+                  currentRank = this.trustTierRanks.get(sourceTrustTier) ?? this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED);
+
+            if (sourceTrustTier === null || highestRank > currentRank) {
                 sourceTrustTier = trustTier;
             }
         }
@@ -965,7 +960,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         // Tie the summary strategically to the current focal point
         GraphService.linkNodes('frontier', summaryId, 'SESSION_COMPLETED', 1.0);
 
-        const graphAgentIdentities = sourceProvenance.sourceAgentIdentities.filter(agentIdentity => this.constructor.identityTrustTiers.has(agentIdentity));
+        const identityTiers        = readGraphIdentityTrustById(GraphService.db?.storage?.db),
+              graphAgentIdentities = sourceProvenance.sourceAgentIdentities.filter(
+                  agentIdentity => lookupIdentityTrustTier(identityTiers, agentIdentity) !== TRUST_TIERS.UNCLASSIFIED
+              );
 
         for (const agentIdentity of graphAgentIdentities) {
             GraphService.linkNodes(summaryId, agentIdentity, 'AUTHORED_BY', 1.0, {

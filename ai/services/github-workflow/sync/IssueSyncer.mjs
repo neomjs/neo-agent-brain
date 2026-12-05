@@ -186,10 +186,11 @@ class IssueSyncer extends Base {
      * @returns {Object} Projected node with sanitized body for untrusted authors.
      * @private
      */
-    #projectAuthoredNode(node, summary, signalPath) {
+    #projectAuthoredNode(node, summary, signalPath, trustByLogin = null) {
         const issueSyncConfig = aiConfig.issueSync;
 
         return projectAuthoredNodeTrust(node, {
+            trustByLogin,
             summary,
             path               : signalPath,
             productNameDenylist: issueSyncConfig.productNameDenylist || []
@@ -199,13 +200,13 @@ class IssueSyncer extends Base {
     /**
      * Formats a GitHub issue and its comments into a single Markdown string with YAML frontmatter.
      * @param {object}   issue    The GitHub issue object.
-     * @param {object[]} comments An array of comment objects associated with the issue.
+     * @param {Map|Object|null} [trustByLogin=null] Optional graph-backed login → trustTier map.
      * @returns {string} The fully formatted Markdown string.
      * @private
      */
-    #formatIssueMarkdown(issue) {
+    #formatIssueMarkdown(issue, trustByLogin = null) {
         const contentTrust   = createContentTrustSummary();
-        const projectedIssue = this.#projectAuthoredNode(issue, contentTrust, 'body');
+        const projectedIssue = this.#projectAuthoredNode(issue, contentTrust, 'body', trustByLogin);
         // GitHub GraphQL may return null authors or relationship nodes after users, labels, or
         // linked issues are deleted. Each dereference site uses optional chaining plus stable
         // fallback conventions: `Ghost` for users, `(no title)` for missing titles, and filtering
@@ -252,7 +253,7 @@ class IssueSyncer extends Base {
         if (issue.timelineItems?.nodes.length > 0) {
             body += '## Timeline\n\n';
             for (const event of issue.timelineItems.nodes) {
-                body += this.#formatTimelineEvent(event, contentTrust);
+                body += this.#formatTimelineEvent(event, contentTrust, trustByLogin);
             }
             body += '\n';
         }
@@ -264,17 +265,19 @@ class IssueSyncer extends Base {
      * Formats a single timeline event into a human-readable Markdown string.
      * @param {object} event The timeline event object.
      * @param {object} contentTrust Content-trust summary accumulator for authored comments.
+     * @param {Map|Object|null} [trustByLogin=null] Optional graph-backed login → trustTier map.
      * @returns {string} The formatted Markdown string for the event.
      * @private
      */
-    #formatTimelineEvent(event, contentTrust) {
+    #formatTimelineEvent(event, contentTrust, trustByLogin = null) {
         const actor = event.actor?.login || event.author?.login || 'Ghost';
 
         if (event.__typename === 'IssueComment') {
             const projected = this.#projectAuthoredNode(
                 event,
                 contentTrust,
-                `timeline:${event.id || event.createdAt || 'unknown'}`
+                `timeline:${event.id || event.createdAt || 'unknown'}`,
+                trustByLogin
             );
 
             return `### @${actor} - ${event.createdAt}\n\n${projected.body}\n\n`;
@@ -684,7 +687,7 @@ class IssueSyncer extends Base {
      * drifted from GitHub without an `updatedAt` change. Each one must come back refetched, or the pull throws.
      * @returns {Promise<{newMetadata: object, stats: object}>}
      */
-    async pullFromGitHub(metadata, {refetchIssues = []} = {}) {
+    async pullFromGitHub(metadata, {refetchIssues = [], trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
 
         logger.info('📥 Fetching issues from GitHub via GraphQL...');
@@ -841,7 +844,7 @@ class IssueSyncer extends Base {
                 // silent comment-body and structural-event loss on long-running issues.
                 await this.#exhaustTimelineItems(issue);
 
-                const markdown = this.#formatIssueMarkdown(issue);
+                const markdown = this.#formatIssueMarkdown(issue, trustByLogin);
                 contentHash = this.#calculateContentHash(markdown);
 
                 await fs.mkdir(path.dirname(targetPath), { recursive: true });
@@ -946,7 +949,7 @@ class IssueSyncer extends Base {
 
         if (relatedIssuesToUpdate.size > 0) {
             logger.info(`🔄 Force-updating ${relatedIssuesToUpdate.size} issues: relationship activity, plus ${refetchIssues.length} named...`);
-            const refetchStats = await this.refetchIssuesByNumber([...relatedIssuesToUpdate], newMetadata, indexMutations);
+            const refetchStats = await this.refetchIssuesByNumber([...relatedIssuesToUpdate], newMetadata, indexMutations, {trustByLogin});
             stats.pulled.count   += refetchStats.refetched.count;
             stats.pulled.updated += refetchStats.refetched.count;
             stats.pulled.issues.push(...refetchStats.refetched.issues);
@@ -989,7 +992,7 @@ class IssueSyncer extends Base {
      * @param {object} [indexMutations=null] Optional accumulator for _index.json updates
      * @returns {Promise<{refetched: {count: number, issues: number[]}, errors: Array<{issueNumber: number, error: string}>}>}
      */
-    async refetchIssuesByNumber(numbers, metadata, indexMutations = null) {
+    async refetchIssuesByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
         const stats           = {refetched: {count: 0, issues: []}, errors: []};
         const list            = [...numbers];
@@ -1031,7 +1034,7 @@ class IssueSyncer extends Base {
                     continue;
                 }
 
-                const markdown    = this.#formatIssueMarkdown(issue);
+                const markdown    = this.#formatIssueMarkdown(issue, trustByLogin);
                 const contentHash = this.#calculateContentHash(markdown);
 
                 const oldAbsolutePath = this.#resolvePath(metadata.issues[issueNumber]?.path);

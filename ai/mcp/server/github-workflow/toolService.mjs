@@ -418,7 +418,7 @@ function guardRepositoryTargetTools(mapping) {
 async function getConversationRouter(options, identityOptions = {}, dependencies = {}) {
     // Backward-compatible positional number form is always a pull request.
     if (typeof options === 'number') {
-        return PullRequestService.getConversation(options);
+        return PullRequestService.getConversation(options, dependencies);
     }
 
     const {pr_number, issue_number, projection = 'conversation'} = options || {};
@@ -440,7 +440,7 @@ async function getConversationRouter(options, identityOptions = {}, dependencies
             };
         }
 
-        return IssueService.getConversation(options);
+        return IssueService.getConversation(options, dependencies);
     }
 
     if (pr_number) {
@@ -472,7 +472,7 @@ async function getConversationRouter(options, identityOptions = {}, dependencies
             }
         }
 
-        return PullRequestService.getConversation(options);
+        return PullRequestService.getConversation(options, dependencies);
     }
 
     return {
@@ -541,13 +541,15 @@ export {
  * @summary Builds a Server-owned dispatch table with its qualified family reader, never a process-global reader swap.
  * @param {Object} dependencies Internal dependencies, not MCP arguments.
  * @param {Function} [dependencies.readFamilySource] Reads this Server's bound source for the captured forge viewer.
+ * @param {Function} [dependencies.readTrustByLogin] Reads live graph-backed author trust tiers from Memory Core.
  * @returns {Neo.ai.mcp.ToolService} Passive tool registry; the creating Server owns destruction.
  */
-function createGitHubToolService({readFamilySource} = {}) {
+function createGitHubToolService({readFamilySource, readTrustByLogin} = {}) {
     const mapping = {
         ...serviceMapping,
-        get_conversation: options => getConversationRouter(options, {}, {readFamilySource}),
-        manage_pr_review: options => PullRequestService.managePrReview(options, {
+        get_conversation           : options => getConversationRouter(options, {}, {readFamilySource, readTrustByLogin}),
+        get_discussion_conversation: options => DiscussionService.getConversation(options, {readTrustByLogin}),
+        manage_pr_review           : options => PullRequestService.managePrReview(options, {
             readFamilySource,
             assertViewer: viewer => resolveGitHubIdentityAssertion({
                 assertExpectedIdentity: () => defaultGitHubIdentityAssertion({githubLogin: viewer.login})

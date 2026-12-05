@@ -105,7 +105,7 @@ class IssueService extends Base {
      *          are trust-projected: authored nodes carry `authorTrust`, untrusted-author bodies arrive
      *          defanged, and the root carries a `contentTrust` summary (see `shared/conversationTrust.mjs`).
      */
-    async getConversation(options) {
+    async getConversation(options, dependencies = {}) {
         const {issue_number, comment_id, since_comment_id, last_n, repo} = options || {},
               target                                                     = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
 
@@ -133,7 +133,7 @@ class IssueService extends Base {
             // Trust-project at the read boundary: every authored node gains `authorTrust`,
             // untrusted-author bodies are defanged, the root carries a `contentTrust` summary.
             // Applied before selector filtering so all return paths inherit projected nodes.
-            const issue       = projectConversationTrust(data.repository.issue);
+            const issue       = projectConversationTrust(data.repository.issue, {trustByLogin: await dependencies?.readTrustByLogin?.() ?? dependencies?.trustByLogin});
             const allComments = issue.comments?.nodes || [];
 
             // Selector precedence: comment_id > since_comment_id > last_n > full.

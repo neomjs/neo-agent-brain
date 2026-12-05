@@ -539,4 +539,37 @@ test.describe('Neo.ai.services.github-workflow.toolService — get_discussion_co
         expect(tool.inputSchema.properties.since_comment_id).toBeTruthy();
         expect(tool.inputSchema.properties.last_n).toBeTruthy();
     });
+
+    test('createGitHubToolService wires readTrustByLogin through get_conversation and get_discussion_conversation', async () => {
+        const {createGitHubToolService} = await import('../../../../../../ai/mcp/server/github-workflow/toolService.mjs');
+        const IssueService              = (await import('../../../../../../ai/services/github-workflow/IssueService.mjs')).default;
+        const PullRequestService        = (await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs')).default;
+        const DiscussionService         = (await import('../../../../../../ai/services/github-workflow/DiscussionService.mjs')).default;
+
+        const origIssue      = IssueService.getConversation.bind(IssueService);
+        const origPr         = PullRequestService.getConversation.bind(PullRequestService);
+        const origDiscussion = DiscussionService.getConversation.bind(DiscussionService);
+        const readTrust      = async () => new Map([['acme-alpha', 'peer-trusted']]);
+        const captured       = [];
+
+        IssueService.getConversation       = async (opts, deps) => { captured.push({kind: 'issue', deps}); return {ok: true}; };
+        PullRequestService.getConversation = async (opts, deps) => { captured.push({kind: 'pr', deps}); return {ok: true}; };
+        DiscussionService.getConversation  = async (opts, deps) => { captured.push({kind: 'discussion', deps}); return {ok: true}; };
+
+        const service = createGitHubToolService({readTrustByLogin: readTrust});
+
+        try {
+            await service.callTool('get_conversation', {issue_number: 1});
+            await service.callTool('get_conversation', {pr_number: 2});
+            await service.callTool('get_discussion_conversation', {discussion_number: 3});
+
+            expect(captured).toHaveLength(3);
+            expect(captured.every(item => item.deps?.readTrustByLogin === readTrust)).toBe(true);
+        } finally {
+            IssueService.getConversation       = origIssue;
+            PullRequestService.getConversation = origPr;
+            DiscussionService.getConversation  = origDiscussion;
+            service.destroy();
+        }
+    });
 });

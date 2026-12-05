@@ -207,7 +207,7 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
         };
 
         const metadata = {issues: {}};
-        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata);
+        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata, null, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         expect(stats.refetched.count).toBe(1);
         expect(stats.refetched.issues).toContain(mockIssue.number);
@@ -263,7 +263,7 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
         };
 
         const metadata = {issues: {}};
-        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata);
+        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata, null, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         expect(stats.refetched.count).toBe(1);
         expect(stats.errors).toHaveLength(0);
@@ -308,7 +308,7 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
         };
 
         const metadata = {issues: {}};
-        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata);
+        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata, null, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         expect(stats.refetched.count).toBe(1);
         expect(stats.errors).toHaveLength(0);
@@ -922,7 +922,7 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
         };
 
         const metadata = {issues: {}};
-        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata);
+        const stats    = await IssueSyncer.refetchIssuesByNumber([mockIssue.number], metadata, null, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         // No crash → refetch succeeds for all four null-entity events.
         expect(stats.refetched.count).toBe(1);

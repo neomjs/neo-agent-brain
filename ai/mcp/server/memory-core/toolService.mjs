@@ -1,12 +1,13 @@
-import path                       from 'path';
-import {fileURLToPath}            from 'url';
-import AiConfig                   from '../../../config.mjs';
-import mcConfig                   from './config.mjs';
-import {readDeployedRevision}     from '../../../services/shared/deployedRevision.mjs';
-import ToolService                from '../../ToolService.mjs';
-import PullRequestHistoryService  from '../../../services/github-workflow/PullRequestHistoryService.mjs';
-import GraphService               from '../../../services/memory-core/GraphService.mjs';
-import IdentityPublicationService from '../../../services/memory-core/IdentityPublicationService.mjs';
+import path                            from 'path';
+import {fileURLToPath}                 from 'url';
+import AiConfig                        from '../../../config.mjs';
+import mcConfig                        from './config.mjs';
+import {readDeployedRevision}          from '../../../services/shared/deployedRevision.mjs';
+import ToolService                     from '../../ToolService.mjs';
+import PullRequestHistoryService       from '../../../services/github-workflow/PullRequestHistoryService.mjs';
+import GraphService                    from '../../../services/memory-core/GraphService.mjs';
+import {readGraphIdentityTrustByLogin} from '../../../graph/agentIdentityTrust.mjs';
+import IdentityPublicationService      from '../../../services/memory-core/IdentityPublicationService.mjs';
 import HealthService, {
     foldHeavyMaintenanceStarvation,
     foldServiceMemoryPressure,
@@ -265,7 +266,8 @@ const explorePullRequestHistoryOp = args => PullRequestHistoryService.explorePul
     generate   : makeChatModelGenerate({
         buildModel: () => SessionService.model
     }),
-    now: new Date()
+    now             : new Date(),
+    readTrustByLogin: () => readGraphIdentityTrustByLogin(GraphService.db?.storage?.db)
 });
 
 const ALL_FEATURES_OPERATIONAL_DETAIL = 'All features are operational';

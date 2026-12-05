@@ -616,7 +616,7 @@ export async function exhaustRepositoryReviewComments({
  * @param {Object} options
  * @returns {Promise<Object>}
  */
-async function buildPullRequestSource({pullRequest, query, rest, owner, repo, productNameDenylist}) {
+async function buildPullRequestSource({pullRequest, query, rest, owner, repo, productNameDenylist, trustByLogin}) {
     const [graphqlChildren, reviewCommentResult] = await Promise.all([
               exhaustGraphqlConversation({pullRequest, query, owner, repo}),
               exhaustReviewComments({pullRequest, rest, owner, repo})
@@ -633,17 +633,13 @@ async function buildPullRequestSource({pullRequest, query, rest, owner, repo, pr
           projectedRoot = projectConversationTrust({
               ...pullRequest,
               comments: {...pullRequest.comments, nodes: graphqlChildren.comments}
-          }, {productNameDenylist}),
+          }, {productNameDenylist, trustByLogin}),
           summary = projectedRoot.contentTrust,
           reviews = graphqlChildren.reviews.map(review => projectAuthoredNodeTrust(review, {
-              summary,
-              productNameDenylist,
-              path: `review:${review.id}`
+              summary, productNameDenylist, trustByLogin, path: `review:${review.id}`
           }).node),
           reviewComments = reviewCommentResult.reviewComments.map(comment => projectAuthoredNodeTrust(comment, {
-              summary,
-              productNameDenylist,
-              path: `review-comment:${comment.id}`
+              summary, productNameDenylist, trustByLogin, path: `review-comment:${comment.id}`
           }).node),
           event = getResolutionEvent(pullRequest),
           conversation = {
@@ -1458,7 +1454,9 @@ class PullRequestHistoryService extends Base {
         productNameDenylist = aiConfig.issueSync.productNameDenylist,
         scanCorpus = scanPullRequestCorpus,
         contentRoot = aiConfig.fleet.contentRoot,
-        readContentOrigins = resolveContentOrigins
+        readContentOrigins = resolveContentOrigins,
+        readTrustByLogin = null,
+        trustByLogin = null
     } = {}) {
         options = options || {};
 
@@ -1505,6 +1503,7 @@ class PullRequestHistoryService extends Base {
                         sources = [],
                         conversationFailures = [];
 
+                  const resolvedTrustByLogin = await readTrustByLogin?.() ?? trustByLogin;
                   for (const pullRequest of census.pullRequests) {
                       try {
                           sources.push(await buildPullRequestSource({
@@ -1513,7 +1512,8 @@ class PullRequestHistoryService extends Base {
                               rest,
                               owner,
                               repo,
-                              productNameDenylist
+                              productNameDenylist,
+                              trustByLogin: resolvedTrustByLogin
                           }))
                       } catch (error) {
                           conversationFailures.push({

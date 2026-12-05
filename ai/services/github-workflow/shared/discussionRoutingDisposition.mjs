@@ -314,6 +314,7 @@ function findLifecycleMarkers(body) {
  * @param {Object} discussion Source Discussion/frontmatter projection.
  * @param {String} [discussion.author] GitHub login when `authorTrust` is not already projected.
  * @param {String} [discussion.authorTrust] Precomputed content-trust tier.
+ * @param {Map<String, String>|Object} [discussion.trustByLogin] Graph-backed login → trustTier map.
  * @param {String} [discussion.body] Root Discussion body (comments are intentionally excluded).
  * @param {Boolean} [discussion.closed] GitHub lifecycle fact.
  * @returns {{schemaVersion: String, disposition: String, reasonCode: String, evidence: String[]}}
@@ -321,6 +322,7 @@ function findLifecycleMarkers(body) {
 export function classifyDiscussionRoutingDisposition({
     author,
     authorTrust,
+    trustByLogin,
     body = '',
     closed = false
 } = {}) {
@@ -333,7 +335,7 @@ export function classifyDiscussionRoutingDisposition({
         }
     }
 
-    const trustTier = authorTrust || classifyAuthorTrust(author);
+    const trustTier = authorTrust || classifyAuthorTrust(author, {trustByLogin});
 
     if (!isTrustedTier(trustTier)) {
         return {

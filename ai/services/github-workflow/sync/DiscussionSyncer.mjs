@@ -141,10 +141,11 @@ class DiscussionSyncer extends Base {
      * @returns {Object} Projected node with sanitized body for untrusted authors.
      * @private
      */
-    #projectAuthoredNode(node, summary, signalPath) {
+    #projectAuthoredNode(node, summary, signalPath, trustByLogin = null) {
         const issueSyncConfig = aiConfig.issueSync;
 
         return projectAuthoredNodeTrust(node, {
+            trustByLogin,
             summary,
             path               : signalPath,
             productNameDenylist: issueSyncConfig.productNameDenylist || []
@@ -503,13 +504,14 @@ class DiscussionSyncer extends Base {
      * @returns {String} The gray-matter-serialized Markdown content.
      * @throws {Error} When the serialized content is missing required frontmatter keys (a frontmatter-contract violation — likely a stale daemon code path).
      */
-    #renderDiscussionMarkdown(discussion) {
+    #renderDiscussionMarkdown(discussion, {trustByLogin = null} = {}) {
         const contentTrust        = createContentTrustSummary();
-        const projectedDiscussion = this.#projectAuthoredNode(discussion, contentTrust, 'body');
+        const projectedDiscussion = this.#projectAuthoredNode(discussion, contentTrust, 'body', trustByLogin);
         const conversation        = this.#getConversationCompleteness(discussion);
         const routingDisposition  = classifyDiscussionRoutingDisposition({
             author     : discussion.author?.login,
             authorTrust: projectedDiscussion.authorTrust,
+            trustByLogin,
             body       : projectedDiscussion.body,
             closed     : discussion.closed
         });
@@ -544,7 +546,8 @@ class DiscussionSyncer extends Base {
                 const projectedComment = this.#projectAuthoredNode(
                     comment,
                     contentTrust,
-                    `comment:${comment.id || comment.createdAt || 'unknown'}`
+                    `comment:${comment.id || comment.createdAt || 'unknown'}`,
+                    trustByLogin
                 );
 
                 body += `### \`@${comment.author?.login || 'unknown'}\` commented on ${comment.createdAt}\n\n`;
@@ -559,7 +562,8 @@ class DiscussionSyncer extends Base {
                         const projectedReply = this.#projectAuthoredNode(
                             reply,
                             contentTrust,
-                            `comment:${comment.id || comment.createdAt || 'unknown'}/reply:${reply.id || reply.createdAt || 'unknown'}`
+                            `comment:${comment.id || comment.createdAt || 'unknown'}/reply:${reply.id || reply.createdAt || 'unknown'}`,
+                            trustByLogin
                         );
 
                         body += `#### Reply depth=1 by \`@${reply.author?.login || 'unknown'}\` on ${reply.createdAt}\n\n`;
@@ -594,7 +598,7 @@ class DiscussionSyncer extends Base {
      * the sync throws.
      * @returns {Promise<object>} Statistics about the operation.
      */
-    async syncDiscussions(metadata, {refetchDiscussions = []} = {}) {
+    async syncDiscussions(metadata, {refetchDiscussions = [], trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
 
         logger.info('💭 Fetching discussions from GitHub via GraphQL...');
@@ -722,7 +726,7 @@ class DiscussionSyncer extends Base {
                 const targetPath = this.#getDiscussionPath(discussion, planBuckets);
                 if (!targetPath) continue;
 
-                const content     = this.#renderDiscussionMarkdown(discussion);
+                const content     = this.#renderDiscussionMarkdown(discussion, {trustByLogin});
                 const currentHash = this.#calculateContentHash(content);
 
                 const cachedDiscussion = cachedDiscussions[discussion.number];
@@ -818,7 +822,7 @@ class DiscussionSyncer extends Base {
         // Named discussions are refetched whether or not the delta returned them: a named one drifted
         // without an `updatedAt` change, so the delta's cutoff does not reach it.
         if (refetchDiscussions.length > 0) {
-            const refetchStats = await this.refetchDiscussionsByNumber(refetchDiscussions, metadata, indexMutations);
+            const refetchStats = await this.refetchDiscussionsByNumber(refetchDiscussions, metadata, indexMutations, {trustByLogin});
 
             stats.count += refetchStats.refetched.count;
             stats.synced.push(...refetchStats.refetched.discussions);
@@ -860,7 +864,7 @@ class DiscussionSyncer extends Base {
      * @param {Object} [indexMutations=null] Optional accumulator for `_index.json` updates.
      * @returns {Promise<{refetched: {count: Number, discussions: Number[]}, errors: Array<{discussionNumber: Number, error: String}>}>}
      */
-    async refetchDiscussionsByNumber(numbers, metadata, indexMutations = null) {
+    async refetchDiscussionsByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
         const stats           = {refetched: {count: 0, discussions: []}, errors: []};
         const list            = [...numbers];
@@ -908,7 +912,7 @@ class DiscussionSyncer extends Base {
                     continue;
                 }
 
-                const content         = this.#renderDiscussionMarkdown(discussion);
+                const content         = this.#renderDiscussionMarkdown(discussion, {trustByLogin});
                 const contentHash     = this.#calculateContentHash(content);
                 const oldAbsolutePath = this.#resolvePath(metadata.discussions[discussionNumber]?.path);
 

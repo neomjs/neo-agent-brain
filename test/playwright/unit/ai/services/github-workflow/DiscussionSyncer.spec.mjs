@@ -184,7 +184,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             repository: {discussions: {nodes: [discussion], pageInfo: {hasNextPage: false, endCursor: null}}}
         });
 
-        await DiscussionSyncer.syncDiscussions({discussions: {}});
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         // complete membership (24010 + 24011 on disk, then 24012) → itemIndex 2 → chunk-2; the partial
         // ordinal (24012 alone) would be index 0 → chunk-1.
@@ -209,7 +209,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        await DiscussionSyncer.syncDiscussions({discussions: {}});
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24007.md');
         const parsed     = matter(await fs.readFile(targetPath, 'utf8'));
@@ -252,7 +252,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        await DiscussionSyncer.syncDiscussions({discussions: {}});
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24008.md');
         const parsed     = matter(await fs.readFile(targetPath, 'utf8'));
@@ -428,7 +428,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        await DiscussionSyncer.syncDiscussions({discussions: {}});
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24003.md');
         const content    = await fs.readFile(targetPath, 'utf8');
@@ -476,7 +476,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        await DiscussionSyncer.syncDiscussions({discussions: {}});
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24005.md');
         const content    = await fs.readFile(targetPath, 'utf8');
@@ -529,7 +529,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        const stats      = await DiscussionSyncer.syncDiscussions({discussions: {}});
+        const stats      = await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', `discussion-${discussionNumber}.md`);
         const parsed     = matter(await fs.readFile(targetPath, 'utf8'));
 
@@ -565,7 +565,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        await DiscussionSyncer.syncDiscussions({discussions: {}});
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
 
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24004.md');
         const content    = await fs.readFile(targetPath, 'utf8');
@@ -836,7 +836,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
 
         applyConfigSnapshot({discussionDenylist: {numbers: [], authors: ['astroturf-account']}});
 
-        const stats      = await DiscussionSyncer.syncDiscussions({discussions: {}});
+        const stats      = await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
         const deniedPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-25003.md');
 
         expect(stats.synced).toEqual([]);
@@ -917,7 +917,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
 
         applyConfigSnapshot({discussionDenylist: {numbers: [], authors: []}});
 
-        const stats      = await DiscussionSyncer.syncDiscussions({discussions: {}});
+        const stats      = await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['neo-gpt-euclid', 'peer-trusted']])});
         const targetPath = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-25005.md');
 
         expect(stats.synced).toEqual([25005]);

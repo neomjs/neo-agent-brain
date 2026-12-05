@@ -225,6 +225,22 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
         /** Points GraphService at a physical connection whose activation the arm decides; the graph holds the roster and the reclaimed node. */
         function useGraph({activated}) {
             const sqlite = new Database(':memory:');
+            sqlite.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL); CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, \'$.label\'));');
+            const insert = sqlite.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)');
+
+            for (const identity of IDENTITIES) {
+                insert.run(identity.id, JSON.stringify({
+                    id        : identity.id,
+                    label     : identity.type || 'AgentIdentity',
+                    properties: identity.properties
+                }));
+            }
+            insert.run(reclaimed.id, JSON.stringify({
+                id        : reclaimed.id,
+                label     : reclaimed.type,
+                properties: reclaimed.properties
+            }));
+
             if (activated) sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-fixture', at: 1}))();
 
             GraphService.db                    = {storage: {db: sqlite}, nodes: new Map()};
@@ -263,7 +279,7 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
         test('an unreadable activation confers no former tier, never the dormant answer', () => {
             GraphService.db = null;
 
-            expect(resolve('@neo-gemini-julia')).toBe(TRUST_TIERS.PEER_TRUSTED);
+            expect(resolve('@neo-gemini-julia')).toBe(TRUST_TIERS.UNCLASSIFIED);
             for (const formerLogin of FORMER_LOGINS) {
                 expect(resolve(formerLogin), `formerLogin ${formerLogin}`).toBe(TRUST_TIERS.UNCLASSIFIED);
             }
@@ -272,30 +288,30 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
 
     test('resolveMemoryTrustTier resolves auto-provisioned AgentIdentity graph nodes from GraphService (#1279)', () => {
         const
-            originalDb            = GraphService.db,
-            originalGetNodeRecord = GraphService.getNodeRecord;
+            originalDb = GraphService.db,
+            sqlite     = new Database(':memory:');
+
+        sqlite.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);');
+        sqlite.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+            '@auto-provisioned-seat',
+            JSON.stringify({
+                id        : '@auto-provisioned-seat',
+                label     : 'AgentIdentity',
+                properties: {
+                    trustTier: TRUST_TIERS.INTERNAL_AUTHORED
+                }
+            })
+        );
 
         try {
-            GraphService.db = {nodes: new Map()};
-            GraphService.getNodeRecord = ({id}) => {
-                if (id === '@auto-provisioned-seat') {
-                    return {
-                        id        : '@auto-provisioned-seat',
-                        type      : 'AgentIdentity',
-                        properties: {
-                            trustTier: TRUST_TIERS.INTERNAL_AUTHORED
-                        }
-                    };
-                }
-                return null;
-            };
+            GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
 
             expect(MemoryService.constructor.resolveMemoryTrustTier({agentIdentity: '@auto-provisioned-seat'})).toBe(TRUST_TIERS.INTERNAL_AUTHORED);
             expect(MemoryService.constructor.resolveMemoryTrustTier({agentIdentity: 'auto-provisioned-seat'})).toBe(TRUST_TIERS.INTERNAL_AUTHORED);
             expect(MemoryService.constructor.resolveMemoryTrustTier({agentIdentity: '@unknown-unprovisioned'})).toBe(TRUST_TIERS.UNCLASSIFIED);
         } finally {
-            GraphService.db            = originalDb;
-            GraphService.getNodeRecord = originalGetNodeRecord;
+            sqlite.close();
+            GraphService.db = originalDb;
         }
     });
 });

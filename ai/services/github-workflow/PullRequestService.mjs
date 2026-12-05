@@ -4212,7 +4212,7 @@ class PullRequestService extends Base {
             // Trust-project at the read boundary: every authored node gains `authorTrust`,
             // untrusted-author bodies are defanged, the root carries a `contentTrust` summary.
             // Applied before selector filtering so all return paths inherit projected nodes.
-            const pullRequest = projectConversationTrust(data.repository.pullRequest);
+            const pullRequest = projectConversationTrust(data.repository.pullRequest, {trustByLogin: await dependencies?.readTrustByLogin?.() ?? dependencies?.trustByLogin});
             const allComments = pullRequest.comments?.nodes || [];
 
             // Selector precedence: comment_id > since_comment_id > last_n > full.

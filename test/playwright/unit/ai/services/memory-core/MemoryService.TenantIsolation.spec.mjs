@@ -14,6 +14,7 @@ setup({
 });
 
 import {test, expect}        from '@playwright/test';
+import Database              from 'better-sqlite3';
 import Neo                   from 'neo.mjs/src/Neo.mjs';
 import * as core             from 'neo.mjs/src/core/_export.mjs';
 import MemoryService         from '../../../../../../ai/services/memory-core/MemoryService.mjs';
@@ -443,10 +444,25 @@ test.describe('MemoryService — memorySharing policy (#10010)', () => {
 });
 
 test.describe('MemoryService — raw-memory trust-tier filtering (#10292)', () => {
+    let GraphService;
     let spyCollection;
     let originalGetMemoryCollection;
+    let originalDb;
+    let sqlite;
+
+    test.beforeAll(async () => {
+        GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+    });
 
     test.beforeEach(() => {
+        sqlite = new Database(':memory:');
+        sqlite.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);');
+        const insert = sqlite.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)');
+        insert.run('@tobiu', JSON.stringify({id: '@tobiu', label: 'AgentIdentity', properties: {trustTier: 'owner'}}));
+        insert.run('@neo-gpt-euclid', JSON.stringify({id: '@neo-gpt-euclid', label: 'AgentIdentity', properties: {trustTier: 'peer-trusted'}}));
+
+        originalDb                        = GraphService.db;
+        GraphService.db                   = {storage: {db: sqlite}, nodes: new Map()};
         spyCollection                     = createSpyCollection();
         originalGetMemoryCollection       = StorageRouter.getMemoryCollection;
         StorageRouter.getMemoryCollection = async () => spyCollection;
@@ -454,6 +470,8 @@ test.describe('MemoryService — raw-memory trust-tier filtering (#10292)', () =
 
     test.afterEach(() => {
         StorageRouter.getMemoryCollection = originalGetMemoryCollection;
+        GraphService.db                   = originalDb;
+        sqlite?.close();
     });
 
     test('queryMemories filters by minTrustTier and returns provenance fields', async () => {

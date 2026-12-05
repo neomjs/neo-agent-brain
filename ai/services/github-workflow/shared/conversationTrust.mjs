@@ -44,7 +44,8 @@ function projectNode(node, ctx, path) {
         return node
     }
 
-    const tier      = classifyAuthorTrust(node.author?.login, {
+    const tier = classifyAuthorTrust(node.author?.login, {
+        trustByLogin     : ctx.trustByLogin,
         collaborators    : ctx.collaborators,
         authorAssociation: node.authorAssociation
     });
@@ -71,6 +72,7 @@ function projectNode(node, ctx, path) {
  * @summary Projects one authored GitHub node through the shared content-trust policy.
  * @param {Object} node The authored node carrying optional `author.login` and `body`.
  * @param {Object} [opts]
+ * @param {Map<String, String>|Object} [opts.trustByLogin] graph-backed login → trustTier map.
  * @param {Set<String>|String[]} [opts.collaborators] repo collaborator logins for REPO_TRUSTED.
  * @param {String[]} [opts.productNameDenylist] product names redacted from untrusted content.
  * @param {Object} [opts.summary] Existing summary accumulator; created when omitted.
@@ -78,13 +80,14 @@ function projectNode(node, ctx, path) {
  * @returns {{node: Object, contentTrust: Object}} Projected node plus the summary accumulator.
  */
 export function projectAuthoredNodeTrust(node, {
+    trustByLogin,
     collaborators,
     productNameDenylist = [],
     summary = createContentTrustSummary(),
     path = 'body'
 } = {}) {
     return {
-        node        : projectNode(node, {collaborators, productNameDenylist, summary}, path),
+        node        : projectNode(node, {trustByLogin, collaborators, productNameDenylist, summary}, path),
         contentTrust: summary
     }
 }
@@ -99,20 +102,21 @@ export function projectAuthoredNodeTrust(node, {
  *
  * @param {Object}               conversation the GraphQL resource (issue / pullRequest / discussion)
  * @param {Object}               [opts]
+ * @param {Map<String, String>|Object} [opts.trustByLogin] graph-backed login → trustTier map.
  * @param {Set<String>|String[]} [opts.collaborators] repo collaborator logins for REPO_TRUSTED
- *        classification. Injectable by design and never fetched here; omitted, classification is
- *        roster-only and unknown authors fail closed to the external tier.
+ *        classification. Injectable by design and never fetched here; omitted, classification falls
+ *        back to collaborators/authorAssociation and unknown authors fail closed to external.
  * @param {String[]}             [opts.productNameDenylist] denylisted product names, config-resolved
  *        by callers once a curated list exists; the sanitizer's own default applies meanwhile.
  * @returns {Object} a new, projected conversation — or the input untouched for error / non-object payloads
  */
-export function projectConversationTrust(conversation, {collaborators, productNameDenylist = []} = {}) {
+export function projectConversationTrust(conversation, {trustByLogin, collaborators, productNameDenylist = []} = {}) {
     if (!conversation || typeof conversation !== 'object' || conversation.error) {
         return conversation
     }
 
     const summary = createContentTrustSummary();
-    const ctx     = {collaborators, productNameDenylist, summary};
+    const ctx     = {trustByLogin, collaborators, productNameDenylist, summary};
 
     const projected = projectNode(conversation, ctx, 'body');
 
