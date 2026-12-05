@@ -63,7 +63,7 @@ import {
 import {readNativeWakeOptIn, readPrivateWakeJson} from './nativeWakeEnrollment.mjs';
 import {withOutboxLock}                           from './outboxLock.mjs';
 import {readPrimarySessionWake}                   from './primarySessionWake.mjs';
-import {CODEX_HOOK_LAUNCHER_NAME} from '../../services/fleet/codexHookLauncher.mjs';
+import {hasValidPrimarySessionHookFields} from '../../services/fleet/codexHookLauncher.mjs';
 import {
     SOURCE_EVENTS_HANDLED_REASON,
     WAKE_SETTLE_EVENT_TYPE,
@@ -304,9 +304,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
                 Object.keys(config).some(key => !fields.includes(key)) ||
                 !['codex-desktop', 'antigravity'].includes(config.family) ||
                 !absolute(config.instanceHome) || !absolute(config.appBundle) ||
-                (config.family === 'codex-desktop' && (!absolute(config.hookNodePath) || !absolute(config.hookModulePath) ||
-                    (config.hookLauncherPath !== undefined && (!absolute(config.hookLauncherPath) || path.basename(config.hookLauncherPath) !== CODEX_HOOK_LAUNCHER_NAME)))) ||
-                (config.family === 'antigravity' && (config.hookNodePath !== undefined || config.hookModulePath !== undefined || config.hookLauncherPath !== undefined)) ||
+                !hasValidPrimarySessionHookFields(config) ||
                 !isSeatId(config.agentId) ||
                 !/^@[a-z0-9][a-z0-9-]*$/.test(route.agentIdentity) ||
                 (config.projectRoot !== undefined && !absolute(config.projectRoot)) ||

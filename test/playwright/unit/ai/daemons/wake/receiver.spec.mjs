@@ -146,7 +146,14 @@ test.describe('ai/daemons/wake/receiver', () => {
         await fs.writeFile(file, JSON.stringify(good), {mode: 0o600});
         expect(await loadWakeReceiverManifest(file)).toEqual(good);
         const withLauncher = structuredClone(good);
-        withLauncher.routes[subscriptionId].adapterConfig.primarySession.hookLauncherPath = '/Users/u/Library/Application Support/Neo Harness/brain/hooks/codex-hook-launcher';
+        const targetRoute  = withLauncher.routes[subscriptionId];
+        targetRoute.adapterConfig = {
+            ...targetRoute.adapterConfig,
+            primarySession: {
+                ...targetRoute.adapterConfig.primarySession,
+                hookLauncherPath: '/Users/u/Library/Application Support/Neo Harness/brain/hooks/codex-hook-launcher'
+            }
+        };
         await fs.writeFile(file, JSON.stringify(withLauncher), {mode: 0o600});
         expect(await loadWakeReceiverManifest(file)).toEqual(withLauncher);
         for (const change of [route => { route.admits = 'session/rotate' },

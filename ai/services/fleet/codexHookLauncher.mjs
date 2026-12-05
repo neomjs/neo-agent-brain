@@ -231,3 +231,29 @@ export function isMigratableLegacyCodexWakeCommand(command, {manifestPath, state
 
     return /(?:\/wake-artifacts-v1\/[a-f0-9]{64}\/Contents\/Resources\/organism|\/[a-f0-9]{64}\/host\.runtime(?:\/[^/\0]+)*)\/ai\/daemons\/wake\/codexWakeHook\.mjs$/.test(args[1])
 }
+
+/**
+ * @summary Validates the Codex-specific hook fields on a `primarySession` receiver route config.
+ * @param {Object} config `route.adapterConfig.primarySession` object.
+ * @returns {Boolean}
+ */
+export function hasValidPrimarySessionHookFields(config) {
+    if (config.family === 'codex-desktop') {
+        return absolute(config.hookNodePath) && absolute(config.hookModulePath) &&
+            (config.hookLauncherPath === undefined || (absolute(config.hookLauncherPath) && path.basename(config.hookLauncherPath) === CODEX_HOOK_LAUNCHER_NAME))
+    }
+
+    return config.hookNodePath === undefined && config.hookModulePath === undefined && config.hookLauncherPath === undefined
+}
+
+/**
+ * @summary Checks whether a resolved Codex wake route matches a `primarySession` config's hook tuple.
+ * @param {Object} route Resolved route (`{nodePath, hookModulePath, launcherPath}`).
+ * @param {Object} config `primarySession` config (`{hookNodePath, hookModulePath, hookLauncherPath}`).
+ * @returns {Boolean}
+ */
+export function matchesCodexWakeRouteConfig(route, config) {
+    return route.nodePath === config.hookNodePath &&
+        route.hookModulePath === config.hookModulePath &&
+        (route.launcherPath ?? undefined) === (config.hookLauncherPath ?? undefined)
+}

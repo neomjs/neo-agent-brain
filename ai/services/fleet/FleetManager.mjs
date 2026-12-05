@@ -39,6 +39,7 @@ import {
 }                                                              from '../../daemons/wake/antigravitySessionWake.mjs';
 import {enrollNativeWake, readNativeWakeOptIn}           from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {prepareFleetNativeWake, resolveCodexWakeRuntime} from './prepareFleetNativeWake.mjs';
+import {matchesCodexWakeRouteConfig}                     from './codexHookLauncher.mjs';
 import {proveRegisteredAntigravityProject}               from './antigravityProjectRegistry.mjs';
 
 export {REPLACE_SEAT_CREDENTIAL_SCOPES};
@@ -283,9 +284,7 @@ class FleetManager extends Base {
             route = {...selected, runtime:live.runtimeGeneration, unchanged};
             this.#codexWakeRoutes.set(record, route)
         }
-        if (route.nodePath !== config.hookNodePath || route.hookModulePath !== config.hookModulePath ||
-            (route.launcherPath ?? undefined) !== (config.hookLauncherPath ?? undefined) ||
-            (route.unchanged && !await route.unchanged())) return false;
+        if (!matchesCodexWakeRouteConfig(route, config) || (route.unchanged && !await route.unchanged())) return false;
         recheckCodexRuntimeStart(lifecycle, id, live, record, live.runtimeGeneration);
         return true
     }
