@@ -109,11 +109,11 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
     });
 
     test.afterAll(async () => {
-        const {cleanupChromaManager} = await import('./util.mjs');
-        await cleanupChromaManager();
+        const {TestLifecycleHelper} = await import('./util.mjs');
         if (GraphService?.db) {
             GraphService.db.autoSave = originalAutoSave;
         }
+        await TestLifecycleHelper.cleanupGraphService(GraphService, LifecycleService, null, fs, 'clear');
         fs.removeSync(messageWalDir);
     });
 
