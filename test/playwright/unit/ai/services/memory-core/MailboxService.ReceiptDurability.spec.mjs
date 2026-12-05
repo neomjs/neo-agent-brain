@@ -71,7 +71,8 @@ test.describe('MailboxService — receipt durability cannot outrun the durable w
             await LifecycleService.ready();
         }
 
-        originalAutoSave = GraphService.db.autoSave;
+        originalAutoSave         = GraphService.db.autoSave;
+        GraphService.db.autoSave = true;
 
         // Establish the endpoints this suite asserts about, so neither send path depends on the
         // ambient roster. `accountType: 'agent'` is what makes them broadcast-eligible.
