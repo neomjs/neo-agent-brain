@@ -1,9 +1,9 @@
-import crypto                   from 'node:crypto';
-import fs                       from 'node:fs';
-import path                     from 'node:path';
-import {stringifyCanonicalJson} from '../shared/canonicalJson.mjs';
+import crypto                            from 'node:crypto';
+import fs                                from 'node:fs';
+import path                              from 'node:path';
+import {stringifyCanonicalJson}          from '../shared/canonicalJson.mjs';
 import {createIdentityPublicationClient} from '../shared/identityPublicationClient.mjs';
-import {familyLineageHead}      from '../shared/identityPublicationKeys.mjs';
+import {familyLineageHead}               from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier,
         validateIdentityPublicationOperation}                       from '../shared/identityPublicationOperation.mjs';
 import {IDENTITY_PUBLICATION_DOMAIN, IDENTITY_PUBLICATION_MAX_COMPACT_BYTES,
@@ -160,7 +160,7 @@ function validateVerifierTrust(value, expectedTarget, expectedIssuer, lineage) {
     if (!exact(value, VERIFIER_TRUST_KEYS)) {
         return {code: 'verifier-trust-mismatch', valid: false};
     }
-    const trustTarget = normalizeExpectedPlaneTarget(value.target);
+    const trustTarget  = normalizeExpectedPlaneTarget(value.target);
     const trustLineage = validateExpectedLineage(value.lineage, expectedTarget, expectedIssuer);
     if (!trustTarget || trustTarget.planeId !== expectedTarget.planeId || trustTarget.dataRoot !== expectedTarget.dataRoot ||
         value.issuer !== expectedIssuer || !trustLineage ||
@@ -661,7 +661,7 @@ export function createFamilyPublicationIssuer(options = {}) {
                 return freeze({state: 'refused', code: 'dispatch-custody-required', operationId, digest: checked.digest});
             }
             const preReconcileNow = clock();
-            const prior = await journal.reconcile(operationId, lineage);
+            const prior           = await journal.reconcile(operationId, lineage);
             if (prior.state === 'accepted') {
                 return freeze({state: 'accepted', reconciled: true, operationId, digest: checked.digest, receipt: prior.receipt});
             }
@@ -843,10 +843,10 @@ export function createFamilyPublicationIssuer(options = {}) {
         }
 
         const
-            signedBytes  = Buffer.concat([Buffer.from(IDENTITY_PUBLICATION_DOMAIN + '\0', 'utf8'), payloadBytes]),
-            signature    = crypto.sign(null, signedBytes, secret.privateKey),
-            token        = `${encodedPayload}.${signature.toString('base64url')}`,
-            selfCheck    = verifyIdentityPublicationSignature(token, {
+            signedBytes = Buffer.concat([Buffer.from(IDENTITY_PUBLICATION_DOMAIN + '\0', 'utf8'), payloadBytes]),
+            signature   = crypto.sign(null, signedBytes, secret.privateKey),
+            token       = `${encodedPayload}.${signature.toString('base64url')}`,
+            selfCheck   = verifyIdentityPublicationSignature(token, {
                 audience  : normalizedTarget.planeId,
                 issuer,
                 now,
@@ -1073,8 +1073,8 @@ export function createComposedVerifierTrustReader({
     }
 
     const
-        resolvedPlaneBase   = typeof planeBase === 'string' ? planeBase.trim() : '',
-        resolvedPlainHosts  = Array.isArray(allowPlainHttpHosts) ? [...allowPlainHttpHosts] : [];
+        resolvedPlaneBase  = typeof planeBase === 'string' ? planeBase.trim() : '',
+        resolvedPlainHosts = Array.isArray(allowPlainHttpHosts) ? [...allowPlainHttpHosts] : [];
 
     let
         activeClient = null,
@@ -1083,30 +1083,29 @@ export function createComposedVerifierTrustReader({
 
     const failClosed = (code = 'verifier-trust-unavailable') => freeze({state: 'unavailable', code});
 
-    async function read() {
-        if (closed) return failClosed();
-        if (!resolvedPlaneBase) return failClosed();
+    async function ensureClient(unavailableCode) {
+        if (closed || !resolvedPlaneBase) return {client: null, error: failClosed(unavailableCode)};
 
         let credential;
         try {
             credential = resolvePlaneCredential();
         } catch {
-            return failClosed();
+            return {client: null, error: failClosed(unavailableCode)};
         }
         if (typeof credential !== 'string' || !credential || credential.trim() !== credential) {
-            return failClosed();
+            return {client: null, error: failClosed(unavailableCode)};
         }
 
         let viewer;
         try {
             viewer = await resolveViewerClaim();
         } catch {
-            return failClosed();
+            return {client: null, error: failClosed(unavailableCode)};
         }
-        if (closed) return failClosed();
+        if (closed) return {client: null, error: failClosed(unavailableCode)};
 
         const expectedIdentity = typeof viewer?.agentIdentityNodeId === 'string' ? viewer.agentIdentityNodeId.trim() : '';
-        if (!expectedIdentity) return failClosed();
+        if (!expectedIdentity) return {client: null, error: failClosed(unavailableCode)};
 
         const
             mcBaseUrl = `${resolvedPlaneBase.replace(/\/+$/, '')}/mc/mcp`,
@@ -1118,7 +1117,7 @@ export function createComposedVerifierTrustReader({
             activeClient = null;
             activeKey    = null;
             await stale?.close?.().catch(() => {});
-            if (closed) return failClosed();
+            if (closed) return {client: null, error: failClosed(unavailableCode)};
             try {
                 client = createIdentityPublicationClient({
                     allowPlainHttpHosts: resolvedPlainHosts,
@@ -1130,7 +1129,7 @@ export function createComposedVerifierTrustReader({
                     fetchImpl
                 });
             } catch {
-                return failClosed();
+                return {client: null, error: failClosed(unavailableCode)};
             }
             const previous = activeClient;
             activeClient = client;
@@ -1139,14 +1138,24 @@ export function createComposedVerifierTrustReader({
                 previous.close().catch(() => {});
             }
         }
+        return {client, error: null};
+    }
 
-        const result = await client.readLineage();
+    async function runClientRead(unavailableCode, invoke) {
+        const {client, error} = await ensureClient(unavailableCode);
+        if (!client) return error;
+        const result = await invoke(client);
         if (closed) {
             await client.close().catch(() => {});
-            return failClosed();
+            return failClosed(unavailableCode);
         }
         return result;
     }
+
+    const
+        read                       = () => runClientRead('verifier-trust-unavailable', client => client.readLineage()),
+        readSnapshot               = () => runClientRead('family-source-unavailable', client => client.readSnapshot()),
+        readPublicationObservation = options => runClientRead('publication-observation-unavailable', client => client.readPublicationObservation(options));
 
     async function close() {
         closed = true;
@@ -1156,5 +1165,5 @@ export function createComposedVerifierTrustReader({
         await closing?.close?.();
     }
 
-    return Object.freeze({close, read});
+    return Object.freeze({close, read, readPublicationObservation, readSnapshot});
 }

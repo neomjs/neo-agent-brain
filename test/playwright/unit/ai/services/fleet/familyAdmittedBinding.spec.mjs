@@ -1,0 +1,1367 @@
+import {setup} from '../../../../setup.mjs';
+
+const appName = 'FamilyAdmittedBindingTest';
+
+setup({
+    neoConfig: {
+        unitTestMode: true
+    },
+    appConfig: {
+        name             : appName,
+        isMounted        : () => true,
+        vnodeInitialising: false
+    }
+});
+
+import {expect, test}       from '@playwright/test';
+import {spawnSync}          from 'node:child_process';
+import fs                   from 'node:fs';
+import os                   from 'node:os';
+import path                 from 'node:path';
+import Neo                  from 'neo.mjs/src/Neo.mjs';
+import * as core            from 'neo.mjs/src/core/_export.mjs';
+import FleetControlBridge   from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import FleetManager         from '../../../../../../ai/services/fleet/FleetManager.mjs';
+import FleetRegistryService from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import {
+    createAdmittedBindingReader,
+    unwiredAdmittedBindingResponse,
+    validateAdmittedBindingProjection
+}                                               from '../../../../../../ai/services/fleet/familyAdmittedBinding.mjs';
+import {openFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {startFleetServer}             from '../../../../../../ai/services/fleet/fleetServer.mjs';
+import {createPlaneFleetClient}       from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
+import {compileFoundingFamilySeed}    from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {stringifyCanonicalJson}       from '../../../../../../ai/services/shared/canonicalJson.mjs';
+import {
+    familyLineageHead,
+    familyMembershipKey
+}                                               from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {
+    issuer as FIXTURE_ISSUER,
+    lineage as fixtureLineage,
+    observation as fixtureObservation,
+    target as FIXTURE_TARGET,
+    writePublicationJournal
+}                                               from './fixtures/familyPublicationFixture.mjs';
+
+const rootUrl = new URL('../../../../../../', import.meta.url).href;
+
+const SUBJECT_A = Object.freeze({
+    authProvider   : 'github',
+    providerBaseUrl: 'https://api.github.com',
+    providerUserId : '1001'
+});
+
+const SUBJECT_B = Object.freeze({
+    authProvider   : 'github',
+    providerBaseUrl: 'https://api.github.com',
+    providerUserId : '2002'
+});
+
+/** @summary Builds a valid detached MC snapshot for isolated AC-1 projection tests. */
+function makeSnapshot({
+    target = FIXTURE_TARGET,
+    revision = 1,
+    baselineSince = 1_700_000_000_000,
+    subjects = []
+} = {}) {
+    const
+        founding    = compileFoundingFamilySeed({
+            identities: [{id: '@founder', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}],
+            subjects  : [{identityKey: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '999999'}}]
+        }),
+        lin         = fixtureLineage(),
+        founderRow  = {
+            admissionRevision : 0,
+            bindings          : [],
+            membershipRevision: 0,
+            source            : {baselineSince, corrections: [], declarations: [], memberships: [], revision},
+            subject           : {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '999999'}
+        },
+        allSubjects = [founderRow, ...subjects],
+        memberships = allSubjects.reduce((sum, item) => sum + item.bindings.length, 0),
+        admitted    = allSubjects.filter(item => item.membershipRevision > 0).length;
+
+    return {
+        baselineSince,
+        counts            : {
+            admittedSubjects: admitted,
+            corrections     : 0,
+            declarations    : 0,
+            memberships,
+            subjects        : allSubjects.length
+        },
+        founding,
+        foundingProvenance: {
+            installedAt   : baselineSince - 1000,
+            issuer        : lin.issuer,
+            lineageHead   : lin.head,
+            sourceRevision: 'fixture-rev-1'
+        },
+        foundingRevision: 1,
+        revision,
+        subjects        : allSubjects,
+        target          : {...target},
+        version         : 1
+    };
+}
+
+/** @summary Builds one admitted subject record inside a fixture snapshot. */
+function makeSubjectRecord({
+    target = FIXTURE_TARGET,
+    subject = SUBJECT_A,
+    seatId = 'seat-a',
+    currentSeatId = seatId,
+    incarnation = 'inc-a-1',
+    membershipRevision = 1,
+    planeRevision = 1,
+    baselineSince = 1_700_000_000_000,
+    since = baselineSince,
+    until = null,
+    extraBindings = []
+} = {}) {
+    const
+        bindingSubject = {...subject, providerUsername: `${seatId}-login`},
+        primaryId      = familyMembershipKey({incarnation, planeId: target.planeId, subject}),
+        bindings       = [
+            {binding: {incarnation, seatId, subject: bindingSubject}, bindingId: primaryId, currentSeatId},
+            ...extraBindings.map(extra => ({
+                binding      : {
+                    incarnation: extra.incarnation,
+                    seatId     : extra.seatId,
+                    subject    : {...subject, providerUsername: `${extra.seatId}-login`}
+                },
+                bindingId    : familyMembershipKey({incarnation: extra.incarnation, planeId: target.planeId, subject}),
+                currentSeatId: extra.currentSeatId ?? extra.seatId
+            }))
+        ],
+        memberships    = [
+            {bindingId: primaryId, since, until},
+            ...extraBindings.map(extra => ({
+                bindingId: familyMembershipKey({incarnation: extra.incarnation, planeId: target.planeId, subject}),
+                since    : extra.since ?? baselineSince + 1000,
+                until    : extra.until ?? null
+            }))
+        ];
+
+    return {
+        admissionRevision: 0,
+        bindings,
+        membershipRevision,
+        source           : {
+            baselineSince,
+            corrections : [],
+            declarations: [],
+            memberships,
+            revision    : planeRevision
+        },
+        subject
+    };
+}
+
+/** @summary Builds a minimal AiConfig tree for isolated loopback startFleetServer AC-1 HTTP checks. */
+function makeFleetConfig({dataDir, agentsRoot, target = FIXTURE_TARGET}) {
+    return {
+        allowedHosts: ['127.0.0.1', 'localhost'],
+        auth        : {
+            allowedUsers            : [],
+            githubApiBaseUrl        : 'https://forge.fixture',
+            host                    : null,
+            issuerUrl               : null,
+            mode                    : 'github-pat',
+            patCacheTtlSeconds      : 60,
+            patDiskCachePath        : '',
+            patStaleGraceSeconds    : 0,
+            patValidationTimeoutMs  : 5000,
+            pinFirstProviderSubject : false,
+            providerBootstrapPat    : '',
+            providerBootstrapPatFile: '',
+            trustProxyIdentity      : false
+        },
+        fleet        : {
+            admissionTokenFile           : '',
+            agentsRoot,
+            bearer                       : '',
+            bearerHandshake              : false,
+            cockpitOrigins               : ['http://127.0.0.1:8080'],
+            contentRoot                  : '',
+            dataDir,
+            identityPublicationSignerFile: '',
+            openWorkWakes                : false,
+            planeAdmissionBearer         : '',
+            planeAdmissionBearerFile     : '',
+            planeBase                    : '',
+            planeBearer                  : '',
+            planeBearerClass             : '',
+            planeBearerFile              : '',
+            planeCredentialFd            : null,
+            planeInternalHosts           : [],
+            port                         : 0,
+            signingKey                   : '',
+            viewerMcAuthorization        : '',
+            viewerMcAuthorizationFile    : '',
+            wakeReceiverBase             : '',
+            wakeReceiverManifestPath     : '',
+            wakeReceiverStateDir         : '',
+            wakeSelfBase                 : ''
+        },
+        mcpHttpHost  : '127.0.0.1',
+        mcpListenHost: '127.0.0.1',
+        orchestrator : {
+            deploymentStateBridge: {maxSnapshotBytes: 262144, snapshotPath: '', staleAfterMs: 120000}
+        },
+        plane    : {dataRoot: target.dataRoot, id: target.planeId, standalone: false},
+        publicUrl: 'http://127.0.0.1:0/fleet'
+    };
+}
+
+test.describe('familyAdmittedBinding — authenticated Fleet binding projection (AC-1)', () => {
+    let tempRoot, savedManagedRoot, savedBridgeReader;
+
+    test.beforeEach(() => {
+        tempRoot          = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-admitted-binding-')));
+        fs.chmodSync(tempRoot, 0o700);
+        savedManagedRoot  = FleetManager.managedRoot;
+        savedBridgeReader = FleetControlBridge.admittedBindingReader;
+    });
+
+    test.afterEach(() => {
+        FleetManager.managedRoot                  = savedManagedRoot;
+        FleetControlBridge.admittedBindingReader  = savedBridgeReader;
+        fs.rmSync(tempRoot, {force: true, recursive: true});
+    });
+
+    test('authenticated /fleet HTTP projection binds exact target, provider subject, seat/incarnation, and admitted revision; rejects wrong credential, target, incarnation, retired bindings, local-only seats, and forged params', async () => {
+        const
+            fleetDir         = path.join(tempRoot, 'fleet'),
+            agentsDir        = path.join(tempRoot, 'agents'),
+            journalDir       = path.join(tempRoot, 'journal'),
+            fleetSurfacePat  = 'ghp_fleetSurfaceCredential0123456789abcdef',
+            ordinaryMcBearer = 'mc_ordinaryBearerMustNotAuthenticateFleet0123',
+            snapshot         = makeSnapshot({
+                revision: 4,
+                subjects: [
+                    makeSubjectRecord({
+                        incarnation       : 'inc-a-active',
+                        membershipRevision: 3,
+                        planeRevision     : 4,
+                        seatId            : 'seat-a',
+                        since             : 1_700_000_006_000,
+                        subject           : SUBJECT_A,
+                        until             : null,
+                        extraBindings     : [{
+                            incarnation: 'inc-a-old',
+                            seatId     : 'seat-a-legacy',
+                            since      : 1_700_000_000_000,
+                            until      : 1_700_000_005_000
+                        }]
+                    }),
+                    makeSubjectRecord({
+                        incarnation       : 'inc-b-retired',
+                        membershipRevision: 2,
+                        planeRevision     : 4,
+                        seatId            : 'seat-b',
+                        subject           : SUBJECT_B,
+                        until             : 1_700_000_010_000
+                    })
+                ]
+            });
+
+        fs.mkdirSync(fleetDir, {recursive: true, mode: 0o700});
+        fs.mkdirSync(agentsDir, {recursive: true, mode: 0o700});
+        writePublicationJournal(journalDir);
+        fs.chmodSync(journalDir, 0o700);
+
+        const journal = openFamilyPublicationJournal({
+            directory                 : journalDir,
+            issuer                    : FIXTURE_ISSUER,
+            readPublicationObservation: async () => fixtureObservation(2),
+            target                    : FIXTURE_TARGET
+        });
+
+        const server = await startFleetServer({
+            admittedBinding: {
+                journal,
+                readSnapshot: async () => ({state: 'available', snapshot}),
+                registry    : {
+                    getPendingRemovals       : () => [],
+                    getPublicationTransitions: () => []
+                }
+            },
+            aiConfig   : makeFleetConfig({agentsRoot: agentsDir, dataDir: fleetDir}),
+            authService: {
+                setupPreCors() {},
+                async setup({app}) {
+                    app.use((req, res, next) => {
+                        if (req.headers.authorization !== `Bearer ${fleetSurfacePat}`) {
+                            res.status(401).json({error: 'unauthorized'});
+                            return;
+                        }
+                        req.auth = {
+                            authProvider   : 'github',
+                            providerBaseUrl: 'https://api.github.com',
+                            providerUserId : '1001',
+                            source         : 'github-pat',
+                            userId         : 'operator-a'
+                        };
+                        next();
+                    });
+                }
+            },
+            host            : '127.0.0.1',
+            logger          : {error() {}, info() {}, warn() {}},
+            planeGuard      : () => ({dataRoot: FIXTURE_TARGET.dataRoot, planeId: FIXTURE_TARGET.planeId}),
+            port            : 0,
+            transportService: {computeAllowedHosts: () => ['127.0.0.1'], installCors() {}}
+        });
+
+        try {
+            const baseUrl = `http://127.0.0.1:${server.address().port}`;
+            const client  = createPlaneFleetClient({baseUrl, credential: fleetSurfacePat});
+
+            // 1. Exact active admitted binding
+            const admitted = await client.readAdmittedBinding({
+                incarnation    : 'inc-a-active',
+                providerSubject: SUBJECT_A,
+                seatId         : 'seat-a',
+                target         : FIXTURE_TARGET
+            });
+            expect(admitted).toEqual({
+                binding: {
+                    admissionRevision         : 0,
+                    admittedMembershipRevision: 3,
+                    bindingId                 : familyMembershipKey({incarnation: 'inc-a-active', planeId: FIXTURE_TARGET.planeId, subject: SUBJECT_A}),
+                    incarnation               : 'inc-a-active',
+                    planeRevision             : 4,
+                    providerSubject           : SUBJECT_A,
+                    seatId                    : 'seat-a'
+                },
+                code   : null,
+                pending: null,
+                seatId : 'seat-a',
+                status : 'admitted',
+                target : FIXTURE_TARGET
+            });
+
+            // 2. Wrong credential / ordinary MC bearer refused at /fleet auth
+            const wrongCredClient = createPlaneFleetClient({baseUrl, credential: ordinaryMcBearer});
+            expect(await wrongCredClient.readAdmittedBinding({seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+                binding: null, code: 'fleet-credential-refused', status: 'refused'
+            });
+
+            // 3. Wrong target (wrong planeId and wrong dataRoot) refused/unavailable
+            expect(await client.readAdmittedBinding({
+                seatId: 'seat-a',
+                target: {dataRoot: FIXTURE_TARGET.dataRoot, planeId: 'other-plane'}
+            })).toMatchObject({binding: null, code: 'target-mismatch', status: 'refused'});
+            expect(await client.readAdmittedBinding({
+                seatId: 'seat-a',
+                target: {dataRoot: '/served/other-root', planeId: FIXTURE_TARGET.planeId}
+            })).toMatchObject({binding: null, code: 'target-mismatch', status: 'refused'});
+
+            // 4. Stale / retired incarnation never upgrades present authority
+            expect(await client.readAdmittedBinding({
+                incarnation: 'inc-a-old',
+                seatId     : 'seat-a',
+                target     : FIXTURE_TARGET
+            })).toMatchObject({code: 'binding-retired', status: 'refused'});
+            expect(await client.readAdmittedBinding({
+                incarnation: 'inc-never-existed',
+                seatId     : 'seat-a',
+                target     : FIXTURE_TARGET
+            })).toMatchObject({code: 'incarnation-mismatch', status: 'refused'});
+            expect(await client.readAdmittedBinding({
+                incarnation: 'inc-b-retired',
+                seatId     : 'seat-b',
+                target     : FIXTURE_TARGET
+            })).toMatchObject({binding: null, code: 'binding-retired', status: 'refused'});
+
+            // 5. Wrong provider subject refused
+            expect(await client.readAdmittedBinding({
+                providerSubject: SUBJECT_B,
+                seatId         : 'seat-a',
+                target         : FIXTURE_TARGET
+            })).toMatchObject({code: 'subject-mismatch', status: 'refused'});
+
+            // 6. Local-only / unadmitted seat never upgrades to admitted
+            expect(await client.readAdmittedBinding({
+                seatId: 'seat-local-only',
+                target: FIXTURE_TARGET
+            })).toMatchObject({binding: null, code: 'binding-not-admitted', status: 'refused'});
+
+            // 7. Forged query fields refused unsent
+            expect(await client.readAdmittedBinding({
+                admitted: true,
+                seatId  : 'seat-a',
+                target  : FIXTURE_TARGET
+            })).toMatchObject({binding: null, code: 'invalid-binding-query', status: 'refused'});
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+
+        // Teardown detaches bridge reader cleanly
+        expect(FleetControlBridge.admittedBindingReader).toBeNull();
+        expect(unwiredAdmittedBindingResponse({seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            binding: null, code: 'admitted-binding-unwired', status: 'unavailable'
+        });
+    });
+
+    test('reports pending retirement, pending replacement/rekey, pending bind, and unavailable MC/journal states without upgrading retired incarnations', async () => {
+        const
+            journalDir = path.join(tempRoot, 'journal-pending'),
+            subjectAOp = {...SUBJECT_A, providerUsername: 'seat-a-login'},
+            subjectBOp = {...SUBJECT_B, providerUsername: 'seat-b-login'},
+            baseOpId   = 'op-baseline-1',
+            baselineOp = {
+                bindings             : [{incarnation: 'inc-a-1', seatId: 'seat-a', subject: subjectAOp}],
+                effectiveAt          : 1_700_000_000_000,
+                expectedPlaneRevision: 0,
+                kind                 : 'baseline',
+                operationId          : baseOpId
+            },
+            snapshot   = makeSnapshot({
+                revision: 2,
+                subjects: [
+                    makeSubjectRecord({
+                        incarnation       : 'inc-a-1',
+                        membershipRevision: 1,
+                        planeRevision     : 2,
+                        seatId            : 'seat-a',
+                        subject           : SUBJECT_A,
+                        until             : null
+                    }),
+                    makeSubjectRecord({
+                        incarnation       : 'inc-b-retired',
+                        membershipRevision: 2,
+                        planeRevision     : 2,
+                        seatId            : 'seat-b',
+                        subject           : SUBJECT_B,
+                        until             : 1_700_000_005_000
+                    })
+                ]
+            });
+
+        writePublicationJournal(journalDir);
+        fs.chmodSync(journalDir, 0o700);
+        const obsMap  = new Map();
+        const journal = openFamilyPublicationJournal({
+            directory                 : journalDir,
+            issuer                    : FIXTURE_ISSUER,
+            readPublicationObservation: async ({operationId}) => obsMap.get(operationId) ?? fixtureObservation(0),
+            target                    : FIXTURE_TARGET
+        });
+
+        // Admit baseline into journal so subject queues can prepare
+        const preparedBase = await journal.prepareBaseline({
+            capture        : accept => accept(baselineOp.bindings),
+            expectedLineage: fixtureLineage()
+        });
+        journal.recordDispatch(preparedBase.operation.operationId);
+        obsMap.set(preparedBase.operation.operationId, fixtureObservation(1, {
+            digest     : preparedBase.digest,
+            operationId: preparedBase.operation.operationId,
+            result     : {
+                admissionId       : null,
+                admissionRevision : null,
+                admittedAt        : 1_700_000_000_500,
+                bindingIds        : [familyMembershipKey({incarnation: 'inc-a-1', planeId: FIXTURE_TARGET.planeId, subject: SUBJECT_A})],
+                kind              : 'baseline',
+                membershipRevision: null,
+                operationId       : preparedBase.operation.operationId,
+                revision          : 1
+            },
+            state: 'found'
+        }));
+        expect((await journal.reconcile(preparedBase.operation.operationId, fixtureLineage())).state).toBe('accepted');
+
+        // 1. Pending rekey on active seat-a -> seat-a-v2
+        journal.prepare({
+            operation: {
+                binding                   : {incarnation: 'inc-a-1', seatId: 'seat-a', subject: subjectAOp},
+                effectiveAt               : 1_700_000_010_000,
+                expectedAdmissionRevision : 0,
+                expectedMembershipRevision: 1,
+                kind                      : 'rekey',
+                newSeatId                 : 'seat-a-v2',
+                operationId               : 'op-rekey-a-1'
+            }
+        });
+
+        // 2. Pending bind on recreated seat-b (new incarnation inc-b-new) while inc-b-retired is retired in MC
+        journal.prepare({
+            operation: {
+                binding                   : {incarnation: 'inc-b-new', seatId: 'seat-b', subject: subjectBOp},
+                effectiveAt               : 1_700_000_015_000,
+                expectedAdmissionRevision : 0,
+                expectedMembershipRevision: 2,
+                kind                      : 'bind',
+                operationId               : 'op-bind-b-2'
+            }
+        });
+
+        let   pendingRemovals = [];
+        let   mcAnswer        = {snapshot, state: 'available'};
+        const reader          = createAdmittedBindingReader({
+            journal,
+            readSnapshot: async () => mcAnswer,
+            registry    : {
+                getPendingRemovals       : () => pendingRemovals,
+                getPublicationTransitions: () => []
+            },
+            target: FIXTURE_TARGET
+        });
+
+        // Both old and new keys report pending-replacement during rekey
+        expect(await reader.readAdmittedBinding({seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', kind: 'replacement', operationId: 'op-rekey-a-1', operationKind: 'rekey', seatId: 'seat-a-v2'},
+            status : 'pending'
+        });
+        expect(await reader.readAdmittedBinding({seatId: 'seat-a-v2', target: FIXTURE_TARGET})).toMatchObject({
+            binding: null,
+            code   : 'pending-replacement',
+            pending: {incarnation: 'inc-a-1', kind: 'replacement', operationId: 'op-rekey-a-1', operationKind: 'rekey', seatId: 'seat-a-v2'},
+            status : 'pending'
+        });
+
+        // Pending removal takes precedence over active binding as pending-retirement
+        pendingRemovals = [{incarnation: 'inc-a-1', removalId: 'rem-a-1', retireOperationId: 'op-ret-a-1', seatId: 'seat-a', subject: SUBJECT_A}];
+        expect(await reader.readAdmittedBinding({seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code   : 'pending-retirement',
+            pending: {incarnation: 'inc-a-1', kind: 'retirement', phase: 'removal-in-progress', removalId: 'rem-a-1'},
+            status : 'pending'
+        });
+        pendingRemovals = [];
+
+        // Retired inc-b-retired stays REFUSED even while inc-b-new has a pending bind on the same seat key
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-b-retired', seatId: 'seat-b', target: FIXTURE_TARGET})).toMatchObject({
+            binding: null, code: 'binding-retired', pending: null, status: 'refused'
+        });
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-b-new', seatId: 'seat-b', target: FIXTURE_TARGET})).toMatchObject({
+            binding: null, code: 'pending-bind', pending: {incarnation: 'inc-b-new', kind: 'replacement', operationKind: 'bind'}, status: 'pending'
+        });
+
+        // Unavailable MC states propagate honestly even when journal holds an accepted historical baseline receipt
+        for (const code of ['membership-unknown', 'publication-restore-fenced', 'family-source-unavailable']) {
+            mcAnswer = {code, state: 'unavailable'};
+            expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+                binding: null, code, pending: null, status: 'unavailable'
+            });
+        }
+
+        // Accepted historical baseline receipt for inc-a-1 never upgrades present authority when MC reports inc-a-1 retired
+        mcAnswer = {
+            snapshot: makeSnapshot({
+                revision: 3,
+                subjects: [
+                    makeSubjectRecord({
+                        incarnation       : 'inc-a-1',
+                        membershipRevision: 2,
+                        planeRevision     : 3,
+                        seatId            : 'seat-a',
+                        subject           : SUBJECT_A,
+                        until             : 1_700_000_004_000
+                    }),
+                    makeSubjectRecord({
+                        incarnation       : 'inc-b-retired',
+                        membershipRevision: 2,
+                        planeRevision     : 3,
+                        seatId            : 'seat-b',
+                        subject           : SUBJECT_B,
+                        until             : 1_700_000_005_000
+                    })
+                ]
+            }),
+            state: 'available'
+        };
+        expect(await reader.readAdmittedBinding({incarnation: 'inc-a-1', seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            binding: null, code: 'binding-retired', pending: null, status: 'refused'
+        });
+
+        // Corrupt journal fails closed
+        mcAnswer = {snapshot, state: 'available'};
+        fs.writeFileSync(path.join(journalDir, 'publication-intents.json'), '{not-json');
+        expect(await reader.readAdmittedBinding({seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            binding: null, code: 'journal-unavailable', status: 'unavailable'
+        });
+
+        // Client validator rejects malformed admitted payloads (e.g., extra keys or missing binding)
+        expect(validateAdmittedBindingProjection({
+            binding: null, code: null, pending: null, seatId: 'seat-a', status: 'admitted', target: FIXTURE_TARGET
+        }, {seatId: 'seat-a', target: FIXTURE_TARGET})).toMatchObject({
+            code: 'malformed-binding-projection', status: 'refused'
+        });
+    });
+});
+
+/**
+ * @summary Builds the self-contained child-process script that exercises the complete real
+ * Memory Core and Fleet family-publication source stack together: two-phase verifier-first
+ * class-9 provisioning, real SQLite Memory Core (`consumeIdentityPublicationBoot`,
+ * `installIdentityFoundingSource`, `admitIdentityPublication`, `readIdentityPublicationSnapshot`,
+ * `readIdentityPublicationLineage`) behind real MC HTTP `AuthService` + MCP Streamable HTTP tools,
+ * real composed `startFleetServer` (`familyPublication` coordinator + `FleetRegistryService` +
+ * `openFamilyPublicationJournal` + `createFamilyPublicationIssuer` + `wireManualFamilyActHandler` +
+ * `wireAdmittedBindingReader`), real `createPlaneFleetClient.readAdmittedBinding`, real
+ * `createAdmittedFamilyResolver`, full 128-seat supported census, manual confirm/correct wire,
+ * rekey/retire/bind lifecycle, missing-journal and whole-capture overflow/invalid-entry refusals,
+ * and secret-free output/log/journal verification.
+ */
+function jointWitnessScript(root) {
+    return `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import http from 'node:http';
+        import path from 'node:path';
+        import {registerHooks} from 'node:module';
+        import {parse} from 'acorn';
+        import Database from 'better-sqlite3';
+
+        const rootUrl = ${JSON.stringify(rootUrl)};
+        const workRoot = ${JSON.stringify(root)};
+        const url = rel => new URL(rel, rootUrl).href;
+
+        await import('neo.mjs/src/Neo.mjs');
+        await import('neo.mjs/src/core/_export.mjs');
+
+        const RequestContextService = (await import(url('ai/mcp/server/shared/services/RequestContextService.mjs'))).default;
+        const {stringifyCanonicalJson: canonical} = await import(url('ai/services/shared/canonicalJson.mjs'));
+        const {IDENTITY_PUBLICATION_LIMITS} = await import(url('ai/services/shared/identityPublicationOperation.mjs'));
+        const {familyMembershipKey} = await import(url('ai/services/shared/identityPublicationKeys.mjs'));
+        const {compileFoundingFamilySeed} = await import(url('ai/graph/identityFoundingSeed.mjs'));
+        const {consumeIdentityPublicationBoot, readIdentityPublicationLineage} = await import(url('ai/services/memory-core/helpers/identityPublicationLineage.mjs'));
+        const {admitIdentityPublication, readIdentityPublicationSnapshot} = await import(url('ai/services/memory-core/helpers/identityPublicationAdmission.mjs'));
+        const {installIdentityFoundingSource} = await import(url('ai/services/memory-core/helpers/identityFoundingStorage.mjs'));
+        const {createAdmittedFamilyResolver} = await import(url('ai/services/graph/admittedFamilyResolution.mjs'));
+        const {initializeFamilyPublicationJournal} = await import(url('ai/services/fleet/familyPublicationJournal.mjs'));
+        const {provisionFamilyPublicationTrust} = await import(url('ai/services/fleet/familyPublicationProvisioning.mjs'));
+        const {createSetupRecord, setupRecordPath} = await import(url('ai/services/fleet/setupRunRecord.mjs'));
+        const {createHost, persistSetupRecord} = await import(url('ai/services/fleet/hostEffects.mjs'));
+        const {createFleetWireRequest} = await import(url('src/fleet/contract/wire.mjs'));
+
+        const PLANE_BEARER = 'ghp_planeBearerSecretToken0123456789abcdef';
+        const OPERATOR_A_PAT = 'ghp_operatorAPatSecretToken0123456789abcdef';
+        const OPERATOR_B_PAT = 'ghp_operatorBPatSecretToken0123456789abcdef';
+        const SEAT_PAT_PREFIX = 'ghp_seatPatSecretValue_';
+        const CAPTURED_LOGS = [];
+        const quietLogger = {
+            info : msg => CAPTURED_LOGS.push(String(msg)),
+            warn : msg => CAPTURED_LOGS.push(String(msg)),
+            error: msg => CAPTURED_LOGS.push(String(msg))
+        };
+
+        const target = {planeId: 'joint-witness-plane', dataRoot: path.join(workRoot, 'plane-data')};
+        fs.mkdirSync(target.dataRoot, {recursive: true, mode: 0o700});
+
+        let db = new Database(':memory:');
+        const initSchema = database => {
+            database.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL); CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT NOT NULL);');
+        };
+        initSchema(db);
+
+        const seed = compileFoundingFamilySeed({
+            identities: [{id: '@founder', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'claude'}}],
+            subjects  : [{identityKey: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900001'}}]
+        });
+        const foundingText = canonical({sourceRevision: 'joint-witness-rev-1', seed});
+
+        const mcConfig = {
+            identityPublicationBoot    : null,
+            identityPublicationFounding: null,
+            plane                      : {id: target.planeId, dataRoot: target.dataRoot},
+            transport                  : 'streamable-http',
+            mcpHttpHost                : '127.0.0.1',
+            mcpListenHost              : '127.0.0.1',
+            mcpHttpPort                : 0,
+            fleet                      : {cockpitOrigins: ['http://127.0.0.1:8080']},
+            orchestrator               : {wakeDispatch: {}},
+            auth                       : {
+                mode                   : 'github-pat',
+                githubApiBaseUrl       : 'https://api.github.com',
+                patCacheTtlSeconds     : 60,
+                patStaleGraceSeconds   : 0,
+                patDiskCachePath       : '',
+                patValidationTimeoutMs : 5000,
+                allowedUsers           : [],
+                pinFirstProviderSubject: false,
+                host                   : null,
+                issuerUrl              : null,
+                trustProxyIdentity     : false
+            }
+        };
+
+        const noop = new Proxy({}, {get: (_t, prop) => prop === 'then' ? undefined : () => undefined});
+        const health = new Proxy({
+            recordStartupDependency: () => undefined,
+            ensureHealthy          : () => {throw new Error('fixture embedder unavailable');}
+        }, {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        const graph = new Proxy({
+            async ready() {},
+            consumeIdentityPublicationBoot: (text, resolvedTarget) => consumeIdentityPublicationBoot(db, text, resolvedTarget),
+            installIdentityFoundingSource : options => installIdentityFoundingSource(db, options),
+            admitIdentityPublication      : (token, options) => admitIdentityPublication(db, token, options),
+            readIdentityPublicationSnapshot: options => readIdentityPublicationSnapshot(db, options),
+            readIdentityPublicationLineage : (text, resolvedTarget) => readIdentityPublicationLineage(db, text, resolvedTarget)
+        }, {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        const memory = new Proxy({addMemory: async () => ({ok: true})}, {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        const permissions = new Proxy({listPermissions: async () => ({identity: '@' + RequestContextService.getUserId()})},
+            {get: (obj, prop) => obj[prop] ?? noop[prop]});
+        Object.assign(globalThis, {
+            compositionConfig: mcConfig, compositionGraph: graph, compositionHealth: health,
+            compositionMemory: memory, compositionPermissions: permissions, compositionNoop: noop
+        });
+
+        const serverUrl  = url('ai/mcp/server/memory-core/Server.mjs');
+        const toolsUrl   = url('ai/mcp/server/memory-core/toolService.mjs');
+        const serviceUrl = url('ai/services/memory-core/IdentityPublicationService.mjs');
+        const keep = new Set([
+            '../BaseServer.mjs', './toolService.mjs', '../../ToolService.mjs',
+            '../shared/services/AuthService.mjs', '../shared/services/AuthMiddleware.mjs',
+            '../shared/services/RequestContextService.mjs', '../../../services/memory-core/IdentityPublicationService.mjs'
+        ]);
+        const stubs = new Map();
+        for (const parent of [serverUrl, toolsUrl]) {
+            const ast = parse(fs.readFileSync(new URL(parent), 'utf8'), {ecmaVersion: 'latest', sourceType: 'module'});
+            for (const decl of ast.body.filter(node => node.type === 'ImportDeclaration')) {
+                const spec = decl.source.value;
+                if (!spec.startsWith('.') || keep.has(spec)) continue;
+                const expr = name => {
+                    if (spec.endsWith('config.mjs') || name === 'Memory_Config') return 'globalThis.compositionConfig';
+                    if (spec.endsWith('/GraphService.mjs') || name === 'Memory_GraphService') return 'globalThis.compositionGraph';
+                    if ((spec.endsWith('/HealthService.mjs') && name === 'default') || name === 'Memory_HealthService') return 'globalThis.compositionHealth';
+                    if (spec.endsWith('/MemoryService.mjs')) return 'globalThis.compositionMemory';
+                    if (spec.endsWith('/PermissionService.mjs')) return 'globalThis.compositionPermissions';
+                    if (name === 'hostedCommunityToolNames') return 'new Set()';
+                    if (name === 'getHostedCommunityBoundaryRejection') return '() => null';
+                    if (name === 'areHostedCommunityToolsVisible') return '() => true';
+                    return name === 'default' || spec.endsWith('/services.mjs') ? 'globalThis.compositionNoop' : '() => undefined';
+                };
+                stubs.set(parent + '|' + spec, decl.specifiers.map(item => item.type === 'ImportDefaultSpecifier'
+                    ? 'export default ' + expr('default') + ';'
+                    : 'export const ' + item.imported.name + ' = ' + expr(item.imported.name) + ';').join(';'));
+            }
+        }
+        stubs.set(serviceUrl + '|../../mcp/server/memory-core/config.mjs', 'export default globalThis.compositionConfig;');
+        stubs.set(serviceUrl + '|./GraphService.mjs', 'export default globalThis.compositionGraph;');
+        const hooks = registerHooks({resolve(spec, ctx, next) {
+            const code = stubs.get(ctx.parentURL + '|' + spec);
+            return code === undefined ? next(spec, ctx) : {url: 'data:text/javascript,' + encodeURIComponent(code), shortCircuit: true};
+        }});
+
+        // Fixture forge identity map: operator A, operator B, plane viewer, and 129 unique seat subjects
+        const forgeUsersByToken = new Map([
+            [PLANE_BEARER,   {id: 1000, login: 'plane-viewer'}],
+            [OPERATOR_A_PAT, {id: 1001, login: 'operator-a'}],
+            [OPERATOR_B_PAT, {id: 1002, login: 'operator-b'}]
+        ]);
+        for (let i = 1; i <= 130; i++) {
+            forgeUsersByToken.set(SEAT_PAT_PREFIX + i, {id: 50000 + i, login: 'seat-login-' + i});
+        }
+
+        const actualFetch = globalThis.fetch;
+        const forgeFetch = async (input, options = {}) => {
+            const addr = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+            if (addr.href === 'https://api.github.com/user') {
+                const auth  = options.headers?.Authorization ?? options.headers?.authorization ?? '';
+                const token = String(auth).replace(/^Bearer\\s+/i, '');
+                const user  = forgeUsersByToken.get(token);
+                return user
+                    ? new Response(JSON.stringify(user), {status: 200, headers: {'content-type': 'application/json'}})
+                    : new Response(JSON.stringify({message: 'Bad credentials'}), {status: 401});
+            }
+            assert.equal(addr.hostname, '127.0.0.1');
+            return actualFetch(input, options);
+        };
+        globalThis.fetch = forgeFetch;
+
+        const Server = (await import(serverUrl)).default;
+        const TransportService = (await import(url('ai/mcp/server/shared/services/TransportService.mjs'))).default;
+        const FleetControlBridge = (await import(url('ai/services/fleet/FleetControlBridge.mjs'))).default;
+        const FleetManager = (await import(url('ai/services/fleet/FleetManager.mjs'))).default;
+        const FleetRegistryService = (await import(url('ai/services/fleet/FleetRegistryService.mjs'))).default;
+        const ForgeConnectionRegistryService = (await import(url('ai/services/fleet/ForgeConnectionRegistryService.mjs'))).default;
+        const SeatOperatorRegistryService = (await import(url('ai/services/fleet/SeatOperatorRegistryService.mjs'))).default;
+        const {startFleetServer} = await import(url('ai/services/fleet/fleetServer.mjs'));
+        const {createPlaneFleetClient} = await import(url('ai/services/fleet/planeFleetClient.mjs'));
+        const {createIdentityPublicationClient} = await import(url('ai/services/shared/identityPublicationClient.mjs'));
+
+        class ComposedWitnessServer extends Server {
+            static config = {className: 'Test.Unit.MemoryCore.JointFamilyWitnessMcServer'};
+            async boot() {}
+            startHeapObservation() {}
+            startResolvedConfigReport() {}
+        }
+        Neo.setupClass(ComposedWitnessServer);
+
+        let mcServerInstance = null, currentMcPort = 0;
+        const bootMc = async (bootJson, founding = bootJson ? foundingText : null) => {
+            for (const mcp of TransportService.mcpServers.values()) await mcp.close();
+            await mcServerInstance?.mcpServer?.close();
+            if (TransportService.httpServer?.listening) {
+                await new Promise(resolve => TransportService.httpServer.close(resolve));
+            }
+            TransportService.httpServer = null;
+            TransportService.transports.clear();
+            TransportService.mcpServers.clear();
+            mcServerInstance?.destroy();
+            mcServerInstance = Neo.create(ComposedWitnessServer);
+            await mcServerInstance.ready();
+            Object.assign(mcServerInstance, {
+                aiConfig                  : mcConfig,
+                buildRequestContext       : async auth => ({userId: auth.userId, username: auth.username}),
+                getPlaneMembers           : () => [{default: target.dataRoot + '/graph.sqlite', path: 'storagePaths.graph', resolved: target.dataRoot + '/graph.sqlite'}],
+                loadCustomConfig          : async () => {
+                    mcConfig.identityPublicationBoot     = bootJson;
+                    mcConfig.identityPublicationFounding = founding;
+                },
+                logger                    : quietLogger,
+                logSiblingConcurrency() {},
+                runHealthcheckAndLogStatus: async () => {}
+            });
+            await Server.prototype.boot.call(mcServerInstance);
+            await mcServerInstance.identityPublicationStartup;
+            currentMcPort = TransportService.httpServer.address().port;
+        };
+
+        // Ingress proxy mapping /mc/* -> real MC HTTP server on currentMcPort
+        const ingress = http.createServer((req, res) => {
+            const targetPath = req.url.replace(/^\\/mc/, '') || '/';
+            const proxy = http.request({
+                hostname: '127.0.0.1',
+                port    : currentMcPort,
+                path    : targetPath,
+                method  : req.method,
+                headers : {...req.headers, host: '127.0.0.1:' + currentMcPort}
+            }, up => {
+                res.writeHead(up.statusCode, up.headers);
+                up.pipe(res);
+            });
+            proxy.on('error', err => { res.statusCode = 502; res.end(err.message); });
+            req.pipe(proxy);
+        });
+        await new Promise(resolve => ingress.listen(0, '127.0.0.1', resolve));
+        const ingressBase = 'http://127.0.0.1:' + ingress.address().port;
+
+        let fleetServer = null, overflowFleetServer = null, mcReadClient = null;
+        try {
+            // === PHASE A: Real two-phase #2034 provisioning against real SQLite MC ===
+            const setupRoot  = path.join(workRoot, 'setup');
+            const secretsDir = path.join(workRoot, 'secrets');
+            const fleetDir   = path.join(workRoot, 'fleet-data');
+            const agentsDir  = path.join(workRoot, 'agents-root');
+            fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
+            fs.mkdirSync(secretsDir, {recursive: true, mode: 0o700});
+            fs.mkdirSync(fleetDir, {recursive: true, mode: 0o700});
+            fs.mkdirSync(agentsDir, {recursive: true, mode: 0o700});
+
+            const host       = createHost({now: () => Date.now()});
+            const runId      = '11111111-1111-4111-8111-111111111111';
+            const recordPath = setupRecordPath(setupRoot, runId);
+            const record     = createSetupRecord({now: () => Date.now(), recipeVersion: 2, runId, target});
+            await persistSetupRecord(recordPath, record, host);
+
+            await bootMc(null);
+            let stagedSignerHostFile = null;
+            let reserveBootJson      = null;
+            let activeBootJson       = null;
+            const provResult = await provisionFamilyPublicationTrust({
+                applyVerifierBoot: async ({bootJson, phase, record: phaseRecord, signerHostFile}) => {
+                    activeBootJson = bootJson;
+                    if (phase === 'reserve') reserveBootJson = bootJson;
+                    if (phase === 'bind') stagedSignerHostFile = signerHostFile;
+                    await bootMc(bootJson);
+                    return {record: phaseRecord};
+                },
+                host,
+                needsBootSync: async bootJson => activeBootJson !== bootJson,
+                readLineage  : async () => readIdentityPublicationLineage(db, activeBootJson, target),
+                record,
+                recordPath,
+                secretsDir,
+                setupRoot,
+                target
+            });
+
+            assert.equal(provResult.state, 'bound', 'two-phase #2034 provisioning must bind cleanly');
+            assert.ok(stagedSignerHostFile && fs.existsSync(stagedSignerHostFile));
+            const parsedSigner = JSON.parse(fs.readFileSync(stagedSignerHostFile, 'utf8'));
+            assert.ok(typeof parsedSigner.privateKey === 'string' && parsedSigner.privateKey.length > 20);
+            const journalInit = initializeFamilyPublicationJournal({
+                directory: path.join(fleetDir, 'family-publication'),
+                issuer   : parsedSigner.issuer,
+                target
+            });
+            assert.equal(journalInit.state, 'initialized');
+            assert.ok(fs.existsSync(path.join(fleetDir, 'family-publication', 'publication-intents.json')));
+
+            // === PHASE B: Real composed Fleet Server with 128-seat full supported census ===
+            FleetManager.managedRoot = agentsDir;
+
+            const resetFleetDataDir = dir => {
+                ForgeConnectionRegistryService.dataDir = dir;
+                const init = ForgeConnectionRegistryService.initialize({actor: 'joint-witness', apply: true});
+                assert.equal(init.ok, true, 'forge connection registry init failed: ' + JSON.stringify(init));
+                const reg = ForgeConnectionRegistryService.register({
+                    actor       : 'joint-witness',
+                    apply       : true,
+                    authProvider: 'github',
+                    endpoint    : 'https://api.github.com'
+                });
+                assert.equal(reg.ok, true, 'forge connection register failed: ' + JSON.stringify(reg));
+                SeatOperatorRegistryService.dataDir = dir;
+                FleetRegistryService.dataDir        = dir;
+                FleetRegistryService.agents.clear();
+                FleetRegistryService.pendingRemovals        = [];
+                FleetRegistryService.publicationTransitions = [];
+                FleetRegistryService.loadedDir              = null;
+                return 'owner:' + reg.connectionId + ':1001';
+            };
+            const operatorAPrincipal = resetFleetDataDir(fleetDir);
+
+            const makeFleetTree = (dataDir, signerPath) => ({
+                allowedHosts : ['127.0.0.1', 'localhost'],
+                auth         : {
+                    allowedUsers            : [],
+                    githubApiBaseUrl        : 'https://api.github.com',
+                    host                    : null,
+                    issuerUrl               : null,
+                    mode                    : 'github-pat',
+                    patCacheTtlSeconds      : 60,
+                    patDiskCachePath        : '',
+                    patStaleGraceSeconds    : 0,
+                    patValidationTimeoutMs  : 5000,
+                    pinFirstProviderSubject : false,
+                    providerBootstrapPat    : '',
+                    providerBootstrapPatFile: '',
+                    trustProxyIdentity      : false
+                },
+                fleet        : {
+                    admissionTokenFile           : '',
+                    agentsRoot                   : agentsDir,
+                    bearer                       : '',
+                    bearerHandshake              : false,
+                    cockpitOrigins               : ['http://127.0.0.1:8080'],
+                    contentRoot                  : '',
+                    dataDir,
+                    identityPublicationSignerFile: signerPath,
+                    openWorkWakes                : false,
+                    planeAdmissionBearer         : '',
+                    planeAdmissionBearerFile     : '',
+                    planeBase                    : ingressBase,
+                    planeBearer                  : PLANE_BEARER,
+                    planeBearerClass             : '',
+                    planeBearerFile              : '',
+                    planeCredentialFd            : null,
+                    planeInternalHosts           : ['127.0.0.1'],
+                    port                         : 0,
+                    signingKey                   : '',
+                    viewerMcAuthorization        : '',
+                    viewerMcAuthorizationFile    : '',
+                    wakeReceiverBase             : '',
+                    wakeReceiverManifestPath     : '',
+                    wakeReceiverStateDir         : '',
+                    wakeSelfBase                 : ''
+                },
+                mcpHttpHost  : '127.0.0.1',
+                mcpListenHost: '127.0.0.1',
+                orchestrator : {deploymentStateBridge: {maxSnapshotBytes: 262144, snapshotPath: '', staleAfterMs: 120000}},
+                plane        : {dataRoot: target.dataRoot, id: target.planeId, standalone: false},
+                publicUrl    : 'http://127.0.0.1:0/fleet'
+            });
+
+            const censusCap = IDENTITY_PUBLICATION_LIMITS.baselineBindings;
+            assert.equal(censusCap, 128);
+
+            for (let i = 1; i <= censusCap; i++) {
+                FleetRegistryService.defineAgent({
+                    credential    : SEAT_PAT_PREFIX + i,
+                    forge         : 'github',
+                    githubUsername: 'seat-login-' + i,
+                    harnessType   : 'codex',
+                    id            : 'seat-' + i
+                }, {ownerPrincipal: operatorAPrincipal});
+            }
+
+            fleetServer = await startFleetServer({
+                aiConfig          : makeFleetTree(fleetDir, stagedSignerHostFile),
+                familyPublication : {fetchFn: forgeFetch},
+                fetchImpl         : forgeFetch,
+                host              : '127.0.0.1',
+                logger            : quietLogger,
+                planeGuard        : () => ({dataRoot: target.dataRoot, planeId: target.planeId}),
+                port              : 0,
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@plane-viewer'})
+            });
+
+            assert.ok(fleetServer.familyPublication, 'composed Fleet server must auto-wire server.familyPublication');
+            const fleetBase   = 'http://127.0.0.1:' + fleetServer.address().port;
+            const hostClientA = createPlaneFleetClient({baseUrl: fleetBase, credential: OPERATOR_A_PAT, fetchImpl: forgeFetch});
+
+            // Before baseline admission: readAdmittedBinding MUST return unavailable / membership-unknown
+            const preBaselineRead = await hostClientA.readAdmittedBinding({seatId: 'seat-1', target});
+            assert.equal(preBaselineRead.status, 'unavailable');
+            assert.equal(preBaselineRead.code, 'membership-unknown');
+
+            // Admit the complete 128-seat baseline through real signed HTTP -> real MC SQLite
+            const baselineOutcome = await fleetServer.familyPublication.ensureBaseline();
+            assert.equal(baselineOutcome.state, 'accepted', 'complete 128-seat baseline must admit cleanly');
+            assert.equal(baselineOutcome.receipt.revision, 1);
+            assert.equal(baselineOutcome.receipt.bindingIds.length, 128);
+
+            const seat1Def   = FleetRegistryService.getAgent('seat-1');
+            const seat127Def = FleetRegistryService.getAgent('seat-127');
+            const seat128Def = FleetRegistryService.getAgent('seat-128');
+
+            // Verify authenticated host projection over real HTTP for seat-1
+            const seat1Admitted = await hostClientA.readAdmittedBinding({
+                incarnation    : seat1Def.bindingIncarnation,
+                providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '50001'},
+                seatId         : 'seat-1',
+                target
+            });
+            assert.equal(seat1Admitted.status, 'admitted');
+            assert.equal(seat1Admitted.binding.incarnation, seat1Def.bindingIncarnation);
+            assert.equal(seat1Admitted.binding.admittedMembershipRevision, 1);
+            assert.equal(seat1Admitted.binding.planeRevision, 1);
+
+            // === PHASE C: Real typed manual confirm + correct over real HTTP /fleet ===
+            const postWire = async (token, method, params) => {
+                const res = await forgeFetch(fleetBase + '/fleet', {
+                    body   : JSON.stringify(createFleetWireRequest(method, params)),
+                    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+                    method : 'POST'
+                });
+                return res.json();
+            };
+
+            const confirmParams = {
+                family          : 'gpt',
+                model           : null,
+                newFamily       : true,
+                retryToken      : 'retry-confirm-seat-1',
+                seatId          : 'seat-1',
+                target,
+                unattestedReason: 'operator-verified-without-bound-model'
+            };
+
+            // Non-owner Operator B is refused cleanly
+            const nonOwnerConfirm = await postWire(OPERATOR_B_PAT, 'confirmSeatFamily', confirmParams);
+            assert.equal(nonOwnerConfirm.ok, true);
+            assert.equal(nonOwnerConfirm.result.status, 'refused');
+            assert.equal(nonOwnerConfirm.result.code, 'other-operator');
+
+            // Owner Operator A confirms seat-1 -> admitted in MC SQLite
+            const confirmRes = await postWire(OPERATOR_A_PAT, 'confirmSeatFamily', confirmParams);
+            assert.equal(confirmRes.ok, true);
+            assert.equal(confirmRes.result.status, 'accepted', JSON.stringify(confirmRes));
+            assert.equal(confirmRes.result.receipt.kind, 'confirm');
+            const firstAdmissionId = confirmRes.result.receipt.admissionId;
+            assert.ok(firstAdmissionId);
+
+            // Same-token retry recovers exact accepted receipt idempotently
+            const confirmRetry = await postWire(OPERATOR_A_PAT, 'confirmSeatFamily', confirmParams);
+            assert.equal(confirmRetry.result.status, 'accepted');
+            assert.equal(confirmRetry.result.operationId, confirmRes.result.operationId);
+
+            // Owner Operator A corrects seat-1 from gpt -> claude
+            const correctRes = await postWire(OPERATOR_A_PAT, 'correctSeatFamily', {
+                family           : 'claude',
+                model            : null,
+                newFamily        : false,
+                reason           : 'verified-family-correction',
+                retryToken       : 'retry-correct-seat-1',
+                seatId           : 'seat-1',
+                target,
+                targetAdmissionId: firstAdmissionId,
+                unattestedReason : 'operator-corrected-without-bound-model'
+            });
+            assert.equal(correctRes.ok, true);
+            assert.equal(correctRes.result.status, 'accepted');
+            assert.equal(correctRes.result.receipt.kind, 'correct');
+
+            // Verify real #1296 qualified MC client + admitted family resolver reads claude for seat-1's subject
+            mcReadClient = createIdentityPublicationClient({
+                allowPlainHttpHosts: ['127.0.0.1'],
+                baseUrl            : ingressBase + '/mc/mcp',
+                credential         : PLANE_BEARER,
+                expectedIdentity   : '@plane-viewer',
+                expectedTarget     : target,
+                fetchImpl          : forgeFetch
+            });
+            const qualifiedSnap = await mcReadClient.readSnapshot();
+            assert.equal(qualifiedSnap.state, 'available');
+            assert.equal(qualifiedSnap.snapshot.counts.memberships, 128);
+            assert.equal(qualifiedSnap.snapshot.counts.declarations, 1);
+            assert.equal(qualifiedSnap.snapshot.counts.corrections, 1);
+
+            const observedAt = correctRes.result.receipt.admittedAt + 1000;
+            const resolver   = createAdmittedFamilyResolver({
+                observedAt,
+                providerBaseUrl: 'https://api.github.com',
+                source         : qualifiedSnap
+            });
+            const resolved = resolver.classifyActor({__typename: 'User', databaseId: 50001, login: 'seat-login-1'}, observedAt);
+            assert.equal(resolved.state, 'classified', JSON.stringify(resolved));
+            assert.equal(resolved.family, 'claude');
+
+            // === PHASE D: Real lifecycle (rekey, retire, bind) + pending/admitted/retired projections ===
+            // 1. Rekey seat-128 -> seat-128-renamed
+            FleetRegistryService.renameAgent('seat-128', {
+                from    : seat128Def.seatHome,
+                seatHome: path.resolve(agentsDir, 'seat-128-renamed'),
+                to      : 'seat-128-renamed'
+            });
+            const pendingOldRekey = await hostClientA.readAdmittedBinding({seatId: 'seat-128', target});
+            assert.equal(pendingOldRekey.status, 'pending');
+            assert.equal(pendingOldRekey.code, 'pending-replacement');
+            const pendingNewRekey = await hostClientA.readAdmittedBinding({seatId: 'seat-128-renamed', target});
+            assert.equal(pendingNewRekey.status, 'pending');
+            assert.equal(pendingNewRekey.code, 'pending-replacement');
+
+            const syncRekey = await fleetServer.familyPublication.syncLifecycle();
+            assert.equal(syncRekey.state, 'synced');
+            assert.equal(syncRekey.outcomes.length, 1);
+            assert.equal(syncRekey.outcomes[0].state, 'accepted');
+
+            const admittedRenamed = await hostClientA.readAdmittedBinding({
+                incarnation: seat128Def.bindingIncarnation,
+                seatId     : 'seat-128-renamed',
+                target
+            });
+            assert.equal(admittedRenamed.status, 'admitted');
+            assert.equal(admittedRenamed.binding.incarnation, seat128Def.bindingIncarnation);
+            assert.equal(admittedRenamed.binding.admittedMembershipRevision, 2);
+
+            const oldKeyGone = await hostClientA.readAdmittedBinding({seatId: 'seat-128', target});
+            assert.equal(oldKeyGone.status, 'refused');
+            assert.equal(oldKeyGone.code, 'binding-not-admitted');
+
+            // 2. Managed removal & retirement of seat-127
+            const removalStarted = FleetRegistryService.beginAgentRemoval('seat-127', {
+                removalId: 'rem-seat-127',
+                subject  : {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '50127', providerUsername: 'seat-login-127'}
+            });
+            assert.equal(removalStarted.state, 'pending');
+
+            const pendingRetire = await hostClientA.readAdmittedBinding({
+                incarnation: seat127Def.bindingIncarnation,
+                seatId     : 'seat-127',
+                target
+            });
+            assert.equal(pendingRetire.status, 'pending');
+            assert.equal(pendingRetire.code, 'pending-retirement');
+
+            const completedRemoval = FleetRegistryService.completeAgentRemoval({
+                cleanupUnresolved: false,
+                completedAt      : Date.now(),
+                incarnation      : seat127Def.bindingIncarnation,
+                outcome          : 'removed',
+                removalId        : 'rem-seat-127',
+                seatId           : 'seat-127'
+            });
+            assert.equal(completedRemoval.state, 'retired');
+            const syncRetire = await fleetServer.familyPublication.syncLifecycle();
+            assert.equal(syncRetire.state, 'synced');
+            assert.equal(syncRetire.outcomes[0].state, 'accepted');
+
+            const retiredSeat = await hostClientA.readAdmittedBinding({
+                incarnation: seat127Def.bindingIncarnation,
+                seatId     : 'seat-127',
+                target
+            });
+            assert.equal(retiredSeat.status, 'refused');
+            assert.equal(retiredSeat.code, 'binding-retired');
+
+            // 3. Bind replacement seat-129 (bringing active count back to 128)
+            FleetRegistryService.defineAgent({
+                credential    : SEAT_PAT_PREFIX + 129,
+                forge         : 'github',
+                githubUsername: 'seat-login-129',
+                harnessType   : 'codex',
+                id            : 'seat-129'
+            }, {ownerPrincipal: operatorAPrincipal});
+            const seat129Def = FleetRegistryService.getAgent('seat-129');
+
+            const pendingBind = await hostClientA.readAdmittedBinding({
+                incarnation: seat129Def.bindingIncarnation,
+                seatId     : 'seat-129',
+                target
+            });
+            assert.equal(pendingBind.status, 'pending');
+            assert.equal(pendingBind.code, 'pending-bind');
+
+            const syncBind = await fleetServer.familyPublication.syncLifecycle();
+            assert.equal(syncBind.state, 'synced');
+            assert.equal(syncBind.outcomes[0].state, 'accepted');
+
+            const admittedBind = await hostClientA.readAdmittedBinding({
+                incarnation: seat129Def.bindingIncarnation,
+                seatId     : 'seat-129',
+                target
+            });
+            assert.equal(admittedBind.status, 'admitted');
+            assert.equal(admittedBind.binding.incarnation, seat129Def.bindingIncarnation);
+
+            // === PHASE E: Whole-capture refusals (invalid entry + 129-seat overflow) on fresh unbaselined plane ===
+            await new Promise(resolve => fleetServer.close(resolve));
+            fleetServer = null;
+
+            db.close();
+            db = new Database(':memory:');
+            initSchema(db);
+            await bootMc(reserveBootJson);
+            await bootMc(activeBootJson);
+
+            // E0. Missing journal fails closed at runtime without creating a replacement journal
+            const missingJournalDir = path.join(workRoot, 'fleet-missing-journal');
+            fs.mkdirSync(missingJournalDir, {recursive: true, mode: 0o700});
+            fs.mkdirSync(path.join(missingJournalDir, 'family-publication'), {recursive: true, mode: 0o700});
+            resetFleetDataDir(missingJournalDir);
+            const missingJournalServer = await startFleetServer({
+                aiConfig          : makeFleetTree(missingJournalDir, stagedSignerHostFile),
+                familyPublication : {fetchFn: forgeFetch},
+                fetchImpl         : forgeFetch,
+                host              : '127.0.0.1',
+                logger            : quietLogger,
+                planeGuard        : () => ({dataRoot: target.dataRoot, planeId: target.planeId}),
+                port              : 0,
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@plane-viewer'})
+            });
+            try {
+                const missingRes = await missingJournalServer.familyPublication.ensureBaseline();
+                assert.equal(missingRes.state, 'unavailable');
+                assert.equal(missingRes.code, 'journal-missing');
+                assert.equal(fs.existsSync(path.join(missingJournalDir, 'family-publication', 'publication-intents.json')), false);
+            } finally {
+                await new Promise(resolve => missingJournalServer.close(resolve));
+            }
+
+            // E1. Invalid/unresolvable credential in one seat refuses the whole baseline capture (zero admitted)
+            const invalidDir = path.join(workRoot, 'fleet-invalid');
+            fs.mkdirSync(invalidDir, {recursive: true, mode: 0o700});
+            initializeFamilyPublicationJournal({directory: path.join(invalidDir, 'family-publication'), issuer: parsedSigner.issuer, target});
+            const invalidOwnerPrincipal = resetFleetDataDir(invalidDir);
+
+            FleetRegistryService.defineAgent({
+                credential    : SEAT_PAT_PREFIX + 1,
+                forge         : 'github',
+                githubUsername: 'seat-login-1',
+                harnessType   : 'codex',
+                id            : 'valid-seat-1'
+            }, {ownerPrincipal: invalidOwnerPrincipal});
+            FleetRegistryService.defineAgent({
+                credential    : 'ghp_invalidUnresolvableSeatToken00000000',
+                forge         : 'github',
+                githubUsername: 'broken-seat',
+                harnessType   : 'codex',
+                id            : 'broken-seat-2'
+            }, {ownerPrincipal: invalidOwnerPrincipal});
+
+            const invalidFleetServer = await startFleetServer({
+                aiConfig          : makeFleetTree(invalidDir, stagedSignerHostFile),
+                familyPublication : {fetchFn: forgeFetch},
+                fetchImpl         : forgeFetch,
+                host              : '127.0.0.1',
+                logger            : quietLogger,
+                planeGuard        : () => ({dataRoot: target.dataRoot, planeId: target.planeId}),
+                port              : 0,
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@plane-viewer'})
+            });
+            let invalidRes;
+            try {
+                invalidRes = await invalidFleetServer.familyPublication.ensureBaseline();
+                assert.equal(invalidRes.state, 'refused');
+                assert.equal(invalidRes.details.seatId, 'broken-seat-2');
+                assert.equal(invalidRes.details.remedy, 'correct-or-retire');
+            } finally {
+                await new Promise(resolve => invalidFleetServer.close(resolve));
+            }
+
+            // E2. 129-seat overflow refuses the whole baseline capture (zero admitted)
+            const overflowDir = path.join(workRoot, 'fleet-overflow');
+            fs.mkdirSync(overflowDir, {recursive: true, mode: 0o700});
+            initializeFamilyPublicationJournal({directory: path.join(overflowDir, 'family-publication'), issuer: parsedSigner.issuer, target});
+            const overflowOwnerPrincipal = resetFleetDataDir(overflowDir);
+
+            for (let i = 1; i <= censusCap + 1; i++) {
+                FleetRegistryService.defineAgent({
+                    credential    : SEAT_PAT_PREFIX + i,
+                    forge         : 'github',
+                    githubUsername: 'seat-login-' + i,
+                    harnessType   : 'codex',
+                    id            : 'overflow-seat-' + i
+                }, {ownerPrincipal: overflowOwnerPrincipal});
+            }
+
+            overflowFleetServer = await startFleetServer({
+                aiConfig          : makeFleetTree(overflowDir, stagedSignerHostFile),
+                familyPublication : {fetchFn: forgeFetch},
+                fetchImpl         : forgeFetch,
+                host              : '127.0.0.1',
+                logger            : quietLogger,
+                planeGuard        : () => ({dataRoot: target.dataRoot, planeId: target.planeId}),
+                port              : 0,
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@plane-viewer'})
+            });
+
+            const overflowRes = await overflowFleetServer.familyPublication.ensureBaseline();
+            assert.equal(overflowRes.state, 'refused');
+            assert.equal(overflowRes.details.seatCount, 129);
+            assert.equal(overflowRes.details.limit, 128);
+            assert.equal(overflowRes.details.remedy, 'correct-or-retire');
+
+            // Confirm MC still has zero baseline admitted after whole-capture refusals
+            const postOverflowClient = createPlaneFleetClient({
+                baseUrl   : 'http://127.0.0.1:' + overflowFleetServer.address().port,
+                credential: OPERATOR_A_PAT,
+                fetchImpl : forgeFetch
+            });
+            const postOverflowBinding = await postOverflowClient.readAdmittedBinding({seatId: 'overflow-seat-1', target});
+            assert.equal(postOverflowBinding.status, 'unavailable');
+            assert.equal(postOverflowBinding.code, 'membership-unknown');
+
+            // === PHASE F: Secret-free verification across responses, logs, and journal custody ===
+            const journalText = fs.readFileSync(path.join(fleetDir, 'family-publication', 'publication-intents.json'), 'utf8');
+            const serialized  = JSON.stringify({
+                admittedBind, admittedRenamed, baselineOutcome, confirmRes, correctRes, invalidRes,
+                logs: CAPTURED_LOGS, overflowRes, seat1Admitted
+            }) + journalText;
+
+            for (const secret of [parsedSigner.privateKey, 'BEGIN PRIVATE KEY', PLANE_BEARER, OPERATOR_A_PAT, OPERATOR_B_PAT, SEAT_PAT_PREFIX]) {
+                assert.equal(serialized.includes(secret), false, 'secret leaked: ' + secret.slice(0, 12));
+            }
+        } finally {
+            if (mcReadClient) await mcReadClient.close().catch(() => {});
+            if (fleetServer) await new Promise(resolve => fleetServer.close(resolve));
+            if (overflowFleetServer) await new Promise(resolve => overflowFleetServer.close(resolve));
+            for (const mcp of TransportService.mcpServers.values()) await mcp.close().catch(() => {});
+            await mcServerInstance?.mcpServer?.close().catch(() => {});
+            if (TransportService.httpServer?.listening) {
+                await new Promise(resolve => TransportService.httpServer.close(resolve));
+            }
+            mcServerInstance?.destroy();
+            await new Promise(resolve => ingress.close(resolve));
+            db.close();
+            hooks.deregister();
+            globalThis.fetch = actualFetch;
+        }
+    `;
+}
+
+test.describe('joint #1296/#1297 source witness — provisioning, 128-seat census, publisher, manual wire, and whole-capture refusal (AC-2)', () => {
+    test('exercises two-phase provisioning, 128-seat baseline, manual confirm/correct, rekey/retire/bind, admitted host projection, 129-seat whole-capture refusal, and secret exclusion across real owners', () => {
+        const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'joint-family-witness-')));
+        fs.chmodSync(tempRoot, 0o700);
+        try {
+            const run = spawnSync(process.execPath, ['--input-type=module', '-e', jointWitnessScript(tempRoot)], {
+                encoding: 'utf8',
+                timeout : 60_000
+            });
+            expect(run.stderr, run.stdout).toBe('');
+            expect(run.status, `exit=${run.status}\nstdout=${run.stdout}\nstderr=${run.stderr}`).toBe(0);
+        } finally {
+            fs.rmSync(tempRoot, {force: true, recursive: true});
+        }
+    });
+});

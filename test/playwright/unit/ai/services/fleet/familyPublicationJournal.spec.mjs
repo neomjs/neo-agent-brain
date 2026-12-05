@@ -5,11 +5,11 @@ import os             from 'node:os';
 import path           from 'node:path';
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import {setup}                                                         from '../../../../setup.mjs';
-import {openFamilyPublicationJournal}                                  from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
-import {familyAdmissionKey, familyMembershipKey}                       from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
-import {validateIdentityPublicationOperation}                          from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
-import {issuer, lineage, observation, target, writePublicationJournal} from './fixtures/familyPublicationFixture.mjs';
+import {setup}                                                            from '../../../../setup.mjs';
+import {initializeFamilyPublicationJournal, openFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {familyAdmissionKey, familyMembershipKey}                          from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {validateIdentityPublicationOperation}                             from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
+import {issuer, lineage, observation, target, writePublicationJournal}    from './fixtures/familyPublicationFixture.mjs';
 
 setup();
 
@@ -232,4 +232,25 @@ test('missing, corrupt and exposed custody never seeds a new baseline', async ()
 
     fs.chmodSync(file, 0o644);
     await expect(prepareFixtureBaseline()).rejects.toThrow('journal-custody-unproved');
+});
+
+test('initializeFamilyPublicationJournal initializes once with owner-only custody, is idempotent, and refuses corrupt or foreign journals without modification', () => {
+    const freshDir = path.join(directory, 'provisioned');
+    const first    = initializeFamilyPublicationJournal({directory: freshDir, issuer, target});
+    expect(first).toEqual({file: path.join(freshDir, 'publication-intents.json'), state: 'initialized'});
+    expect(fs.statSync(freshDir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(first.file).mode & 0o777).toBe(0o600);
+
+    const second = initializeFamilyPublicationJournal({directory: freshDir, issuer, target});
+    expect(second).toEqual({file: first.file, state: 'already-initialized'});
+
+    const rawBefore = fs.readFileSync(first.file, 'utf8');
+    expect(() => initializeFamilyPublicationJournal({
+        directory: freshDir, issuer, target: {dataRoot: target.dataRoot, planeId: 'other-plane'}
+    })).toThrow('journal-invalid');
+    expect(fs.readFileSync(first.file, 'utf8')).toBe(rawBefore);
+
+    fs.writeFileSync(first.file, '{corrupt');
+    expect(() => initializeFamilyPublicationJournal({directory: freshDir, issuer, target})).toThrow('journal-unreadable');
+    expect(fs.readFileSync(first.file, 'utf8')).toBe('{corrupt');
 });

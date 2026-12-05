@@ -21,6 +21,7 @@ import Neo                      from 'neo.mjs/src/Neo.mjs';
 import * as core                from 'neo.mjs/src/core/_export.mjs';
 import {createPlaneFleetClient} from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
 import {dispatchFleetS1Request} from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import {familyMembershipKey}    from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
 
@@ -130,5 +131,83 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
 
         expect(source).toMatch(/FleetControlBridge\.planeFleet = createPlaneFleetClient\(\{baseUrl: planeBase, credential: planeAdmissionBearer\}\)/);
         expect(source).not.toMatch(/createPlaneFleetClient\(\{[^}]*assertFleetPlaneBearerClass/)
+    });
+
+    test('readAdmittedBinding authenticates with the fleet-surface credential, validates exact target/seat/incarnation/subject, and refuses forged, mismatched, unauthorized, or missing-credential calls', async () => {
+        const
+            target          = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
+            providerSubject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '1001'},
+            incarnation     = 'inc-active-1',
+            bindingId       = familyMembershipKey({planeId: target.planeId, subject: providerSubject, incarnation}),
+            admittedAnswer  = {
+                binding: {
+                    admissionRevision         : 1,
+                    admittedMembershipRevision: 2,
+                    bindingId,
+                    incarnation,
+                    planeRevision             : 3,
+                    providerSubject,
+                    seatId                    : 'seat-one'
+                },
+                code   : null,
+                pending: null,
+                seatId : 'seat-one',
+                status : 'admitted',
+                target
+            };
+
+        const fixture = plane(null, {fleetAdmittedBinding: () => admittedAnswer});
+        const client  = createPlaneFleetClient({baseUrl: BASE, credential: CREDENTIAL, fetchImpl: fixture.fetchImpl});
+
+        const result = await client.readAdmittedBinding({seatId: 'seat-one', target, incarnation, providerSubject});
+        expect(result).toEqual(admittedAnswer);
+        expect(fixture.exchanges[0]).toMatchObject({
+            authorization: `Bearer ${CREDENTIAL}`,
+            request      : {method: 'fleetAdmittedBinding', params: {seatId: 'seat-one', target, incarnation, providerSubject}},
+            url          : 'http://127.0.0.1:3102/fleet'
+        });
+
+        // Client-side validation refuses mismatched incarnation, target, or subject even if a compromised server answers admitted
+        expect(await client.readAdmittedBinding({seatId: 'seat-one', target, incarnation: 'inc-stale-0'})).toMatchObject({
+            status: 'refused', code: 'incarnation-mismatch', binding: null
+        });
+        expect(await client.readAdmittedBinding({seatId: 'seat-one', target: {planeId: 'other-plane', dataRoot: '/served/other'}})).toMatchObject({
+            status: 'refused', code: 'target-mismatch', binding: null
+        });
+        expect(await client.readAdmittedBinding({
+            seatId         : 'seat-one',
+            target,
+            providerSubject: {...providerSubject, providerUserId: '9999'}
+        })).toMatchObject({status: 'refused', code: 'subject-mismatch', binding: null});
+
+        // Forged query fields or empty fleet-surface credential refuse unsent
+        const emptyFixture = plane(null, {fleetAdmittedBinding: () => admittedAnswer});
+        const emptyClient  = createPlaneFleetClient({baseUrl: BASE, credential: '', fetchImpl: emptyFixture.fetchImpl});
+        expect(await emptyClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+            status: 'refused', code: 'fleet-credential-unavailable'
+        });
+        expect(await client.readAdmittedBinding({seatId: 'seat-one', target, admitted: true})).toMatchObject({
+            status: 'refused', code: 'invalid-binding-query'
+        });
+        expect(emptyFixture.exchanges).toEqual([]);
+
+        // HTTP 401/403 refusal and unreachable plane stay closed
+        const unauthorizedClient = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: 'wrong-bearer',
+            fetchImpl : async () => ({status: 401, json: async () => ({error: 'unauthorized'})})
+        });
+        expect(await unauthorizedClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+            status: 'refused', code: 'fleet-credential-refused', binding: null
+        });
+
+        const unreachableClient = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async () => { throw new TypeError('fetch failed') }
+        });
+        expect(await unreachableClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+            status: 'unavailable', code: 'plane-unreachable', binding: null
+        });
     })
 });

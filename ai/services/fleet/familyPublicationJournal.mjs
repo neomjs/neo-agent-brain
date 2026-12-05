@@ -145,6 +145,58 @@ function describe({checked, record}, state = record.phase) {
 }
 
 /**
+ * @summary Provisioning-time initializer for Fleet's durable family publication journal.
+ * Establishes `publication-intents.json` once inside an owner-only (`0o700`) directory under the
+ * journal lease. Re-running against an already valid journal for the same `(target, issuer)` is
+ * idempotent; a corrupt, foreign-owned, or mismatched journal fails closed without modification.
+ * Runtime callers must use {@link openFamilyPublicationJournal} and never auto-create missing custody.
+ * @param {Object} options
+ * @param {String} options.directory Existing or creatable absolute owner-controlled custody directory.
+ * @param {Object} options.target Independently held planeId and dataRoot.
+ * @param {String} options.issuer Stable publication issuer.
+ * @returns {Readonly<{file: String, state: 'initialized'|'already-initialized'}>}
+ */
+export function initializeFamilyPublicationJournal({directory, target, issuer} = {}) {
+    target = normalizeExpectedPlaneTarget(target);
+    const uid = process.getuid?.();
+    if (typeof directory !== 'string' || !path.isAbsolute(directory) || !target || !isIdentityPublicationIdentifier(issuer) ||
+        !Number.isInteger(uid)) throw refused('invalid-journal-binding');
+
+    if (fs.existsSync(directory)) {
+        const dirStat = fs.lstatSync(directory);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== uid || (dirStat.mode & 0o077)) {
+            throw refused('journal-custody-unproved');
+        }
+    } else {
+        fs.mkdirSync(directory, {recursive: true, mode: 0o700});
+        fs.chmodSync(directory, 0o700);
+    }
+
+    const file  = path.join(directory, 'publication-intents.json');
+    const lease = holdFileLease({directory, filename: 'publication-intents.lock', owner: 'fleet-family-publication', uid});
+    try {
+        try {
+            const state = readJournal(file, uid);
+            readEntries(state, target, issuer);
+            return Object.freeze({file, state: 'already-initialized'});
+        } catch (error) {
+            if (error?.code !== 'journal-missing') throw error;
+        }
+        const initial = {
+            version: VERSION,
+            target : {planeId: target.planeId, dataRoot: target.dataRoot},
+            issuer,
+            entries: []
+        };
+        lease.assertCurrent();
+        writeFileAtomicSync(file, stringifyCanonicalJson(initial) + '\n', {fsync: true, mode: 0o600});
+        return Object.freeze({file, state: 'initialized'});
+    } finally {
+        lease.release();
+    }
+}
+
+/**
  * @summary Opens the Fleet publication journal for one provisioned plane and stable issuer.
  * The owner supplies already validated registry and operator facts. Dispatch records precede any
  * side effect. Reconciliation reads only; it never re-signs, replays or prepares another operation.
