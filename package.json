@@ -115,7 +115,7 @@
         "micromatch": "4.0.8",
         "neo-agent-skills": "^2.16.0",
         "neo.mjs": "https://github.com/neomjs/neo/archive/18ea8c57cc953f221705da5a0776e2ae293864ed.tar.gz",
-        "playwright": "1.65.1",
+        "playwright": "1.65.2",
         "postcss": "^8.5.34",
         "protobufjs": "8.8.1",
         "semver": "^7.8.6",
@@ -125,7 +125,7 @@
         "zod": "^4.6.7"
     },
     "devDependencies": {
-        "@playwright/test": "^1.65.1",
+        "@playwright/test": "^1.65.2",
         "autoprefixer": "^10.7.1",
         "catharsis": "0.11.0",
         "chalk": "^6.0.1",
