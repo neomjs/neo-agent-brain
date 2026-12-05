@@ -3,9 +3,12 @@ import fs             from 'fs-extra';
 import * as yaml      from 'js-yaml';
 import path           from 'node:path';
 
+import {SCAN_SURFACE as ADR_STATUS_SURFACE}      from '../../../../../../ai/scripts/lint/lint-adr-status.mjs';
 import {SCAN_SURFACE as CONFIG_TEMPLATE_SURFACE} from '../../../../../../ai/scripts/lint/lint-config-template-ssot.mjs';
 import {SCAN_SURFACE as MCP_LOCATION_SURFACE}    from '../../../../../../ai/scripts/lint/lint-mcp-test-locations.mjs';
+import {SCAN_SURFACE as NPM_ENTRYPOINTS_SURFACE} from '../../../../../../ai/scripts/lint/lint-npm-script-entrypoints.mjs';
 import {SCAN_SURFACE as PUBLIC_DOCS_SURFACE}     from '../../../../../../ai/scripts/lint/lint-public-docs.mjs';
+import {SCAN_SURFACE as RETRY_BOUNDS_SURFACE}    from '../../../../../../ai/scripts/lint/lint-retry-bounds.mjs';
 import {SCAN_SURFACE as SCRIPT_PLANE_SURFACE}    from '../../../../../../ai/scripts/lint/lint-script-plane.mjs';
 
 /**
@@ -119,6 +122,33 @@ const REGISTRY = Object.freeze({
             'package.json'
         ]
     },
+    'ADR Status Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-adr-status.mjs',
+        source   : 'imported',
+        surface  : ADR_STATUS_SURFACE
+    },
+    'Identity Engine Coherence Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-identity-engine-coherence.mjs',
+        source   : 'declared',
+        surface  : [
+            'ai/graph/identityRoots.mjs',
+            'learn/agentos/ModelStats.md'
+        ]
+    },
+    'Retry Bounds Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-retry-bounds.mjs',
+        source   : 'imported',
+        surface  : RETRY_BOUNDS_SURFACE
+    },
+    'NPM Script Entrypoints Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-npm-script-entrypoints.mjs',
+        source   : 'imported',
+        surface  : NPM_ENTRYPOINTS_SURFACE
+    }
 });
 
 /**
