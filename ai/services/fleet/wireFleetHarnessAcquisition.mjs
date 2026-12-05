@@ -3,8 +3,10 @@ import {acquireClaudeDesktopUpdate} from './claudeDesktopUpdate.mjs';
 import {acquireCodexDesktopUpdate}  from './codexDesktopUpdate.mjs';
 import {
     HARNESS_GENERATION_FAMILIES,
+    isHarnessGenerationId,
     selectHarnessGeneration
 } from './harnessGeneration.mjs';
+import {launchRefusalOf}            from '../../../src/fleet/contract/launchAuthority.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetHarnessAcquisition
@@ -31,11 +33,284 @@ export const HARNESS_ACQUIRERS = Object.freeze({
     })
 });
 
-// Starts that run at boot finish first; a run copies, signs-checks and probes several hundred MB.
-const BOOT_DELAY_MS = 2 * 60 * 1000;
+const
+    // Starts that run at boot finish first; a run copies, signs-checks and probes several hundred MB.
+    BOOT_DELAY_MS         = 2 * 60 * 1000,
+    // 2^31 - 1: Node runs a timer longer than this after 1 ms instead, which would poll the vendor feeds in a tight loop.
+    MAX_TIMER_MS          = 2_147_483_647,
+    MAX_RECENT_REJECTIONS = 5;
 
-// 2^31 - 1: Node runs a timer longer than this after 1 ms instead, which would poll the vendor feeds in a tight loop.
-const MAX_TIMER_MS = 2_147_483_647;
+const
+    SAFE_VERSION_PATTERN       = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/,
+    ISO_TIMESTAMP_PATTERN      = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/,
+    KNOWN_ACQUISITION_OUTCOMES = new Set([
+        'admitted', 'up-to-date', 'rejected', 'already-rejected', 'update-available'
+    ]),
+    KNOWN_HARNESS_REFUSAL_CODES = new Set([
+        'copy-failed', 'bundle-metadata-invalid', 'bundle-identity-mismatch', 'signature-invalid',
+        'team-identity-mismatch', 'identity-invalid', 'bundle-version-mismatch', 'gatekeeper-rejected',
+        'family-probe-unavailable', 'existing-generation-invalid', 'root-must-be-absolute', 'unknown-family',
+        'source-must-be-an-app-bundle', 'ledger-invalid', 'archive-extract-failed', 'archive-size-invalid',
+        'archive-too-large', 'archive-fetch-failed', 'archive-empty', 'archive-size-mismatch',
+        'digest-mismatch', 'extracted-bundle-ambiguous', 'verification-invalid', 'verification-required',
+        'archive-acquire-failed', 'record-version-invalid', 'record-url-invalid', 'record-url-mismatch',
+        'record-digest-invalid', 'record-fetch-failed', 'record-too-large', 'record-invalid',
+        'fetch-unavailable', 'invalid-root', 'sparkle-config-invalid', 'sparkle-public-key-mismatch',
+        'sparkle-public-key-invalid', 'sparkle-signature-invalid', 'appcast-invalid', 'appcast-fetch-failed',
+        'archive-path-must-be-absolute', 'archive-length-invalid', 'archive-unreadable',
+        'archive-length-mismatch', 'plist-key-unavailable', 'invalid-app-bundle-path',
+        'unsupported-architecture', 'info-plist-missing', 'update-config-missing',
+        'unsupported-bundle-identity', 'update-provider-unsupported', 'update-url-invalid',
+        'update-url-insecure', 'manifest-empty', 'manifest-too-large', 'manifest-version-missing',
+        'manifest-files-missing', 'manifest-url-invalid', 'manifest-url-insecure', 'manifest-size-invalid',
+        'manifest-sha512-invalid', 'sha512-mismatch', 'manifest-fetch-failed', 'binding-refused'
+    ]),
+    KNOWN_PROBE_REFUSAL_CODES = new Set([
+        'error', 'binary-path-must-be-absolute', 'packaged-main-unavailable',
+        'binary-is-not-an-app-bundle-main', 'required-app-bundle-resource-unavailable',
+        'app-contract-marker-missing', 'chromium-contract-marker-missing',
+        'updater-disable-predicate-missing', 'unsupported-platform-or-architecture',
+        'unsupported-bundle-identity', 'runtime-metadata-invalid',
+        'selected-binary-path-must-be-absolute', 'selected-binary-unavailable',
+        'selected-binary-is-not-antigravity-app-main', 'required-app-resource-or-fingerprint-unavailable'
+    ]),
+    KNOWN_BINDING_REFUSAL_CODES = new Set([
+        'stale-endpoint', 'endpoint-missing', 'listener-unproven', 'browser-unavailable',
+        'renderer-unproven', 'renderer-ambiguous', 'native-capability-unproven', 'route-timeout',
+        'route-refused', 'route-mismatch', 'marker-unavailable', 'marker-ambiguous', 'marker-mismatch',
+        'devtools-command-failed', 'project-registry-reader-required', 'verifier-required',
+        'filesystem-unavailable', 'websocket-unavailable', 'profile-invalid', 'project-invalid',
+        'process-identity-required', 'timeout-invalid', 'timeout', 'canceled', 'runtime-changed-during-start'
+    ]),
+    KNOWN_LEDGER_ERROR_CODES = new Map([
+        ['ledger-invalid', 'ledger-invalid'],
+        ['root-must-be-absolute', 'root-must-be-absolute'],
+        ['unknown-family', 'unknown-family'],
+        ['EACCES', 'ledger-permission-denied'],
+        ['EPERM', 'ledger-permission-denied'],
+        ['EISDIR', 'ledger-invalid'],
+        ['ENOTDIR', 'ledger-invalid']
+    ]),
+    NETWORK_ERROR_CODES = new Set([
+        'ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT',
+        'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'
+    ]);
+
+const
+    safeVersion      = value => typeof value === 'string' && SAFE_VERSION_PATTERN.test(value.trim()) ? value.trim() : null,
+    safeIsoTimestamp = value => typeof value === 'string' && ISO_TIMESTAMP_PATTERN.test(value) && !Number.isNaN(Date.parse(value)) ? value : null;
+
+/**
+ * @summary Maps a ledger read error onto a closed wire-safe diagnostic code, dropping error messages,
+ * host paths, and unrecognized codes.
+ * @param {*} error Thrown ledger error.
+ * @returns {String}
+ */
+function wireLedgerErrorCode(error) {
+    return KNOWN_LEDGER_ERROR_CODES.get(error?.code) ?? 'ledger-unreadable'
+}
+
+/**
+ * @summary Maps a host-gate refusal message onto a closed wire-safe code, stripping host paths and prose.
+ * @param {String} family Harness family key.
+ * @param {*} reason Raw host-gate refusal text.
+ * @returns {String|null}
+ */
+function wireHostGateReason(family, reason) {
+    if (typeof reason !== 'string' || !reason.trim()) return null;
+
+    const raw = reason.trim();
+
+    if (family === 'claude-desktop' && /disableAutoUpdates/i.test(raw)) return 'host-policy-missing:disable-auto-updates';
+    if (raw === 'host-policy-missing:disable-auto-updates' || raw === 'host-gate-refused') return raw;
+
+    return 'host-gate-refused'
+}
+
+/**
+ * @summary Projects an acquisition, probe, binding, or rejection refusal string onto a closed set of
+ * wire-safe named refusal codes so host paths, marker payloads, and arbitrary thrown text never cross
+ * the Fleet wire while actionable refusal categories stay intact.
+ * @param {*} reason Raw refusal or error diagnostic string.
+ * @param {Object} [options]
+ * @param {String} [options.fallback='acquisition-failed'] Closed fallback code for unclassified text.
+ * @param {String|null} [options.family=null] Owning harness family key.
+ * @returns {String|null}
+ */
+export function wireHarnessReasonCode(reason, {fallback = 'acquisition-failed', family = null} = {}) {
+    if (typeof reason !== 'string' || !reason.trim()) return null;
+
+    const raw = reason.trim();
+
+    if (KNOWN_HARNESS_REFUSAL_CODES.has(raw)) return raw;
+
+    if (raw.startsWith('probe-refused:')) {
+        const sub = raw.slice('probe-refused:'.length).split(':')[0];
+        return KNOWN_PROBE_REFUSAL_CODES.has(sub) ? `probe-refused:${sub}` : 'probe-refused:unknown'
+    }
+
+    if (raw.startsWith('binding-refused:')) {
+        const sub = raw.slice('binding-refused:'.length).split(':')[0];
+        return KNOWN_BINDING_REFUSAL_CODES.has(sub) ? `binding-refused:${sub}` : 'binding-refused'
+    }
+
+    if (family === 'claude-desktop' && /disableAutoUpdates/i.test(raw)) return 'host-policy-missing:disable-auto-updates';
+    if (NETWORK_ERROR_CODES.has(raw)) return 'network-error';
+    if (raw === 'EACCES' || raw === 'EPERM') return 'permission-denied';
+
+    return fallback
+}
+
+/**
+ * @summary Creates a per-read projector for `FleetManager#fleetRuntimeStatus` that memoizes per-family
+ * selected generations and reads unredacted seat definitions to project per-seat harness fields:
+ * `harnessGeneration` is reported ONLY while the seat is running, and `selectedHarnessGeneration` is
+ * stamped ONLY when the seat's next managed Start actually uses admitted generations (curated launch
+ * with no `metadata.launch` override and no launch refusal). Unreadable ledgers degrade cleanly to
+ * `null` without throwing.
+ * @param {Object} lifecycle `FleetLifecycleService` collaborator.
+ * @returns {Function} `(row, agent, status) => void`
+ */
+export function createSeatHarnessProjector(lifecycle) {
+    const
+        familyCache = new Map(),
+        registry    = lifecycle?.getRegistry?.();
+
+    return (row, agent, status) => {
+        if (status?.running && status.harnessGeneration != null) {
+            row.harnessGeneration = status.harnessGeneration
+        }
+
+        const
+            rawAgent = registry?.getDefinition?.(agent.id) ?? agent,
+            family   = rawAgent?.harnessType;
+
+        if (!family || !Object.hasOwn(HARNESS_GENERATION_FAMILIES, family) ||
+            rawAgent.metadata?.launch || launchRefusalOf(rawAgent) ||
+            typeof lifecycle?.selectedHarnessGeneration !== 'function') return;
+
+        if (!familyCache.has(family)) {
+            let selected = null;
+
+            try {
+                const entry = lifecycle.selectedHarnessGeneration(family);
+
+                if (isHarnessGenerationId(entry?.id)) {
+                    selected = {
+                        generationId: entry.id,
+                        shortVersion: safeVersion(entry.shortVersion),
+                        buildVersion: safeVersion(entry.buildVersion)
+                    }
+                }
+            } catch {}
+
+            familyCache.set(family, selected)
+        }
+
+        const selected = familyCache.get(family);
+
+        if (selected != null) row.selectedHarnessGeneration = selected
+    }
+}
+
+/**
+ * @summary Bounded, wire-safe summary of every managed GUI family's harness generation state for
+ * read-observe Fleet wire surfaces: derives current family state and selection strictly from live
+ * ownership and the readable admitted store, preserves prior acquisition checks as last-check history,
+ * and projects all host-gate, ledger, acquisition, and rejection diagnostics onto closed named codes.
+ * An unreadable ledger or throwing reader degrades honestly without throwing.
+ * @param {Object} lifecycle `FleetLifecycleService` collaborator.
+ * @param {Array<Object>|Function|null} [acquisitionStatusOrReader=null] Live status array or zero-arg reader.
+ * @returns {Array<Object>|null} One entry per {@link HARNESS_GENERATION_FAMILIES} key, or `null` when unwired.
+ */
+export function summarizeHarnessGenerations(lifecycle, acquisitionStatusOrReader = null) {
+    if (typeof lifecycle?.harnessGenerationOwnership !== 'function' ||
+        typeof lifecycle?.getHarnessGenerationRoot !== 'function' ||
+        typeof lifecycle?.getHarnessGenerationStore !== 'function') return null;
+
+    let acquisitionStatus = null;
+
+    if (typeof acquisitionStatusOrReader === 'function') {
+        try { acquisitionStatus = acquisitionStatusOrReader() ?? null } catch {}
+    } else if (Array.isArray(acquisitionStatusOrReader)) {
+        acquisitionStatus = acquisitionStatusOrReader
+    }
+
+    const
+        acqByFamily = new Map((Array.isArray(acquisitionStatus) ? acquisitionStatus : [])
+            .filter(entry => entry && typeof entry.family === 'string')
+            .map(entry => [entry.family, entry])),
+        root        = lifecycle.getHarnessGenerationRoot(),
+        store       = lifecycle.getHarnessGenerationStore();
+
+    return Object.keys(HARNESS_GENERATION_FAMILIES).map(family => {
+        const
+            ownership   = lifecycle.harnessGenerationOwnership(family),
+            acq         = acqByFamily.get(family) ?? null,
+            optInReason = ownership.optedIn ? null : wireHostGateReason(family, ownership.reason);
+
+        let
+            selectedEntry    = null,
+            admittedAt       = null,
+            recentRejections = [],
+            ledgerError      = null;
+
+        try {
+            const
+                admitted = store.list({root, family}),
+                ledger   = store.readLedger({root, family});
+
+            if (ownership.optedIn && admitted.length) {
+                selectedEntry = admitted[0];
+                admittedAt    = (ledger?.admitted ?? []).find(entry => entry?.id === selectedEntry.id)?.at ?? null
+            }
+
+            recentRejections = [...(ledger?.rejected ?? [])].reverse().slice(0, MAX_RECENT_REJECTIONS).map(entry => ({
+                id          : isHarnessGenerationId(entry?.id) ? entry.id : null,
+                shortVersion: safeVersion(entry?.shortVersion),
+                buildVersion: safeVersion(entry?.buildVersion),
+                at          : safeIsoTimestamp(entry?.at),
+                reason      : wireHarnessReasonCode(entry?.reason, {fallback: 'rejection-unclassified', family})
+            }))
+        } catch (error) {
+            ledgerError = wireLedgerErrorCode(error)
+        }
+
+        const
+            selected = selectedEntry && isHarnessGenerationId(selectedEntry.id) ? {
+                generationId: selectedEntry.id,
+                shortVersion: safeVersion(selectedEntry.shortVersion),
+                buildVersion: safeVersion(selectedEntry.buildVersion),
+                at          : safeIsoTimestamp(admittedAt),
+                provenAt    : safeIsoTimestamp(selectedEntry.provenAt)
+            } : null,
+            acqState  = acq?.state === 'checked' || acq?.state === 'failed' || acq?.state === 'no-source' ? acq.state : null,
+            acqReason = acqState === 'checked' || acqState === 'failed'
+                ? wireHarnessReasonCode(acq?.reason, {fallback: 'acquisition-failed', family})
+                : null,
+            state     = !ownership.optedIn ? 'not-opted-in'
+                : ledgerError ? 'unavailable'
+                : acqState ?? 'pending',
+            reason    = !ownership.optedIn ? optInReason
+                : ledgerError ? ledgerError
+                : acqReason;
+
+        return {
+            family,
+            optedIn         : ownership.optedIn,
+            optInReason,
+            state,
+            outcome         : KNOWN_ACQUISITION_OUTCOMES.has(acq?.outcome) ? acq.outcome : null,
+            lastCheckAt     : safeIsoTimestamp(acq?.lastCheckAt),
+            candidateVersion: safeVersion(acq?.candidateVersion),
+            selectedVersion : selected?.shortVersion ?? null,
+            selected,
+            reason,
+            ledgerError,
+            recentRejections
+        }
+    })
+}
 
 /**
  * @summary Wire the acquisition job: one run per family soon after boot, then one every `intervalMs`.
@@ -53,6 +328,9 @@ const MAX_TIMER_MS = 2_147_483_647;
  * `FleetLifecycleService#retireHarnessGenerations`: runs after each opted-in family's acquisition, in the same
  * turn, so the store never grows past what the seats hold.
  * @param {Function} [options.now] Clock seam.
+ * @param {Function|null} [options.onUpdate=null] Optional `(entry, previousEntry) => void` invoked when a
+ * family's settled status changes (`state`, `outcome`, `selectedVersion`, `candidateVersion`, or `reason`)
+ * or records an admission, rejection, or failure. Exceptions thrown by `onUpdate` are isolated.
  * @param {Object} [options.log=console]
  * @returns {{pulse: Function, status: Function, stop: Function}|null} `null` without a context, a positive finite
  * interval or a finite boot delay. A delay longer than a Node timer holds (about 24.8 days) runs at that length.
@@ -65,6 +343,7 @@ export function wireFleetHarnessAcquisition({
     select      = selectHarnessGeneration,
     retire      = null,
     now         = () => new Date(),
+    onUpdate    = null,
     log         = console
 } = {}) {
     if (typeof context !== 'function' || !(Number.isFinite(intervalMs) && intervalMs > 0) ||
@@ -118,11 +397,23 @@ export function wireFleetHarnessAcquisition({
             return retire ? {...entry, ...await retireFamily(family)} : entry
         })().catch(error => ({family, state: 'failed', outcome: null, reason: error?.message ?? String(error)}))
             .then(entry => {
+                const previous = status.get(family);
                 status.set(family, entry);
                 if (entry.state === 'checked' || entry.state === 'failed') {
                     log.log(`[fleet] harness acquisition ${family}: ${entry.state} ${entry.outcome ?? ''} ` +
                         `(candidate ${entry.candidateVersion ?? '-'}, selected ${entry.selectedVersion ?? '-'})${entry.reason ? `: ${entry.reason}` : ''}` +
                         `${entry.retired?.length ? `; retired ${entry.retired.length}` : ''}${entry.retireReason ? `; retirement kept everything: ${entry.retireReason}` : ''}`)
+                }
+                const changed = previous?.state !== entry.state
+                    || previous?.outcome !== entry.outcome
+                    || previous?.selectedVersion !== entry.selectedVersion
+                    || previous?.candidateVersion !== entry.candidateVersion
+                    || previous?.reason !== entry.reason
+                    || entry.state === 'failed'
+                    || entry.outcome === 'admitted'
+                    || entry.outcome === 'rejected';
+                if (changed && typeof onUpdate === 'function') {
+                    try { onUpdate({...entry}, previous ? {...previous} : null) } catch {}
                 }
                 return entry
             })

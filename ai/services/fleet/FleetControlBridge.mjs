@@ -19,7 +19,11 @@ import {
 } from './fleetMailboxMirrorAdapter.mjs';
 import {normalizeMailboxObserver} from '../memory-core/helpers/mailboxObservation.mjs';
 
-import {createFleetCockpitStatus, createNotWiredCapability} from './fleetCockpitStatus.mjs';
+import {
+    createFleetCockpitStatus,
+    createFleetRosterCapabilities,
+    createNotWiredCapability
+} from './fleetCockpitStatus.mjs';
 import {sameOperatorPresence, writeOperatorPresenceRecord}  from './operatorPresenceRecord.mjs';
 import {
     createAdmittedPublishFamilyResolver,
@@ -2329,21 +2333,16 @@ class FleetControlBridge extends Base {
 
         return createFleetCockpitStatus({
             agents,
-            fleetStatus     : manager.fleetRepoStatus() ?? [],
-            runtimeStatus   : manager.fleetRuntimeStatus() ?? [],
-            wakeStatus      : wake?.states ?? [],
-            throttleStatus  : throttle?.states ?? [],
-            presenceStatus  : presence?.states ?? [],
-            operatorPresence: presence?.operatorPresence ?? null,
-            laneStatus      : me.activitySource?.readHeldLaneSnapshot?.() ?? null,
+            fleetStatus       : manager.fleetRepoStatus() ?? [],
+            runtimeStatus     : manager.fleetRuntimeStatus() ?? [],
+            harnessGenerations: manager.fleetHarnessGenerations?.() ?? null,
+            wakeStatus        : wake?.states ?? [],
+            throttleStatus    : throttle?.states ?? [],
+            presenceStatus    : presence?.states ?? [],
+            operatorPresence  : presence?.operatorPresence ?? null,
+            laneStatus        : me.activitySource?.readHeldLaneSnapshot?.() ?? null,
             startGate,
-            capabilities    : {
-                activity: createNotWiredCapability(FLEET_COCKPIT_SOURCES.activity, 'activity rides the dedicated fleetActivity verb'),
-                runtime : {source: FLEET_COCKPIT_SOURCES.runtime, state: 'wired', confidence: 'observed'},
-                wake    : wake?.capability     ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.wake, 'wake-state producer not wired'),
-                throttle: throttle?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.throttle, 'throttle-state producer not wired'),
-                presence: presence?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.presence, 'presence producer not wired')
-            }
+            capabilities      : createFleetRosterCapabilities({wake, throttle, presence})
         });
     }
 

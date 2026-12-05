@@ -1832,8 +1832,8 @@ class FleetLifecycleService extends Base {
      *     declared model in its harness's catalog ({@link setSeatModel}); `null` before a start read one.
      *     `runtimeGeneration` carries the original Start's runtime and retention pin; missing original
      *     bindings are explicitly unknown, even when this Fleet has a newer installed runtime.
-     *     `harnessGeneration` is the vendor build the seat launched from (`{family, generationId, shortVersion,
-     *     buildVersion}`), `null` for a family that has not opted in; a later admission never changes it.
+     *     `harnessGeneration` is the vendor build a running seat launched from (`{family, generationId, shortVersion,
+     *     buildVersion}`), `null` when stopped or for a family that has not opted in; a later admission never changes it.
      *     `windowPlacement` carries the GUI seat's window restore disposition (`none | pending | kept | restored | refused | unsupported`),
      *     including macOS Accessibility / AppleEvents refusal reasons (`-25211`, `-1743`, `-10004`).
      */
@@ -1894,7 +1894,7 @@ class FleetLifecycleService extends Base {
             seatModel        : this.seatModelOf(id),
             launchAdmission  : this.launchAdmissionOf(id, record),
             runtimeGeneration: this.runtimeGenerationOf(record),
-            harnessGeneration: record.harnessGeneration ? {...record.harnessGeneration} : null,
+            harnessGeneration: record.state === 'running' && record.harnessGeneration ? {...record.harnessGeneration} : null,
             windowPlacement  : record.windowPlacement ? structuredClone(record.windowPlacement) : null
         };
     }

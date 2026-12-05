@@ -215,5 +215,44 @@ test.describe('wireFleetHarnessAcquisition', () => {
         expect(antigravity.retireReason).toBeUndefined();
         expect(claude).toMatchObject({state: 'failed', reason: 'record-fetch-failed', retired: [], retireReason: 'the lease of seat \'seat\' could not be read'});
         expect(codex).toMatchObject({state: 'checked', outcome: 'up-to-date', retired: [], retireReason: 'ledger-invalid'})
+    });
+
+    test('onUpdate fires on state changes, admissions, rejections, and failures without repeating steady up-to-date polls or breaking on callback errors', async () => {
+        let round = 0;
+        const
+            updates = [],
+            handle  = wire({
+                context  : contextFor(['antigravity', 'claude-desktop']),
+                acquirers: {
+                    'antigravity'   : acquirer('antigravity', [], () => ({status: 'up-to-date', version: '2.38.0'})),
+                    'claude-desktop': acquirer('claude-desktop', [], () => round === 1
+                        ? {status: 'rejected', version: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'}
+                        : {status: 'admitted', version: '18.35363.2'})
+                },
+                onUpdate : (entry, previous) => {
+                    updates.push({family: entry.family, state: entry.state, outcome: entry.outcome, prevState: previous?.state ?? null});
+                    if (entry.family === 'claude-desktop' && entry.outcome === 'rejected') throw new Error('topic listener blew up')
+                }
+            });
+
+        handles.push(handle);
+
+        round = 1;
+        await handle.pulse();
+
+        expect([...updates].sort((a, b) => a.family.localeCompare(b.family))).toEqual([
+            {family: 'antigravity',    state: 'checked',      outcome: 'up-to-date', prevState: 'pending'},
+            {family: 'claude-desktop', state: 'checked',      outcome: 'rejected',   prevState: 'pending'},
+            {family: 'codex-desktop',  state: 'not-opted-in', outcome: undefined,    prevState: 'pending'}
+        ]);
+
+        updates.length = 0;
+        round = 2;
+        await handle.pulse();
+
+        // antigravity stayed steady up-to-date and codex stayed not-opted-in; claude-desktop admitted and fired
+        expect(updates).toEqual([
+            {family: 'claude-desktop', state: 'checked', outcome: 'admitted', prevState: 'checked'}
+        ])
     })
 });

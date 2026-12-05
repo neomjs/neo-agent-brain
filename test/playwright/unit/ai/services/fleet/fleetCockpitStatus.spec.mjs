@@ -870,4 +870,45 @@ test.describe('fleetCockpitStatus - Body-side cockpit DTO contract', () => {
             expect(lanesNow()).toEqual([null, '🖖 [lane-claim] Institution #508 build', 'neo-agent-brain#1046 Roster lanes']);
         });
     });
+
+    test('hoists harnessGenerations and projects per-seat harnessUpdateAvailable strictly from runtime Start eligibility and running state (#2103)', () => {
+        const
+            generations = [
+                {family: 'claude-desktop', optedIn: true, state: 'checked', outcome: 'rejected', selectedVersion: '6.6395.1', candidateVersion: '18.35363.2', selected: {generationId: 'new', shortVersion: '18.35363.2', buildVersion: '18.35363.2'}, reason: 'probe-refused:app-contract-marker-missing', recentRejections: []}
+            ],
+            snapshot    = createFleetCockpitStatus({
+                agents            : [
+                    {id: 'ada',    harnessType: 'claude-desktop'},
+                    {id: 'grace',  harnessType: 'claude-desktop'},
+                    {id: 'vega',   harnessType: 'claude-desktop'},
+                    {id: 'custom', harnessType: 'claude-desktop'}
+                ],
+                harnessGenerations: generations,
+                runtimeStatus     : [
+                    {agentId: 'ada',    state: 'running', running: true,  harnessGeneration: {family: 'claude-desktop', generationId: 'old', shortVersion: '6.6395.1', buildVersion: '6.6395.1'}, selectedHarnessGeneration: {generationId: 'new', shortVersion: '18.35363.2', buildVersion: '18.35363.2'}},
+                    {agentId: 'grace',  state: 'running', running: true,  harnessGeneration: {family: 'claude-desktop', generationId: 'new', shortVersion: '18.35363.2', buildVersion: '18.35363.2'}, selectedHarnessGeneration: {generationId: 'new', shortVersion: '18.35363.2', buildVersion: '18.35363.2'}},
+                    // Stopped row still carrying a prior harnessGeneration pin must never project a running pin.
+                    {agentId: 'vega',   state: 'stopped', running: false, harnessGeneration: {family: 'claude-desktop', generationId: 'old', shortVersion: '6.6395.1', buildVersion: '6.6395.1'}, selectedHarnessGeneration: {generationId: 'new', shortVersion: '18.35363.2', buildVersion: '18.35363.2'}},
+                    // Custom-launch seat without runtime.selectedHarnessGeneration must never guess from family selection.
+                    {agentId: 'custom', state: 'running', running: true,  harnessGeneration: {family: 'claude-desktop', generationId: 'old', shortVersion: '6.6395.1', buildVersion: '6.6395.1'}}
+                ]
+            });
+
+        expect(snapshot.harnessGenerations).toEqual(generations);
+        expect(snapshot.rows.map(row => ({
+            id             : row.id,
+            running        : row.harnessGeneration?.shortVersion ?? null,
+            selected       : row.selectedHarnessGeneration?.shortVersion ?? null,
+            updateAvailable: row.harnessUpdateAvailable
+        }))).toEqual([
+            {id: 'ada',    running: '6.6395.1',   selected: '18.35363.2', updateAvailable: true},
+            {id: 'grace',  running: '18.35363.2', selected: '18.35363.2', updateAvailable: false},
+            {id: 'vega',   running: null,         selected: '18.35363.2', updateAvailable: false},
+            {id: 'custom', running: '6.6395.1',   selected: null,         updateAvailable: false}
+        ]);
+
+        const unwired = createFleetCockpitStatus({agents: [{id: 'ada'}]});
+        expect(unwired.harnessGenerations).toBeNull();
+        expect(unwired.rows[0]).toMatchObject({harnessGeneration: null, selectedHarnessGeneration: null, harnessUpdateAvailable: false})
+    });
 })

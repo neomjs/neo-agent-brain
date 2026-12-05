@@ -1099,6 +1099,26 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         expect(dto.capabilities.runtime.state).toBe('wired');
     });
 
+    test('fleetRoster forwards manager.fleetHarnessGenerations into cockpit DTO and tolerates absent producer (#2103)', async () => {
+        const summary = [{family: 'claude-desktop', optedIn: true, state: 'checked', outcome: 'rejected', selectedVersion: '6.6395.1', candidateVersion: '18.35363.2', reason: 'probe-refused:app-contract-marker-missing', ledgerError: null, recentRejections: []}];
+
+        registryStub.listAgents             = () => [{id: 'ada', githubUsername: 'neo-opus-ada', harnessType: 'claude-desktop'}];
+        managerStub.fleetRepoStatus         = () => [];
+        managerStub.fleetRuntimeStatus      = () => [];
+        managerStub.fleetHarnessGenerations = () => { calls.push(['fleetHarnessGenerations']); return summary };
+
+        const dto = await FleetControlBridge.fleetRoster();
+
+        expect(calls).toContainEqual(['fleetHarnessGenerations']);
+        expect(dto.harnessGenerations).toEqual(summary);
+        expect(dto.rows[0].selectedHarnessGeneration).toBeNull();
+
+        delete managerStub.fleetHarnessGenerations;
+        const unwired = await FleetControlBridge.fleetRoster();
+
+        expect(unwired.harnessGenerations).toBeNull()
+    });
+
     test('fleetRoster reads non-Neo display facts from the presence plane without leaking local team seeds', async () => {
         registryStub.listAgents = () => [
             {id: 'alpha',       githubUsername: 'acme-alpha',     harnessType: 'opencode'},
