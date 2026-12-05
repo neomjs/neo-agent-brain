@@ -555,6 +555,71 @@ test.describe('shared PID and same-namespace epoch liveness', () => {
 test.describe('guarded file lease core (sync + async)', () => {
     const isExpired = nowMs => lease => !lease || toEpochMs(lease.expiresAt) <= nowMs;
 
+    const contentionFs = {
+        ...fs,
+        rename: async (...args) => {
+            try {
+                return await fs.rename(...args);
+            } catch (error) {
+                if (error.code === 'EPERM' && fs.pathExistsSync(args[1])) error.code = 'EEXIST';
+                throw error;
+            }
+        },
+        renameSync: (...args) => {
+            try {
+                return fs.renameSync(...args);
+            } catch (error) {
+                if (error.code === 'EPERM' && fs.pathExistsSync(args[1])) error.code = 'EEXIST';
+                throw error;
+            }
+        }
+    };
+
+    test('sync acquire reports acquired/held and missing lease status on inspect and renew (sync + async)', async () => {
+        const dir = tmpDir();
+
+        try {
+            const leasePath = path.join(dir, 'sync-and-missing.json');
+            const expiresAt = new Date(T0 + TTL).toISOString();
+            const isStale   = isExpired(T0);
+
+            expect(inspectGuardedFileLeaseSync({leasePath, isStale})).toMatchObject({
+                status: 'missing',
+                active: false,
+                stale : false,
+                lease : null
+            });
+
+            await expect(renewGuardedFileLease({
+                leasePath,
+                token            : 'owner-1',
+                isStale,
+                buildRenewedLease: cur => cur
+            })).resolves.toMatchObject({status: 'missing', renewed: false});
+
+            expect(renewGuardedFileLeaseSync({
+                leasePath,
+                token            : 'owner-1',
+                isStale,
+                buildRenewedLease: cur => cur
+            })).toMatchObject({status: 'missing', renewed: false});
+
+            expect(acquireGuardedFileLeaseSync({
+                leasePath,
+                lease: {token: 'owner-1', expiresAt},
+                isStale
+            })).toMatchObject({status: 'acquired', acquired: true, lease: {token: 'owner-1'}});
+
+            expect(acquireGuardedFileLeaseSync({
+                leasePath,
+                lease: {token: 'contender', expiresAt},
+                isStale
+            })).toMatchObject({status: 'held', acquired: false, lease: {token: 'owner-1'}});
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
     test('stale takeover and malformed-record reclaim work identically across async and sync paths', async () => {
         const dir = tmpDir();
 
@@ -888,6 +953,325 @@ test.describe('guarded file lease core (sync + async)', () => {
 
             // Lease file remains completely intact after every refused operation
             expect(await fs.readFile(leasePath, 'utf8')).toBe(original);
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('stale takeover is identity-preserving across concurrent reclaimers', async () => {
+        const dir       = tmpDir();
+        const leasePath = path.join(dir, 'two-reclaimers.json');
+        const staleAt   = new Date(T0 - 1000).toISOString();
+        const freshAt   = new Date(T0 + TTL).toISOString();
+        const isStale   = isExpired(T0);
+
+        try {
+            await fs.writeJson(leasePath, {token: 'stale-token', expiresAt: staleAt});
+
+            let bAtTakeover,
+                releaseB;
+            const bArrived = new Promise(resolve => { bAtTakeover = resolve; });
+            const bGate    = new Promise(resolve => { releaseB = resolve; });
+            const gatedFs  = {
+                ...fs,
+                async mkdir(...args) {
+                    bAtTakeover();
+                    await bGate;
+                    return fs.mkdir(...args);
+                }
+            };
+
+            const contenderB = acquireGuardedFileLease({
+                leasePath,
+                lease   : {token: 'token-b', expiresAt: freshAt},
+                fsModule: gatedFs,
+                isStale
+            });
+            await bArrived;
+
+            const resultA = await acquireGuardedFileLease({
+                leasePath,
+                lease: {token: 'token-a', expiresAt: freshAt},
+                isStale
+            });
+            expect(resultA).toMatchObject({acquired: true, status: 'acquired-after-stale'});
+
+            releaseB();
+            const resultB = await contenderB;
+            expect(resultB).toMatchObject({acquired: false, status: 'held'});
+            expect((await fs.readJson(leasePath)).token).toBe('token-a');
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('async and sync stale recovery defer when the lease is replaced after stale observation', async () => {
+        const dir     = tmpDir();
+        const staleAt = new Date(T0 - 1000).toISOString();
+        const freshAt = new Date(T0 + TTL).toISOString();
+        const isStale = isExpired(T0);
+
+        try {
+            const asyncPath = path.join(dir, 'async-swap.json');
+            await fs.writeJson(asyncPath, {token: 'stale-token', expiresAt: staleAt});
+            let asyncSwapped = false;
+            const asyncRes   = await acquireGuardedFileLease({
+                leasePath: asyncPath,
+                lease    : {token: 'reclaimer', expiresAt: freshAt},
+                isStale,
+                fsModule : {
+                    ...fs,
+                    async mkdir(...args) {
+                        if (!asyncSwapped) {
+                            asyncSwapped = true;
+                            await fs.writeJson(asyncPath, {token: 'fresh-async', expiresAt: freshAt});
+                        }
+                        return fs.mkdir(...args);
+                    }
+                }
+            });
+            expect(asyncRes).toMatchObject({acquired: false, status: 'held'});
+            expect((await fs.readJson(asyncPath)).token).toBe('fresh-async');
+
+            const syncPath = path.join(dir, 'sync-swap.json');
+            fs.writeJsonSync(syncPath, {token: 'stale-token', expiresAt: staleAt});
+            let syncSwapped = false;
+            const syncRes   = acquireGuardedFileLeaseSync({
+                leasePath: syncPath,
+                lease    : {token: 'reclaimer', expiresAt: freshAt},
+                isStale,
+                fsModule : {
+                    ...fs,
+                    mkdirSync(...args) {
+                        if (!syncSwapped) {
+                            syncSwapped = true;
+                            fs.writeJsonSync(syncPath, {token: 'fresh-sync', expiresAt: freshAt});
+                        }
+                        return fs.mkdirSync(...args);
+                    }
+                }
+            });
+            expect(syncRes).toMatchObject({acquired: false, status: 'held'});
+            expect(fs.readJsonSync(syncPath).token).toBe('fresh-sync');
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('async and sync release cannot remove a replacement owner installed after release began', async () => {
+        const dir     = tmpDir();
+        const freshAt = new Date(T0 + TTL).toISOString();
+        const isStale = isExpired(T0);
+
+        try {
+            const asyncPath = path.join(dir, 'async-release-swap.json');
+            await fs.writeJson(asyncPath, {token: 'old-token', expiresAt: freshAt});
+            let asyncSwapped = false;
+            const asyncRes   = await releaseGuardedFileLease({
+                leasePath: asyncPath,
+                token    : 'old-token',
+                isStale,
+                fsModule : {
+                    ...fs,
+                    async mkdir(...args) {
+                        if (!asyncSwapped) {
+                            asyncSwapped = true;
+                            await fs.writeJson(asyncPath, {token: 'replacement-async', expiresAt: freshAt});
+                        }
+                        return fs.mkdir(...args);
+                    }
+                }
+            });
+            expect(asyncRes).toMatchObject({status: 'not-owner', released: false});
+            expect((await fs.readJson(asyncPath)).token).toBe('replacement-async');
+
+            const syncPath = path.join(dir, 'sync-release-swap.json');
+            fs.writeJsonSync(syncPath, {token: 'old-token', expiresAt: freshAt});
+            let syncSwapped = false;
+            const syncRes   = releaseGuardedFileLeaseSync({
+                leasePath: syncPath,
+                token    : 'old-token',
+                isStale,
+                fsModule : {
+                    ...fs,
+                    mkdirSync(...args) {
+                        if (!syncSwapped) {
+                            syncSwapped = true;
+                            fs.writeJsonSync(syncPath, {token: 'replacement-sync', expiresAt: freshAt});
+                        }
+                        return fs.mkdirSync(...args);
+                    }
+                }
+            });
+            expect(syncRes).toMatchObject({status: 'not-owner', released: false});
+            expect(fs.readJsonSync(syncPath).token).toBe('replacement-sync');
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('lifecycle guard serializes stale recovery against release', async () => {
+        const dir       = tmpDir();
+        const leasePath = path.join(dir, 'guard-serialization.json');
+        const staleAt   = new Date(T0 - 1000).toISOString();
+        const freshAt   = new Date(T0 + TTL).toISOString();
+        const isStale   = isExpired(T0);
+
+        try {
+            await fs.writeJson(leasePath, {token: 'stale-token', expiresAt: staleAt});
+
+            let rAtUnlink,
+                releaseR;
+            const rArrived = new Promise(resolve => { rAtUnlink = resolve; });
+            const rGate    = new Promise(resolve => { releaseR = resolve; });
+            const gatedFs  = {
+                ...fs,
+                async unlink(...args) {
+                    rAtUnlink();
+                    await rGate;
+                    return fs.unlink(...args);
+                }
+            };
+
+            const reclaimer = acquireGuardedFileLease({
+                leasePath,
+                lease   : {token: 'token-r', expiresAt: freshAt},
+                fsModule: gatedFs,
+                isStale
+            });
+            await rArrived;
+
+            const releaseAttempt = releaseGuardedFileLease({leasePath, token: 'stale-token', isStale});
+            await new Promise(resolve => setTimeout(resolve, 50));
+            releaseR();
+
+            const [reclaimResult, releaseResult] = await Promise.all([reclaimer, releaseAttempt]);
+            expect(reclaimResult).toMatchObject({acquired: true, status: 'acquired-after-stale'});
+            expect(releaseResult).toMatchObject({status: 'not-owner', released: false});
+            expect((await fs.readJson(leasePath)).token).toBe('token-r');
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('live contended lifecycle guard defers acquire and rejects release/renew with guard path (sync + async)', async () => {
+        const dir       = tmpDir();
+        const leasePath = path.join(dir, 'contended-guard.json');
+        const guardPath = `${leasePath}${LIFECYCLE_GUARD_SUFFIX}`;
+        const staleAt   = new Date(T0 - 1000).toISOString();
+        const freshAt   = new Date(T0 + TTL).toISOString();
+        const isStale   = isExpired(T0);
+
+        try {
+            await fs.writeJson(leasePath, {token: 'stale-token', expiresAt: staleAt});
+            await fs.ensureDir(guardPath);
+            const liveOwnerFile = path.join(guardPath, 'owner-live-peer');
+            await fs.writeFile(liveOwnerFile, '', 'utf8');
+
+            const acquireResult = await acquireGuardedFileLease({
+                leasePath,
+                lease            : {token: 'token-c', expiresAt: freshAt},
+                guardStaleAfterMs: 60_000,
+                fsModule         : contentionFs,
+                isStale
+            });
+            expect(acquireResult).toMatchObject({acquired: false, status: 'held', guardContended: true});
+            expect((await fs.readJson(leasePath)).token).toBe('stale-token');
+            expect(await fs.pathExists(liveOwnerFile)).toBe(true);
+
+            await Promise.all([
+                expect(releaseGuardedFileLease({
+                    leasePath,
+                    token            : 'stale-token',
+                    guardStaleAfterMs: 60_000,
+                    fsModule         : contentionFs,
+                    isStale
+                })).rejects.toThrow(guardPath),
+                expect(renewGuardedFileLease({
+                    leasePath,
+                    token            : 'stale-token',
+                    buildRenewedLease: cur => cur,
+                    guardStaleAfterMs: 60_000,
+                    fsModule         : contentionFs,
+                    isStale
+                })).rejects.toThrow(guardPath)
+            ]);
+
+            expect(() => releaseGuardedFileLeaseSync({
+                leasePath,
+                token            : 'stale-token',
+                guardStaleAfterMs: 60_000,
+                fsModule         : contentionFs,
+                isStale
+            })).toThrow(guardPath);
+
+            expect(() => renewGuardedFileLeaseSync({
+                leasePath,
+                token            : 'stale-token',
+                buildRenewedLease: cur => cur,
+                guardStaleAfterMs: 60_000,
+                fsModule         : contentionFs,
+                isStale
+            })).toThrow(guardPath);
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('evicted stalled holder during acquireGuardedFileLease defers instead of mutating the successor', async () => {
+        const dir       = tmpDir();
+        const leasePath = path.join(dir, 'evicted-acquire.json');
+        const guardPath = `${leasePath}${LIFECYCLE_GUARD_SUFFIX}`;
+        const staleAt   = new Date(T0 - 1000).toISOString();
+        const freshAt   = new Date(T0 + TTL).toISOString();
+        const isStale   = isExpired(T0);
+
+        try {
+            await fs.writeJson(leasePath, {token: 'stale-token', expiresAt: staleAt});
+
+            let hAtProbe,
+                releaseH,
+                hPaused = false;
+            const hArrived = new Promise(resolve => { hAtProbe = resolve; });
+            const hGate    = new Promise(resolve => { releaseH = resolve; });
+            const fsForH   = {
+                ...fs,
+                async stat(target, ...rest) {
+                    if (!hPaused && typeof target === 'string'
+                        && target.startsWith(guardPath) && path.basename(target).startsWith('owner-')) {
+                        hPaused = true;
+                        hAtProbe();
+                        await hGate;
+                    }
+                    return fs.stat(target, ...rest);
+                }
+            };
+
+            const holder = acquireGuardedFileLease({
+                leasePath,
+                lease            : {token: 'token-h', expiresAt: freshAt},
+                fsModule         : fsForH,
+                guardStaleAfterMs: 200,
+                isStale
+            });
+            await hArrived;
+
+            const [hOwnerName] = (await fs.readdir(guardPath)).filter(name => name.startsWith('owner-'));
+            const past         = new Date(Date.now() - 60_000);
+            await fs.utimes(path.join(guardPath, hOwnerName), past, past);
+
+            const successor = await acquireGuardedFileLease({
+                leasePath,
+                lease            : {token: 'token-s', expiresAt: freshAt},
+                guardStaleAfterMs: 200,
+                isStale
+            });
+            expect(successor).toMatchObject({acquired: true});
+
+            releaseH();
+            const resultH = await holder;
+            expect(resultH).toMatchObject({acquired: false, status: 'held', guardEvicted: true});
+            expect((await fs.readJson(leasePath)).token).toBe('token-s');
         } finally {
             await fs.remove(dir);
         }

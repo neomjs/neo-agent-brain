@@ -1,7 +1,7 @@
 import {test, expect}                             from '@playwright/test';
 import Neo                                        from 'neo.mjs/src/Neo.mjs';
 import * as core                                  from 'neo.mjs/src/core/_export.mjs';
-import {mkdtemp, rm, readFile, writeFile, access} from 'fs/promises';
+import {mkdtemp, rm, readFile, writeFile} from 'fs/promises';
 import os                                         from 'os';
 import path                                       from 'path';
 
@@ -162,44 +162,5 @@ test.describe('Neo.ai.daemons.embed.drainLock', () => {
         })).toThrow(DrainLockHeldError);
 
         expect(await holderNow()).toMatchObject({pid: 4242, ownerToken: 'live-holder-token'});
-    });
-
-    test('AC2: equal numeric pids never self-deadlock — token identity governs, a dead probe still reclaims', async () => {
-        acquireDrainLock({dir, owner: 'in-process', pid: 4242, isAlive: alive});
-
-        // Equal numeric pid with the probe ALIVE: identity is the opaque owner token, never the
-        // pid — cross-namespace holders collide numerically (a host and a container can both be
-        // pid 4242), so this claimant is NOT "ours" and must refuse rather than "reclaim itself".
-        expect(() => acquireDrainLock({dir, owner: 'in-process', pid: 4242, isAlive: alive}))
-            .toThrow(DrainLockHeldError);
-
-        // The genuine restart case: the old process is GONE (probe dead), so its leftover
-        // reclaims regardless of the numeric pid.
-        const handle = acquireDrainLock({dir, owner: 'in-process', pid: 4242, isAlive: dead});
-
-        expect(handle.pid).toBe(4242);
-        handle.release();
-    });
-
-    test('AC3: release removes the lock only when still ours, and is idempotent', async () => {
-        const handle = acquireDrainLock({dir, owner: 'daemon', pid: 4242, isAlive: dead});
-
-        handle.release();
-        await expect(access(lockPath())).rejects.toThrow(); // file gone
-
-        handle.release(); // idempotent — no throw, no resurrection
-        await expect(access(lockPath())).rejects.toThrow();
-    });
-
-    test('AC3: a displaced host’s late release never clobbers a successor’s lock', async () => {
-        const first  = acquireDrainLock({dir, owner: 'daemon', pid: 4242, isAlive: dead});
-        const second = acquireDrainLock({dir, owner: 'daemon', pid: 9001, isAlive: dead}); // reclaims the stale lock
-
-        // The displaced first host releasing late must NOT delete the successor's lock.
-        first.release();
-
-        expect((await holderNow()).pid).toBe(9001);
-        second.release();
-        await expect(access(lockPath())).rejects.toThrow();
     });
 });
