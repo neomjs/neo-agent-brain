@@ -17,11 +17,11 @@ import {
     buildBootDescriptor, deriveEd25519Spki, expectedLineageHead, inspectPrivateCustodyFile,
     provisionFamilyPublicationTrust, resolveOriginalProvisioningRun, writePrivateCustodyFile
 } from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
-import {RECIPE_STEPS, RECIPE_VERSION, STEP_STATUSES, evaluateRecipe}                 from '../../../../../../ai/services/fleet/firstRunRecipe.mjs';
-import {EFFECT_IDS, createHost, persistSetupRecord, recordConsent}                   from '../../../../../../ai/services/fleet/hostEffects.mjs';
-import {presets}                                                                     from '../../../../../../ai/services/fleet/placementPresets.mjs';
-import {createPlaneWitnessClient}                                                    from '../../../../../../ai/services/fleet/planeWitnessClient.mjs';
-import {inspectPreservedPublicationEnv, performEffects, provisionPublicationInSetup} from '../../../../../../ai/services/fleet/setupOrchestration.mjs';
+import {RECIPE_STEPS, RECIPE_VERSION, STEP_STATUSES, evaluateRecipe}                                from '../../../../../../ai/services/fleet/firstRunRecipe.mjs';
+import {EFFECT_IDS, createHost, persistSetupRecord, recordConsent}                                  from '../../../../../../ai/services/fleet/hostEffects.mjs';
+import {presets}                                                                                    from '../../../../../../ai/services/fleet/placementPresets.mjs';
+import {createPlaneWitnessClient}                                                                   from '../../../../../../ai/services/fleet/planeWitnessClient.mjs';
+import {inspectPreservedPublicationEnv, performEffects, provisionPublicationInSetup, settlePending} from '../../../../../../ai/services/fleet/setupOrchestration.mjs';
 import {
     RECEIPT_OUTCOMES, RETIRE_REASONS, createSetupRecord, describeRecordProblem,
     findReceipt, retireCurrentProof, setupRecordPath, withClass9, withClass9Failure, withReceipt
@@ -891,7 +891,7 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
         });
     });
 
-    test('verify-only, write-env-only, observed-only foreign, legacy unrecorded-input, mismatched-key, and unbound single compose-up stay read-only without provisioning', async () => {
+    test('verify-only, write-env-only, observed-only foreign, legacy unrecorded-input, mismatched-key, and unbound single compose-up perform zero publication writes or custody changes', async () => {
         const runIsolatedEnvCheck = async (fixture, {record, recordPath = fixture.recordPath, evaluation, effectId, createPlaneClient, expectedComposeDelta, expectedEnvDelta, expectedReads, expectReceipt = true}) => {
             const envBytesBefore        = await fs.readFile(fixture.envPath), envLogLenBefore = fixture.envLog.length, composeLenBefore = fixture.composeLog.length, reports = [];
             let   envWriteCalls         = 0;
@@ -912,7 +912,7 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             expect(after.class9).toBeUndefined();
         };
 
-        // 1. verify-only on an unprovisioned ready plane stays strictly read-only
+        // 1. verify-only on an unprovisioned ready plane performs zero publication writes or custody changes
         await withFixture(async fixture => {
             const readyRecord = await fixture.runEffects({effectIds: [EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp, EFFECT_IDS.registerForge], createPlaneClient: null});
             expect(fixture.composeLog).toHaveLength(1);
@@ -1092,6 +1092,106 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             expect(settledEval.steps.find(s => s.id === EFFECT_IDS.writeEnv)).toMatchObject({status: STEP_STATUSES.ok, receipt: RECEIPT_OUTCOMES.accepted});
             expect(settledEval.steps.find(s => s.id === EFFECT_IDS.composeUp)).toMatchObject({status: STEP_STATUSES.ok, receipt: RECEIPT_OUTCOMES.accepted});
         });
+
+        // 4. Thrown receipt persistence during Phase-1 compose-up preserves accepted write-env + durable pending compose-up receipts for reconciliation (both readable and unreadable disk recovery)
+        for (const simulateUnreadableAfterThrow of [false, true]) {
+            await withFixture(async fixture => {
+                const preCompose     = await fixture.runEffects({effectIds: [EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv], createPlaneClient: null});
+                const resolvedRecord = path.resolve(fixture.recordPath);
+                const baseFs         = fixture.host.fsModule;
+                let   throwFinalSave = true, failReadsAfterThrow = false, renamesAfterThrow = 0, mintCalls = 0;
+                const countedMint    = async () => { mintCalls++; return mintEd25519Base64Url(); };
+
+                const persistenceThrowHost = createHost({
+                    fsModule: {
+                        ...baseFs,
+                        readFile: async (filePath, encoding) => {
+                            if (failReadsAfterThrow && path.resolve(filePath) === resolvedRecord) {
+                                throw Object.assign(new Error('simulated transient record read error'), {code: 'EIO'});
+                            }
+                            return baseFs.readFile(filePath, encoding);
+                        },
+                        rename: async (src, dst) => {
+                            if (path.resolve(dst) === resolvedRecord) {
+                                if (!throwFinalSave && simulateUnreadableAfterThrow) {
+                                    renamesAfterThrow++;
+                                }
+                                if (throwFinalSave) {
+                                    const candidate    = JSON.parse(await baseFs.readFile(src, 'utf8'));
+                                    const currentDisk  = JSON.parse(await baseFs.readFile(resolvedRecord, 'utf8'));
+                                    const envRec       = findReceipt(candidate, EFFECT_IDS.writeEnv);
+                                    const composeRec   = findReceipt(candidate, EFFECT_IDS.composeUp);
+                                    const prevCompose  = findReceipt(currentDisk, EFFECT_IDS.composeUp);
+                                    const hasPhase1Env = (await baseFs.readFile(fixture.envPath, 'utf8').catch(() => '')).includes('NEO_IDENTITY_PUBLICATION_BOOT=');
+                                    if (hasPhase1Env && envRec?.outcome === RECEIPT_OUTCOMES.accepted &&
+                                        prevCompose?.outcome === RECEIPT_OUTCOMES.pending &&
+                                        composeRec?.outcome === RECEIPT_OUTCOMES.accepted) {
+                                        throwFinalSave      = false;
+                                        failReadsAfterThrow = simulateUnreadableAfterThrow;
+                                        throw Object.assign(new Error('simulated record persistence failure after pending compose receipt'), {code: 'EIO'});
+                                    }
+                                }
+                            }
+                            return baseFs.rename(src, dst);
+                        }
+                    },
+                    now     : fixture.host.now,
+                    platform: fixture.host.platform,
+                    run     : fixture.host.run,
+                    uid     : fixture.host.uid
+                });
+
+                const reports1 = [];
+                await fixture.runEffects({
+                    record     : preCompose, host: persistenceThrowHost, effectIds: [EFFECT_IDS.composeUp], createPlaneClient: null,
+                    report     : msg => reports1.push(msg),
+                    publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, generateKeyPair: countedMint, mintAttemptId: () => 'attempt-persist-throw', mintKid: () => 'gen-persist-throw'}
+                });
+
+                expect(throwFinalSave).toBe(false);
+                expect(reports1).toHaveLength(1);
+                expect(mintCalls).toBe(0);
+
+                // Durable disk record MUST retain BOTH the Phase-1 accepted write-env receipt AND the pending compose-up receipt
+                const diskAfterThrow = JSON.parse(await fs.readFile(fixture.recordPath, 'utf8'));
+                const envReceipt     = findReceipt(diskAfterThrow, EFFECT_IDS.writeEnv);
+                const composeReceipt = findReceipt(diskAfterThrow, EFFECT_IDS.composeUp);
+                expect(envReceipt?.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+                expect(envReceipt?.inputKey).not.toBe(findReceipt(preCompose, EFFECT_IDS.writeEnv)?.inputKey);
+                expect(composeReceipt?.outcome).toBe(RECEIPT_OUTCOMES.pending);
+
+                if (simulateUnreadableAfterThrow) {
+                    expect(renamesAfterThrow).toBe(0);
+                    expect(diskAfterThrow.class9.current.reserve.outcome).toBe('dispatched');
+                } else {
+                    expect(diskAfterThrow.class9.current.reserve.outcome).toBe('failed');
+                    expect(diskAfterThrow.class9.failure?.code).toBe('reserve-apply-failed');
+                }
+
+                // Evaluation sees the preserved pending compose-up receipt as reconcileRequired; settlePending reconciles it from live observation before the next single compose-up attempt converges to bound
+                const interruptedEval = await fixture.evaluateHost(diskAfterThrow);
+                expect(interruptedEval.steps.find(s => s.id === EFFECT_IDS.writeEnv)).toMatchObject({status: STEP_STATUSES.ok, receipt: RECEIPT_OUTCOMES.accepted});
+                expect(interruptedEval.steps.find(s => s.id === EFFECT_IDS.composeUp)).toMatchObject({status: STEP_STATUSES.reconcileRequired, receipt: RECEIPT_OUTCOMES.pending});
+                const reconciled = await settlePending({record: diskAfterThrow, recordPath: fixture.recordPath, host: fixture.host, evaluation: interruptedEval});
+                expect(findReceipt(reconciled, EFFECT_IDS.composeUp)?.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+
+                const reports2   = [];
+                const boundRetry = await fixture.runEffects({
+                    record     : reconciled, effectIds: [EFFECT_IDS.composeUp], createPlaneClient: null,
+                    report     : msg => reports2.push(msg),
+                    publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, generateKeyPair: countedMint, mintAttemptId: () => 'attempt-persist-throw', mintKid: () => 'gen-persist-throw'}
+                });
+
+                expect(reports2).toEqual([]);
+                expect(mintCalls).toBe(1);
+                expect(boundRetry.class9.current.consume.outcome).toBe('consumed');
+                expect(boundRetry.class9.failure).toBeUndefined();
+                expectBoundEnv(parseEnvLines(await fs.readFile(fixture.envPath, 'utf8')), fixture.getBootText(), fixture.custodyPath);
+                const convergedEval = await fixture.evaluateHost(boundRetry);
+                expect(convergedEval.steps.find(s => s.id === EFFECT_IDS.writeEnv)).toMatchObject({status: STEP_STATUSES.ok, receipt: RECEIPT_OUTCOMES.accepted});
+                expect(convergedEval.steps.find(s => s.id === EFFECT_IDS.composeUp)).toMatchObject({status: STEP_STATUSES.ok, receipt: RECEIPT_OUTCOMES.accepted});
+            });
+        }
     });
 
     test('fresh run after lost .env refuses before write-env and compose-up across custody-present, bound-lineage, and running-plane-unavailable cases', async () => {

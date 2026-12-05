@@ -497,8 +497,12 @@ export async function provisionFamilyPublicationTrust({
 
             let originRecord, originRecordPath, isCurrentRun, section, attempt;
 
-            const stop = (code, state = 'refused', att = attempt) => Object.freeze({
-                ...(att ? {attemptId: att.attemptId, originRunId: att.originRunId} : {}), code, record: activeRecord, state
+            const stop = (code, state = 'refused', att = attempt, recordUnproved = false) => Object.freeze({
+                ...(att ? {attemptId: att.attemptId, originRunId: att.originRunId} : {}),
+                ...(recordUnproved ? {recordUnproved: true} : {}),
+                code,
+                record: activeRecord,
+                state
             });
             const boundResult = (bootJson, custody, head, reconciled) => Object.freeze({
                 attemptId: attempt.attemptId, bootJson, custodyPath: custody.filePath, fingerprint: custody.fingerprint,
@@ -534,13 +538,31 @@ export async function provisionFamilyPublicationTrust({
                     });
                     if (res?.record && res.record.runId === activeRecord.runId) activeRecord = res.record;
                 } catch (error) {
-                    if (error?.record && error.record.runId === activeRecord.runId) activeRecord = error.record;
-                    const code = safeCode(error?.code, failFallback);
-                    if (failStage) {
-                        attempt[failStage] = {...attempt[failStage], failureCode: code, outcome: 'failed'};
-                        await saveAttempt();
+                    const code     = safeCode(error?.code, failFallback);
+                    const diskSelf = await readSetupRecord(recordPath, {fsModule: host.fsModule}).catch(() => ({record: null, problem: 'unreadable'}));
+                    let   canSave  = true;
+
+                    if (diskSelf.record && !diskSelf.problem && diskSelf.record.runId === activeRecord.runId &&
+                        sameTarget(planeTarget(diskSelf.record.target), normalizedTarget)) {
+                        activeRecord = diskSelf.record;
+                        if (isCurrentRun) originRecord = diskSelf.record;
+                    } else if (error?.record && error.record.runId === activeRecord.runId &&
+                        sameTarget(planeTarget(error.record.target), normalizedTarget)) {
+                        activeRecord = error.record;
+                        if (isCurrentRun) originRecord = error.record;
+                    } else if (isCurrentRun) {
+                        canSave = false;
                     }
-                    return {ok: false, result: stop(code)};
+
+                    if (failStage && canSave) {
+                        attempt[failStage] = {...attempt[failStage], failureCode: code, outcome: 'failed'};
+                        try {
+                            await saveAttempt();
+                        } catch {
+                            canSave = false;
+                        }
+                    }
+                    return {ok: false, result: stop(code, 'refused', attempt, !canSave)};
                 }
                 const w = await observePlaneLineage(readLineage, normalizedTarget);
                 if (w.kind === 'fenced') return {ok: false, result: stop(w.code, 'fenced')};

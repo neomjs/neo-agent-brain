@@ -23,12 +23,12 @@ import {
     observePlaneLineage,
     provisionFamilyPublicationTrust
 }                                                                                             from './familyPublicationProvisioning.mjs';
-import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                                 from './firstRunRecipe.mjs';
-import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt} from './hostEffects.mjs';
-import {presets}                                                                                                                 from './placementPresets.mjs';
-import {createPlaneWitnessClient}                                                                                                from './planeWitnessClient.mjs';
-import {RECEIPT_OUTCOMES, compositionKey, contentDigest, describeBinding, findConsent, findReceipt, withClass9Failure}           from './setupRunRecord.mjs';
-import {performVerify, verifyExits}                                                                                              from './verifyEffect.mjs';
+import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                                                 from './firstRunRecipe.mjs';
+import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt}    from './hostEffects.mjs';
+import {presets}                                                                                                                                 from './placementPresets.mjs';
+import {createPlaneWitnessClient}                                                                                                                from './planeWitnessClient.mjs';
+import {RECEIPT_OUTCOMES, compositionKey, contentDigest, describeBinding, findConsent, findReceipt, readSetupRecord, withClass9Failure}          from './setupRunRecord.mjs';
+import {performVerify, verifyExits}                                                                                                              from './verifyEffect.mjs';
 import {
     resolveWakeSetupPaths,
     selectWakeRecordsStateDir
@@ -418,14 +418,17 @@ export async function performEffects({record, recordPath, host, layout, target, 
         if (pubResult.state !== 'bound') {
             const reason = `family publication trust provisioning stopped (${pubResult.state}: ${pubResult.code})`;
             report(reason);
-            current = await persistClass9Failure({
-                record: current,
-                recordPath,
-                host,
-                state : pubResult.state,
-                code  : pubResult.code,
-                reason
-            });
+            if (!pubResult.recordUnproved) {
+                current = await persistClass9Failure({
+                    record: current,
+                    recordPath,
+                    host,
+                    target,
+                    state : pubResult.state,
+                    code  : pubResult.code,
+                    reason
+                });
+            }
             return {ok: false};
         }
         current = await clearClass9Failure({record: current, recordPath, host});
@@ -841,17 +844,32 @@ export async function settlePending({record, recordPath, host, evaluation}) {
  * @returns {Promise<Object>}
  * @private
  */
-async function persistClass9Failure({record, recordPath, host, state, code, reason}) {
-    const updated = withClass9Failure(record, {
+async function persistClass9Failure({record, recordPath, host, target = null, state, code, reason}) {
+    const disk = await readSetupRecord(recordPath, {fsModule: host.fsModule}).catch(() => ({record: null, problem: 'unreadable'}));
+
+    if (disk.problem) {
+        return record;
+    }
+
+    if (disk.record && (disk.record.runId !== record.runId ||
+        (target && describeBinding(disk.record, {recipeVersion: record.recipeVersion, target}) !== 'bound'))) {
+        return record;
+    }
+
+    const base    = disk.record ?? record;
+    const updated = withClass9Failure(base, {
         state,
         code    : code ?? null,
         reason,
         failedAt: new Date(host.now()).toISOString()
     });
 
-    await persistSetupRecord(recordPath, updated, host);
-
-    return updated;
+    try {
+        await persistSetupRecord(recordPath, updated, host);
+        return updated;
+    } catch {
+        return base;
+    }
 }
 
 /**
