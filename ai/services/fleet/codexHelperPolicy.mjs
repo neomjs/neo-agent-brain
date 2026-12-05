@@ -12,11 +12,11 @@ import {
     verifyCodexHookLauncherCustody
 } from './codexHookLauncher.mjs';
 
-const marker          = '.neo-codex-helper-policy.json',
-      policy          = 'fresh-terra-luna',
-      label           = 'Require fresh Terra or Luna helpers',
-      matcher         = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
-      // Anchor: Institution's codex-hook-launcher parses this literal `helperModels = [...]` list from the sealed generation.
+const marker  = '.neo-codex-helper-policy.json',
+      policy  = 'fresh-terra-luna',
+      label   = 'Require fresh Terra or Luna helpers',
+      matcher = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
+      // Keep the array literal below as the first helperModels assignment; the host launcher extracts it from this file.
       helperModels    = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
       modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
       begin           = '<!-- Fleet Codex helper policy begin -->',
@@ -109,13 +109,13 @@ export async function reconcileCodexHelperPolicy({home, cwd, request, launcherPa
     const configPath  = path.join(home, 'config.toml'),
           hookPath    = path.join(home, 'hooks.json'),
           declaration = {matcher, hooks:[{type:'command', command, timeout:5, statusMessage:label}]},
-          settings = await request('config/read', {includeLayers:true, cwd}),
-          layer = settings.layers.find(entry => entry.name.file === configPath),
-          local = layer?.config ?? {},
-          groups = local.hooks?.PreToolUse ?? [],
-          legacy = helperGroupIndex(groups, command),
-          edits = [],
-          replace = (keyPath, value) => edits.push({keyPath, value, mergeStrategy:'replace'});
+          settings    = await request('config/read', {includeLayers:true, cwd}),
+          layer       = settings.layers.find(entry => entry.name.file === configPath),
+          local       = layer?.config ?? {},
+          groups      = local.hooks?.PreToolUse ?? [],
+          legacy      = helperGroupIndex(groups, command),
+          edits       = [],
+          replace     = (keyPath, value) => edits.push({keyPath, value, mergeStrategy:'replace'});
 
     if (!layer?.version) throw new Error('Missing Codex user configuration layer');
     if (legacy !== -1) {

@@ -5,8 +5,16 @@ import path                                                   from 'node:path';
 import {spawnSync}                                            from 'node:child_process';
 import Database                                               from 'better-sqlite3';
 import {reconcileCodexHelperPolicy, requireCodexHelperPolicy} from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
-import {materializeCodexWakeAdmission}                        from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
-import {withCodexAppServer}                                   from '../../../../../../ai/services/fleet/codexAppServer.mjs';
+import {
+    RUNTIME_GENERATION_PAYLOAD,
+    RUNTIME_GENERATION_RECORD,
+    completeRuntimeGenerationRecord,
+    createRuntimeGenerationRecord,
+    inventoryRuntimePayload,
+    runtimeGenerationIdentity
+} from '../../../../../../ai/services/fleet/runtimeGeneration.mjs';
+import {materializeCodexWakeAdmission} from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
+import {withCodexAppServer}            from '../../../../../../ai/services/fleet/codexAppServer.mjs';
 
 const label = 'Require fresh Terra or Luna helpers';
 
@@ -436,8 +444,8 @@ test('version-free launcher migrates legacy inline -c declarations cleanly, keep
         await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
         let spawns = 0;
         await expect(requireCodexHelperPolicy({
-            agent: {id: 'seat', seatHome, harnessType: 'codex-desktop'},
-            instanceRoot: root, cwd: seatHome, launcherPath,
+            agent        : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot : root, cwd: seatHome, launcherPath,
             resolveBinary: () => { spawns++; return '/bin/false' }
         })).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN'});
         expect(spawns).toBe(0);
@@ -452,5 +460,105 @@ test('version-free launcher migrates legacy inline -c declarations cleanly, keep
         await fs.chmod(hooksDir, 0o700).catch(() => {});
         await fs.chmod(launcherPath, 0o600).catch(() => {});
         await fs.rm(root, {recursive: true, force: true})
+    }
+});
+
+test('sealed shipped codexHelperPolicy.mjs and fresh-helpers.py satisfy the host launcher parser and reach helper-policy dispatch', async ({home}) => {
+    const
+        root          = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-sealed-'))),
+        policyBytes   = await fs.readFile(path.resolve(process.cwd(), 'ai/services/fleet/codexHelperPolicy.mjs')),
+        templateBytes = await fs.readFile(path.resolve(process.cwd(), 'ai/scripts/lifecycle/hooks/codex/fresh-helpers.py')),
+        receipt       = {electronVersion: '43.5.0', owners: {
+            product: {revision: 'a'.repeat(40)}, brain: {revision: 'b'.repeat(40)}, engine: {revision: 'c'.repeat(40)}
+        }},
+        identity       = runtimeGenerationIdentity(receipt),
+        genDir         = path.join(root, identity.id),
+        payloadRoot    = path.join(genDir, RUNTIME_GENERATION_PAYLOAD),
+        runtimeRoot    = path.join(payloadRoot, 'Contents/Resources/organism'),
+        executable     = path.join(payloadRoot, 'Contents/MacOS/Neo Harness'),
+        sealedPolicy   = path.join(runtimeRoot, 'ai/services/fleet/codexHelperPolicy.mjs'),
+        sealedTemplate = path.join(runtimeRoot, 'ai/scripts/lifecycle/hooks/codex/fresh-helpers.py');
+
+    try {
+        await fs.mkdir(path.dirname(sealedPolicy), {recursive: true});
+        await fs.mkdir(path.dirname(sealedTemplate), {recursive: true});
+        await fs.mkdir(path.dirname(executable), {recursive: true});
+        await fs.writeFile(path.join(runtimeRoot, 'organism-build-info.json'), JSON.stringify(receipt));
+        await fs.writeFile(executable, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+        await fs.writeFile(sealedPolicy, policyBytes);
+        await fs.writeFile(sealedTemplate, templateBytes);
+
+        const payload = await inventoryRuntimePayload(payloadRoot, true);
+        for (const [rel, kind, mode] of [...payload.entries].reverse()) {
+            if (kind !== 'link') await fs.chmod(path.join(payloadRoot, rel), mode)
+        }
+        const record = completeRuntimeGenerationRecord(createRuntimeGenerationRecord({
+            identity, payload,
+            runtimeRelativePath   : path.relative(payloadRoot, runtimeRoot),
+            executableRelativePath: path.relative(payloadRoot, executable),
+            createdAt             : '2026-12-05T18:00:00.000Z'
+        }), {
+            platform   : process.platform, arch: process.arch, electronVersion: '43.5.0',
+            nodeVersion: '24.19.0', moduleAbi: '148', launchProtocol: 'neo-fleet-mcp-launch/v1'
+        });
+        await fs.writeFile(path.join(genDir, RUNTIME_GENERATION_RECORD), JSON.stringify(record), {mode: 0o400});
+        await fs.chmod(genDir, 0o500);
+
+        const harnessCode = [
+            'import hashlib, json, os, re, sys',
+            'MODEL_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$", re.IGNORECASE)',
+            'MODEL_SLOT = "set()  # Filled from Fleet\'s allowed helper models before hashing."',
+            'HELPER_MODELS_RE = re.compile(r"\\bhelperModels\\s*=\\s*\\[([^\\]]+)\\]", re.DOTALL)',
+            'QUOTED_STR_RE = re.compile(r"\'([^\'\\\\\\n]+)\'|\\"([^\\"\\\\\\n]+)\\"")',
+            'gen_dir, record_name, payload_name = sys.argv[1], sys.argv[2], sys.argv[3]',
+            'record = json.loads(open(os.path.join(gen_dir, record_name), "r", encoding="utf-8").read())',
+            'payload_dir = os.path.join(gen_dir, payload_name)',
+            'entry_map = {row[0]: row for row in record["entries"]}',
+            'def read_sealed(rel):',
+            '    full = os.path.join(payload_dir, rel)',
+            '    raw = open(full, "rb").read()',
+            '    row = entry_map[rel]',
+            '    assert row[1] == "file" and row[3] == len(raw) and row[4] == hashlib.sha256(raw).hexdigest()',
+            '    return raw.decode("utf-8")',
+            'policy_text = read_sealed(os.path.join(record["runtimeRelativePath"], "ai/services/fleet/codexHelperPolicy.mjs"))',
+            'script_text = read_sealed(os.path.join(record["runtimeRelativePath"], "ai/scripts/lifecycle/hooks/codex/fresh-helpers.py"))',
+            'match = HELPER_MODELS_RE.search(policy_text)',
+            'assert match, "helper-models-missing"',
+            'models = [a or b for a, b in QUOTED_STR_RE.findall(match.group(1))]',
+            'assert models and all(MODEL_SLUG.match(m) for m in models), f"helper-models-invalid:{models!r}"',
+            'assert MODEL_SLOT in script_text, "model-slot-missing"',
+            'rendered = script_text.replace(MODEL_SLOT, "{" + ", ".join(json.dumps(m) for m in models) + "}", 1)',
+            'print(json.dumps({"models": models, "rendered": rendered}))'
+        ].join('\n');
+
+        const parsed = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', harnessCode, genDir, RUNTIME_GENERATION_RECORD, RUNTIME_GENERATION_PAYLOAD], {encoding: 'utf8'});
+        expect(parsed.status, parsed.stderr).toBe(0);
+        const {models, rendered} = JSON.parse(parsed.stdout);
+        expect(models).toEqual(['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna']);
+
+        const dispatch = (tool, args) => {
+            const res = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', rendered, home], {
+                encoding: 'utf8',
+                input   : JSON.stringify({tool_name: tool, tool_input: args})
+            });
+            expect(res.status, res.stderr).toBe(0);
+            return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput.permissionDecision : 'allow'
+        };
+
+        for (const model of models) {
+            expect(dispatch('spawn_agent', {model, fork_turns: 'none'})).toBe('allow');
+            expect(dispatch('spawn_agent', {model, fork_turns: 'all'})).toBe('deny')
+        }
+        expect(dispatch('spawn_agent', {model: 'gpt-6.2-sol', fork_turns: 'none'})).toBe('deny')
+    } finally {
+        const unlock = async file => {
+            const st = await fs.lstat(file);
+            if (st.isDirectory() && !st.isSymbolicLink()) {
+                await fs.chmod(file, 0o700);
+                for (const name of await fs.readdir(file)) await unlock(path.join(file, name))
+            }
+            await fs.rm(file, {recursive: true, force: true})
+        };
+        await unlock(root)
     }
 });
