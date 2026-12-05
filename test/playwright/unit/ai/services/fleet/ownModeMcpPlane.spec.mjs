@@ -13,30 +13,30 @@ setup({
     }
 });
 
-import {test, expect}                    from '@playwright/test';
-import crypto                            from 'node:crypto';
-import fs                                from 'node:fs';
-import os                                from 'node:os';
-import path                              from 'node:path';
-import {z}                               from 'zod';
-import {McpServer}                       from '@modelcontextprotocol/sdk/server/mcp.js';
-import {createMcpExpressApp}             from '@modelcontextprotocol/sdk/server/express.js';
-import {StreamableHTTPServerTransport}   from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import {requireBearerAuth}               from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
-import {InvalidTokenError}               from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import {Client}                          from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport}   from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import Neo                               from 'neo.mjs/src/Neo.mjs';
-import * as core                         from 'neo.mjs/src/core/_export.mjs';
+import {test, expect}                  from '@playwright/test';
+import crypto                          from 'node:crypto';
+import fs                              from 'node:fs';
+import os                              from 'node:os';
+import path                            from 'node:path';
+import {z}                             from 'zod';
+import {McpServer}                     from '@modelcontextprotocol/sdk/server/mcp.js';
+import {createMcpExpressApp}           from '@modelcontextprotocol/sdk/server/express.js';
+import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {requireBearerAuth}             from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
+import {InvalidTokenError}             from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import {Client}                        from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import Neo                             from 'neo.mjs/src/Neo.mjs';
+import * as core                       from 'neo.mjs/src/core/_export.mjs';
 import {
     hashSeatToken,
     readSeatTokenRegistry
 }                                        from '../../../../../../ai/mcp/server/shared/helpers/seatToken.mjs';
-import AuthService                       from '../../../../../../ai/mcp/server/shared/services/AuthService.mjs';
-import FleetLifecycleService             from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
-import FleetManager                      from '../../../../../../ai/services/fleet/FleetManager.mjs';
-import FleetTenantService                from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
-import {startLoopbackPlaneIngress}       from '../../../../../../ai/services/fleet/loopbackPlaneIngress.mjs';
+import AuthService                 from '../../../../../../ai/mcp/server/shared/services/AuthService.mjs';
+import FleetLifecycleService       from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import FleetManager                from '../../../../../../ai/services/fleet/FleetManager.mjs';
+import FleetTenantService          from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
+import {startLoopbackPlaneIngress} from '../../../../../../ai/services/fleet/loopbackPlaneIngress.mjs';
 import {
     createOwnModeSeatTokenProvisioner,
     ensureOwnModeSeatTokenRegistry
@@ -59,8 +59,8 @@ const QUIET_LOGGER = {info: () => {}, warn: () => {}, error: () => {}};
  */
 async function startSeatTokenMcpServer({name, registryPath, planeId, dataRoot, extraTools}) {
     const
-        app        = createMcpExpressApp({allowedHosts: ['127.0.0.1', 'localhost', '[::1]']}),
-        verifier   = AuthService.createSeatTokenVerifier({
+        app      = createMcpExpressApp({allowedHosts: ['127.0.0.1', 'localhost', '[::1]']}),
+        verifier = AuthService.createSeatTokenVerifier({
             aiConfig: {auth: {seatTokenRegistryPath: registryPath}, plane: {id: planeId}},
             logger  : QUIET_LOGGER,
             InvalidTokenError
@@ -390,21 +390,21 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
 
             return {
                 startCalls,
-                isRunning                       : () => false,
-                status                          : id => ({id, running: false, state: 'stopped'}),
-                beginStart                      : () => controller.signal,
-                finishStart                     : () => {},
-                canceledStart                   : id => ({id, state: 'stopped', pid: null, canceled: true, reason: 'stop-requested'}),
-                getInstanceRoot                 : () => '/instances',
-                resolveHarnessGeneration        : async () => null,
-                dependencySkipSignal            : (_id, signal) => signal,
-                resolveResidentMcpEnvironment   : () => ({}),
-                assertRemoteMcpCapability       : async () => ({harnessType: 'codex', binaryPath: '/bin/codex', launchBinaryPath: '/bin/codex'}),
-                inspectPreparedRemoteMcpAdapter : async args => ({harnessType: args.agent.harnessType, inspected: true}),
-                setPendingDependencies          : () => true,
-                setGitIdentity                  : () => true,
-                setRepoOutcomes                 : () => true,
-                getRegistry                     : () => ({
+                isRunning                      : () => false,
+                status                         : id => ({id, running: false, state: 'stopped'}),
+                beginStart                     : () => controller.signal,
+                finishStart                    : () => {},
+                canceledStart                  : id => ({id, state: 'stopped', pid: null, canceled: true, reason: 'stop-requested'}),
+                getInstanceRoot                : () => '/instances',
+                resolveHarnessGeneration       : async () => null,
+                dependencySkipSignal           : (_id, signal) => signal,
+                resolveResidentMcpEnvironment  : () => ({}),
+                assertRemoteMcpCapability      : async () => ({harnessType: 'codex', binaryPath: '/bin/codex', launchBinaryPath: '/bin/codex'}),
+                inspectPreparedRemoteMcpAdapter: async args => ({harnessType: args.agent.harnessType, inspected: true}),
+                setPendingDependencies         : () => true,
+                setGitIdentity                 : () => true,
+                setRepoOutcomes                : () => true,
+                getRegistry                    : () => ({
                     getDataDir       : () => dataDir,
                     getAgent         : id => id === agentId ? agent : null,
                     getDefinition    : id => id === agentId ? agent : null,
@@ -524,15 +524,15 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
             calls       = [],
             provisioner = async () => 'own-mode-seat-token',
             lifecycle   = Object.assign(Object.create(FleetLifecycleService), {
-                pendingStarts     : new Map(),
-                processes         : new Map(),
-                leasesAdopted     : true,
-                getLaunchAdmission: () => ({revocationMark: () => null, revoke: () => null}),
-                adoptLeasedSeats  : () => {},
-                refreshAdoptedSeat: () => {},
-                isRunning         : () => false,
+                pendingStarts       : new Map(),
+                processes           : new Map(),
+                leasesAdopted       : true,
+                getLaunchAdmission  : () => ({revocationMark: () => null, revoke: () => null}),
+                adoptLeasedSeats    : () => {},
+                refreshAdoptedSeat  : () => {},
+                isRunning           : () => false,
                 dependencySkipSignal: (_id, signal) => signal,
-                getRegistry       : () => ({
+                getRegistry         : () => ({
                     getAgent: id => id === 'neo-gemini-julia' ? {id: 'neo-gemini-julia', harnessType: 'codex', launchOwner: 'fleet'} : null
                 })
             });
@@ -598,20 +598,22 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
      * @summary Builds a recording lifecycle stub for `startAgentProvisioned` concurrency tests.
      * @param {String} agentId Seat identifier.
      * @param {String} dataDir Registry data directory.
+     * @param {Object} [options]
+     * @param {String} [options.githubUsername] Provider login for shared-identity seats.
      * @returns {Object}
      */
-    function buildSeatLifecycle(agentId, dataDir) {
+    function buildSeatLifecycle(agentId, dataDir, {githubUsername = agentId} = {}) {
         const
             controller = new AbortController(),
             startCalls = [],
             agent      = {
-                id            : agentId,
-                githubUsername: agentId,
-                harnessType   : 'codex',
-                launchOwner   : 'fleet',
-                seatHome      : `/managed/${agentId}`,
-                mcpTarget     : null,
-                metadata      : {repo: {repoSlug: 'neomjs/neo', cloneUrl: 'https://github.com/neomjs/neo.git'}}
+                id         : agentId,
+                githubUsername,
+                harnessType: 'codex',
+                launchOwner: 'fleet',
+                seatHome   : `/managed/${agentId}`,
+                mcpTarget  : null,
+                metadata   : {repo: {repoSlug: 'neomjs/neo', cloneUrl: 'https://github.com/neomjs/neo.git'}}
             };
 
         return {
@@ -699,9 +701,9 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
     test('concurrent overlapping first Starts for the same seat converge on one binding without evicting the active token', async () => {
         const
             {planeId, dataDir, registryPath, ingress} = await startOwnModePlaneFixture('own-mode-concurrent-same-seat'),
-            realProvisioner  = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
-            provisionerCalls = [],
-            provisioner      = async args => {
+            realProvisioner                           = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
+            provisionerCalls                          = [],
+            provisioner                               = async args => {
                 provisionerCalls.push(args);
                 return realProvisioner(args)
             },
@@ -749,9 +751,9 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
     test('concurrent first Starts for two different seats preserve both seats in registry and authenticate both over HTTP MCP', async () => {
         const
             {planeId, dataDir, registryPath, ingress} = await startOwnModePlaneFixture('own-mode-concurrent-two-seats'),
-            provisioner     = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
-            juliaLifecycle  = buildSeatLifecycle('neo-gemini-julia', dataDir),
-            adaLifecycle    = buildSeatLifecycle('neo-opus-ada', dataDir);
+            provisioner                               = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
+            juliaLifecycle                            = buildSeatLifecycle('neo-gemini-julia', dataDir),
+            adaLifecycle                              = buildSeatLifecycle('neo-opus-ada', dataDir);
 
         await Promise.all([
             startAgentProvisioned(buildStartOptions({
@@ -796,9 +798,9 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
     test('retry recovery after registry write with no encrypted binding rotates the orphaned token and binds cleanly', async () => {
         const
             {planeId, dataDir, registryPath, ingress} = await startOwnModePlaneFixture('own-mode-retry-recovery'),
-            realProvisioner = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
-            mintedTokens    = [],
-            provisioner     = async args => {
+            realProvisioner                           = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
+            mintedTokens                              = [],
+            provisioner                               = async args => {
                 const token = await realProvisioner(args);
                 mintedTokens.push(token);
                 return token
@@ -871,6 +873,69 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
         await verifyLiveMcpEndpoints({
             baseUrl         : ingress.baseUrl,
             token           : recoveredToken,
+            expectedIdentity: '@neo-gemini-julia'
+        })
+    });
+
+    test('two distinct seat IDs sharing one GitHub login bind distinct tokens and both stay valid against /mc/mcp and /kb/mcp', async () => {
+        const
+            {planeId, dataDir, registryPath, ingress} = await startOwnModePlaneFixture('own-mode-shared-identity'),
+            provisioner                               = createOwnModeSeatTokenProvisioner({registryPath, planeId}),
+            seatALifecycle                            = buildSeatLifecycle('neo-gemini-julia-a', dataDir, {githubUsername: 'neo-gemini-julia'}),
+            seatBLifecycle                            = buildSeatLifecycle('neo-gemini-julia-b', dataDir, {githubUsername: 'neo-gemini-julia'});
+
+        await startAgentProvisioned(buildStartOptions({
+            lifecycleService        : seatALifecycle,
+            agentId                 : 'neo-gemini-julia-a',
+            planeBase               : ingress.baseUrl,
+            provisionPlaneCredential: provisioner
+        }));
+
+        await startAgentProvisioned(buildStartOptions({
+            lifecycleService        : seatBLifecycle,
+            agentId                 : 'neo-gemini-julia-b',
+            planeBase               : ingress.baseUrl,
+            provisionPlaneCredential: provisioner
+        }));
+
+        expect(seatALifecycle.startCalls).toHaveLength(1);
+        expect(seatBLifecycle.startCalls).toHaveLength(1);
+
+        const
+            tokenA = seatALifecycle.startCalls[0].opts.resolvedMcpCredential,
+            tokenB = seatBLifecycle.startCalls[0].opts.resolvedMcpCredential;
+
+        expect(tokenA).not.toBe('ghp_seat_forge_pat');
+        expect(tokenB).not.toBe('ghp_seat_forge_pat');
+        expect(tokenA).not.toBe(tokenB);
+
+        expect(FleetTenantService.resolveSeatPlaneCredential({
+            planeBase: ingress.baseUrl,
+            agentId  : 'neo-gemini-julia-a'
+        })?.credential).toBe(tokenA);
+        expect(FleetTenantService.resolveSeatPlaneCredential({
+            planeBase: ingress.baseUrl,
+            agentId  : 'neo-gemini-julia-b'
+        })?.credential).toBe(tokenB);
+
+        const registry = readSeatTokenRegistry(registryPath);
+
+        expect(registry.generation).toBe(3);
+        expect(registry.rows).toHaveLength(2);
+        expect(registry.rows.map(row => row.seatId).sort()).toEqual([
+            'neo-gemini-julia-a',
+            'neo-gemini-julia-b'
+        ]);
+        expect(registry.rows.every(row => row.agentIdentityNodeId === 'AGENT_IDENTITY:@neo-gemini-julia')).toBe(true);
+
+        await verifyLiveMcpEndpoints({
+            baseUrl         : ingress.baseUrl,
+            token           : tokenA,
+            expectedIdentity: '@neo-gemini-julia'
+        });
+        await verifyLiveMcpEndpoints({
+            baseUrl         : ingress.baseUrl,
+            token           : tokenB,
             expectedIdentity: '@neo-gemini-julia'
         })
     })

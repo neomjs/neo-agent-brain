@@ -74,7 +74,7 @@ import {assertFleetPlaneAdmissionBearerClass,
         assertFleetViewerMcAuthorizationClass,
         declaresFleetPlaneBearer}                                         from './fleetServer.mjs';
 import {assertNonComposedFleetHasNoPublicationCustody}     from './familyPublicationIssuer.mjs';
-import {normalizeLoopbackPlaneBase}                        from './loopbackPlaneIngress.mjs';
+import {assertLoopbackPlaneBase}                           from './loopbackPlaneIngress.mjs';
 import {createOwnModeSeatTokenProvisioner}                 from './ownModeSeatTokenProvisioner.mjs';
 import {openPlaneCredentialChannel, planeCredentialAnswer} from './planeCredentialChannel.mjs';
 import {createPlaneFleetClient}                            from './planeFleetClient.mjs';
@@ -573,15 +573,9 @@ async function boot() {
         };
 
         const rawLocalPlaneBase = AiConfig.fleet.localPlaneBase.trim();
-        let   localPlaneBase    = '';
+        const localPlaneBase    = rawLocalPlaneBase ? assertLoopbackPlaneBase(rawLocalPlaneBase) : '';
 
-        if (rawLocalPlaneBase) {
-            localPlaneBase = normalizeLoopbackPlaneBase(rawLocalPlaneBase);
-
-            if (!localPlaneBase) {
-                throw new Error(`[fleet] fleet.localPlaneBase must be a plain http:// loopback URL without credentials (got "${rawLocalPlaneBase}").`)
-            }
-
+        if (localPlaneBase) {
             FleetManager.planeBase                = localPlaneBase;
             FleetManager.provisionPlaneCredential = createOwnModeSeatTokenProvisioner({
                 registryPath: AiConfig.auth.seatTokenRegistryPath,

@@ -134,7 +134,7 @@ test.describe('ownModeSeatTokenProvisioner', () => {
             'AGENT_IDENTITY:@neo-opus-grace'
         ];
 
-        const results  = await Promise.all(subjects.map(agentIdentityNodeId => provisionOwnModeSeatToken({
+        const results = await Promise.all(subjects.map(agentIdentityNodeId => provisionOwnModeSeatToken({
             registryPath,
             planeId,
             agentIdentityNodeId
@@ -173,6 +173,119 @@ test.describe('ownModeSeatTokenProvisioner', () => {
         expect(verifySeatToken({token, registry, planeId})).toMatchObject({
             ok : true,
             row: {agentIdentityNodeId: 'AGENT_IDENTITY:@neo-gpt-euclid'}
+        })
+    });
+
+    test('provisionOwnModeSeatToken scopes custody by seatId when multiple seats share one agentIdentityNodeId', async () => {
+        const registryPath   = makeTempRegistryPath();
+        const planeId        = 'own-plane-shared-identity';
+        const sharedIdentity = 'AGENT_IDENTITY:@neo-gemini-julia';
+
+        const seatA1 = await provisionOwnModeSeatToken({
+            registryPath,
+            planeId,
+            agentIdentityNodeId: sharedIdentity,
+            seatId             : 'julia-worktree-a',
+            now                : '2026-12-04T13:00:00.000Z'
+        });
+
+        expect(seatA1.seatId).toBe('julia-worktree-a');
+        expect(seatA1.generation).toBe(1);
+
+        const seatB1 = await provisionOwnModeSeatToken({
+            registryPath,
+            planeId,
+            agentIdentityNodeId: sharedIdentity,
+            seatId             : 'julia-worktree-b',
+            now                : '2026-12-04T13:01:00.000Z'
+        });
+
+        expect(seatB1.seatId).toBe('julia-worktree-b');
+        expect(seatB1.generation).toBe(2);
+        expect(seatB1.token).not.toBe(seatA1.token);
+
+        const gen2Registry = readSeatTokenRegistry(registryPath);
+
+        expect(gen2Registry.rows).toHaveLength(2);
+        expect(verifySeatToken({token: seatA1.token, registry: gen2Registry, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-a'}
+        });
+        expect(verifySeatToken({token: seatB1.token, registry: gen2Registry, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-b'}
+        });
+
+        // Rotating seat A invalidates only seat A's previous token while keeping seat B valid.
+        const seatA2 = await provisionOwnModeSeatToken({
+            registryPath,
+            planeId,
+            agentIdentityNodeId: sharedIdentity,
+            seatId             : 'julia-worktree-a',
+            now                : '2026-12-04T13:02:00.000Z'
+        });
+
+        expect(seatA2.generation).toBe(3);
+        expect(seatA2.token).not.toBe(seatA1.token);
+
+        const gen3Registry = readSeatTokenRegistry(registryPath);
+
+        expect(gen3Registry.rows).toHaveLength(2);
+        expect(verifySeatToken({token: seatA1.token, registry: gen3Registry, planeId}))
+            .toEqual({ok: false, reason: 'stale-generation'});
+        expect(verifySeatToken({token: seatA2.token, registry: gen3Registry, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-a'}
+        });
+        expect(verifySeatToken({token: seatB1.token, registry: gen3Registry, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-b'}
+        });
+
+        // Seat-less provisioning preserves seat-bound rows and rotates only seat-less rows for the subject.
+        const seatless = await provisionOwnModeSeatToken({
+            registryPath,
+            planeId,
+            agentIdentityNodeId: sharedIdentity,
+            now                : '2026-12-04T13:03:00.000Z'
+        });
+
+        expect(seatless.seatId).toBeUndefined();
+        expect(readSeatTokenRegistry(registryPath).rows).toHaveLength(3);
+
+        await expect(provisionOwnModeSeatToken({
+            registryPath,
+            planeId,
+            agentIdentityNodeId: sharedIdentity,
+            seatId             : '   '
+        })).rejects.toThrow(/seatId/);
+
+        // Factory forwards agentId as seatId when seatId is not explicitly supplied.
+        const provision    = createOwnModeSeatTokenProvisioner({registryPath, planeId});
+        const viaAgentA    = await provision({agentId: 'julia-worktree-a', agentIdentityNodeId: sharedIdentity});
+        const gen5Registry = readSeatTokenRegistry(registryPath);
+
+        expect(verifySeatToken({token: seatA2.token, registry: gen5Registry, planeId}))
+            .toEqual({ok: false, reason: 'stale-generation'});
+
+        const viaAgentC = await provision({agentId: 'julia-worktree-c', agentIdentityNodeId: sharedIdentity});
+        const finalReg  = readSeatTokenRegistry(registryPath);
+
+        expect(verifySeatToken({token: viaAgentA, registry: finalReg, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-a'}
+        });
+        expect(verifySeatToken({token: seatB1.token, registry: finalReg, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-b'}
+        });
+        expect(verifySeatToken({token: viaAgentC, registry: finalReg, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity, seatId: 'julia-worktree-c'}
+        });
+        expect(verifySeatToken({token: seatless.token, registry: finalReg, planeId})).toMatchObject({
+            ok : true,
+            row: {agentIdentityNodeId: sharedIdentity}
         })
     })
 });

@@ -14,10 +14,11 @@ const
 
 /**
  * @summary Validates and canonicalizes a locally supervised own-mode HTTP plane base URL.
- * Accepts plain `http:` on exact loopback hosts only, with no embedded credentials, so own-mode
- * seat-token minting can never bind to a remote or untrusted origin.
+ * Accepts plain `http:` root origins on exact loopback hosts only, with no embedded credentials,
+ * path prefix, query string, or hash fragment, so own-mode seat-token minting can never bind to
+ * a remote, prefixed, or untrusted origin.
  * @param {*} candidateUrl Candidate `fleet.localPlaneBase` value.
- * @returns {String|null} Canonical origin+path without trailing slash, or `null` when invalid.
+ * @returns {String|null} Canonical root origin without trailing slash, or `null` when invalid.
  */
 export function normalizeLoopbackPlaneBase(candidateUrl) {
     if (typeof candidateUrl !== 'string' || candidateUrl.trim() === '') return null;
@@ -32,8 +33,26 @@ export function normalizeLoopbackPlaneBase(candidateUrl) {
 
     if (url.protocol !== 'http:' || url.username || url.password) return null;
     if (!ALLOWED_LOOPBACK_URL_HOSTS.has(url.hostname)) return null;
+    if ((url.pathname !== '' && url.pathname !== '/') || url.search !== '' || url.hash !== '') return null;
+    if (url.href !== `${url.origin}/`) return null;
 
-    return (url.origin + url.pathname).replace(/\/+$/, '')
+    return url.origin
+}
+
+/**
+ * @summary Validates and returns a canonical root loopback origin for `fleet.localPlaneBase`,
+ * throwing a redacted diagnostic error without echoing raw input or embedded credentials.
+ * @param {*} candidateUrl Candidate `fleet.localPlaneBase` value.
+ * @returns {String} Canonical root origin without trailing slash.
+ */
+export function assertLoopbackPlaneBase(candidateUrl) {
+    const normalized = normalizeLoopbackPlaneBase(candidateUrl);
+
+    if (!normalized) {
+        throw new Error('[fleet] fleet.localPlaneBase must be a plain http:// root loopback origin (127.0.0.1, localhost, or [::1]) without credentials, path prefix, query, or fragment.')
+    }
+
+    return normalized
 }
 
 /**

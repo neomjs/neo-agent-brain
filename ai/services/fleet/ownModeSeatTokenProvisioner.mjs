@@ -82,22 +82,31 @@ export async function ensureOwnModeSeatTokenRegistry({registryPath, planeId} = {
 }
 
 /**
- * @summary Mints and persists a seat-token row for `agentIdentityNodeId` under `registryPath`,
- * preserving sibling seats' current rows, rotating any prior token for the same subject into
- * `previousGenerationHashes`, and incrementing the registry generation atomically under mutex.
+ * @summary Mints and persists a seat-token row for `agentIdentityNodeId` (and optional `seatId`)
+ * under `registryPath`, preserving sibling custody keys' current rows, rotating only the prior
+ * token owned by the same custody key into `previousGenerationHashes`, and incrementing the
+ * registry generation atomically under mutex.
  * @param {Object} options
  * @param {String} options.registryPath Absolute or resolved path to the seat-token registry JSON file.
  * @param {String} options.planeId Canonical plane identifier (`AiConfig.plane.id`).
  * @param {String} options.agentIdentityNodeId Canonical `AGENT_IDENTITY:@…` graph node id.
+ * @param {String|null} [options.seatId] Optional Fleet seat identifier scoping custody when multiple seats share an identity.
  * @param {String} [options.now] Optional ISO timestamp override for deterministic tests.
- * @returns {Promise<{token: String, agentIdentityNodeId: String, planeId: String, generation: Number}>}
+ * @returns {Promise<{token: String, agentIdentityNodeId: String, seatId?: String, planeId: String, generation: Number}>}
  */
-export async function provisionOwnModeSeatToken({registryPath, planeId, agentIdentityNodeId, now} = {}) {
+export async function provisionOwnModeSeatToken({registryPath, planeId, agentIdentityNodeId, seatId, now} = {}) {
     const caller = 'ownModeSeatTokenProvisioner.provisionOwnModeSeatToken';
 
     assertNonEmptyString(registryPath, 'registryPath', caller);
     assertNonEmptyString(planeId, 'planeId', caller);
     assertNonEmptyString(agentIdentityNodeId, 'agentIdentityNodeId', caller);
+
+    let normalizedSeatId = null;
+
+    if (seatId !== undefined && seatId !== null) {
+        assertNonEmptyString(seatId, 'seatId', caller);
+        normalizedSeatId = seatId.trim();
+    }
 
     fs.mkdirSync(path.dirname(registryPath), {recursive: true});
 
@@ -105,12 +114,17 @@ export async function provisionOwnModeSeatToken({registryPath, planeId, agentIde
         const existing         = fs.existsSync(registryPath) ? readValidatedRegistryForPlane(registryPath, planeId, caller) : null;
         const generation       = existing ? existing.generation + 1 : 1;
         const previousRegistry = existing ?? null;
-        const priorRows        = existing ? existing.rows.filter(row => row.agentIdentityNodeId !== agentIdentityNodeId) : [];
-        const {token, row}     = mintSeatToken({agentIdentityNodeId, ...(now ? {now} : {})});
-        const nextRegistry     = buildSeatTokenRegistry({
+        const priorRows        = existing
+            ? normalizedSeatId
+                ? existing.rows.filter(r => r.seatId !== normalizedSeatId)
+                : existing.rows.filter(r => r.seatId != null || r.agentIdentityNodeId !== agentIdentityNodeId)
+            : [];
+        const {token, row} = mintSeatToken({agentIdentityNodeId, ...(now ? {now} : {})});
+        const mintedRow    = normalizedSeatId ? {...row, seatId: normalizedSeatId} : row;
+        const nextRegistry = buildSeatTokenRegistry({
             planeId,
             generation,
-            rows: [...priorRows, row],
+            rows: [...priorRows, mintedRow],
             previousRegistry
         });
 
@@ -119,6 +133,7 @@ export async function provisionOwnModeSeatToken({registryPath, planeId, agentIde
         return {
             token,
             agentIdentityNodeId,
+            ...(normalizedSeatId ? {seatId: normalizedSeatId} : {}),
             planeId,
             generation: nextRegistry.generation
         }
@@ -134,7 +149,7 @@ export async function provisionOwnModeSeatToken({registryPath, planeId, agentIde
  * @param {String} options.registryPath Absolute or resolved path to the seat-token registry JSON file.
  * @param {String} options.planeId Canonical plane identifier (`AiConfig.plane.id`).
  * @param {String|Function} [options.now] Optional ISO timestamp or clock function for deterministic tests.
- * @returns {Function} `async ({agentIdentityNodeId}) => Promise<String>` returning the raw minted token.
+ * @returns {Function} `async ({agentId, seatId, agentIdentityNodeId}) => Promise<String>` returning the raw minted token.
  */
 export function createOwnModeSeatTokenProvisioner({registryPath, planeId, now} = {}) {
     const caller = 'ownModeSeatTokenProvisioner.createOwnModeSeatTokenProvisioner';
@@ -142,9 +157,15 @@ export function createOwnModeSeatTokenProvisioner({registryPath, planeId, now} =
     assertNonEmptyString(registryPath, 'registryPath', caller);
     assertNonEmptyString(planeId, 'planeId', caller);
 
-    return async ({agentIdentityNodeId} = {}) => {
+    return async ({agentId, seatId, agentIdentityNodeId} = {}) => {
         const timestamp = typeof now === 'function' ? now() : now;
-        const minted    = await provisionOwnModeSeatToken({registryPath, planeId, agentIdentityNodeId, now: timestamp});
+        const minted    = await provisionOwnModeSeatToken({
+            registryPath,
+            planeId,
+            agentIdentityNodeId,
+            seatId: seatId ?? agentId,
+            now   : timestamp
+        });
 
         return minted.token
     }

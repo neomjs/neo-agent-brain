@@ -1,6 +1,7 @@
-import {test, expect}                                       from '@playwright/test';
-import http                                                 from 'node:http';
-import {normalizeLoopbackPlaneBase, startLoopbackPlaneIngress} from '../../../../../../ai/services/fleet/loopbackPlaneIngress.mjs';
+import {test, expect}                                                                    from '@playwright/test';
+import fs                                                                                from 'node:fs';
+import http                                                                              from 'node:http';
+import {assertLoopbackPlaneBase, normalizeLoopbackPlaneBase, startLoopbackPlaneIngress} from '../../../../../../ai/services/fleet/loopbackPlaneIngress.mjs';
 
 /**
  * @summary Starts a disposable loopback HTTP server and returns `{port, requests, close}`.
@@ -194,13 +195,56 @@ test.describe('loopbackPlaneIngress', () => {
         }
     });
 
-    test('normalizeLoopbackPlaneBase accepts plain-http loopback bases and refuses remote, https, or credentialed URLs', () => {
+    test('normalizeLoopbackPlaneBase accepts plain-http root loopback origins and refuses path prefixes, queries, fragments, remote, https, or credentialed URLs', () => {
+        expect(normalizeLoopbackPlaneBase('http://127.0.0.1:41234')).toBe('http://127.0.0.1:41234');
         expect(normalizeLoopbackPlaneBase('http://127.0.0.1:41234/')).toBe('http://127.0.0.1:41234');
-        expect(normalizeLoopbackPlaneBase('  http://localhost:3102/plane/  ')).toBe('http://localhost:3102/plane');
+        expect(normalizeLoopbackPlaneBase('  http://localhost:41234/  ')).toBe('http://localhost:41234');
         expect(normalizeLoopbackPlaneBase('http://[::1]:41234')).toBe('http://[::1]:41234');
+        expect(normalizeLoopbackPlaneBase('http://[::1]:41234/')).toBe('http://[::1]:41234');
 
-        for (const bad of ['', '   ', null, 'https://127.0.0.1:41234', 'https://plane.example.com', 'http://192.168.1.5:3102', 'http://user:pass@127.0.0.1:3102', 'not-a-url']) {
+        for (const bad of [
+            '',
+            '   ',
+            null,
+            'https://127.0.0.1:41234',
+            'https://plane.example.com',
+            'http://192.168.1.5:3102',
+            'http://user:secret@127.0.0.1:43123',
+            'http://127.0.0.1:43123/prefix',
+            'http://127.0.0.1:43123/mc',
+            'http://localhost:3102/plane/',
+            'http://127.0.0.1:43123/?x=1',
+            'http://127.0.0.1:43123/?',
+            'http://127.0.0.1:43123/#x',
+            'http://127.0.0.1:43123/#',
+            'not-a-url'
+        ]) {
             expect(normalizeLoopbackPlaneBase(bad), String(bad)).toBeNull()
         }
+    });
+
+    test('assertLoopbackPlaneBase refuses credential-bearing and non-root inputs without echoing them, and devFleetServer delegates to it', () => {
+        const secretUrl = 'http://alice:super-secret-token-value@127.0.0.1:43123';
+        let   thrown    = null;
+
+        try {
+            assertLoopbackPlaneBase(secretUrl)
+        } catch (error) {
+            thrown = error
+        }
+
+        expect(thrown).toBeInstanceOf(Error);
+        expect(thrown.message).toBe('[fleet] fleet.localPlaneBase must be a plain http:// root loopback origin (127.0.0.1, localhost, or [::1]) without credentials, path prefix, query, or fragment.');
+        expect(thrown.message).not.toContain('alice');
+        expect(thrown.message).not.toContain('super-secret-token-value');
+        expect(thrown.message).not.toContain('43123');
+
+        expect(() => assertLoopbackPlaneBase('http://127.0.0.1:43123/prefix')).toThrow(thrown.message);
+        expect(() => assertLoopbackPlaneBase('http://127.0.0.1:43123/?x=1')).toThrow(thrown.message);
+        expect(assertLoopbackPlaneBase('http://127.0.0.1:43123/')).toBe('http://127.0.0.1:43123');
+
+        const source = fs.readFileSync(new URL('../../../../../../ai/services/fleet/devFleetServer.mjs', import.meta.url), 'utf8');
+        expect(source).toContain('assertLoopbackPlaneBase(rawLocalPlaneBase)');
+        expect(source).not.toMatch(/\$\{rawLocalPlaneBase\}/)
     })
 });
