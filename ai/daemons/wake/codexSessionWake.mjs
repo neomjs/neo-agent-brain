@@ -12,27 +12,15 @@ import {execFile, execFileSync, spawn} from 'node:child_process';
 import {createHash}                    from 'node:crypto';
 import {promisify}                     from 'node:util';
 import {codexThreadStartMs}            from './primaryWakeSelection.mjs';
+import {CODEX_HOOK_ADMISSION_REASONS}  from './primaryWakeSpool.mjs';
 import {updateCodexHooksFile}          from '../../services/fleet/codexHooksFile.mjs';
+
+export {CODEX_HOOK_ADMISSION_REASONS};
 
 const run        = promisify(execFile), UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       MAX_HEADER = 1024 * 1024, MAX_TAIL = 4 * 1024 * 1024;
 const HOOK_STATUS = 'Neo Codex wake admission';
 const shellQuote  = value => `'${value.replaceAll("'", "'\\''")}'`;
-
-/**
- * @summary Closed, secret-free refusal taxonomy returned by {@link verifyCodexWakeAdmission} when
- * Codex wake-hook admission cannot be proved. Every failure maps onto one of these six named codes
- * without leaking vendor error text or host paths.
- * @type {ReadonlyArray<String>}
- */
-export const CODEX_HOOK_ADMISSION_REASONS = Object.freeze([
-    'codex-hook-missing',
-    'codex-hook-disabled',
-    'codex-hook-untrusted',
-    'codex-hook-modified',
-    'codex-hook-awaiting-presence',
-    'codex-hook-inventory-unavailable'
-]);
 
 const readPidStart = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {encoding: 'utf8', timeout: 1000}).trim();
 
