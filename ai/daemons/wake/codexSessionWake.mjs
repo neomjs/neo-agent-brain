@@ -195,13 +195,15 @@ export async function verifyCodexWakeAdmission(options) {
 
     const hash = value => createHash('sha256').update(value).digest('hex');
 
-    if (!marker || typeof marker !== 'object' || marker.sessionId !== threadId || marker.agentId !== agentId ||
+    if (!marker || typeof marker !== 'object' || Array.isArray(marker) ||
+        marker.sessionId !== threadId || marker.agentId !== agentId ||
         marker.configHash !== hash(config) || marker.moduleHash !== hash(moduleBytes) ||
-        !marker.turnId || !Number.isFinite(marker.observedAt)) {
+        !marker.turnId || !Number.isFinite(marker.observedAt) ||
+        !Array.isArray(marker.ancestors)) {
         return {verified: false, reason: 'codex-hook-awaiting-presence'}
     }
 
-    const ancestor = marker.ancestors?.find(item => item?.pid === runtimePid);
+    const ancestor = marker.ancestors.find(item => item && typeof item === 'object' && item.pid === runtimePid);
 
     if (!ancestor || typeof ancestor.startedAt !== 'string' || !ancestor.startedAt) {
         return {verified: false, reason: 'codex-hook-awaiting-presence'}

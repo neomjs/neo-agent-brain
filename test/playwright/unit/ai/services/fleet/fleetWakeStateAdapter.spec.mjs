@@ -495,35 +495,56 @@ test.describe('fleetWakeStateAdapter — injected delivery-axis resolvers (the p
 
 test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#2108)', () => {
     const
-        stateDir  = '/tmp/neo-wake-state',
-        recordKey = 'a'.repeat(64),
-        subId     = 'WAKE_SUB:euclid',
-        agent     = {id: 'euclid', githubUsername: 'neo-gpt-euclid', harnessType: 'codex-desktop'},
-        sibling   = {id: 'julia',  githubUsername: 'neo-gemini-julia', harnessType: 'antigravity'};
+        stateDir     = '/tmp/neo-wake-state',
+        manifestPath = '/tmp/neo-wake-state/manifest.json',
+        recordKey    = 'a'.repeat(64),
+        subId        = 'WAKE_SUB:euclid',
+        agent        = {id: 'euclid', githubUsername: 'neo-gpt-euclid', harnessType: 'codex-desktop'},
+        sibling      = {id: 'julia',  githubUsername: 'neo-gemini-julia', harnessType: 'antigravity'};
+
+    const makeRoute = ({
+        seat = '@neo-gpt-euclid',
+        adapter = 'primary-session',
+        family = 'codex-desktop',
+        agentId = 'euclid',
+        instanceHome = '/tmp/seat/euclid'
+    } = {}) => ({
+        agentIdentity        : seat,
+        harnessTargetMetadata: {adapter},
+        adapterConfig        : {primarySession: {agentId, family, instanceHome}}
+    });
+
+    const activeManifest = (routes = {[subId]: makeRoute()}) => async () => ({schemaVersion: 1, routes});
 
     const makeFiles = ({
         reason = 'native-recipient:codex-hook-modified',
         recordState = 'pending',
+        deferReason = undefined,
         deliveredResult = false,
         urgent = false,
         seat = 'neo-gpt-euclid',
-        recordSeat = '@neo-gpt-euclid'
+        recordSeat = '@neo-gpt-euclid',
+        subscriptionId = subId,
+        route = makeRoute({seat: recordSeat}),
+        eventType = 'wake/digest'
     } = {}) => {
         const prefix = urgent
             ? `${stateDir}/primary-sessions/${seat}.urgent.request.json`
             : `${stateDir}/primary-sessions/${seat}.request.json`;
         const files = new Map([
             [prefix, JSON.stringify({recordKey, ...(urgent ? {urgent: true} : {})})],
-            [`${prefix}.status`, JSON.stringify({recordKey, subscriptionId: subId, reason})],
+            [`${prefix}.status`, JSON.stringify({recordKey, subscriptionId, reason})],
             [`${stateDir}/records/${recordKey}.json`, JSON.stringify({
                 recordKey,
-                subscriptionId: subId,
-                state         : recordState,
-                route         : {agentIdentity: recordSeat}
+                subscriptionId,
+                state   : recordState,
+                ...(deferReason !== undefined ? {deferReason} : {}),
+                route,
+                envelope: {eventType, agentIdentity: recordSeat, subscriptionId}
             })]
         ]);
         if (deliveredResult) {
-            files.set(`${prefix}.result`, JSON.stringify({recordKey, subscriptionId: subId, recipient: {seat: recordSeat}}))
+            files.set(`${prefix}.result`, JSON.stringify({recordKey, subscriptionId, recipient: {seat: recordSeat}}))
         }
         return filePath => {
             if (!files.has(filePath)) {
@@ -546,6 +567,8 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
                 resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
                 resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
                 wakeReceiverStateDir           : stateDir,
+                wakeReceiverManifestPath       : manifestPath,
+                loadWakeManifest               : activeManifest(),
                 readPrimarySessionFile
             });
             expect(hostSnap.capability).toMatchObject({state: 'wired', confidence: 'observed'});
@@ -572,6 +595,8 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
                 resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
                 resolveTerminalDeliveryFailures: () => ({state: 'unknown', reason: 'terminal delivery receipts live with plane', byIdentity: new Map()}),
                 wakeReceiverStateDir           : stateDir,
+                wakeReceiverManifestPath       : manifestPath,
+                loadWakeManifest               : activeManifest(),
                 readPrimarySessionFile
             });
             expect(planeSnap.states[0]).toMatchObject({
@@ -594,6 +619,8 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
     });
 
     test('distinguishes modified/untrusted/awaiting-presence from ordinary busy-hold, ignores raw vendor text, and clears on terminal/delivered records', async () => {
+        const activeWakeRoutes = {[subId]: makeRoute()};
+
         // Ordinary awaiting-readiness busy hold must NOT suppress wake.
         const busySnap = await readFleetWakeStateSnapshot({
             agents                         : [agent],
@@ -601,6 +628,8 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
             resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
             resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
             wakeReceiverStateDir           : stateDir,
+            wakeReceiverManifestPath       : manifestPath,
+            loadWakeManifest               : activeManifest(activeWakeRoutes),
             readPrimarySessionFile         : makeFiles({reason: 'native-recipient:awaiting-readiness'})
         });
         expect(busySnap.states[0]).toEqual({agentId: 'euclid', wake: 'on', confidence: 'observed', source: WAKE_SOURCE_LABEL});
@@ -610,6 +639,7 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
             wakeReceiverStateDir  : stateDir,
             wakeIdentity          : '@neo-gpt-euclid',
             harnessType           : 'codex-desktop',
+            activeWakeRoutes,
             readPrimarySessionFile: makeFiles({reason: 'native-recipient:/Users/secret/vendor'})
         })).toBeNull();
 
@@ -618,6 +648,7 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
             wakeReceiverStateDir  : stateDir,
             wakeIdentity          : '@neo-gpt-euclid',
             harnessType           : 'codex-desktop',
+            activeWakeRoutes,
             readPrimarySessionFile: makeFiles({reason: 'native-recipient:codex-hook-untrusted', urgent: true})
         })).toMatchObject({code: 'codex-hook-untrusted', urgent: true});
 
@@ -633,6 +664,7 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
                 wakeReceiverStateDir  : stateDir,
                 wakeIdentity          : '@neo-gpt-euclid',
                 harnessType           : 'codex-desktop',
+                activeWakeRoutes,
                 readPrimarySessionFile: makeFiles(opts)
             })).toBeNull()
         }
@@ -644,8 +676,96 @@ test.describe('fleetWakeStateAdapter — active Codex hook admission blocks (#21
             resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
             resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
             wakeReceiverStateDir           : stateDir,
+            wakeReceiverManifestPath       : manifestPath,
+            loadWakeManifest               : activeManifest(activeWakeRoutes),
             readPrimarySessionFile         : makeFiles({reason: 'native-recipient:codex-hook-modified'})
         });
         expect(offSnap.states[0]).toEqual({agentId: 'euclid', wake: 'off', confidence: 'observed', source: WAKE_SOURCE_LABEL})
+    });
+
+    test('ignores pending hook blocks from withdrawn or replaced routes while replacement route is active, and clears active blocks on settlement', async () => {
+        const
+            oldSubId = 'WAKE_SUB:euclid-route-a',
+            newSubId = 'WAKE_SUB:euclid-route-b',
+            routeA   = makeRoute({instanceHome: '/tmp/seat/euclid-old'}),
+            routeB   = makeRoute({instanceHome: '/tmp/seat/euclid-new'}),
+            baseOpts = {
+                agents                         : [agent],
+                resolveSubscriptionState       : () => 'active',
+                resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
+                resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
+                wakeReceiverStateDir           : stateDir,
+                wakeReceiverManifestPath       : manifestPath
+            };
+
+        // Route A was withdrawn and replaced by Route B; old pending pointer/status (with or without
+        // receiver's `primary-session-route-unavailable` deferReason) must stay out of the seat row.
+        for (const deferReason of ['primary-session-route-unavailable', undefined]) {
+            const replacedSnap = await readFleetWakeStateSnapshot({
+                ...baseOpts,
+                loadWakeManifest      : activeManifest({[newSubId]: routeB}),
+                readPrimarySessionFile: makeFiles({subscriptionId: oldSubId, route: routeA, deferReason})
+            });
+            expect(replacedSnap.states[0]).toEqual({
+                agentId   : 'euclid',
+                wake      : 'on',
+                confidence: 'observed',
+                source    : WAKE_SOURCE_LABEL
+            })
+        }
+
+        // Same subscriptionId whose route metadata/config was replaced in-place or downgraded off primary-session also stays out.
+        const mutatedSnap = await readFleetWakeStateSnapshot({
+            ...baseOpts,
+            loadWakeManifest      : activeManifest({[oldSubId]: routeB}),
+            readPrimarySessionFile: makeFiles({subscriptionId: oldSubId, route: routeA})
+        });
+        expect(mutatedSnap.states[0]).toEqual({
+            agentId   : 'euclid',
+            wake      : 'on',
+            confidence: 'observed',
+            source    : WAKE_SOURCE_LABEL
+        });
+
+        // Missing or unreadable manifest refuses to fabricate observed suppression.
+        const unreadableSnap = await readFleetWakeStateSnapshot({
+            ...baseOpts,
+            loadWakeManifest      : async () => { throw new Error('ENOENT') },
+            readPrimarySessionFile: makeFiles({subscriptionId: newSubId, route: routeB})
+        });
+        expect(unreadableSnap.states[0]).toEqual({
+            agentId   : 'euclid',
+            wake      : 'on',
+            confidence: 'observed',
+            source    : WAKE_SOURCE_LABEL
+        });
+
+        // Active replacement route B with a live hook block STILL projects suppressed with operator guidance.
+        const activeBlockSnap = await readFleetWakeStateSnapshot({
+            ...baseOpts,
+            loadWakeManifest      : activeManifest({[newSubId]: routeB}),
+            readPrimarySessionFile: makeFiles({subscriptionId: newSubId, route: routeB})
+        });
+        expect(activeBlockSnap.states[0]).toEqual({
+            agentId            : 'euclid',
+            wake               : 'suppressed',
+            confidence         : 'observed',
+            source             : WAKE_SOURCE_LABEL,
+            reason             : CODEX_HOOK_WAKE_REASONS['codex-hook-modified'],
+            codexHookDiagnostic: 'codex-hook-modified'
+        });
+
+        // Matching settlement (.result receipt) on active route B clears the suppression cleanly.
+        const settledSnap = await readFleetWakeStateSnapshot({
+            ...baseOpts,
+            loadWakeManifest      : activeManifest({[newSubId]: routeB}),
+            readPrimarySessionFile: makeFiles({subscriptionId: newSubId, route: routeB, deliveredResult: true})
+        });
+        expect(settledSnap.states[0]).toEqual({
+            agentId   : 'euclid',
+            wake      : 'on',
+            confidence: 'observed',
+            source    : WAKE_SOURCE_LABEL
+        })
     })
 })

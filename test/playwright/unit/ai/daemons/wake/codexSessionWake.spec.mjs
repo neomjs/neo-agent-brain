@@ -507,7 +507,24 @@ test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
             readProcessStart: () => { throw new Error('ps failed') }
         }))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
 
+        // Malformed presence JSON shapes (non-array ancestors, array/null items, array root) resolve to closed awaiting-presence without throwing.
+        for (const malformed of [
+            {ancestors: 'not-an-array'},
+            {ancestors: {pid: process.pid, startedAt: 'Sat Dec  5 14:00:00 2026'}},
+            {ancestors: 42},
+            {ancestors: null},
+            {ancestors: [null, 'bad', 123]}
+        ]) {
+            await writePresence(malformed);
+            const verdict = await verifyCodexWakeAdmission(baseCheck());
+            expect(verdict).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+            expect(JSON.stringify(verdict)).not.toContain('/Users/');
+        }
+        await fs.writeFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`), '[]');
+        expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+
         // Positive control: trusted + exact process epoch + matching hashes.
+        await writePresence();
         expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: true, hookHash: 'sha256:fixture-hash'});
 
         // Mutating hooks.json after marker capture invalidates presence receipt -> awaiting-presence.

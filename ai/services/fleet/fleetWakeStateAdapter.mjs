@@ -1,13 +1,15 @@
 import {spawnSync}         from 'node:child_process'
+import {isDeepStrictEqual} from 'node:util'
 import {redactCredentials} from './redactCredentials.mjs'
 import {
     CODEX_HOOK_DIAGNOSTIC_REASONS,
     primaryWakeSpoolPath,
     urgentPrimaryWakeSpoolPath
-}                          from '../../daemons/wake/primaryWakeSpool.mjs'
-import {TERMINAL_STATES} from '../../daemons/wake/receiverState.mjs'
-import fs                from 'node:fs'
-import path              from 'node:path'
+}                                 from '../../daemons/wake/primaryWakeSpool.mjs'
+import {loadWakeReceiverManifest} from '../../daemons/wake/receiver.mjs'
+import {TERMINAL_STATES}          from '../../daemons/wake/receiverState.mjs'
+import fs                         from 'node:fs'
+import path                       from 'node:path'
 
 /**
  * @module ai/services/fleet/fleetWakeStateAdapter
@@ -257,13 +259,17 @@ function readProcessCommandViaPs(pid) {
 /**
  * @summary Reads one Codex seat's active primary-session spool status (urgent and normal pointers)
  * to detect a live `native-recipient:codex-hook-*` admission block. Verifies pointer `recordKey`
- * alignment, absence of a matching `.result` receipt, and non-terminal receiver record state so
- * stale/delivered/skipped records never surface false blocks, and leaves ordinary busy/idle holds
- * (`awaiting-readiness`, `stalled-active-turn`) untouched. Never throws on missing or malformed files.
+ * alignment, absence of a matching `.result` receipt, non-terminal receiver record state, and an
+ * exact live match against the currently active `codex-desktop` `primary-session` route in the
+ * receiver manifest so stale, withdrawn, or replaced routes never surface false suppression.
+ * Leaves ordinary busy/idle holds (`awaiting-readiness`, `stalled-active-turn`) untouched and
+ * never throws on missing or malformed files.
  * @param {Object} options={}
  * @param {String|null} [options.wakeReceiverStateDir] Host wake-receiver state directory.
  * @param {String} options.wakeIdentity Seat mailbox principal (`@neo-gpt-euclid`).
  * @param {String|null} [options.harnessType=null] Agent harness family (skips non-Codex families).
+ * @param {Object|null} [options.activeWakeRoutes=null] Loaded `manifest.routes` map from the live
+ *     wake-receiver manifest; required to prove the pending record belongs to an active route.
  * @param {Function} [options.readPrimarySessionFile] Test seam `(filePath) => String`; defaults to `fs.readFileSync`.
  * @returns {{code: String, diagnostic: String, reason: String, urgent: Boolean}|null}
  */
@@ -271,9 +277,11 @@ export function readActiveCodexHookBlock({
     wakeReceiverStateDir = null,
     wakeIdentity = null,
     harnessType = null,
+    activeWakeRoutes = null,
     readPrimarySessionFile = filePath => fs.readFileSync(filePath, 'utf8')
 } = {}) {
     if (harnessType && harnessType !== 'codex-desktop') return null
+    if (!activeWakeRoutes || typeof activeWakeRoutes !== 'object' || Array.isArray(activeWakeRoutes)) return null
     if (typeof wakeReceiverStateDir !== 'string' || !path.isAbsolute(wakeReceiverStateDir) ||
         path.normalize(wakeReceiverStateDir) !== wakeReceiverStateDir ||
         !WAKE_PRINCIPAL_PATTERN.test(wakeIdentity || '')) return null
@@ -306,10 +314,26 @@ export function readActiveCodexHookBlock({
         const record = readJson(path.join(wakeReceiverStateDir, 'records', `${pointer.recordKey}.json`))
         if (!record || TERMINAL_STATES.has(record.state) ||
             !['pending', 'dispatching'].includes(record.state) ||
-            (record.recordKey && record.recordKey !== pointer.recordKey) ||
-            (record.subscriptionId && status.subscriptionId !== record.subscriptionId) ||
-            (record.route?.agentIdentity && record.route.agentIdentity !== wakeIdentity) ||
-            (record.envelope?.agentIdentity && record.envelope.agentIdentity !== wakeIdentity)) continue
+            record.deferReason === 'primary-session-route-unavailable' ||
+            record.recordKey !== pointer.recordKey ||
+            typeof record.subscriptionId !== 'string' || !record.subscriptionId ||
+            status.subscriptionId !== record.subscriptionId ||
+            record.route?.agentIdentity !== wakeIdentity ||
+            record.envelope?.agentIdentity !== wakeIdentity ||
+            record.envelope?.subscriptionId !== record.subscriptionId ||
+            record.envelope?.eventType !== 'wake/digest') continue
+
+        const current = Object.hasOwn(activeWakeRoutes, record.subscriptionId)
+            ? activeWakeRoutes[record.subscriptionId]
+            : null
+
+        if (!current || current.agentIdentity !== wakeIdentity ||
+            current.harnessTargetMetadata?.adapter !== 'primary-session' ||
+            record.route?.harnessTargetMetadata?.adapter !== 'primary-session' ||
+            current.adapterConfig?.primarySession?.family !== 'codex-desktop' ||
+            record.route?.adapterConfig?.primarySession?.family !== 'codex-desktop' ||
+            !isDeepStrictEqual(record.route.harnessTargetMetadata, current.harnessTargetMetadata) ||
+            !isDeepStrictEqual(record.route.adapterConfig ?? null, current.adapterConfig ?? null)) continue
 
         const code   = status.reason.slice('native-recipient:'.length),
               reason = CODEX_HOOK_WAKE_REASONS[code]
@@ -379,6 +403,9 @@ export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryF
  *     injected directory; no config or env is resolved here.
  * @param {String|null} [options.wakeReceiverStateDir] Host wake-receiver state directory used to
  *     inspect active Codex primary-session spool `.status` blocks (`native-recipient:codex-hook-*`).
+ * @param {String|null} [options.wakeReceiverManifestPath] Host wake-receiver manifest path used to
+ *     prove a pending Codex hook block still belongs to an active `primary-session` route.
+ * @param {Function} [options.loadWakeManifest=loadWakeReceiverManifest] Loader seam for manifest reads.
  * @param {Function|null} [options.resolveDeliveryLiveness] Axis-level replacement for the PID-file
  *     liveness source: `() => {alive: Boolean|'unknown', reason: String|null}` (sync or async).
  *     When provided, the PID-file path is not consulted for liveness — the entrypoint has named a
@@ -404,6 +431,8 @@ export async function readFleetWakeStateSnapshot({
     pidFilePath = null,
     deliveryFailureFilePath = null,
     wakeReceiverStateDir = null,
+    wakeReceiverManifestPath = null,
+    loadWakeManifest = loadWakeReceiverManifest,
     resolveDeliveryLiveness = null,
     resolveTerminalDeliveryFailures = null,
     readFile,
@@ -447,6 +476,21 @@ export async function readFleetWakeStateSnapshot({
                 (pidFilePath ? path.join(path.dirname(pidFilePath), 'wake-delivery-failures.json') : null),
             ...(readDeliveryFailureFile && {readDeliveryFailureFile})
         })
+
+    let activeWakeRoutes = null
+
+    if (typeof wakeReceiverStateDir === 'string' && wakeReceiverStateDir.length > 0 &&
+        typeof wakeReceiverManifestPath === 'string' && wakeReceiverManifestPath.length > 0) {
+        try {
+            const manifest = await loadWakeManifest(wakeReceiverManifestPath)
+            if (manifest?.routes && typeof manifest.routes === 'object' && !Array.isArray(manifest.routes)) {
+                activeWakeRoutes = manifest.routes
+            }
+        } catch {
+            // An unreadable/absent manifest never fabricates observed hook suppression.
+            activeWakeRoutes = null
+        }
+    }
 
     const hasReader = Boolean(resolveSubscriptionState),
           states    = []
@@ -498,6 +542,7 @@ export async function readFleetWakeStateSnapshot({
                     wakeReceiverStateDir,
                     wakeIdentity,
                     harnessType: agent?.harnessType ?? null,
+                    activeWakeRoutes,
                     ...(readPrimarySessionFile && {readPrimarySessionFile})
                 })
                 : null,
