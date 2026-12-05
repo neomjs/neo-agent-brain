@@ -53,6 +53,9 @@ const MAX_TIMER_MS = 2_147_483_647;
  * `FleetLifecycleService#retireHarnessGenerations`: runs after each opted-in family's acquisition, in the same
  * turn, so the store never grows past what the seats hold.
  * @param {Function} [options.now] Clock seam.
+ * @param {Function|null} [options.onUpdate=null] Optional `(entry, previousEntry) => void` invoked when a
+ * family's settled status changes (`state`, `outcome`, `selectedVersion`, `candidateVersion`, or `reason`)
+ * or records an admission, rejection, or failure. Exceptions thrown by `onUpdate` are isolated.
  * @param {Object} [options.log=console]
  * @returns {{pulse: Function, status: Function, stop: Function}|null} `null` without a context, a positive finite
  * interval or a finite boot delay. A delay longer than a Node timer holds (about 24.8 days) runs at that length.
@@ -65,6 +68,7 @@ export function wireFleetHarnessAcquisition({
     select      = selectHarnessGeneration,
     retire      = null,
     now         = () => new Date(),
+    onUpdate    = null,
     log         = console
 } = {}) {
     if (typeof context !== 'function' || !(Number.isFinite(intervalMs) && intervalMs > 0) ||
@@ -118,11 +122,23 @@ export function wireFleetHarnessAcquisition({
             return retire ? {...entry, ...await retireFamily(family)} : entry
         })().catch(error => ({family, state: 'failed', outcome: null, reason: error?.message ?? String(error)}))
             .then(entry => {
+                const previous = status.get(family);
                 status.set(family, entry);
                 if (entry.state === 'checked' || entry.state === 'failed') {
                     log.log(`[fleet] harness acquisition ${family}: ${entry.state} ${entry.outcome ?? ''} ` +
                         `(candidate ${entry.candidateVersion ?? '-'}, selected ${entry.selectedVersion ?? '-'})${entry.reason ? `: ${entry.reason}` : ''}` +
                         `${entry.retired?.length ? `; retired ${entry.retired.length}` : ''}${entry.retireReason ? `; retirement kept everything: ${entry.retireReason}` : ''}`)
+                }
+                const changed = previous?.state !== entry.state
+                    || previous?.outcome !== entry.outcome
+                    || previous?.selectedVersion !== entry.selectedVersion
+                    || previous?.candidateVersion !== entry.candidateVersion
+                    || previous?.reason !== entry.reason
+                    || entry.state === 'failed'
+                    || entry.outcome === 'admitted'
+                    || entry.outcome === 'rejected';
+                if (changed && typeof onUpdate === 'function') {
+                    try { onUpdate({...entry}, previous ? {...previous} : null) } catch {}
                 }
                 return entry
             })

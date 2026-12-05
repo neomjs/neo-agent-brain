@@ -417,6 +417,7 @@ async function boot() {
             Promise.resolve().then(() => openWork?.stop()),
             Promise.resolve().then(() => wakeRound?.stop()),
             Promise.resolve().then(() => harnessAcquisition?.stop()),
+            Promise.resolve().then(() => { FleetControlBridge.harnessAcquisitionStatusReader = null }),
             Promise.resolve().then(() => nativeWakePump?.stop())
         ]);
         await planeClient?.close();
@@ -954,8 +955,13 @@ async function boot() {
         harnessAcquisition = wireFleetHarnessAcquisition({
             context   : family => lifecycle.harnessAcquisitionContext(family),
             retire    : family => lifecycle.retireHarnessGenerations(family),
-            intervalMs: AiConfig.fleet.harnessGenerations.checkIntervalHours * 3_600_000
+            intervalMs: AiConfig.fleet.harnessGenerations.checkIntervalHours * 3_600_000,
+            onUpdate  : () => {
+                emitFleetTopic('health');
+                emitFleetTopic('roster')
+            }
         });
+        FleetControlBridge.harnessAcquisitionStatusReader = () => harnessAcquisition?.status?.() ?? null;
 
         AiConfig.fleet.openWorkWakes && console.log(wakeRound
             ? '[fleet] open-work wakes wired; rounds stay quiet until measured admission holds'
@@ -997,6 +1003,7 @@ async function boot() {
             bridgeSupervisor?.stop();
             // no new harness run starts; one in flight dies with the process, and its family's next run sweeps its staging
             harnessAcquisition?.stop();
+            FleetControlBridge.harnessAcquisitionStatusReader = null;
             try {
                 // The first line lands before the first await: a handoff the host kills mid-way still leaves its trace.
                 if (runtime.generation) {

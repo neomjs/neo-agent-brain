@@ -25,6 +25,7 @@ import {
 }                                                                                    from './seatGitIdentity.mjs';
 import {readSeatModelCatalog}                                  from './seatModelCatalog.mjs';
 import {startAgentProvisioned}                                 from './startAgentProvisioned.mjs';
+import {HARNESS_GENERATION_FAMILIES}                           from './harnessGeneration.mjs';
 import {readInstalledRuntimeGeneration, readRuntimeGeneration} from './runtimeGeneration.mjs';
 import {REPLACE_SEAT_CREDENTIAL_SCOPES}                        from '../../../src/fleet/contract/wire.mjs';
 import {randomUUID}                                            from 'node:crypto';
@@ -122,12 +123,12 @@ function buildCredentialReplacementReceipt({
     return {
         scope             : normalizedScope,
         persistedAuthority: {forge, plane: planeState},
-        boundPlane: boundPlane ? {endpoint: boundPlane.endpoint, id: boundPlane.id, dataRoot: boundPlane.dataRoot} : null,
+        boundPlane        : boundPlane ? {endpoint: boundPlane.endpoint, id: boundPlane.id, dataRoot: boundPlane.dataRoot} : null,
         coherent,
         incomplete,
-        carrier   : 'deferred-until-start',
+        carrier           : 'deferred-until-start',
         session,
-        nextStep  : incomplete ? 'replace-seat-credential' : (forge === 'replaced' ? 'start-agent' : 'fix-and-retry')
+        nextStep          : incomplete ? 'replace-seat-credential' : (forge === 'replaced' ? 'start-agent' : 'fix-and-retry')
     }
 }
 
@@ -678,7 +679,7 @@ class FleetManager extends Base {
                         planeBase               : this.planeBase,
                         provisionPlaneCredential: this.provisionPlaneCredential,
                         readParticipation       : () => this.seatParticipation(agentId),
-                        dependencySkipSignal: lifecycle.dependencySkipSignal(agentId, startSignal),
+                        dependencySkipSignal    : lifecycle.dependencySkipSignal(agentId, startSignal),
                         admissionMark,
                         prepareNativeWake,
                         startSignal,
@@ -1008,6 +1009,7 @@ class FleetManager extends Base {
     fleetRuntimeStatus() {
         const lifecycle             = this.getLifecycleService();
         const wakeGenerations       = new Map();
+        const selectedByFamily      = new Map();
         const installed             = lifecycle.installedRuntime?.generation;
         const nextRuntimeGeneration = installed ? {id: installed.id, payloadDigest: installed.payloadDigest,
             identity: [...installed.identity]} : null;
@@ -1017,6 +1019,22 @@ class FleetManager extends Base {
             const status   = lifecycle.status(agent.id),
                   observed = status.state !== 'stopped' || status.pid != null || status.startedAt != null || status.exitCode != null,
                   inferred = !observed && agent.launchOwner === 'fleet';
+
+            let selectedHarnessGeneration = null;
+            if (Object.hasOwn(HARNESS_GENERATION_FAMILIES, agent.harnessType)) {
+                if (!selectedByFamily.has(agent.harnessType)) {
+                    try { selectedByFamily.set(agent.harnessType, lifecycle.selectedHarnessGeneration?.(agent.harnessType) ?? null) }
+                    catch { selectedByFamily.set(agent.harnessType, null) }
+                }
+                const selected = selectedByFamily.get(agent.harnessType);
+                if (selected) {
+                    selectedHarnessGeneration = {
+                        generationId: selected.id,
+                        shortVersion: selected.shortVersion ?? null,
+                        buildVersion: selected.buildVersion ?? null
+                    }
+                }
+            }
 
             const row = {
                 agentId   : agent.id,
@@ -1060,14 +1078,27 @@ class FleetManager extends Base {
             if (status.exitReason != null)      row.exitReason      = status.exitReason;
             if (status.gitIdentity != null)     row.gitIdentity     = status.gitIdentity;
             if (status.seatModel != null)       row.seatModel       = status.seatModel;
-            if (status.launchAdmission != null)   row.launchAdmission   = status.launchAdmission;
-            if (status.runtimeGeneration != null) row.runtimeGeneration = status.runtimeGeneration;
-            if (installedGeneration)              row.installedGeneration = installedGeneration;
-            if (nextRuntimeGeneration)            row.nextRuntimeGeneration = nextRuntimeGeneration;
-            if (harnessSettings != null)          row.harnessSettings   = harnessSettings;
+            if (status.launchAdmission != null)    row.launchAdmission           = status.launchAdmission;
+            if (status.harnessGeneration != null)  row.harnessGeneration         = status.harnessGeneration;
+            if (selectedHarnessGeneration != null) row.selectedHarnessGeneration = selectedHarnessGeneration;
+            if (status.runtimeGeneration != null)  row.runtimeGeneration         = status.runtimeGeneration;
+            if (installedGeneration)               row.installedGeneration       = installedGeneration;
+            if (nextRuntimeGeneration)             row.nextRuntimeGeneration     = nextRuntimeGeneration;
+            if (harnessSettings != null)           row.harnessSettings           = harnessSettings;
 
             return row;
         });
+    }
+
+    /**
+     * @summary Read-observe summary of managed vendor harness generations across every GUI family,
+     * joining live acquisition status (when supplied) with each family's admitted selection and
+     * bounded recent rejections. Never throws on an unreadable ledger.
+     * @param {Array<Object>|null} [acquisitionStatus=null] Output of `wireFleetHarnessAcquisition#status()`.
+     * @returns {Array<Object>|null}
+     */
+    fleetHarnessGenerations(acquisitionStatus = null) {
+        return this.getLifecycleService().harnessGenerationsSummary?.(acquisitionStatus) ?? null
     }
 
     /**

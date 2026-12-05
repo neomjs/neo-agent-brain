@@ -99,6 +99,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         FleetControlBridge.memoryCandidatesSource = null;
         FleetControlBridge.identityResolver   = null;
         FleetControlBridge.tenantService      = null;
+        FleetControlBridge.harnessAcquisitionStatusReader = null;
     });
 
     // ---- delegation: the registry (define / list / get) half ----
@@ -1097,6 +1098,29 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         // activity stays on its own verb; the DTO declares that honestly rather than duplicating it
         expect(dto.capabilities.activity.state).toBe('not-wired');
         expect(dto.capabilities.runtime.state).toBe('wired');
+    });
+
+    test('fleetRoster forwards harnessAcquisitionStatusReader to manager.fleetHarnessGenerations and survives reader throws (#2103)', async () => {
+        const
+            liveStatus = [{family: 'claude-desktop', state: 'checked', outcome: 'rejected', candidateVersion: '18.35363.2', selectedVersion: '6.6395.1', reason: 'probe-refused:app-contract-marker-missing:/Library/Managed Preferences/com.anthropic.claudefordesktop.plist'}],
+            summary    = [{family: 'claude-desktop', optedIn: true, state: 'checked', outcome: 'rejected', selectedVersion: '6.6395.1', candidateVersion: '18.35363.2', reason: liveStatus[0].reason, ledgerError: null, recentRejections: []}];
+
+        registryStub.listAgents             = () => [{id: 'ada', githubUsername: 'neo-opus-ada', harnessType: 'claude-desktop'}];
+        managerStub.fleetRepoStatus         = () => [];
+        managerStub.fleetRuntimeStatus      = () => [];
+        managerStub.fleetHarnessGenerations = status => { calls.push(['fleetHarnessGenerations', status]); return status ? summary : [] };
+
+        FleetControlBridge.harnessAcquisitionStatusReader = () => liveStatus;
+        const dto = await FleetControlBridge.fleetRoster();
+
+        expect(calls).toContainEqual(['fleetHarnessGenerations', liveStatus]);
+        expect(dto.harnessGenerations).toEqual(summary);
+
+        FleetControlBridge.harnessAcquisitionStatusReader = () => { throw new Error('acquisition reader failed') };
+        const degraded = await FleetControlBridge.fleetRoster();
+
+        expect(calls).toContainEqual(['fleetHarnessGenerations', null]);
+        expect(degraded.harnessGenerations).toEqual([])
     });
 
     test('fleetRoster reads non-Neo display facts from the presence plane without leaking local team seeds', async () => {

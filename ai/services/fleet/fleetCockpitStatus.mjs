@@ -47,9 +47,11 @@ function githubAvatarUrl(githubUsername) {
  *     once for the whole Fleet, so a booting Fleet can be named as such.
  * @param {Object|null} [options.operatorPresence=null] The operator's present/away record the presence report carried,
  *     or `null` when that report did not answer: the product bar's toggle shows unknown, never present.
- * @returns {Object} serializable cockpit DTO `{sources, capabilities, startGate, operatorPresence, rows, events}`.
+ * @param {Array<Object>|null} [options.harnessGenerations=null] Bounded per-family harness generation status
+ *     (selected build, acquisition check outcome, recent rejections), or `null` when unwired.
+ * @returns {Object} serializable cockpit DTO `{sources, capabilities, startGate, operatorPresence, harnessGenerations, rows, events}`.
  */
-export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtimeStatus = [], wakeStatus = [], throttleStatus = [], presenceStatus = [], operatorPresence = null, laneStatus = null, events = [], capabilities = {}, startGate = null} = {}) {
+export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtimeStatus = [], wakeStatus = [], throttleStatus = [], presenceStatus = [], operatorPresence = null, laneStatus = null, events = [], capabilities = {}, startGate = null, harnessGenerations = null} = {}) {
     const suppliedCapabilities = capabilities || {}
 
     const statusByAgentId = new Map(
@@ -103,8 +105,9 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
         startGate: ['booting', 'refused'].includes(startGate?.state) && typeof startGate.reason === 'string'
             ? {state: startGate.state, reason: startGate.reason}
             : null,
-        operatorPresence: operatorPresence ? sanitizePayload(operatorPresence) : null,
-        capabilities    : {
+        operatorPresence  : operatorPresence ? sanitizePayload(operatorPresence) : null,
+        harnessGenerations: Array.isArray(harnessGenerations) ? sanitizePayload(harnessGenerations) : null,
+        capabilities      : {
             activity: suppliedCapabilities.activity || createNotWiredCapability(FLEET_COCKPIT_SOURCES.activity, 'A2A / PR / lane activity adapter not wired'),
             runtime : suppliedCapabilities.runtime || createNotWiredCapability(FLEET_COCKPIT_SOURCES.runtime, 'runtime process status is pending the Fleet runtime-status wire method'),
             // The wake telltale axis (S2): four-state observation (`on | off | suppressed |
@@ -221,7 +224,15 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                 seatModel      : runtime?.seatModel ?? null,
                 // whether a Claude Desktop seat's profile rows can start new MCP children (the
                 // `launchAdmission` contract); null for every other family and before a start
-                launchAdmission      : runtime?.launchAdmission ?? null,
+                launchAdmission          : runtime?.launchAdmission ?? null,
+                harnessGeneration        : runtime?.harnessGeneration ?? null,
+                selectedHarnessGeneration: runtime?.selectedHarnessGeneration ?? null,
+                harnessUpdateAvailable   : Boolean(
+                    runtime?.running &&
+                    runtime?.harnessGeneration?.generationId &&
+                    runtime?.selectedHarnessGeneration?.generationId &&
+                    runtime.harnessGeneration.generationId !== runtime.selectedHarnessGeneration.generationId
+                ),
                 runtimeGeneration    : runtime?.runtimeGeneration ?? null,
                 installedGeneration  : runtime?.installedGeneration ?? null,
                 nextRuntimeGeneration: runtime?.nextRuntimeGeneration ?? null,

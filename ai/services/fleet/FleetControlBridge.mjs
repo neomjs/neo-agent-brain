@@ -769,6 +769,12 @@ class FleetControlBridge extends Base {
      * @member {Object|null} manualFamilyActHandler=null
      */
     manualFamilyActHandler = null
+    /**
+     * Optional read-only callback returning `wireFleetHarnessAcquisition#status()`, injected by the
+     * Fleet server so `fleetRoster` carries live vendor harness acquisition outcomes and rejections.
+     * @member {Function|null} harnessAcquisitionStatusReader=null
+     */
+    harnessAcquisitionStatusReader = null
 
     /**
      * @returns {Object} the registry collaborator (injected stub or the default singleton).
@@ -2327,17 +2333,23 @@ class FleetControlBridge extends Base {
             }
         });
 
+        let acquisitionStatus = null;
+        if (typeof me.harnessAcquisitionStatusReader === 'function') {
+            try { acquisitionStatus = me.harnessAcquisitionStatusReader() ?? null } catch {}
+        }
+
         return createFleetCockpitStatus({
             agents,
-            fleetStatus     : manager.fleetRepoStatus() ?? [],
-            runtimeStatus   : manager.fleetRuntimeStatus() ?? [],
-            wakeStatus      : wake?.states ?? [],
-            throttleStatus  : throttle?.states ?? [],
-            presenceStatus  : presence?.states ?? [],
-            operatorPresence: presence?.operatorPresence ?? null,
-            laneStatus      : me.activitySource?.readHeldLaneSnapshot?.() ?? null,
+            fleetStatus       : manager.fleetRepoStatus() ?? [],
+            runtimeStatus     : manager.fleetRuntimeStatus() ?? [],
+            harnessGenerations: manager.fleetHarnessGenerations?.(acquisitionStatus) ?? null,
+            wakeStatus        : wake?.states ?? [],
+            throttleStatus    : throttle?.states ?? [],
+            presenceStatus    : presence?.states ?? [],
+            operatorPresence  : presence?.operatorPresence ?? null,
+            laneStatus        : me.activitySource?.readHeldLaneSnapshot?.() ?? null,
             startGate,
-            capabilities    : {
+            capabilities      : {
                 activity: createNotWiredCapability(FLEET_COCKPIT_SOURCES.activity, 'activity rides the dedicated fleetActivity verb'),
                 runtime : {source: FLEET_COCKPIT_SOURCES.runtime, state: 'wired', confidence: 'observed'},
                 wake    : wake?.capability     ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.wake, 'wake-state producer not wired'),
