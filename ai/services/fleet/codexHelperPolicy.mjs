@@ -6,11 +6,17 @@ import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
 import {deriveCodexHome}         from './deriveHarnessLaunchSpec.mjs';
 import {withCodexAppServer}      from './codexAppServer.mjs';
 import {updateCodexHooksFile}    from './codexHooksFile.mjs';
+import {
+    CODEX_HOOK_LAUNCHER_NAME,
+    buildCodexHelperGuardCommand,
+    verifyCodexHookLauncherCustody
+} from './codexHookLauncher.mjs';
 
-const marker          = '.neo-codex-helper-policy.json',
-      policy          = 'fresh-terra-luna',
-      label           = 'Require fresh Terra or Luna helpers',
-      matcher         = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
+const marker  = '.neo-codex-helper-policy.json',
+      policy  = 'fresh-terra-luna',
+      label   = 'Require fresh Terra or Luna helpers',
+      matcher = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
+      // Keep the array literal below as the first helperModels assignment; the host launcher extracts it from this file.
       helperModels    = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
       modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
       begin           = '<!-- Fleet Codex helper policy begin -->',
@@ -81,27 +87,35 @@ function helperGroupIndex(groups, command) {
 
 /**
  * @summary Reconcile the enrolled seat's JSON hook and migrate the previous inline declaration.
- * Codex hashes the inline Python body, interpreter and home binding. The continuation check reads
- * Codex's state_5.sqlite and first rollout record; revalidate those contracts on a Codex upgrade.
- * @param {Object} options Private Codex home, checkout and sequential native request function.
+ * When `launcherPath` is supplied, verifies owner-only non-symlink custody and emits the version-free
+ * `codex-hook-launcher helper-guard` command so `fresh-helpers.py` and `helperModels` updates never
+ * mutate `hooks.json` or invalidate Codex trust. The continuation check reads Codex's `state_5.sqlite`
+ * and first rollout record; revalidate those contracts on a Codex upgrade.
+ * @param {Object} options Private Codex home, checkout, optional host launcher path, and sequential native request function.
  * @returns {Promise<Object>} Codex's enabled flag, definition fingerprint and native trust status.
  */
-export async function reconcileCodexHelperPolicy({home, cwd, request}) {
-    const template = await fs.readFile(source, 'utf8');
-    if (!template.includes(modelSlot)) throw new Error('Missing model declaration in Codex helper hook template');
-    const hook       = template.replace(modelSlot, '{' + helperModels.map(model => JSON.stringify(model)).join(', ') + '}'),
-          configPath = path.join(home, 'config.toml'),
-          hookPath   = path.join(home, 'hooks.json'),
-          command    = '/usr/bin/python3 -I -S -c ' + quote(hook) + ' ' + quote(home) +
-              " || { echo 'Neo helper policy unavailable; refusing helper call.' >&2; exit 2; }",
+export async function reconcileCodexHelperPolicy({home, cwd, request, launcherPath = null}) {
+    let command;
+    if (launcherPath) {
+        await verifyCodexHookLauncherCustody(launcherPath);
+        command = buildCodexHelperGuardCommand({launcherPath, codexHome: home})
+    } else {
+        const template = await fs.readFile(source, 'utf8');
+        if (!template.includes(modelSlot)) throw new Error('Missing model declaration in Codex helper hook template');
+        const hook = template.replace(modelSlot, '{' + helperModels.map(model => JSON.stringify(model)).join(', ') + '}');
+        command    = '/usr/bin/python3 -I -S -c ' + quote(hook) + ' ' + quote(home) +
+            " || { echo 'Neo helper policy unavailable; refusing helper call.' >&2; exit 2; }"
+    }
+    const configPath  = path.join(home, 'config.toml'),
+          hookPath    = path.join(home, 'hooks.json'),
           declaration = {matcher, hooks:[{type:'command', command, timeout:5, statusMessage:label}]},
-          settings = await request('config/read', {includeLayers:true, cwd}),
-          layer = settings.layers.find(entry => entry.name.file === configPath),
-          local = layer?.config ?? {},
-          groups = local.hooks?.PreToolUse ?? [],
-          legacy = helperGroupIndex(groups, command),
-          edits = [],
-          replace = (keyPath, value) => edits.push({keyPath, value, mergeStrategy:'replace'});
+          settings    = await request('config/read', {includeLayers:true, cwd}),
+          layer       = settings.layers.find(entry => entry.name.file === configPath),
+          local       = layer?.config ?? {},
+          groups      = local.hooks?.PreToolUse ?? [],
+          legacy      = helperGroupIndex(groups, command),
+          edits       = [],
+          replace     = (keyPath, value) => edits.push({keyPath, value, mergeStrategy:'replace'});
 
     if (!layer?.version) throw new Error('Missing Codex user configuration layer');
     if (legacy !== -1) {
@@ -119,6 +133,10 @@ export async function reconcileCodexHelperPolicy({home, cwd, request}) {
     // A failed version check leaves the original guard in place. Retry adopts the identical JSON entry.
     await updateCodexHooksFile(home, hooks => {
         const entries = hooks.PreToolUse ?? [], index = helperGroupIndex(entries, command);
+        if (!launcherPath && index !== -1 && typeof entries[index]?.hooks?.[0]?.command === 'string' &&
+            entries[index].hooks[0].command.includes(`/${CODEX_HOOK_LAUNCHER_NAME}' helper-guard --home `)) {
+            throw new Error('Refusing to downgrade Codex helper policy from version-free launcher')
+        }
         if (isDeepStrictEqual(entries[index], declaration)) return false;
         if (index === -1) entries.push(declaration);
         else entries[index] = declaration;
@@ -147,11 +165,12 @@ export function canConfigureCodexHelpers(agent) {
 /**
  * @summary Before a managed Start, require the enrolled Codex seat's exact guard to be active.
  * Unenrolled and other-harness seats need no Codex CLI operation. Fleet never writes a trust hash.
- * @param {Object} options Seat definition, instance root, checkout, selected CLI resolver and Start signal.
+ * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, selected CLI resolver and Start signal.
  * @returns {Promise<void>}
  */
-export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolveBinary, signal}) {
+export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, signal}) {
     if (!canConfigureCodexHelpers(agent) || !await enrolled(agent.seatHome)) return;
+    if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath);
 
     const home = deriveCodexHome({harnessType:agent.harnessType, instanceHome:deriveAgentInstanceHome({
         instanceRoot, agentId:agent.id, harnessType:agent.harnessType
@@ -171,7 +190,7 @@ export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolv
     if (!(await fs.lstat(configPath)).isFile()) throw new Error('Expected a regular Codex home config for helper policy');
     signal?.throwIfAborted();
     const result = await withCodexAppServer({binary:resolveBinary(), home, cwd, signal}, request =>
-        reconcileCodexHelperPolicy({home, cwd, request}));
+        reconcileCodexHelperPolicy({home, cwd, request, launcherPath}));
     if (!result.enabled || !['trusted','managed'].includes(result.trustStatus)) {
         throw Object.assign(new Error('Codex helper policy requires native review: in this seat’s /hooks, enable and trust “' +
             label + '” (' + result.fingerprint + '), then retry Start.'), {code:'FLEET_CODEX_HELPER_TRUST_REQUIRED', ...result})

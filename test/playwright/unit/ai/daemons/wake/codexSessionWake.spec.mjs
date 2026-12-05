@@ -110,6 +110,64 @@ test.describe('Codex wake hook materialization', () => {
         const after = await fs.readFile(file, 'utf8');
         await materializeCodexWakeAdmission({...options, previous: prior});
         expect(await fs.readFile(file, 'utf8')).toBe(after)
+    });
+
+    test('version-free launcher keeps hooks.json byte-for-byte stable across runtime updates, migrates legacy commands cleanly, and fails closed on tampered launcher', async () => {
+        const hooksDir     = path.join(root, 'brain', 'hooks');
+        const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+        const file         = path.join(home, 'hooks.json');
+        const trust        = path.join(home, 'config.toml');
+        const hex          = 'a'.repeat(64);
+        await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.writeFile(trust, 'trusted_hash = "stable-hash"\n');
+
+        // 1. Clean migration from legacy wake-artifacts-v1 command without previous receipt or ambiguous-hook error.
+        const legacyArtifact = `/usr/bin/env ELECTRON_RUN_AS_NODE=1 '/Users/u/runtime/wake-artifacts-v1/${hex}/Contents/MacOS/Neo Harness' '/Users/u/runtime/wake-artifacts-v1/${hex}/Contents/Resources/organism/ai/daemons/wake/codexWakeHook.mjs' --manifest '${options.manifestPath}' --state-dir '${options.stateDir}' --agent-id '${options.agentId}'`;
+        await fs.writeFile(file, JSON.stringify({hooks: {
+            Stop            : [{hooks: [{type: 'command', command: 'foreign-stop'}]}],
+            UserPromptSubmit: [{hooks: [{type: 'command', command: legacyArtifact, statusMessage: 'Neo Codex wake admission', timeout: 10}]}]
+        }}));
+
+        const migrated = await materializeCodexWakeAdmission({...options, launcherPath});
+        expect(migrated.command).toBe(
+            `'${launcherPath}' wake --manifest '${options.manifestPath}' --state-dir '${options.stateDir}' --agent-id '${options.agentId}'`
+        );
+        expect(migrated.command).not.toContain('wake-artifacts-v1');
+        expect(migrated.command).not.toContain(hex);
+        const bytesAfterMigrate = await fs.readFile(file, 'utf8');
+        const inodeAfterMigrate = (await fs.stat(file)).ino;
+
+        // 2. Updating nodePath/modulePath (new Electron / Brain generation) leaves hooks.json untouched byte-for-byte & inode.
+        const second = await materializeCodexWakeAdmission({
+            ...options, launcherPath,
+            nodePath  : '/opt/neo/gen-b/Neo Harness',
+            modulePath: '/opt/neo/gen-b/codexWakeHook.mjs'
+        });
+        expect(second.command).toBe(migrated.command);
+        expect(await fs.readFile(file, 'utf8')).toBe(bytesAfterMigrate);
+        expect((await fs.stat(file)).ino).toBe(inodeAfterMigrate);
+        expect(await fs.readFile(trust, 'utf8')).toBe('trusted_hash = "stable-hash"\n');
+
+        // 3. Clean migration from legacy generation-bound command too.
+        const legacyGen = `/usr/bin/env ELECTRON_RUN_AS_NODE=1 '/Users/u/runtime/${hex}/host.runtime/Contents/MacOS/Neo Harness' '/Users/u/runtime/${hex}/host.runtime/Contents/Resources/organism/ai/daemons/wake/codexWakeHook.mjs' --manifest '${options.manifestPath}' --state-dir '${options.stateDir}' --agent-id '${options.agentId}'`;
+        await fs.writeFile(file, JSON.stringify({hooks: {
+            UserPromptSubmit: [{hooks: [{type: 'command', command: legacyGen, statusMessage: 'Neo Codex wake admission', timeout: 10}]}]
+        }}));
+        await materializeCodexWakeAdmission({...options, launcherPath});
+        expect(JSON.parse(await fs.readFile(file, 'utf8')).hooks.UserPromptSubmit[0].hooks[0].command).toBe(migrated.command);
+
+        // 4. Refuses downgrade from launcher back to direct command and fails closed on writable/symlinked launcher.
+        await expect(materializeCodexWakeAdmission({
+            ...options, previous: {...options, family: 'codex-desktop', launcherPath}
+        })).rejects.toThrow('downgrade');
+        await fs.chmod(launcherPath, 0o700);
+        await expect(materializeCodexWakeAdmission({...options, launcherPath})).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN'});
+        const external = path.join(root, 'external-launcher');
+        await fs.writeFile(external, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.unlink(launcherPath);
+        await fs.symlink(external, launcherPath);
+        await expect(materializeCodexWakeAdmission({...options, launcherPath})).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN'})
     })
 });
 
@@ -530,5 +588,77 @@ test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
         // Mutating hooks.json after marker capture invalidates presence receipt -> awaiting-presence.
         await fs.appendFile(installed.sourcePath, ' ');
         expect(await verifyCodexWakeAdmission(baseCheck())).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'})
+    });
+
+    test('verifies version-free launcher custody + Start-pinned moduleHash and fails closed on tampered launcher or mismatched moduleHash', async () => {
+        const hooksDir     = path.join(root, 'brain', 'hooks');
+        const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+        const agentId      = 'neo-gpt-euclid';
+        await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+
+        const launcherHome = path.join(root, 'launcher-home');
+        await fs.mkdir(launcherHome);
+        const materialized = await materializeCodexWakeAdmission({
+            home: launcherHome, workspaceRoot: root, launcherPath,
+            nodePath: process.execPath, modulePath, manifestPath, stateDir, agentId
+        });
+        const launcherHook = () => ({
+            sourcePath : materialized.sourcePath,
+            eventName  : 'userPromptSubmit',
+            command    : materialized.command,
+            enabled    : true,
+            trustStatus: 'trusted',
+            currentHash: 'sha256:launcher-stable'
+        });
+        const check = (overrides = {}) => baseCheck({
+            home         : launcherHome,
+            agentId,
+            launcherPath,
+            readInventory: async () => ({data: [{cwd: root, errors: [], hooks: [launcherHook()]}]}),
+            ...overrides
+        });
+        const writeLauncherPresence = async (overrides = {}) => {
+            await fs.mkdir(path.join(stateDir, 'codex-hook-presence'), {recursive: true});
+            await fs.writeFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`), JSON.stringify({
+                sessionId : threadId,
+                turnId    : '01a1dabf-23f6-7202-8120-8694f91ab226',
+                agentId,
+                configHash: hash(await fs.readFile(materialized.sourcePath)),
+                moduleHash: hash(await fs.readFile(modulePath)),
+                ancestors : [{pid: process.pid, startedAt: 'Sat Dec  5 14:00:00 2026'}],
+                observedAt: Date.now(),
+                ...overrides
+            }))
+        };
+
+        await writeLauncherPresence();
+        expect(await verifyCodexWakeAdmission(check())).toEqual({verified: true, hookHash: 'sha256:launcher-stable'});
+
+        // Mismatched pinned moduleHash fails closed.
+        const nextModule = path.join(root, 'codexWakeHook-v2.mjs');
+        await fs.writeFile(nextModule, '// v2 wake hook bytes\n');
+        expect(await verifyCodexWakeAdmission(check({modulePath: nextModule}))).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'});
+
+        // Updating hooks/codexWakeHook.mjs on a new Start keeps hooks.json identical and passes once presence records the new moduleHash.
+        await writeLauncherPresence({moduleHash: hash(await fs.readFile(nextModule))});
+        expect(await verifyCodexWakeAdmission(check({modulePath: nextModule}))).toEqual({verified: true, hookHash: 'sha256:launcher-stable'});
+
+        // Writable launcher fails closed with zero host path disclosure.
+        await fs.chmod(launcherPath, 0o700);
+        const writableVerdict = await verifyCodexWakeAdmission(check({modulePath: nextModule}));
+        expect(writableVerdict).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+        expect(JSON.stringify(writableVerdict)).not.toContain(launcherPath);
+
+        // Symlinked launcher fails closed.
+        const outside = path.join(root, 'outside-exec');
+        await fs.writeFile(outside, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.unlink(launcherPath);
+        await fs.symlink(outside, launcherPath);
+        expect(await verifyCodexWakeAdmission(check({modulePath: nextModule}))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'});
+
+        // Missing launcher fails closed.
+        await fs.unlink(launcherPath);
+        expect(await verifyCodexWakeAdmission(check({modulePath: nextModule}))).toEqual({verified: false, reason: 'codex-hook-inventory-unavailable'})
     })
 });

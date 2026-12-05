@@ -63,6 +63,7 @@ import {
 import {readNativeWakeOptIn, readPrivateWakeJson} from './nativeWakeEnrollment.mjs';
 import {withOutboxLock}                           from './outboxLock.mjs';
 import {readPrimarySessionWake}                   from './primarySessionWake.mjs';
+import {hasValidPrimarySessionHookFields} from '../../services/fleet/codexHookLauncher.mjs';
 import {
     SOURCE_EVENTS_HANDLED_REASON,
     WAKE_SETTLE_EVENT_TYPE,
@@ -295,7 +296,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
         }
         if (adapter === 'primary-session') {
             const config   = route.adapterConfig?.primarySession,
-                  fields   = ['instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot', 'hookNodePath', 'hookModulePath'],
+                  fields   = ['instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot', 'hookNodePath', 'hookModulePath', 'hookLauncherPath'],
                   absolute = value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && value !== path.parse(value).root,
                   seat     = primaryWakeSeatForAddress({family:config?.family,instanceAddress:metadata.instanceAddress,agentId:config?.agentId});
 
@@ -303,8 +304,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
                 Object.keys(config).some(key => !fields.includes(key)) ||
                 !['codex-desktop', 'antigravity'].includes(config.family) ||
                 !absolute(config.instanceHome) || !absolute(config.appBundle) ||
-                (config.family === 'codex-desktop' && (!absolute(config.hookNodePath) || !absolute(config.hookModulePath))) ||
-                (config.family === 'antigravity' && (config.hookNodePath !== undefined || config.hookModulePath !== undefined)) ||
+                !hasValidPrimarySessionHookFields(config) ||
                 !isSeatId(config.agentId) ||
                 !/^@[a-z0-9][a-z0-9-]*$/.test(route.agentIdentity) ||
                 (config.projectRoot !== undefined && !absolute(config.projectRoot)) ||

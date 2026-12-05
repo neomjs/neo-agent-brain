@@ -39,6 +39,7 @@ import {
 }                                                              from '../../daemons/wake/antigravitySessionWake.mjs';
 import {enrollNativeWake, readNativeWakeOptIn}           from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {prepareFleetNativeWake, resolveCodexWakeRuntime} from './prepareFleetNativeWake.mjs';
+import {matchesCodexWakeRouteConfig}                     from './codexHookLauncher.mjs';
 import {proveRegisteredAntigravityProject}               from './antigravityProjectRegistry.mjs';
 
 export {REPLACE_SEAT_CREDENTIAL_SCOPES};
@@ -283,8 +284,7 @@ class FleetManager extends Base {
             route = {...selected, runtime:live.runtimeGeneration, unchanged};
             this.#codexWakeRoutes.set(record, route)
         }
-        if (route.nodePath !== config.hookNodePath || route.hookModulePath !== config.hookModulePath ||
-            (route.unchanged && !await route.unchanged())) return false;
+        if (!matchesCodexWakeRouteConfig(route, config) || (route.unchanged && !await route.unchanged())) return false;
         recheckCodexRuntimeStart(lifecycle, id, live, record, live.runtimeGeneration);
         return true
     }
@@ -855,12 +855,12 @@ class FleetManager extends Base {
                     if (agent.harnessType === 'codex-desktop') {
                         assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
                         let unchanged;
-                        const {nodePath:hookNodePath, hookModulePath} = await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
+                        const {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath} = await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
                             workspaceRoot:record.cwd, manifestPath:options.wakeReceiverManifestPath, stateDir:optIn.stateDir,
                             runtime:live.runtimeGeneration, enrolled:true, verifyRuntime, retainArtifact:check => { unchanged = check }});
                         if (!(await fs.stat(hookModulePath)).isFile()) throw new Error('native wake hook module is unavailable');
-                        primarySession = {...primarySession, hookNodePath, hookModulePath};
-                        this.#codexWakeRoutes.set(record, {nodePath:hookNodePath, hookModulePath, runtime:live.runtimeGeneration, unchanged});
+                        primarySession = {...primarySession, hookNodePath, hookModulePath, ...(hookLauncherPath ? {hookLauncherPath} : {})};
+                        this.#codexWakeRoutes.set(record, {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath ?? null, runtime:live.runtimeGeneration, unchanged});
                     }
                     if (agent.harnessType === 'antigravity') {
                         const receiptFile = path.join(live.instanceHome, '.neo-fleet-project-binding.json'),

@@ -922,7 +922,8 @@ test('Codex hook admission denials write closed native-recipient:codex-hook-* di
     const seat     = '@codex-hook-seat', family = 'codex-desktop', sub = 'WAKE_SUB:codex-hook-diag';
     const home     = path.join(tempDir, 'home'), workspace = tempDir, appBundle = path.join(tempDir, 'gen', 'Codex.app');
     const threadId = randomUUID(), generation = '701:birth';
-    const config   = {agentId: 'codex-hook-seat', family, instanceHome: home, appBundle, projectRoot: workspace, hookNodePath: '/bin/node', hookModulePath: '/opt/hook.mjs'};
+    const launcher = '/Users/u/Library/Application Support/Neo Harness/brain/hooks/codex-hook-launcher';
+    const config   = {agentId: 'codex-hook-seat', family, instanceHome: home, appBundle, projectRoot: workspace, hookNodePath: '/bin/node', hookModulePath: '/opt/hook.mjs', hookLauncherPath: launcher};
     const route    = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
 
     await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
@@ -932,12 +933,13 @@ test('Codex hook admission denials write closed native-recipient:codex-hook-* di
     let   admissionReply = {verified: false, reason: 'codex-hook-modified'};
     let   turnStarted    = false;
     const sent           = [];
+    const seenAdmissions = [];
 
     const codexTransport = {
         listCodexWakeTargets    : async () => [{threadId, root: true, startedAt: 1000, workspaceRoot: workspace, receiptOffset: {offset: 10, device: 1, inode: 1, boundaryHash: 'a'.repeat(64)}}],
         readCodexWakeTarget     : async () => ({threadId, root: true, startedAt: 1000, workspaceRoot: workspace, receiptOffset: {offset: 10, device: 1, inode: 1, boundaryHash: 'a'.repeat(64)}}),
         readCodexWakeActivity   : async () => ({state: activityState}),
-        verifyCodexWakeAdmission: async () => admissionReply,
+        verifyCodexWakeAdmission: async req => { seenAdmissions.push(req); return admissionReply },
         sendCodexSessionWake    : async req => { sent.push(req); return {state: 'enqueued', threadId, queueId: randomUUID(), receiptOffset: {offset: 10}} },
         readCodexWakeReceipt    : async () => turnStarted ? {state: 'turn-started', threadId, turnId: 't-1'} : {state: 'unknown'}
     };
@@ -984,6 +986,8 @@ test('Codex hook admission denials write closed native-recipient:codex-hook-* di
     admissionReply = {verified: true, hookHash: 'sha256:ok'};
     await runDrain();
     expect(sent).toHaveLength(1);
+    expect(seenAdmissions.length).toBeGreaterThan(0);
+    expect(seenAdmissions.every(req => req.launcherPath === launcher)).toBe(true);
     const nonce = /^\[NEO_WAKE_V1:([0-9a-f-]{36})\]/.exec(sent[0].text)[1];
     expect((await consumeNativeWakePrompt({
         manifestPath,

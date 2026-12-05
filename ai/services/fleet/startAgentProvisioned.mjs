@@ -22,6 +22,7 @@ import {bindAntigravityProject}                                    from './antig
 import {probeAntigravityRuntime, verifyAntigravityProfileListener} from './probeAntigravityRuntime.mjs';
 import {excludeManagedWorkspaceFiles}                              from './excludeManagedWorkspaceFiles.mjs';
 import {readCodexWakeArtifact}                                     from './readCodexWakeArtifact.mjs';
+import {probeCodexHookLauncher, resolveCodexHookLauncherPath}        from './codexHookLauncher.mjs';
 import {assertRuntimeGenerationReferences, RUNTIME_REFERENCE_START_WAIT_MS,
         waitForRuntimeGenerationReferences}                                    from './runtimeGenerationLease.mjs';
 import path            from 'node:path';
@@ -91,6 +92,14 @@ function validAntigravityStartContext(context) {
     return context
 }
 
+/** @summary Resolves and custody-verifies the host Codex hook launcher when materialized beside an installed runtime. */
+async function resolveInstalledCodexHookLauncher(installedRuntime) {
+    const generationDirectory = installedRuntime?.generation?.directory;
+    if (!generationDirectory) return null;
+    const probed = await probeCodexHookLauncher(resolveCodexHookLauncherPath({generationDirectory}));
+    return probed.present ? probed.path : null
+}
+
 /**
  * @summary Spawn the harness, re-reading the seat's launch authority first.
  *
@@ -126,8 +135,9 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
     checkAdmission(readParticipation ? await readParticipation() : null);
     if (canConfigureCodexHelpers(agent)) {
         try {
+            const launcherPath = await resolveInstalledCodexHookLauncher(lifecycleService.installedRuntime);
             await requireCodexHelperPolicy({
-                agent, instanceRoot, cwd:startOptions?.cwd, signal:startOptions?.startSignal,
+                agent, instanceRoot, cwd:startOptions?.cwd, launcherPath, signal:startOptions?.startSignal,
                 resolveBinary: () => {
                     if (startOptions?.remoteMcpCapability?.binaryPath) return startOptions.remoteMcpCapability.binaryPath;
                     const generation = lifecycleService.selectedHarnessGeneration(agent.harnessType);
@@ -949,11 +959,20 @@ async function provisionAgent({
 
         if (prepareNativeWake && ['codex-desktop', 'antigravity'].includes(agent.harnessType)) {
             try {
-                const artifact = installedRuntime && agent.harnessType === 'codex-desktop'
-                    ? await readCodexWakeArtifact(installedRuntime.generation) : null;
+                let codexSelection = null;
+                if (installedRuntime && agent.harnessType === 'codex-desktop') {
+                    const launcherPath = await resolveInstalledCodexHookLauncher(installedRuntime);
+                    codexSelection = launcherPath
+                        ? {
+                            nodePath      : installedRuntime.executable,
+                            hookModulePath: path.join(installedRuntime.runtimeRoot, 'ai/daemons/wake/codexWakeHook.mjs'),
+                            launcherPath
+                        }
+                        : await readCodexWakeArtifact(installedRuntime.generation)
+                }
                 startSignal.throwIfAborted();
                 nativeWakePreparation = await prepareNativeWake({agent, instanceHome:prepared.instanceHome,
-                    workspaceRoot:prepared.targetRepoRoot, ...artifact,
+                    workspaceRoot:prepared.targetRepoRoot, ...codexSelection,
                     configDir:antigravityStartContext ? path.dirname(antigravityStartContext.registryDirectory) : undefined,
                     antigravityProject:prepared.antigravityProject ?? null,
                     appDataDir:antigravityStartContext?.processEnvironment?.HOME

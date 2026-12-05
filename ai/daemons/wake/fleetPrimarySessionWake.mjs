@@ -397,7 +397,8 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     const binary             = path.join(appBundle, 'Contents/Resources/codex-cli/bin/codex');
     const verifyCodex        = ({threadId}) => codexTransport.verifyCodexWakeAdmission({
         home, binary, threadId, workspaceRoot:live.workspaceRoot, generation, manifestPath, stateDir, agentId:config.agentId,
-        runtimePid:live.pid, nodePath:config.hookNodePath, modulePath:config.hookModulePath
+        runtimePid:live.pid, nodePath:config.hookNodePath, modulePath:config.hookModulePath,
+        ...(config.hookLauncherPath ? {launcherPath: config.hookLauncherPath} : {})
     });
     const codexAdmissionDenial = admission => {
         const reason = typeof admission?.reason === 'string' ? `native-recipient:${admission.reason}` : null;

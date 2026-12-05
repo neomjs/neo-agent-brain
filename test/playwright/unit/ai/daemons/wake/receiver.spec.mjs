@@ -145,9 +145,22 @@ test.describe('ai/daemons/wake/receiver', () => {
         const file = path.join(stateDir, 'native.json'), good = nativeManifest();
         await fs.writeFile(file, JSON.stringify(good), {mode: 0o600});
         expect(await loadWakeReceiverManifest(file)).toEqual(good);
+        const withLauncher = structuredClone(good);
+        const targetRoute  = withLauncher.routes[subscriptionId];
+        targetRoute.adapterConfig = {
+            ...targetRoute.adapterConfig,
+            primarySession: {
+                ...targetRoute.adapterConfig.primarySession,
+                hookLauncherPath: '/Users/u/Library/Application Support/Neo Harness/brain/hooks/codex-hook-launcher'
+            }
+        };
+        await fs.writeFile(file, JSON.stringify(withLauncher), {mode: 0o600});
+        expect(await loadWakeReceiverManifest(file)).toEqual(withLauncher);
         for (const change of [route => { route.admits = 'session/rotate' },
             route => { route.harnessTargetMetadata.instanceAddress = '/other' },
             route => { route.adapterConfig = {...route.adapterConfig, primarySession: {...route.adapterConfig.primarySession, instanceHome: '/seat/../other'}} },
+            route => { route.adapterConfig = {...route.adapterConfig, primarySession: {...route.adapterConfig.primarySession, hookLauncherPath: '/brain/hooks/wrong-name'}} },
+            route => { route.adapterConfig = {...route.adapterConfig, primarySession: {...route.adapterConfig.primarySession, hookLauncherPath: '/brain/../hooks/codex-hook-launcher'}} },
             route => { route.adapterConfig = {...route.adapterConfig, primarySession: {...route.adapterConfig.primarySession, untrusted: 'x'}} }]) {
             const invalid = structuredClone(good); change(invalid.routes[subscriptionId]);
             await fs.writeFile(file, JSON.stringify(invalid));

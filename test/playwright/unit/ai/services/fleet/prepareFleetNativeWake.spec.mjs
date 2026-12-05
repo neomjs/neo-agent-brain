@@ -312,5 +312,90 @@ test.describe('Fleet native wake preparation', () => {
         expect(result).toEqual({state:'refused',reason:'workspace-hook-tracked',completed:[]});
         expect(await fs.readFile(file,'utf8')).toBe('{"foreign":true}');
         await expect(fs.stat(path.join(configDir,'config.json'))).rejects.toMatchObject({code:'ENOENT'})
+    });
+
+    test('version-free host launcher keeps hooks.json byte-identical across Brain/wake/Electron generations, migrates wake-artifacts-v1, and fails closed on tamper', async () => {
+        const brainDir     = path.join(root, 'brain');
+        const runtimeDir   = path.join(brainDir, 'runtime');
+        const hooksDir     = path.join(brainDir, 'hooks');
+        const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+        await fs.mkdir(runtimeDir, {recursive: true});
+        const agent   = {id: 'fixture', harnessType: 'codex-desktop'};
+        const options = {agent, instanceHome, workspaceRoot, manifestPath, stateDir};
+        const home    = path.join(instanceHome, 'codex-home');
+        const hooks   = path.join(home, 'hooks.json');
+        const trust   = path.join(home, 'config.toml');
+        await fs.writeFile(trust, 'trusted_hash = "seat-approved"\n');
+
+        try {
+            // 1. Seed seat with legacy wake-artifacts-v1 hook before the host launcher exists.
+            const legacyGen   = await sealRuntimeGeneration(runtimeDir, {revision: 'a', artifactConsumer: 'consumer 1'});
+            const legacyRec   = await readRuntimeGenerationRecord({directory: legacyGen.directory});
+            const legacyPair  = await readCodexWakeArtifact(legacyRec);
+            expect((await prepareFleetNativeWake({...options, ...legacyPair})).state).toBe('prepared');
+            expect(await fs.readFile(hooks, 'utf8')).toContain('wake-artifacts-v1');
+
+            // 2. Materialize owner-only 0500 host launcher and migrate seat on Start A.
+            await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+            await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+            const hookA = path.join(legacyGen.runtimeRoot, 'ai/daemons/wake/codexWakeHook.mjs');
+            expect(await prepareFleetNativeWake({...options, nodePath: legacyGen.executable, hookModulePath: hookA, launcherPath})).toEqual({
+                state: 'prepared', completed: ['hook']
+            });
+            const afterA   = await fs.readFile(hooks, 'utf8');
+            const inodeA   = (await fs.stat(hooks)).ino;
+            expect(afterA).toContain(`'${launcherPath}' wake --manifest `);
+            expect(afterA).not.toContain('wake-artifacts-v1');
+            expect(afterA).not.toContain(legacyRec.id);
+
+            let unchanged;
+            const resolvedA = await resolveCodexWakeRuntime({
+                ...options, agentId: agent.id, enrolled: true,
+                runtime       : {...runtimeGenerationPin(legacyRec), pin: 'held'},
+                retainArtifact: check => { unchanged = check }
+            });
+            expect(resolvedA).toEqual({nodePath: legacyGen.executable, hookModulePath: hookA, launcherPath});
+            expect(await unchanged()).toBe(true);
+
+            // 3. Upgrade to generation B with modified codexWakeHook.mjs, fleetPrimarySessionWake.mjs, and Electron version: hooks.json stays byte-identical & inode-identical.
+            const nextGen = await sealRuntimeGeneration(runtimeDir, {
+                revision        : 'b',
+                artifactConsumer: 'consumer 2 changed',
+                electronVersion : '44.0.0',
+                wakeHookSource  : '// sealed test hook v2\n'
+            });
+            const nextRec = await readRuntimeGenerationRecord({directory: nextGen.directory});
+            const hookB   = path.join(nextGen.runtimeRoot, 'ai/daemons/wake/codexWakeHook.mjs');
+            expect(await prepareFleetNativeWake({...options, nodePath: nextGen.executable, hookModulePath: hookB, launcherPath})).toEqual({
+                state: 'prepared', completed: ['hook']
+            });
+            expect(await fs.readFile(hooks, 'utf8')).toBe(afterA);
+            expect((await fs.stat(hooks)).ino).toBe(inodeA);
+            expect(await fs.readFile(trust, 'utf8')).toBe('trusted_hash = "seat-approved"\n');
+            expect(await resolveCodexWakeRuntime({
+                ...options, agentId: agent.id, enrolled: true,
+                runtime: {...runtimeGenerationPin(nextRec), pin: 'held'}
+            })).toEqual({nodePath: nextGen.executable, hookModulePath: hookB, launcherPath});
+
+            // 4. Tampering launcher permissions fails closed across custody check, preparation, and resolution.
+            await fs.chmod(launcherPath, 0o700);
+            expect(await unchanged()).toBe(false);
+            expect((await prepareFleetNativeWake({...options, nodePath: nextGen.executable, hookModulePath: hookB, launcherPath})).state).toBe('refused');
+            await expect(resolveCodexWakeRuntime({
+                ...options, agentId: agent.id, enrolled: true,
+                runtime: {...runtimeGenerationPin(nextRec), pin: 'held'}
+            })).rejects.toThrow();
+
+            // 5. Removing launcher/hooks refuses silent downgrade back to wake-artifacts-v1.
+            await fs.rm(hooksDir, {recursive: true, force: true});
+            await expect(resolveCodexWakeRuntime({
+                ...options, agentId: agent.id, enrolled: true,
+                runtime: {...runtimeGenerationPin(nextRec), pin: 'held'}
+            })).rejects.toThrow('custody is unproven')
+        } finally {
+            await fs.chmod(hooksDir, 0o700).catch(() => {});
+            await fs.chmod(launcherPath, 0o600).catch(() => {});
+            await removeSealed(runtimeDir)
+        }
     })
 });
