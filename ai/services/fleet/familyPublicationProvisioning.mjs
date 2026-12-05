@@ -306,8 +306,8 @@ export async function observePlaneLineage(readLineage, expectedTarget) {
  * @returns {{state: 'absent'|'reserved'|'bound'|'refused', env: Object|null, code: String|null, reason: String|null}}
  */
 export function inspectPreservedPublicationEnv({envFile, target, secretsDir, record} = {}) {
-    const refuse     = (code, reason) => ({code, env: null, reason, state: 'refused'});
-    const boundEnv   = (bootJson, signerHostFile, signerFile = PUBLICATION_SIGNER_CONTAINER_PATH) => ({
+    const refuse   = (code, reason) => ({code, env: null, reason, state: 'refused'});
+    const boundEnv = (bootJson, signerHostFile, signerFile = PUBLICATION_SIGNER_CONTAINER_PATH) => ({
         code  : null,
         env   : {NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: signerFile, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile, NEO_IDENTITY_PUBLICATION_BOOT: bootJson},
         reason: null,
@@ -497,8 +497,12 @@ export async function provisionFamilyPublicationTrust({
 
             let originRecord, originRecordPath, isCurrentRun, section, attempt;
 
-            const stop = (code, state = 'refused', att = attempt) => Object.freeze({
-                ...(att ? {attemptId: att.attemptId, originRunId: att.originRunId} : {}), code, record: activeRecord, state
+            const stop = (code, state = 'refused', att = attempt, recordUnproved = false) => Object.freeze({
+                ...(att ? {attemptId: att.attemptId, originRunId: att.originRunId} : {}),
+                ...(recordUnproved ? {recordUnproved: true} : {}),
+                code,
+                record: activeRecord,
+                state
             });
             const boundResult = (bootJson, custody, head, reconciled) => Object.freeze({
                 attemptId: attempt.attemptId, bootJson, custodyPath: custody.filePath, fingerprint: custody.fingerprint,
@@ -506,7 +510,7 @@ export async function provisionFamilyPublicationTrust({
             });
             const saveAttempt = async () => {
                 section.current = attempt;
-                const updated   = withClass9(isCurrentRun ? activeRecord : originRecord, section);
+                const updated = withClass9(isCurrentRun ? activeRecord : originRecord, section);
                 await persistSetupRecord(originRecordPath, updated, host);
                 originRecord = updated;
                 if (isCurrentRun) activeRecord = updated;
@@ -520,9 +524,9 @@ export async function provisionFamilyPublicationTrust({
                 outcome: 'staged', publicKey: custody.publicKey, stagedAt: attempt.generate?.stagedAt ?? stamp()
             });
             const makeConsume = fields => ({
-                consumedAt: null, dispatchedAt: attempt.consume?.dispatchedAt ?? stamp(),
+                consumedAt          : null, dispatchedAt: attempt.consume?.dispatchedAt ?? stamp(),
                 expectedPreviousHead: attempt.consume?.expectedPreviousHead ?? attempt.reserve.witnessedHead ?? attempt.reserve.intendedNextHead,
-                failureCode: null, intendedNextHead: null, outcome: 'dispatched', witnessedFingerprint: null, witnessedHead: null, ...fields
+                failureCode         : null, intendedNextHead: null, outcome: 'dispatched', witnessedFingerprint: null, witnessedHead: null, ...fields
             });
             const applyPhase = async ({phase, bootJson, custody = null, expectedHead, mismatchCode, failStage = null, failFallback}) => {
                 const isBind = phase === 'bind';
@@ -534,12 +538,31 @@ export async function provisionFamilyPublicationTrust({
                     });
                     if (res?.record && res.record.runId === activeRecord.runId) activeRecord = res.record;
                 } catch (error) {
-                    const code = safeCode(error?.code, failFallback);
-                    if (failStage) {
-                        attempt[failStage] = {...attempt[failStage], failureCode: code, outcome: 'failed'};
-                        await saveAttempt();
+                    const code     = safeCode(error?.code, failFallback);
+                    const diskSelf = await readSetupRecord(recordPath, {fsModule: host.fsModule}).catch(() => ({record: null, problem: 'unreadable'}));
+                    let   canSave  = true;
+
+                    if (diskSelf.record && !diskSelf.problem && diskSelf.record.runId === activeRecord.runId &&
+                        sameTarget(planeTarget(diskSelf.record.target), normalizedTarget)) {
+                        activeRecord = diskSelf.record;
+                        if (isCurrentRun) originRecord = diskSelf.record;
+                    } else if (error?.record && error.record.runId === activeRecord.runId &&
+                        sameTarget(planeTarget(error.record.target), normalizedTarget)) {
+                        activeRecord = error.record;
+                        if (isCurrentRun) originRecord = error.record;
+                    } else if (isCurrentRun) {
+                        canSave = false;
                     }
-                    return {ok: false, result: stop(code)};
+
+                    if (failStage && canSave) {
+                        attempt[failStage] = {...attempt[failStage], failureCode: code, outcome: 'failed'};
+                        try {
+                            await saveAttempt();
+                        } catch {
+                            canSave = false;
+                        }
+                    }
+                    return {ok: false, result: stop(code, 'refused', attempt, !canSave)};
                 }
                 const w = await observePlaneLineage(readLineage, normalizedTarget);
                 if (w.kind === 'fenced') return {ok: false, result: stop(w.code, 'fenced')};
@@ -632,8 +655,8 @@ export async function provisionFamilyPublicationTrust({
 
                 await saveAttempt();
                 const reserveBootJson = buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, target: normalizedTarget});
-                const resObs = await applyPhase({
-                    phase: 'reserve', bootJson: reserveBootJson, expectedHead: attempt.reserve.intendedNextHead,
+                const resObs          = await applyPhase({
+                    phase       : 'reserve', bootJson: reserveBootJson, expectedHead: attempt.reserve.intendedNextHead,
                     mismatchCode: 'reservation-witness-mismatch', failStage: 'reserve', failFallback: 'reserve-apply-failed'
                 });
                 if (!resObs.ok) return resObs.result;
@@ -685,7 +708,7 @@ export async function provisionFamilyPublicationTrust({
             await saveAttempt();
 
             const bindObs = await applyPhase({
-                phase: 'bind', bootJson: boundBootJson, custody, expectedHead: intendedBoundHead,
+                phase       : 'bind', bootJson: boundBootJson, custody, expectedHead: intendedBoundHead,
                 mismatchCode: 'consume-agreement-mismatch', failStage: 'consume', failFallback: 'consume-apply-failed'
             });
             if (!bindObs.ok) return bindObs.result;
