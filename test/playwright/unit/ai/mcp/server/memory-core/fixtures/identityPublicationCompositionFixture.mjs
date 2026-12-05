@@ -49,7 +49,10 @@ export function installIdentityPublicationCompositionHooks({
     const
         url            = rel => new URL(rel, rootUrl).href,
         toolServiceUrl = url('ai/mcp/server/memory-core/toolService.mjs'),
-        aiConfigUrl    = url('ai/config.mjs');
+        aiConfigUrls   = new Set([
+            url('ai/config.mjs'),
+            url('ai/config.template.mjs')
+        ]);
 
     globalThis.__neoMcComposition = {
         config,
@@ -63,6 +66,7 @@ export function installIdentityPublicationCompositionHooks({
 
     const explicitByTarget = new Map([
         [url('ai/mcp/server/memory-core/config.mjs'), 'export default globalThis.__neoMcComposition.config;'],
+        [url('ai/mcp/server/memory-core/config.template.mjs'), 'export default globalThis.__neoMcComposition.config;'],
         [url('ai/mcp/server/memory-core/logger.mjs'), 'export default globalThis.__neoMcComposition.logger;'],
         [url('ai/services/memory-core/GraphService.mjs'), 'export default globalThis.__neoMcComposition.graph;'],
         [url('ai/services/memory-core/HealthService.mjs'), [
@@ -141,16 +145,23 @@ export function installIdentityPublicationCompositionHooks({
         ])]
     ]);
 
+    const stubFor = (targetUrl, parentURL) => {
+        if (aiConfigUrls.has(targetUrl) && parentURL === toolServiceUrl) {
+            return 'export default globalThis.__neoMcComposition.config;';
+        }
+        return explicitByTarget.get(targetUrl);
+    };
+
     const hooks = registerHooks({
         resolve(specifier, context, nextResolve) {
-            const resolved = nextResolve(specifier, context);
-            if (resolved.url === aiConfigUrl && context.parentURL === toolServiceUrl) {
-                return {
-                    shortCircuit: true,
-                    url         : 'data:text/javascript,' + encodeURIComponent('export default globalThis.__neoMcComposition.config;')
-                };
+            if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+                const candidateCode = stubFor(new URL(specifier, context.parentURL).href, context.parentURL);
+                if (candidateCode !== undefined) {
+                    return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(candidateCode)};
+                }
             }
-            const code = explicitByTarget.get(resolved.url);
+            const resolved = nextResolve(specifier, context);
+            const code     = stubFor(resolved.url, context.parentURL);
             return code === undefined
                 ? resolved
                 : {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(code)};
