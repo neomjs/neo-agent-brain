@@ -12,11 +12,13 @@ import {
 } from './inspectAppBundle.mjs';
 
 const
-    MANAGED_PREFS_PREFIX = '/Library/Managed Preferences/',
-    POLICY_WINDOW_RADIUS = 160,
-    // Matches `/Library/Managed Preferences/${<expr>}.plist` or string concatenation (`+ <expr> + ".plist"`),
-    // rejecting unrelated hardcoded domains such as `com.anthropic.claudecode.plist` and per-user `${u}/${d}.plist`.
-    DYNAMIC_MANAGED_PLIST_PATTERN = /\/Library\/Managed Preferences\/(?:\$\{[^}\n]{1,64}\}|['"]\s*\+\s*[^+\n]{1,64}\+\s*['"])\.plist\b/,
+    MANAGED_PREFS_PREFIX  = '/Library/Managed Preferences/',
+    POLICY_WINDOW_RADIUS  = 1024,
+    ESCAPED_POLICY_DOMAIN = CLAUDE_DESKTOP_POLICY_DOMAIN.replace(/\./g, '\\.'),
+    // Matches a single-identifier machine-level plist path — template (`${dh()}` / `${dh}`) or concatenation
+    // (`+ dh() + ".plist"` / `+ dh + ".plist"`) — excluding multi-segment or single-expression user subpaths.
+    DYNAMIC_TEMPLATE_PATH_PATTERN = /`\/Library\/Managed Preferences\/\$\{\s*([A-Za-z_$][\w$]*)(\s*\(\s*\))?\s*\}\.plist`/g,
+    DYNAMIC_CONCAT_PATH_PATTERN   = /(['"])\/Library\/Managed Preferences\/\1\s*\+\s*([A-Za-z_$][\w$]*)(\s*\(\s*\))?\s*\+\s*(['"])\.plist\4/g,
     // The updater contract: the desktop policy domain, the policy key, and the startup-gate log line.
     ASAR_MARKERS                  = Object.freeze([
         CLAUDE_DESKTOP_POLICY_DOMAIN,
@@ -28,14 +30,49 @@ const
     FRAMEWORK_MARKERS             = Object.freeze(['user-data-dir']);
 
 /**
+ * @summary Verifies that `identifier` is bound directly to `CLAUDE_DESKTOP_POLICY_DOMAIN` within `windowText`,
+ * matching value bindings (`id = "..."`) for value references and zero-arg function/arrow bindings
+ * (`id = () => "..."`, `function id(){ return "..." }`) for call references.
+ * @param {String} windowText UTF-8 slice surrounding one `MANAGED_PREFS_PREFIX` occurrence.
+ * @param {String} identifier Single JS identifier extracted from the dynamic plist path expression.
+ * @param {Boolean} isCall True when the path invokes `identifier()`, false when it interpolates `identifier`.
+ * @returns {Boolean}
+ */
+function bindsDesktopPolicyDomain(windowText, identifier, isCall) {
+    const
+        escapedId   = identifier.replace(/\$/g, '\\$'),
+        domainLit   = `(['"\`])${ESCAPED_POLICY_DOMAIN}\\1(?!\\s*[+./])`,
+        returnBody  = `\\{\\s*return\\s+${domainLit}\\s*;?\\s*\\}`,
+        bindingBody = isCall
+            ? `(?:(?:\\(\\s*\\)\\s*=>\\s*(?:${domainLit}|${returnBody}))|function\\s*\\(\\s*\\)\\s*${returnBody})`
+            : domainLit,
+        assignRegex = new RegExp(`(?:^|[^\\w$.])${escapedId}\\s*=\\s*${bindingBody}`);
+
+    if (assignRegex.test(windowText)) return true;
+
+    return isCall && new RegExp(`(?:^|[^\\w$.])function\\s+${escapedId}\\s*\\(\\s*\\)\\s*${returnBody}`).test(windowText)
+}
+
+/**
  * @summary Checks whether a bounded window around `/Library/Managed Preferences/` constructs the
- * machine-level managed plist path, either literally (`<= 6.6395.1`) or via dynamic domain interpolation
- * (`>= 6.28899.2`, e.g. `` `/Library/Managed Preferences/${dh()}.plist` ``).
+ * machine-level `com.anthropic.claudefordesktop` managed plist path, either literally (`<= 6.6395.1`) or via
+ * a single-identifier template/concatenation whose identifier binds to `CLAUDE_DESKTOP_POLICY_DOMAIN` in the
+ * same window (`>= 6.28899.2`, e.g. `dh=()=>"com.anthropic.claudefordesktop"` + `` `/Library/Managed Preferences/${dh()}.plist` ``).
  * @param {String} windowText UTF-8 slice surrounding one `MANAGED_PREFS_PREFIX` occurrence.
  * @returns {Boolean}
  */
 function hasManagedPolicyPath(windowText) {
-    return windowText.includes(CLAUDE_DESKTOP_MANAGED_PLIST) || DYNAMIC_MANAGED_PLIST_PATTERN.test(windowText)
+    if (windowText.includes(CLAUDE_DESKTOP_MANAGED_PLIST)) return true;
+
+    for (const [, identifier, callSuffix] of windowText.matchAll(DYNAMIC_TEMPLATE_PATH_PATTERN)) {
+        if (bindsDesktopPolicyDomain(windowText, identifier, Boolean(callSuffix))) return true
+    }
+
+    for (const [, , identifier, callSuffix] of windowText.matchAll(DYNAMIC_CONCAT_PATH_PATTERN)) {
+        if (bindsDesktopPolicyDomain(windowText, identifier, Boolean(callSuffix))) return true
+    }
+
+    return false
 }
 
 /**

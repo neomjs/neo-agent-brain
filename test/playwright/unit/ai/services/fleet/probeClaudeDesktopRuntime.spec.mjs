@@ -8,11 +8,14 @@ import {probeClaudeDesktopRuntime} from '../../../../../../ai/services/fleet/pro
 const fs = process.versions.electron ? createRequire(import.meta.url)('original-fs') : nodeFs;
 
 const
-    POLICY_DOMAIN = 'com.anthropic.claudefordesktop',
-    POLICY_PATH   = `/Library/Managed Preferences/${POLICY_DOMAIN}.plist`,
-    POLICY_TPL    = 'dh=()=>"com.anthropic.claudefordesktop";machine:{path:`/Library/Managed Preferences/${dh()}.plist`,scope:"machine"}',
-    POLICY_CONCAT = 'dh=()=>"com.anthropic.claudefordesktop";machine:{path:"/Library/Managed Preferences/"+dh()+".plist",scope:"machine"}',
-    ASAR_MARKERS  = [POLICY_PATH, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'];
+    POLICY_DOMAIN    = 'com.anthropic.claudefordesktop',
+    POLICY_PATH      = `/Library/Managed Preferences/${POLICY_DOMAIN}.plist`,
+    POLICY_TPL       = 'dh=()=>"com.anthropic.claudefordesktop";machine:{path:`/Library/Managed Preferences/${dh()}.plist`,scope:"machine"}',
+    POLICY_TPL_REAL  = `dh=()=>"com.anthropic.claudefordesktop",${'a=1;'.repeat(110)}machine:{path:\`/Library/Managed Preferences/\${dh()}.plist\`,scope:"machine"}`,
+    POLICY_TPL_CONST = 'const dh="com.anthropic.claudefordesktop";machine:{path:`/Library/Managed Preferences/${dh}.plist`,scope:"machine"}',
+    POLICY_TPL_FN    = 'function dh(){return "com.anthropic.claudefordesktop"}machine:{path:`/Library/Managed Preferences/${dh()}.plist`,scope:"machine"}',
+    POLICY_CONCAT    = 'dh=()=>"com.anthropic.claudefordesktop";machine:{path:"/Library/Managed Preferences/"+dh()+".plist",scope:"machine"}',
+    ASAR_MARKERS     = [POLICY_PATH, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'];
 
 /** @summary A physical Claude Desktop bundle whose `app.asar` and Electron Framework hold the given bytes. */
 function makeBundle(roots, {asar = ASAR_MARKERS.join('\n'), framework = 'user-data-dir'} = {}) {
@@ -51,8 +54,14 @@ test.describe('probeClaudeDesktopRuntime', () => {
         })
     });
 
-    test('admits builds using dynamic template or concatenation for the machine-level managed plist path', () => {
-        for (const [label, pathExpr] of [['template', POLICY_TPL], ['concat', POLICY_CONCAT]]) {
+    test('admits builds using dynamic template or concatenation bound to the desktop policy domain', () => {
+        for (const [label, pathExpr] of [
+            ['template',        POLICY_TPL],
+            ['template offset', POLICY_TPL_REAL],
+            ['const template',  POLICY_TPL_CONST],
+            ['fn template',     POLICY_TPL_FN],
+            ['concat',          POLICY_CONCAT]
+        ]) {
             const {appBundle, main} = makeBundle(roots, {
                 asar: [pathExpr, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n')
             });
@@ -68,9 +77,9 @@ test.describe('probeClaudeDesktopRuntime', () => {
 
     test('each missing contract marker refuses by name', () => {
         for (const [label, asar, expectedMissing] of [
-            ['domain+path', ['disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), `${POLICY_DOMAIN},${POLICY_PATH}`],
-            ['path only',   [POLICY_DOMAIN, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), POLICY_PATH],
-            ['domain only', ['`/Library/Managed Preferences/${dh()}.plist`', 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), POLICY_DOMAIN],
+            ['domain+path',      ['disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), `${POLICY_DOMAIN},${POLICY_PATH}`],
+            ['path only',        [POLICY_DOMAIN, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), POLICY_PATH],
+            ['unbound template', ['`/Library/Managed Preferences/${dh()}.plist`', 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n'), `${POLICY_DOMAIN},${POLICY_PATH}`],
             ['disableAutoUpdates', [POLICY_PATH, 'Auto-updates disabled by enterprise policy'].join('\n'), 'disableAutoUpdates'],
             ['enterprise gate log', [POLICY_PATH, 'disableAutoUpdates'].join('\n'), 'Auto-updates disabled by enterprise policy']
         ]) {
@@ -86,13 +95,19 @@ test.describe('probeClaudeDesktopRuntime', () => {
             .toMatchObject({available: false, reason: 'chromium-contract-marker-missing:user-data-dir'})
     });
 
-    test('refuses unrelated hardcoded plist domains, log-redaction regexes, and per-user-only paths', () => {
+    test('refuses unrelated domains, unbound helpers, log-redaction regexes, and per-user paths', () => {
         const base = [POLICY_DOMAIN, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'];
 
         for (const [label, decoy] of [
-            ['claudecode plist', '"/Library/Managed Preferences/com.anthropic.claudecode.plist"'],
-            ['log redactor',     '/(\\/Library\\/Managed Preferences\\/)(?![^/\\n"]*\\.plist)/g'],
-            ['per-user only',    '`/Library/Managed Preferences/${user}/${dh()}.plist`']
+            ['claudecode literal',      '"/Library/Managed Preferences/com.anthropic.claudecode.plist"'],
+            ['claudecode helper',       'cc=()=>"com.anthropic.claudecode";machine:{path:`/Library/Managed Preferences/${cc()}.plist`,scope:"machine"}'],
+            ['wrong helper near dh',    'dh=()=>"com.anthropic.claudefordesktop";cc=()=>"com.anthropic.claudecode";path:`/Library/Managed Preferences/${cc()}.plist`'],
+            ['concat different domain', 'cc=()=>"com.anthropic.claudecode";path:"/Library/Managed Preferences/"+cc()+".plist"'],
+            ['log redactor',            '/(\\/Library\\/Managed Preferences\\/)(?![^/\\n"]*\\.plist)/g'],
+            ['per-user two-expr',       'dh=()=>"com.anthropic.claudefordesktop";path:`/Library/Managed Preferences/${user}/${dh()}.plist`'],
+            ['per-user single-interp',  'dh=()=>"com.anthropic.claudefordesktop";path:`/Library/Managed Preferences/${user + "/" + dh()}.plist`'],
+            ['per-user nested-tpl',     'dh=()=>"com.anthropic.claudefordesktop";path:`/Library/Managed Preferences/${`${user}/${dh()}`}.plist`'],
+            ['per-user concat',         'dh=()=>"com.anthropic.claudefordesktop";path:"/Library/Managed Preferences/"+user+"/"+dh()+".plist"']
         ]) {
             const {main} = makeBundle(roots, {asar: [...base, decoy].join('\n')});
 
@@ -103,8 +118,9 @@ test.describe('probeClaudeDesktopRuntime', () => {
 
     test('literal and templated markers split across the scanner\'s 1 MiB chunk boundary still count', () => {
         for (const [label, asar] of [
-            ['literal',  'x'.repeat(1024 * 1024 - 20) + ASAR_MARKERS.join('\n')],
-            ['template', 'x'.repeat(1024 * 1024 - 15) + [POLICY_TPL, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n')]
+            ['literal',        'x'.repeat(1024 * 1024 - 20) + ASAR_MARKERS.join('\n')],
+            ['template',       'x'.repeat(1024 * 1024 - 16) + ';' + [POLICY_TPL, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n')],
+            ['template split', 'x'.repeat(1024 * 1024 - 51) + ';' + [POLICY_TPL_REAL, 'disableAutoUpdates', 'Auto-updates disabled by enterprise policy'].join('\n')]
         ]) {
             const {main} = makeBundle(roots, {asar});
 
