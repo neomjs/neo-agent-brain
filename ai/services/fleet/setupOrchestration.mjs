@@ -23,12 +23,12 @@ import {
     observePlaneLineage,
     provisionFamilyPublicationTrust
 }                                                                                             from './familyPublicationProvisioning.mjs';
-import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                    from './firstRunRecipe.mjs';
-import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt} from './hostEffects.mjs';
-import {presets}                                                                                                    from './placementPresets.mjs';
-import {createPlaneWitnessClient}                                                                                   from './planeWitnessClient.mjs';
-import {RECEIPT_OUTCOMES, compositionKey, contentDigest, findConsent, findReceipt, withClass9Failure}               from './setupRunRecord.mjs';
-import {performVerify, verifyExits}                                                                                 from './verifyEffect.mjs';
+import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                                                 from './firstRunRecipe.mjs';
+import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt}    from './hostEffects.mjs';
+import {presets}                                                                                                                                 from './placementPresets.mjs';
+import {createPlaneWitnessClient}                                                                                                                from './planeWitnessClient.mjs';
+import {RECEIPT_OUTCOMES, compositionKey, contentDigest, describeBinding, findConsent, findReceipt, readSetupRecord, withClass9Failure}          from './setupRunRecord.mjs';
+import {performVerify, verifyExits}                                                                                                              from './verifyEffect.mjs';
 import {
     resolveWakeSetupPaths,
     selectWakeRecordsStateDir
@@ -172,7 +172,12 @@ export function consentedInputs({record, layout, target, supported = true, publi
  * not `ok` yet halts the run before anything after it, so a selected effect never runs past an unfinished
  * predecessor — and the halt says which step the selected effect waits for, the same step its evaluated row
  * names in `waitsFor`. An effect behind an unanswered question says so too. An empty selection does nothing;
- * an unknown id is refused through `report`.
+ * an unknown id is refused through `report`. When `publication` is provided, class-9 trust provisioning runs
+ * after `compose-up` (including when `compose-up` is already observed `ok`) either when `effectIds` is
+ * omitted, when both `write-env` and `compose-up` are selected, or when `compose-up` is selected after an
+ * `accepted` `write-env` receipt in the same bound run matches the current carrier input key (so single-row
+ * renderers keep `effectIds: ['compose-up']` while observed-only foreign hosts, legacy receipts with
+ * unrecorded input, mismatched carrier keys, unbound records, and `verify`-only calls stay read-only).
  *
  * `verify` (`verifyEffect.mjs`) is the one effect performed through the served plane rather than on the
  * host: it runs only when every {@link VERIFY_GATES} step reads `ok` in `evaluation` (else the run halts
@@ -317,9 +322,28 @@ export async function performEffects({record, recordPath, host, layout, target, 
         });
     }
 
-    const publicationAdmitted = Boolean(
-        publication && (!selected || (selected.has(EFFECT_IDS.writeEnv) && selected.has(EFFECT_IDS.composeUp)))
-    );
+    const
+        writeEnvStep        = stepOf(EFFECT_IDS.writeEnv),
+        writeEnvReceipt     = findReceipt(current, EFFECT_IDS.writeEnv),
+        writeEnvRecordedKey = writeEnvReceipt?.inputKey ?? writeEnvReceipt?.inputDigest ?? null,
+        currentCarrierKey   = consented?.keys?.[EFFECT_IDS.writeEnv] ?? null,
+        recordBound         = activeEvaluation?.binding === 'bound' &&
+            Number.isInteger(activeEvaluation?.recipeVersion) &&
+            describeBinding(current, {recipeVersion: activeEvaluation.recipeVersion, target}) === 'bound',
+        writeEnvAcceptedForCurrentCarrier = Boolean(
+            recordBound &&
+            writeEnvStep?.status === STEP_STATUSES.ok &&
+            writeEnvReceipt?.outcome === RECEIPT_OUTCOMES.accepted &&
+            typeof currentCarrierKey === 'string' &&
+            currentCarrierKey.length > 0 &&
+            writeEnvRecordedKey === currentCarrierKey
+        ),
+        publicationAdmitted               = Boolean(
+            publication && (
+                !selected ||
+                (selected.has(EFFECT_IDS.composeUp) && (selected.has(EFFECT_IDS.writeEnv) || writeEnvAcceptedForCurrentCarrier))
+            )
+        );
 
     let envMutated = false, publicationProvisioned = false, absentCarrierLineageChecked = false;
 
@@ -394,14 +418,17 @@ export async function performEffects({record, recordPath, host, layout, target, 
         if (pubResult.state !== 'bound') {
             const reason = `family publication trust provisioning stopped (${pubResult.state}: ${pubResult.code})`;
             report(reason);
-            current = await persistClass9Failure({
-                record: current,
-                recordPath,
-                host,
-                state : pubResult.state,
-                code  : pubResult.code,
-                reason
-            });
+            if (!pubResult.recordUnproved) {
+                current = await persistClass9Failure({
+                    record: current,
+                    recordPath,
+                    host,
+                    target,
+                    state : pubResult.state,
+                    code  : pubResult.code,
+                    reason
+                });
+            }
             return {ok: false};
         }
         current = await clearClass9Failure({record: current, recordPath, host});
@@ -569,7 +596,7 @@ export async function provisionPublicationInSetup({
             initializeJournalCustody: args => runJournalCommand('init', args),
             verifyJournalCustody    : args => runJournalCommand('verify', args)
         };
-    const fail           = (msg, code) => Object.assign(new Error(msg), {code});
+    const fail           = (msg, code, updatedRecord = null) => Object.assign(new Error(msg), {code, ...(updatedRecord ? {record: updatedRecord} : {})});
     const applyPhaseBoot = async ({bootJson, phase, record: phaseRecord, signerContainerFile, signerHostFile}) => {
         const publicationEnv = phase === 'bind'
             ? {NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: signerContainerFile, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile, NEO_IDENTITY_PUBLICATION_BOOT: bootJson}
@@ -578,10 +605,10 @@ export async function provisionPublicationInSetup({
         if (!rendered || rendered.carrierProblem) throw fail(rendered?.carrierProblem ?? 'consented inputs unavailable', 'publication-env-invalid');
 
         const envRes = await applyEffect({effectId: EFFECT_IDS.writeEnv, host, input: rendered.carrier, reapplyAccepted: true, record: phaseRecord, recordPath});
-        if (envRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) throw fail(`write-env failed (${envRes.receipt.outcome})`, 'publication-env-write-failed');
+        if (envRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) throw fail(`write-env failed (${envRes.receipt.outcome})`, 'publication-env-write-failed', envRes.record);
 
         const composeRes = await applyEffect({effectId: EFFECT_IDS.composeUp, host, input: rendered.composition, reapplyAccepted: true, record: envRes.record, recordPath});
-        if (composeRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) throw fail(`compose-up failed (${composeRes.receipt.outcome})`, 'publication-compose-failed');
+        if (composeRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) throw fail(`compose-up failed (${composeRes.receipt.outcome})`, 'publication-compose-failed', composeRes.record);
         return {record: composeRes.record};
     };
 
@@ -817,17 +844,32 @@ export async function settlePending({record, recordPath, host, evaluation}) {
  * @returns {Promise<Object>}
  * @private
  */
-async function persistClass9Failure({record, recordPath, host, state, code, reason}) {
-    const updated = withClass9Failure(record, {
+async function persistClass9Failure({record, recordPath, host, target = null, state, code, reason}) {
+    const disk = await readSetupRecord(recordPath, {fsModule: host.fsModule}).catch(() => ({record: null, problem: 'unreadable'}));
+
+    if (disk.problem) {
+        return record;
+    }
+
+    if (disk.record && (disk.record.runId !== record.runId ||
+        (target && describeBinding(disk.record, {recipeVersion: record.recipeVersion, target}) !== 'bound'))) {
+        return record;
+    }
+
+    const base    = disk.record ?? record;
+    const updated = withClass9Failure(base, {
         state,
         code    : code ?? null,
         reason,
         failedAt: new Date(host.now()).toISOString()
     });
 
-    await persistSetupRecord(recordPath, updated, host);
-
-    return updated;
+    try {
+        await persistSetupRecord(recordPath, updated, host);
+        return updated;
+    } catch {
+        return base;
+    }
 }
 
 /**
