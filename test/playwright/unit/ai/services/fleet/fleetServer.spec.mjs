@@ -1040,7 +1040,7 @@ test.describe('Fleet S1 wire policy', () => {
     test('classifies every wire verb in BOTH ledgers — slice ownership and scope class — with defineAgent, getBootIdentity and fleetDeploymentState as the served verbs', () => {
         expect(Object.keys(FLEET_S1_METHOD_POLICY).sort()).toEqual([...FLEET_WIRE_METHODS].sort());
         expect(Object.keys(FLEET_METHOD_SCOPE_CLASSES).sort()).toEqual([...FLEET_WIRE_METHODS].sort());
-        expect(FLEET_S1_READY_METHODS).toEqual(['defineAgent', 'getBootIdentity', 'fleetDeploymentState', 'confirmSeatFamily', 'correctSeatFamily']);
+        expect(FLEET_S1_READY_METHODS).toEqual(['defineAgent', 'getBootIdentity', 'fleetDeploymentState', 'confirmSeatFamily', 'correctSeatFamily', 'fleetAdmittedBinding']);
 
         for (const scopeClass of Object.values(FLEET_METHOD_SCOPE_CLASSES)) {
             expect(['read-observe', 'lifecycle-write']).toContain(scopeClass)

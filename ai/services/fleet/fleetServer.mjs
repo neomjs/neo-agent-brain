@@ -18,13 +18,17 @@ import {
     collectPlaneMembers,
     resolvePlaneDataRoot
 }                                          from '../../planeConfig.mjs';
-import AuthService                                          from '../../mcp/server/shared/services/AuthService.mjs';
-import RequestContextService                                from '../../mcp/server/shared/services/RequestContextService.mjs';
-import TransportService                                     from '../../mcp/server/shared/services/TransportService.mjs';
-import FleetControlBridge                                   from './FleetControlBridge.mjs';
-import FleetManager                                         from './FleetManager.mjs';
-import FleetRegistryService                                 from './FleetRegistryService.mjs';
-import ForgeConnectionRegistryService                       from './ForgeConnectionRegistryService.mjs';
+import AuthService                    from '../../mcp/server/shared/services/AuthService.mjs';
+import RequestContextService          from '../../mcp/server/shared/services/RequestContextService.mjs';
+import TransportService               from '../../mcp/server/shared/services/TransportService.mjs';
+import FleetControlBridge             from './FleetControlBridge.mjs';
+import FleetManager                   from './FleetManager.mjs';
+import FleetRegistryService           from './FleetRegistryService.mjs';
+import ForgeConnectionRegistryService from './ForgeConnectionRegistryService.mjs';
+import {
+    createComposedFamilyPublisher,
+    wireAdmittedBindingReader
+}                                                             from './familyAdmittedBinding.mjs';
 import {wireManualFamilyActHandler}                         from './familyManualAct.mjs';
 import {FORGE_PROVIDER_NAMES}                               from './forgeProviders.mjs';
 import {createFleetWakeFanout}                              from './fleetWakeFanout.mjs';
@@ -1328,11 +1332,11 @@ export async function startFleetServer(options={}) {
         })
         : Object.freeze({provisioned: false});
 
-    const publicationVerifierTrust = publicationCustody
+    const publicationSource = observedTarget
         ? createComposedVerifierTrustReader({
             planeBase             : aiConfig.fleet.planeBase,
             allowPlainHttpHosts   : aiConfig.fleet.planeInternalHosts,
-            target                : publicationCustody.target,
+            target                : publicationCustody?.target ?? observedTarget,
             resolvePlaneCredential: () => assertFleetPlaneBearerClass({aiConfig}),
             resolveViewerClaim    : options.resolveViewerClaim ?? resolveFleetViewerClaim,
             fetchImpl             : options.fetchImpl ?? globalThis.fetch,
@@ -1345,10 +1349,10 @@ export async function startFleetServer(options={}) {
         ? ({
             journal,
             authorize,
-            resolveVerifierTrust = options.resolveVerifierTrust ?? publicationVerifierTrust.read,
+            resolveVerifierTrust = options.resolveVerifierTrust ?? publicationSource.read,
             deliveryEvidence = options.deliveryEvidence ?? null,
             endpoint = null,
-            fetchImpl = globalThis.fetch,
+            fetchImpl = options.fetchImpl ?? globalThis.fetch,
             clock = Date.now
         } = {}) => {
             const resolvedEndpoint = endpoint ?? resolveFamilyPublicationEndpoint(aiConfig.fleet.planeBase.trim(), {
@@ -1356,16 +1360,16 @@ export async function startFleetServer(options={}) {
             });
 
             return createFamilyPublicationIssuer({
-                allowPlainHttpHosts : aiConfig.fleet.planeInternalHosts,
+                allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts,
                 authorize,
                 clock,
-                composedFleet       : true,
+                composedFleet      : true,
                 deliveryEvidence,
-                endpoint            : resolvedEndpoint,
+                endpoint           : resolvedEndpoint,
                 fetchImpl,
-                issuer              : publicationCustody.issuer,
+                issuer             : publicationCustody.issuer,
                 journal,
-                resolveSigner       : () => resolveFleetFamilyPublicationCustody({
+                resolveSigner      : () => resolveFleetFamilyPublicationCustody({
                     aiConfig,
                     expectedIssuer: publicationCustody.issuer,
                     expectedTarget: publicationCustody.target
@@ -1397,13 +1401,43 @@ export async function startFleetServer(options={}) {
     // the listener can dispatch, so a refused composition never mutates the singleton's runtime root.
     FleetManager.managedRoot = aiConfig.fleet.agentsRoot;
 
-    // Compose the typed manual family confirm/correct producer onto FleetControlBridge using the
-    // server's independently observed plane target and real SeatOperatorRegistry-backed FleetRegistryService.
-    // Fail-soft when journal/snapshot/issuer dependencies are not provisioned on this composition.
+    // Compose the Fleet family publisher (journal, baseline/lifecycle retention, manual acts, and
+    // host-facing admitted binding projection) over one qualified Memory Core source when class-9
+    // custody is provisioned. Explicit test seams (`options.manualFamilyAct`, `options.admittedBinding`)
+    // remain supported without duplicating handlers.
     const
-        manualFamilyAct = options.manualFamilyAct ?? null,
-        manualBridge    = options.bridge ?? FleetControlBridge,
-        manualHandler   = wireManualFamilyActHandler({
+        manualFamilyAct   = options.manualFamilyAct ?? null,
+        familyPublication = options.familyPublication ?? null,
+        admittedBinding   = options.admittedBinding ?? null,
+        manualBridge      = options.bridge ?? FleetControlBridge,
+        journalDir        = familyPublication?.journalDirectory
+            ?? (typeof aiConfig.fleet.dataDir === 'string' && path.isAbsolute(aiConfig.fleet.dataDir)
+                ? path.join(aiConfig.fleet.dataDir, 'family-publication')
+                : null);
+
+    let composedPublisher = null, manualHandler = null, bindingReader = null;
+
+    if (!manualFamilyAct && publicationCustody && publicationSource && journalDir) {
+        composedPublisher = createComposedFamilyPublisher({
+            bridge                  : manualBridge,
+            ...(familyPublication?.clock ? {clock: familyPublication.clock} : {}),
+            ...(familyPublication?.createOperationId ? {createOperationId: familyPublication.createOperationId} : {}),
+            createIssuer            : app.createFamilyPublicationIssuer,
+            ...(familyPublication?.fetchFn ? {fetchFn: familyPublication.fetchFn} : {}),
+            issuer          : publicationCustody.issuer,
+            journalDirectory: journalDir,
+            ...(familyPublication?.lifecycleAuthorize ? {lifecycleAuthorize: familyPublication.lifecycleAuthorize} : {}),
+            logger,
+            readLineage               : familyPublication?.readLineage ?? options.resolveVerifierTrust ?? publicationSource.read,
+            readPublicationObservation: familyPublication?.readPublicationObservation ?? publicationSource.readPublicationObservation,
+            readSnapshot              : familyPublication?.readSnapshot ?? publicationSource.readSnapshot,
+            registry                  : familyPublication?.registry ?? FleetRegistryService,
+            target                    : publicationCustody.target
+        });
+        manualHandler = composedPublisher.manualHandler;
+        bindingReader = composedPublisher.bindingReader;
+    } else {
+        manualHandler = wireManualFamilyActHandler({
             bridge           : manualBridge,
             clock            : manualFamilyAct?.clock,
             createOperationId: manualFamilyAct?.createOperationId,
@@ -1413,12 +1447,26 @@ export async function startFleetServer(options={}) {
             registry         : manualFamilyAct?.registry ?? FleetRegistryService,
             target           : observedTarget
         });
+        bindingReader = wireAdmittedBindingReader({
+            bridge      : manualBridge,
+            journal     : admittedBinding?.journal ?? manualFamilyAct?.journal ?? null,
+            readSnapshot: admittedBinding?.readSnapshot ?? manualFamilyAct?.readSnapshot ?? publicationSource?.readSnapshot ?? null,
+            registry    : admittedBinding?.registry ?? manualFamilyAct?.registry ?? FleetRegistryService,
+            target      : observedTarget
+        });
+    }
 
+    app.familyPublication      = composedPublisher;
     app.manualFamilyActHandler = manualHandler;
+    app.admittedBindingReader  = bindingReader;
 
     logger.info(manualHandler
         ? `[FleetServer] manual family act handler wired (${observedTarget.planeId})`
         : '[FleetServer] manual family act handler unwired — confirmSeatFamily/correctSeatFamily answer unavailable');
+
+    logger.info(bindingReader
+        ? `[FleetServer] admitted binding projection wired (${observedTarget.planeId})`
+        : '[FleetServer] admitted binding projection unwired — fleetAdmittedBinding answers unavailable');
 
     app.fleetWakeArming = options.wakeArmingContext ?? createWakeArmingContext({
         fanout: app.fleetWakeFanout,
@@ -1436,9 +1484,16 @@ export async function startFleetServer(options={}) {
                 logger.warn(`[FleetServer] wake push lane arming crashed: ${error?.message ?? error}`)
             });
 
+            if (composedPublisher && familyPublication?.autoStart !== false) {
+                composedPublisher.start().catch(error => {
+                    logger.warn(`[FleetServer] family publication startup pass crashed: ${error?.message ?? error}`)
+                });
+            }
+
             resolve(server)
         });
 
+        server.familyPublication             = app.familyPublication;
         server.familyPublicationStatus       = app.familyPublicationStatus;
         server.createFamilyPublicationIssuer = app.createFamilyPublicationIssuer;
 
@@ -1448,12 +1503,16 @@ export async function startFleetServer(options={}) {
         const originalClose = server.close.bind(server);
 
         server.close = callback => {
+            composedPublisher?.close();
             if (manualHandler && manualBridge.manualFamilyActHandler === manualHandler) {
                 manualBridge.manualFamilyActHandler = null;
             }
+            if (bindingReader && manualBridge.admittedBindingReader === bindingReader) {
+                manualBridge.admittedBindingReader = null;
+            }
             app.fleetWakeFanout.dispose();
             app.fleetWakeArming.close().catch(() => {/* session teardown is best-effort on shutdown */});
-            publicationVerifierTrust?.close().catch(() => {/* verifier trust teardown is best-effort on shutdown */});
+            publicationSource?.close().catch(() => {/* publication source teardown is best-effort on shutdown */});
             return originalClose(callback)
         };
 

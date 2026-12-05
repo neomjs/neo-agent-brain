@@ -1,4 +1,5 @@
 import {createHash}                                   from 'node:crypto';
+import fs                                             from 'node:fs';
 import {stringifyCanonicalJson}                       from '../shared/canonicalJson.mjs';
 import {familyQueueKey, familySubjectStateKey}        from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier,
@@ -629,4 +630,94 @@ export async function retainLifecycleIntents({
     flushMetadata();
 
     return {state: 'retained', operations};
+}
+
+/**
+ * @summary Parses and validates persisted `publicationTransitions` and `pendingRemovals` tables
+ * from a parsed `registry.json` object without silently coercing malformed rows to empty arrays.
+ * @param {Object} data Parsed `registry.json` object.
+ * @returns {{ok: true, pendingRemovals: Object[], transitions: Object[]}|{ok: false, reason: String}}
+ */
+export function parseRegistryPendingTables(data) {
+    const transitions = [], pendingRemovals = [];
+
+    if (data.publicationTransitions !== undefined) {
+        if (!Array.isArray(data.publicationTransitions)) {
+            return {ok: false, reason: 'the seat registry has a malformed publicationTransitions list'};
+        }
+        for (const item of data.publicationTransitions) {
+            const normalized = normalizeStoredTransition(item);
+            if (!normalized) {
+                return {ok: false, reason: 'the seat registry has a malformed publication transition entry'};
+            }
+            transitions.push(normalized);
+        }
+    }
+
+    if (data.pendingRemovals !== undefined) {
+        if (!Array.isArray(data.pendingRemovals)) {
+            return {ok: false, reason: 'the seat registry has a malformed pendingRemovals list'};
+        }
+        for (const item of data.pendingRemovals) {
+            const normalized = normalizeStoredPendingRemoval(item);
+            if (!normalized) {
+                return {ok: false, reason: 'the seat registry has a malformed pending removal entry'};
+            }
+            pendingRemovals.push(normalized);
+        }
+    }
+
+    return {ok: true, pendingRemovals, transitions};
+}
+
+/**
+ * @summary Reads Fleet's current pending managed-removal and lifecycle-transition state directly
+ * from `registry.json`, preserving explicit `registry-unavailable` whenever the registry load is
+ * unreadable, corrupt, malformed, or vanished beneath an active seat population.
+ * @param {String} filePath Absolute path to `registry.json`.
+ * @param {Object} [options]
+ * @param {Number} [options.loadedAgentsSize=0] Count of seats already loaded in memory.
+ * @param {String|null} [options.registryUnreadable=null] Prior load-failure reason if known.
+ * @returns {Readonly<{state: 'available', pendingRemovals: Object[], transitions: Object[]}|{state: 'unavailable', code: String}>}
+ */
+export function readRegistryPendingState(filePath, {loadedAgentsSize = 0, registryUnreadable = null} = {}) {
+    if (registryUnreadable) {
+        return freeze({code: 'registry-unavailable', state: 'unavailable'});
+    }
+    if (typeof filePath !== 'string' || !filePath) {
+        return freeze({code: 'registry-unavailable', state: 'unavailable'});
+    }
+
+    let raw;
+    try {
+        raw = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+        if (error?.code === 'ENOENT' && loadedAgentsSize === 0) {
+            return freeze({pendingRemovals: [], state: 'available', transitions: []});
+        }
+        return freeze({code: 'registry-unavailable', state: 'unavailable'});
+    }
+
+    let data;
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        return freeze({code: 'registry-unavailable', state: 'unavailable'});
+    }
+
+    const isTable = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    if (!isTable(data) || (data.agents !== undefined && !isTable(data.agents))) {
+        return freeze({code: 'registry-unavailable', state: 'unavailable'});
+    }
+
+    const parsed = parseRegistryPendingTables(data);
+    if (!parsed.ok) {
+        return freeze({code: 'registry-unavailable', state: 'unavailable'});
+    }
+
+    return freeze({
+        pendingRemovals: parsed.pendingRemovals,
+        state          : 'available',
+        transitions    : parsed.transitions
+    });
 }

@@ -1,5 +1,4 @@
 import {randomUUID}                                           from 'node:crypto';
-import fs                                                     from 'node:fs';
 import path                                                   from 'node:path';
 import {holdFileLease}                                        from '../../daemons/shared/fileLease.mjs';
 import {writeFileAtomicSync}                                  from '../shared/atomicFileWrite.mjs';
@@ -8,7 +7,14 @@ import {validateIdentityPublicationObservation}               from '../shared/id
 import {familyIntentKey, familyMembershipKey, familyQueueKey} from '../shared/identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier, validateIdentityPublicationOperation}
     from '../shared/identityPublicationOperation.mjs';
+import {
+    assertJournalHeader,
+    initializeFamilyPublicationJournal,
+    readJournal
+}                                                             from './familyPublicationJournalCustody.mjs';
 import {normalizeExpectedPlaneTarget}                         from './mcpWireParsing.mjs';
+
+export {initializeFamilyPublicationJournal};
 
 /**
  * @module ai/services/fleet/familyPublicationJournal
@@ -18,7 +24,6 @@ import {normalizeExpectedPlaneTarget}                         from './mcpWirePar
  */
 
 const
-    VERSION     = 1,
     STATES      = new Set(['prepared', 'dispatched', 'accepted']),
     MEMBERSHIP  = new Set(['bind', 'rekey', 'retire']),
     DECLARATION = new Set(['confirm', 'correct']),
@@ -58,25 +63,6 @@ function matchesReceipt(receipt, checked, target) {
         result.admissionRevision === (baseline ? null : operation.expectedAdmissionRevision + Number(DECLARATION.has(operation.kind)));
 }
 
-/** @summary Reads only a regular owner-only file from the directory protected by the journal lease. */
-function readJournal(file, uid) {
-    let fd;
-    try {
-        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o077)) throw refused('journal-custody-unproved');
-        const contents = fs.readFileSync(fd, 'utf8');
-        const state    = JSON.parse(contents);
-        if (contents !== stringifyCanonicalJson(state) + '\n') throw refused('journal-invalid');
-        return state;
-    } catch (error) {
-        if (error.code === 'journal-custody-unproved' || error.code === 'journal-invalid') throw error;
-        throw refused(error.code === 'ENOENT' ? 'journal-missing' : 'journal-unreadable');
-    } finally {
-        if (fd !== undefined) fs.closeSync(fd);
-    }
-}
-
 /** @summary Validates retained bytes and a historical acknowledgement before reusing local custody. */
 function readEntry(record, target, issuer) {
     if (!exact(record, ['canonicalOperation', 'digest', 'intentKey', 'phase', 'observation']) ||
@@ -110,9 +96,7 @@ function readEntry(record, target, issuer) {
 
 /** @summary Rebuilds the custody indexes and checks that persisted phases preserve dispatch order. */
 function readEntries(state, target, issuer) {
-    if (!exact(state, ['version', 'target', 'issuer', 'entries']) || state.version !== VERSION ||
-        state.issuer !== issuer || stringifyCanonicalJson(state.target) !== stringifyCanonicalJson(target) ||
-        !Array.isArray(state.entries)) throw refused('journal-invalid');
+    assertJournalHeader(state, target, issuer);
 
     const entries          = state.entries.map(record => readEntry(record, target, issuer));
     const operations       = new Set(), intents = new Set(), pendingQueues = new Set();
@@ -144,8 +128,7 @@ function describe({checked, record}, state = record.phase) {
     };
 }
 
-/**
- * @summary Opens the Fleet publication journal for one provisioned plane and stable issuer.
+/** @summary Opens the Fleet publication journal for one provisioned plane and stable issuer.
  * The owner supplies already validated registry and operator facts. Dispatch records precede any
  * side effect. Reconciliation reads only; it never re-signs, replays or prepares another operation.
  * @param {Object} options

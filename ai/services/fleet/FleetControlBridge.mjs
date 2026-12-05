@@ -26,6 +26,7 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
+import {unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
 import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 
@@ -2338,11 +2339,7 @@ class FleetControlBridge extends Base {
             startGate,
             capabilities    : {
                 activity: createNotWiredCapability(FLEET_COCKPIT_SOURCES.activity, 'activity rides the dedicated fleetActivity verb'),
-                runtime : {
-                    source    : FLEET_COCKPIT_SOURCES.runtime,
-                    state     : 'wired',
-                    confidence: 'observed'
-                },
+                runtime : {source: FLEET_COCKPIT_SOURCES.runtime, state: 'wired', confidence: 'observed'},
                 wake    : wake?.capability     ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.wake, 'wake-state producer not wired'),
                 throttle: throttle?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.throttle, 'throttle-state producer not wired'),
                 presence: presence?.capability ?? createNotWiredCapability(FLEET_COCKPIT_SOURCES.presence, 'presence producer not wired')
@@ -2359,10 +2356,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Readonly<Object>>|Readonly<Object>}
      */
     confirmSeatFamily(params, admission = null) {
-        if (typeof this.manualFamilyActHandler?.confirmSeatFamily === 'function') {
-            return this.manualFamilyActHandler.confirmSeatFamily(params, admission)
-        }
-        return unwiredManualFamilyActResponse('confirm', params, admission)
+        return this.manualFamilyActHandler?.confirmSeatFamily?.(params, admission)
+            ?? unwiredManualFamilyActResponse('confirm', params, admission)
     }
 
     /**
@@ -2374,10 +2369,19 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Readonly<Object>>|Readonly<Object>}
      */
     correctSeatFamily(params, admission = null) {
-        if (typeof this.manualFamilyActHandler?.correctSeatFamily === 'function') {
-            return this.manualFamilyActHandler.correctSeatFamily(params, admission)
-        }
-        return unwiredManualFamilyActResponse('correct', params, admission)
+        return this.manualFamilyActHandler?.correctSeatFamily?.(params, admission)
+            ?? unwiredManualFamilyActResponse('correct', params, admission)
+    }
+
+    /**
+     * @summary Authenticated host-facing projection of a seat's current admitted membership binding
+     * and pending replacement/retirement state, backed by a qualified Memory Core snapshot.
+     * @param {Object} params Closed `{seatId, target, incarnation?, providerSubject?}` query.
+     * @returns {Promise<Readonly<Object>>|Readonly<Object>}
+     */
+    fleetAdmittedBinding(params) {
+        return this.admittedBindingReader?.readAdmittedBinding?.(params)
+            ?? unwiredAdmittedBindingResponse(params)
     }
 }
 

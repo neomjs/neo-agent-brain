@@ -72,7 +72,8 @@ export const FLEET_S1_METHOD_POLICY = Object.freeze({
     fleetSeatGitIdentity  : 'awaiting-s3',
     fleetSeatModelCatalog : 'awaiting-s4',
     confirmSeatFamily     : 'ready',
-    correctSeatFamily     : 'ready'
+    correctSeatFamily     : 'ready',
+    fleetAdmittedBinding  : 'ready'
 });
 
 /**
@@ -147,7 +148,8 @@ export const FLEET_METHOD_SCOPE_CLASSES = Object.freeze({
     // it starts a stopped Codex seat's app-server, which writes its state into the seat's home
     fleetSeatModelCatalog: 'lifecycle-write',
     confirmSeatFamily    : 'lifecycle-write',
-    correctSeatFamily    : 'lifecycle-write'
+    correctSeatFamily    : 'lifecycle-write',
+    fleetAdmittedBinding : 'read-observe'
 });
 
 const SLICE_LABELS = Object.freeze({

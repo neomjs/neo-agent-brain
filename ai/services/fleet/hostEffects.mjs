@@ -55,9 +55,10 @@ export const EFFECT_IDS = Object.freeze({
 });
 
 const
-    // the compose service whose volume holds the plane's Fleet data root, and the registry's one writer inside it
-    FORGE_SERVICE = 'fleet-server',
-    FORGE_CLI     = 'ai/scripts/fleet/forgeConnections.mjs';
+    // the compose service whose volume holds the plane's Fleet data root, and the plane-local CLIs inside it
+    FORGE_SERVICE           = 'fleet-server',
+    FORGE_CLI               = 'ai/scripts/fleet/forgeConnections.mjs',
+    PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs';
 
 /**
  * @summary Runs the plane's forge-connection CLI where its registry lives: inside the compose project's Fleet
@@ -87,6 +88,46 @@ export async function runForgeConnections({project, cwd, envFile, composeFiles, 
         return JSON.parse(stdout);
     } catch {
         throw new Error('the plane\'s connection registry answered no JSON — a new run asks again');
+    }
+}
+
+/**
+ * @summary Runs Fleet's family-publication journal custody CLI inside the compose project's Fleet
+ * service against its mounted `fleet-data` root (`AiConfig.fleet.dataDir/family-publication`),
+ * matching the plane-local execution boundary of {@link runForgeConnections}.
+ * @param {Object}   context `{project, cwd, envFile, composeFiles, profiles}`, the compose context `compose-up` used.
+ * @param {String[]} args    The CLI's arguments (`init` or `verify` plus `--plane-id`, `--data-root`, `--issuer`).
+ * @param {Object}   host    From {@link createHost}.
+ * @returns {Promise<Object>} Parsed bounded JSON response (`{ok: true, ...}` or `{ok: false, code}`).
+ */
+export async function runFleetPublicationJournal({project, cwd, envFile, composeFiles, profiles = []}, args, host) {
+    const command = [
+        'compose', '-p', project, '--env-file', envFile,
+        ...composeFiles.flatMap(file => ['-f', file]),
+        ...profiles.flatMap(profile => ['--profile', profile]),
+        'exec', '-T', FORGE_SERVICE, 'node', PUBLICATION_JOURNAL_CLI, ...args
+    ];
+
+    let stdout;
+
+    try {
+        ({stdout} = await host.run('docker', command, {cwd}));
+    } catch (error) {
+        stdout = error?.stdout;
+
+        if (!stdout) {
+            throw Object.assign(new Error(`the plane's publication journal CLI did not answer: ${error?.message ?? error}`), {
+                code: 'journal-custody-unavailable'
+            });
+        }
+    }
+
+    try {
+        return JSON.parse(stdout);
+    } catch {
+        throw Object.assign(new Error('the plane\'s publication journal CLI answered no JSON'), {
+            code: 'journal-custody-unavailable'
+        });
     }
 }
 

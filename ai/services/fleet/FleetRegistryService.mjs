@@ -20,6 +20,8 @@ import {
     normalizeStoredPendingRemoval,
     normalizeStoredSubject,
     normalizeStoredTransition,
+    parseRegistryPendingTables,
+    readRegistryPendingState,
     resolveSeatBindingIncarnation,
     retainLifecycleIntents,
     validateCompletedRemovalResult
@@ -1517,6 +1519,20 @@ class FleetRegistryService extends Base {
     }
 
     /**
+     * @summary Reads Fleet's current pending removals and lifecycle transitions with explicit
+     * unavailability when `registry.json` is unreadable, corrupt, malformed, or vanished beneath
+     * loaded seats (never downgrading unreadable state to empty arrays).
+     * @returns {Readonly<{state: 'available', pendingRemovals: Object[], transitions: Object[]}|{state: 'unavailable', code: String}>}
+     */
+    readPublicationPendingState() {
+        this.ensureLoaded();
+        return readRegistryPendingState(this.registryPath(), {
+            loadedAgentsSize  : this.agents.size,
+            registryUnreadable: this.registryUnreadable
+        });
+    }
+
+    /**
      * @summary Projects durable registry lifecycle transitions (`bind`, `rekey`, `retire`) into the
      * provisioned family publication journal in exact per-subject queue order (including behind pending
      * manual family acts). Idempotent across crash and retry boundaries without duplicating operation IDs.
@@ -1751,39 +1767,13 @@ class FleetRegistryService extends Base {
             return new Map();
         }
 
-        if (data.publicationTransitions !== undefined) {
-            if (!Array.isArray(data.publicationTransitions)) {
-                this.registryUnreadable = 'the seat registry has a malformed publicationTransitions list';
-                return new Map();
-            }
-            const parsedTransitions = [];
-            for (const item of data.publicationTransitions) {
-                const normalized = normalizeStoredTransition(item);
-                if (!normalized) {
-                    this.registryUnreadable = 'the seat registry has a malformed publication transition entry';
-                    return new Map();
-                }
-                parsedTransitions.push(normalized);
-            }
-            this.publicationTransitions = parsedTransitions;
+        const pendingTables = parseRegistryPendingTables(data);
+        if (!pendingTables.ok) {
+            this.registryUnreadable = pendingTables.reason;
+            return new Map();
         }
-
-        if (data.pendingRemovals !== undefined) {
-            if (!Array.isArray(data.pendingRemovals)) {
-                this.registryUnreadable = 'the seat registry has a malformed pendingRemovals list';
-                return new Map();
-            }
-            const parsedRemovals = [];
-            for (const item of data.pendingRemovals) {
-                const normalized = normalizeStoredPendingRemoval(item);
-                if (!normalized) {
-                    this.registryUnreadable = 'the seat registry has a malformed pending removal entry';
-                    return new Map();
-                }
-                parsedRemovals.push(normalized);
-            }
-            this.pendingRemovals = parsedRemovals;
-        }
+        this.publicationTransitions = pendingTables.transitions;
+        this.pendingRemovals        = pendingTables.pendingRemovals;
 
         return new Map(Object.entries(data.agents || {}))
     }

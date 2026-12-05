@@ -6,6 +6,10 @@ import {stringifyCanonicalJson}               from '../shared/canonicalJson.mjs'
 import {familyLineageHead}                    from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier}      from '../shared/identityPublicationOperation.mjs';
 import {compileIdentityPublicationBoot}       from '../memory-core/helpers/identityPublicationBoot.mjs';
+import {
+    initializeFamilyPublicationJournal,
+    verifyFamilyPublicationJournalCustody
+}                                             from './familyPublicationJournalCustody.mjs';
 import {persistSetupRecord}                   from './hostEffects.mjs';
 import {normalizeExpectedPlaneTarget}         from './mcpWireParsing.mjs';
 import {
@@ -459,12 +463,17 @@ async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, stale
  */
 export async function provisionFamilyPublicationTrust({
     setupRoot, record, recordPath, target, secretsDir, host, readLineage, applyVerifierBoot,
+    journalDirectory = null, initializeJournalCustody = null, verifyJournalCustody = null,
     needsBootSync = null, issuer = DEFAULT_PUBLICATION_ISSUER, generateKeyPair = defaultGenerateKeyPair,
     mintAttemptId = () => crypto.randomUUID(), mintKid = () => `gen-${crypto.randomUUID()}`, uid = process.getuid?.()
 } = {}) {
     const normalizedTarget = planeTarget(target);
     if (typeof setupRoot !== 'string' || !path.isAbsolute(setupRoot) || typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir) ||
-        typeof recordPath !== 'string' || !path.isAbsolute(recordPath) || !normalizedTarget || !record || !isSetupRunId(record.runId) ||
+        typeof recordPath !== 'string' || !path.isAbsolute(recordPath) ||
+        (journalDirectory !== null && (typeof journalDirectory !== 'string' || !path.isAbsolute(journalDirectory))) ||
+        (initializeJournalCustody !== null && typeof initializeJournalCustody !== 'function') ||
+        (verifyJournalCustody !== null && typeof verifyJournalCustody !== 'function') ||
+        !normalizedTarget || !record || !isSetupRunId(record.runId) ||
         !isIdentityPublicationIdentifier(issuer) || typeof readLineage !== 'function' || typeof applyVerifierBoot !== 'function' ||
         !host?.fsModule || typeof host.now !== 'function') {
         return Object.freeze({code: 'provisioning-input-invalid', state: 'refused'});
@@ -572,6 +581,17 @@ export async function provisionFamilyPublicationTrust({
                     }
                     if (reconciled) await saveAttempt();
 
+                    const verifyJournal = verifyJournalCustody ?? (journalDirectory
+                        ? ({issuer: i, target: t, uid: u}) => verifyFamilyPublicationJournalCustody({directory: journalDirectory, issuer: i, target: t, uid: u})
+                        : null);
+                    if (verifyJournal) {
+                        try {
+                            await verifyJournal({issuer: attempt.issuer, target: normalizedTarget, uid});
+                        } catch (error) {
+                            return stop(safeCode(error?.code, 'journal-custody-unproved'));
+                        }
+                    }
+
                     const boundBootJson = buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalizedTarget});
                     if (typeof needsBootSync === 'function' && await needsBootSync(boundBootJson)) {
                         const sync = await applyPhase({phase: 'bind', bootJson: boundBootJson, custody, expectedHead: initial.lineage.head, mismatchCode: 'bound-sync-witness-mismatch', failFallback: 'publication-sync-failed'});
@@ -643,6 +663,17 @@ export async function provisionFamilyPublicationTrust({
                 if (attempt.generate.outcome !== 'staged' || attempt.generate.fingerprint !== custody.fingerprint) {
                     attempt.generate = stageGenerate(custody, filePath);
                     await saveAttempt();
+                }
+            }
+
+            const initJournal = initializeJournalCustody ?? (journalDirectory
+                ? ({issuer: i, target: t, uid: u}) => initializeFamilyPublicationJournal({directory: journalDirectory, issuer: i, target: t, uid: u})
+                : null);
+            if (initJournal) {
+                try {
+                    await initJournal({issuer: attempt.issuer, target: normalizedTarget, uid});
+                } catch (error) {
+                    return stop(safeCode(error?.code, 'journal-initialization-failed'));
                 }
             }
 
