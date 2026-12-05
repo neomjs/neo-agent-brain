@@ -9,8 +9,9 @@ import path                                                      from 'node:path
 import {fileURLToPath}                                           from 'node:url';
 import * as yaml                                                 from 'js-yaml';
 
-import {hostLayout, productionObservers} from '../../../../../../ai/scripts/setup/firstRun.mjs';
-import {initializeFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
+import {hostLayout, productionObservers}                        from '../../../../../../ai/scripts/setup/firstRun.mjs';
+import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
+import {initializeFamilyPublicationJournal}                     from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
 import {
     DEFAULT_PUBLICATION_ISSUER, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
     buildBootDescriptor, deriveEd25519Spki, expectedLineageHead, inspectPrivateCustodyFile,
@@ -38,9 +39,10 @@ const
     RUN_B            = '1a2b3c4d-5e6f-4789-9abc-def012345678',
     RUN_C            = '2b3c4d5e-6f7a-4890-abcd-ef0123456789',
     NOW              = Date.UTC(2026, 11, 4, 6, 0, 0),
-    PAT              = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
-    FORGE_CLI        = 'ai/scripts/fleet/forgeConnections.mjs',
-    target           = {...mcTarget, endpoint: 'http://127.0.0.1:3102'},
+    PAT                     = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
+    FORGE_CLI               = 'ai/scripts/fleet/forgeConnections.mjs',
+    PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs',
+    target                  = {...mcTarget, endpoint: 'http://127.0.0.1:3102'},
     COLD             = new Error('connect ECONNREFUSED 127.0.0.1:3102');
 
 const openMcDatabase = (filePath = ':memory:') => {
@@ -106,9 +108,9 @@ async function seedReservedOrigin(fixture, {
 
     const custody   = withCustody ? writeCustody(custodyPath, kid) : null;
     let   boundBoot = null, boundWitness = null;
-    if (withJournal && fixture.layout?.familyPublicationDir) {
+    if (withJournal && fixture.journalDir) {
         initializeFamilyPublicationJournal({
-            directory: fixture.layout.familyPublicationDir,
+            directory: fixture.journalDir,
             issuer   : DEFAULT_PUBLICATION_ISSUER,
             target   : mcTarget
         });
@@ -209,21 +211,25 @@ async function expectBlockedEffects(fixture, {
 /** @summary Creates a disposable host setup environment backed by real filesystem + real SQLite MC. */
 async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWake = 'declined'} = {}) {
     const
-        root       = fsSync.realpathSync(await fs.mkdtemp(path.join(os.tmpdir(), 'family-pub-prov-'))),
-        stateRoot  = path.join(root, 'state'),
-        setupRoot  = path.join(stateRoot, 'setup'),
-        recordPath = setupRecordPath(setupRoot, runId),
-        patPath    = path.join(root, 'operator', 'plane-pat'),
-        db         = openMcDatabase(),
-        forge      = scriptedForge(),
-        composeLog = [],
-        envLog     = [];
+        root           = fsSync.realpathSync(await fs.mkdtemp(path.join(os.tmpdir(), 'family-pub-prov-'))),
+        stateRoot      = path.join(root, 'state'),
+        fleetVolumeDir = path.join(root, 'fleet-volume'),
+        journalDir     = path.join(fleetVolumeDir, 'family-publication'),
+        setupRoot      = path.join(stateRoot, 'setup'),
+        recordPath     = setupRecordPath(setupRoot, runId),
+        patPath        = path.join(root, 'operator', 'plane-pat'),
+        db             = openMcDatabase(),
+        forge          = scriptedForge(),
+        composeLog     = [],
+        envLog         = [],
+        journalLog     = [];
     let bootText = null, tick = 0, lastMountedDir = null;
+
+    await fs.mkdir(fleetVolumeDir, {recursive: true, mode: 0o700});
 
     const layout = {
         homeDir: path.join(root, 'home'), stateRoot, repoRoot: brainRoot, nodeBin: process.execPath,
         envFile: path.join(stateRoot, 'config', 'local-agent-os.env'), secretsDir: path.join(stateRoot, 'secrets'),
-        fleetDataDir: path.join(stateRoot, 'fleet'), familyPublicationDir: path.join(stateRoot, 'fleet', 'family-publication'),
         composeDir: path.join(brainRoot, 'deploy', 'cloud'), composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml'],
         composeProject: 'neo-local-agent-os', wakeTemplatePath: path.join(brainRoot, 'deploy', 'host', 'com.neomjs.agent-os-wake.plist')
     };
@@ -247,6 +253,16 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
                 envLog.push({envText, parsedEnv, bootText});
                 composeLog.push({parsedEnv, bootText, mcWitness, diskSnapshot});
                 return {stdout: '', stderr: ''};
+            }
+            if (args.includes(PUBLICATION_JOURNAL_CLI)) {
+                const cliArgs = args.slice(args.indexOf(PUBLICATION_JOURNAL_CLI) + 1);
+                journalLog.push({args: [...args], cliArgs});
+                const result = runJournalCli({args: parseJournalArgs(cliArgs), fleetDataDir: fleetVolumeDir});
+                const stdout = JSON.stringify(result);
+                if (!result.ok) {
+                    throw Object.assign(new Error(`publication journal CLI refused (${result.code})`), {stdout, stderr: ''});
+                }
+                return {stdout, stderr: ''};
             }
             if (args.includes(FORGE_CLI)) return {stdout: JSON.stringify(forge(args.slice(args.indexOf(FORGE_CLI) + 1))), stderr: ''};
             return {stdout: '', stderr: ''};
@@ -294,7 +310,7 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
 
     const evaluateHost = makeObservers().evaluate;
     const fixture = {
-        root, stateRoot, setupRoot, recordPath, patPath, db, layout, host, record, composeLog, envLog,
+        root, stateRoot, fleetVolumeDir, journalDir, setupRoot, recordPath, patPath, db, layout, host, record, composeLog, envLog, journalLog,
         custodyPath: path.join(layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME), envPath: path.resolve(layout.envFile),
         readLineage: () => readIdentityPublicationLineage(db, bootText, mcTarget), getBootText: () => bootText, setBootText: next => { bootText = next; },
         makeObservers, evaluateHost, createRun, planeClientFactory,
@@ -1090,15 +1106,16 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
         });
     });
 
-    test('hostLayout + provisionPublicationInSetup initialize Fleet publication journal custody automatically before phase-2 bind, verify read-only on already-bound reruns, and refuse missing/corrupt/foreign custody without recreating files', async () => {
+    test('provisionPublicationInSetup initializes Fleet publication journal inside fleet-server volume before phase-2 bind, preserves existing Fleet data, verifies read-only on already-bound reruns, and refuses missing/corrupt/foreign custody without recreating files', async () => {
         await withFixture(async fixture => {
             const
-                cliLayout   = hostLayout({homeDir: fixture.layout.homeDir, stateRoot: fixture.stateRoot}),
-                journalDir  = cliLayout.familyPublicationDir,
-                journalPath = path.join(journalDir, 'publication-intents.json');
+                cliLayout      = hostLayout({homeDir: fixture.layout.homeDir, stateRoot: fixture.stateRoot}),
+                sentinelPath   = path.join(fixture.fleetVolumeDir, 'existing-fleet-sentinel.json'),
+                sentinelBytes  = '{"existing":"preserved"}\n',
+                journalDir     = fixture.journalDir,
+                journalPath    = path.join(journalDir, 'publication-intents.json');
 
-            expect(cliLayout.fleetDataDir).toBe(path.join(fixture.stateRoot, 'fleet'));
-            expect(journalDir).toBe(path.join(fixture.stateRoot, 'fleet', 'family-publication'));
+            await fs.writeFile(sentinelPath, sentinelBytes, {mode: 0o600});
 
             let journalPresentAtBind = false;
             const observingHost = createHost({
@@ -1133,6 +1150,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
 
             expect(bound.state).toBe('bound');
             expect(journalPresentAtBind).toBe(true);
+            expect(fsSync.existsSync(path.join(fixture.stateRoot, 'fleet'))).toBe(false);
+            expect(await fs.readFile(sentinelPath, 'utf8')).toBe(sentinelBytes);
+            expect(fixture.journalLog).toHaveLength(1);
+            expect(fixture.journalLog[0].args.slice(fixture.journalLog[0].args.indexOf('exec'))).toEqual([
+                'exec', '-T', 'fleet-server', 'node', PUBLICATION_JOURNAL_CLI,
+                'init', '--plane-id', mcTarget.planeId, '--data-root', mcTarget.dataRoot, '--issuer', DEFAULT_PUBLICATION_ISSUER
+            ]);
             expect((await fs.lstat(journalDir)).mode & 0o777).toBe(0o700);
             expect((await fs.lstat(journalPath)).mode & 0o777).toBe(0o600);
             expect(JSON.parse(await fs.readFile(journalPath, 'utf8'))).toEqual({
@@ -1142,7 +1166,7 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
                 version: 1
             });
 
-            // Idempotent re-run on already-bound plane verifies existing journal read-only
+            // Idempotent re-run on already-bound plane verifies existing journal read-only inside fleet-server
             const rerun = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
@@ -1153,6 +1177,8 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
                 target
             });
             expect(rerun.state).toBe('bound');
+            expect(fixture.journalLog).toHaveLength(2);
+            expect(fixture.journalLog[1].cliArgs[0]).toBe('verify');
 
             // Missing journal file on an already-bound plane MUST refuse journal-missing without recreating it
             const savedBytes = await fs.readFile(journalPath, 'utf8');
@@ -1172,17 +1198,14 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
 
             // Missing journal directory on an already-bound plane MUST refuse journal-missing without recreating directory or file
             await fs.rm(journalDir, {force: true, recursive: true});
-            const missingDirRefused = await provisionFamilyPublicationTrust({
-                applyVerifierBoot: async () => { throw new Error('missing journal must fail before boot sync'); },
-                host             : fixture.host,
-                journalDirectory : journalDir,
-                needsBootSync    : async () => true,
-                readLineage      : fixture.readLineage,
-                record           : bound.record,
-                recordPath       : fixture.recordPath,
-                secretsDir       : fixture.layout.secretsDir,
-                setupRoot        : fixture.setupRoot,
-                target           : mcTarget
+            const missingDirRefused = await provisionPublicationInSetup({
+                host       : fixture.host,
+                layout     : cliLayout,
+                readLineage: fixture.readLineage,
+                record     : bound.record,
+                recordPath : fixture.recordPath,
+                setupRoot  : fixture.setupRoot,
+                target
             });
             expect(missingDirRefused.state).toBe('refused');
             expect(missingDirRefused.code).toBe('journal-missing');
@@ -1194,17 +1217,14 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             await fs.chmod(journalDir, 0o700);
             const corruptBytes = '{corrupt-journal\n';
             await fs.writeFile(journalPath, corruptBytes, {mode: 0o600});
-            const refused = await provisionFamilyPublicationTrust({
-                applyVerifierBoot: async () => { throw new Error('corrupt journal must fail before boot sync'); },
-                host             : fixture.host,
-                journalDirectory : journalDir,
-                needsBootSync    : async () => true,
-                readLineage      : fixture.readLineage,
-                record           : bound.record,
-                recordPath       : fixture.recordPath,
-                secretsDir       : fixture.layout.secretsDir,
-                setupRoot        : fixture.setupRoot,
-                target           : mcTarget
+            const refused = await provisionPublicationInSetup({
+                host       : fixture.host,
+                layout     : cliLayout,
+                readLineage: fixture.readLineage,
+                record     : bound.record,
+                recordPath : fixture.recordPath,
+                setupRoot  : fixture.setupRoot,
+                target
             });
             expect(refused.state).toBe('refused');
             expect(refused.code).toBe('journal-unreadable');
@@ -1218,17 +1238,14 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
                 version: 1
             }) + '\n';
             await fs.writeFile(journalPath, foreignBytes, {mode: 0o600});
-            const foreignRefused = await provisionFamilyPublicationTrust({
-                applyVerifierBoot: async () => { throw new Error('foreign journal must fail before boot sync'); },
-                host             : fixture.host,
-                journalDirectory : journalDir,
-                needsBootSync    : async () => true,
-                readLineage      : fixture.readLineage,
-                record           : bound.record,
-                recordPath       : fixture.recordPath,
-                secretsDir       : fixture.layout.secretsDir,
-                setupRoot        : fixture.setupRoot,
-                target           : mcTarget
+            const foreignRefused = await provisionPublicationInSetup({
+                host       : fixture.host,
+                layout     : cliLayout,
+                readLineage: fixture.readLineage,
+                record     : bound.record,
+                recordPath : fixture.recordPath,
+                setupRoot  : fixture.setupRoot,
+                target
             });
             expect(foreignRefused.state).toBe('refused');
             expect(foreignRefused.code).toBe('journal-invalid');
@@ -1246,6 +1263,7 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
                 target
             });
             expect(restored.state).toBe('bound');
+            expect(await fs.readFile(sentinelPath, 'utf8')).toBe(sentinelBytes);
         });
     });
 });

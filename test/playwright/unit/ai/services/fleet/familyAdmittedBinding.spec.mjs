@@ -1117,16 +1117,20 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
 function jointWitnessScript(root) {
     return `
         import assert from 'node:assert/strict';
+        import {spawnSync} from 'node:child_process';
         import fs from 'node:fs';
         import fsPromises from 'node:fs/promises';
         import http from 'node:http';
         import path from 'node:path';
+        import {fileURLToPath} from 'node:url';
         import Database from 'better-sqlite3';
+        import * as yaml from 'js-yaml';
 
         // This single-process witness intentionally cycles Server.prototype.boot across multiple planes/phases.
         process.setMaxListeners(32);
 
         const rootUrl = ${JSON.stringify(rootUrl)};
+        const repoRootPath = fileURLToPath(rootUrl);
         const workRoot = ${JSON.stringify(root)};
         const url = rel => new URL(rel, rootUrl).href;
 
@@ -1343,35 +1347,62 @@ function jointWitnessScript(root) {
             );
             let setupTick = 0;
 
+            // Verify the real Compose fleet-server definition pins NEO_FLEET_DATA_DIR to the fleet-data named volume
+            const baseCompose = yaml.load(fs.readFileSync(path.join(repoRootPath, 'deploy/cloud/docker-compose.yml'), 'utf8'));
+            const fleetComposeService = baseCompose.services['fleet-server'];
+            assert.ok(fleetComposeService.environment.includes('NEO_FLEET_DATA_DIR=/app/.neo-ai-data/fleet'));
+            assert.ok(fleetComposeService.volumes.includes('fleet-data:/app/.neo-ai-data/fleet'));
+            const PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs';
+
             /**
              * Exercises the real hostLayout + provisionPublicationInSetup setup owner with NO manual
-             * journalDirectory override so CLI host layout binds <stateRoot>/fleet/family-publication.
+             * journalDirectory override: provisioning executes the real plane-local
+             * ai/scripts/fleet/familyPublicationJournal.mjs CLI inside the fleet-server Compose service
+             * against its mounted fleet-data volume (NEO_FLEET_DATA_DIR), distinct from host stateRoot.
              */
-            const provisionPlaneViaSetup = async (stateRoot, runId) => {
+            const provisionPlaneViaSetup = async (stateRoot, fleetVolumeDir, runId) => {
                 const setupLayout = hostLayout({homeDir: path.join(stateRoot, 'home'), stateRoot});
                 const setupRoot   = path.join(stateRoot, 'setup');
                 const patPath     = path.join(stateRoot, 'operator', 'plane-pat');
-                const journalDir  = setupLayout.familyPublicationDir;
+                const journalDir  = path.join(fleetVolumeDir, 'family-publication');
                 const journalFile = path.join(journalDir, 'publication-intents.json');
-                assert.equal(setupLayout.fleetDataDir, path.join(stateRoot, 'fleet'));
-                assert.equal(journalDir, path.join(stateRoot, 'fleet', 'family-publication'));
+                const sentinelFile = path.join(fleetVolumeDir, 'existing-fleet-sentinel.json');
+                const sentinelBody = '{"preserved":true}\\n';
 
                 fs.mkdirSync(setupRoot, {recursive: true, mode: 0o700});
                 fs.mkdirSync(path.dirname(patPath), {recursive: true, mode: 0o700});
                 fs.mkdirSync(setupLayout.secretsDir, {recursive: true, mode: 0o700});
-                fs.mkdirSync(setupLayout.fleetDataDir, {recursive: true, mode: 0o700});
+                fs.mkdirSync(fleetVolumeDir, {recursive: true, mode: 0o700});
+                fs.writeFileSync(sentinelFile, sentinelBody, {mode: 0o600});
                 fs.writeFileSync(patPath, PLANE_BEARER + '\\n', {mode: 0o600});
 
                 let stagedSignerHostFile = null;
                 let reserveBootJson      = null;
                 let activeBootJson       = null;
                 let journalReadyAtBind   = false;
+                const journalExecLog     = [];
 
                 const setupHost = createHost({
                     fsModule: fsPromises,
                     now     : () => Date.now() + (++setupTick * 1000),
                     platform: () => 'darwin',
                     run     : async (command, args) => {
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('exec') && args.includes(PUBLICATION_JOURNAL_CLI)) {
+                            const execIdx = args.indexOf('exec');
+                            const cliIdx  = args.indexOf(PUBLICATION_JOURNAL_CLI);
+                            assert.deepEqual(args.slice(execIdx, cliIdx + 1), ['exec', '-T', 'fleet-server', 'node', PUBLICATION_JOURNAL_CLI]);
+                            const cliArgs = args.slice(cliIdx + 1);
+                            journalExecLog.push(cliArgs);
+                            const res = spawnSync(process.execPath, [path.join(repoRootPath, PUBLICATION_JOURNAL_CLI), ...cliArgs], {
+                                encoding: 'utf8',
+                                env     : {...process.env, NEO_FLEET_DATA_DIR: fleetVolumeDir},
+                                timeout : 15_000
+                            });
+                            if (res.status !== 0) {
+                                throw Object.assign(new Error('journal CLI exited ' + res.status), {stderr: res.stderr, stdout: res.stdout});
+                            }
+                            return {stderr: res.stderr, stdout: res.stdout};
+                        }
                         if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
                             const envIdx    = args.indexOf('--env-file');
                             const envText   = await fsPromises.readFile(envIdx >= 0 ? args[envIdx + 1] : setupLayout.envFile, 'utf8');
@@ -1413,7 +1444,11 @@ function jointWitnessScript(root) {
                 });
 
                 assert.equal(provResult.state, 'bound', 'hostLayout + provisionPublicationInSetup must bind cleanly: ' + JSON.stringify(provResult));
-                assert.equal(journalReadyAtBind, true, 'authorized setup provisioner must establish journal custody before phase-2 bind');
+                assert.equal(journalReadyAtBind, true, 'authorized setup provisioner must establish journal custody in fleet-data volume before phase-2 bind');
+                assert.equal(fs.existsSync(path.join(stateRoot, 'fleet')), false, 'host stateRoot must not receive a divergent Fleet journal copy');
+                assert.equal(fs.readFileSync(sentinelFile, 'utf8'), sentinelBody, 'existing Fleet volume data must survive untouched');
+                assert.equal(journalExecLog.length, 1);
+                assert.equal(journalExecLog[0][0], 'init');
                 assert.ok(stagedSignerHostFile && fs.existsSync(stagedSignerHostFile));
                 assert.ok(fs.existsSync(journalFile));
                 assert.equal(fs.lstatSync(journalDir).mode & 0o777, 0o700);
@@ -1421,7 +1456,9 @@ function jointWitnessScript(root) {
 
                 return {
                     activeBootJson,
+                    fleetVolumeDir,
                     journalDir,
+                    journalExecLog,
                     journalFile,
                     layout: setupLayout,
                     provResult,
@@ -1434,12 +1471,18 @@ function jointWitnessScript(root) {
                 };
             };
 
-            // === PHASE A: Real hostLayout + provisionPublicationInSetup initializes BOTH signer AND journal custody ===
+            // === PHASE A: Real hostLayout + provisionPublicationInSetup initializes signer AND fleet-data volume journal ===
             const agentsDir = path.join(workRoot, 'agents-root');
             fs.mkdirSync(agentsDir, {recursive: true, mode: 0o700});
-            const phaseASetup = await provisionPlaneViaSetup(path.join(workRoot, 'host-state'), '11111111-1111-4111-8111-111111111111');
+            const phaseASetup = await provisionPlaneViaSetup(
+                path.join(workRoot, 'host-state'),
+                path.join(workRoot, 'fleet-volume-a'),
+                '11111111-1111-4111-8111-111111111111'
+            );
             const {
                 activeBootJson,
+                fleetVolumeDir: fleetDir,
+                journalExecLog: phaseAJournalExecLog,
                 journalFile,
                 layout: phaseALayout,
                 provResult,
@@ -1450,7 +1493,6 @@ function jointWitnessScript(root) {
                 setupRoot: phaseASetupRoot,
                 stagedSignerHostFile
             } = phaseASetup;
-            const fleetDir = phaseALayout.fleetDataDir;
 
             const parsedSigner = JSON.parse(fs.readFileSync(stagedSignerHostFile, 'utf8'));
             assert.ok(typeof parsedSigner.privateKey === 'string' && parsedSigner.privateKey.length > 20);
@@ -1785,6 +1827,7 @@ function jointWitnessScript(root) {
             });
             assert.equal(missingBoundRes.state, 'refused');
             assert.equal(missingBoundRes.code, 'journal-missing');
+            assert.equal(phaseAJournalExecLog.at(-1)[0], 'verify');
             assert.equal(fs.existsSync(journalFile), false, 'previously bound run must never recreate a missing journal');
             fs.writeFileSync(journalFile, savedPhaseAJournal, {mode: 0o600});
 
@@ -1822,8 +1865,12 @@ function jointWitnessScript(root) {
             db.close();
             db = new Database(':memory:');
             initSchema(db);
-            const invalidSetup          = await provisionPlaneViaSetup(path.join(workRoot, 'host-state-invalid'), '22222222-2222-4222-8222-222222222222');
-            const invalidDir            = invalidSetup.layout.fleetDataDir;
+            const invalidSetup = await provisionPlaneViaSetup(
+                path.join(workRoot, 'host-state-invalid'),
+                path.join(workRoot, 'fleet-volume-invalid'),
+                '22222222-2222-4222-8222-222222222222'
+            );
+            const invalidDir            = invalidSetup.fleetVolumeDir;
             const invalidOwnerPrincipal = resetFleetDataDir(invalidDir);
 
             FleetRegistryService.defineAgent({
@@ -1866,8 +1913,12 @@ function jointWitnessScript(root) {
             db.close();
             db = new Database(':memory:');
             initSchema(db);
-            const overflowSetup          = await provisionPlaneViaSetup(path.join(workRoot, 'host-state-overflow'), '33333333-3333-4333-8333-333333333333');
-            const overflowDir            = overflowSetup.layout.fleetDataDir;
+            const overflowSetup = await provisionPlaneViaSetup(
+                path.join(workRoot, 'host-state-overflow'),
+                path.join(workRoot, 'fleet-volume-overflow'),
+                '33333333-3333-4333-8333-333333333333'
+            );
+            const overflowDir            = overflowSetup.fleetVolumeDir;
             const overflowOwnerPrincipal = resetFleetDataDir(overflowDir);
 
             for (let i = 1; i <= censusCap + 1; i++) {

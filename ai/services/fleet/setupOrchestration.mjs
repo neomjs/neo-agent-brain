@@ -24,7 +24,7 @@ import {
     provisionFamilyPublicationTrust
 }                                                                                             from './familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                    from './firstRunRecipe.mjs';
-import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, settleReceipt} from './hostEffects.mjs';
+import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt} from './hostEffects.mjs';
 import {presets}                                                                                                    from './placementPresets.mjs';
 import {createPlaneWitnessClient}                                                                                   from './planeWitnessClient.mjs';
 import {RECEIPT_OUTCOMES, compositionKey, contentDigest, findConsent, findReceipt, withClass9Failure}               from './setupRunRecord.mjs';
@@ -547,14 +547,28 @@ export async function provisionPublicationInSetup({
     setupRoot, record, recordPath, host, layout, target, readLineage,
     journalDirectory = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
 } = {}) {
-    const resolvedJournalDir = journalDirectory
-        ?? (typeof layout?.familyPublicationDir === 'string' && path.isAbsolute(layout.familyPublicationDir)
-            ? layout.familyPublicationDir
-            : typeof layout?.fleetDataDir === 'string' && path.isAbsolute(layout.fleetDataDir)
-                ? path.join(layout.fleetDataDir, 'family-publication')
-                : typeof layout?.stateRoot === 'string' && path.isAbsolute(layout.stateRoot)
-                    ? path.join(layout.stateRoot, 'fleet', 'family-publication')
-                    : null);
+    const context = composeContextOf(layout);
+    const runJournalCommand = async (command, {issuer: resolvedIssuer, target: resolvedTarget}) => {
+        const answer = await runFleetPublicationJournal(context, [
+            command,
+            '--plane-id', resolvedTarget.planeId,
+            '--data-root', resolvedTarget.dataRoot,
+            '--issuer', resolvedIssuer
+        ], host);
+        if (answer?.ok !== true) {
+            const fallback = command === 'init' ? 'journal-initialization-failed' : 'journal-custody-unproved';
+            throw Object.assign(new Error(`Fleet publication journal ${command} refused`), {
+                code: typeof answer?.code === 'string' && answer.code ? answer.code : fallback
+            });
+        }
+        return answer;
+    };
+    const journalCustody = journalDirectory
+        ? {journalDirectory}
+        : {
+            initializeJournalCustody: args => runJournalCommand('init', args),
+            verifyJournalCustody    : args => runJournalCommand('verify', args)
+        };
     const fail           = (msg, code) => Object.assign(new Error(msg), {code});
     const applyPhaseBoot = async ({bootJson, phase, record: phaseRecord, signerContainerFile, signerHostFile}) => {
         const publicationEnv = phase === 'bind'
@@ -574,7 +588,7 @@ export async function provisionPublicationInSetup({
     return provisionFamilyPublicationTrust({
         applyVerifierBoot: applyPhaseBoot,
         host,
-        ...(resolvedJournalDir ? {journalDirectory: resolvedJournalDir} : {}),
+        ...journalCustody,
         needsBootSync: async bootJson => !(await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '')).includes(`NEO_IDENTITY_PUBLICATION_BOOT=${bootJson}`),
         readLineage,
         record,

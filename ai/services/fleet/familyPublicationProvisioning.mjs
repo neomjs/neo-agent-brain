@@ -463,13 +463,16 @@ async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, stale
  */
 export async function provisionFamilyPublicationTrust({
     setupRoot, record, recordPath, target, secretsDir, host, readLineage, applyVerifierBoot,
-    journalDirectory = null, needsBootSync = null, issuer = DEFAULT_PUBLICATION_ISSUER, generateKeyPair = defaultGenerateKeyPair,
+    journalDirectory = null, initializeJournalCustody = null, verifyJournalCustody = null,
+    needsBootSync = null, issuer = DEFAULT_PUBLICATION_ISSUER, generateKeyPair = defaultGenerateKeyPair,
     mintAttemptId = () => crypto.randomUUID(), mintKid = () => `gen-${crypto.randomUUID()}`, uid = process.getuid?.()
 } = {}) {
     const normalizedTarget = planeTarget(target);
     if (typeof setupRoot !== 'string' || !path.isAbsolute(setupRoot) || typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir) ||
         typeof recordPath !== 'string' || !path.isAbsolute(recordPath) ||
         (journalDirectory !== null && (typeof journalDirectory !== 'string' || !path.isAbsolute(journalDirectory))) ||
+        (initializeJournalCustody !== null && typeof initializeJournalCustody !== 'function') ||
+        (verifyJournalCustody !== null && typeof verifyJournalCustody !== 'function') ||
         !normalizedTarget || !record || !isSetupRunId(record.runId) ||
         !isIdentityPublicationIdentifier(issuer) || typeof readLineage !== 'function' || typeof applyVerifierBoot !== 'function' ||
         !host?.fsModule || typeof host.now !== 'function') {
@@ -578,9 +581,12 @@ export async function provisionFamilyPublicationTrust({
                     }
                     if (reconciled) await saveAttempt();
 
-                    if (journalDirectory) {
+                    const verifyJournal = verifyJournalCustody ?? (journalDirectory
+                        ? ({issuer: i, target: t, uid: u}) => verifyFamilyPublicationJournalCustody({directory: journalDirectory, issuer: i, target: t, uid: u})
+                        : null);
+                    if (verifyJournal) {
                         try {
-                            verifyFamilyPublicationJournalCustody({directory: journalDirectory, issuer: attempt.issuer, target: normalizedTarget, uid});
+                            await verifyJournal({issuer: attempt.issuer, target: normalizedTarget, uid});
                         } catch (error) {
                             return stop(safeCode(error?.code, 'journal-custody-unproved'));
                         }
@@ -660,9 +666,12 @@ export async function provisionFamilyPublicationTrust({
                 }
             }
 
-            if (journalDirectory) {
+            const initJournal = initializeJournalCustody ?? (journalDirectory
+                ? ({issuer: i, target: t, uid: u}) => initializeFamilyPublicationJournal({directory: journalDirectory, issuer: i, target: t, uid: u})
+                : null);
+            if (initJournal) {
                 try {
-                    initializeFamilyPublicationJournal({directory: journalDirectory, issuer: attempt.issuer, target: normalizedTarget, uid});
+                    await initJournal({issuer: attempt.issuer, target: normalizedTarget, uid});
                 } catch (error) {
                     return stop(safeCode(error?.code, 'journal-initialization-failed'));
                 }

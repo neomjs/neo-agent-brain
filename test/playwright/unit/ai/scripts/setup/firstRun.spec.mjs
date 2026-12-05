@@ -497,8 +497,6 @@ test.describe('firstRun CLI', () => {
         expect(() => parseArgs(['--bogus'], {})).toThrow(/unknown flag '--bogus'/);
         expect(() => parseArgs(['--plane-id'], {})).toThrow(/needs a value/);
         expect(hostLayout({stateRoot: '/srv/state'}).envFile).toBe('/srv/state/config/local-agent-os.env');
-        expect(hostLayout({stateRoot: '/srv/state'}).fleetDataDir).toBe('/srv/state/fleet');
-        expect(hostLayout({stateRoot: '/srv/state'}).familyPublicationDir).toBe('/srv/state/fleet/family-publication');
 
         const {observers, answers} = fakeHostObservers({observers: {done: {throw: 'kb unreachable'}, servedPlane: {id: 'p'}}, answers: {preset: 'hosted'}});
 
@@ -1382,9 +1380,6 @@ test.describe('firstRun CLI', () => {
             expect(code, stderrChunks.join('')).toBe(2);
             expect(captured).toHaveLength(1);
             expect(captured[0].publication).toBeTruthy();
-            expect(captured[0].layout.fleetDataDir).toBe(path.join(path.resolve(stateRoot), 'fleet'));
-            expect(captured[0].layout.familyPublicationDir).toBe(path.join(path.resolve(stateRoot), 'fleet', 'family-publication'));
-            expect(captured[0].publication.journalDirectory).toBe(captured[0].layout.familyPublicationDir);
             expect(captured[0].publication.setupRoot).toBe(path.resolve(customSetupRoot));
             expect(captured[0].recordPath).toBe(path.join(captured[0].publication.setupRoot, `${RUN_ID}.json`));
             expect(typeof captured[0].publication.readLineage).toBe('function');

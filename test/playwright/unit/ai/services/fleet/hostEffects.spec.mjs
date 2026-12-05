@@ -19,6 +19,7 @@ import {
     recordConsent,
     recordVerification,
     renderEnvFile,
+    runFleetPublicationJournal,
     settleReceipt
 } from '../../../../../../ai/services/fleet/hostEffects.mjs';
 import {RECIPE_VERSION, STEP_STATUSES, evaluateRecipe} from '../../../../../../ai/services/fleet/firstRunRecipe.mjs';
@@ -571,5 +572,51 @@ test.describe('hostEffects', () => {
         expect(refused.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
         expect(refused.receipt.reason).toMatch(/symbolic link/);
         await expect(fs.access(path.join(root, 'config', 'second.env'))).rejects.toThrow();
+    });
+
+    test('runFleetPublicationJournal invokes the plane-local CLI inside fleet-server, preserves JSON refusal envelopes, and fails closed on unreadable output', async () => {
+        const calls = [];
+        const okHost = createHost({
+            now: () => NOW,
+            run: async (command, args, options) => {
+                calls.push({command, args, options});
+                return {stdout: JSON.stringify({ok: true, state: 'initialized', file: '/app/.neo-ai-data/fleet/family-publication/publication-intents.json'}), stderr: ''};
+            }
+        });
+
+        const initRes = await runFleetPublicationJournal(forgeContext, ['init', '--plane-id', 'plane-a', '--data-root', '/app/.neo-ai-data', '--issuer', 'fleet-primary'], okHost);
+        expect(initRes).toEqual({ok: true, state: 'initialized', file: '/app/.neo-ai-data/fleet/family-publication/publication-intents.json'});
+        expect(calls).toEqual([{
+            command: 'docker',
+            args   : [
+                'compose', '-p', 'neo-local-agent-os', '--env-file', forgeContext.envFile,
+                '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml',
+                '--profile', 'cloud', '--profile', 'fleet',
+                'exec', '-T', 'fleet-server', 'node', 'ai/scripts/fleet/familyPublicationJournal.mjs',
+                'init', '--plane-id', 'plane-a', '--data-root', '/app/.neo-ai-data', '--issuer', 'fleet-primary'
+            ],
+            options: {cwd: forgeContext.cwd}
+        }]);
+
+        const refusedHost = createHost({
+            now: () => NOW,
+            run: async () => {
+                throw Object.assign(new Error('exit 1'), {stdout: JSON.stringify({ok: false, code: 'journal-missing'}), stderr: ''});
+            }
+        });
+        expect(await runFleetPublicationJournal(forgeContext, ['verify', '--plane-id', 'plane-a', '--data-root', '/app/.neo-ai-data', '--issuer', 'fleet-primary'], refusedHost))
+            .toEqual({ok: false, code: 'journal-missing'});
+
+        const emptyHost = createHost({
+            now: () => NOW,
+            run: async () => { throw new Error('container not running'); }
+        });
+        await expect(runFleetPublicationJournal(forgeContext, ['verify'], emptyHost)).rejects.toMatchObject({code: 'journal-custody-unavailable'});
+
+        const nonJsonHost = createHost({
+            now: () => NOW,
+            run: async () => ({stdout: 'not-json', stderr: ''})
+        });
+        await expect(runFleetPublicationJournal(forgeContext, ['verify'], nonJsonHost)).rejects.toMatchObject({code: 'journal-custody-unavailable'});
     });
 });

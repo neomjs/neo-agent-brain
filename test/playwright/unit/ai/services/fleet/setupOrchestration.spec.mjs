@@ -24,6 +24,7 @@ import {
     withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
 import {expectedLineageHead}                               from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
+import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
 import {compileIdentityPublicationBoot}                    from '../../../../../../ai/services/memory-core/helpers/identityPublicationBoot.mjs';
 import {extractReceiverDeclaration, parseLaunchAgentPlist} from '../../../../../../ai/services/fleet/wakeReceiverPlist.mjs';
 import {productionObservers}                               from '../../../../../../ai/scripts/setup/firstRun.mjs';
@@ -38,9 +39,10 @@ const
     MODULE_SOURCE    = path.join(brainRoot, 'ai/services/fleet/setupOrchestration.mjs'),
     RUN_ID           = '0f1e2d3c-4b5a-4968-8777-6655443322aa',
     NOW              = Date.UTC(2026, 9, 2, 15, 0, 0),
-    PAT              = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
-    FORGE_CLI        = 'ai/scripts/fleet/forgeConnections.mjs',
-    target           = {planeId: 'plane-a', dataRoot: '/srv/plane-a', endpoint: 'http://127.0.0.1:3102'};
+    PAT                     = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
+    FORGE_CLI               = 'ai/scripts/fleet/forgeConnections.mjs',
+    PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs',
+    target                  = {planeId: 'plane-a', dataRoot: '/srv/plane-a', endpoint: 'http://127.0.0.1:3102'};
 
 /**
  * @summary The plane's forge-connection CLI over one scripted store: `status` answers the forge the plane
@@ -81,9 +83,10 @@ const forgeCommands = calls => calls.filter(call => call.args.includes(FORGE_CLI
  */
 async function consentedRun({preset = 'local-small', forge = scriptedForge(), desktopWake = 'declined'} = {}) {
     const
-        root       = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'setup-orchestration-'))),
-        stateRoot  = path.join(root, 'state'),
-        homeDir    = path.join(root, 'home'),
+        root           = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'setup-orchestration-'))),
+        stateRoot      = path.join(root, 'state'),
+        fleetVolumeDir = path.join(root, 'fleet-volume'),
+        homeDir        = path.join(root, 'home'),
         recordPath = setupRecordPath(path.join(stateRoot, 'setup'), RUN_ID),
         patPath    = path.join(root, 'operator', 'plane-pat'),
         calls      = [],
@@ -168,6 +171,16 @@ async function consentedRun({preset = 'local-small', forge = scriptedForge(), de
 
                         return {stdout: '', stderr: ''};
                     }
+                }
+
+                if (args.includes(PUBLICATION_JOURNAL_CLI)) {
+                    const cliArgs = args.slice(args.indexOf(PUBLICATION_JOURNAL_CLI) + 1);
+                    const result  = runJournalCli({args: parseJournalArgs(cliArgs), fleetDataDir: fleetVolumeDir});
+                    const stdout  = JSON.stringify(result);
+                    if (!result.ok) {
+                        throw Object.assign(new Error(`publication journal CLI refused (${result.code})`), {stdout, stderr: ''});
+                    }
+                    return {stdout, stderr: ''};
                 }
 
                 return {stdout: args.includes(FORGE_CLI) ? JSON.stringify(forge(args.slice(args.indexOf(FORGE_CLI) + 1))) : '', stderr: ''};
