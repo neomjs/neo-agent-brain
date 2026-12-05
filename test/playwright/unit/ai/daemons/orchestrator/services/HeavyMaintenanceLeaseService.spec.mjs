@@ -123,6 +123,88 @@ test.describe('Neo.ai.daemons.services.HeavyMaintenanceLeaseService (#11505)', (
         })).toThrow(/staleAfterMs.*required/);
     });
 
+    test('async and sync renewal persist deadlines computed from now + staleAfterMs and keep contenders held past original expiry', async () => {
+        const leasePath     = createLeasePath('facade-renew-async');
+        const syncLeasePath = createLeasePath('facade-renew-sync');
+        const t0            = new Date('2026-05-16T20:00:00.000Z');
+        const t1            = new Date('2026-05-16T20:00:45.000Z');
+        const tPastOriginal = new Date('2026-05-16T20:01:30.000Z');
+
+        await acquireHeavyMaintenanceLease({
+            leasePath,
+            owner       : 'summary',
+            pid         : process.pid,
+            staleAfterMs: 60_000,
+            now         : t0,
+            token       : 'owner-async'
+        });
+
+        const asyncRenew = await renewHeavyMaintenanceLease({
+            leasePath,
+            token       : 'owner-async',
+            staleAfterMs: 120_000,
+            now         : t1
+        });
+        expect(asyncRenew).toMatchObject({
+            status : 'renewed',
+            renewed: true,
+            lease  : {
+                token       : 'owner-async',
+                staleAfterMs: 120_000,
+                renewedAt   : '2026-05-16T20:00:45.000Z',
+                expiresAt   : '2026-05-16T20:02:45.000Z'
+            }
+        });
+        expect(await fs.readJson(leasePath)).toMatchObject({
+            staleAfterMs: 120_000,
+            renewedAt   : '2026-05-16T20:00:45.000Z',
+            expiresAt   : '2026-05-16T20:02:45.000Z'
+        });
+        await expect(acquireHeavyMaintenanceLease({
+            leasePath,
+            owner       : 'contender',
+            pid         : process.pid,
+            staleAfterMs: 60_000,
+            now         : tPastOriginal,
+            token       : 'contender-async'
+        })).resolves.toMatchObject({
+            acquired: false,
+            status  : 'held',
+            lease   : {token: 'owner-async'}
+        });
+
+        acquireHeavyMaintenanceLeaseSync({
+            leasePath   : syncLeasePath,
+            owner       : 'summary',
+            pid         : process.pid,
+            staleAfterMs: 60_000,
+            now         : t0,
+            token       : 'owner-sync'
+        });
+
+        const syncRenew = renewHeavyMaintenanceLeaseSync({
+            leasePath   : syncLeasePath,
+            token       : 'owner-sync',
+            staleAfterMs: 90_000,
+            now         : t1
+        });
+        expect(syncRenew).toMatchObject({
+            status : 'renewed',
+            renewed: true,
+            lease  : {
+                token       : 'owner-sync',
+                staleAfterMs: 90_000,
+                renewedAt   : '2026-05-16T20:00:45.000Z',
+                expiresAt   : '2026-05-16T20:02:15.000Z'
+            }
+        });
+        expect(fs.readJsonSync(syncLeasePath)).toMatchObject({
+            staleAfterMs: 90_000,
+            renewedAt   : '2026-05-16T20:00:45.000Z',
+            expiresAt   : '2026-05-16T20:02:15.000Z'
+        });
+    });
+
     test('acquires and inspects a missing lease', async () => {
         const leasePath = createLeasePath('missing');
         const now       = new Date('2026-05-16T20:00:00.000Z');
