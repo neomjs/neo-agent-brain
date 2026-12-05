@@ -6,7 +6,7 @@ import {createFleetRegistryBridge}  from './createFleetRegistryBridge.mjs';
 import {
     parseAdmittedBindingQuery,
     validateAdmittedBindingProjection
-} from './familyAdmittedBinding.mjs';
+} from './familyAdmittedBindingContract.mjs';
 import {normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
@@ -55,24 +55,33 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
             headers: {Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json'},
             body   : JSON.stringify(request)
         });
+        const httpStatus = typeof response?.status === 'number' ? response.status : null;
+        const failedHttp = response?.ok === false || (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300));
 
         if (meta) {
-            meta.status = typeof response?.status === 'number' ? response.status : null;
+            meta.status     = httpStatus;
+            meta.failedHttp = failedHttp;
         }
 
-        if (typeof response?.status === 'number' && response.status >= 400) {
+        if (failedHttp) {
             let body = null;
             try {
                 body = await response.json();
             } catch {
                 // Non-JSON auth/HTTP error falls back to closed refusal below.
             }
-            if (body && typeof body === 'object' && typeof body.state === 'string' && typeof body.ok === 'boolean') {
+            const statusError = httpStatus === 401 || httpStatus === 403
+                ? 'fleet: unauthorized'
+                : httpStatus !== null
+                    ? `fleet: HTTP ${httpStatus}`
+                    : 'fleet: HTTP error';
+            if (httpStatus !== null && httpStatus >= 500) {
+                throw new Error(statusError);
+            }
+            if (body && typeof body === 'object' && body.ok === false &&
+                typeof body.state === 'string' && body.state !== FLEET_WIRE_RESPONSE_STATES.ok) {
                 return body;
             }
-            const statusError = response.status === 401 || response.status === 403
-                ? 'fleet: unauthorized'
-                : `fleet: HTTP ${response.status}`;
             return createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {
                 error   : typeof body?.error === 'string' && body.error.trim() ? `${statusError} (${body.error.trim()})` : statusError,
                 protocol: {capabilities: request.protocol?.capabilities ?? [], version: request.protocol?.versions?.[0] ?? 1}
@@ -147,24 +156,28 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
                 ...(providerSubject !== null ? {providerSubject} : {})
             };
 
-            const meta = {status: null};
+            const meta = {failedHttp: false, status: null};
             try {
                 const callBridge = createFleetRegistryBridge(request => sendWire(request, meta), {transportFailureMessage: UNREACHABLE});
                 const answer     = await callBridge.fleetAdmittedBinding(params);
                 return validateAdmittedBindingProjection(answer, parsed.query);
             } catch (error) {
-                return error.message === UNREACHABLE
-                    ? Object.freeze({binding: null, code: 'plane-unreachable', pending: null, seatId, status: 'unavailable', target})
-                    : Object.freeze({
-                        binding: null,
-                        code   : meta.status === 401 || meta.status === 403 || /unauthorized|forbidden|authentication required|provider identity required|401|403/i.test(error.message)
-                            ? 'fleet-credential-refused'
-                            : 'binding-projection-refused',
-                        pending: null,
-                        seatId,
-                        status : 'refused',
-                        target
-                    });
+                if (meta.status !== null && meta.status >= 500) {
+                    return Object.freeze({binding: null, code: 'plane-unavailable', pending: null, seatId, status: 'unavailable', target});
+                }
+                if (error.message === UNREACHABLE) {
+                    return Object.freeze({binding: null, code: 'plane-unreachable', pending: null, seatId, status: 'unavailable', target});
+                }
+                return Object.freeze({
+                    binding: null,
+                    code   : meta.status === 401 || meta.status === 403 || /unauthorized|forbidden|authentication required|provider identity required|401|403/i.test(error.message)
+                        ? 'fleet-credential-refused'
+                        : 'binding-projection-refused',
+                    pending: null,
+                    seatId,
+                    status : 'refused',
+                    target
+                });
             }
         }
     }

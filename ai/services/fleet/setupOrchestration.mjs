@@ -23,12 +23,12 @@ import {
     observePlaneLineage,
     provisionFamilyPublicationTrust
 }                                                                                             from './familyPublicationProvisioning.mjs';
-import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                from './firstRunRecipe.mjs';
+import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                    from './firstRunRecipe.mjs';
 import {EFFECT_IDS, applyEffect, effectInputKey, persistSetupRecord, readForgeStatus, renderEnvFile, settleReceipt} from './hostEffects.mjs';
 import {presets}                                                                                                    from './placementPresets.mjs';
 import {createPlaneWitnessClient}                                                                                   from './planeWitnessClient.mjs';
 import {RECEIPT_OUTCOMES, compositionKey, contentDigest, findConsent, findReceipt, withClass9Failure}               from './setupRunRecord.mjs';
-import {performVerify, verifyExits}                                                             from './verifyEffect.mjs';
+import {performVerify, verifyExits}                                                                                 from './verifyEffect.mjs';
 import {
     resolveWakeSetupPaths,
     selectWakeRecordsStateDir
@@ -545,8 +545,11 @@ export async function performEffects({record, recordPath, host, layout, target, 
  */
 export async function provisionPublicationInSetup({
     setupRoot, record, recordPath, host, layout, target, readLineage,
-    supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
+    journalDirectory = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
 } = {}) {
+    const resolvedJournalDir = journalDirectory ?? (typeof layout?.fleetDataDir === 'string' && path.isAbsolute(layout.fleetDataDir)
+        ? path.join(layout.fleetDataDir, 'family-publication')
+        : null);
     const fail           = (msg, code) => Object.assign(new Error(msg), {code});
     const applyPhaseBoot = async ({bootJson, phase, record: phaseRecord, signerContainerFile, signerHostFile}) => {
         const publicationEnv = phase === 'bind'
@@ -566,11 +569,12 @@ export async function provisionPublicationInSetup({
     return provisionFamilyPublicationTrust({
         applyVerifierBoot: applyPhaseBoot,
         host,
-        needsBootSync    : async bootJson => !(await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '')).includes(`NEO_IDENTITY_PUBLICATION_BOOT=${bootJson}`),
+        ...(resolvedJournalDir ? {journalDirectory: resolvedJournalDir} : {}),
+        needsBootSync: async bootJson => !(await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '')).includes(`NEO_IDENTITY_PUBLICATION_BOOT=${bootJson}`),
         readLineage,
         record,
         recordPath,
-        secretsDir       : layout.secretsDir,
+        secretsDir   : layout.secretsDir,
         setupRoot,
         target,
         ...(generateKeyPair ? {generateKeyPair} : {}), ...(issuer ? {issuer} : {}),

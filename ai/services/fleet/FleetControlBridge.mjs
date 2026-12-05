@@ -26,7 +26,7 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
-import {unwiredAdmittedBindingResponse} from './familyAdmittedBinding.mjs';
+import {unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
 import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 

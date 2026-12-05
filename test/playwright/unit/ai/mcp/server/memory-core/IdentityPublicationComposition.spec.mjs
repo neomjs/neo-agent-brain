@@ -14,15 +14,13 @@ const rootUrl = new URL('../../../../../../../', import.meta.url).href;
 function compositionScript(root, scenario) {
     return `
         import assert from 'node:assert/strict';
-        import {registerHooks} from 'node:module';
-        import {readFileSync} from 'node:fs';
         import {generateKeyPairSync, sign} from 'node:crypto';
-        import {parse} from 'acorn';
         import Database from 'better-sqlite3';
         import {Client} from '@modelcontextprotocol/sdk/client/index.js';
         import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
         const rootUrl = ${JSON.stringify(rootUrl)}, scenario = ${JSON.stringify(scenario)};
         const url = path => new URL(path, rootUrl).href;
+        const {createCompositionNoop, installIdentityPublicationCompositionHooks} = await import(url('test/playwright/unit/ai/mcp/server/memory-core/fixtures/identityPublicationCompositionFixture.mjs'));
         await import('neo.mjs/src/Neo.mjs');
         await import('neo.mjs/src/core/_export.mjs');
         const RequestContextService = (await import(url('ai/mcp/server/shared/services/RequestContextService.mjs'))).default;
@@ -77,7 +75,7 @@ function compositionScript(root, scenario) {
             } finally {clearTimeout(timer);}
         };
         const startup = [];
-        const noop = new Proxy({}, {get: (_target, property) => property === 'then' ? undefined : () => undefined});
+        const noop = createCompositionNoop();
         const health = new Proxy({
             recordStartupDependency: (name, state) => startup.push({name, state}),
             ensureHealthy: () => {throw new Error('fixture embedder unavailable');}
@@ -114,47 +112,12 @@ function compositionScript(root, scenario) {
             {get: (object, property) => object[property] ?? noop[property]});
         const permissions = new Proxy({listPermissions: async () => ({identity: '@' + RequestContextService.getUserId()})},
             {get: (object, property) => object[property] ?? noop[property]});
-        Object.assign(globalThis, {compositionConfig: config, compositionGraph: graph, compositionHealth: health,
-            compositionMemory: memory, compositionPermissions: permissions, compositionNoop: noop});
 
         const serverUrl = url('ai/mcp/server/memory-core/Server.mjs');
-        const toolsUrl = url('ai/mcp/server/memory-core/toolService.mjs');
         const serviceUrl = url('ai/services/memory-core/IdentityPublicationService.mjs');
-        const keep = new Set(['../BaseServer.mjs', './toolService.mjs', '../../ToolService.mjs',
-            '../shared/services/AuthService.mjs', '../shared/services/AuthMiddleware.mjs',
-            '../shared/services/RequestContextService.mjs', '../../../services/memory-core/IdentityPublicationService.mjs']);
-        const stubs = new Map();
-        for (const parent of [serverUrl, toolsUrl]) {
-            const ast = parse(readFileSync(new URL(parent), 'utf8'), {ecmaVersion: 'latest', sourceType: 'module'});
-            for (const declaration of ast.body.filter(node => node.type === 'ImportDeclaration')) {
-                const specifier = declaration.source.value;
-                if (!specifier.startsWith('.') || keep.has(specifier)) continue;
-                const expression = name => {
-                    if (specifier.endsWith('config.mjs') || name === 'Memory_Config') return 'globalThis.compositionConfig';
-                    if (specifier.endsWith('/GraphService.mjs') || name === 'Memory_GraphService') return 'globalThis.compositionGraph';
-                    if ((specifier.endsWith('/HealthService.mjs') && name === 'default') || name === 'Memory_HealthService') return 'globalThis.compositionHealth';
-                    if (specifier.endsWith('/MemoryService.mjs')) return 'globalThis.compositionMemory';
-                    if (specifier.endsWith('/PermissionService.mjs')) return 'globalThis.compositionPermissions';
-                    if (name === 'hostedCommunityToolNames') return 'new Set()';
-                    if (name === 'getHostedCommunityBoundaryRejection') return '() => null';
-                    if (name === 'areHostedCommunityToolsVisible') return '() => true';
-                    return name === 'default' || specifier.endsWith('/services.mjs') ? 'globalThis.compositionNoop' : '() => undefined';
-                };
-                const code = declaration.specifiers.map(item => {
-                    if (item.type === 'ImportDefaultSpecifier') return 'export default ' + expression('default') + ';';
-                    const name = item.imported.name;
-                    return 'export const ' + name + ' = ' + expression(name) + ';';
-                }).join(';');
-                stubs.set(parent + '|' + specifier, code);
-            }
-        }
-        stubs.set(serviceUrl + '|../../mcp/server/memory-core/config.mjs', 'export default globalThis.compositionConfig;');
-        stubs.set(serviceUrl + '|./GraphService.mjs', 'export default globalThis.compositionGraph;');
-        const hooks = registerHooks({resolve(specifier, context, nextResolve) {
-            const code = stubs.get(context.parentURL + '|' + specifier);
-            return code === undefined ? nextResolve(specifier, context) :
-                {url: 'data:text/javascript,' + encodeURIComponent(code), shortCircuit: true};
-        }});
+        const hooks = installIdentityPublicationCompositionHooks({
+            config, graph, health, logger: noop, memory, noop, permissions, rootUrl
+        });
         const actualFetch = globalThis.fetch, actualNow = Date.now;
         globalThis.fetch = async (input, options) => {
             const address = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);

@@ -1427,6 +1427,7 @@ export async function startFleetServer(options={}) {
             issuer          : publicationCustody.issuer,
             journalDirectory: journalDir,
             ...(familyPublication?.lifecycleAuthorize ? {lifecycleAuthorize: familyPublication.lifecycleAuthorize} : {}),
+            logger,
             readLineage               : familyPublication?.readLineage ?? options.resolveVerifierTrust ?? publicationSource.read,
             readPublicationObservation: familyPublication?.readPublicationObservation ?? publicationSource.readPublicationObservation,
             readSnapshot              : familyPublication?.readSnapshot ?? publicationSource.readSnapshot,
@@ -1482,6 +1483,12 @@ export async function startFleetServer(options={}) {
             armFleetWakePushLane({armingContext: app.fleetWakeArming, logger}).catch(error => {
                 logger.warn(`[FleetServer] wake push lane arming crashed: ${error?.message ?? error}`)
             });
+
+            if (composedPublisher && familyPublication?.autoStart !== false) {
+                composedPublisher.start().catch(error => {
+                    logger.warn(`[FleetServer] family publication startup pass crashed: ${error?.message ?? error}`)
+                });
+            }
 
             resolve(server)
         });

@@ -209,5 +209,117 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
         expect(await unreachableClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
             status: 'unavailable', code: 'plane-unreachable', binding: null
         });
-    })
+    });
+
+    test('non-success HTTP status codes (401/403/4xx/5xx/ok:false) refuse or report unavailable even when response bodies spoof an ok wire envelope', async () => {
+        const
+            target          = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
+            providerSubject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '1001'},
+            incarnation     = 'inc-active-1',
+            bindingId       = familyMembershipKey({planeId: target.planeId, subject: providerSubject, incarnation}),
+            spoofedBinding  = {
+                binding: {
+                    admissionRevision         : 1,
+                    admittedMembershipRevision: 2,
+                    bindingId,
+                    incarnation,
+                    planeRevision             : 3,
+                    providerSubject,
+                    seatId                    : 'seat-one'
+                },
+                code   : null,
+                pending: null,
+                seatId : 'seat-one',
+                status : 'admitted',
+                target
+            };
+
+        const spoofedOkEnvelope = (request, result) => ({
+            ok      : true,
+            protocol: {capabilities: request.protocol?.capabilities ?? [], version: request.protocol?.versions?.[0] ?? 1},
+            result,
+            state   : 'ok'
+        });
+
+        for (const status of [401, 403]) {
+            const client = createPlaneFleetClient({
+                baseUrl   : BASE,
+                credential: CREDENTIAL,
+                fetchImpl : async (_url, init) => {
+                    const req = JSON.parse(init.body);
+                    return {
+                        ok  : false,
+                        status,
+                        json: async () => spoofedOkEnvelope(req, req.method === 'defineAgent' ? {id: 'seat-one', harnessType: 'codex'} : spoofedBinding)
+                    };
+                }
+            });
+            expect(await client.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+                binding: null, code: 'fleet-credential-refused', status: 'refused'
+            });
+            expect(await client.defineAgent(DEFINITION)).toEqual({
+                reason: expect.stringContaining('unauthorized'),
+                status: 'rejected'
+            });
+        }
+
+        for (const status of [500, 502, 503]) {
+            const spoofed5xxClient = createPlaneFleetClient({
+                baseUrl   : BASE,
+                credential: CREDENTIAL,
+                fetchImpl : async (_url, init) => {
+                    const req = JSON.parse(init.body);
+                    return {
+                        ok  : false,
+                        status,
+                        json: async () => spoofedOkEnvelope(req, req.method === 'defineAgent' ? {id: 'seat-one', harnessType: 'codex'} : spoofedBinding)
+                    };
+                }
+            });
+            expect(await spoofed5xxClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+                binding: null, code: 'plane-unavailable', status: 'unavailable'
+            });
+            expect(await spoofed5xxClient.defineAgent(DEFINITION)).toEqual({
+                reason: 'the plane did not answer at http://127.0.0.1:3102/fleet',
+                status: 'unavailable'
+            });
+        }
+
+        const html502Client = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async () => ({
+                ok    : false,
+                status: 502,
+                json  : async () => { throw new SyntaxError('Unexpected token <'); }
+            })
+        });
+        expect(await html502Client.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+            binding: null, code: 'plane-unavailable', status: 'unavailable'
+        });
+        expect(await html502Client.defineAgent(DEFINITION)).toEqual({
+            reason: 'the plane did not answer at http://127.0.0.1:3102/fleet',
+            status: 'unavailable'
+        });
+
+        const spoofed404Client = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async (_url, init) => {
+                const req = JSON.parse(init.body);
+                return {
+                    ok    : false,
+                    status: 404,
+                    json  : async () => spoofedOkEnvelope(req, spoofedBinding)
+                };
+            }
+        });
+        expect(await spoofed404Client.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
+            binding: null, code: 'binding-projection-refused', status: 'refused'
+        });
+        expect(await spoofed404Client.defineAgent(DEFINITION)).toEqual({
+            reason: expect.stringContaining('HTTP 404'),
+            status: 'rejected'
+        });
+    });
 });

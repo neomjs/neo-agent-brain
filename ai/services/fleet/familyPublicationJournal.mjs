@@ -1,5 +1,4 @@
 import {randomUUID}                                           from 'node:crypto';
-import fs                                                     from 'node:fs';
 import path                                                   from 'node:path';
 import {holdFileLease}                                        from '../../daemons/shared/fileLease.mjs';
 import {writeFileAtomicSync}                                  from '../shared/atomicFileWrite.mjs';
@@ -8,7 +7,14 @@ import {validateIdentityPublicationObservation}               from '../shared/id
 import {familyIntentKey, familyMembershipKey, familyQueueKey} from '../shared/identityPublicationKeys.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier, validateIdentityPublicationOperation}
     from '../shared/identityPublicationOperation.mjs';
+import {
+    assertJournalHeader,
+    initializeFamilyPublicationJournal,
+    readJournal
+}                                                             from './familyPublicationJournalCustody.mjs';
 import {normalizeExpectedPlaneTarget}                         from './mcpWireParsing.mjs';
+
+export {initializeFamilyPublicationJournal};
 
 /**
  * @module ai/services/fleet/familyPublicationJournal
@@ -18,7 +24,6 @@ import {normalizeExpectedPlaneTarget}                         from './mcpWirePar
  */
 
 const
-    VERSION     = 1,
     STATES      = new Set(['prepared', 'dispatched', 'accepted']),
     MEMBERSHIP  = new Set(['bind', 'rekey', 'retire']),
     DECLARATION = new Set(['confirm', 'correct']),
@@ -58,25 +63,6 @@ function matchesReceipt(receipt, checked, target) {
         result.admissionRevision === (baseline ? null : operation.expectedAdmissionRevision + Number(DECLARATION.has(operation.kind)));
 }
 
-/** @summary Reads only a regular owner-only file from the directory protected by the journal lease. */
-function readJournal(file, uid) {
-    let fd;
-    try {
-        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o077)) throw refused('journal-custody-unproved');
-        const contents = fs.readFileSync(fd, 'utf8');
-        const state    = JSON.parse(contents);
-        if (contents !== stringifyCanonicalJson(state) + '\n') throw refused('journal-invalid');
-        return state;
-    } catch (error) {
-        if (error.code === 'journal-custody-unproved' || error.code === 'journal-invalid') throw error;
-        throw refused(error.code === 'ENOENT' ? 'journal-missing' : 'journal-unreadable');
-    } finally {
-        if (fd !== undefined) fs.closeSync(fd);
-    }
-}
-
 /** @summary Validates retained bytes and a historical acknowledgement before reusing local custody. */
 function readEntry(record, target, issuer) {
     if (!exact(record, ['canonicalOperation', 'digest', 'intentKey', 'phase', 'observation']) ||
@@ -110,9 +96,7 @@ function readEntry(record, target, issuer) {
 
 /** @summary Rebuilds the custody indexes and checks that persisted phases preserve dispatch order. */
 function readEntries(state, target, issuer) {
-    if (!exact(state, ['version', 'target', 'issuer', 'entries']) || state.version !== VERSION ||
-        state.issuer !== issuer || stringifyCanonicalJson(state.target) !== stringifyCanonicalJson(target) ||
-        !Array.isArray(state.entries)) throw refused('journal-invalid');
+    assertJournalHeader(state, target, issuer);
 
     const entries          = state.entries.map(record => readEntry(record, target, issuer));
     const operations       = new Set(), intents = new Set(), pendingQueues = new Set();
@@ -144,60 +128,7 @@ function describe({checked, record}, state = record.phase) {
     };
 }
 
-/**
- * @summary Provisioning-time initializer for Fleet's durable family publication journal.
- * Establishes `publication-intents.json` once inside an owner-only (`0o700`) directory under the
- * journal lease. Re-running against an already valid journal for the same `(target, issuer)` is
- * idempotent; a corrupt, foreign-owned, or mismatched journal fails closed without modification.
- * Runtime callers must use {@link openFamilyPublicationJournal} and never auto-create missing custody.
- * @param {Object} options
- * @param {String} options.directory Existing or creatable absolute owner-controlled custody directory.
- * @param {Object} options.target Independently held planeId and dataRoot.
- * @param {String} options.issuer Stable publication issuer.
- * @returns {Readonly<{file: String, state: 'initialized'|'already-initialized'}>}
- */
-export function initializeFamilyPublicationJournal({directory, target, issuer} = {}) {
-    target = normalizeExpectedPlaneTarget(target);
-    const uid = process.getuid?.();
-    if (typeof directory !== 'string' || !path.isAbsolute(directory) || !target || !isIdentityPublicationIdentifier(issuer) ||
-        !Number.isInteger(uid)) throw refused('invalid-journal-binding');
-
-    if (fs.existsSync(directory)) {
-        const dirStat = fs.lstatSync(directory);
-        if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== uid || (dirStat.mode & 0o077)) {
-            throw refused('journal-custody-unproved');
-        }
-    } else {
-        fs.mkdirSync(directory, {recursive: true, mode: 0o700});
-        fs.chmodSync(directory, 0o700);
-    }
-
-    const file  = path.join(directory, 'publication-intents.json');
-    const lease = holdFileLease({directory, filename: 'publication-intents.lock', owner: 'fleet-family-publication', uid});
-    try {
-        try {
-            const state = readJournal(file, uid);
-            readEntries(state, target, issuer);
-            return Object.freeze({file, state: 'already-initialized'});
-        } catch (error) {
-            if (error?.code !== 'journal-missing') throw error;
-        }
-        const initial = {
-            version: VERSION,
-            target : {planeId: target.planeId, dataRoot: target.dataRoot},
-            issuer,
-            entries: []
-        };
-        lease.assertCurrent();
-        writeFileAtomicSync(file, stringifyCanonicalJson(initial) + '\n', {fsync: true, mode: 0o600});
-        return Object.freeze({file, state: 'initialized'});
-    } finally {
-        lease.release();
-    }
-}
-
-/**
- * @summary Opens the Fleet publication journal for one provisioned plane and stable issuer.
+/** @summary Opens the Fleet publication journal for one provisioned plane and stable issuer.
  * The owner supplies already validated registry and operator facts. Dispatch records precede any
  * side effect. Reconciliation reads only; it never re-signs, replays or prepares another operation.
  * @param {Object} options

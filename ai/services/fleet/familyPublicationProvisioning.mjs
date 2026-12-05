@@ -6,6 +6,7 @@ import {stringifyCanonicalJson}               from '../shared/canonicalJson.mjs'
 import {familyLineageHead}                    from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier}      from '../shared/identityPublicationOperation.mjs';
 import {compileIdentityPublicationBoot}       from '../memory-core/helpers/identityPublicationBoot.mjs';
+import {initializeFamilyPublicationJournal}   from './familyPublicationJournalCustody.mjs';
 import {persistSetupRecord}                   from './hostEffects.mjs';
 import {normalizeExpectedPlaneTarget}         from './mcpWireParsing.mjs';
 import {
@@ -459,12 +460,14 @@ async function withProvisioningLock({setupRoot, target, timeoutMs = 15000, stale
  */
 export async function provisionFamilyPublicationTrust({
     setupRoot, record, recordPath, target, secretsDir, host, readLineage, applyVerifierBoot,
-    needsBootSync = null, issuer = DEFAULT_PUBLICATION_ISSUER, generateKeyPair = defaultGenerateKeyPair,
+    journalDirectory = null, needsBootSync = null, issuer = DEFAULT_PUBLICATION_ISSUER, generateKeyPair = defaultGenerateKeyPair,
     mintAttemptId = () => crypto.randomUUID(), mintKid = () => `gen-${crypto.randomUUID()}`, uid = process.getuid?.()
 } = {}) {
     const normalizedTarget = planeTarget(target);
     if (typeof setupRoot !== 'string' || !path.isAbsolute(setupRoot) || typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir) ||
-        typeof recordPath !== 'string' || !path.isAbsolute(recordPath) || !normalizedTarget || !record || !isSetupRunId(record.runId) ||
+        typeof recordPath !== 'string' || !path.isAbsolute(recordPath) ||
+        (journalDirectory !== null && (typeof journalDirectory !== 'string' || !path.isAbsolute(journalDirectory))) ||
+        !normalizedTarget || !record || !isSetupRunId(record.runId) ||
         !isIdentityPublicationIdentifier(issuer) || typeof readLineage !== 'function' || typeof applyVerifierBoot !== 'function' ||
         !host?.fsModule || typeof host.now !== 'function') {
         return Object.freeze({code: 'provisioning-input-invalid', state: 'refused'});
@@ -572,6 +575,14 @@ export async function provisionFamilyPublicationTrust({
                     }
                     if (reconciled) await saveAttempt();
 
+                    if (journalDirectory) {
+                        try {
+                            initializeFamilyPublicationJournal({directory: journalDirectory, issuer: attempt.issuer, target: normalizedTarget, uid});
+                        } catch (error) {
+                            return stop(safeCode(error?.code, 'journal-initialization-failed'));
+                        }
+                    }
+
                     const boundBootJson = buildBootDescriptor({attemptId: attempt.attemptId, issuer: attempt.issuer, kid: attempt.kid, originRunId: attempt.originRunId, publicKey: custody.publicKey, target: normalizedTarget});
                     if (typeof needsBootSync === 'function' && await needsBootSync(boundBootJson)) {
                         const sync = await applyPhase({phase: 'bind', bootJson: boundBootJson, custody, expectedHead: initial.lineage.head, mismatchCode: 'bound-sync-witness-mismatch', failFallback: 'publication-sync-failed'});
@@ -643,6 +654,14 @@ export async function provisionFamilyPublicationTrust({
                 if (attempt.generate.outcome !== 'staged' || attempt.generate.fingerprint !== custody.fingerprint) {
                     attempt.generate = stageGenerate(custody, filePath);
                     await saveAttempt();
+                }
+            }
+
+            if (journalDirectory) {
+                try {
+                    initializeFamilyPublicationJournal({directory: journalDirectory, issuer: attempt.issuer, target: normalizedTarget, uid});
+                } catch (error) {
+                    return stop(safeCode(error?.code, 'journal-initialization-failed'));
                 }
             }
 

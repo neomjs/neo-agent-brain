@@ -1080,4 +1080,104 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             expect(finalDisk.class9.failure).toBeUndefined();
         });
     });
+
+    test('authorized provisioner initializes Fleet publication journal custody before phase-2 bind, stays idempotent on retry, and refuses corrupt custody fail-closed', async () => {
+        await withFixture(async fixture => {
+            const
+                fleetDataDir = path.join(fsSync.realpathSync(fixture.stateRoot), 'fleet-data'),
+                journalDir   = path.join(fleetDataDir, 'family-publication'),
+                journalPath  = path.join(journalDir, 'publication-intents.json');
+            let journalPresentAtBind = false;
+
+            const bound = await provisionFamilyPublicationTrust({
+                applyVerifierBoot: async ({bootJson, phase, record: phaseRecord}) => {
+                    if (phase === 'bind') {
+                        journalPresentAtBind = fsSync.existsSync(journalPath);
+                    }
+                    consumeIdentityPublicationBoot(fixture.db, bootJson, mcTarget);
+                    fixture.setBootText(bootJson);
+                    return {record: phaseRecord};
+                },
+                host            : fixture.host,
+                journalDirectory: journalDir,
+                mintAttemptId   : () => 'attempt-journal-custody-1',
+                mintKid         : () => 'gen-journal-custody-1',
+                readLineage     : fixture.readLineage,
+                record          : fixture.record,
+                recordPath      : fixture.recordPath,
+                secretsDir      : fixture.layout.secretsDir,
+                setupRoot       : fixture.setupRoot,
+                target          : mcTarget
+            });
+
+            expect(bound.state).toBe('bound');
+            expect(journalPresentAtBind).toBe(true);
+            expect((await fs.lstat(journalDir)).mode & 0o777).toBe(0o700);
+            expect((await fs.lstat(journalPath)).mode & 0o777).toBe(0o600);
+            expect(JSON.parse(await fs.readFile(journalPath, 'utf8'))).toEqual({
+                entries: [],
+                issuer : DEFAULT_PUBLICATION_ISSUER,
+                target : mcTarget,
+                version: 1
+            });
+
+            // Idempotent re-run on already-bound plane keeps existing journal intact
+            const rerun = await provisionFamilyPublicationTrust({
+                applyVerifierBoot: async () => { throw new Error('already-bound rerun must not re-apply boot'); },
+                host             : fixture.host,
+                journalDirectory : journalDir,
+                needsBootSync    : async () => false,
+                readLineage      : fixture.readLineage,
+                record           : bound.record,
+                recordPath       : fixture.recordPath,
+                secretsDir       : fixture.layout.secretsDir,
+                setupRoot        : fixture.setupRoot,
+                target           : mcTarget
+            });
+            expect(rerun.state).toBe('bound');
+
+            // Corrupt existing journal custody fails closed without mutating the file
+            const corruptBytes = '{corrupt-journal\n';
+            await fs.writeFile(journalPath, corruptBytes, {mode: 0o600});
+            const refused = await provisionFamilyPublicationTrust({
+                applyVerifierBoot: async () => { throw new Error('corrupt journal must fail before boot sync'); },
+                host             : fixture.host,
+                journalDirectory : journalDir,
+                needsBootSync    : async () => true,
+                readLineage      : fixture.readLineage,
+                record           : bound.record,
+                recordPath       : fixture.recordPath,
+                secretsDir       : fixture.layout.secretsDir,
+                setupRoot        : fixture.setupRoot,
+                target           : mcTarget
+            });
+            expect(refused.state).toBe('refused');
+            expect(refused.code).toBe('journal-unreadable');
+            expect(await fs.readFile(journalPath, 'utf8')).toBe(corruptBytes);
+
+            // Foreign-target canonical journal also fails closed without mutating the file
+            const foreignBytes = stringifyCanonicalJson({
+                entries: [],
+                issuer : DEFAULT_PUBLICATION_ISSUER,
+                target : {dataRoot: mcTarget.dataRoot, planeId: 'other-plane'},
+                version: 1
+            }) + '\n';
+            await fs.writeFile(journalPath, foreignBytes, {mode: 0o600});
+            const foreignRefused = await provisionFamilyPublicationTrust({
+                applyVerifierBoot: async () => { throw new Error('foreign journal must fail before boot sync'); },
+                host             : fixture.host,
+                journalDirectory : journalDir,
+                needsBootSync    : async () => true,
+                readLineage      : fixture.readLineage,
+                record           : bound.record,
+                recordPath       : fixture.recordPath,
+                secretsDir       : fixture.layout.secretsDir,
+                setupRoot        : fixture.setupRoot,
+                target           : mcTarget
+            });
+            expect(foreignRefused.state).toBe('refused');
+            expect(foreignRefused.code).toBe('journal-invalid');
+            expect(await fs.readFile(journalPath, 'utf8')).toBe(foreignBytes);
+        });
+    });
 });
