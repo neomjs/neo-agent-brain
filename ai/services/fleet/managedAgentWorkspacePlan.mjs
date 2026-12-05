@@ -174,40 +174,54 @@ const
  * apply edge. Input and output are closed schemas: this module imports no filesystem, environment,
  * process, or global configuration and the function emits no owner/grant, command, absolute path,
  * or credential value. Every returned array and object is recursively frozen.
+ *
+ * Full-plane `memory-core` and `knowledge-base` rows require a `streamable-http` `mcpTarget` when
+ * enabled (resident `stdio` fallback is retired); `neural-link`, `github-workflow`, and
+ * `gitlab-workflow` remain resident `stdio` servers.
  * @param {ManagedAgentWorkspacePlanInput} [input]
  * @returns {ManagedAgentWorkspacePlan}
  * @throws {TypeError} For missing, unknown, malformed, accessor, forbidden, or absolute-path input.
- * @throws {RangeError} For unsupported harness, MCP, or transport combinations.
+ * @throws {RangeError} For unsupported harness, MCP, or transport combinations (including enabled
+ *     `memory-core` or `knowledge-base` without a `streamable-http` `mcpTarget`).
  */
 export function createManagedAgentWorkspacePlan(input={}) {
     assertSafeLogicalTree(input, 'input');
     assertExactRecord(input, 'input', LOGICAL_INPUT_KEYS, ['agent', 'mcpMatrix']);
 
     const
-        agent      = normalizeLogicalAgent(input.agent),
-        mcpMatrix  = normalizeLogicalMcpMatrix(input.mcpMatrix),
-        mcpTarget  = normalizeLogicalMcpTarget(Object.hasOwn(input, 'mcpTarget') ? input.mcpTarget : null),
-        mcpServers = MCP_SERVERS.map(entry => {
-            const
-                descriptor = MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS[entry.key],
-                resource   = mcpTarget?.resources[entry.key];
-
-            return {
-                key               : entry.key,
-                name              : `${NEO_MCP_NAME_PREFIX}${entry.key}`,
-                enabled           : mcpMatrix[entry.key],
-                target            : resource ? 'tenant' : 'resident',
-                transport         : resource ? 'streamable-http' : 'stdio',
-                entrypoint        : descriptor.entrypoint ?? null,
-                url               : resource?.url ?? null,
-                credentialEnvVar  : resource ? mcpTarget.credentialEnvVar : null,
-                runtimeEnv        : [...descriptor.runtimeEnv],
-                requiredRuntimeEnv: [...descriptor.requiredRuntimeEnv],
-                secretEnv         : [...(descriptor.secretEnv || [])]
-            }
-        });
+        agent     = normalizeLogicalAgent(input.agent),
+        mcpMatrix = normalizeLogicalMcpMatrix(input.mcpMatrix),
+        mcpTarget = normalizeLogicalMcpTarget(Object.hasOwn(input, 'mcpTarget') ? input.mcpTarget : null);
 
     assertLogicalHarnessSupported({agent, mcpMatrix, tenant: mcpTarget !== null});
+
+    const enabledPlaneServers = MCP_TARGET_RESOURCE_KEYS.filter(key => mcpMatrix[key]);
+    if (mcpTarget === null && enabledPlaneServers.length > 0) {
+        throw new RangeError(
+            `createManagedAgentWorkspacePlan: MCP server ${enabledPlaneServers.map(key => `'${key}'`).join(' and ')} requires a streamable-http plane target (mcpTarget); resident stdio fallback is retired.`
+        )
+    }
+
+    const mcpServers = MCP_SERVERS.map(entry => {
+        const
+            descriptor    = MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS[entry.key],
+            resource      = mcpTarget?.resources[entry.key],
+            isPlaneServer = MCP_TARGET_RESOURCE_KEYS.includes(entry.key);
+
+        return {
+            key               : entry.key,
+            name              : `${NEO_MCP_NAME_PREFIX}${entry.key}`,
+            enabled           : mcpMatrix[entry.key],
+            target            : resource ? 'tenant' : 'resident',
+            transport         : resource || isPlaneServer ? 'streamable-http' : 'stdio',
+            entrypoint        : descriptor.entrypoint ?? null,
+            url               : resource?.url ?? null,
+            credentialEnvVar  : resource ? mcpTarget.credentialEnvVar : null,
+            runtimeEnv        : [...descriptor.runtimeEnv],
+            requiredRuntimeEnv: [...descriptor.requiredRuntimeEnv],
+            secretEnv         : [...(descriptor.secretEnv || [])]
+        }
+    });
 
     return freezeRecursively({
         agent,

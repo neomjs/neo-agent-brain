@@ -2753,8 +2753,8 @@ function renderCodexMcpTable(server) {
     if (server.transport === 'streamable-http') {
         return [
             `[mcp_servers.\"${server.name}\"]`,
-            `url = ${JSON.stringify(server.url)}`,
-            `bearer_token_env_var = ${JSON.stringify(server.credentialEnvVar)}`,
+            ...(server.url              ? [`url = ${JSON.stringify(server.url)}`] : []),
+            ...(server.credentialEnvVar ? [`bearer_token_env_var = ${JSON.stringify(server.credentialEnvVar)}`] : []),
             'startup_timeout_sec = 30',
             'tool_timeout_sec = 120',
             ...switchedOff

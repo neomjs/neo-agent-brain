@@ -3197,10 +3197,13 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             FleetLifecycleService.installedRuntime = {...pin, generation: pin}; // each seat was Started by a boot of its own runtime
             fs.mkdirSync(home, {recursive: true});
             agent.mcpServers = {'memory-core': remote, 'knowledge-base': remote, 'neural-link': true, 'github-workflow': remote, 'gitlab-workflow': false};
-            const plan = createManagedAgentWorkspacePlan({agent: {id: agentId, harnessType: 'claude-desktop'}, mcpMatrix: agent.mcpServers}).mcpServers.map(row => ({...row,
+            const mcpTarget  = remote ? {kind: 'tenant', credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN', resources: {
+                'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}
+            }} : null;
+            const plan = createManagedAgentWorkspacePlan({agent: {id: agentId, harnessType: 'claude-desktop'}, mcpMatrix: agent.mcpServers, mcpTarget}).mcpServers.map(row => ({...row,
                 sourceRoot: pin.runtimeRoot, command: pin.executable,
                 args      : [path.join(pin.runtimeRoot, row.entrypoint), ...(row.key === 'neural-link' ? ['--cwd', pin.runtimeRoot] : [])]}));
-            const captured = FleetLifecycleService.captureResidentMcpInputs(agent);
+            const captured = FleetLifecycleService.captureResidentMcpInputs(agent, {remote});
             const reserved = await reserveWithRuntimeReferences({agent, runtimeGeneration: pin, servers: remote ? ['neural-link'] : null});
             const rows     = {'neo-mjs-neural-link': {command: pin.executable,
                 args: [path.join(pin.runtimeRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'neural-link'],
@@ -5310,8 +5313,20 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
 
         // the actual composer and lifecycle; only the checkout, the files and the forge are stand-ins
         const
+            mcpTarget = {
+                kind            : 'tenant',
+                credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN',
+                resources       : {'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}}
+            },
+            tenantService = {
+                getDataDir                : () => root,
+                resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: {id: 'plane', dataRoot: '/plane'}}),
+                probeSeatPlaneCredential  : async () => ({ok: true})
+            },
             start = ({ensureRepo = async () => ({repoPath: checkout}), beforeImport = async () => {}, beforePrepared = async () => {}} = {}) => startAgentProvisioned({
                 lifecycleService  : FleetLifecycleService,
+                tenantService,
+                planeBase         : 'https://plane.example.test',
                 agentId           : 'seat',
                 managedRoot       : root,
                 agentosRuntimeRoot: root,
@@ -5325,7 +5340,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
                         targetRepoRoot    : args.targetRepoRoot,
                         instanceHome      : home,
                         mcpMatrix         : matrix,
-                        mcpPlan           : createManagedAgentWorkspacePlan({agent: {id: 'seat', harnessType: 'claude-desktop'}, mcpMatrix: matrix}).mcpServers
+                        mcpPlan           : createManagedAgentWorkspacePlan({agent: {id: 'seat', harnessType: 'claude-desktop'}, mcpMatrix: matrix, mcpTarget}).mcpServers
                             .map(row => ({...row, command: process.execPath, sourceRoot: root, args: [path.join(root, row.entrypoint)]}))
                     }
                 },
@@ -5419,6 +5434,9 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
             instanceRoot                 : root,
             harnessBinaryPaths           : {'codex-desktop': process.execPath, codex: '/bin/sh'},
             codexDesktopCapabilityProbeFn: () => ({available: true, reason: null, crashpadExecutable: '/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/browser_crashpad_handler'}),
+            codexDesktopCleanupFn        : async () => ({terminated: [], escalated: []}),
+            assertRemoteMcpCapability    : async () => ({harnessType: 'codex-desktop', binaryPath: '/bin/sh', launchBinaryPath: process.execPath}),
+            inspectPreparedRemoteMcpAdapter: async () => ({harnessType: 'codex-desktop', inspected: true}),
             processListFn                : () => [],
             // the seat reads live as the exact command it was spawned with
             processInspectFn: () => ({startedAt: STARTED_AT, command: spawn.calls[0] ? [spawn.calls[0].command, ...spawn.calls[0].args].join(' ') : ''}),
@@ -5427,8 +5445,19 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
         [issuer.generations, issuer.grants, issuer.revocations].forEach(map => map.clear());
 
         try {
+            const mcpTarget = {
+                kind            : 'tenant',
+                credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN',
+                resources       : {'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}}
+            };
             await startAgentProvisioned({
                 lifecycleService  : FleetLifecycleService,
+                tenantService     : {
+                    getDataDir                : () => root,
+                    resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: {id: 'plane', dataRoot: '/plane'}}),
+                    probeSeatPlaneCredential  : async () => ({ok: true})
+                },
+                planeBase         : 'https://plane.example.test',
                 agentId           : 'seat',
                 managedRoot       : root,
                 agentosRuntimeRoot: root,
@@ -5441,7 +5470,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
                         targetRepoRoot    : args.targetRepoRoot,
                         instanceHome      : home,
                         mcpMatrix         : matrix,
-                        mcpPlan           : createManagedAgentWorkspacePlan({agent: {id: 'seat', harnessType: 'codex-desktop'}, mcpMatrix: matrix}).mcpServers
+                        mcpPlan           : createManagedAgentWorkspacePlan({agent: {id: 'seat', harnessType: 'codex-desktop'}, mcpMatrix: matrix, mcpTarget}).mcpServers
                             .map(row => ({...row, command: process.execPath, sourceRoot: root, args: [path.join(root, row.entrypoint)]}))
                     }
                 },
@@ -5456,6 +5485,8 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
             expect(Object.keys(grants[0])).toEqual(['neural-link']);
             expect(issuer.statusOf('seat')).toMatchObject({state: 'active', servers: [{key: 'neural-link', state: 'active'}]});
         } finally {
+            delete FleetLifecycleService.assertRemoteMcpCapability;
+            delete FleetLifecycleService.inspectPreparedRemoteMcpAdapter;
             await FleetLifecycleService.stop('seat');
             fs.rmSync(root, {recursive: true, force: true});
         }
@@ -5530,16 +5561,17 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
             const generation = {id, directory, payloadDigest: 'b'.repeat(64),
                 runtimeRoot: `${directory}/host.runtime/organism`, executable: `${directory}/host.runtime/node`};
             const agent = FleetLifecycleService.registry.getDefinition('seat');
-            agent.mcpServers = {'memory-core': true, 'knowledge-base': false, 'neural-link': false, 'github-workflow': false, 'gitlab-workflow': false};
+            agent.mcpServers = {'memory-core': false, 'knowledge-base': false, 'neural-link': true, 'github-workflow': false, 'gitlab-workflow': false};
             const plan = createManagedAgentWorkspacePlan({agent: {id: agent.id, harnessType: agent.harnessType}, mcpMatrix: agent.mcpServers}).mcpServers.map(row => ({...row,
-                sourceRoot: generation.runtimeRoot, command: generation.executable, args: [path.join(generation.runtimeRoot, row.entrypoint)]}));
+                sourceRoot: generation.runtimeRoot, command: generation.executable,
+                args      : [path.join(generation.runtimeRoot, row.entrypoint), ...(row.key === 'neural-link' ? ['--cwd', generation.runtimeRoot] : [])]}));
             const grant   = mintLaunchGrant(), issuer = 'http://127.0.0.1:47123';
             const profile = writeAntigravityProfile({home, workspace, identity: agent.githubUsername, issuer, rows: {
-                'neo-mjs-memory-core': {command: generation.executable, args: [path.join(generation.runtimeRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'memory-core'],
+                'neo-mjs-neural-link': {command: generation.executable, args: [path.join(generation.runtimeRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'neural-link'],
                     env: {NEO_AGENT_IDENTITY: agent.githubUsername, NEO_FLEET_LAUNCH_ISSUER: issuer, NEO_FLEET_LAUNCH_GRANT: grant.capability}}
             }});
             FleetLifecycleService.installedRuntime = {generation};
-            FleetLifecycleService.residentMcpEnvSource = () => ({NEO_PLANE_ID: 'fixture-plane', NEO_PLANE_DATA_ROOT: path.join(fixture.root, 'plane')});
+            FleetLifecycleService.residentMcpEnvSource = () => ({NEO_PLANE_ID: 'fixture-plane', NEO_PLANE_DATA_ROOT: path.join(fixture.root, 'plane'), NEO_NL_PORT: '19001'});
             const captured = FleetLifecycleService.captureResidentMcpInputs(agent);
             FleetLifecycleService.launchAdmission.journal = {};
             FleetLifecycleService.launchAdmission.persistAdmission = () => { fixture.events.push('persist') };
@@ -5557,11 +5589,11 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
                         expect(fixture.calls.activate).toEqual([]);
                         expect(fixture.table.admissionState).toBe('reserved');
                         if (edited) {
-                            const file    = path.join(home, '.neo-fleet-mcp/memory-core.sh');
+                            const file    = path.join(home, '.neo-fleet-mcp/neural-link.sh');
                             const changed = fs.readFileSync(file, 'utf8') + '# changed during project binding\n';
                             fs.writeFileSync(file, changed);
-                            fs.writeFileSync(path.join(home, '.neo-fleet-antigravity-memory-core.json'),
-                                JSON.stringify({version: 1, artifact: 'memory-core.sh', sha256: createHash('sha256').update(changed).digest('hex')}));
+                            fs.writeFileSync(path.join(home, '.neo-fleet-antigravity-neural-link.json'),
+                                JSON.stringify({version: 1, artifact: 'neural-link.sh', sha256: createHash('sha256').update(changed).digest('hex')}));
                         }
                     }
                 });
@@ -5909,14 +5941,23 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
             repoCalls    = [],
             wakeCalls    = [];
 
-        Object.assign(FleetLifecycleService, {instanceRoot: root, harnessBinaryPaths: {codex: process.execPath}});
+        Object.assign(FleetLifecycleService, {
+            instanceRoot                   : root,
+            harnessBinaryPaths             : {codex: process.execPath},
+            assertRemoteMcpCapability      : async () => ({harnessType: 'codex', binaryPath: process.execPath, launchBinaryPath: process.execPath}),
+            inspectPreparedRemoteMcpAdapter: async () => ({harnessType: 'codex', inspected: true})
+        });
         Object.assign(FleetManager, {
             lifecycleService    : FleetLifecycleService,
             managedRoot         : root,
             presenceStateOptions: null,
-            planeBase           : null,
+            planeBase           : 'https://plane.example.test',
             provisionAndStartFn : options => startAgentProvisioned({
                 ...options,
+                tenantService: {
+                    resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: {id: 'plane', dataRoot: '/plane'}}),
+                    probeSeatPlaneCredential  : async () => ({ok: true})
+                },
                 ensureRepo: async ({agentId}) => {
                     repoCalls.push(agentId);
                     return {repoPath: repoPaths[agentId]}
@@ -5965,6 +6006,8 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
             expect(spawn.calls[0].opts.cwd).toBe(repoPaths['seat-b']);
             expect(wakeCalls, 'only the unaffected launch reaches wake arming').toEqual(['seat-b']);
         } finally {
+            delete FleetLifecycleService.assertRemoteMcpCapability;
+            delete FleetLifecycleService.inspectPreparedRemoteMcpAdapter;
             ids.forEach(id => barriers[id].release.resolve());
             await Promise.all(holds);
             await Promise.allSettled(starts);

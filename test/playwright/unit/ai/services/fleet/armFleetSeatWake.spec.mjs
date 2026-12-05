@@ -439,7 +439,7 @@ test.describe('armFleetSeatWake — non-vacuity: these seats never subscribe', (
     const
         ON_PLANE = {...AGENT, mcpTarget: null},
         cases    = [
-            ['a seat on a Fleet with no plane',     {agent: ON_PLANE, planeBase: null},                                  /resident Memory Core/],
+            ['a seat on a Fleet with no plane',     {agent: ON_PLANE, planeBase: null},                                  /serves no plane/],
             ['a seat on another plane',             {planeBase: 'https://elsewhere.example.com'},                        /not the plane this Fleet is attached to/],
             ['a plane seat without its credential', {agent: ON_PLANE, tenantService: tenantService({seatCredential: null})}, /holds no plane credential/],
             ['an undeclared receiver',              {receiverBase: ''},                                                  /no wake receiver is declared/],

@@ -274,18 +274,26 @@ provenance while still letting the team build common graph context.
 
 ### A Fleet seat's Memory Core is the plane's
 
-On a Fleet that serves a plane (`fleet.planeBase`), every seat it starts reaches that plane's
-Memory Core and Knowledge Base over HTTP. There is no per-seat store to choose: a seat that writes
-where no peer reads is a silent fork of the team's memory. A seat that cannot reach the plane
-refuses to start and says why (`ai/services/fleet/resolveSeatPlaneTarget.mjs`):
+On a Fleet that serves a plane (`fleet.planeBase` in plane-attach mode, or `fleet.localPlaneBase`
+in own mode), every seat it starts reaches that plane's Memory Core and Knowledge Base over
+Streamable HTTP (`/mc/mcp`, `/kb/mcp`). There is no per-seat `stdio` MC/KB store to choose: a seat
+that writes where no peer reads is a silent fork of the team's memory, and resident full-plane
+`stdio` MC/KB fallback is retired. A seat that cannot reach a plane refuses to start and says why
+(`ai/services/fleet/resolveSeatPlaneTarget.mjs`):
 
+- The Fleet must serve a plane (`fleet.planeBase` / `NEO_FLEET_PLANE_BASE` or
+  `fleet.localPlaneBase` / `NEO_FLEET_LOCAL_PLANE_BASE`), or the seat must be bound to a connected
+  tenant.
 - It needs a managed repo, because Fleet renders the remote servers into its prepared workspace.
-- Its harness must reach a remote Memory Core. Antigravity cannot yet, so it starts only on a
-  Fleet that serves no plane.
-- On the default connected plane, Start binds the PAT already stored for the seat after the plane
-  proves its identity and the matching Memory Core / Knowledge Base plane. The binding is encrypted
-  with the served `plane.id` and `plane.dataRoot`, then re-proven before each use; a second token is
-  not required. An explicit tenant target continues to use that tenant's credential.
+- Its harness must reach a remote Memory Core (harnesses with no remote Memory Core adapter, such as
+  `native-neo`, refuse rather than fall back to a private per-seat store).
+- On a connected plane (`fleet.planeBase`), Start binds the PAT already stored for the seat after
+  the plane proves its identity and the matching Memory Core / Knowledge Base plane. In packaged own
+  mode (`fleet.localPlaneBase`), Start mints a per-seat bearer token via
+  `createOwnModeSeatTokenProvisioner` against `<userData>/brain/seat-tokens/registry.json`
+  (`NEO_AUTH_MODE=seat-token`). In both modes, the binding is encrypted with the served `plane.id`
+  and `plane.dataRoot`, then re-proven before each use. An explicit tenant target continues to use
+  that tenant's credential.
 
 `setPlaneCredential` (`{id, credential}`) remains an explicit set/rebind operation. Fleet proves that
 credential on the plane and records which plane answered: the `plane.id` and `plane.dataRoot` its
@@ -323,8 +331,36 @@ in `seat-plane-credentials.enc` without implicitly rebinding `plane.id` or `plan
   (workspace/carrier preparation happens on the next `startAgent`), and `session: 'stopped'`, with
   zero secret material echoed.
 
-A tenant row keeps its connected tenant. Only a Fleet that serves no plane (own mode) still runs
-per-seat Memory Core and Knowledge Base servers, until own mode serves an endpoint of its own.
+A tenant row keeps its connected tenant. Own mode now serves Memory Core and Knowledge Base over
+Streamable HTTP on ephemeral private loopback ports behind Fleet Manager's fixed-port loopback
+ingress (`NEO_FLEET_LOCAL_PLANE_BASE`, default `http://127.0.0.1:8084`, `NEO_AUTH_MODE=seat-token`,
+`NEO_AUTH_SEAT_TOKEN_REGISTRY_PATH=<userData>/brain/seat-tokens/registry.json`), while keeping local
+tool servers (`neural-link`, `github-workflow`, `gitlab-workflow`) and the detached `npx` standalone
+Memory Core (`ai/mcp/server/memory-core/standalone.mjs`) on `stdio`. A Fleet serving neither
+`fleet.planeBase` nor `fleet.localPlaneBase` refuses curated starts for non-tenant seats rather than
+spawning private per-seat `stdio` MC/KB processes.
+
+#### Own-mode cockpit quit and reopen (detached-seat reconnect)
+
+When an owned packaged cockpit quits and reopens, `loopbackPlaneIngress` rebinds the same stable
+loopback origin (`NEO_FLEET_LOCAL_PLANE_BASE`, default `http://127.0.0.1:8084`) with the same
+persistent `seat-tokens/registry.json`, while the supervised Memory Core and Knowledge Base backends
+start on fresh ephemeral loopback ports with empty in-memory Streamable HTTP session tables
+(`Mcp-Session-Id`). Because an already-launched detached harness still holds its pre-quit
+`Mcp-Session-Id`, its first post-reopen call receives `HTTP 404 {"error":"Session not found"}`:
+
+- **Bridged harnesses (`claude-desktop`, `antigravity` via `fleetMcpLauncher.mjs` → `ai/mcp/client/stdioToStreamableHttp.mjs`):**
+  `stdioToStreamableHttp.mjs` catches the `404` session expiry, surfaces a bounded non-replayed
+  error (`Cause: http-404.`) for that in-flight call so side-effecting tool calls are never silently
+  duplicated, discards the stale `Mcp-Session-Id`, and renews the remote session with a fresh
+  `initialize` handshake against the unchanged loopback URL and bearer token without closing
+  `stdio` — the next call on the same running bridge process succeeds with no manual reconnect or
+  seat restart.
+- **Direct Streamable HTTP harnesses (`codex`, `codex-desktop`, `claude-code`, `opencode`):**
+  Their rendered `/mc/mcp` and `/kb/mcp` URLs and `NEO_MCP_REMOTE_TOKEN` remain valid across cockpit
+  reopens. Clients that auto-reinitialize on MCP `404 Session not found` recover transparently;
+  clients that surface `404 Session not found` reconnect cleanly via the client's MCP reconnect
+  command (or starting a new MCP session) without restarting the seat or re-provisioning credentials.
 
 ### Bring an existing agent into a Fleet seat
 

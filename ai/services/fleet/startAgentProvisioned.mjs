@@ -176,9 +176,9 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
  * beside the working checkout with the same PAT before the spawn. They are not fail-closed: one that
  * cannot be cloned is reported on the status and the launch goes on.
  *
- * **Backward-compatible:** an agent without `metadata.repo` has no repo to provision, so it starts
- * exactly as before (inherited cwd). The opinionated provisioning + the `metadata.repo` convention live
- * here, NOT in the registry-owned supervisor — `start` only gained a generic optional `cwd`.
+ * **Raw launch overrides:** an agent with `metadata.launch` has no repo to provision and no plane
+ * placement, so it starts in the inherited cwd; curated seats without `metadata.repo` refuse before
+ * secret reads because remote MC/KB servers must be rendered into a managed workspace.
  *
  * **Seat home is a record, not a derivation:** the registry row names `<agentsRoot>/<id>` from birth
  * ({@link Neo.ai.services.fleet.FleetRegistryService#defineAgent}), and a start whose managed root
@@ -199,8 +199,8 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
  * target; unavailable optional plane proof leaves that target absent. Wake arming re-proves its binding
  * before subscription. A seat that cannot get there refuses to
  * start and says why: no managed repo to render the remote servers into, a harness with no remote Memory
- * Core, a failed identity/plane proof, or failed persistence. A private per-seat store is no fallback.
- * Only a Fleet that serves no plane keeps the per-seat servers.
+ * Core, a failed identity/plane proof, failed persistence, or a Fleet that serves neither
+ * `fleet.planeBase` nor `fleet.localPlaneBase`. A private per-seat `stdio` store is no fallback.
  *
  * **The seat commits as itself.** Before anything is cloned or bound, a repo-bearing start resolves the identity the
  * seat's commits carry ({@link module:ai/services/fleet/seatGitIdentity.resolveSeatGitIdentity}): its declaration,
@@ -226,8 +226,9 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
  * @param {String}    options.agentId          The Fleet Manager agent id to start.
  * @param {String}   [options.managedRoot]     The absolute, trusted fleet-managed checkout root —
  *                                             required only when the agent carries `metadata.repo`.
- * @param {String}   [options.planeBase]       The plane the Fleet serves (`fleet.planeBase`), as its
- *                                             entrypoint resolved it; omitted on a Fleet without one.
+ * @param {String}   [options.planeBase]       The plane the Fleet serves (`fleet.planeBase` in plane-attach
+ *                                             mode or `fleet.localPlaneBase` in own mode), as its entrypoint
+ *                                             resolved it; omitting it refuses non-tenant curated starts.
  * @param {Function|null} [options.provisionPlaneCredential=null] Optional async own-mode credential
  *                                             provisioner `({agentId, expectedIdentity, agentIdentityNodeId, planeBase}) => Promise<String>`
  *                                             used when no plane credential is bound yet; omitted, falls
