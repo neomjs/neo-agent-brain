@@ -74,6 +74,8 @@ import {assertFleetPlaneAdmissionBearerClass,
         assertFleetViewerMcAuthorizationClass,
         declaresFleetPlaneBearer}                                         from './fleetServer.mjs';
 import {assertNonComposedFleetHasNoPublicationCustody}     from './familyPublicationIssuer.mjs';
+import {assertLoopbackPlaneBase}                           from './loopbackPlaneIngress.mjs';
+import {createOwnModeSeatTokenProvisioner}                 from './ownModeSeatTokenProvisioner.mjs';
 import {openPlaneCredentialChannel, planeCredentialAnswer} from './planeCredentialChannel.mjs';
 import {createPlaneFleetClient}                            from './planeFleetClient.mjs';
 import {createPlaneMailboxClient}                          from './planeMailboxClient.mjs';
@@ -570,7 +572,20 @@ async function boot() {
             wakeReceiverManifestPath          : AiConfig.fleet.wakeReceiverManifestPath
         };
 
-        console.log('[fleet] wake-state seam stays host-local (host plane: daemon PID file + host graph subscription scan)')
+        const rawLocalPlaneBase = AiConfig.fleet.localPlaneBase.trim();
+        const localPlaneBase    = rawLocalPlaneBase ? assertLoopbackPlaneBase(rawLocalPlaneBase) : '';
+
+        if (localPlaneBase) {
+            FleetManager.planeBase                = localPlaneBase;
+            FleetManager.provisionPlaneCredential = createOwnModeSeatTokenProvisioner({
+                registryPath: AiConfig.auth.seatTokenRegistryPath,
+                planeId     : AiConfig.plane.id
+            });
+        }
+
+        console.log(localPlaneBase
+            ? `[fleet] wake-state seam stays host-local (host plane: daemon PID file + host graph subscription scan); local own-mode MCP plane bound at ${localPlaneBase}`
+            : '[fleet] wake-state seam stays host-local (host plane: daemon PID file + host graph subscription scan)')
     }
 
     // The presence AXIS has ONE reader per mode and two consumers, the roster and the decomposed

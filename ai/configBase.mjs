@@ -401,6 +401,15 @@ class ConfigBase extends ConfigProvider {
                  */
                 planeBase: leaf('', 'NEO_FLEET_PLANE_BASE', 'string'),
                 /**
+                 * Loopback base URL of the locally supervised Memory Core and Knowledge Base HTTP ingress in
+                 * packaged own mode (`<base>/mc/mcp`, `<base>/kb/mcp`). Kept distinct from `fleet.planeBase`
+                 * so host/in-process mode can route seats to local HTTP MCP endpoints without flipping
+                 * `devFleetServer.mjs` into remote plane-attach relay mode. Not a plane member — host-edge
+                 * consumer config, like `planeBase`.
+                 * @type {string}
+                 */
+                localPlaneBase: leaf('', 'NEO_FLEET_LOCAL_PLANE_BASE', 'string'),
+                /**
                  * Bearer credential for the plane's MCP resources. The plane resolves this to its
                  * canonical subject, and the Fleet entry refuses plane mode unless that subject IS
                  * the boot-resolved viewer (the single-viewer invariant). Empty is accepted

@@ -27,7 +27,33 @@ import {assertRuntimeGenerationReferences, RUNTIME_REFERENCE_START_WAIT_MS,
 import path            from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-const DEFAULT_AGENTOS_RUNTIME_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const
+    DEFAULT_AGENTOS_RUNTIME_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
+    pendingPlaneFirstBinds       = new Map();
+
+/**
+ * @summary Serializes concurrent first-time plane-credential binds for the same `(endpoint, agentId)`
+ * so an overlapping Start reuses the first Start's stored binding instead of minting a competing token.
+ * @param {String} key Composite `${endpoint}\0${agentId}` lock key.
+ * @param {Function} fn Async critical-section callback.
+ * @returns {Promise<*>} Result of `fn()`.
+ * @private
+ */
+async function withPendingPlaneFirstBind(key, fn) {
+    const previous = pendingPlaneFirstBinds.get(key) ?? Promise.resolve();
+    const run      = previous.catch(() => {}).then(fn);
+    const tail     = run.catch(() => {});
+
+    pendingPlaneFirstBinds.set(key, tail);
+
+    try {
+        return await run
+    } finally {
+        if (pendingPlaneFirstBinds.get(key) === tail) {
+            pendingPlaneFirstBinds.delete(key)
+        }
+    }
+}
 
 /**
  * @summary Resolve the provider login that names the canonical AgentIdentity. Fleet `id` names one
@@ -192,6 +218,10 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
  *                                             required only when the agent carries `metadata.repo`.
  * @param {String}   [options.planeBase]       The plane the Fleet serves (`fleet.planeBase`), as its
  *                                             entrypoint resolved it; omitted on a Fleet without one.
+ * @param {Function|null} [options.provisionPlaneCredential=null] Optional async own-mode credential
+ *                                             provisioner `({agentId, expectedIdentity, agentIdentityNodeId, planeBase}) => Promise<String>`
+ *                                             used when no plane credential is bound yet; omitted, falls
+ *                                             back to the seat's existing Forge PAT.
  * @param {Function} [options.cloneRepo]       `(cloneUrl, repoPath) => Promise<void>` clone seam,
  *                                             forwarded to `ensureRepo`; defaults to a real `git clone`.
  * @param {Function} [options.ensureRepo]      The repo-provisioning composer; defaults to
@@ -329,6 +359,7 @@ async function provisionAgent({
     agentId,
     managedRoot,
     planeBase = null,
+    provisionPlaneCredential = null,
     cloneRepo,
     ensureRepo = ensureAgentRepo,
     fastForwardRepo = fastForwardAgentRepo,
@@ -661,34 +692,59 @@ async function provisionAgent({
         startSignal.throwIfAborted();
 
         if (!stored) {
-            const binding = await activeTenantService.storeSeatPlaneCredential({
-                ...storedArgs,
-                identity  : expectedIdentity,
-                credential: resolvedCredential,
-                ifAbsent  : true
-            });
-            startSignal.throwIfAborted();
+            const bindPlaneCredential = async () => {
+                const initialPlaneCredential = typeof provisionPlaneCredential === 'function'
+                    ? await provisionPlaneCredential({
+                        agentId,
+                        expectedIdentity,
+                        agentIdentityNodeId: `AGENT_IDENTITY:${expectedIdentity}`,
+                        planeBase          : placement.endpoint
+                    })
+                    : resolvedCredential;
+                startSignal.throwIfAborted();
 
-            stored = activeTenantService.resolveSeatPlaneCredential(storedArgs);
+                const binding = await activeTenantService.storeSeatPlaneCredential({
+                    ...storedArgs,
+                    identity  : expectedIdentity,
+                    credential: initialPlaneCredential,
+                    ifAbsent  : true
+                });
+                startSignal.throwIfAborted();
 
-            if (!stored) {
-                if (binding?.status !== 'stored') {
-                    const refusal = credentialRefusalOf(binding, 'plane');
+                const currentStored = activeTenantService.resolveSeatPlaneCredential(storedArgs);
+
+                if (!currentStored) {
+                    if (binding?.status !== 'stored') {
+                        const refusal = credentialRefusalOf(binding, 'plane');
+                        throw Object.assign(
+                            new Error(
+                                typeof provisionPlaneCredential === 'function'
+                                    ? `startAgentProvisioned: agent '${agentId}' could not bind its provisioned plane credential to the Fleet plane at ${placement.endpoint}: ${binding?.reason ?? 'the credential was not accepted'}.`
+                                    : `startAgentProvisioned: agent '${agentId}' could not bind its existing PAT to the Fleet plane at ${placement.endpoint}: ${binding?.reason ?? 'the credential was not accepted'}.`
+                            ),
+                            {cause: refusal.cause, surface: 'plane', credentialRefusal: refusal}
+                        )
+                    }
+
                     throw Object.assign(
-                        new Error(`startAgentProvisioned: agent '${agentId}' could not bind its existing PAT to the Fleet plane at ${placement.endpoint}: ${binding?.reason ?? 'the credential was not accepted'}.`),
-                        {cause: refusal.cause, surface: 'plane', credentialRefusal: refusal}
+                        new Error(`startAgentProvisioned: agent '${agentId}' plane binding was not readable after storage.`),
+                        {
+                            cause            : 'indeterminate',
+                            surface          : 'plane',
+                            credentialRefusal: Object.freeze({surface: 'plane', cause: 'indeterminate', verdict: 'refused', status: null, reason: 'plane binding was not readable after storage'})
+                        }
                     )
                 }
 
-                throw Object.assign(
-                    new Error(`startAgentProvisioned: agent '${agentId}' plane binding was not readable after storage.`),
-                    {
-                        cause            : 'indeterminate',
-                        surface          : 'plane',
-                        credentialRefusal: Object.freeze({surface: 'plane', cause: 'indeterminate', verdict: 'refused', status: null, reason: 'plane binding was not readable after storage'})
-                    }
-                )
-            }
+                return currentStored
+            };
+
+            stored = typeof provisionPlaneCredential === 'function'
+                ? await withPendingPlaneFirstBind(`${placement.endpoint}\0${agentId}`, async () => {
+                    startSignal.throwIfAborted();
+                    return activeTenantService.resolveSeatPlaneCredential(storedArgs) ?? await bindPlaneCredential()
+                })
+                : await bindPlaneCredential()
         }
 
         resolvedMcpCredential = stored.credential;
