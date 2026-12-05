@@ -36,8 +36,6 @@ import {TRUST_TIERS}                       from './trustTiers.mjs';
  * every plane's, declared in `mailboxRoots.mjs`, which is what boot seeds.
  */
 
-export {TRUST_TIERS, TRUST_TIER_ORDER} from './trustTiers.mjs';
-
 export const IDENTITIES = [
     SYSTEM_SENDER,
     {

@@ -13,16 +13,17 @@ setup({
     }
 });
 
-import {test, expect}                              from '@playwright/test';
-import Database                                    from 'better-sqlite3';
-import Neo                                         from 'neo.mjs/src/Neo.mjs';
-import * as core                                   from 'neo.mjs/src/core/_export.mjs';
-import {IDENTITIES, TRUST_TIERS, TRUST_TIER_ORDER} from '../../../../../../ai/graph/identityRoots.mjs';
-import MemoryService                               from '../../../../../../ai/services/memory-core/MemoryService.mjs';
-import StorageRouter                               from '../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
-import RequestContextService                       from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
-import {activateSubjectBinding}                    from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
-import {drainMemoryWal}                            from './util.mjs';
+import {test, expect}                  from '@playwright/test';
+import Database                        from 'better-sqlite3';
+import Neo                             from 'neo.mjs/src/Neo.mjs';
+import * as core                       from 'neo.mjs/src/core/_export.mjs';
+import {IDENTITIES}                    from '../../../../../../ai/graph/identityRoots.mjs';
+import {TRUST_TIERS, TRUST_TIER_ORDER} from '../../../../../../ai/graph/trustTiers.mjs';
+import MemoryService                   from '../../../../../../ai/services/memory-core/MemoryService.mjs';
+import StorageRouter                   from '../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
+import RequestContextService           from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
+import {activateSubjectBinding}        from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
+import {drainMemoryWal}                from './util.mjs';
 
 /**
  * Validates the AGENT_MEMORY graph node payload structure to prevent hollow-success regressions

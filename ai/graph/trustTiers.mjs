@@ -2,8 +2,8 @@
  * @module ai/graph/trustTiers
  * @summary The content-provenance trust taxonomy every plane's identity nodes carry, in trust order.
  *
- * The taxonomy belongs to the plane, not to a team. `identityRoots.mjs` re-exports both constants
- * for its existing readers.
+ * The taxonomy belongs to the plane, not to a team. Readers import both constants directly from
+ * this module rather than through `identityRoots.mjs`.
  */
 
 /**

@@ -1,5 +1,5 @@
 import Base              from 'neo.mjs/src/core/Base.mjs';
-import {TRUST_TIERS}     from '../../graph/identityRoots.mjs';
+import {TRUST_TIERS}     from '../../graph/trustTiers.mjs';
 import {sanitizeContent} from '../shared/contentTrust/astroturfSanitizer.mjs';
 import {contentTypeFor}  from './community/communityContentKinds.mjs';
 
