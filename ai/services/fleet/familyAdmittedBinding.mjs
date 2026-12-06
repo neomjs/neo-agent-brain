@@ -7,6 +7,7 @@ import {
     boundedProjection,
     FAMILY_VOCABULARY_LIMIT,
     freeze,
+    parseSeatFamilyDetailHostQuery,
     parseSeatFamilyDetailQuery,
     seatFamilyDetailUnavailable,
     parseAdmittedBindingQuery,
@@ -16,9 +17,9 @@ import {
     validateAdmittedBindingProjection
 } from './familyAdmittedBindingContract.mjs';
 import {resolveSeatBindingIncarnation} from './familyLifecycleIntent.mjs';
-import {wireManualFamilyActHandler}   from './familyManualAct.mjs';
-import {openFamilyPublicationJournal} from './familyPublicationJournal.mjs';
-import {normalizeExpectedPlaneTarget} from './mcpWireParsing.mjs';
+import {wireManualFamilyActHandler}    from './familyManualAct.mjs';
+import {openFamilyPublicationJournal}  from './familyPublicationJournal.mjs';
+import {normalizeExpectedPlaneTarget}  from './mcpWireParsing.mjs';
 
 export {
     parseAdmittedBindingQuery,
@@ -297,10 +298,10 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
  */
 function projectSeatFamilyDetail({binding, entry, includeKnownFamilies, ownerPrincipal, registry, snapshot, subjectRecord, target}) {
     const {seatId, incarnation, admissionRevision, admittedMembershipRevision: membershipRevision} = binding;
-    const selection = {incarnation, admissionRevision, membershipRevision};
-    const projection = buildSubjectFamilyProjection({
-        subject: subjectRecord.subject,
-        source : subjectRecord.source,
+    const selection                                                                                = {incarnation, admissionRevision, membershipRevision};
+    const projection                                                                               = buildSubjectFamilyProjection({
+        subject : subjectRecord.subject,
+        source  : subjectRecord.source,
         founding: snapshot.founding
     });
     if (!projection.valid) {
@@ -308,20 +309,20 @@ function projectSeatFamilyDetail({binding, entry, includeKnownFamilies, ownerPri
     }
 
     const effective = projection.intervals.at(-1), membership = projection.membership.intervals.at(-1);
-    const members = new Map(membership.members.map(member => [member.bindingId, member]));
-    const seats = subjectRecord.bindings.filter(item => members.has(item.bindingId))
+    const members   = new Map(membership.members.map(member => [member.bindingId, member]));
+    const seats     = subjectRecord.bindings.filter(item => members.has(item.bindingId))
         .map(item => ({seatId: item.currentSeatId, family: members.get(item.bindingId).family}));
-    const selected = members.get(entry.bindingId);
-    const canConfirm = Boolean(ownerPrincipal && registry?.operatesSeat?.(ownerPrincipal, seatId).operates);
-    const declarations = subjectRecord.source.declarations.filter(item => item.bindingId === entry.bindingId);
-    const targets = new Set(declarations.map(item => item.admissionId));
-    const corrections = subjectRecord.source.corrections.filter(item => targets.has(item.targetAdmissionId));
+    const selected         = members.get(entry.bindingId);
+    const canConfirm       = Boolean(ownerPrincipal && registry?.operatesSeat?.(ownerPrincipal, seatId).operates);
+    const declarations     = subjectRecord.source.declarations.filter(item => item.bindingId === entry.bindingId);
+    const targets          = new Set(declarations.map(item => item.admissionId));
+    const corrections      = subjectRecord.source.corrections.filter(item => targets.has(item.targetAdmissionId));
     const latestCorrection = new Map();
     for (const correction of corrections) {
         const previous = latestCorrection.get(correction.targetAdmissionId);
         if (!previous || previous.revision < correction.revision) latestCorrection.set(correction.targetAdmissionId, correction);
     }
-    const active = declarations.find(item => item.admissionId === selected.admissionId);
+    const active    = declarations.find(item => item.admissionId === selected.admissionId);
     const summarize = declaration => {
         const correction = latestCorrection.get(declaration.admissionId);
         return {
@@ -616,24 +617,36 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
 
         /**
          * @summary Reads an exact seat's canonical family and the admitted operator's available acts.
-         * @param {Object} params Closed seat, incarnation and optional independently observed target.
+         * @param {Object} params Canonical exact binding query or closed own-plane `{seatId, includeKnownFamilies?}` query.
          * @param {Object|null} admission Server-resolved principal from Fleet transport.
          * @returns {Promise<Readonly<Object>>}
          */
         async readSeatFamilyDetail(params, admission) {
-            const query = parseSeatFamilyDetailQuery(params);
-            if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
-            const {seatId, incarnation, target, includeKnownFamilies} = query;
-            const unavailable = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
-            if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
-                return unavailable('target-mismatch');
-            }
+            let   query      = parseSeatFamilyDetailQuery(params);
+            const localQuery = query ? null : parseSeatFamilyDetailHostQuery(params);
+            if (!query && !localQuery) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+            const seatId          = query ? query.seatId : localQuery.seatId;
             const readIncarnation = () => {
                 const definition = registry?.getDefinition?.(seatId);
                 return definition ? resolveSeatBindingIncarnation(seatId, definition) : null;
             };
+            let   incarnation = query?.incarnation ?? null;
+            const unavailable = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
             try {
-                const before = readIncarnation();
+                if (!query) {
+                    const resolved = readIncarnation();
+                    query = resolved ? parseSeatFamilyDetailQuery({
+                        seatId, incarnation: resolved, target: normalizedTarget,
+                        ...(localQuery.includeKnownFamilies ? {includeKnownFamilies: true} : {})
+                    }) : null;
+                    if (!query) return unavailable('local-binding-unproved');
+                    incarnation = query.incarnation;
+                }
+                const {target, includeKnownFamilies} = query;
+                if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
+                    return unavailable('target-mismatch');
+                }
+                const before = localQuery ? incarnation : readIncarnation();
                 if (before && before !== incarnation) return unavailable('selection-changed');
                 const result = await readBinding({seatId, incarnation, target: normalizedTarget},
                     facts => projectSeatFamilyDetail({...facts, includeKnownFamilies, ownerPrincipal: admission?.ownerPrincipal, registry}));

@@ -26,7 +26,8 @@ import FleetRegistryService from '../../../../../../ai/services/fleet/FleetRegis
 import {
     createAdmittedBindingReader,
     unwiredAdmittedBindingResponse,
-    validateAdmittedBindingProjection
+    validateAdmittedBindingProjection,
+    wireAdmittedBindingReader
 }                                               from '../../../../../../ai/services/fleet/familyAdmittedBinding.mjs';
 import {openFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
 import {startFleetServer}             from '../../../../../../ai/services/fleet/fleetServer.mjs';
@@ -422,8 +423,8 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
     });
 
     test('Detail uses founding authority and reports each of the conflicting active seats', async () => {
-        const owner = 'owner:test:1001';
-        const binding = makeSubjectRecord();
+        const owner    = 'owner:test:1001';
+        const binding  = makeSubjectRecord();
         const founding = makeSnapshot({subjects: [binding]});
         founding.founding = compileFoundingFamilySeed({
             identities: [{id: '@seat-a', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}],
@@ -438,42 +439,174 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
         });
         sibling.admissionRevision = 2;
         sibling.source.declarations = sibling.bindings.map(({bindingId}, index) => ({
-            admissionId: 'admission-' + index,
+            admissionId      : 'admission-' + index,
             bindingId,
             operatorPrincipal: owner,
-            since: founding.baselineSince + index + 10,
-            revision: index + 2,
-            family: index === 0 ? 'gpt' : 'claude',
-            model: null
+            since            : founding.baselineSince + index + 10,
+            revision         : index + 2,
+            family           : index === 0 ? 'gpt' : 'claude',
+            model            : null
         }));
         const ambiguous = makeSnapshot({revision: 3, subjects: [sibling]});
         ambiguous.counts.declarations = 2;
 
-        let snapshot = founding;
-        const reader = createAdmittedBindingReader({
-            target: FIXTURE_TARGET,
+        let   snapshot = founding;
+        const reader   = createAdmittedBindingReader({
+            target      : FIXTURE_TARGET,
             readSnapshot: async () => ({state: 'available', snapshot}),
-            journal: {listEntries: () => []},
-            registry: {
-                getDefinition: () => ({bindingIncarnation: 'inc-a-1'}),
+            journal     : {listEntries: () => []},
+            registry    : {
+                getDefinition              : () => ({bindingIncarnation: 'inc-a-1'}),
                 readPublicationPendingState: () => ({state: 'available', pendingRemovals: [], transitions: []}),
-                operatesSeat: () => ({operates: true})
+                operatesSeat               : () => ({operates: true})
             }
         });
         const query = {seatId: 'seat-a', incarnation: 'inc-a-1', target: FIXTURE_TARGET};
         expect(await reader.readSeatFamilyDetail(query, {ownerPrincipal: owner})).toMatchObject({
-            state: 'unconfirmed-seat',
-            classification: {state: 'classified', family: 'gpt', origin: 'founding'},
+            state            : 'unconfirmed-seat',
+            classification   : {state: 'classified', family: 'gpt', origin: 'founding'},
             activeDeclaration: null
         });
 
         snapshot = ambiguous;
         expect(await reader.readSeatFamilyDetail(query, {ownerPrincipal: owner})).toMatchObject({
-            state: 'ambiguous-seats',
-            classification: {state: 'ambiguous-seats', family: null, origin: 'admitted'},
-            affectedSeats: [{seatId: 'seat-a', family: 'gpt'}, {seatId: 'seat-a-sibling', family: 'claude'}],
+            state            : 'ambiguous-seats',
+            classification   : {state: 'ambiguous-seats', family: null, origin: 'admitted'},
+            affectedSeats    : [{seatId: 'seat-a', family: 'gpt'}, {seatId: 'seat-a-sibling', family: 'claude'}],
             activeDeclaration: {admissionId: 'admission-0', canCorrect: true}
         });
+    });
+
+    test('own-plane fleetSeatFamilyDetail accepts closed seatId-only queries while keeping canonical relay validation and fail-closed guards (#2140)', async () => {
+        const owner    = 'owner:test:1001',
+              binding  = makeSubjectRecord(),
+              snapshot = makeSnapshot({subjects: [binding]});
+        snapshot.founding = compileFoundingFamilySeed({
+            identities: [{id: '@seat-a', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}],
+            subjects  : [{identityKey: '@seat-a', subject: SUBJECT_A}]
+        });
+        snapshot.subjects.shift();
+        snapshot.counts.subjects--;
+
+        let currentIncarnation = 'inc-a-1',
+            mutateDuringRead   = false,
+            throwOnRegistry    = false;
+
+        const savedPlaneFleet = FleetControlBridge.planeFleet,
+              savedReader     = FleetControlBridge.admittedBindingReader;
+        const registry = {
+            getDefinition(seatId) {
+                if (throwOnRegistry) throw new Error('registry unavailable');
+                if (seatId === 'seat-local-only') return {};
+                return seatId === 'seat-a' ? {bindingIncarnation: currentIncarnation} : null;
+            },
+            readPublicationPendingState: () => ({state: 'available', pendingRemovals: [], transitions: []}),
+            operatesSeat               : principal => ({operates: principal === owner})
+        };
+
+        try {
+            FleetControlBridge.planeFleet = null;
+            wireAdmittedBindingReader({
+                bridge : FleetControlBridge,
+                target : FIXTURE_TARGET,
+                journal: {listEntries: () => []},
+                registry,
+                async readSnapshot() {
+                    if (mutateDuringRead) {
+                        currentIncarnation = 'inc-a-replaced';
+                    }
+                    return {state: 'available', snapshot};
+                }
+            });
+
+            // AC-1: own-plane {seatId} resolves local incarnation + wired target and omits knownFamilies when not requested
+            const detail = await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-a'}, {ownerPrincipal: owner});
+            expect(detail).toMatchObject({
+                seatId           : 'seat-a',
+                incarnation      : 'inc-a-1',
+                target           : FIXTURE_TARGET,
+                state            : 'unconfirmed-seat',
+                canConfirm       : true,
+                classification   : {state: 'classified', family: 'gpt', origin: 'founding'},
+                activeDeclaration: null
+            });
+            expect(Object.hasOwn(detail, 'knownFamilies')).toBe(false);
+
+            // AC-1: own-plane {seatId, includeKnownFamilies: true} includes exact knownFamilies for operating principal only
+            const withChooser = await FleetControlBridge.fleetSeatFamilyDetail(
+                {seatId: 'seat-a', includeKnownFamilies: true},
+                {ownerPrincipal: owner}
+            );
+            expect(withChooser).toMatchObject({
+                seatId          : 'seat-a',
+                incarnation     : 'inc-a-1',
+                target          : FIXTURE_TARGET,
+                canConfirm      : true,
+                knownFamilies   : ['gpt'],
+                knownFamilyCount: 1
+            });
+
+            const nonOperator = await FleetControlBridge.fleetSeatFamilyDetail(
+                {seatId: 'seat-a', includeKnownFamilies: true},
+                {ownerPrincipal: 'owner:other:9999'}
+            );
+            expect(nonOperator.canConfirm).toBe(false);
+            expect(Object.hasOwn(nonOperator, 'knownFamilies')).toBe(false);
+
+            // AC-1: mid-read incarnation change fences own-plane reads as selection-changed
+            mutateDuringRead = true;
+            const raced = await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-a'}, {ownerPrincipal: owner});
+            expect(raced).toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
+            mutateDuringRead   = false;
+            currentIncarnation = 'inc-a-1';
+
+            // AC-2: canonical relay queries retain exact-key, target-mismatch, and selection-changed checks
+            const canonical = await FleetControlBridge.fleetSeatFamilyDetail(
+                {seatId: 'seat-a', incarnation: 'inc-a-1', target: FIXTURE_TARGET},
+                {ownerPrincipal: owner}
+            );
+            expect(canonical).toMatchObject({seatId: 'seat-a', incarnation: 'inc-a-1', state: 'unconfirmed-seat', canConfirm: true});
+
+            expect(await FleetControlBridge.fleetSeatFamilyDetail(
+                {seatId: 'seat-a', incarnation: 'inc-a-1', target: {planeId: 'other-plane', dataRoot: '/other'}},
+                {ownerPrincipal: owner}
+            )).toMatchObject({state: 'unavailable', code: 'target-mismatch', canConfirm: false});
+
+            expect(await FleetControlBridge.fleetSeatFamilyDetail(
+                {seatId: 'seat-a', incarnation: 'inc-stale', target: FIXTURE_TARGET},
+                {ownerPrincipal: owner}
+            )).toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
+
+            // AC-3: malformed queries fail closed with invalid-family-detail-query
+            const customProto = Object.assign(Object.create({inherited: true}), {seatId: 'seat-a'});
+            for (const bad of [
+                null,
+                [],
+                {seatId: ' bad '},
+                {seatId: 'seat-a', extra: true},
+                {seatId: 'seat-a', includeKnownFamilies: false},
+                {seatId: 'seat-a', incarnation: 'inc-a-1'},
+                {seatId: 'seat-a', target: FIXTURE_TARGET},
+                customProto
+            ]) {
+                expect(await FleetControlBridge.fleetSeatFamilyDetail(bad, {ownerPrincipal: owner}))
+                    .toMatchObject({state: 'unavailable', code: 'invalid-family-detail-query', canConfirm: false});
+            }
+
+            // AC-3: absent local registry seat fails closed with local-binding-unproved; local-only seat stays binding-not-admitted
+            expect(await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-missing'}, {ownerPrincipal: owner}))
+                .toMatchObject({seatId: 'seat-missing', incarnation: null, target: FIXTURE_TARGET, state: 'unavailable', code: 'local-binding-unproved', canConfirm: false});
+            expect(await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-local-only'}, {ownerPrincipal: owner}))
+                .toMatchObject({seatId: 'seat-local-only', target: FIXTURE_TARGET, state: 'unavailable', code: 'binding-not-admitted', canConfirm: false});
+
+            // Registry errors stay bounded (never throw)
+            throwOnRegistry = true;
+            expect(await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-a'}, {ownerPrincipal: owner}))
+                .toMatchObject({seatId: 'seat-a', target: FIXTURE_TARGET, state: 'unavailable', code: 'family-detail-unavailable', canConfirm: false});
+        } finally {
+            FleetControlBridge.planeFleet            = savedPlaneFleet;
+            FleetControlBridge.admittedBindingReader = savedReader;
+        }
     });
 
     test('reports pending retirement, pending replacement/rekey, pending bind, and unavailable MC/journal states without upgrading retired incarnations', async () => {

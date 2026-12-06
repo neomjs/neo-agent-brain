@@ -66,10 +66,19 @@ const isNonNegInt = value => Number.isSafeInteger(value) && value >= 0 && !Objec
 /** @summary Maximum exact family labels returned to the Detail chooser in one observation. */
 export const FAMILY_VOCABULARY_LIMIT = 128;
 
+/** @summary Validates a closed cockpit seatId-only Detail query and optional vocabulary opt-in. */
+export function parseSeatFamilyDetailHostQuery(params) {
+    const includeKnownFamilies = isPlainObject(params) && Object.hasOwn(params, 'includeKnownFamilies');
+    const keys                 = includeKnownFamilies ? ['seatId', 'includeKnownFamilies'] : ['seatId'];
+    if (!hasExactKeys(params, keys) || (includeKnownFamilies && params.includeKnownFamilies !== true) ||
+        !isIdentityPublicationIdentifier(params.seatId)) return null;
+    return {seatId: params.seatId, ...(includeKnownFamilies ? {includeKnownFamilies: true} : {})};
+}
+
 /** @summary Validates an exact seat observation, an optional plane target and vocabulary opt-in. */
 export function parseSeatFamilyDetailQuery(params) {
     const includeKnownFamilies = isPlainObject(params) && Object.hasOwn(params, 'includeKnownFamilies');
-    const keys = includeKnownFamilies ? ['seatId', 'incarnation', 'target', 'includeKnownFamilies'] : ['seatId', 'incarnation', 'target'];
+    const keys                 = includeKnownFamilies ? ['seatId', 'incarnation', 'target', 'includeKnownFamilies'] : ['seatId', 'incarnation', 'target'];
     if (!hasExactKeys(params, keys) || (includeKnownFamilies && params.includeKnownFamilies !== true) ||
         !isIdentityPublicationIdentifier(params.seatId) || !isIdentityPublicationIdentifier(params.incarnation)) return null;
     const target = params.target === null ? null : normalizeExpectedPlaneTarget(params.target);
@@ -82,7 +91,7 @@ export function parseSeatFamilyDetailQuery(params) {
 export function seatFamilyDetailUnavailable({seatId = null, incarnation = null, target = null, code, state = 'unavailable'}) {
     return freeze({
         seatId, incarnation, target, state, code, selection: null, classification: null,
-        affectedSeats: seatId ? [{seatId, family: null}] : [], affectedSeatCount: seatId ? 1 : 0,
+        affectedSeats    : seatId ? [{seatId, family: null}] : [], affectedSeatCount: seatId ? 1 : 0,
         activeDeclaration: null, declarationHistory: [], declarationCount: 0,
         correctionHistory: [], correctionCount: 0, canConfirm: false
     });
@@ -94,8 +103,8 @@ const detailFact = row => isIdentityPublicationIdentifier(row.admissionId) &&
 
 /** @summary Validates the bounded report against the host-controlled request and exact wire shape. */
 export function validateSeatFamilyDetail(value, query) {
-    const fallback = () => seatFamilyDetailUnavailable({...query, code: 'invalid-family-detail-result'});
-    const keys = Object.keys(seatFamilyDetailUnavailable({code: null}));
+    const fallback      = () => seatFamilyDetailUnavailable({...query, code: 'invalid-family-detail-result'});
+    const keys          = Object.keys(seatFamilyDetailUnavailable({code: null}));
     const hasVocabulary = isPlainObject(value) && Object.hasOwn(value, 'knownFamilies');
     if (hasVocabulary) keys.push('knownFamilies', 'knownFamilyCount');
     if (!hasExactKeys(value, keys) || value.seatId !== query.seatId || value.incarnation !== query.incarnation) return fallback();
@@ -112,13 +121,13 @@ export function validateSeatFamilyDetail(value, query) {
             ? seatFamilyDetailUnavailable({...query, target, code, state}) : fallback();
     }
 
-    const amendment = row => hasExactKeys(row, ['admissionId', 'revision', 'family', 'model']) && detailFact(row) && isNonNegInt(row.revision);
+    const amendment   = row => hasExactKeys(row, ['admissionId', 'revision', 'family', 'model']) && detailFact(row) && isNonNegInt(row.revision);
     const declaration = row => hasExactKeys(row, ['admissionId', 'since', 'family', 'model', 'canCorrect', 'correction']) &&
         detailFact(row) && isNonNegInt(row.since) && typeof row.canCorrect === 'boolean' &&
         (row.correction === null || amendment(row.correction));
     const list = (rows, max, total, valid) => Array.isArray(rows) && rows.length <= max &&
         isNonNegInt(total) && rows.length === Math.min(total, max) && rows.every(valid);
-    const nullableFamily = family => family === null || isIdentityPublicationFamily(family);
+    const nullableFamily  = family => family === null || isIdentityPublicationFamily(family);
     const needsVocabulary = query.includeKnownFamilies === true && canConfirm === true;
     if (hasVocabulary !== needsVocabulary || (hasVocabulary &&
         (!list(value.knownFamilies, FAMILY_VOCABULARY_LIMIT, value.knownFamilyCount, isIdentityPublicationFamily) ||

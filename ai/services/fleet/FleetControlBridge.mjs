@@ -31,12 +31,12 @@ import {
     createPublishSwitchStore
 } from './publishExecutor.mjs';
 import {
-    admittedBindingRefusalReason, parseSeatFamilyDetailQuery, seatFamilyDetailUnavailable, unwiredAdmittedBindingResponse
+    admittedBindingRefusalReason, parseSeatFamilyDetailHostQuery, parseSeatFamilyDetailQuery,
+    seatFamilyDetailUnavailable, unwiredAdmittedBindingResponse
 } from './familyAdmittedBindingContract.mjs';
-import {isIdentityPublicationIdentifier} from '../shared/identityPublicationOperation.mjs';
-import {parseManagedRemovalRequest}     from './familyLifecycleIntent.mjs';
+import {parseManagedRemovalRequest}                           from './familyLifecycleIntent.mjs';
 import {relayManualFamilyAct, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
-import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
+import {FLEET_COCKPIT_SOURCES}                                from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -2423,21 +2423,21 @@ class FleetControlBridge extends Base {
             return this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
                 seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
         }
-        if (!params || !Object.hasOwn(params, 'seatId') || !isIdentityPublicationIdentifier(params.seatId) ||
-            Object.keys(params).some(key => key !== 'seatId' && (key !== 'includeKnownFamilies' || params[key] !== true))) {
+        const hostQuery = parseSeatFamilyDetailHostQuery(params);
+        if (!hostQuery) {
             return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
         }
 
-        const {seatId, includeKnownFamilies} = params;
-        const registry = this.getRegistry(), lifecycle = this.getManager().getLifecycleService();
-        const readQuery = () => parseSeatFamilyDetailQuery({
+        const {seatId, includeKnownFamilies} = hostQuery;
+        const registry                       = this.getRegistry(), lifecycle = this.getManager().getLifecycleService();
+        const readQuery                      = () => parseSeatFamilyDetailQuery({
             seatId, ...(includeKnownFamilies ? {includeKnownFamilies} : {}),
             incarnation: registry.getDefinition(seatId)?.planeBindingIncarnation,
             target     : lifecycle.readStartBindingTarget?.(seatId) ?? null
         });
         const query = readQuery();
         if (!query) return seatFamilyDetailUnavailable({seatId, code: 'local-binding-unproved'});
-        const result = await client.readSeatFamilyDetail(query);
+        const result  = await client.readSeatFamilyDetail(query);
         const current = readQuery();
         if (client !== this.planeFleet || current?.incarnation !== query.incarnation ||
             current.target?.planeId !== query.target?.planeId || current.target?.dataRoot !== query.target?.dataRoot) {
@@ -2466,7 +2466,7 @@ class FleetControlBridge extends Base {
         }
 
         const {phase, removal} = parsed, {seatId, incarnation, removalId} = removal;
-        const ownerPrincipal = admission?.ownerPrincipal ?? null;
+        const ownerPrincipal   = admission?.ownerPrincipal ?? null;
         if (!ownerPrincipal) return {state: 'refused', code: 'removal-operator-refused'};
 
         let result;
