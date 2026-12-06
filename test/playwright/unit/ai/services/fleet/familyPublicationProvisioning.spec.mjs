@@ -385,6 +385,8 @@ test.describe('familyPublicationProvisioning', () => {
 
             expect(phase1Up.diskSnapshot.class9.current.reserve.outcome).toBe('dispatched');
             expect(phase1Up.parsedEnv.NEO_IDENTITY_PUBLICATION_BOOT).toBeDefined();
+            // a plane setup creates gets the empty seed with its first trust write, so a resumed run keeps it
+            expect(phase1Up.parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING).toBe(EMPTY_FOUNDING_TEXT);
             expect(phase1Up.parsedEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE).toBeUndefined();
             expect(phase1Up.parsedEnv.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE).toBeUndefined();
             expect(JSON.parse(phase1Up.bootText)).toEqual({issuer: DEFAULT_PUBLICATION_ISSUER, reservation: {attemptId: 'attempt-fresh-1', kid: 'gen-fresh-1', originRunId: RUN_A}, target: mcTarget, trust: null, version: 1});
@@ -405,6 +407,8 @@ test.describe('familyPublicationProvisioning', () => {
             expect(derived).not.toBeNull();
 
             expectBoundEnv(phase2Up.parsedEnv, phase2Up.parsedEnv.NEO_IDENTITY_PUBLICATION_BOOT, fixture.custodyPath);
+            expect(phase2Up.parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING).toBe(EMPTY_FOUNDING_TEXT);
+            expect((await fixture.readSnapshot()).publicationObservation.founding.digest).toBe(JSON.parse(EMPTY_FOUNDING_TEXT).seed.digest);
             expect(JSON.parse(phase2Up.bootText)).toEqual({issuer: DEFAULT_PUBLICATION_ISSUER, reservation: {attemptId: 'attempt-fresh-1', kid: 'gen-fresh-1', originRunId: RUN_A}, target: mcTarget, trust: [{kid: 'gen-fresh-1', publicKey: derived.publicKey}], version: 1});
             expect(phase2Up.mcWitness).toMatchObject({
                 state: 'bound', fingerprint: derived.fingerprint,
