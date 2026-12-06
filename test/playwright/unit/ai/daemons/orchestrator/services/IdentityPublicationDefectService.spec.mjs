@@ -4,12 +4,14 @@ import os             from 'node:os';
 import path           from 'node:path';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
+import AiConfig       from '../../../../../../../ai/config.mjs';
 import IdentityPublicationDefectService, {
     IDENTITY_PUBLICATION_DEFECT_TAGGED_CONCEPTS,
     IDENTITY_PUBLICATION_DEPENDENCY_NAME,
     IDENTITY_PUBLICATION_EPISODE_STATE_FILE,
     IDENTITY_PUBLICATION_RECOVERY_TAGGED_CONCEPTS,
-    reconcileSnapshotDefects
+    reconcileSnapshotDefects,
+    UNOBSERVED_PLANE_ID
 } from '../../../../../../../ai/daemons/orchestrator/services/IdentityPublicationDefectService.mjs';
 import {projectIdentityPublicationObservation} from '../../../../../../../ai/daemons/orchestrator/services/deploymentDirectProbe.mjs';
 import {
@@ -256,6 +258,66 @@ test.describe('Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectSer
             expect((await service.reconcile({observation: nonReady, graceWindowMs: GRACE_MS, now: laterStart})).action).toBe('pending');
             expect((await service.reconcile({observation: nonReady, graceWindowMs: GRACE_MS, now: laterStart + GRACE_MS - 1})).action).toBe('pending');
             expect(publishedNotes).toEqual([]);
+        } finally {
+            service.destroy();
+            fs.rmSync(stateDir, {recursive: true, force: true});
+        }
+    });
+
+    test('observation without planeId reports unobserved rather than host AiConfig.plane.id, and recovery matches it (#2147)', async () => {
+        const stateDir       = fs.mkdtempSync(path.join(os.tmpdir(), 'idpub-defect-unobserved-')),
+              publishedNotes = [],
+              service        = createService({
+                  stateDir,
+                  publishDefectNote: async note => {
+                      publishedNotes.push(note);
+                      return {messageId: `MESSAGE:unobserved-${publishedNotes.length}`};
+                  }
+              });
+
+        try {
+            const hostPlaneId = AiConfig.plane.id;
+            expect(hostPlaneId).toBeTruthy();
+            expect(hostPlaneId).not.toBe(UNOBSERVED_PLANE_ID);
+
+            const nonReadyNoPlane = {ready: false, state: 'unavailable', code: 'publication-not-provisioned'},
+                  readyNoPlane    = {ready: true,  state: 'available',   code: null};
+
+            expect((await service.reconcile({observation: nonReadyNoPlane, graceWindowMs: GRACE_MS, now: BASE_TIME})).action).toBe('pending');
+            const opened = await service.reconcile({observation: nonReadyNoPlane, graceWindowMs: GRACE_MS, now: BASE_TIME + GRACE_MS});
+
+            expect(opened).toMatchObject({action: 'opened', planeId: UNOBSERVED_PLANE_ID});
+            expect(publishedNotes).toHaveLength(1);
+            expect(publishedNotes[0].subject).toBe(`defect-note: ${IDENTITY_PUBLICATION_DEPENDENCY_NAME} broke non-ready on plane ${UNOBSERVED_PLANE_ID} (publication-not-provisioned)`);
+            expect(publishedNotes[0].body).toContain(`- planeId: ${UNOBSERVED_PLANE_ID}`);
+            expect(publishedNotes[0].body).not.toContain(hostPlaneId);
+
+            const recovered = await service.reconcile({observation: readyNoPlane, graceWindowMs: GRACE_MS, now: BASE_TIME + GRACE_MS + 60_000});
+            expect(recovered.action).toBe('recovered');
+            expect(publishedNotes).toHaveLength(2);
+            expect(publishedNotes[1].subject).toBe(`defect-note: [recovered] ${IDENTITY_PUBLICATION_DEPENDENCY_NAME} broke non-ready on plane ${UNOBSERVED_PLANE_ID} (publication-not-provisioned)`);
+            expect(publishedNotes[1].body).toContain(`- planeId: ${UNOBSERVED_PLANE_ID}`);
+            expect(publishedNotes[1].body).not.toContain(hostPlaneId);
+            expect(defectNoteFingerprint(publishedNotes[0].subject)).toBe(defectNoteFingerprint(publishedNotes[1].subject));
+
+            // When an earlier observation in the episode carried a planeId, later plane-less ticks preserve it.
+            const t2 = BASE_TIME + 2 * GRACE_MS;
+            await service.reconcile({
+                observation  : {ready: false, state: 'unavailable', code: 'membership-unknown', planeId: 'observed-plane-b'},
+                graceWindowMs: GRACE_MS,
+                now          : t2
+            });
+            const openedFromEpisode = await service.reconcile({
+                observation  : {ready: false, state: 'unavailable', code: 'membership-unknown'},
+                graceWindowMs: GRACE_MS,
+                now          : t2 + GRACE_MS
+            });
+            expect(openedFromEpisode).toMatchObject({action: 'opened', planeId: 'observed-plane-b'});
+            expect(publishedNotes[2].body).toContain('- planeId: observed-plane-b');
+
+            await service.reconcile({observation: readyNoPlane, graceWindowMs: GRACE_MS, now: t2 + GRACE_MS + 30_000});
+            expect(publishedNotes[3].subject).toBe(`defect-note: [recovered] ${IDENTITY_PUBLICATION_DEPENDENCY_NAME} broke non-ready on plane observed-plane-b (membership-unknown)`);
+            expect(publishedNotes[3].body).toContain('- planeId: observed-plane-b');
         } finally {
             service.destroy();
             fs.rmSync(stateDir, {recursive: true, force: true});

@@ -31,6 +31,30 @@ export const IDENTITY_PUBLICATION_DEPENDENCY_NAME = 'identity-publication';
 export const IDENTITY_PUBLICATION_EPISODE_STATE_FILE = 'identity-publication-defect-episode.json';
 
 /**
+ * @summary Fallback plane label when the probe observation carries no observed `planeId` (never host config).
+ * @type {String}
+ */
+export const UNOBSERVED_PLANE_ID = 'unobserved';
+
+/**
+ * @summary Resolves the observed plane identifier from the current probe or persisted episode, never host config.
+ * @param {Object|null} observation Current `mc-server` probe observation.
+ * @param {Object|null} episode Persisted episode state.
+ * @returns {String}
+ */
+function resolveObservedPlaneId(observation, episode) {
+    if (typeof observation?.planeId === 'string' && observation.planeId.trim()) {
+        return observation.planeId.trim();
+    }
+
+    if (typeof episode?.planeId === 'string' && episode.planeId.trim()) {
+        return episode.planeId.trim();
+    }
+
+    return UNOBSERVED_PLANE_ID;
+}
+
+/**
  * @summary Canonical concept tags attached to P0 identity-publication outage alarms.
  * @type {ReadonlyArray<String>}
  */
@@ -274,9 +298,7 @@ export class IdentityPublicationDefectService extends Base {
 
         if (observation.ready === true) {
             if (episode.active === true) {
-                const planeId = typeof observation.planeId === 'string' && observation.planeId.trim()
-                          ? observation.planeId.trim()
-                          : (episode.planeId || AiConfig.plane.id),
+                const planeId      = resolveObservedPlaneId(observation, episode),
                       recoveryNote = this.composeRecoveryNote({
                           noteCore         : episode.noteCore,
                           planeId,
@@ -316,10 +338,8 @@ export class IdentityPublicationDefectService extends Base {
             return {action: 'noop'};
         }
 
-        const planeId = typeof observation.planeId === 'string' && observation.planeId.trim()
-                  ? observation.planeId.trim()
-                  : AiConfig.plane.id,
-              stateCode    = typeof observation.code === 'string' && observation.code.trim()
+        const planeId   = resolveObservedPlaneId(observation, episode),
+              stateCode = typeof observation.code === 'string' && observation.code.trim()
                   ? observation.code.trim()
                   : 'publication-unavailable',
               pendingSince = Number.isFinite(episode.pendingSince) && episode.pendingSince <= now
