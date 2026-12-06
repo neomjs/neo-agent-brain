@@ -347,7 +347,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                   eventFanout                          : {publishTopic() {}, dispose() {}},
                   bridgeDispatch                       : async () => ({}),
                   recordOpenWorkPulse                  : () => {},
-                  emitFleetTopic                       : () => {},
+                  emitFleetTopic                       : topic => topics.push(topic),
                   formatFleetBootPhaseLine,
                   process                              : {on() {}},
                   console                              : {log: line => logs.push(line), warn() {}, error() {}},
@@ -358,7 +358,9 @@ test.describe('Fleet open-work boot custody (#761)', () => {
               },
               run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, nativeWakePump; ${source.slice(preBegin, preEnd)}\n${source.slice(postBegin, postEnd)} })()`);
 
-        const running = run(...Object.values(seams));
+        const
+            topics  = [],
+            running = run(...Object.values(seams));
         await Promise.resolve();
         await Promise.resolve();
 
@@ -367,6 +369,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             ['listen', false, 'pending-recovery'],
             ['verify-start', 'pending-recovery']
         ]);
+        expect(topics).toEqual([]);
         expect(logs.some(line => line.includes('[fleet] boot phase transport:'))).toBe(true);
         expect(logs.some(line => line.includes('[fleet] boot phase runtime verify:'))).toBe(false);
         expect(logs.some(line => line.includes('[fleet] boot phase recovery:'))).toBe(false);
@@ -382,6 +385,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             'verify-done',
             ['recover-start', true, 'pending-recovery']
         ]);
+        expect(topics).toEqual([]);
         expect(logs.some(line => line.includes('[fleet] boot phase runtime verify:'))).toBe(true);
         expect(logs.some(line => line.includes('[fleet] boot phase recovery:'))).toBe(false);
 
@@ -389,10 +393,12 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         await running;
 
         expect(admission.continuityPhase).toBe('ready');
+        expect(topics).toEqual(['roster']);
         expect(logs.some(line => line.includes('[fleet] boot phase recovery:'))).toBe(true);
 
         events.length = 0;
         logs.length   = 0;
+        topics.length = 0;
         runtime.verified = null;
         runtime.verify   = async () => {
             throw Object.assign(new Error('digest mismatch'), {code: 'runtime-integrity-failed'});
@@ -400,8 +406,10 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         await run(...Object.values(seams));
         expect(admission.continuityPhase).toBe('unavailable');
         expect(events).toContain('fail-runtime-verify');
+        expect(topics).toEqual(['roster']);
         expect(logs.some(line => line.includes('[fleet] boot phase runtime verify:') && line.includes('failed: runtime-integrity-failed'))).toBe(true);
         expect(logs.some(line => line.includes('[fleet] boot phase recovery: 0 ms (skipped: runtime verification failed)'))).toBe(true);
+        expect(source).toContain('wakeRoutes.readRotationRoutes');
     });
 
     test('devFleetServer push emitters classify pulse transitions, mutating bridge verbs, and bridgeSupervisor changes without chattering on idle reads (#1865)', async () => {

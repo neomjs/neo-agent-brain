@@ -104,4 +104,25 @@ test.describe('fleetRotationActivityAdapter — the rotation slot of the Fleet a
         expect(readable.slot.events.map(event => event.eventId)).toEqual([`${FLEET_COCKPIT_SOURCES.rotation}:MESSAGE:r9:completed`]);
         expect(readable.composite.state).toBe('wired')
     });
+
+    test('readRotationRoutes drives the activity rotation slot through the single projection without invoking who_is_online or unrelated axes (#2120)', async () => {
+        const
+            record               = {state: 'completed', reason: null, receiptId: 'MESSAGE:r22', decidedAt: '2026-11-14T00:45:00.000Z', oldSessionId: 's-old', newSessionId: 's-new'},
+            failUnused           = name => () => { throw new Error(`${name} must not run for activity rotation`) },
+            {readRotationRoutes} = createFleetWakeRoutesSource({
+                listAgents                        : () => [{id: 'clio', githubUsername: 'neo-fable-clio'}],
+                resolveViewerIdentity             : () => '@e2e-operator',
+                listActiveSubscriptionObservations: () => [{identity: '@neo-fable-clio', lastPollAt: null, rotation: record}],
+                resolveDeliveryLiveness           : failUnused('resolveDeliveryLiveness'),
+                resolveTerminalDeliveryFailures   : failUnused('resolveTerminalDeliveryFailures'),
+                resolveSeatArming                 : failUnused('resolveSeatArming'),
+                readPresence                      : failUnused('readPresence'),
+                now                               : () => new Date(NOW())
+            });
+
+        const slot = await readFleetRotationActivitySnapshot({readWakeRoutes: readRotationRoutes, now: NOW});
+
+        expect(slot.capability).toMatchObject({state: 'wired', confidence: 'observed', reason: null});
+        expect(slot.events.map(event => event.eventId)).toEqual([`${FLEET_COCKPIT_SOURCES.rotation}:MESSAGE:r22:completed`])
+    })
 });

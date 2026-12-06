@@ -655,8 +655,9 @@ async function boot() {
     // saved for the mailbox it was read from, so a restart against another plane never shows this one's.
     const laneClaimStore  = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
           laneClaimSource = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
-          // the rotation slot reads the wake-routes rows, so the record has one projection
-          readWakeRoutes  = wakeRoutes ? () => wakeRoutes.readWakeRoutes() : null;
+          // the rotation slot reads only the subscription-backed rotation rows from wake-routes,
+          // keeping one projection without pulling `who_is_online` into every `fleetActivity` read
+          readWakeRoutes  = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null;
 
     if (planeClient) {
         // Plane mode: every seam rides the verified client — no in-process memory-core spin-up at
@@ -1067,9 +1068,11 @@ async function boot() {
                     (record?.origin ? ` at ${record.origin}` : '') + `; ${dispositions.length} retained generation(s)` +
                     (dispositions.length ? ': ' + dispositions.map(row => `${row.agentId} ${row.state}${row.detail ? ` (${row.detail})` : ''}`).join(', ') : ''));
                 console.log(formatFleetBootPhaseLine('recovery', recoveryMs, `${dispositions.length} retained generation(s)`));
+                emitFleetTopic('roster')
             } catch (error) {
                 if (!runtimeVerified) {
                     lifecycle.getLaunchAdmission().failRuntimeVerification();
+                    emitFleetTopic('roster');
                     console.error(`[fleet] runtime verification failed; Starts remain refused: ${error?.message ?? error}`);
                     console.log(formatFleetBootPhaseLine('runtime verify', Date.now() - runtimeVerifyStartedAt,
                         `failed: ${error?.code || 'runtime-integrity-failed'}`));
