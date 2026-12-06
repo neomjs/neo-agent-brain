@@ -35,18 +35,18 @@ import {compileFoundingFamilySeed}                                              
 import {target as mcTarget}                                                                                     from './fixtures/familyPublicationFixture.mjs';
 
 const
-    brainRoot        = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
-    configSourcePath = path.join(brainRoot, 'ai/configBase.mjs'),
-    composeOverlay   = path.join(brainRoot, 'deploy/cloud/docker-compose.local-agent-os.yml'),
-    RUN_A            = '0f1e2d3c-4b5a-4968-8777-6655443322aa',
-    RUN_B            = '1a2b3c4d-5e6f-4789-9abc-def012345678',
-    RUN_C            = '2b3c4d5e-6f7a-4890-abcd-ef0123456789',
-    NOW              = Date.UTC(2026, 11, 4, 6, 0, 0),
+    brainRoot               = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
+    configSourcePath        = path.join(brainRoot, 'ai/configBase.mjs'),
+    composeOverlay          = path.join(brainRoot, 'deploy/cloud/docker-compose.local-agent-os.yml'),
+    RUN_A                   = '0f1e2d3c-4b5a-4968-8777-6655443322aa',
+    RUN_B                   = '1a2b3c4d-5e6f-4789-9abc-def012345678',
+    RUN_C                   = '2b3c4d5e-6f7a-4890-abcd-ef0123456789',
+    NOW                     = Date.UTC(2026, 11, 4, 6, 0, 0),
     PAT                     = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
     FORGE_CLI               = 'ai/scripts/fleet/forgeConnections.mjs',
     PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs',
     target                  = {...mcTarget, endpoint: 'http://127.0.0.1:3102'},
-    COLD             = new Error('connect ECONNREFUSED 127.0.0.1:3102');
+    COLD                    = new Error('connect ECONNREFUSED 127.0.0.1:3102');
 
 // the operator's reviewed founding input, which a plane with history needs before class 9 binds it
 const FOUNDING = stringifyCanonicalJson({sourceRevision: 'reviewed-rev-1', seed: compileFoundingFamilySeed({
@@ -260,8 +260,8 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
                 const diskSnapshot = await fs.readFile(recordPath, 'utf8').then(JSON.parse, () => null);
                 const mcWitness    = bootText !== null ? consumeIdentityPublicationBoot(db, bootText, mcTarget) : null;
                 // Memory Core's boot order: the founding installs once lineage is bound, and a refusal keeps publication down by name
-                const founding     = parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING && parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING !== 'null' ? JSON.parse(parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING) : null;
-                const installed    = founding && mcWitness?.state === 'bound' ? installIdentityFoundingSource(db, {bootText, target: mcTarget, ...founding}) : null;
+                const founding  = parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING && parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING !== 'null' ? JSON.parse(parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING) : null;
+                const installed = founding && mcWitness?.state === 'bound' ? installIdentityFoundingSource(db, {bootText, target: mcTarget, ...founding}) : null;
                 foundingFailure    = installed && installed.state !== 'installed' && installed.state !== 'idempotent' ? installed.code ?? 'founding-source-unavailable' : null;
                 envLog.push({envText, parsedEnv, bootText});
                 composeLog.push({parsedEnv, bootText, mcWitness, diskSnapshot});
@@ -324,7 +324,7 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
     const evaluateHost = makeObservers().evaluate;
     const fixture      = {
         root, stateRoot, fleetVolumeDir, journalDir, setupRoot, recordPath, patPath, db, layout, host, record, composeLog, envLog, journalLog,
-        custodyPath: path.join(layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME), envPath: path.resolve(layout.envFile),
+        custodyPath : path.join(layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME), envPath: path.resolve(layout.envFile),
         readLineage : () => readIdentityPublicationLineage(db, bootText, mcTarget), getBootText: () => bootText, setBootText: next => { bootText = next; },
         readSnapshot: async () => foundingFailure ? {code: foundingFailure, state: 'unavailable'} : bootText === null
             ? {code: 'publication-not-provisioned', state: 'unavailable'}
@@ -1369,6 +1369,55 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
         }, {attemptId: 'attempt-lost-env', kid: 'gen-lost-env'});
     });
 
+    test('a stopped plane after lost .env and custody writes nothing on an implied seed unless its primary store is measured absent; a reviewed founding still may write', async () => {
+        await withBoundFixture(async ({fixture, custodyPath, envPath}) => {
+            await fs.rm(envPath);
+            await fs.rm(custodyPath);
+            const
+                composeLen0  = fixture.composeLog.length,
+                labels       = JSON.stringify({'com.docker.compose.project': fixture.layout.composeProject, 'com.docker.compose.volume': 'shared-sqlite-data'}),
+                stored       = args => ({stdout: args[1] === 'ls' ? `${fixture.layout.composeProject}_shared-sqlite-data\n` : labels, stderr: ''}),
+                daemonDown   = () => { throw Object.assign(new Error('Cannot connect to the Docker daemon'), {code: 'ECONNREFUSED'}); },
+                unavailable  = async () => ({state: 'unavailable', target: mcTarget, code: 'plane-lineage-unavailable'}),
+                stoppedPlane = volume => {
+                    // nothing runs: no container, no placement-probe plane, no healthcheck answer; only the volume answers
+                    const host = createHost({
+                        fsModule: fixture.host.fsModule, platform: fixture.host.platform, uid: fixture.host.uid, now: fixture.host.now,
+                        run     : async (command, args, options) => command === 'docker' && args[0] === 'ps' ? {stdout: '', stderr: ''}
+                            : command === 'docker' && args[0] === 'volume' ? volume(args) : fixture.host.run(command, args, options)
+                    });
+                    const {evaluate} = fixture.makeObservers({
+                        host,
+                        probe      : async () => ({host: {complete: true, availableBytes: 64 * 1024 ** 3, pressure: 'ok'}, guest: null, observed: {}, runningPlane: null}),
+                        healthcheck: async () => { throw COLD; }
+                    });
+                    return {host, evaluate};
+                };
+
+            const {record: recordB, recordPath: runBPath} = await fixture.createRun(RUN_B);
+
+            for (const volume of [stored, daemonDown]) {
+                const {host, evaluate} = stoppedPlane(volume), evaluation = await evaluate(recordB);
+                expect(evaluation.steps.find(s => s.id === EFFECT_IDS.composeUp)?.status).not.toBe(STEP_STATUSES.ok);
+                expect(evaluation.steps.find(s => s.id === 'served-plane')?.status).not.toBe(STEP_STATUSES.ok);
+                const res = await expectBlockedEffects(fixture, {
+                    record     : recordB, recordPath: runBPath, host, evaluation, evaluate,
+                    readLineage: unavailable, expectedToken: 'founding-input-required', expectedComposeLen: composeLen0, expectedReads: 1, expectEnvAbsent: true
+                });
+                expect(findReceipt(res, EFFECT_IDS.writeEnv)).toBeNull();
+                expect(findReceipt(res, EFFECT_IDS.composeUp)).toBeNull();
+            }
+
+            // the operator's reviewed input passes the gate; the installed founding still guards what it may install
+            const {record: recordC, recordPath: runCPath} = await fixture.createRun(RUN_C), {host, evaluate} = stoppedPlane(stored);
+            const reports                                 = [], envLen0 = fixture.envLog.length, {publication} = makeCountedPublication(fixture, {readLineage: unavailable, founding: FOUNDING});
+            const res                                     = await fixture.runEffects({record: recordC, recordPath: runCPath, host, evaluation: await evaluate(recordC), evaluate, report: msg => reports.push(msg), publication});
+            expect(reports.join('\n')).not.toContain('founding-input-required');
+            expect(findReceipt(res, EFFECT_IDS.writeEnv)?.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+            expect(fixture.envLog.slice(envLen0).map(entry => entry.parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING)).not.toContain(EMPTY_FOUNDING_TEXT);
+        }, {attemptId: 'attempt-stopped', kid: 'gen-stopped'});
+    });
+
     test('real two-OS-process concurrent recovery over a pre-seeded stale dead-PID fileLease and shared reservation converges once', async () => {
         await withTempDir('two-proc-', async procRoot => {
             const
@@ -1508,16 +1557,16 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
     test('provisionPublicationInSetup initializes Fleet publication journal inside fleet-server volume before phase-2 bind, preserves existing Fleet data, verifies read-only on already-bound reruns, and refuses missing/corrupt/foreign custody without recreating files', async () => {
         await withFixture(async fixture => {
             const
-                cliLayout      = hostLayout({homeDir: fixture.layout.homeDir, stateRoot: fixture.stateRoot}),
-                sentinelPath   = path.join(fixture.fleetVolumeDir, 'existing-fleet-sentinel.json'),
-                sentinelBytes  = '{"existing":"preserved"}\n',
-                journalDir     = fixture.journalDir,
-                journalPath    = path.join(journalDir, 'publication-intents.json');
+                cliLayout     = hostLayout({homeDir: fixture.layout.homeDir, stateRoot: fixture.stateRoot}),
+                sentinelPath  = path.join(fixture.fleetVolumeDir, 'existing-fleet-sentinel.json'),
+                sentinelBytes = '{"existing":"preserved"}\n',
+                journalDir    = fixture.journalDir,
+                journalPath   = path.join(journalDir, 'publication-intents.json');
 
             await fs.writeFile(sentinelPath, sentinelBytes, {mode: 0o600});
 
-            let journalPresentAtBind = false;
-            const observingHost = createHost({
+            let   journalPresentAtBind = false;
+            const observingHost        = createHost({
                 fsModule: fixture.host.fsModule,
                 now     : fixture.host.now,
                 platform: fixture.host.platform,
@@ -1569,13 +1618,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
 
             // Idempotent re-run on already-bound plane verifies existing journal read-only inside fleet-server
             const rerun = await provisionPublicationInSetup({
-                host       : fixture.host,
-                layout     : cliLayout,
+                host        : fixture.host,
+                layout      : cliLayout,
                 readLineage : fixture.readLineage,
                 readSnapshot: fixture.readSnapshot,
                 record      : bound.record,
-                recordPath : fixture.recordPath,
-                setupRoot  : fixture.setupRoot,
+                recordPath  : fixture.recordPath,
+                setupRoot   : fixture.setupRoot,
                 target
             });
             expect(rerun.state).toBe('bound');
@@ -1586,13 +1635,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const savedBytes = await fs.readFile(journalPath, 'utf8');
             await fs.unlink(journalPath);
             const missingFileRefused = await provisionPublicationInSetup({
-                host       : fixture.host,
-                layout     : cliLayout,
+                host        : fixture.host,
+                layout      : cliLayout,
                 readLineage : fixture.readLineage,
                 readSnapshot: fixture.readSnapshot,
                 record      : bound.record,
-                recordPath : fixture.recordPath,
-                setupRoot  : fixture.setupRoot,
+                recordPath  : fixture.recordPath,
+                setupRoot   : fixture.setupRoot,
                 target
             });
             expect(missingFileRefused.state).toBe('refused');
@@ -1602,13 +1651,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             // Missing journal directory on an already-bound plane MUST refuse journal-missing without recreating directory or file
             await fs.rm(journalDir, {force: true, recursive: true});
             const missingDirRefused = await provisionPublicationInSetup({
-                host       : fixture.host,
-                layout     : cliLayout,
+                host        : fixture.host,
+                layout      : cliLayout,
                 readLineage : fixture.readLineage,
                 readSnapshot: fixture.readSnapshot,
                 record      : bound.record,
-                recordPath : fixture.recordPath,
-                setupRoot  : fixture.setupRoot,
+                recordPath  : fixture.recordPath,
+                setupRoot   : fixture.setupRoot,
                 target
             });
             expect(missingDirRefused.state).toBe('refused');
@@ -1622,13 +1671,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const corruptBytes = '{corrupt-journal\n';
             await fs.writeFile(journalPath, corruptBytes, {mode: 0o600});
             const refused = await provisionPublicationInSetup({
-                host       : fixture.host,
-                layout     : cliLayout,
+                host        : fixture.host,
+                layout      : cliLayout,
                 readLineage : fixture.readLineage,
                 readSnapshot: fixture.readSnapshot,
                 record      : bound.record,
-                recordPath : fixture.recordPath,
-                setupRoot  : fixture.setupRoot,
+                recordPath  : fixture.recordPath,
+                setupRoot   : fixture.setupRoot,
                 target
             });
             expect(refused.state).toBe('refused');
@@ -1644,13 +1693,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             }) + '\n';
             await fs.writeFile(journalPath, foreignBytes, {mode: 0o600});
             const foreignRefused = await provisionPublicationInSetup({
-                host       : fixture.host,
-                layout     : cliLayout,
+                host        : fixture.host,
+                layout      : cliLayout,
                 readLineage : fixture.readLineage,
                 readSnapshot: fixture.readSnapshot,
                 record      : bound.record,
-                recordPath : fixture.recordPath,
-                setupRoot  : fixture.setupRoot,
+                recordPath  : fixture.recordPath,
+                setupRoot   : fixture.setupRoot,
                 target
             });
             expect(foreignRefused.state).toBe('refused');
@@ -1660,13 +1709,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             // Restoring original valid journal allows already-bound rerun to verify cleanly again
             await fs.writeFile(journalPath, savedBytes, {mode: 0o600});
             const restored = await provisionPublicationInSetup({
-                host       : fixture.host,
-                layout     : cliLayout,
+                host        : fixture.host,
+                layout      : cliLayout,
                 readLineage : fixture.readLineage,
                 readSnapshot: fixture.readSnapshot,
                 record      : bound.record,
-                recordPath : fixture.recordPath,
-                setupRoot  : fixture.setupRoot,
+                recordPath  : fixture.recordPath,
+                setupRoot   : fixture.setupRoot,
                 target
             });
             expect(restored.state).toBe('bound');

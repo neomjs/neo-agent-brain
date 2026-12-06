@@ -31,10 +31,11 @@ import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                
 import {
     EFFECT_IDS, applyEffect, effectInputKey, patchEnvFile, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt, writeOwnerOnly
 } from './hostEffects.mjs';
-import {presets}                                                                                                                                 from './placementPresets.mjs';
-import {createPlaneWitnessClient}                                                                                                                from './planeWitnessClient.mjs';
-import {RECEIPT_OUTCOMES, compositionKey, contentDigest, describeBinding, findConsent, findReceipt, readSetupRecord, withClass9Failure}          from './setupRunRecord.mjs';
-import {performVerify, verifyExits}                                                                                                              from './verifyEffect.mjs';
+import {presets}                                                                                                                        from './placementPresets.mjs';
+import {createPlaneWitnessClient}                                                                                                       from './planeWitnessClient.mjs';
+import {PRIMARY_VOLUME_STATE, observePrimaryStoreVolume}                                                                                from './primaryStoreVolume.mjs';
+import {RECEIPT_OUTCOMES, compositionKey, contentDigest, describeBinding, findConsent, findReceipt, readSetupRecord, withClass9Failure} from './setupRunRecord.mjs';
+import {performVerify, verifyExits}                                                                                                     from './verifyEffect.mjs';
 import {
     resolveWakeSetupPaths,
     selectWakeRecordsStateDir
@@ -359,9 +360,13 @@ export async function performEffects({record, recordPath, host, layout, target, 
         return composeUpStep?.status === STEP_STATUSES.ok || composeUpStep?.observed?.present === true || composeUpStep?.observed?.running === true ||
             servedPlaneStep?.status === STEP_STATUSES.ok || servedPlaneStep?.observed?.present === true || servedPlaneStep?.observed?.reachable === true;
     };
-    // only a plane this setup creates may imply the empty founding seed: nothing running yet, and no carrier
-    // but the one this record wrote (a renderer may run write-env and compose-up as separate calls)
-    const freshPlane = Boolean(publication) && consented?.publicationState === 'absent' && !planeIsUp() && (writeEnvAcceptedForCurrentCarrier ||
+    // only a plane this setup creates may imply the empty founding seed: nothing running yet, no carrier but the one
+    // this record wrote (a renderer may run write-env and compose-up as separate calls), and no primary store. A stopped
+    // plane keeps its volume and answers no lineage, so only the volume's measured absence proves a first install.
+    const primaryStore = publication && consented?.publicationState === 'absent' && !planeIsUp()
+        ? await observePrimaryStoreVolume({composeProject: layout.composeProject, execFileFn: host.run})
+        : null;
+    const freshPlane = primaryStore?.state === PRIMARY_VOLUME_STATE.ABSENT && (writeEnvAcceptedForCurrentCarrier ||
         await host.fsModule.readFile(layout.envFile, 'utf8').then(() => false, error => error?.code === 'ENOENT'));
 
     const verifyAbsentCarrierBeforeWrite = async () => {
@@ -370,8 +375,8 @@ export async function performEffects({record, recordPath, host, layout, target, 
         }
         absentCarrierLineageChecked = true;
         const
-            planeAlreadyUp  = planeIsUp(),
-            expectedTarget  = target?.planeId && target?.dataRoot
+            planeAlreadyUp = planeIsUp(),
+            expectedTarget = target?.planeId && target?.dataRoot
                 ? {dataRoot: target.dataRoot, planeId: target.planeId}
                 : null;
 
@@ -404,6 +409,15 @@ export async function performEffects({record, recordPath, host, layout, target, 
                 code  : preWriteLineage?.code ?? 'plane-lineage-unavailable',
                 reason
             });
+            return false;
+        }
+
+        // when class 9 runs in this call, nothing answers for a stopped plane: without proof of a first install,
+        // only the reviewed founding may write
+        if (publicationAdmitted && !planeAlreadyUp && !freshPlane && (publication.founding ?? null) === null) {
+            const reason = `no running plane answers for its lineage and this run cannot prove a first install (primary store ${primaryStore?.state ?? 'unobserved'}: ${primaryStore?.reason ?? 'not observed'}); refusing before write-env or compose-up until the reviewed founding input is given (founding-input-required)`;
+            report(reason);
+            current = await persistClass9Failure({record: current, recordPath, host, state: 'refused', code: 'founding-input-required', reason});
             return false;
         }
 
@@ -587,13 +601,14 @@ export async function performEffects({record, recordPath, host, layout, target, 
  * @param {String} options.setupRoot Canonical host setup records directory.
  * @param {Object} options.record Current run setup record.
  * @param {String} options.recordPath Absolute path of `record`.
- * @param {Object} options.host Host effect adapter (`{fsModule, now, runCommand}`).
+ * @param {Object} options.host Host effect adapter (`{fsModule, now, run}`).
  * @param {Object} options.layout Host layout (`{envFile, secretsDir, composeDir, composeFiles, composeProject, ...}`).
  * @param {Object} options.target `{planeId, dataRoot, endpoint?}`.
  * @param {Function} options.readLineage Async observer returning live MC `get_identity_publication_lineage`.
  * @param {Function} options.readSnapshot Async observer returning live MC `get_identity_publication_snapshot`.
  * @param {Object|String|null} [options.founding=null] The operator's reviewed `{seed, sourceRevision}`.
- * @param {Boolean} [options.freshPlane=false] Whether this run found no carrier and no running plane.
+ * @param {Boolean} [options.freshPlane=false] Whether this run proved a first install: no carrier but its own, no
+ * running plane, and no primary store volume ({@link observePrimaryStoreVolume}).
  * @param {Boolean} [options.handManaged=false] The operator composes this plane by hand: only the publication
  * keys of its carrier change, and the plane recomposes through its own compose context (`layout`).
  * @param {Boolean} [options.supported=true] Whether the host supports the desktop wake receiver.
@@ -638,7 +653,7 @@ export async function provisionPublicationInSetup({
         }
     }
 
-    const context = composeContextOf(layout);
+    const context           = composeContextOf(layout);
     const runJournalCommand = async (command, {issuer: resolvedIssuer, target: resolvedTarget}) => {
         const answer = await runFleetPublicationJournal(context, [
             command,

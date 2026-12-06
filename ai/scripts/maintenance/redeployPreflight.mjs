@@ -1,7 +1,5 @@
 import fs              from 'fs-extra';
 import path            from 'path';
-import {execFile}      from 'node:child_process';
-import {promisify}     from 'node:util';
 import {fileURLToPath} from 'url';
 
 // Neo namespace bootstrap (entry-point invariant) — this is an operator-runnable driver, and the
@@ -13,6 +11,11 @@ import AiConfig        from '../../config.mjs';
 
 import {verifyLatestBackupRestorable} from './restore.mjs';
 import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
+import {
+    observePrimaryStoreVolume,
+    PRIMARY_STORE_VOLUME_NAME,
+    PRIMARY_VOLUME_STATE
+} from '../../services/fleet/primaryStoreVolume.mjs';
 
 /**
  * @module ai/scripts/maintenance/redeployPreflight
@@ -51,28 +54,9 @@ import {isEntryModule}                from '../../services/shared/isEntryModule.
  * only enumerates `backup-*` directories, so a dotfile marker can never be mistaken for a bundle.
  */
 
-const __filename    = fileURLToPath(import.meta.url),
-      execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
 
-const COMPOSE_PROJECT_LABEL = 'com.docker.compose.project';
-const COMPOSE_VOLUME_LABEL  = 'com.docker.compose.volume';
-
-/**
- * Compose volume key that carries the Memory Core primary store.
- * @type {String}
- */
-export const PRIMARY_STORE_VOLUME_NAME = 'shared-sqlite-data';
-
-/**
- * Tri-state result for the read-only Docker-plane observation. Only `ABSENT` can authorize a
- * genuine first initialization; every unmeasurable or ambiguous result stays `UNKNOWN`.
- * @type {Object}
- */
-export const PRIMARY_VOLUME_STATE = Object.freeze({
-    ABSENT : 'absent',
-    PRESENT: 'present',
-    UNKNOWN: 'unknown'
-});
+export {observePrimaryStoreVolume, PRIMARY_STORE_VOLUME_NAME, PRIMARY_VOLUME_STATE};
 
 /**
  * Marker filename. A dotfile beside the bundles: same surviving mount, invisible to bundle
@@ -224,122 +208,6 @@ export function evaluateRedeployPreconditions({
         reason     : markerPresent
             ? `This host has deployed before and has no usable pre-transition bundle (${verdictCode}). Proceeding could cross into an unrecoverable plane.`
             : `No prior deployment is recorded and no usable bundle exists (${verdictCode}). This is indistinguishable from a destroyed or relocated plane. If this is genuinely a first install, pass --initialize to say so.`
-    }
-}
-
-/**
- * @summary Observes the Compose primary-store volume using read-only Docker metadata operations.
- *
- * The lookup first narrows by BOTH canonical Compose labels, then inspects the single match and
- * verifies those labels exactly. Zero matches is a measured absence for the declared project.
- * Multiple matches, malformed labels, command failures, and missing project identity remain unknown
- * and can never authorize initialization.
- *
- * @param {Object} [options]
- * @param {String} [options.composeProject] Expected Compose project label.
- * @param {Function} [options.execFileFn=execFileAsync] Promise-based `execFile` seam.
- * @returns {Promise<Object>} Tri-state observation with bounded audit metadata.
- */
-export async function observePrimaryStoreVolume({composeProject, execFileFn = execFileAsync} = {}) {
-    const project = typeof composeProject === 'string' ? composeProject.trim() : '';
-
-    if (!project) {
-        return {
-            state : PRIMARY_VOLUME_STATE.UNKNOWN,
-            reason: 'compose-project-unavailable'
-        }
-    }
-
-    const commandOptions = {
-        encoding : 'utf8',
-        maxBuffer: 64 * 1024,
-        timeout  : 5000
-    };
-
-    try {
-        const listResult = await execFileFn('docker', [
-                  'volume',
-                  'ls',
-                  '--quiet',
-                  '--filter',
-                  `label=${COMPOSE_PROJECT_LABEL}=${project}`,
-                  '--filter',
-                  `label=${COMPOSE_VOLUME_LABEL}=${PRIMARY_STORE_VOLUME_NAME}`
-              ], commandOptions),
-              matches = String(listResult.stdout ?? '')
-                  .split(/\r?\n/)
-                  .map(item => item.trim())
-                  .filter(Boolean);
-
-        if (matches.length === 0) {
-            return {
-                matchCount: 0,
-                reason    : 'volume-not-found',
-                state     : PRIMARY_VOLUME_STATE.ABSENT
-            }
-        }
-
-        if (matches.length !== 1) {
-            return {
-                matchCount: matches.length,
-                reason    : 'volume-match-ambiguous',
-                state     : PRIMARY_VOLUME_STATE.UNKNOWN
-            }
-        }
-
-        const volumeName    = matches[0],
-              inspectResult = await execFileFn('docker', [
-                  'volume',
-                  'inspect',
-                  '--format',
-                  '{{json .Labels}}',
-                  volumeName
-              ], commandOptions);
-
-        let labels;
-
-        try {
-            labels = JSON.parse(String(inspectResult.stdout ?? '').trim())
-        } catch {
-            return {
-                matchCount: 1,
-                reason    : 'volume-labels-malformed',
-                state     : PRIMARY_VOLUME_STATE.UNKNOWN,
-                volumeName
-            }
-        }
-
-        if (!labels || Array.isArray(labels) || typeof labels !== 'object') {
-            return {
-                matchCount: 1,
-                reason    : 'volume-labels-malformed',
-                state     : PRIMARY_VOLUME_STATE.UNKNOWN,
-                volumeName
-            }
-        }
-
-        if (labels[COMPOSE_PROJECT_LABEL] !== project ||
-            labels[COMPOSE_VOLUME_LABEL] !== PRIMARY_STORE_VOLUME_NAME) {
-            return {
-                matchCount: 1,
-                reason    : 'volume-label-mismatch',
-                state     : PRIMARY_VOLUME_STATE.UNKNOWN,
-                volumeName
-            }
-        }
-
-        return {
-            matchCount: 1,
-            reason    : 'volume-labels-verified',
-            state     : PRIMARY_VOLUME_STATE.PRESENT,
-            volumeName
-        }
-    } catch (error) {
-        return {
-            errorCode: error && typeof error.code === 'string' ? error.code : null,
-            reason   : 'docker-volume-query-failed',
-            state    : PRIMARY_VOLUME_STATE.UNKNOWN
-        }
     }
 }
 
