@@ -2167,7 +2167,7 @@ class ConfigBase extends ConfigProvider {
                      * sits in the operator's 20-30 min target, cutting wake noise. DIRECT actionable A2A
                      * wakes (review-request / REQUEST_CHANGES / task-state) stay event-driven and are NOT
                      * affected by this cadence — this slot is only the periodic pulse. The pulse cadence is
-                     * a layer ABOVE the wake-coalescing window (the 300s digest-batching cap, an orthogonal
+                     * a layer ABOVE the wake-coalescing window (the 600s digest-batching cap, an orthogonal
                      * mechanism), so widening it does not change coalescing semantics.
                      */
                     swarmHeartbeatMs      : leaf(20 * 60 * 1000, 'NEO_ORCHESTRATOR_SWARM_HEARTBEAT_INTERVAL_MS', 'number'),
@@ -2383,7 +2383,7 @@ class ConfigBase extends ConfigProvider {
                      * Default coalescing window (seconds) for event wakes: after an event queues,
                      * the daemon waits this long for FURTHER events before flushing one digest —
                      * and the window is ROLLING (each new arrival extends the wait; the hard
-                     * 300s flush cap in `ai/services/memory-core/wakeCoalescePolicy.mjs` bounds total
+                     * 600s flush cap in `ai/services/memory-core/wakeCoalescePolicy.mjs` bounds total
                      * latency). Sized for the swarm's real INTER-turn cadence — lifecycle
                      * messages land minutes apart, and every wake costs a full harness turn, so
                      * waking per-message is the dominant token waste (the prior 30s fixed
@@ -2406,22 +2406,19 @@ class ConfigBase extends ConfigProvider {
                     urgentFlushRefractorySeconds: leaf(5, 'NEO_WAKE_URGENT_FLUSH_REFRACTORY_SECONDS', 'number'),
                     /**
                      * Post-flush refractory (seconds): after a CONFIRMED delivery, the next digest
-                     * for the same subscription is held to at least this distance — the
-                     * anti-chatter floor that stops wake-per-message at just-outside-window
-                     * spacing. A mechanism parameter more than an operator knob: change with
-                     * care, the witnesses drive short spans through it. Bound to the
-                     * `NEO_WAKE_FLUSH_REFRACTORY_SECONDS` env name.
+                     * for the same subscription is held to at least this distance — folding 2–10 min
+                     * follow-ups into one digest while isolated wakes after quiet stay at 150s.
+                     * Bound to `NEO_WAKE_FLUSH_REFRACTORY_SECONDS`.
                      * @type {Number}
                      */
-                    flushRefractorySeconds: leaf(120, 'NEO_WAKE_FLUSH_REFRACTORY_SECONDS', 'number'),
+                    flushRefractorySeconds: leaf(600, 'NEO_WAKE_FLUSH_REFRACTORY_SECONDS', 'number'),
                     /**
                      * Hard digest-latency cap (seconds) measured from a queue's FIRST event:
-                     * rolling extension and the refractory both yield to it. The long-standing
-                     * "max 5 minutes" §6.4.1 design ceiling, now a declared leaf. Bound to the
-                     * `NEO_WAKE_FLUSH_HARD_CAP_SECONDS` env name.
+                     * rolling extension and the refractory both yield to it (10-minute ceiling).
+                     * Bound to `NEO_WAKE_FLUSH_HARD_CAP_SECONDS`.
                      * @type {Number}
                      */
-                    flushHardCapSeconds: leaf(300, 'NEO_WAKE_FLUSH_HARD_CAP_SECONDS', 'number'),
+                    flushHardCapSeconds: leaf(600, 'NEO_WAKE_FLUSH_HARD_CAP_SECONDS', 'number'),
                     /**
                      * Delivery-attempt bound (seconds): one adapter attempt may hold the
                      * per-subscription delivery owner at most this long — a hung transport

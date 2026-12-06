@@ -695,7 +695,8 @@ function queueEvent(subscription, eventPayload, watermarkResetCeiling = 0, water
     // exempt from refractory and cap by contract).
     const windowMs = resolveCoalesceWindowMs({
         overrideSeconds: subscription.properties?.harnessTargetMetadata?.coalesceWindow,
-        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds
+        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds,
+        capMs          : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
     });
 
     if (windowMs === 0) {
@@ -821,7 +822,8 @@ async function flushSubscription(subId) {
     // events land as the NEXT properly-spaced digest instead of a back-to-back double prompt.
     const flushWindowMs = resolveCoalesceWindowMs({
         overrideSeconds: state.subscription.properties?.harnessTargetMetadata?.coalesceWindow,
-        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds
+        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds,
+        capMs          : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
     });
     const holdMs = computeFlushHoldMs({
         now          : Date.now(),

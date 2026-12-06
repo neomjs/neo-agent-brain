@@ -862,6 +862,36 @@ A future Shape-B consumer whose endpoint is demonstrably parse-only may re-open
 the cost-model distinction. It must not silently inherit turn-priced behavior
 or add a parallel coalescing implementation.
 
+#### 6.4.1.2 Amendment — Follow-up refractory and hard cap widened to 600s (2026-12-07)
+
+**Why this amendment exists.** Transcript telemetry across two Claude Opus
+windows (`2026-11-22..29` and `2026-12-01..06`, verified against the live
+`mc-server` deploy timeline on `#1983`) showed that prompt caches stay warm for
+one hour (`0/435` wakes `< 60 min` rewrote cache), making `calls × context`
+(~500K cache reads/call, ~19 calls/turn) the dominant cost. Live wake turns
+carried `39–46%` of Opus calls, and `36–38%` of live wakes landed **2–10
+minutes** after the prior wake — outside the `120 s` refractory and `300 s`
+hard cap from §6.4.1.1.
+
+**The amended contract (turn-priced push, pull, and legacy daemon routes):**
+
+- `orchestrator.wakeDispatch.flushRefractorySeconds` (`NEO_WAKE_FLUSH_REFRACTORY_SECONDS`)
+  and `POST_FLUSH_REFRACTORY_MS` widen from **120 s → 600 s**.
+- `orchestrator.wakeDispatch.flushHardCapSeconds` (`NEO_WAKE_FLUSH_HARD_CAP_SECONDS`)
+  and `COALESCE_HARD_CAP_MS` widen from **300 s → 600 s**.
+- `harnessTargetMetadata.coalesceWindow` accepts **0–600 s** (`0` = immediate
+  dispatch remains exempt from refractory and cap).
+- **Unchanged latency guarantees:** `coalesceWindowSeconds` stays **150 s** so
+  an isolated wake after `> 10 min` of quiet (e.g. standalone CI-done
+  `route-review`) still delivers in 2.5 min; fresh `priority: 'high'` messages
+  keep the independent urgent path (`50 ms` micro-window, `5 s` urgent
+  refractory); and `POST_FLUSH_REFRACTORY_MS <= COALESCE_HARD_CAP_MS` preserves
+  cap-beats-refractory for events queued before `lastFlushAt`.
+- **Revalidation trigger:** 7 days after live plane deploy, measure live Opus
+  wakes/event and CI-done latency from transcripts; revert defaults to `120 / 300`
+  if live wakes/event stays `> 0.70`, and treat any CI-done route held `> 10 min`
+  as a defect.
+
 When the coalesce timer fires with N ≥ 1 queued events:
 
 ```

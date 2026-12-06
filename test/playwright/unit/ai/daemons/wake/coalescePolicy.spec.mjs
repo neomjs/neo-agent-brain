@@ -38,24 +38,30 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
 
         test('the clamp bounds both ends: the hard cap above, zero below — and explicit 0 survives as 0', () => {
             expect(resolveCoalesceWindowMs({overrideSeconds: 900, defaultSeconds: 150})).toBe(COALESCE_HARD_CAP_MS);
+            expect(resolveCoalesceWindowMs({overrideSeconds: 450, defaultSeconds: 150})).toBe(450_000);
+            expect(resolveCoalesceWindowMs({overrideSeconds: 450, defaultSeconds: 150, capMs: 300_000})).toBe(300_000);
             expect(resolveCoalesceWindowMs({overrideSeconds: -5,  defaultSeconds: 150})).toBe(0);
             expect(resolveCoalesceWindowMs({overrideSeconds: 0,   defaultSeconds: 150})).toBe(0)
         })
     });
 
     test.describe('computeFlushDelayMs — rolling window with the hard cap', () => {
-        test('the AC sequence: events at t=0/100/170s (window 150s) converge on ONE flush at the 300s cap', () => {
+        test('rolling events across the 150s window converge on ONE flush at the 600s cap', () => {
             const windowMs = 150_000, firstQueuedAt = T0;
 
             // each queued event re-arms; the previous timer is replaced, so the LAST delay decides
             const d1 = computeFlushDelayMs({now: T0,           windowMs, firstQueuedAt});
-            const d2 = computeFlushDelayMs({now: T0 + 100_000, windowMs, firstQueuedAt});
-            const d3 = computeFlushDelayMs({now: T0 + 170_000, windowMs, firstQueuedAt});
+            const d2 = computeFlushDelayMs({now: T0 + 140_000, windowMs, firstQueuedAt});
+            const d3 = computeFlushDelayMs({now: T0 + 280_000, windowMs, firstQueuedAt});
+            const d4 = computeFlushDelayMs({now: T0 + 420_000, windowMs, firstQueuedAt});
+            const d5 = computeFlushDelayMs({now: T0 + 520_000, windowMs, firstQueuedAt});
 
             expect(d1).toBe(150_000);                    // quiet would flush at t+150s
-            expect(d2).toBe(150_000);                    // rolled: would flush at t+250s
-            expect(d3).toBe(130_000);                    // cap-bounded: fires exactly at t+300s
-            expect(T0 + 170_000 + d3).toBe(firstQueuedAt + COALESCE_HARD_CAP_MS)
+            expect(d2).toBe(150_000);                    // rolled: would flush at t+290s
+            expect(d3).toBe(150_000);                    // rolled: would flush at t+430s
+            expect(d4).toBe(150_000);                    // rolled: would flush at t+570s
+            expect(d5).toBe(80_000);                     // cap-bounded: fires exactly at t+600s
+            expect(T0 + 520_000 + d5).toBe(firstQueuedAt + COALESCE_HARD_CAP_MS)
         });
 
         test('a quiet stream flushes at exactly the window', () => {
@@ -63,7 +69,7 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
         });
 
         test('the cap fully elapsed returns 0 — flush now, never negative', () => {
-            expect(computeFlushDelayMs({now: T0 + 400_000, windowMs: 150_000, firstQueuedAt: T0})).toBe(0)
+            expect(computeFlushDelayMs({now: T0 + 700_000, windowMs: 150_000, firstQueuedAt: T0})).toBe(0)
         })
     });
 
@@ -79,11 +85,25 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
             expect(delay).toBe(POST_FLUSH_REFRACTORY_MS - 10_000)   // held to the refractory boundary
         });
 
+        test('follow-ups 2–5m after a delivered flush fold into ONE flush at the 600s refractory boundary while isolated wakes stay 150s (ADR 0002 §6.4.1.2)', () => {
+            const windowMs = 150_000;
+
+            // Follow-up at +2m and +5m after confirmed flush at T0 both target T0 + 600s
+            const dFirst  = computeFlushDelayMs({now: T0 + 120_000, windowMs, firstQueuedAt: T0 + 120_000, lastFlushAt: T0});
+            const dSecond = computeFlushDelayMs({now: T0 + 300_000, windowMs, firstQueuedAt: T0 + 120_000, lastFlushAt: T0});
+
+            expect(T0 + 120_000 + dFirst).toBe(T0 + 600_000);
+            expect(T0 + 300_000 + dSecond).toBe(T0 + 600_000);
+
+            // Isolated wake after > 10m quiet still fires in 150s
+            expect(computeFlushDelayMs({now: T0 + 601_000, windowMs, firstQueuedAt: T0 + 601_000, lastFlushAt: T0})).toBe(150_000)
+        });
+
         test('the refractory is a floor, not additive: a window already longer than the remaining refractory dominates', () => {
             expect(computeFlushDelayMs({
-                now          : T0 + 10_000,
+                now          : T0 + 500_000,    // 100s of 600s refractory left < 150s window
                 windowMs     : 150_000,
-                firstQueuedAt: T0 + 10_000,
+                firstQueuedAt: T0 + 500_000,
                 lastFlushAt  : T0
             })).toBe(150_000)
         });
@@ -99,10 +119,10 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
 
         test('the cap BEATS the refractory: worst-case latency is the guarantee, the floor yields', () => {
             const delay = computeFlushDelayMs({
-                now          : T0 + 290_000,     // 10s of cap left
+                now          : T0 + 590_000,     // 10s of 600s cap left
                 windowMs     : 150_000,
                 firstQueuedAt: T0,
-                lastFlushAt  : T0 + 280_000      // refractory would want 110s more
+                lastFlushAt  : T0 + 580_000      // refractory would want 590s more
             });
 
             expect(delay).toBe(10_000)
@@ -140,10 +160,10 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
 
         test('the cap beats the hold: a queue at its latency bound flushes despite an active refractory', () => {
             expect(computeFlushHoldMs({
-                now          : T0 + 295_000,     // 5s of cap left on this queue
+                now          : T0 + 595_000,     // 5s of 600s cap left on this queue
                 windowMs     : 150_000,
                 firstQueuedAt: T0,
-                lastFlushAt  : T0 + 290_000      // refractory wants 115s more
+                lastFlushAt  : T0 + 590_000      // refractory wants 595s more
             })).toBe(5_000)
         });
 
@@ -173,9 +193,11 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
         })
     });
 
-    test('constants sanity: the refractory sits strictly inside the hard cap', () => {
+    test('constants sanity: 600s defaults keep the refractory within the hard cap (ADR 0002 §6.4.1.2)', () => {
+        expect(COALESCE_HARD_CAP_MS).toBe(600_000);
+        expect(POST_FLUSH_REFRACTORY_MS).toBe(600_000);
         expect(POST_FLUSH_REFRACTORY_MS).toBeGreaterThan(0);
-        expect(POST_FLUSH_REFRACTORY_MS).toBeLessThan(COALESCE_HARD_CAP_MS)
+        expect(POST_FLUSH_REFRACTORY_MS).toBeLessThanOrEqual(COALESCE_HARD_CAP_MS)
     })
 
     test.describe('isMessageWakeFresh — canonical mailbox age is the wake eligibility authority', () => {
@@ -318,17 +340,29 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
         });
 
         test('the hard cap from the first arrival beats a window that keeps rolling', () => {
-            const queuedAt = [T0, T0 + 140_000, T0 + 280_000];
+            const queuedAt = [T0, T0 + 140_000, T0 + 280_000, T0 + 420_000, T0 + 520_000];
 
             expect(isPullDigestDue({...pull, queuedAt, now: T0 + COALESCE_HARD_CAP_MS - 1})).toBe(false);
             expect(isPullDigestDue({...pull, queuedAt, now: T0 + COALESCE_HARD_CAP_MS})).toBe(true)
         });
 
-        test('after a delivered digest, nothing is due inside the refractory', () => {
-            const opts = {...pull, windowMs: 30_000, lastFlushAt: T0, queuedAt: [T0 + 10_000]};
+        test('after a delivered digest, follow-ups at 2–5m fold into ONE pull digest at 600s while urgent still fires in 50ms', () => {
+            const opts = {...pull, lastFlushAt: T0, queuedAt: [T0 + 120_000, T0 + 300_000]};
 
             expect(isPullDigestDue({...opts, now: T0 + POST_FLUSH_REFRACTORY_MS - 1})).toBe(false);
-            expect(isPullDigestDue({...opts, now: T0 + POST_FLUSH_REFRACTORY_MS})).toBe(true)
+            expect(isPullDigestDue({...opts, now: T0 + POST_FLUSH_REFRACTORY_MS})).toBe(true);
+
+            // Urgent arrival 2m into the 600s ordinary refractory dispatches in 50ms
+            expect(isPullDigestDue({
+                ...opts,
+                urgentQueuedAt: [T0 + 120_000],
+                now           : T0 + 120_049
+            })).toBe(false);
+            expect(isPullDigestDue({
+                ...opts,
+                urgentQueuedAt: [T0 + 120_000],
+                now           : T0 + 120_050
+            })).toBe(true)
         });
 
         test('a fresh high-priority arrival takes the urgent micro-window, held only by an urgent digest\'s refractory', () => {

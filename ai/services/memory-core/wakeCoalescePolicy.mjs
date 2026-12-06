@@ -43,20 +43,18 @@
 /**
  * Hard ceiling (ms) on digest latency: a queue flushes no later than this after its first queued
  * event, regardless of rolling extensions or the refractory. Also the clamp ceiling for
- * per-subscription window overrides — the long-standing "Max 5 minutes" design ceiling, now named.
+ * per-subscription window overrides (10-minute design ceiling).
  * @type {Number}
  */
-export const COALESCE_HARD_CAP_MS = 300000;
+export const COALESCE_HARD_CAP_MS = 600000;
 
 /**
  * Quiet period (ms) after a DELIVERED digest during which a new flush is held to the refractory
- * boundary. Kills the wake-per-message cadence at just-outside-window event spacing; sized at the
- * window's order of magnitude so back-to-back wakes for one seat stay minutes apart. A mechanism
- * parameter (module constant, like `flushDeferPolicy`'s), not an operator knob — the operator
- * tunes the window leaf.
+ * boundary. Bundles 2–10 min follow-up arrivals into one digest while keeping isolated wakes
+ * after quiet at `coalesceWindowSeconds` (150 s).
  * @type {Number}
  */
-export const POST_FLUSH_REFRACTORY_MS = 120000;
+export const POST_FLUSH_REFRACTORY_MS = 600000;
 
 /**
  * Maximum age (ms) at which a canonical mailbox MESSAGE may still create a live wake. Older

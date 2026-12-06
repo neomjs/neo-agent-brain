@@ -2069,8 +2069,8 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
           expect(held.reason).toContain('held by the coalescing window');
           expect(held.watermark).toBe(baseline.watermark);
 
-          // A message sent before the window makes the batch due: both ride one digest, and it is stamped
-          send('MESSAGE:pull-old', new Date(Date.now() - 10 * 60 * 1000).toISOString());
+          // A message sent before the hard cap makes the batch due: both ride one digest, and it is stamped
+          send('MESSAGE:pull-old', new Date(Date.now() - 11 * 60 * 1000).toISOString());
 
           const delivered = await poll(baseline.watermark);
 
@@ -2094,6 +2094,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 sentAgo = ms => [{eventType: 'wake/sent_to_me', payload: {sentAt: new Date(Date.now() - ms).toISOString()}}];
 
           expect(WakeSubscriptionService.isPullRouteDue(route, sentAgo(200_000))).toBe(false);
+          expect(WakeSubscriptionService.isPullRouteDue(route, sentAgo(5 * 60 * 1000))).toBe(false);
           expect(WakeSubscriptionService.isPullRouteDue(route, sentAgo(10 * 60 * 1000))).toBe(true);
 
           // On a route with no delivery yet, a fresh high-priority message is due after the urgent
