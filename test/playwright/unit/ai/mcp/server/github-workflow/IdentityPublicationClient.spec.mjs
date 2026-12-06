@@ -20,7 +20,7 @@ test('GitHub boot owns a real identity-bound client and keeps unavailable family
         assert.notEqual(target.planeId, process.env.NEO_PLANE_ID);
         assert.notEqual(target.dataRoot, process.env.NEO_PLANE_DATA_ROOT);
         let health = 'healthy', permission = 'WRITE', actualIdentity = '@fresh-reader', actualTarget = target, deleteWait = null;
-        globalThis.fixtureConfig = {seat: {planeBase: 'https://plane.example', planeBearer: 'seat-token', planeTarget: [target.planeId, target.dataRoot]}};
+        globalThis.fixtureConfig = {transport: 'stdio', seat: {planeBase: 'https://plane.example', planeBearer: 'seat-token', planeTarget: [target.planeId, target.dataRoot]}};
         globalThis.fixtureRepository = {viewerLogin: 'stale-viewer', async fetchAndCacheViewerPermission() {
             calls.push('fresh-viewer');
             if (permission) this.viewerLogin = 'fresh-reader';
@@ -189,7 +189,7 @@ function heldConnectionScript(root, phase, destroy) {
                 timer = setTimeout(() => reject(new Error(message)), 2000);
             })]);} finally {clearTimeout(timer);}
         };
-        globalThis.fixtureConfig = {seat: {planeBase: 'https://held-plane.example', planeBearer: 'fixture-reader-token',
+        globalThis.fixtureConfig = {transport: 'stdio', seat: {planeBase: 'https://held-plane.example', planeBearer: 'fixture-reader-token',
             planeTarget: [target.planeId, target.dataRoot]}};
         globalThis.fixtureRepository = {viewerLogin: 'old-viewer', async fetchAndCacheViewerPermission() {
             calls.push('fresh-viewer'); this.viewerLogin = 'held-reader'; return 'WRITE';

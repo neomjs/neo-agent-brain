@@ -74,8 +74,8 @@ function subjectOf(reqAuth) {
  * @summary The Memory Core MCP Server application.
  *
  * Handles initialization, configuration, and lifecycle management for the Memory Core MCP server.
- * This server uses a dual-transport architecture, allowing it to communicate with local CLI clients
- * via `stdio` (the default) or with cloud-native/remote clients via `streamable-http`.
+ * This full-plane server communicates with clients via `streamable-http` (the only supported transport;
+ * `stdio` is retired for full-plane Memory Core in favor of the standalone `npx neo-memory-core` package).
  *
  * The transport mode and HTTP port can be configured using `aiConfig.transport` and `aiConfig.mcpHttpPort`.
  *
@@ -130,6 +130,24 @@ class Server extends BaseServer {
             localPaths         : PLANE_MEMBER_PATHS,
             localDescriptorData: ConfigBase.config.data
         });
+    }
+
+    /**
+     * @summary Full-plane Memory Core supports only `streamable-http` (`stdio` is retired).
+     * @returns {Array<String>}
+     * @protected
+     */
+    getSupportedTransports() {
+        return ['streamable-http'];
+    }
+
+    /**
+     * @summary Migration pointer when a custom overlay configures retired `stdio` transport.
+     * @returns {String}
+     * @protected
+     */
+    getRetiredStdioHint() {
+        return 'Use the standalone `npx neo-memory-core` package for local stdio.';
     }
 
     /**
@@ -337,6 +355,7 @@ class Server extends BaseServer {
      */
     async boot() {
         await this.loadCustomConfig();
+        this.assertSupportedTransport();
 
         const publicationBoundary = IdentityPublicationService.configureBoot();
         if (publicationBoundary !== null && aiConfig.transport !== 'streamable-http') {

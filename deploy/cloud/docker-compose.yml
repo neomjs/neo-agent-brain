@@ -87,7 +87,6 @@ services:
         # here silently builds Engine source, which a green healthcheck never surfaces.
         NEO_REPO_URL: ${NEO_REPO_URL:-https://github.com/neomjs/neo-agent-brain.git}
     environment:
-      - NEO_TRANSPORT=streamable-http
       - NEO_CHROMA_HOST=chroma
       # One scalar owns the graph path shared by KB, MC, and the orchestrator. Aliases below
       # preserve the existing per-service env lists while making partial edits inexpressible.
@@ -253,7 +252,6 @@ services:
         NEO_REVISION: ${NEO_REVISION:-}
         NEO_REPO_URL: ${NEO_REPO_URL:-https://github.com/neomjs/neo-agent-brain.git}
     environment:
-      - NEO_TRANSPORT=streamable-http
       # `NEO_MAILBOX_DEFAULT_REPLY_POLICY` is deliberately NOT set here.
       #
       # This template used to pin it to `blocked`, which overrode the library default of `open` for

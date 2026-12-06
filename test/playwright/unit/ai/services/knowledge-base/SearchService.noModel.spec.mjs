@@ -73,7 +73,7 @@ test.describe('Neo.ai.services.knowledge-base.SearchService model guard', () => 
         withCollectionCount(0);
 
         await expect(SearchService.ask({query: 'How does KB work?'})).resolves.toEqual({
-            answer    : "The knowledge base collection is empty. Populate it with the release artifact via 'npm run ai:download-kb' (or build locally with 'npm run ai:sync-kb').",
+            answer    : 'The knowledge base collection is empty. In a cloud or remote tenant-ingestion deployment, inspect ingestion state first: call get_ingestion_progress(), then inspect_deployment or get_deployment_state_snapshot for tenantRepoSync / deployment-state details. For push-mode tenants, run the configured ingest_source_files or bulk tenant-ingest path before retrying the query.',
             references: []
         });
     });
