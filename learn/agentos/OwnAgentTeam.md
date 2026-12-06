@@ -357,21 +357,34 @@ start on fresh ephemeral loopback ports with empty in-memory Streamable HTTP ses
   `stdio` — the next call on the same running bridge process succeeds with no manual reconnect or
   seat restart.
 - **Direct Streamable HTTP harnesses (`claude-code`, `codex`, `codex-desktop`, `opencode`):**
-  Their rendered `/mc/mcp` and `/kb/mcp` URLs and `NEO_MCP_REMOTE_TOKEN` remain valid across cockpit
-  reopens — no Fleet Stop/Start or credential re-provisioning is needed. Clients that auto-reinitialize
-  on MCP `404 Session not found` recover transparently; when a live detached session surfaces
-  `404 Session not found` instead of auto-reinitializing, use that harness's supported reconnect path:
-  - **`claude-code`:** run `/mcp` inside the active session, select `neo-mjs-memory-core` and
-    `neo-mjs-knowledge-base`, and choose **Reconnect** (if the active transport pool still reports
-    `404 Session not found`, exit with `/exit` or `Ctrl+D` and relaunch `claude` in the seat's repo).
-  - **`codex` (CLI):** `codex mcp` exposes no `reconnect` subcommand (`list`, `get`, `add`, `remove`,
-    `login`, `logout` only); exit and relaunch `codex` (or `codex resume --last`) in the seat's repo so
-    Codex opens a fresh `initialize` handshake against the unchanged `.codex/config.toml` URLs.
-  - **`codex-desktop`:** open **Settings → MCP servers** and restart or toggle `neo-mjs-memory-core`
-    and `neo-mjs-knowledge-base` (or start a new thread / reopen Codex Desktop) to trigger a fresh
-    `initialize` handshake.
-  - **`opencode`:** reconnect or toggle `neo-mjs-memory-core` and `neo-mjs-knowledge-base` in the
-    OpenCode MCP panel, or start a fresh OpenCode session against the unchanged `opencode.jsonc` URLs.
+  Their rendered `/mc/mcp` and `/kb/mcp` URLs and persistent seat bearer (`NEO_MCP_REMOTE_TOKEN`)
+  remain valid across cockpit reopens — no manual token copy, rotation, or credential
+  re-provisioning is needed. Clients that auto-reinitialize on MCP `404 Session not found` recover
+  transparently; when a live detached session surfaces `404 Session not found` instead, recovery
+  depends on whether the harness reconnects **in-process** (retaining its Fleet-injected
+  `NEO_MCP_REMOTE_TOKEN` environment) or starts a **fresh process** (which only has the bearer if
+  launched with that seat environment):
+  - **In-process reconnect (retains `NEO_MCP_REMOTE_TOKEN`):**
+    - **`claude-code`:** run `/mcp` inside the active session, select `neo-mjs-memory-core` and
+      `neo-mjs-knowledge-base`, and choose **Reconnect**.
+    - **`codex-desktop`:** open **Settings → MCP servers** and restart or toggle
+      `neo-mjs-memory-core` and `neo-mjs-knowledge-base` inside the running app.
+    - **`opencode`:** reconnect or toggle `neo-mjs-memory-core` and `neo-mjs-knowledge-base` in the
+      OpenCode MCP panel.
+  - **Fresh process relaunch (requires the seat's managed launch / env-reinject path):**
+    If an in-process reconnect is unavailable (`codex` CLI — `codex mcp` exposes only `list`,
+    `get`, `add`, `remove`, `login`, `logout`, with no `reconnect` subcommand) or fails to clear
+    `404 Session not found`, start a fresh harness process through the seat's normal managed launch
+    path (or from a shell that already carries that seat's injected `NEO_MCP_REMOTE_TOKEN` env,
+    e.g., `codex` / `codex resume --last`, `claude`, reopened `codex-desktop`, or a fresh
+    `opencode` session). Launching a fresh process from a plain shell without `NEO_MCP_REMOTE_TOKEN`
+    fails bearer auth because the managed config references the environment variable rather than
+    persisting the secret on disk.
+  - **Automated proof boundary:** `ownModeMcpPlane.spec.mjs` proves that `loopbackPlaneIngress`
+    rebinds the same origin and `seat-tokens/registry.json`, that running `stdioToStreamableHttp.mjs`
+    child bridges auto-renew across rotated ephemeral backend ports, and that a fresh
+    `StreamableHTTPClientTransport` handshake carrying the unchanged seat bearer succeeds; the
+    per-harness steps above are operator recovery guidance for live direct clients.
 
 ### Bring an existing agent into a Fleet seat
 
