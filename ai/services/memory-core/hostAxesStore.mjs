@@ -196,6 +196,172 @@ export function readHostSeatsAxes({now = Date.now(), ttlMs} = {}) {
 }
 
 /**
+ * @summary Formats a {@link readHostSeatsAxes} snapshot into the `axes.seats` capability envelope carried by `who_is_online`.
+ * @param {Object} seatsAxes Result of {@link readHostSeatsAxes}.
+ * @param {String} capturedAt Projection observation bound ISO string.
+ * @returns {{capability: Object}}
+ */
+export function buildHostSeatsAxisEnvelope(seatsAxes, capturedAt) {
+    if (seatsAxes.state === 'fresh') {
+        return {
+            capability: {
+                source     : 'fleet:host-axes',
+                plane      : 'host',
+                signal     : 'fleet-registry-seats',
+                state      : 'wired',
+                confidence : 'observed',
+                capturedAt : seatsAxes.receivedAt,
+                publishedAt: seatsAxes.publishedAt,
+                reason     : seatsAxes.reason
+            }
+        }
+    }
+
+    if (seatsAxes.state === 'stale') {
+        return {
+            capability: {
+                source     : 'fleet:host-axes',
+                plane      : 'host',
+                signal     : 'fleet-registry-seats',
+                state      : 'stale',
+                confidence : 'none',
+                capturedAt : seatsAxes.receivedAt,
+                publishedAt: seatsAxes.publishedAt,
+                reason     : seatsAxes.reason
+            }
+        }
+    }
+
+    return {
+        capability: {
+            source    : null,
+            plane     : 'host',
+            signal    : 'fleet-registry-seats',
+            state     : 'degraded',
+            confidence: 'none',
+            capturedAt,
+            reason    : seatsAxes.reason
+        }
+    }
+}
+
+/**
+ * @summary Projects one identity's configured managed seats from a {@link readHostSeatsAxes} result:
+ * returns sorted `[{seatId, harnessType}]` (`[]` when a fresh snapshot positively reports zero seats),
+ * or `null` whenever no fresh publication is held.
+ * @param {Object} seatsAxes Result of {@link readHostSeatsAxes}.
+ * @param {String} identity Canonical `@identity`.
+ * @returns {Array<{seatId: String, harnessType: String}>|null}
+ */
+export function hostSeatsForIdentity(seatsAxes, identity) {
+    return seatsAxes.state === 'fresh' ? (seatsAxes.byIdentity.get(identity.toLowerCase()) ?? []) : null
+}
+
+/**
+ * @summary The host-originated composed axes `who_is_online` cannot observe from its own plane.
+ * Served as per-row `unknown` under `degraded/none` capability envelopes until the fleet publishes
+ * its host-edge observations into the plane — absence of truth is never rendered as fine, and an
+ * unobservable axis never ranks a seat top.
+ * @type {String[]}
+ */
+export const COMPOSED_HOST_AXES = Object.freeze(['throttle', 'lifecycle', 'liveness']);
+
+/**
+ * @summary Builds the un-flattened `axes` capability envelope map carried by `who_is_online`
+ * (`presence`, `load`, `wake`, `seats`, and the remaining unobserved host axes).
+ * @param {String} capturedAt Projection observation bound (ISO).
+ * @param {Object} reviewTrail `{available, reason?}` from the review-lifecycle trail read.
+ * @param {Object} [wake={available: false, reason: 'not read'}] `{available, reason?}` from wake reachability.
+ * @param {Object} [seatsAxes] Result of {@link readHostSeatsAxes}.
+ * @returns {Object} `{presence, load, wake, seats, throttle, lifecycle, liveness}` capability envelopes.
+ */
+export function buildComposedAxesEnvelope(
+    capturedAt,
+    reviewTrail,
+    wake      = {available: false, reason: 'not read'},
+    seatsAxes = {
+        state      : 'absent',
+        receivedAt : null,
+        publishedAt: null,
+        reason     : 'no fleet seats observation has been published to the plane — null is the platform truth until one lands'
+    }
+) {
+    const unobserved = axis => ({
+        capability: {
+            source    : null,
+            plane     : 'host',
+            state     : 'degraded',
+            confidence: 'none',
+            capturedAt,
+            reason    : `no fleet ${axis} observation has been published to the plane — ` +
+                        `unknown is the platform truth until one lands`
+        }
+    });
+
+    const loadCapability = reviewTrail.available
+        ? {
+            source    : 'memory-core:whoIsOnline',
+            plane     : 'container',
+            signal    : 'a2a-review-lifecycle',
+            state     : 'wired',
+            confidence: 'observed',
+            capturedAt,
+            reason    : 're-review obligations counted from the plane-resident A2A ' +
+                        'review-lifecycle ping trail — a review that never pinged is ' +
+                        'invisible here, and loops age out past the declared trail horizon'
+        }
+        : {
+            source    : 'memory-core:whoIsOnline',
+            plane     : 'container',
+            signal    : 'a2a-review-lifecycle',
+            state     : 'degraded',
+            confidence: 'none',
+            capturedAt,
+            reason    : reviewTrail.reason
+        };
+
+    return {
+        presence: {
+            capability: {
+                source    : 'memory-core:whoIsOnline',
+                plane     : 'container',
+                signal    : 'add_memory-recency',
+                state     : 'wired',
+                confidence: 'observed',
+                capturedAt,
+                reason    : 'container-side recency proxy observed at turn boundaries — an ' +
+                            'activity observation, not an availability verdict'
+            }
+        },
+        load: {capability: loadCapability},
+        wake: {
+            capability: {
+                source    : 'memory-core:whoIsOnline',
+                plane     : 'host',
+                signal    : 'wake-receiver-records',
+                state     : wake.available ? 'wired'    : 'degraded',
+                confidence: wake.available ? 'observed' : 'none',
+                capturedAt,
+                reason    : wake.available
+                    ? 'the wake receiver\'s own dispatch records, joined to each seat\'s active ' +
+                      'subscriptions: one route that lands makes a seat reachable'
+                    : wake.reason
+            }
+        },
+        seats: buildHostSeatsAxisEnvelope(seatsAxes, capturedAt),
+        ...Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, unobserved(axis)]))
+    }
+}
+
+/**
+ * @summary Fresh per-row unobserved host-axes object (`unknown` for each axis in {@link COMPOSED_HOST_AXES}).
+ * @returns {Object} e.g. `{throttle: 'unknown', lifecycle: 'unknown', liveness: 'unknown'}`.
+ */
+export function unobservedComposedAxes() {
+    return Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, 'unknown']))
+}
+
+/**
  * @summary Clears all stored host-axes publications, matching a Memory Core process restart.
  */
 export function resetHostAxesStore() {

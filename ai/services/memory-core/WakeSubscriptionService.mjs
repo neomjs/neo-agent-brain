@@ -32,7 +32,13 @@ import {
 } from './wakeDeliveryProjection.mjs';
 import {readWakeDelivery}  from './wakeDeliveryReader.mjs';
 import {ownOpenWorkOf}     from './openWorkCopyStore.mjs';
-import {readHostSeatsAxes} from './hostAxesStore.mjs';
+import {
+    COMPOSED_HOST_AXES,
+    buildComposedAxesEnvelope,
+    hostSeatsForIdentity,
+    readHostSeatsAxes,
+    unobservedComposedAxes
+} from './hostAxesStore.mjs';
 import {
     WAKE_SETTLE_EVENT_TYPE, isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent, resolveCoalesceWindowMs
 } from './wakeCoalescePolicy.mjs';
@@ -76,15 +82,6 @@ function normalizeGithubLogin(value) {
 
     return login || null
 }
-
-/**
- * The host-originated composed axes `who_is_online` cannot observe from its own plane. Served as
- * per-row `unknown` under `degraded/none` capability envelopes until the fleet publishes its
- * host-edge observations into the plane — absence of truth is never rendered as fine, and an
- * unobservable axis never ranks a seat top.
- * @type {String[]}
- */
-const COMPOSED_HOST_AXES = Object.freeze(['throttle', 'lifecycle', 'liveness']);
 
 /**
  * @summary Service for managing graph-resident WAKE_SUBSCRIPTION nodes and the
@@ -919,12 +916,7 @@ class WakeSubscriptionService extends Base {
                     githubLogin: nodes[index]?.properties?.githubLogin ?? null,
                     trustTier  : trustTierOf(nodes[index]),
                     axes       : this._unobservedComposedAxes(),
-                    // Configured managed seats from the latest fresh host-axes publication; null when
-                    // absent/stale/post-restart (never fabricated []), empty [] only when a fresh Fleet
-                    // snapshot positively reports zero managed seats for this identity.
-                    seats      : seatsAxes.state === 'fresh'
-                        ? (seatsAxes.byIdentity.get(row.identity.toLowerCase()) ?? [])
-                        : null,
+                    seats      : hostSeatsForIdentity(seatsAxes, row.identity),
                     // an unreadable trail serves honest absence (null), never a fabricated zero —
                     // the load envelope above carries the degraded reason
                     reviewLoad: reviewTrail.available
@@ -1167,107 +1159,12 @@ class WakeSubscriptionService extends Base {
      * @param {Object} reviewTrail `{available, reason?}` from the trail read — availability is
      *     tri-state honesty for the `load` envelope, not a caching hint.
      * @param {Object} [wake={available: false}] `{available, reason?}` from {@link _readWakeReachability}.
-     * @returns {Object} `{presence, load, wake, throttle, lifecycle, liveness}` capability envelopes.
+     * @param {Object} [seatsAxes] Result of {@link readHostSeatsAxes}.
+     * @returns {Object} `{presence, load, wake, seats, throttle, lifecycle, liveness}` capability envelopes.
      * @protected
      */
-    _composedAxesEnvelope(capturedAt, reviewTrail, wake = {available: false, reason: 'not read'}, seatsAxes = {state: 'absent', receivedAt: null, publishedAt: null, reason: 'no fleet seats observation has been published to the plane — null is the platform truth until one lands'}) {
-        const unobserved = axis => ({
-            capability: {
-                source    : null,
-                plane     : 'host',
-                state     : 'degraded',
-                confidence: 'none',
-                capturedAt,
-                reason    : `no fleet ${axis} observation has been published to the plane — ` +
-                            `unknown is the platform truth until one lands`
-            }
-        });
-
-        const seatsCapability = seatsAxes.state === 'fresh'
-            ? {
-                source     : 'fleet:host-axes',
-                plane      : 'host',
-                signal     : 'fleet-registry-seats',
-                state      : 'wired',
-                confidence : 'observed',
-                capturedAt : seatsAxes.receivedAt,
-                publishedAt: seatsAxes.publishedAt,
-                reason     : seatsAxes.reason
-            }
-            : seatsAxes.state === 'stale'
-                ? {
-                    source     : 'fleet:host-axes',
-                    plane      : 'host',
-                    signal     : 'fleet-registry-seats',
-                    state      : 'stale',
-                    confidence : 'none',
-                    capturedAt : seatsAxes.receivedAt,
-                    publishedAt: seatsAxes.publishedAt,
-                    reason     : seatsAxes.reason
-                }
-                : {
-                    source    : null,
-                    plane     : 'host',
-                    signal    : 'fleet-registry-seats',
-                    state     : 'degraded',
-                    confidence: 'none',
-                    capturedAt,
-                    reason    : seatsAxes.reason
-                };
-
-        const loadCapability = reviewTrail.available
-            ? {
-                source    : 'memory-core:whoIsOnline',
-                plane     : 'container',
-                signal    : 'a2a-review-lifecycle',
-                state     : 'wired',
-                confidence: 'observed',
-                capturedAt,
-                reason    : 're-review obligations counted from the plane-resident A2A ' +
-                            'review-lifecycle ping trail — a review that never pinged is ' +
-                            'invisible here, and loops age out past the declared trail horizon'
-            }
-            : {
-                source    : 'memory-core:whoIsOnline',
-                plane     : 'container',
-                signal    : 'a2a-review-lifecycle',
-                state     : 'degraded',
-                confidence: 'none',
-                capturedAt,
-                reason    : reviewTrail.reason
-            };
-
-        return {
-            presence: {
-                capability: {
-                    source    : 'memory-core:whoIsOnline',
-                    plane     : 'container',
-                    signal    : 'add_memory-recency',
-                    state     : 'wired',
-                    confidence: 'observed',
-                    capturedAt,
-                    reason    : 'container-side recency proxy observed at turn boundaries — an ' +
-                                'activity observation, not an availability verdict'
-                }
-            },
-            load: {capability: loadCapability},
-            wake: {
-                capability: {
-                    source    : 'memory-core:whoIsOnline',
-                    plane     : 'host',
-                    signal    : 'wake-receiver-records',
-                    state     : wake.available ? 'wired'    : 'degraded',
-                    confidence: wake.available ? 'observed' : 'none',
-                    capturedAt,
-                    reason    : wake.available
-                        ? 'the wake receiver\'s own dispatch records, joined to each seat\'s active ' +
-                          'subscriptions: one route that lands makes a seat reachable'
-                        : wake.reason
-                }
-            },
-            seats: {capability: seatsCapability},
-            ...Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, unobserved(axis)]))
-        };
+    _composedAxesEnvelope(capturedAt, reviewTrail, wake, seatsAxes) {
+        return buildComposedAxesEnvelope(capturedAt, reviewTrail, wake, seatsAxes)
     }
 
     /**
@@ -1278,7 +1175,7 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _unobservedComposedAxes() {
-        return Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, 'unknown']));
+        return unobservedComposedAxes()
     }
 
     /**
