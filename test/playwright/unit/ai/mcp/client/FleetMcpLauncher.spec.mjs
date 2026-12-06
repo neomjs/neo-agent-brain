@@ -110,7 +110,7 @@ test.describe('fleetMcpLauncher', () => {
                     : {outcome: 'admitted', generationRoot: REPO_ROOT, env: {}, args: [TARGET]})
             }
         })).rejects.toMatchObject({code: 'pending-timeout'});
-        expect(bounds).toEqual([45000, 14000]);
+        expect(bounds).toEqual([50000, 9000]);
         expect(clock).toBe(60000)
     });
 
