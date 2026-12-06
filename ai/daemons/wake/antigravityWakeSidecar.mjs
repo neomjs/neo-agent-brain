@@ -18,6 +18,56 @@ function assertDirectoryChain(directory) {
  * @summary App-launched per-instance pump; the host dispatcher owns lease and request authority.
  */
 
+const DIRECT_FAILURE_CODES = new Set(['AGY_ANCESTOR_UNAVAILABLE', 'AGY_CAPABILITY_UNAVAILABLE']);
+const STAGE_FAILURE_CODES  = Object.freeze(Object.assign(Object.create(null), {
+    args    : 'AGY_ARGS_INVALID',
+    dispatch: 'AGY_DISPATCH_FAILURE',
+    import  : 'AGY_IMPORT_FAILURE'
+}));
+const SAFE_SYMBOLIC_CODE = /^[A-Z][A-Z0-9_]{1,47}$/;
+
+/**
+ * @summary Tags an error with its sidecar lifecycle stage while preserving direct failure codes and immutable inputs.
+ * @param {String} stage
+ * @param {unknown} error
+ * @returns {Error}
+ */
+function tagSidecarError(stage, error) {
+    if (error && typeof error === 'object') {
+        if (DIRECT_FAILURE_CODES.has(error.code) || typeof error.sidecarStage === 'string') return error;
+        if (!Object.isFrozen(error) && Object.isExtensible(error)) {
+            error.sidecarStage = stage;
+            return error;
+        }
+        const wrapped = new Error('Antigravity sidecar failure', {cause: error});
+        wrapped.sidecarStage = stage;
+        if (typeof error.code === 'string') wrapped.code = error.code;
+        return wrapped;
+    }
+    const wrapped = new Error('Antigravity sidecar failure', {cause: error});
+    wrapped.sidecarStage = stage;
+    return wrapped;
+}
+
+/**
+ * @summary Classifies a sidecar failure into a bounded symbolic reason token without leaking paths, messages, or values.
+ * @param {unknown} error
+ * @returns {String}
+ */
+export function classifyAntigravitySidecarFailure(error) {
+    const directCode = typeof error?.code === 'string' ? error.code : null;
+    if (directCode && DIRECT_FAILURE_CODES.has(directCode)) return directCode;
+
+    const stage = typeof error?.sidecarStage === 'string' && Object.hasOwn(STAGE_FAILURE_CODES, error.sidecarStage)
+        ? STAGE_FAILURE_CODES[error.sidecarStage]
+        : null;
+    const base     = stage || 'AGY_STARTUP_FAILURE';
+    const rawCode  = directCode ?? (typeof error?.cause?.code === 'string' ? error.cause.code : null);
+    const safeCode = rawCode && SAFE_SYMBOLIC_CODE.test(rawCode) && rawCode !== base ? rawCode : null;
+
+    return safeCode ? `${base}:${safeCode}` : base;
+}
+
 /** @summary Finds the unique Antigravity App main ancestor in a host process census. */
 export function resolveAntigravitySidecarAncestor({sidecarPid, rows}) {
     if (!Number.isSafeInteger(sidecarPid) || sidecarPid <= 0 || !Array.isArray(rows)) return null;
@@ -89,7 +139,11 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
             error.code = 'AGY_CAPABILITY_UNAVAILABLE';
             throw error
         }
-        await dispatch({stateDir, manifestPath, environment, sidecarPid, ...app});
+        try {
+            await dispatch({stateDir, manifestPath, environment, sidecarPid, ...app});
+        } catch (error) {
+            throw tagSidecarError('dispatch', error);
+        }
         if (signal?.aborted) break;
         await new Promise(resolve => {
             const timer = setTimeout(done, intervalMs);
@@ -102,9 +156,17 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
 
 async function main() {
     const args = process.argv.slice(2);
-    if (args.length !== 4 || args[0] !== '--manifest' || args[2] !== '--state') throw new Error('Expected --manifest and --state');
-    const {dispatchAntigravitySidecarRecords} = await import('./fleetPrimarySessionWake.mjs');
-    const controller                          = new AbortController();
+    if (args.length !== 4 || args[0] !== '--manifest' || args[2] !== '--state' ||
+        !path.isAbsolute(args[1] || '') || !path.isAbsolute(args[3] || '')) {
+        throw tagSidecarError('args', new Error('Expected absolute --manifest and --state paths'));
+    }
+    let dispatchAntigravitySidecarRecords;
+    try {
+        ({dispatchAntigravitySidecarRecords} = await import('./fleetPrimarySessionWake.mjs'));
+    } catch (error) {
+        throw tagSidecarError('import', error);
+    }
+    const controller = new AbortController();
     process.once('SIGTERM', () => controller.abort());
     process.once('SIGINT', () => controller.abort());
     await runAntigravitySidecar({manifestPath:args[1], stateDir:args[3], signal:controller.signal,
@@ -113,9 +175,7 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     main().catch(error => {
-        const reason = ['AGY_ANCESTOR_UNAVAILABLE', 'AGY_CAPABILITY_UNAVAILABLE'].includes(error?.code)
-            ? error.code : 'AGY_STARTUP_FAILURE';
-        console.error('Antigravity sidecar stopped: ' + reason);
+        console.error('Antigravity sidecar stopped: ' + classifyAntigravitySidecarFailure(error));
         process.exitCode = 1
     });
 }
@@ -129,7 +189,7 @@ export function inspectAntigravitySidecar({configDir, nodePath, modulePath, mani
     for (const value of [configDir, nodePath, modulePath, manifestPath, stateDir]) {
         if (!path.isAbsolute(value || '')) throw new TypeError('Absolute sidecar paths required');
     }
-    const id         = 'neo-primary-session', sidecarDir = path.join(configDir, 'sidecars', id);
+    const id = 'neo-primary-session', sidecarDir = path.join(configDir, 'sidecars', id);
     assertDirectoryChain(sidecarDir);
     const configPath = path.join(configDir, 'config.json'), definitionPath = path.join(sidecarDir, 'sidecar.json');
     const definition = {description:'Neo primary session wake', command:nodePath,
