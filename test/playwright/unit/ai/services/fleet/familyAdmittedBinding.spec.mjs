@@ -1694,6 +1694,9 @@ function jointWitnessScript(root) {
             const preBaselineDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
             assert.equal(preBaselineDetail.state, 'membership-unknown', JSON.stringify(preBaselineDetail));
             assert.equal(preBaselineDetail.canConfirm, false);
+            const preBaselineChooser = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1', includeKnownFamilies: true});
+            assert.equal(preBaselineChooser.state, 'membership-unknown');
+            assert.equal(Object.hasOwn(preBaselineChooser, 'knownFamilies'), false);
 
             const preBaselineRead = await hostClientA.readAdmittedBinding({seatId: 'seat-1', target});
             assert.equal(preBaselineRead.status, 'unavailable');
@@ -1738,6 +1741,11 @@ function jointWitnessScript(root) {
             assert.equal(beforeConfirm.canConfirm, true);
             assert.equal(beforeConfirm.activeDeclaration, null);
             assert.deepEqual(beforeConfirm.target, target);
+            assert.equal(Object.hasOwn(beforeConfirm, 'knownFamilies'), false);
+            const chooser = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1', includeKnownFamilies: true});
+            assert.equal(chooser.canConfirm, true);
+            assert.ok(Array.isArray(chooser.knownFamilies));
+            assert.equal(chooser.knownFamilyCount, chooser.knownFamilies.length);
             changeHostSelectionOnRead = true;
             const lateDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
             assert.equal(lateDetail.code, 'selection-changed');
@@ -1763,11 +1771,12 @@ function jointWitnessScript(root) {
             // The same plane ID over different storage is a stale selection.
             const staleTarget = {...target, dataRoot: '/obsolete-family-plane'};
             hostTarget = staleTarget;
-            const wrongDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            const wrongDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1', includeKnownFamilies: true});
             assert.equal(wrongDetail.code, 'target-mismatch');
             assert.deepEqual(wrongDetail.target, staleTarget);
             assert.equal(wrongDetail.selection, null);
             assert.equal(wrongDetail.canConfirm, false);
+            assert.equal(Object.hasOwn(wrongDetail, 'knownFamilies'), false);
             const wrongConfirm = await onHost('confirmSeatFamily', {...confirmParams, target: staleTarget});
             assert.equal(wrongConfirm.status, 'refused');
             assert.equal(wrongConfirm.code, 'target-mismatch');
@@ -1825,6 +1834,10 @@ function jointWitnessScript(root) {
             assert.equal(afterCorrect.classification.family, 'claude');
             assert.equal(afterCorrect.activeDeclaration.family, 'gpt');
             assert.equal(afterCorrect.activeDeclaration.correction.family, 'claude');
+            const otherSeatChooser = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-2', includeKnownFamilies: true});
+            assert.equal(otherSeatChooser.activeDeclaration, null);
+            assert.deepEqual(otherSeatChooser.knownFamilies.filter(family => family === 'claude' || family === 'gpt'), ['claude', 'gpt']);
+            assert.equal(Object.hasOwn(await hostClientB.readSeatFamilyDetail({...query, includeKnownFamilies: true}), 'knownFamilies'), false);
             assert.equal(afterCorrect.correctionHistory[0].targetAdmissionId, firstAdmissionId);
             assert.equal((await hostClientB.readSeatFamilyDetail(query)).activeDeclaration.canCorrect, false);
             const serializedDetail = JSON.stringify(afterCorrect);
