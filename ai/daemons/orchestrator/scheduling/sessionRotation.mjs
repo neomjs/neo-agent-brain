@@ -39,6 +39,10 @@ import {
  *   through the read-only bind of the receiver's records (`readRotationRecord`). A record that ended on the
  *   host (`failed`, `skipped`, `unknown`) closes the receipt as `incomplete` (`receiver-<state>`) on this
  *   run, which ends the wake hold; without the bind, or with no record, the window stays the bound.
+ * - **A typed rotation nobody answers closes at its bound:** a `delivered` record proves the keystrokes ran,
+ *   not that a session started. With no successor marker `deliveredWithoutSuccessorMs` after the record's
+ *   `dispatchFinishedAt`, the receipt closes as `incomplete` (`no-successor-after-delivery`), which ends the
+ *   hold; a record without that time keeps the window.
  * - **`incomplete` is told:** an ERROR line alone reaches nobody, so one `defect-note:` per receipt reports
  *   what the plane knows (the receiver's end state and reason, or that no successor marker arrived) and
  *   asks for the seat's window to be checked before anyone starts a session by hand: a session may have
@@ -100,6 +104,34 @@ export function composeReceiverEndedRotationNote({identity, receipt, rotation, a
 }
 
 /**
+ * @summary Composes the defect note for a receipt whose typed rotation no session answered.
+ * @param {Object} options
+ * @param {String} options.identity The seat.
+ * @param {Object} options.receipt The handover: `{id, sentAt}`.
+ * @param {Object} options.rotation Its `sessionRotation` record.
+ * @param {Object} options.answer {@link readReceiverAnswer}'s `delivered` answer.
+ * @param {Number} options.deliveredWithoutSuccessorMs
+ * @returns {{subject: String, body: String, taggedConcepts: String[]}}
+ */
+export function composeUnansweredRotationNote({identity, receipt, rotation, answer, deliveredWithoutSuccessorMs}) {
+    const minutes = Math.round(deliveredWithoutSuccessorMs / 60000);
+
+    return {
+        subject: `defect-note: session rotation broke ${identity}: the receiver typed it, and no session answered its sunset handover ${receipt.id} within ${minutes} min`,
+        body   : [
+            `The receiver recorded the rotation delivered at ${answer.at}: its keystrokes ran, which does not prove a session started. No successor marker followed within ${minutes} min, so the plane closed the receipt, and the seat's wakes reach its old session again.`,
+            `- handover: ${receipt.id}, sent ${receipt.sentAt}`,
+            `- rotation: requested ${rotation.requestedAt ?? 'never'}, delivered ${rotation.deliveredAt}, typed ${answer.at}`,
+            '',
+            'Check the seat\'s window first. A session working there needs no second one: the typed one, or the old one a released wake resumed, which writes `[sunset rescinded]`.',
+            'If there is none, start one by hand, with a first prompt that says so, e.g.:',
+            `/context-recovery Fresh session for ${identity}, started by hand after your sunset handover ${receipt.id}: the host typed the rotation and no session answered it. Read the handover first.`
+        ].join('\n'),
+        taggedConcepts: ['defect-note', 'session-rotation']
+    }
+}
+
+/**
  * @summary Reads the receiver's answer for a request it accepted that nothing has settled yet.
  * @param {Object} options
  * @param {Function} [options.readRotationRecord]
@@ -130,6 +162,8 @@ async function askReceiver({readRotationRecord, read, route, identity, writeLog}
  * @param {Object} options.operatorPresence `{mode, until}` for the fresh session's prompt.
  * @param {Number} options.windowMs How long a receipt may wait for its fresh session.
  * @param {Number} options.minIntervalMs Minimum time between two requests of one seat.
+ * @param {Number} options.deliveredWithoutSuccessorMs How long a typed rotation may wait for its successor
+ *   marker, counted from the receiver's dispatch.
  * @param {Function} options.writeLog `(level, message)`.
  * @param {Function} [options.publishDefectNote] `(note) => Promise`, the mailbox publisher an `incomplete`
  *   record's note goes through.
@@ -141,7 +175,7 @@ async function askReceiver({readRotationRecord, read, route, identity, writeLog}
  * @param {Number} [options.now=Date.now()]
  * @returns {Promise<{requested: Number, completed: Number, refused: Number, incomplete: Number, waiting: Number}>}
  */
-export async function runSessionRotation({db, deliver, operatorPresence, windowMs, minIntervalMs, writeLog, publishDefectNote, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
+export async function runSessionRotation({db, deliver, operatorPresence, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, writeLog, publishDefectNote, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
     const nowIso   = new Date(now).toISOString(),
           sinceIso = new Date(now - 2 * windowMs - minIntervalMs).toISOString(),
           outcome  = {requested: 0, completed: 0, refused: 0, incomplete: 0, waiting: 0},
@@ -152,12 +186,12 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
         const asked  = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
               answer = await askReceiver({readRotationRecord, read: asked, route, identity, writeLog}),
               // the record read awaited, so a successor marker or another pass may have answered the receipt meanwhile
-              read           = answer?.answer === 'ended' ? readSunsetReceipt(db, identity, {sinceIso, nowIso}) : asked,
+              read           = ['ended', 'delivered'].includes(answer?.answer) ? readSunsetReceipt(db, identity, {sinceIso, nowIso}) : asked,
               receipt        = read?.receipt,
               rotation       = receipt?.sessionRotation,
               // an answer counts only for the request it was read for
               receiverAnswer = receipt?.id === asked?.receipt.id && rotation?.eventId === asked?.receipt.sessionRotation?.eventId ? answer : undefined,
-              verdict        = decideRotation({read, now, windowMs, minIntervalMs, receiverAnswer});
+              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer});
 
         if (verdict.action === 'none') continue;
 
@@ -190,14 +224,16 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
         }
 
         if (verdict.action === 'incomplete') {
-            const ended = receiverAnswer?.answer === 'ended';
+            const ended      = receiverAnswer?.answer === 'ended',
+                  unanswered = verdict.reason === 'no-successor-after-delivery';
 
             writeSessionRotation(db, receipt.id, {
                 ...rotation,
                 state       : 'incomplete',
                 reason      : verdict.reason,
                 incompleteAt: nowIso,
-                ...(ended ? {receiverState: receiverAnswer.state, receiverReason: receiverAnswer.reason, receiverEndedAt: receiverAnswer.at} : {})
+                ...(ended      ? {receiverState: receiverAnswer.state, receiverReason: receiverAnswer.reason, receiverEndedAt: receiverAnswer.at} : {}),
+                ...(unanswered ? {receiverDeliveredAt: receiverAnswer.at} : {})
             });
             writeLog('ERROR', `[Orchestrator] session-rotation: incomplete for ${identity} (${verdict.reason}), receipt ${receipt.id}`);
             outcome.incomplete++;
@@ -206,7 +242,9 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
             try {
                 await publishDefectNote?.(ended
                     ? composeReceiverEndedRotationNote({identity, receipt, rotation, answer: receiverAnswer})
-                    : composeIncompleteRotationNote({identity, receipt, rotation, windowMs, reason: verdict.reason}));
+                    : unanswered
+                        ? composeUnansweredRotationNote({identity, receipt, rotation, answer: receiverAnswer, deliveredWithoutSuccessorMs})
+                        : composeIncompleteRotationNote({identity, receipt, rotation, windowMs, reason: verdict.reason}));
             } catch (error) {
                 writeLog('WARN', `[Orchestrator] session-rotation: the incomplete note for ${identity} failed (${error.message}), receipt ${receipt.id}`);
             }

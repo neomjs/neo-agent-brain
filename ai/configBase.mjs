@@ -2222,13 +2222,23 @@ class ConfigBase extends ConfigProvider {
                      * bounds the hold where they show none.
                      * @type {Number}
                      */
-                    windowMs     : leaf(3 * HOUR_MS, 'NEO_SESSION_ROTATION_WINDOW_MS', 'number'),
+                    windowMs                   : leaf(3 * HOUR_MS, 'NEO_SESSION_ROTATION_WINDOW_MS', 'number'),
                     /**
                      * Minimum time between two rotation requests of one seat. A second receipt inside it
                      * is refused with its reason, so a seat that sunsets in a loop is not rotated in one.
                      * @type {Number}
                      */
-                    minIntervalMs: leaf(HOUR_MS / 2, 'NEO_SESSION_ROTATION_MIN_INTERVAL_MS', 'number')
+                    minIntervalMs              : leaf(HOUR_MS / 2, 'NEO_SESSION_ROTATION_MIN_INTERVAL_MS', 'number'),
+                    /**
+                     * How long a rotation the receiver typed may wait for its successor marker, counted from
+                     * the receiver's `dispatchFinishedAt`. A typed prompt proves the keystrokes ran, not that
+                     * a session started, and a fresh session sends its marker within a minute. So a receipt
+                     * still unanswered this long after the typing is recorded `incomplete`
+                     * (`no-successor-after-delivery`) instead of holding the seat's wakes for the rest of
+                     * `windowMs`.
+                     * @type {Number}
+                     */
+                    deliveredWithoutSuccessorMs: leaf(10 * 60 * 1000, 'NEO_SESSION_ROTATION_DELIVERED_WITHOUT_SUCCESSOR_MS', 'number')
                 },
                 /**
                  * Chroma daemon recycle policy. The orchestrator kills and respawns the supervised

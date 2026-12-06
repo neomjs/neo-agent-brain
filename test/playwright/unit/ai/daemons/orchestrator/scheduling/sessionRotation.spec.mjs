@@ -59,6 +59,7 @@ const SEAT       = '@neo-rotation-seat';
 const MIN        = 60 * 1000;
 const WINDOW_MS  = 3 * 60 * MIN;
 const MIN_GAP_MS = 30 * MIN;
+const TYPED_MS   = 10 * MIN;
 const NOW        = Date.parse('2026-11-13T22:00:00.000Z');
 const descriptor = TASK_REGISTRY.find(entry => entry.taskName === LANE);
 const at         = minutesAgo => new Date(NOW - minutesAgo * MIN).toISOString();
@@ -142,12 +143,13 @@ async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence 
     const sent    = [], logs = [], notes = [];
     const outcome = await runSessionRotation({
         db,
-        deliver          : async (subscription, envelope) => { sent.push({subscription, envelope}); return delivery },
+        deliver                    : async (subscription, envelope) => { sent.push({subscription, envelope}); return delivery },
         operatorPresence,
-        windowMs         : WINDOW_MS,
-        minIntervalMs    : MIN_GAP_MS,
-        writeLog         : (level, message) => logs.push({level, message}),
-        publishDefectNote: publishDefectNote || (async note => { notes.push(note) }),
+        windowMs                   : WINDOW_MS,
+        minIntervalMs              : MIN_GAP_MS,
+        deliveredWithoutSuccessorMs: TYPED_MS,
+        writeLog                   : (level, message) => logs.push({level, message}),
+        publishDefectNote          : publishDefectNote || (async note => { notes.push(note) }),
         readRotationRecord,
         waitsLogged,
         now
@@ -479,7 +481,8 @@ test.describe('session-rotation lane (#1383)', () => {
         expect(readReceiverAnswer({state: 'failed', outcomeReason: 'lost', dispatchFinishedAt: at(1)})).toEqual({answer: 'ended', state: 'failed', reason: 'lost', at: at(1)});
         expect(readReceiverAnswer({state: 'skipped'})).toMatchObject({answer: 'ended', state: 'skipped'});
         expect(readReceiverAnswer({state: 'unknown'})).toMatchObject({answer: 'ended', state: 'unknown'});
-        expect(readReceiverAnswer({state: 'delivered'})).toEqual({answer: 'delivered', state: 'delivered'});
+        expect(readReceiverAnswer({state: 'delivered', dispatchFinishedAt: at(2)})).toEqual({answer: 'delivered', state: 'delivered', at: at(2)});
+        expect(readReceiverAnswer({state: 'delivered'})).toEqual({answer: 'delivered', state: 'delivered', at: null});
         expect(readReceiverAnswer({state: 'pending', deferReason: 'screen-locked'})).toEqual({answer: 'waiting', state: 'pending', reason: 'screen-locked'});
         expect(readReceiverAnswer({state: 'dispatching'})).toMatchObject({answer: 'waiting', state: 'dispatching'});
         expect(readReceiverAnswer(null)).toEqual({answer: 'none'})
@@ -577,6 +580,88 @@ test.describe('session-rotation lane (#1383)', () => {
             expect(rotationOf(db, 'MESSAGE:receipt'), order).toMatchObject({state: 'completed', successorMessageId: 'MESSAGE:successor', newSessionId: 'session-fresh'});
             expect(notes, order).toEqual([])
         }
+    });
+
+    test('#2129 AC-1 + AC-4: a typed rotation no session answers within the bound closes the receipt, releases the hold, and is told once', async () => {
+        const db       = createGraph(),
+              eventId  = rotationEventId('MESSAGE:receipt'),
+              readOpen = () => readSunsetReceipt(db, SEAT, {sinceIso: at(2 * 180 + 30), nowIso: at(0)});
+
+        insertRoute(db);
+        insertSelfMessage(db, 'MESSAGE:receipt', 12, {sessionRotation: {state: 'requested', eventId, requestedAt: at(11), deliveredAt: at(11)}});
+
+        expect(holdsWakes({read: readOpen(), hasRotationRoute: true, now: NOW, windowMs: WINDOW_MS})).toBe(true);
+
+        const {outcome, notes, logs} = await runLane(db, {readRotationRecord: async () => ({state: 'delivered', dispatchFinishedAt: at(11)})});
+
+        expect(outcome.incomplete).toBe(1);
+        expect(rotationOf(db, 'MESSAGE:receipt')).toMatchObject({state: 'incomplete', reason: 'no-successor-after-delivery', receiverDeliveredAt: at(11)});
+        expect(logs.some(({level, message}) => level === 'ERROR' && message.includes('(no-successor-after-delivery)'))).toBe(true);
+        // eleven minutes into a three-hour window, the seat's wakes flow again
+        expect(holdsWakes({read: readOpen(), hasRotationRoute: true, now: NOW, windowMs: WINDOW_MS})).toBe(false);
+
+        expect(notes).toHaveLength(1);
+        expect(notes[0].subject).toBe(`defect-note: session rotation broke ${SEAT}: the receiver typed it, and no session answered its sunset handover MESSAGE:receipt within 10 min`);
+        expect(parseDefectNote(notes[0].subject)).toMatchObject({parseable: true, surface: 'session rotation'});
+        expect(notes[0].body).toContain(`delivered at ${at(11)}: its keystrokes ran, which does not prove a session started`);
+        expect(notes[0].body).toContain(`/context-recovery Fresh session for ${SEAT}, started by hand after your sunset handover MESSAGE:receipt`);
+        expect(notes[0].body).not.toMatch(/opened by the plane/);
+
+        const next = await runLane(db, {now: NOW + MIN, readRotationRecord: async () => { throw new Error('asked after the close') }});
+
+        expect(next.outcome).toEqual({requested: 0, completed: 0, refused: 0, incomplete: 0, waiting: 0});
+        expect(next.notes).toEqual([])
+    });
+
+    test('#2129 AC-2: inside the bound a typed rotation waits, a marker before or during the record read completes it, and a locked screen outlasts the bound', async () => {
+        const seed = (minutesAgo, db = createGraph()) => {
+            insertRoute(db);
+            insertSelfMessage(db, 'MESSAGE:receipt', minutesAgo + 1, {sessionRotation: {
+                state: 'requested', eventId: rotationEventId('MESSAGE:receipt'), requestedAt: at(minutesAgo), deliveredAt: at(minutesAgo)
+            }});
+            return db
+        };
+
+        const early = seed(5),
+              wait  = await runLane(early, {readRotationRecord: async () => ({state: 'delivered', dispatchFinishedAt: at(5)})});
+
+        expect(wait.outcome).toMatchObject({waiting: 1, incomplete: 0});
+        expect(rotationOf(early, 'MESSAGE:receipt')).toMatchObject({state: 'requested'});
+        expect(wait.notes).toEqual([]);
+
+        for (const order of ['before', 'during']) {
+            const db = seed(11);
+
+            if (order === 'before') insertSuccessor(db, 'MESSAGE:successor', 10, 'MESSAGE:receipt', SEAT, 'session-fresh');
+
+            const {outcome, notes} = await runLane(db, {readRotationRecord: async () => {
+                // the fresh session's marker lands while the lane awaits the receiver's record
+                insertSuccessor(db, 'MESSAGE:successor', 10, 'MESSAGE:receipt', SEAT, 'session-fresh');
+                return {state: 'delivered', dispatchFinishedAt: at(11)}
+            }});
+
+            expect(outcome, order).toMatchObject({completed: 1, incomplete: 0});
+            expect(notes, order).toEqual([])
+        }
+
+        const locked = seed(60),
+              held   = await runLane(locked, {readRotationRecord: async () => ({state: 'pending', deferReason: 'screen-locked'})});
+
+        expect(held.outcome).toMatchObject({waiting: 1, incomplete: 0});
+        expect(rotationOf(locked, 'MESSAGE:receipt')).toMatchObject({state: 'requested'})
+    });
+
+    test('#2129 AC-3: a typed rotation whose record lacks its dispatch time keeps the window', async () => {
+        const db = createGraph();
+
+        insertRoute(db);
+        insertSelfMessage(db, 'MESSAGE:receipt', 120, {sessionRotation: {state: 'requested', eventId: rotationEventId('MESSAGE:receipt'), requestedAt: at(119), deliveredAt: at(119)}});
+
+        const {outcome, notes} = await runLane(db, {readRotationRecord: async () => ({state: 'delivered'})});
+
+        expect(outcome).toMatchObject({waiting: 1, incomplete: 0});
+        expect(rotationOf(db, 'MESSAGE:receipt')).toMatchObject({state: 'requested'});
+        expect(notes).toEqual([])
     });
 
     test('#1871: skipped and unknown close the receipt as failed does', async () => {
