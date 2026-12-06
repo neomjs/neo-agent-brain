@@ -5,7 +5,10 @@ import {
 import {createFleetRegistryBridge}  from './createFleetRegistryBridge.mjs';
 import {
     parseAdmittedBindingQuery,
-    validateAdmittedBindingProjection
+    parseSeatFamilyDetailQuery,
+    seatFamilyDetailUnavailable,
+    validateAdmittedBindingProjection,
+    validateSeatFamilyDetail
 } from './familyAdmittedBindingContract.mjs';
 import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
 import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
@@ -16,7 +19,7 @@ import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWir
  * @type {String}
  */
 const UNREACHABLE = 'fleet: the plane did not answer';
-/** @summary Maximum wait for a fresh admitted-binding projection. */
+/** @summary Maximum wait for a bounded binding read or lifecycle response. */
 const ADMITTED_BINDING_TIMEOUT_MS = 5000;
 
 /**
@@ -42,7 +45,7 @@ const ADMITTED_BINDING_TIMEOUT_MS = 5000;
  * @param {String}   options.baseUrl     The plane base; the client addresses `<baseUrl>/fleet`.
  * @param {String}   options.credential  The fleet-surface credential; empty refuses every call unsent.
  * @param {Function} [options.fetchImpl] Injection seam for tests; defaults to the global `fetch`.
- * @returns {{defineAgent: Function, readAdmittedBinding: Function}}
+ * @returns {Object} Host client for registration, binding reads, and family lifecycle operations.
  * @throws {TypeError} When `<baseUrl>/fleet` fails the shared secure-endpoint policy.
  */
 export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalThis.fetch}) {
@@ -97,7 +100,31 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
 
     const bridge = createFleetRegistryBridge(request => sendWire(request), {transportFailureMessage: UNREACHABLE});
 
+    /** @summary Sends a typed act over the same fleet-surface credential as a binding read. */
+    const manualAct = async (method, params) => {
+        if (!credential) return {status: 'refused', code: 'fleet-credential-unavailable',
+            kind: method === 'confirmSeatFamily' ? 'confirm' : 'correct', seatId: params.seatId,
+            operationId: null, digest: null, receipt: null};
+        const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
+        const client = createFleetRegistryBridge(request => sendWire(request, null, signal), {transportFailureMessage: UNREACHABLE});
+        return client[method](params);
+    };
+
     return {
+        /**
+         * @summary Submits a selected confirmation with independently admitted plane authority.
+         * @param {Object} params Closed manual family confirmation.
+         * @returns {Promise<Object>}
+         */
+        confirmSeatFamily: params => manualAct('confirmSeatFamily', params),
+
+        /**
+         * @summary Submits a selected correction to the original declaration on the plane.
+         * @param {Object} params Closed manual family correction.
+         * @returns {Promise<Object>}
+         */
+        correctSeatFamily: params => manualAct('correctSeatFamily', params),
+
         /**
          * @summary Define a seat on the plane, which records its operator from its own admission.
          * @param {Object} definition The operator's definition, credential included.
@@ -153,6 +180,25 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
                 return {state: 'refused', code: 'removal-result-invalid'};
             } catch {
                 return {state: 'refused', code: 'removal-publication-unavailable'};
+            }
+        },
+
+        /**
+         * @summary Reads the selected family projection from the connected plane's Fleet surface.
+         * @param {Object} request Closed exact binding query.
+         * @returns {Promise<Readonly<Object>>}
+         */
+        async readSeatFamilyDetail(request) {
+            const query = parseSeatFamilyDetailQuery(request);
+            if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+            if (!credential) return seatFamilyDetailUnavailable({...query, code: 'fleet-credential-unavailable'});
+
+            try {
+                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
+                const client = createFleetRegistryBridge(request => sendWire(request, null, signal), {transportFailureMessage: UNREACHABLE});
+                return validateSeatFamilyDetail(await client.fleetSeatFamilyDetail(query), query);
+            } catch {
+                return seatFamilyDetailUnavailable({...query, code: 'family-detail-unavailable'});
             }
         },
 

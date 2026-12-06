@@ -14,11 +14,11 @@ export const SEAT_CREATING_METHODS = Object.freeze(['defineAgent']);
 
 /**
  * The verbs that receive the server-stamped admission (`{ownerPrincipal}`) as their second argument:
- * seat creation, manual family acts, and completed managed removal, so caller params never supply
+ * seat creation, manual family acts and Detail authority reads, and completed managed removal, so caller params never supply
  * provenance or operator authority.
  * @type {String[]}
  */
-export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetManagedRemoval']);
+export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail', 'fleetManagedRemoval']);
 
 /**
  * @summary Negotiate one transport-delivered Fleet request, then route it through the
