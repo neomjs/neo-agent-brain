@@ -1435,43 +1435,39 @@ export class Orchestrator extends Base {
      * @returns {Promise<Object[]>} Per-service control outcomes, or `[]` when nothing was routed.
      */
     async consumeContainerHealthDecisions(result) {
-        if (result?.status !== 'written' || this.authorityLeaseLost || !this.containerHealthControllerService) {
+        if (result?.status !== 'written' || this.authorityLeaseLost) {
             return [];
         }
 
-        if (this.deploymentRuntimeAccessService?.runtimeAccessConfig?.enabled !== true) {
-            return [];
-        }
+        let outcomes = null;
 
-        // LIVE re-pulse, not another read of the latch, and the distinction is the whole point.
-        // `authorityLeaseLost` is set by `pulseAuthorityLease` once at poll start, so it reports what
-        // was true when the sweep began. A predecessor paused past the lease TTL — a long GC pause, a
-        // suspended VM — resumes with that latch still `false` after a successor has already reclaimed
-        // the lease, and would then restart a container on a plane it no longer owns. Every other
-        // deferred-write fence in this class re-reads the latch, which is adequate when the effect is a
-        // stale fact file and is NOT adequate for a privileged lifecycle write: two orchestrators
-        // restarting the same containers is the failure this lease exists to prevent.
-        //
-        // `pulse()` touches the lease itself, so `held` is an answer about the present rather than
-        // about the start of the sweep. Anything else — `lost` or `contended` — declines to act;
-        // unverified is not held, and the next cadence re-observes an unhealthy service anyway.
-        if (this.pulseAuthorityLease() !== 'held') {
-            return [];
-        }
+        if (this.containerHealthControllerService && this.deploymentRuntimeAccessService?.runtimeAccessConfig?.enabled === true) {
+            // LIVE re-pulse, not another read of the latch, and the distinction is the whole point.
+            // `authorityLeaseLost` is set by `pulseAuthorityLease` once at poll start, so it reports what
+            // was true when the sweep began. A predecessor paused past the lease TTL — a long GC pause, a
+            // suspended VM — resumes with that latch still `false` after a successor has already reclaimed
+            // the lease, and would then restart a container on a plane it no longer owns. Every other
+            // deferred-write fence in this class re-reads the latch, which is adequate when the effect is a
+            // stale fact file and is NOT adequate for a privileged lifecycle write: two orchestrators
+            // restarting the same containers is the failure this lease exists to prevent.
+            //
+            // `pulse()` touches the lease itself, so `held` is an answer about the present rather than
+            // about the start of the sweep. Anything else — `lost` or `contended` — declines to act;
+            // unverified is not held, and the next cadence re-observes an unhealthy service anyway.
+            if (this.pulseAuthorityLease() !== 'held') {
+                return [];
+            }
 
-        let outcomes;
-
-        try {
-            outcomes = await this.containerHealthControllerService.consumeSnapshot({snapshot: result.snapshot});
-        } catch (error) {
-            this.writeLog('ERROR', `[Orchestrator] Container-health control cycle failed: ${error.message}`);
-
-            return [];
+            try {
+                outcomes = await this.containerHealthControllerService.consumeSnapshot({snapshot: result.snapshot});
+            } catch (error) {
+                this.writeLog('ERROR', `[Orchestrator] Container-health control cycle failed: ${error.message}`);
+            }
         }
 
         await reconcileSnapshotDefects({orchestrator: this, snapshot: result.snapshot, outcomes});
 
-        return outcomes;
+        return outcomes ?? [];
     }
 
     /**

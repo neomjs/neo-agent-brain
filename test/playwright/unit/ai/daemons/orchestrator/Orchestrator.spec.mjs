@@ -3575,6 +3575,17 @@ test.describe('#1756 — Orchestrator defect-note publisher and DiskPressureDefe
             });
             expect(published).toHaveLength(2);
             expect(published[1].subject).toBe('defect-note: [recovered] identity-publication broke non-ready on plane neo-local-canonical (publication-not-provisioned)');
+
+            // Non-Docker / runtime-access-disabled planes still reconcile HTTP-probed identity-publication alarms.
+            orchestrator.deploymentRuntimeAccessService.runtimeAccessConfig = {enabled: false, allowedServices: []};
+            clockMs += 60_000;
+            const disabledOutcomes = await orchestrator.consumeContainerHealthDecisions(nonReadySnapshot);
+            expect(disabledOutcomes).toEqual([]);
+            expect(published).toHaveLength(2);
+            clockMs += 5 * 60 * 1000;
+            await orchestrator.consumeContainerHealthDecisions(nonReadySnapshot);
+            expect(published).toHaveLength(3);
+            expect(published[2].subject).toBe('defect-note: identity-publication broke non-ready on plane neo-local-canonical (publication-not-provisioned)');
         } finally {
             orchestrator.destroy();
             fs.removeSync(tmpDir);
