@@ -1,7 +1,7 @@
 import Base                                           from './Base.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE }                from './constants.mjs';
 import { isDisposableStorePath, isTestRunnerContext } from '../../services/shared/storeWriteGuard.mjs';
-import {assertIdentityPublicationAbsent, assertOrdinaryGraphMutation}
+import {assertIdentityPublicationAbsent, assertOrdinaryGraphMutation, IDENTITY_PUBLICATION_CENSUS_INDEX_SQL}
     from '../identityPublicationProtection.mjs';
 
 const GRAPH_SCHEMA_VERSION                   = 1;
@@ -165,6 +165,7 @@ class SQLite extends Base {
         `);
 
         this.migrateLegacyGraphColumns();
+        this.db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
 
         // The Delta Log Hardware Mechanism mimicking Global Broadcast matrices securely natively without network payloads cleanly!
         this.db.exec(`
