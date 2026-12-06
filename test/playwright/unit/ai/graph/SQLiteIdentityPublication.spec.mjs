@@ -1,11 +1,13 @@
-import {setup}                    from '../../../setup.mjs';
-import Neo                        from 'neo.mjs/src/Neo.mjs';
-import * as core                  from 'neo.mjs/src/core/_export.mjs';
-import {test, expect}             from '@playwright/test';
-import {mkdtempSync, rmSync}      from 'node:fs';
-import {tmpdir}                   from 'node:os';
-import {join}                     from 'node:path';
-import SQLite                     from '../../../../../ai/graph/storage/SQLite.mjs';
+import {setup}               from '../../../setup.mjs';
+import Neo                   from 'neo.mjs/src/Neo.mjs';
+import * as core             from 'neo.mjs/src/core/_export.mjs';
+import {test, expect}        from '@playwright/test';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir}              from 'node:os';
+import {join}                from 'node:path';
+import SQLite                from '../../../../../ai/graph/storage/SQLite.mjs';
+import {readIdentityPublicationCensus}
+                                  from '../../../../../ai/graph/identityPublicationProtection.mjs';
 import {fenceIdentityPublication} from '../../../../../ai/services/memory-core/helpers/identityPublicationFence.mjs';
 
 setup({appConfig: {name: 'SQLiteIdentityPublicationTest'}});
@@ -65,6 +67,104 @@ test('opening an existing graph installs publication census indexes with no grap
     expect(storage.db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_%_publication_census' ORDER BY name").all())
         .toEqual([{name: 'idx_edges_publication_census'}, {name: 'idx_nodes_publication_census'}]);
     expect(physical()).toEqual(before);
+});
+
+test('initSchema rebuilds stale publication census predicates in place without touching graph rows or GraphLog (#2151)', () => {
+    const readCensusIndexes = () => storage.db.prepare(`
+        SELECT name, sql, rootpage FROM sqlite_master
+        WHERE type = 'index' AND name IN ('idx_nodes_publication_census', 'idx_edges_publication_census')
+        ORDER BY name
+    `).all();
+    const expected = Object.fromEntries(readCensusIndexes().map(row => [row.name, row.sql]));
+
+    node('existing-class', 'CLASS');
+    node('other-class', 'CLASS');
+    node('identity-family-founding-fixture', 'IDENTITY_FAMILY_FOUNDING');
+    edge('ordinary-relation', 'existing-class', 'other-class');
+
+    storage.db.exec(`
+        DROP INDEX idx_nodes_publication_census;
+        DROP INDEX idx_edges_publication_census;
+        CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE id LIKE 'identity-family-%';
+        CREATE INDEX idx_edges_publication_census ON Edges(id) WHERE id LIKE 'identity-family-%';
+    `);
+
+    const before               = physical();
+    const versionBeforeRebuild = storage.db.pragma('schema_version', {simple: true});
+
+    storage.initSchema();
+
+    const afterRebuild        = readCensusIndexes();
+    const versionAfterRebuild = storage.db.pragma('schema_version', {simple: true});
+
+    // AC-1: stale sqlite_master.sql definitions are replaced with the current definitions.
+    expect(Object.fromEntries(afterRebuild.map(row => [row.name, row.sql]))).toEqual(expected);
+    // Positive control for AC-3: a real rebuild increments SQLite's schema_version header.
+    expect(versionAfterRebuild).toBeGreaterThan(versionBeforeRebuild);
+    // AC-4: graph rows and GraphLog are untouched by the rebuild.
+    expect(physical()).toEqual(before);
+
+    // AC-2: the rebuilt indexes satisfy the census EXPLAIN QUERY PLAN assertions.
+    const plans  = [];
+    const reader = {prepare(sql) {
+        const statement = storage.db.prepare(sql);
+        const bindings  = sql.includes('?') ? ['identity-family-founding-fixture', 'identity-family-founding-fixture'] : [];
+        plans.push(...storage.db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...bindings).map(row => row.detail));
+        return statement;
+    }};
+    const census = readIdentityPublicationCensus(reader);
+
+    expect(census.hasEdges).toBe(false);
+    expect(census.nodes.map(row => row.id)).toEqual(['identity-family-founding-fixture']);
+    expect(plans).toEqual(expect.arrayContaining([
+        expect.stringContaining('USING INDEX idx_nodes_publication_census'),
+        expect.stringContaining('USING INDEX idx_edges_publication_census')
+    ]));
+
+    // AC-3: reopening / re-running initSchema on unchanged definitions performs no rebuild.
+    storage.initSchema();
+    expect(storage.db.pragma('schema_version', {simple: true})).toBe(versionAfterRebuild);
+    expect(readCensusIndexes()).toEqual(afterRebuild);
+    expect(physical()).toEqual(before);
+});
+
+test('reopening an on-disk graph rebuilds only stale census indexes and leaves current ones untouched (#2151)', async () => {
+    const dir    = mkdtempSync(join(tmpdir(), 'neo-census-index-'));
+    const dbPath = join(dir, 'graph.sqlite');
+
+    try {
+        const first = Neo.create(SQLite, {dbPath});
+        await first.ready();
+        first.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)')
+            .run('founder', JSON.stringify({id: 'founder', label: 'IDENTITY_FAMILY_FOUNDING'}));
+        first.db.exec(`
+            DROP INDEX idx_nodes_publication_census;
+            CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE id LIKE 'identity-family-%';
+        `);
+        const staleEdgeRow   = first.db.prepare("SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_publication_census'").get();
+        const beforeGraphLog = first.db.prepare('SELECT * FROM GraphLog ORDER BY rowid').all();
+        const beforeVersion  = first.db.pragma('schema_version', {simple: true});
+        first.destroy();
+
+        const second = Neo.create(SQLite, {dbPath});
+        await second.ready();
+        const rebuiltVersion = second.db.pragma('schema_version', {simple: true});
+        const afterEdgeRow   = second.db.prepare("SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_publication_census'").get();
+        const afterNodeRow   = second.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_nodes_publication_census'").get();
+
+        expect(rebuiltVersion).toBeGreaterThan(beforeVersion);
+        expect(afterNodeRow.sql).toContain('json_valid(Nodes.data)');
+        expect(afterEdgeRow).toEqual(staleEdgeRow);
+        expect(second.db.prepare('SELECT * FROM GraphLog ORDER BY rowid').all()).toEqual(beforeGraphLog);
+        second.destroy();
+
+        const third = Neo.create(SQLite, {dbPath});
+        await third.ready();
+        expect(third.db.pragma('schema_version', {simple: true})).toBe(rebuiltVersion);
+        third.destroy();
+    } finally {
+        rmSync(dir, {recursive: true, force: true});
+    }
 });
 
 test('ordinary node inserts refuse reserved IDs and labels without retaining earlier writes or GraphLog', () => {
