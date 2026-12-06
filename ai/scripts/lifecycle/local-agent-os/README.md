@@ -223,6 +223,20 @@ docker compose --env-file .env \
   --profile cloud exec mc-server cat /app/.neo-revision
 ```
 
+A plane updated this way never runs setup, so it never provisions identity-publication trust (class 9)
+by itself. After the cut, from the same checkout and shell, run once with the plane's reviewed founding
+input. The founding install is one-way, so it takes only a reviewed file, or `empty` for a plane that has
+no founding families:
+
+```sh
+node ai/scripts/setup/firstRun.mjs --publication-only \
+  --identity-founding <reviewed-founding.json> --plane-credential <plane-pat-file>
+```
+
+It reads the compose files and the env carrier from the running `mc-server`, changes only the carrier's
+publication keys, and leaves a matched carrier byte-identical on a re-run. Its JSON answer reports the
+founding as installed before the Fleet publisher has admitted a baseline; reviews classify once it has.
+
 ## Bind the host Fleet transport to this plane
 
 The local canonical ingress is `http://127.0.0.1:3102`. Declare it in the

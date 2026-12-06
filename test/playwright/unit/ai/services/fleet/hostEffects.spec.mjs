@@ -18,6 +18,7 @@ import {
     probePort,
     recordConsent,
     recordVerification,
+    patchEnvFile,
     renderEnvFile,
     runFleetPublicationJournal,
     settleReceipt
@@ -491,6 +492,12 @@ test.describe('hostEffects', () => {
         expect(() => renderEnvFile({'not-a-key': 'x'})).toThrow(/is not an env name/);
         expect(() => renderEnvFile({A: 'one\ntwo'})).toThrow(/single-line/);
         expect(() => renderEnvFile(['A=1'])).toThrow(/must be an object/);
+
+        // a hand-written carrier keeps every other line; an entry replaces its first line, drops repeats, or is appended
+        const handWritten = '# operator\nB="kept as is"\nA=old\nC=${FROM_SHELL}\nA=repeat\n\n';
+        expect(patchEnvFile(handWritten, {A: 'new', Z: 'added'})).toBe('# operator\nB="kept as is"\nA=new\nC=${FROM_SHELL}\n\nZ=added\n');
+        expect(patchEnvFile(patchEnvFile(handWritten, {A: 'new'}), {A: 'new'})).toBe(patchEnvFile(handWritten, {A: 'new'}));
+        expect(() => patchEnvFile(handWritten, {A: 'one\ntwo'})).toThrow(/single-line/);
 
         const server = net.createServer();
 

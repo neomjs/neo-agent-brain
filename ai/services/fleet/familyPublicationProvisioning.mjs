@@ -5,7 +5,14 @@ import {acquireFileLease, FileLeaseHeldError} from '../../daemons/shared/fileLea
 import {stringifyCanonicalJson}               from '../shared/canonicalJson.mjs';
 import {familyLineageHead}                    from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier}      from '../shared/identityPublicationOperation.mjs';
-import {compileIdentityPublicationBoot}       from '../memory-core/helpers/identityPublicationBoot.mjs';
+import {
+    compileFoundingFamilySeed,
+    isFoundingInput
+}                                             from '../../graph/identityFoundingSeed.mjs';
+import {
+    compileIdentityPublicationBoot,
+    decodeIdentityPublicationBootJson
+}                                             from '../memory-core/helpers/identityPublicationBoot.mjs';
 import {
     initializeFamilyPublicationJournal,
     verifyFamilyPublicationJournalCustody
@@ -300,16 +307,62 @@ export async function observePlaneLineage(readLineage, expectedTarget) {
 }
 
 /**
+ * @summary The founding input as the env carrier holds it and Memory Core installs it: the canonical JSON
+ * of a valid `{seed, sourceRevision}`.
+ * @param {String|Object} value Carrier text, or a decoded founding input such as a reviewed file's content.
+ * @returns {String|null} The canonical text, or `null` when the value is no valid founding input.
+ */
+export function foundingCarrierText(value) {
+    try {
+        const input = typeof value === 'string' ? decodeIdentityPublicationBootJson(value) : value;
+        return isFoundingInput(input) ? stringifyCanonicalJson(input) : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * @summary The founding input of a plane that has nothing to found: the empty compiled seed. Setup supplies it
+ * only to a plane it proves fresh, or when the operator names it; on a plane with history it is a one-way choice.
+ */
+export const EMPTY_FOUNDING_TEXT = foundingCarrierText({seed: compileFoundingFamilySeed({identities: [], subjects: []}), sourceRevision: 'empty-founding-seed'});
+
+/**
+ * @summary Whether Memory Core installed the expected founding input, read from its publication snapshot.
+ * Until the Fleet publisher admits a baseline the snapshot answers `membership-unknown` and shows only the
+ * founding digest; the source revision becomes readable with `foundingProvenance`. An installed founding is
+ * therefore not restored reviews: those wait for the baseline, which `baseline` reports.
+ * @param {Object|null} snapshot The `get_identity_publication_snapshot` answer, `null` when unreadable.
+ * @param {String|null} foundingText The expected canonical founding input.
+ * @returns {Readonly<{kind: 'installed'|'refused'|'unavailable', code: String|null, baseline: Boolean}>}
+ */
+export function classifyFoundingObservation(snapshot, foundingText) {
+    if (!foundingText) return Object.freeze({baseline: false, code: 'founding-input-required', kind: 'refused'});
+    const {seed, sourceRevision} = JSON.parse(foundingText);
+    if (snapshot?.state !== 'available' && snapshot?.code !== 'membership-unknown') {
+        const code = typeof snapshot?.code === 'string' && snapshot.code ? snapshot.code : 'publication-snapshot-unavailable';
+        return Object.freeze({baseline: false, code, kind: code.startsWith('founding-') ? 'refused' : 'unavailable'});
+    }
+    const provenance = snapshot.snapshot?.foundingProvenance;
+    if (snapshot.publicationObservation?.founding?.digest !== seed.digest) return Object.freeze({baseline: false, code: 'founding-digest-mismatch', kind: 'refused'});
+    if (provenance && provenance.sourceRevision !== sourceRevision) return Object.freeze({baseline: false, code: 'founding-provenance-mismatch', kind: 'refused'});
+    return Object.freeze({baseline: snapshot.state === 'available', code: null, kind: 'installed'});
+}
+
+/**
  * @summary Distinguishes positively proved first provisioning (`absent`) from pair-checked existing trust
  * (`bound`/`reserved`) and unproved existing custody or malformed carrier configuration (`refused`).
+ * A valid founding payload travels with the trust it was written beside; one without BOOT is refused.
  * @param {Object} options
  * @returns {{state: 'absent'|'reserved'|'bound'|'refused', env: Object|null, code: String|null, reason: String|null}}
  */
 export function inspectPreservedPublicationEnv({envFile, target, secretsDir, record} = {}) {
-    const refuse   = (code, reason) => ({code, env: null, reason, state: 'refused'});
-    const boundEnv = (bootJson, signerHostFile, signerFile = PUBLICATION_SIGNER_CONTAINER_PATH) => ({
+    let carrierFounding = null;
+    const refuse       = (code, reason) => ({code, env: null, reason, state: 'refused'});
+    const withFounding = env => carrierFounding ? {...env, NEO_IDENTITY_PUBLICATION_FOUNDING: carrierFounding} : env;
+    const boundEnv     = (bootJson, signerHostFile, signerFile = PUBLICATION_SIGNER_CONTAINER_PATH) => ({
         code  : null,
-        env   : {NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: signerFile, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile, NEO_IDENTITY_PUBLICATION_BOOT: bootJson},
+        env   : withFounding({NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: signerFile, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile, NEO_IDENTITY_PUBLICATION_BOOT: bootJson}),
         reason: null,
         state : 'bound'
     });
@@ -329,13 +382,17 @@ export function inspectPreservedPublicationEnv({envFile, target, secretsDir, rec
             bootJson       = readVar('NEO_IDENTITY_PUBLICATION_BOOT'),
             signerHostFile = readVar('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE'),
             signerFile     = readVar('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE'),
+            foundingText   = readVar('NEO_IDENTITY_PUBLICATION_FOUNDING'),
             hasBoot        = Boolean(bootJson && bootJson !== 'null'),
             hasSignerHost  = Boolean(signerHostFile && signerHostFile !== '/dev/null'),
-            hasSignerFile  = Boolean(signerFile);
+            hasSignerFile  = Boolean(signerFile),
+            hasFounding    = Boolean(foundingText && foundingText !== 'null');
 
-        if (hasBoot || hasSignerHost || hasSignerFile) {
+        if (hasBoot || hasSignerHost || hasSignerFile || hasFounding) {
             if (!normalized) return refuse('target-invalid', 'existing publication trust in env carrier cannot be verified without bound target coordinates');
-            if (!hasBoot) return refuse('carrier-publication-malformed', 'env carrier binds a publication signer path without a valid NEO_IDENTITY_PUBLICATION_BOOT descriptor');
+            if (!hasBoot) return refuse('carrier-publication-malformed', 'env carrier binds a publication signer path or founding payload without a valid NEO_IDENTITY_PUBLICATION_BOOT descriptor');
+            if (hasFounding && foundingCarrierText(foundingText) !== foundingText) return refuse('carrier-publication-malformed', 'env carrier holds a malformed NEO_IDENTITY_PUBLICATION_FOUNDING payload');
+            carrierFounding = hasFounding ? foundingText : null;
 
             let compiled;
             try { compiled = compileIdentityPublicationBoot(bootJson, normalized); }
@@ -344,7 +401,7 @@ export function inspectPreservedPublicationEnv({envFile, target, secretsDir, rec
 
             if (!compiled.descriptor.trust?.length) {
                 if (hasSignerHost || hasSignerFile) return refuse('carrier-publication-malformed', 'reservation boot carrier unexpectedly binds private signer mount entries');
-                if (!record?.class9?.current?.generate) return {code: null, env: {NEO_IDENTITY_PUBLICATION_BOOT: bootJson}, reason: null, state: 'reserved'};
+                if (!record?.class9?.current?.generate) return {code: null, env: withFounding({NEO_IDENTITY_PUBLICATION_BOOT: bootJson}), reason: null, state: 'reserved'};
             } else {
                 if (!hasSignerHost || !hasSignerFile) return refuse('custody-binding-missing', 'env carrier carries bound publication trust without signer mount paths');
                 const custody = inspectPrivateCustodyFile({

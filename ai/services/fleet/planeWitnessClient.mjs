@@ -140,6 +140,12 @@ export function createPlaneWitnessClient({endpoint, credential = '', timeoutMs =
          * @returns {Promise<Object>} Lineage state `{state, target?, issuer?, reservation?, head?, fingerprint?, code?}`.
          */
         publicationLineage: () => callTool('get_identity_publication_lineage', {}),
+        /**
+         * @summary Reads Memory Core's identity publication snapshot: class 9 is complete only when its founding
+         * digest and source revision match the setup input, since lineage stays healthy through a founding refusal.
+         * @returns {Promise<Object>} The snapshot, or the plane's named refusal.
+         */
+        publicationSnapshot: () => callTool('get_identity_publication_snapshot', {}),
         async close() {
             const candidate = session;
 

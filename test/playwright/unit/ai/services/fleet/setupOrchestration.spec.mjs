@@ -23,7 +23,7 @@ import {
     withClass9Failure,
     withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
-import {expectedLineageHead}                               from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
+import {EMPTY_FOUNDING_TEXT, expectedLineageHead}          from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
 import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
 import {compileIdentityPublicationBoot}                    from '../../../../../../ai/services/memory-core/helpers/identityPublicationBoot.mjs';
 import {extractReceiverDeclaration, parseLaunchAgentPlist} from '../../../../../../ai/services/fleet/wakeReceiverPlist.mjs';
@@ -1184,6 +1184,7 @@ test.describe('setupOrchestration', () => {
                         createPlaneClient: plane,
                         publication      : {
                             setupRoot,
+                            founding   : EMPTY_FOUNDING_TEXT,
                             readLineage: async () => lineageFailure
                         }
                     });
@@ -1252,6 +1253,7 @@ test.describe('setupOrchestration', () => {
                 createPlaneClient: plane,
                 publication     : {
                     setupRoot,
+                    founding   : EMPTY_FOUNDING_TEXT,
                     readLineage: async () => ({state: 'unadmitted', code: 'publication-not-provisioned', target: mcTarget})
                 }
             });
@@ -1310,6 +1312,14 @@ test.describe('setupOrchestration', () => {
                 createPlaneClient: plane,
                 publication     : {
                     setupRoot,
+                    founding    : EMPTY_FOUNDING_TEXT,
+                    // the plane before a baseline: the installed founding shows as its digest only
+                    readSnapshot: async () => {
+                        const founding = (await fs.readFile(run.layout.envFile, 'utf8')).match(/^NEO_IDENTITY_PUBLICATION_FOUNDING=(.*)$/m)?.[1];
+                        return founding && mcBootText
+                            ? {state: 'unavailable', code: 'membership-unknown', publicationObservation: {founding: {digest: JSON.parse(founding).seed.digest, revision: 1}}}
+                            : {state: 'unavailable', code: 'publication-not-provisioned'};
+                    },
                     readLineage: async () => {
                         if (!mcBootText) {
                             return {state: 'unadmitted', code: 'publication-not-provisioned', target: mcTarget};

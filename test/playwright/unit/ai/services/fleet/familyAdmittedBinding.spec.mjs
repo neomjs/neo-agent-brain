@@ -1416,7 +1416,8 @@ function jointWitnessScript(root) {
                             } else if (bootJson) {
                                 reserveBootJson = bootJson;
                             }
-                            await bootMc(bootJson);
+                            // the real Memory Core boots on the founding the setup carrier delivers, never out of band
+                            await bootMc(bootJson, parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING ?? null);
                         }
                         return {stdout: '', stderr: ''};
                     },
@@ -1433,9 +1434,11 @@ function jointWitnessScript(root) {
                 await bootMc(null);
                 const readLineage = async () => readIdentityPublicationLineage(db, activeBootJson, target);
                 const provResult  = await provisionPublicationInSetup({
-                    host      : setupHost,
-                    layout    : setupLayout,
+                    founding    : foundingText,
+                    host        : setupHost,
+                    layout      : setupLayout,
                     readLineage,
+                    readSnapshot: async () => readIdentityPublicationSnapshot(db, {bootText: activeBootJson, target}),
                     record,
                     recordPath,
                     setupRoot,

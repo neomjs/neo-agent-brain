@@ -13,7 +13,7 @@ import {hostLayout, productionObservers}                        from '../../../.
 import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
 import {initializeFamilyPublicationJournal}                     from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
 import {
-    DEFAULT_PUBLICATION_ISSUER, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
+    DEFAULT_PUBLICATION_ISSUER, EMPTY_FOUNDING_TEXT, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
     buildBootDescriptor, deriveEd25519Spki, expectedLineageHead, inspectPrivateCustodyFile,
     provisionFamilyPublicationTrust, resolveOriginalProvisioningRun, writePrivateCustodyFile
 } from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
@@ -27,8 +27,11 @@ import {
     findReceipt, retireCurrentProof, setupRecordPath, withClass9, withClass9Failure, withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
 import {consumeIdentityPublicationBoot, readIdentityPublicationLineage, verifyIdentityPublicationInTransaction} from '../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
+import {readIdentityPublicationSnapshot}                                                                        from '../../../../../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs';
+import {installIdentityFoundingSource}                                                                          from '../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
 import {fenceIdentityPublication}                                                                               from '../../../../../../ai/services/memory-core/helpers/identityPublicationFence.mjs';
 import {stringifyCanonicalJson}                                                                                 from '../../../../../../ai/services/shared/canonicalJson.mjs';
+import {compileFoundingFamilySeed}                                                                              from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {target as mcTarget}                                                                                     from './fixtures/familyPublicationFixture.mjs';
 
 const
@@ -44,6 +47,12 @@ const
     PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs',
     target                  = {...mcTarget, endpoint: 'http://127.0.0.1:3102'},
     COLD             = new Error('connect ECONNREFUSED 127.0.0.1:3102');
+
+// the operator's reviewed founding input, which a plane with history needs before class 9 binds it
+const FOUNDING = stringifyCanonicalJson({sourceRevision: 'reviewed-rev-1', seed: compileFoundingFamilySeed({
+    identities: [{id: '@founder', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'claude'}}],
+    subjects  : [{identityKey: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900001'}}]
+})});
 
 const openMcDatabase = (filePath = ':memory:') => {
     const db = new Database(filePath);
@@ -223,7 +232,7 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
         composeLog     = [],
         envLog         = [],
         journalLog     = [];
-    let bootText = null, tick = 0, lastMountedDir = null;
+    let bootText = null, foundingFailure = null, tick = 0, lastMountedDir = null;
 
     await fs.mkdir(fleetVolumeDir, {recursive: true, mode: 0o700});
 
@@ -250,6 +259,10 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
                 if (parsedEnv.NEO_WAKE_RECEIVER_RECORDS_HOST_DIR) lastMountedDir = parsedEnv.NEO_WAKE_RECEIVER_RECORDS_HOST_DIR;
                 const diskSnapshot = await fs.readFile(recordPath, 'utf8').then(JSON.parse, () => null);
                 const mcWitness    = bootText !== null ? consumeIdentityPublicationBoot(db, bootText, mcTarget) : null;
+                // Memory Core's boot order: the founding installs once lineage is bound, and a refusal keeps publication down by name
+                const founding     = parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING && parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING !== 'null' ? JSON.parse(parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING) : null;
+                const installed    = founding && mcWitness?.state === 'bound' ? installIdentityFoundingSource(db, {bootText, target: mcTarget, ...founding}) : null;
+                foundingFailure    = installed && installed.state !== 'installed' && installed.state !== 'idempotent' ? installed.code ?? 'founding-source-unavailable' : null;
                 envLog.push({envText, parsedEnv, bootText});
                 composeLog.push({parsedEnv, bootText, mcWitness, diskSnapshot});
                 return {stdout: '', stderr: ''};
@@ -312,12 +325,15 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
     const fixture      = {
         root, stateRoot, fleetVolumeDir, journalDir, setupRoot, recordPath, patPath, db, layout, host, record, composeLog, envLog, journalLog,
         custodyPath: path.join(layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME), envPath: path.resolve(layout.envFile),
-        readLineage: () => readIdentityPublicationLineage(db, bootText, mcTarget), getBootText: () => bootText, setBootText: next => { bootText = next; },
+        readLineage : () => readIdentityPublicationLineage(db, bootText, mcTarget), getBootText: () => bootText, setBootText: next => { bootText = next; },
+        readSnapshot: async () => foundingFailure ? {code: foundingFailure, state: 'unavailable'} : bootText === null
+            ? {code: 'publication-not-provisioned', state: 'unavailable'}
+            : readIdentityPublicationSnapshot(db, {bootText, target: mcTarget}),
         makeObservers, evaluateHost, createRun, planeClientFactory,
         runEffects : async ({record: r = record, recordPath: rp = recordPath, host: h = host, evaluate = evaluateHost, evaluation, effectIds, report = () => {}, createPlaneClient = planeClientFactory, publication} = {}) =>
-            performEffects({record: r, recordPath: rp, host: h, layout, target, evaluation: evaluation ?? await evaluate(r), evaluate, ...(effectIds ? {effectIds} : {}), report, configSourcePath, createPlaneClient, ...(publication ? {publication} : {})}),
-        runProvision: ({record: r = record, recordPath: rp = recordPath, host: h = host, readLineage: rl = fixture.readLineage, ...rest} = {}) =>
-            provisionPublicationInSetup({setupRoot, record: r, recordPath: rp, host: h, layout, target, readLineage: rl, ...rest})
+            performEffects({record: r, recordPath: rp, host: h, layout, target, evaluation: evaluation ?? await evaluate(r), evaluate, ...(effectIds ? {effectIds} : {}), report, configSourcePath, createPlaneClient, ...(publication ? {publication: {readSnapshot: fixture.readSnapshot, ...publication}} : {})}),
+        runProvision: ({record: r = record, recordPath: rp = recordPath, host: h = host, readLineage: rl = fixture.readLineage, readSnapshot: rs = fixture.readSnapshot, founding = FOUNDING, ...rest} = {}) =>
+            provisionPublicationInSetup({setupRoot, record: r, recordPath: rp, host: h, layout, target, readLineage: rl, readSnapshot: rs, founding, ...rest})
     };
     try { return await fn(fixture); }
     finally {
@@ -418,7 +434,15 @@ test.describe('familyPublicationProvisioning', () => {
             expect(preUpgradeEval.steps.find(s => s.id === EFFECT_IDS.composeUp).status).toBe(STEP_STATUSES.ok);
 
             const reports = [], {counts, publication} = makeCountedPublication(fixture, {mintAttemptId: () => 'attempt-upgrade-1', mintKid: () => 'gen-upgrade-1'});
-            record = await fixture.runEffects({record, evaluation: preUpgradeEval, report: msg => reports.push(msg), publication});
+            const refusal = [];
+            // a plane with history never binds on an implied empty seed: without the reviewed input nothing is written
+            const unfounded = await fixture.runEffects({record, evaluation: preUpgradeEval, report: msg => refusal.push(msg), publication});
+            expect(refusal).toEqual([expect.stringContaining('founding-input-required')]);
+            expect(unfounded.class9.current ?? null).toBeNull();
+            expect(fixture.composeLog.filter(entry => entry.bootText !== null)).toHaveLength(0);
+
+            publication.founding = FOUNDING;
+            record = await fixture.runEffects({record: unfounded, evaluation: await fixture.evaluateHost(unfounded), report: msg => reports.push(msg), publication});
 
             expect(reports).toEqual([]);
             expect(counts.mint).toBe(1);
@@ -430,6 +454,8 @@ test.describe('familyPublicationProvisioning', () => {
             const boundEnvBefore  = parseEnvLines(await fs.readFile(fixture.envPath, 'utf8'));
             const boundBootBefore = boundEnvBefore.NEO_IDENTITY_PUBLICATION_BOOT, boundSignerHost = boundEnvBefore.NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE;
             const boundHeadBefore = record.class9.current.consume.witnessedHead;
+            expect(boundEnvBefore.NEO_IDENTITY_PUBLICATION_FOUNDING).toBe(FOUNDING);
+            expect((await fixture.readSnapshot()).publicationObservation.founding.digest).toBe(JSON.parse(FOUNDING).seed.digest);
 
             record = (await recordConsent({stepId: 'preset', answer: 'local-full', record, recordPath: fixture.recordPath, host: fixture.host})).record;
             const afterConsentEval = await fixture.evaluateHost(record);
@@ -441,6 +467,7 @@ test.describe('familyPublicationProvisioning', () => {
             expect(reports).toEqual([]);
             const afterEnv = parseEnvLines(await fs.readFile(fixture.envPath, 'utf8'));
             expectBoundEnv(afterEnv, boundBootBefore, boundSignerHost);
+            expect(afterEnv.NEO_IDENTITY_PUBLICATION_FOUNDING).toBe(FOUNDING);
             expect(JSON.parse(afterEnv.NEO_IDENTITY_PUBLICATION_BOOT).trust).not.toBeNull();
             expect(updated.class9.current.consume.witnessedHead).toBe(boundHeadBefore);
             expect((await fixture.readLineage()).state).toBe('bound');
@@ -453,7 +480,10 @@ test.describe('familyPublicationProvisioning', () => {
             expect(reportsB).toEqual([]);
             const runBComposes = fixture.composeLog.slice(composeCountBeforeRunB);
             expect(runBComposes.length).toBeGreaterThan(0);
-            for (const entry of runBComposes) expectBoundEnv(entry.parsedEnv, boundBootBefore, boundSignerHost);
+            for (const entry of runBComposes) {
+                expectBoundEnv(entry.parsedEnv, boundBootBefore, boundSignerHost);
+                expect(entry.parsedEnv.NEO_IDENTITY_PUBLICATION_FOUNDING).toBe(FOUNDING);
+            }
             expectBoundEnv(parseEnvLines(await fs.readFile(fixture.envPath, 'utf8')), boundBootBefore, boundSignerHost);
         });
     });
@@ -666,6 +696,8 @@ test.describe('familyPublicationProvisioning', () => {
         expect(secrets[secretName]?.file).toBe('${NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE:-/dev/null}');
 
         expect(services['mc-server']?.environment?.NEO_IDENTITY_PUBLICATION_BOOT).toBe('${NEO_IDENTITY_PUBLICATION_BOOT:-null}');
+        // `:-null`, never `:-`: an empty value fails Memory Core's boot, `null` installs nothing
+        expect(services['mc-server']?.environment?.NEO_IDENTITY_PUBLICATION_FOUNDING).toBe('${NEO_IDENTITY_PUBLICATION_FOUNDING:-null}');
         expect(Object.hasOwn(services['mc-server']?.environment ?? {}, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE')).toBe(false);
         expect(Object.hasOwn(services['mc-server']?.environment ?? {}, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE')).toBe(false);
 
@@ -694,8 +726,68 @@ test.describe('familyPublicationProvisioning', () => {
             })
         });
         expect(await client.publicationLineage()).toEqual({state: 'unadmitted', code: 'publication-not-provisioned'});
-        expect(toolCalls).toEqual([{name: 'get_identity_publication_lineage', args: {}}]);
+        expect(await client.publicationSnapshot()).toEqual({state: 'unadmitted', code: 'publication-not-provisioned'});
+        expect(toolCalls).toEqual([{name: 'get_identity_publication_lineage', args: {}}, {name: 'get_identity_publication_snapshot', args: {}}]);
         await client.close();
+    });
+
+    test('a hand-managed plane gets class 9 through its own carrier and compose files: the reviewed founding input is required, every other line survives, and a matched retry changes no byte', async () => {
+        await withFixture(async fixture => {
+            const
+                handWritten = '# written by its operator\nNEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${HOME}/records\nKB_MODE="as typed"\n',
+                layout      = {...fixture.layout, composeFiles: [...fixture.layout.composeFiles, '/retained/target-fragment.yml']},
+                upArgs      = [],
+                host        = createHost({
+                    fsModule: fixture.host.fsModule, platform: fixture.host.platform, uid: fixture.host.uid, now: fixture.host.now,
+                    run     : async (command, args, opts) => {
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('up')) upArgs.push(args);
+                        return fixture.host.run(command, args, opts);
+                    }
+                }),
+                provision   = founding => fixture.runProvision({host, layout, founding, handManaged: true, mintAttemptId: () => 'attempt-hand-1', mintKid: () => 'gen-hand-1'});
+
+            await fs.mkdir(path.dirname(fixture.envPath), {recursive: true});
+            await fs.writeFile(fixture.envPath, handWritten, {mode: 0o600});
+
+            expect(await provision(null)).toMatchObject({state: 'refused', code: 'founding-input-required'});
+            expect(await provision({seed: {version: 1, entries: [], digest: 'sha256:0'}, sourceRevision: 'x'})).toMatchObject({state: 'refused', code: 'founding-input-invalid'});
+            expect(await fs.readFile(fixture.envPath, 'utf8')).toBe(handWritten);
+            expect(upArgs).toHaveLength(0);
+
+            const bound = await provision(FOUNDING);
+            expect(bound).toMatchObject({state: 'bound', founding: {kind: 'installed', baseline: false, code: null}});
+
+            const carrier = await fs.readFile(fixture.envPath, 'utf8');
+            expect(carrier.startsWith(handWritten)).toBe(true);
+            expect(parseEnvLines(carrier)).toMatchObject({NEO_IDENTITY_PUBLICATION_FOUNDING: FOUNDING, NEO_IDENTITY_PUBLICATION_BOOT: bound.bootJson, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: fixture.custodyPath});
+            expect(upArgs).toHaveLength(2);
+            for (const args of upArgs) {
+                expect(args.filter((arg, index) => args[index - 1] === '-f')).toEqual(layout.composeFiles);
+                expect(args[args.indexOf('--env-file') + 1]).toBe(fixture.envPath);
+            }
+            expect(findReceipt(bound.record, EFFECT_IDS.writeEnv)).toBeFalsy();
+
+            expect(await provision(null)).toMatchObject({state: 'bound', founding: {kind: 'installed'}});
+            expect(await fs.readFile(fixture.envPath, 'utf8')).toBe(carrier);
+            expect(upArgs).toHaveLength(2);
+        });
+    });
+
+    test('completion is the founding the plane installed: a Memory Core founding refusal or another digest stays a named refusal behind a bound lineage', async () => {
+        await withBoundFixture(async ({fixture}) => {
+            const run = readSnapshot => fixture.runProvision({founding: EMPTY_FOUNDING_TEXT, readSnapshot});
+
+            expect(await run(fixture.readSnapshot)).toMatchObject({state: 'bound', founding: {kind: 'installed', baseline: false}});
+            expect(await run(async () => ({state: 'unavailable', code: 'founding-history-unreconciled'}))).toMatchObject({state: 'refused', code: 'founding-history-unreconciled'});
+            expect(await run(async () => ({state: 'unavailable', code: 'publication-history-unavailable'}))).toMatchObject({state: 'unavailable', code: 'publication-history-unavailable'});
+            expect(await run(async () => { throw COLD; })).toMatchObject({state: 'unavailable', code: 'publication-snapshot-unavailable'});
+
+            const snapshot = await fixture.readSnapshot();
+            expect(await run(async () => ({...snapshot, state: 'available', snapshot: {foundingProvenance: {sourceRevision: 'another-review'}}})))
+                .toMatchObject({state: 'refused', code: 'founding-provenance-mismatch'});
+            expect(await run(async () => ({...snapshot, state: 'available', snapshot: {foundingProvenance: {sourceRevision: 'empty-founding-seed'}}})))
+                .toMatchObject({state: 'bound', founding: {kind: 'installed', baseline: true}});
+        });
     });
 });
 
@@ -786,6 +878,9 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
                 {mutate: () => fs.rm(fixture.custodyPath), code: 'custody-missing', bytes: boundEnvBytes, runB: true},
                 {mutate: () => { writeCustody(fixture.custodyPath, 'gen-preserve-1'); }, code: 'custody-fingerprint-mismatch', bytes: boundEnvBytes, runB: true},
                 {mutate: async () => { await fs.writeFile(fixture.custodyPath, custodyBackup, {mode: 0o600}); await fs.writeFile(fixture.envPath, malformedText, {mode: 0o600}); }, code: 'carrier-publication-malformed', bytes: malformedBytes, runB: true},
+                // a founding payload Memory Core would refuse, or one without the trust it was written beside
+                {mutate: () => fs.writeFile(fixture.envPath, boundEnvBytes.toString('utf8').replace(/^NEO_IDENTITY_PUBLICATION_FOUNDING=.*$/m, 'NEO_IDENTITY_PUBLICATION_FOUNDING={"seed":{},"sourceRevision":"x"}'), {mode: 0o600}), code: 'carrier-publication-malformed'},
+                {mutate: () => fs.writeFile(fixture.envPath, `NEO_IDENTITY_PUBLICATION_FOUNDING=${EMPTY_FOUNDING_TEXT}\n`, {mode: 0o600}), code: 'carrier-publication-malformed'},
                 {mutate: () => fs.writeFile(fixture.envPath, `NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=${fixture.custodyPath}\nNEO_IDENTITY_PUBLICATION_BOOT=null\n`, {mode: 0o600}), code: 'carrier-publication-malformed'},
                 {mutate: () => fs.writeFile(fixture.envPath, 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE=\nNEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=/dev/null\nNEO_IDENTITY_PUBLICATION_BOOT=null\n', {mode: 0o600}), code: 'carrier-missing-with-existing-custody'}
             ]) {
@@ -827,14 +922,19 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             expect(envAfterRunB.NEO_WAKE_RECEIVER_RECORDS_HOST_DIR).toBe(path.join(fixture.stateRoot, 'wake-receiver', 'records'));
 
             const staleCarrierText = (await fs.readFile(envPath, 'utf8')).split(/\r?\n/)
-                .filter(l => !l.startsWith('NEO_IDENTITY_PUBLICATION_BOOT=') && !l.startsWith('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=') && !l.startsWith('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE='))
+                .filter(l => !l.startsWith('NEO_IDENTITY_PUBLICATION_') && !l.startsWith('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE=') && !l.startsWith('NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE='))
                 .join('\n');
             await fs.writeFile(envPath, staleCarrierText, {mode: 0o600});
+
+            // the carrier lost its founding: a different seed than the installed one is refused before any write
+            expect(await fixture.runProvision({record: updatedB, recordPath: runBPath, generateKeyPair: () => { throw new Error('must not mint'); }}))
+                .toMatchObject({state: 'refused', code: 'founding-source-conflict'});
+            expect(await fs.readFile(envPath, 'utf8')).toBe(staleCarrierText);
 
             const liveBound         = await fixture.readLineage();
             let   lineageCall       = 0;
             const mismatchedSyncRes = await fixture.runProvision({
-                record         : updatedB, recordPath: runBPath,
+                record         : updatedB, recordPath: runBPath, founding: EMPTY_FOUNDING_TEXT,
                 readLineage    : async () => ++lineageCall === 1 ? liveBound : {...liveBound, reservation: {...liveBound.reservation, kid: 'gen-stale-mismatch'}},
                 generateKeyPair: () => { throw new Error('sync must not mint'); }
             });
@@ -842,10 +942,10 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             expect(mismatchedSyncRes).toMatchObject({state: 'refused', code: 'bound-sync-witness-mismatch'});
 
             await fs.writeFile(envPath, staleCarrierText, {mode: 0o600});
-            const syncedRes = await fixture.runProvision({record: updatedB, recordPath: runBPath, readLineage: async () => liveBound, generateKeyPair: () => { throw new Error('sync must not mint'); }});
-            expect(syncedRes).toMatchObject({state: 'bound', kid: 'gen-settle-1', head: liveBound.head, fingerprint: liveBound.fingerprint});
+            const syncedRes = await fixture.runProvision({record: updatedB, recordPath: runBPath, founding: EMPTY_FOUNDING_TEXT, readLineage: async () => liveBound, generateKeyPair: () => { throw new Error('sync must not mint'); }});
+            expect(syncedRes).toMatchObject({state: 'bound', kid: 'gen-settle-1', head: liveBound.head, fingerprint: liveBound.fingerprint, founding: {kind: 'installed'}});
             expect(fsSync.existsSync(custodyPath)).toBe(true);
-            expect(parseEnvLines(await fs.readFile(envPath, 'utf8')).NEO_IDENTITY_PUBLICATION_BOOT).toBe(boundBootBefore);
+            expect(parseEnvLines(await fs.readFile(envPath, 'utf8'))).toMatchObject({NEO_IDENTITY_PUBLICATION_BOOT: boundBootBefore, NEO_IDENTITY_PUBLICATION_FOUNDING: EMPTY_FOUNDING_TEXT});
         }, {attemptId: 'attempt-settle-1', kid: 'gen-settle-1'});
     });
 
@@ -987,7 +1087,7 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             const bound   = await fixture.runEffects({
                 record     : preCompose, effectIds: [EFFECT_IDS.composeUp], createPlaneClient: null,
                 report     : msg => reports.push(msg),
-                publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, mintAttemptId: () => 'attempt-single-pending', mintKid: () => 'gen-single-pending'}
+                publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, founding: FOUNDING, mintAttemptId: () => 'attempt-single-pending', mintKid: () => 'gen-single-pending'}
             });
             expect(reports).toEqual([]);
             expect(bound.class9.current.consume.outcome).toBe('consumed');
@@ -1012,7 +1112,7 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             const bound = await fixture.runEffects({
                 record     : alreadyUp, evaluation: preEval, effectIds: [EFFECT_IDS.composeUp], createPlaneClient: null,
                 report     : msg => reports.push(msg),
-                publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, mintAttemptId: () => 'attempt-single-ok', mintKid: () => 'gen-single-ok'}
+                publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, founding: FOUNDING, mintAttemptId: () => 'attempt-single-ok', mintKid: () => 'gen-single-ok'}
             });
             expect(reports).toEqual([]);
             expect(fixture.composeLog.length).toBeGreaterThan(composeCountBefore);
@@ -1400,11 +1500,13 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
 
             // Provision through real setup orchestration with NO explicit journalDirectory override
             const bound = await provisionPublicationInSetup({
+                founding     : FOUNDING,
                 host         : observingHost,
                 layout       : cliLayout,
                 mintAttemptId: () => 'attempt-journal-custody-1',
                 mintKid      : () => 'gen-journal-custody-1',
                 readLineage  : fixture.readLineage,
+                readSnapshot : fixture.readSnapshot,
                 record       : fixture.record,
                 recordPath   : fixture.recordPath,
                 setupRoot    : fixture.setupRoot,
@@ -1433,8 +1535,9 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const rerun = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
-                readLineage: fixture.readLineage,
-                record     : bound.record,
+                readLineage : fixture.readLineage,
+                readSnapshot: fixture.readSnapshot,
+                record      : bound.record,
                 recordPath : fixture.recordPath,
                 setupRoot  : fixture.setupRoot,
                 target
@@ -1449,8 +1552,9 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const missingFileRefused = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
-                readLineage: fixture.readLineage,
-                record     : bound.record,
+                readLineage : fixture.readLineage,
+                readSnapshot: fixture.readSnapshot,
+                record      : bound.record,
                 recordPath : fixture.recordPath,
                 setupRoot  : fixture.setupRoot,
                 target
@@ -1464,8 +1568,9 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const missingDirRefused = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
-                readLineage: fixture.readLineage,
-                record     : bound.record,
+                readLineage : fixture.readLineage,
+                readSnapshot: fixture.readSnapshot,
+                record      : bound.record,
                 recordPath : fixture.recordPath,
                 setupRoot  : fixture.setupRoot,
                 target
@@ -1483,8 +1588,9 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const refused = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
-                readLineage: fixture.readLineage,
-                record     : bound.record,
+                readLineage : fixture.readLineage,
+                readSnapshot: fixture.readSnapshot,
+                record      : bound.record,
                 recordPath : fixture.recordPath,
                 setupRoot  : fixture.setupRoot,
                 target
@@ -1504,8 +1610,9 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const foreignRefused = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
-                readLineage: fixture.readLineage,
-                record     : bound.record,
+                readLineage : fixture.readLineage,
+                readSnapshot: fixture.readSnapshot,
+                record      : bound.record,
                 recordPath : fixture.recordPath,
                 setupRoot  : fixture.setupRoot,
                 target
@@ -1519,8 +1626,9 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             const restored = await provisionPublicationInSetup({
                 host       : fixture.host,
                 layout     : cliLayout,
-                readLineage: fixture.readLineage,
-                record     : bound.record,
+                readLineage : fixture.readLineage,
+                readSnapshot: fixture.readSnapshot,
+                record      : bound.record,
                 recordPath : fixture.recordPath,
                 setupRoot  : fixture.setupRoot,
                 target

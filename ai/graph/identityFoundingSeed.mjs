@@ -54,6 +54,17 @@ export function validateFoundingFamilySeed(value) {
 }
 
 /**
+ * @summary Checks the founding input as Memory Core installs it and setup writes it to the env carrier:
+ * exactly `{seed, sourceRevision}`, a non-blank source revision and a complete valid seed.
+ * @param {*} value Decoded founding input.
+ * @returns {Boolean}
+ */
+export function isFoundingInput(value) {
+    return fields(value, ['seed', 'sourceRevision']) && typeof value.sourceRevision === 'string' &&
+        value.sourceRevision.trim().length > 0 && validateFoundingFamilySeed(value.seed);
+}
+
+/**
  * @summary Binds every agent roster entry to its explicit stable subject and exact family value.
  * Multiple roster entries may share a subject; all survive for the reader's agreement check.
  * Display names, aliases and unrelated metadata do not affect the family-source digest.

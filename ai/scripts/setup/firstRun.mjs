@@ -26,6 +26,7 @@ import {fileURLToPath} from 'node:url';
 import {RECIPE_STEPS, RECIPE_VERSION, STEP_KINDS, STEP_STATUSES, evaluateRecipe, exitCodeFor} from '../../services/fleet/firstRunRecipe.mjs';
 import {secretFileNames}                                                                      from '../../services/fleet/credentialStep.mjs';
 import {ANY_FORGE_NAME}                                                                       from '../../services/fleet/forgeProviders.mjs';
+import {EMPTY_FOUNDING_TEXT, foundingCarrierText}                                             from '../../services/fleet/familyPublicationProvisioning.mjs';
 import {
     EFFECT_IDS,
     admitCredentialReference,
@@ -59,6 +60,7 @@ import {
     compositionKey,
     consentedInputs,
     performEffects,
+    provisionPublicationInSetup,
     settlePending
 } from '../../services/fleet/setupOrchestration.mjs';
 import {VERIFY_EXITS}                                    from '../../services/fleet/verifyEffect.mjs';
@@ -90,15 +92,39 @@ const
     // Brain (/app), behind the ingress the profile publishes on the loopback
     PROFILE_TARGET  = Object.freeze({planeId: CANONICAL_PLANE_ID, dataRoot: resolvePlaneDataRoot({rootDir: '/app'}), endpoint: 'http://127.0.0.1:3102'}),
     USAGE           = `usage: node ai/scripts/setup/firstRun.mjs [--json] [--setup-root <dir>] [--state-root <dir>] [--home-dir <dir>] [--run-id <uuid>]
-       [--plane-id <id>] [--data-root <path>] [--endpoint <url>] [--preset <id>] [--provider-key <file>] [--desktop-wake enabled|declined] [--fake-host <file>] [--new-attempt] [--help]
+       [--plane-id <id>] [--data-root <path>] [--endpoint <url>] [--preset <id>] [--provider-key <file>] [--desktop-wake enabled|declined]
+       [--identity-founding <file>|empty] [--fake-host <file>] [--new-attempt] [--help]
+       --publication-only --identity-founding <file>|empty --plane-credential <file> [--state-root <dir>] [--setup-root <dir>]
 
   Evaluates the first-run recipe live, asks the pending questions, performs the effects, re-evaluates.
   A run that names no plane binds the one this profile declares: ${PROFILE_TARGET.planeId} at ${PROFILE_TARGET.dataRoot},
   served on ${PROFILE_TARGET.endpoint}. --plane-id, --data-root and --endpoint override it.
   --new-attempt consents to writing the first-run witness again (a duplicate row on the plane is possible);
   an accepted witness is never written again.
+  --identity-founding names the plane's founding families once, immutably: a reviewed {seed, sourceRevision}
+  file, or 'empty'. A plane this run creates gets the empty seed without it; any other plane needs it to bind.
+  --publication-only provisions only that trust on a plane its operator composes by hand: it recomposes with the
+  running plane's own compose files and changes only the publication keys of its env carrier.
   Exit code: 0 when the terminal step reads ok · 1 when a step failed or needs reconciling · 2 while pending.
 `;
+
+/**
+ * @summary Reads the operator's founding input before anything is written: `empty` names the empty seed, any
+ * other answer a reviewed `{seed, sourceRevision}` file, validated whole. An invalid one stops the run here.
+ * @param {String} answer The `--identity-founding` value.
+ * @param {Object} fsModule `node:fs/promises`-shaped.
+ * @returns {Promise<String>} The canonical founding text the carrier receives.
+ */
+export async function readFoundingInput(answer, fsModule) {
+    if (answer === 'empty') return EMPTY_FOUNDING_TEXT;
+
+    let parsed = null;
+    try { parsed = JSON.parse(await fsModule.readFile(path.resolve(answer), 'utf8')) } catch { /* refused below */ }
+
+    const text = foundingCarrierText(parsed);
+    if (!text) throw new Error(`--identity-founding: ${answer} is no valid reviewed {seed, sourceRevision} founding input`);
+    return text;
+}
 
 /**
  * @summary Parses the flags; unknown flags are refused.
@@ -124,7 +150,10 @@ export function parseArgs(argv, env = process.env) {
             providerKey: null,
             desktopWake: null,
             fakeHost   : null,
-            newAttempt : false
+            newAttempt : false,
+            identityFounding: null,
+            planeCredential : null,
+            publicationOnly : false
         },
         valued    = {
             '--setup-root'  : 'setupRoot',
@@ -137,7 +166,9 @@ export function parseArgs(argv, env = process.env) {
             '--preset'      : 'preset',
             '--provider-key': 'providerKey',
             '--desktop-wake': 'desktopWake',
-            '--fake-host'   : 'fakeHost'
+            '--fake-host'   : 'fakeHost',
+            '--identity-founding': 'identityFounding',
+            '--plane-credential' : 'planeCredential'
         };
 
     for (let index = 0; index < argv.length; index++) {
@@ -149,6 +180,8 @@ export function parseArgs(argv, env = process.env) {
             options.help = true;
         } else if (flag === '--new-attempt') {
             options.newAttempt = true;
+        } else if (flag === '--publication-only') {
+            options.publicationOnly = true;
         } else if (valued[flag]) {
             const value = argv[++index];
 
@@ -754,6 +787,81 @@ export async function answerQuestions({evaluate, answers, record, recordPath, ho
  * @param {Object} [io] `{stdout, stderr, stdin, env, isTTY, host, observers, performEffects, publication}` — injectable for the spec.
  * @returns {Promise<Number>} The exit code.
  */
+/**
+ * @summary The compose context a running plane was brought up with, read from its mc-server container's
+ * compose labels, so a hand-managed plane recomposes through exactly the files and the one carrier it runs on.
+ * @param {Object} host `createHost`-shaped.
+ * @param {String} project The compose project.
+ * @returns {Promise<{configFiles: String[], envFile: String, workingDir: String}|{problem: String}>}
+ */
+export async function readRunningComposeContext(host, project) {
+    const ids = (await host.run('docker', ['ps', '-q', '--filter', `label=com.docker.compose.project=${project}`, '--filter', 'label=com.docker.compose.service=mc-server'])).stdout.split('\n').filter(Boolean);
+
+    if (ids.length !== 1) {
+        return {problem: `compose project '${project}' runs ${ids.length} mc-server containers, not one`};
+    }
+
+    const
+        labels      = JSON.parse((await host.run('docker', ['inspect', '--format', '{{json .Config.Labels}}', ids[0]])).stdout),
+        configFiles = (labels['com.docker.compose.project.config_files'] ?? '').split(',').filter(Boolean),
+        envFiles    = (labels['com.docker.compose.project.environment_file'] ?? '').split(',').filter(Boolean),
+        workingDir  = labels['com.docker.compose.project.working_dir'] ?? '';
+
+    return configFiles.length > 0 && envFiles.length === 1 && workingDir
+        ? {configFiles, envFile: envFiles[0], workingDir}
+        : {problem: `compose project '${project}' does not name its compose files and exactly one env file`};
+}
+
+/**
+ * @summary `--publication-only`: class 9 for a plane its operator composes by hand, outside the recipe. The
+ * running plane names its compose files and its carrier, which must be the one this state root holds; the
+ * reviewed founding input is required; only the carrier's publication keys change. Completion is reported as
+ * the founding observation: installed before a baseline is not restored reviews.
+ * @param {Object} options
+ * @returns {Promise<Number>} The exit code: 0 once bound with the founding installed.
+ */
+export async function runPublicationOnly({options, host, layout, target, stdout, stderr}) {
+    if (options.identityFounding === null || options.planeCredential === null) {
+        stderr.write('--publication-only needs --identity-founding <file>|empty and --plane-credential <file>\n');
+        return 1;
+    }
+
+    const
+        founding = await readFoundingInput(options.identityFounding, host.fsModule),
+        context  = await readRunningComposeContext(host, layout.composeProject);
+
+    if (context.problem || path.resolve(context.envFile) !== path.resolve(layout.envFile)) {
+        stderr.write(`${context.problem ?? `the plane runs on ${context.envFile}, not on this state root's ${layout.envFile}`}: nothing written\n`);
+        return 1;
+    }
+
+    const
+        runId      = options.runId ?? randomUUID(),
+        recordPath = setupRecordPath(options.setupRoot, runId),
+        record     = (await readSetupRecord(recordPath, {fsModule: host.fsModule})).record ?? createSetupRecord({runId, target, recipeVersion: RECIPE_VERSION, now: host.now}),
+        credential = (await host.fsModule.readFile(path.resolve(options.planeCredential), 'utf8')).trim(),
+        readPlane  = async read => {
+            const client = createPlaneWitnessClient({endpoint: target.endpoint, credential});
+            try {
+                return await read(client);
+            } finally {
+                await client.close();
+            }
+        };
+
+    await persistSetupRecord(recordPath, record, host);
+
+    const result = await provisionPublicationInSetup({
+        founding, handManaged: true, host, record, recordPath, setupRoot: options.setupRoot, target,
+        layout      : {...layout, composeDir: context.workingDir, composeFiles: context.configFiles},
+        readLineage : () => readPlane(client => client.publicationLineage()),
+        readSnapshot: () => readPlane(client => client.publicationSnapshot())
+    });
+
+    stdout.write(`${JSON.stringify({runId, recordPath, state: result.state, code: result.code ?? null, founding: result.founding ?? null}, null, 2)}\n`);
+    return result.state === 'bound' ? 0 : 1;
+}
+
 export async function main(argv = process.argv.slice(2), io = {}) {
     const
         stdout  = io.stdout ?? process.stdout,
@@ -792,6 +900,10 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     const named = {planeId: options.planeId, dataRoot: options.dataRoot, endpoint: options.endpoint};
 
     let target, host = io.host ?? createHost(), observers, answers = {};
+
+    if (options.publicationOnly) {
+        return runPublicationOnly({options, host, layout, target: runTarget({record: null, named, profile: layout.target}), stdout, stderr});
+    }
 
     if (fake) {
         // the fake host: a recording runner (docker calls in `fake-run.json`, simulated launchd state in
@@ -1004,6 +1116,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         admittedProviderKey = admitted.path;
     }
 
+    const founding = options.identityFounding === null ? null : await readFoundingInput(options.identityFounding, host.fsModule);
+
     const
         runId      = options.runId ?? randomUUID(),
         recordPath = setupRecordPath(options.setupRoot, runId),
@@ -1063,19 +1177,22 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     record     = await settlePending({record, recordPath, host, evaluation});
     // performing reads the settled state: a settled effect is skipped as ok, an unsettled one halts the run
     evaluation = await evaluate();
+    const readPlane = async read => {
+        const patPath = findConsent(record, 'plane-credential')?.answer ?? null;
+        const pat     = patPath ? (await host.fsModule.readFile(patPath, 'utf8')).trim() : '';
+        const client  = createPlaneWitnessClient({endpoint: target.endpoint, credential: pat});
+        try {
+            return await read(client);
+        } finally {
+            await client.close();
+        }
+    };
     const
         publication = io.publication ?? (options.fakeHost ? null : {
-            setupRoot  : options.setupRoot,
-            readLineage: async () => {
-                const patPath = findConsent(record, 'plane-credential')?.answer ?? null;
-                const pat     = patPath ? (await host.fsModule.readFile(patPath, 'utf8')).trim() : '';
-                const client  = createPlaneWitnessClient({endpoint: target.endpoint, credential: pat});
-                try {
-                    return await client.publicationLineage();
-                } finally {
-                    await client.close();
-                }
-            }
+            setupRoot   : options.setupRoot,
+            founding,
+            readLineage : () => readPlane(client => client.publicationLineage()),
+            readSnapshot: () => readPlane(client => client.publicationSnapshot())
         });
 
     record     = await (io.performEffects ?? performEffects)({

@@ -2,7 +2,7 @@ import Base                                                                from 
 import aiConfig                                                            from '../../mcp/server/memory-core/config.mjs';
 import GraphService                                                        from './GraphService.mjs';
 import {compileIdentityPublicationBoot, decodeIdentityPublicationBootJson} from './helpers/identityPublicationBoot.mjs';
-import {validateFoundingFamilySeed}                                        from '../../graph/identityFoundingSeed.mjs';
+import {isFoundingInput}                                                   from '../../graph/identityFoundingSeed.mjs';
 
 /**
  * @summary Composes one MC boot generation with the protected physical publication owner.
@@ -37,11 +37,7 @@ class IdentityPublicationService extends Base {
         const compiled = compileIdentityPublicationBoot(bootText, target);
         const founding = aiConfig.identityPublicationFounding === null ? null :
             decodeIdentityPublicationBootJson(aiConfig.identityPublicationFounding);
-        if (founding !== null && (!compiled || !founding || typeof founding !== 'object' ||
-            Array.isArray(founding) || Object.keys(founding).length !== 2 ||
-            !Object.hasOwn(founding, 'seed') || !Object.hasOwn(founding, 'sourceRevision') ||
-            typeof founding.sourceRevision !== 'string' || !founding.sourceRevision.trim() ||
-            !validateFoundingFamilySeed(founding.seed))) {
+        if (founding !== null && (!compiled || !isFoundingInput(founding))) {
             throw new Error('Identity publication founding input requires reviewed sourceRevision and a complete valid seed.');
         }
         this.#generation = compiled ? {bootText, target, compiled, founding} : null;
