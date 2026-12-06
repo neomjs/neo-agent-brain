@@ -1,12 +1,16 @@
-import {test, expect}                                                         from '@playwright/test';
-import Database                                                               from 'better-sqlite3';
-import {mkdtempSync, rmSync}                                                  from 'node:fs';
-import {tmpdir}                                                               from 'node:os';
-import {join}                                                                 from 'node:path';
+import {test, expect}        from '@playwright/test';
+import Database              from 'better-sqlite3';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir}              from 'node:os';
+import {join}                from 'node:path';
 import {
     assertIdentityPublicationAbsent,
+    ensureIdentityPublicationCensusIndexes,
+    IDENTITY_PUBLICATION_CENSUS_INDEXES,
+    IDENTITY_PUBLICATION_CENSUS_INDEX_SQL,
     isIdentityPublicationEdge,
     isIdentityPublicationNode,
+    readIdentityPublicationCensus,
     readIdentityPublicationPreservation,
     runWithIdentityPublicationPreserved
 } from '../../../../../ai/graph/identityPublicationProtection.mjs';
@@ -85,6 +89,96 @@ test('JavaScript and SQLite agree on typed IDs, ordinary REM slugs, and protecte
     expect(census.nodes).toEqual(new Set(['founder', ...known]));
     expect(census.edges).toEqual(new Set(['history-link', 'known-endpoint', 'stored-json-endpoint']));
     expect(census.endpoints.has(legacy)).toBe(true);
+});
+
+test('publication reads use sparse candidate indexes and reverse physical adjacency', () => {
+    db.exec(`
+        DELETE FROM Edges WHERE id = 'history-link';
+        CREATE INDEX idx_edges_source ON Edges(source);
+        CREATE INDEX idx_edges_target ON Edges(target);
+    `);
+    edge('ordinary-link', 'ordinary', 'other');
+    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+
+    const plans  = [];
+    const reader = {prepare(sql) {
+        const statement = db.prepare(sql);
+        const bindings  = sql.includes('?') ? ['founder', 'founder'] : [];
+        plans.push(...db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...bindings).map(row => row.detail));
+        return statement;
+    }};
+    const census = readIdentityPublicationCensus(reader);
+    expect(census.hasEdges).toBe(false);
+    expect(census.nodes.map(row => row.id)).toEqual(['founder']);
+    expect(plans).toEqual(expect.arrayContaining([
+        expect.stringContaining('USING INDEX idx_nodes_publication_census'),
+        expect.stringContaining('USING INDEX idx_edges_publication_census'),
+        expect.stringContaining('USING COVERING INDEX idx_edges_source'),
+        expect.stringContaining('USING COVERING INDEX idx_edges_target')
+    ]));
+});
+
+test('ensureIdentityPublicationCensusIndexes rebuilds only stale or missing indexes and skips unchanged ones (#2151)', () => {
+    const before = physical();
+
+    expect(ensureIdentityPublicationCensusIndexes(db)).toEqual({
+        rebuilt: ['idx_nodes_publication_census', 'idx_edges_publication_census']
+    });
+    const versionAfterInstall = db.pragma('schema_version', {simple: true});
+
+    expect(ensureIdentityPublicationCensusIndexes(db)).toEqual({rebuilt: []});
+    expect(db.pragma('schema_version', {simple: true})).toBe(versionAfterInstall);
+
+    db.exec(`
+        DROP INDEX idx_edges_publication_census;
+        CREATE INDEX idx_edges_publication_census ON Edges(id) WHERE id LIKE 'identity-family-%';
+    `);
+    expect(ensureIdentityPublicationCensusIndexes(db)).toEqual({
+        rebuilt: ['idx_edges_publication_census']
+    });
+
+    const installed = Object.fromEntries(
+        db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%_publication_census'")
+            .all()
+            .map(row => [row.name, row.sql])
+    );
+    for (const {name, sql} of IDENTITY_PUBLICATION_CENSUS_INDEXES) {
+        expect(installed[name]).toBe(sql);
+    }
+    expect(physical()).toEqual(before);
+});
+
+test('the indexed census retains new physical, JSON-only and malformed history', () => {
+    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+    const observe = () => readIdentityPublicationCensus(db);
+    expect(observe().hasEdges).toBe(true);
+    db.prepare('DELETE FROM Edges WHERE id = ?').run('history-link');
+    edge('ordinary-link', 'ordinary', 'other', 'RELATED_TO', 'historical');
+    expect(observe().hasEdges).toBe(false);
+
+    const edit = db.prepare('UPDATE Edges SET data = ? WHERE id = ?');
+    for (const data of [
+        {id: 'identity-family-receipt-malformed'},
+        {type: 'IDENTITY_FAMILY_RELATION'},
+        {source: 'founder'},
+        {target: 'founder'},
+        {target: 'identity-family-founding-orphan'}
+    ]) {
+        edit.run(JSON.stringify(data), 'ordinary-link');
+        expect(observe().hasEdges).toBe(true);
+    }
+    edit.run('{bad JSON', 'ordinary-link');
+    expect(observe().hasEdges).toBe(true);
+    db.prepare('DELETE FROM Edges WHERE id = ?').run('ordinary-link');
+    edge('reversed-physical', 'ordinary', 'founder', 'RELATED_TO', 'other');
+    expect(observe().hasEdges).toBe(true);
+
+    node('identity-family-membership-orphan');
+    db.prepare("UPDATE Nodes SET data = ? WHERE id = 'historical'").run('{"id":"identity-family-founding-alias"}');
+    db.prepare("UPDATE Nodes SET data = ? WHERE id = 'ordinary'").run('{"type":"IDENTITY_FAMILY_RECEIPT"}');
+    db.prepare("UPDATE Nodes SET data = ? WHERE id = 'other'").run('{bad JSON');
+    expect(observe().nodes.map(row => row.id).sort())
+        .toEqual(['founder', 'historical', 'identity-family-membership-orphan', 'ordinary', 'other']);
 });
 
 test('ordinary changes commit under the owned transaction with a frozen classification-only context', () => {

@@ -215,8 +215,12 @@ export async function runNoContentGraphMemoryCleanup({
     let deletedNodes = 0;
 
     if (apply && plan.nodeIds.length > 0) {
-        graphService.removeNodes(plan.nodeIds);
-        deletedNodes = plan.nodeIds.length;
+        const existsStmt = db.prepare('SELECT 1 FROM Nodes WHERE id = ?'),
+              countRows  = ids => ids.reduce((count, id) => count + (existsStmt.get(id) ? 1 : 0), 0),
+              before     = countRows(plan.nodeIds),
+              removed    = graphService.removeNodes(plan.nodeIds);
+
+        deletedNodes = Number.isInteger(removed) ? removed : before - countRows(plan.nodeIds);
     }
 
     const afterPendingSessionSummaryCount = getPendingSessionSummaryCount(db);

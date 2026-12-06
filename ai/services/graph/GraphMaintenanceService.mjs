@@ -23,18 +23,23 @@ class GraphMaintenanceService extends Base {
     }
 
     /**
-     * Executes the global "Fade" algorithm across all Native Graph edges,
-     * then executes Vector Apoptosis to clean up resulting orphaned nodes from the hybrid semantic space.
+     * @summary Executes unanchored-edge pruning and gated orphaned-`CONCEPT` apoptosis.
      *
      * An edge is unanchored only when an endpoint is missing from storage. The node cache is lazy and
      * LRU-bounded, so a node absent from it is usually just not loaded, and severing on that absence
-     * deletes live rows. The deletion auto-saves, and the orphan pass then removes every node it
-     * stranded. Without storage attached, the cache is the whole graph and decides alone.
+     * deletes live rows. Without storage attached, the cache is the whole graph and decides alone.
      *
-     * The orphan pass purges a node's vectors only once the node has left storage, because
-     * `GraphService#removeNodes` deletes only the nodes the cache holds.
+     * Because `GraphService#removeNodes` is storage-exact across both cached and evicted rows, the
+     * orphan pass defaults to a dry-run census (`pruneOrphanedConcepts: false`) so automated REM
+     * cycles cannot mass-delete edgeless unowned `CONCEPT` survivors without explicit opt-in. When
+     * `pruneOrphanedConcepts: true` is passed, `GraphService#removeNodes` deletes cached and evicted
+     * orphans alike and vector purge runs strictly for the rows that left storage.
+     *
+     * @param {Object} [options={}]
+     * @param {Boolean} [options.pruneOrphanedConcepts=false] Opt-in gate enabling physical deletion and vector purge of orphaned unowned `CONCEPT` rows.
+     * @returns {Promise<{severedEdges: Number, orphanedCount: Number, removedNodes: Number, pruned: Boolean}>}
      */
-    async runGarbageCollection() {
+    async runGarbageCollection({pruneOrphanedConcepts = false} = {}) {
         logger.info('[GraphMaintenanceService] Initiating Graph Garbage Collection (Apoptosis)...');
 
         const
@@ -55,33 +60,42 @@ class GraphMaintenanceService extends Base {
 
         logger.info(`[GraphMaintenanceService] Garbage Collection complete. Severed ${cullCount} unanchored edges.`);
 
-        // Vector Apoptosis: Identify orphans and purge from Hybrid Store
+        // Vector Apoptosis: Identify orphans and purge from Hybrid Store only when explicitly opted in.
         logger.info('[GraphMaintenanceService] Initializing Vector Apoptosis (Orphaned Node Cleanup)...');
         const orphaned = GraphService.getOrphanedNodes();
 
-        if (orphaned.length > 0) {
-            logger.info(`[GraphMaintenanceService] Apoptosis detected ${orphaned.length} orphaned nodes. Commencing eradication...`);
-            GraphService.removeNodes(orphaned);
-
-            const removed = orphaned.filter(id => !nodeStmt?.get(id));
-
-            try {
-                // Cross-layer purge from semantic embeddings
-                logger.info(`[GraphMaintenanceService] Purging semantic vectors for the ${removed.length} of ${orphaned.length} orphans that left storage.`);
-
-                const graphColl   = await StorageRouter.getGraphCollection();
-                const summaryColl = await StorageRouter.getSummaryCollection();
-
-                if (graphColl && removed.length > 0) {
-                    await graphColl.delete({ ids: removed });
-                }
-                if (summaryColl && removed.length > 0) {
-                    await summaryColl.delete({ ids: removed });
-                }
-            } catch (e) {
-                logger.warn(`[GraphMaintenanceService] Apoptosis soft-failure on Vector purge: ${e.message}`);
-            }
+        if (orphaned.length === 0) {
+            return {severedEdges: cullCount, orphanedCount: 0, removedNodes: 0, pruned: false};
         }
+
+        if (!pruneOrphanedConcepts) {
+            logger.info(`[GraphMaintenanceService] Apoptosis dry-run census detected ${orphaned.length} orphaned unowned CONCEPT node(s); skipping deletion (pass {pruneOrphanedConcepts: true} to prune).`);
+            return {severedEdges: cullCount, orphanedCount: orphaned.length, removedNodes: 0, pruned: false};
+        }
+
+        logger.info(`[GraphMaintenanceService] Apoptosis detected ${orphaned.length} orphaned nodes. Commencing eradication...`);
+        GraphService.removeNodes(orphaned);
+
+        const removed = orphaned.filter(id => !nodeStmt?.get(id));
+
+        try {
+            // Cross-layer purge from semantic embeddings
+            logger.info(`[GraphMaintenanceService] Purging semantic vectors for the ${removed.length} of ${orphaned.length} orphans that left storage.`);
+
+            const graphColl   = await StorageRouter.getGraphCollection();
+            const summaryColl = await StorageRouter.getSummaryCollection();
+
+            if (graphColl && removed.length > 0) {
+                await graphColl.delete({ ids: removed });
+            }
+            if (summaryColl && removed.length > 0) {
+                await summaryColl.delete({ ids: removed });
+            }
+        } catch (e) {
+            logger.warn(`[GraphMaintenanceService] Apoptosis soft-failure on Vector purge: ${e.message}`);
+        }
+
+        return {severedEdges: cullCount, orphanedCount: orphaned.length, removedNodes: removed.length, pruned: true};
     }
 }
 

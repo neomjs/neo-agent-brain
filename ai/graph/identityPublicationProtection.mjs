@@ -1,4 +1,4 @@
-import {isDeepStrictEqual}                              from 'node:util';
+import {isDeepStrictEqual}                                                           from 'node:util';
 import {FAMILY_GRAPH_TYPE_PREFIX, FAMILY_RECORD_KIND_PREFIXES, FAMILY_RECORD_PREFIX} from '../services/shared/identityPublicationKeys.mjs';
 
 /** @type {String} Durable publication fence storage, outside the graph record populations. */
@@ -57,12 +57,8 @@ export const IDENTITY_PUBLICATION_NODE_SQL = `(
     ${prefixSql("json_extract(Nodes.data, '$.type')", FAMILY_GRAPH_TYPE_PREFIX)}
 )`;
 
-/**
- * Persisted edge predicate for bulk decay and cascading deletion. Only fixed source expressions
- * and namespace constants enter this SQL; it is not a caller-supplied query builder.
- * @type {String}
- */
-export const IDENTITY_PUBLICATION_EDGE_SQL = `(
+/** @summary Protected edge vocabulary and IDs before inspecting the endpoint nodes. */
+const protectedEdgeSql = `(
     ${recordIdSql('Edges.id')} OR
     ${prefixSql('Edges.type', FAMILY_GRAPH_TYPE_PREFIX)} OR
     ${recordIdSql('Edges.source')} OR
@@ -70,7 +66,16 @@ export const IDENTITY_PUBLICATION_EDGE_SQL = `(
     ${recordIdSql("json_extract(Edges.data, '$.id')")} OR
     ${prefixSql("json_extract(Edges.data, '$.type')", FAMILY_GRAPH_TYPE_PREFIX)} OR
     ${recordIdSql("json_extract(Edges.data, '$.source')")} OR
-    ${recordIdSql("json_extract(Edges.data, '$.target')")} OR
+    ${recordIdSql("json_extract(Edges.data, '$.target')")}
+)`;
+
+/**
+ * Persisted edge predicate for bulk decay and cascading deletion. Only fixed source expressions
+ * and namespace constants enter this SQL; it is not a caller-supplied query builder.
+ * @type {String}
+ */
+export const IDENTITY_PUBLICATION_EDGE_SQL = `(
+    ${protectedEdgeSql} OR
     EXISTS (SELECT 1 FROM Nodes AS familyEndpoint
         WHERE familyEndpoint.id IN (Edges.source, Edges.target,
             json_extract(Edges.data, '$.source'), json_extract(Edges.data, '$.target'))
@@ -79,6 +84,98 @@ export const IDENTITY_PUBLICATION_EDGE_SQL = `(
                ${prefixSql("json_extract(familyEndpoint.data, '$.label')", FAMILY_GRAPH_TYPE_PREFIX)} OR
                ${prefixSql("json_extract(familyEndpoint.data, '$.type')", FAMILY_GRAPH_TYPE_PREFIX)}))
 )`;
+
+/** @summary Indexes malformed JSON as a candidate so a cold read still refuses it. */
+const nodeCensusSql = `(CASE WHEN json_valid(Nodes.data) THEN ${IDENTITY_PUBLICATION_NODE_SQL} ELSE 1 END)`;
+
+/** @summary Isolates stale or tampered JSON endpoints from the usual physical-index lookup. */
+const differentJsonEndpointSql = column => `(
+    json_extract(Edges.data, '$.${column}') IS NOT NULL AND
+    json_extract(Edges.data, '$.${column}') IS NOT Edges.${column}
+)`;
+
+/** @summary Candidates requiring payload inspection; physical adjacency uses the existing edge indexes. */
+const edgeCensusSql = `(CASE WHEN json_valid(Edges.data) THEN
+    ${protectedEdgeSql} OR ${differentJsonEndpointSql('source')} OR ${differentJsonEndpointSql('target')}
+    ELSE 1 END)`;
+
+/** @summary Canonical partial-index definitions used to build and verify publication census indexes. */
+export const IDENTITY_PUBLICATION_CENSUS_INDEXES = Object.freeze([
+    Object.freeze({
+        name: 'idx_nodes_publication_census',
+        sql : `CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE ${nodeCensusSql}`
+    }),
+    Object.freeze({
+        name: 'idx_edges_publication_census',
+        sql : `CREATE INDEX idx_edges_publication_census ON Edges(id) WHERE ${edgeCensusSql}`
+    })
+]);
+
+/** @summary Builds sparse publication indexes when the graph storage opens, including existing databases. */
+export const IDENTITY_PUBLICATION_CENSUS_INDEX_SQL = IDENTITY_PUBLICATION_CENSUS_INDEXES
+    .map(({sql}) => `${sql.replace(/^CREATE INDEX /, 'CREATE INDEX IF NOT EXISTS ')};`)
+    .join('\n');
+
+/**
+ * @summary Installs or atomically rebuilds publication census partial indexes when missing or stale.
+ * Compares `sqlite_master.sql` against the current definitions before opening a write transaction so
+ * steady-state opens incur zero rebuilds or write locks; when any definition differs or is absent,
+ * re-checks inside one `BEGIN IMMEDIATE` transaction and drops/recreates only stale or missing indexes
+ * without modifying graph rows or `GraphLog`.
+ * @param {Object} sqlite Physical graph connection.
+ * @returns {{rebuilt: String[]}} Names of indexes created or rebuilt.
+ */
+export function ensureIdentityPublicationCensusIndexes(sqlite) {
+    const readExisting = sqlite.prepare(`
+        SELECT name, sql FROM sqlite_master
+        WHERE type = 'index' AND name IN ('idx_nodes_publication_census', 'idx_edges_publication_census')
+    `);
+    const findStale = () => {
+        const existing = new Map(readExisting.all().map(row => [row.name, row.sql]));
+        return IDENTITY_PUBLICATION_CENSUS_INDEXES
+            .filter(({name, sql}) => existing.get(name) !== sql)
+            .map(index => ({...index, exists: existing.has(index.name)}));
+    };
+
+    if (findStale().length === 0) {
+        return {rebuilt: []};
+    }
+
+    const apply = () => {
+        const stale = findStale();
+        for (const {name, sql, exists} of stale) {
+            if (exists) {
+                sqlite.exec(`DROP INDEX IF EXISTS ${name}`);
+            }
+            sqlite.exec(sql);
+        }
+        return {rebuilt: stale.map(({name}) => name)};
+    };
+
+    return sqlite.inTransaction ? apply() : sqlite.transaction(apply).immediate();
+}
+
+/**
+ * @summary Reads the complete node population and proves that no protected edge exists.
+ * The caller owns the physical transaction. Sparse candidates retain JSON aliases and corrupt
+ * records; the reverse adjacency check covers ordinary-looking edges to any protected node.
+ * @param {Object} sqlite Physical graph connection.
+ * @returns {{nodes: Object[], hasEdges: Boolean}}
+ */
+export function readIdentityPublicationCensus(sqlite) {
+    const nodes = sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${nodeCensusSql}`).all();
+    const edge  = sqlite.prepare(`
+        SELECT 1 FROM Edges
+        WHERE ${edgeCensusSql} AND (CASE WHEN json_valid(Edges.data) THEN ${IDENTITY_PUBLICATION_EDGE_SQL} ELSE 1 END)
+        LIMIT 1
+    `).get();
+    const attached = sqlite.prepare(`
+        SELECT 1 FROM Edges WHERE source = ?
+        UNION ALL SELECT 1 FROM Edges WHERE target = ?
+        LIMIT 1
+    `);
+    return {nodes, hasEdges: Boolean(edge) || nodes.some(({id}) => attached.get(id, id))};
+}
 
 /**
  * @summary Identifies existing admitted history and the endpoints raw migrations must retain.

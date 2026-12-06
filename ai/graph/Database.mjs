@@ -599,7 +599,9 @@ class Database extends Base {
     }
 
     /**
-     * Removes a node and elegantly cascades relationship topological deletions cleanly tracking LRU truncations accurately locally.
+     * @summary Removes a node from both cache and attached persistence, including LRU-evicted rows.
+     * Cascades cached incident edges locally while SQLite's `ON DELETE CASCADE` removes stored edge rows
+     * through the same protected-mutation guard used for cached deletes.
      * @param {String} nodeId
      */
     removeNode(nodeId) {
@@ -608,6 +610,7 @@ class Database extends Base {
         }
 
         let me            = this,
+            wasCached     = me.nodes.has(nodeId),
             outbound      = me.edges.getByIndex('source', nodeId),
             inbound       = me.edges.getByIndex('target', nodeId),
             edgesToRemove = outbound.slice();
@@ -615,6 +618,22 @@ class Database extends Base {
         me.nodes.remove(nodeId);
         me.vicinityLoadedNodes.delete(nodeId);
         me.lastAccessMap.delete(nodeId);
+
+        if (!wasCached && me.storage) {
+            if (me.isExecutingTransaction) {
+                me.transactionDiff.push({type: 'nodes', mutation: {removedItems: [{id: nodeId}], storageOnly: true}});
+            } else if (me.autoSave) {
+                try {
+                    me.storage.removeNodes([nodeId]);
+                } catch (error) {
+                    if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
+                        me.invalidateRejectedMutations([{type: 'nodes', mutation: {removedItems: [{id: nodeId}]}}]);
+                    }
+                    throw error;
+                }
+                me.acknowledgeLocalMutations();
+            }
+        }
 
         // Cascade delete attached edges
         inbound.forEach(e => {
@@ -778,7 +797,7 @@ class Database extends Base {
             if (mutation.addedItems?.length > 0) {
                 store.remove(mutation.addedItems.map(item => item.id));
             }
-            if (mutation.removedItems?.length > 0) {
+            if (!mutation.storageOnly && mutation.removedItems?.length > 0) {
                 store.add(mutation.removedItems);
             }
 
@@ -792,6 +811,7 @@ class Database extends Base {
      * Utilizes a rollback buffer erasing local V8 mapped instances correctly if backend SQLite queries detonate cleanly.
      *
      * @param {Function} fn Synchronous logical closure interacting via standard `Database.addNode/removeNode`.
+     * @returns {{removedNodes: Number}} Physical (or in-memory when storage-less) node deletion count.
      */
     transaction(fn) {
         if (this.isExecutingTransaction) {
@@ -801,13 +821,23 @@ class Database extends Base {
         this.isExecutingTransaction = true;
         this.transactionDiff        = [];
 
+        let stats = {removedNodes: 0};
+
         try {
             fn(); // Synchronous array splices apply isolating memory mappings instantaneously internally
 
             if (this.storage && this.transactionDiff.length > 0) {
-                this.storage.executeTransaction(this.transactionDiff);
+                stats = this.storage.executeTransaction(this.transactionDiff) || stats;
                 this.acknowledgeLocalMutations();
+            } else if (!this.storage) {
+                for (const {type, mutation} of this.transactionDiff) {
+                    if (type === 'nodes' && mutation.removedItems?.length > 0) {
+                        stats.removedNodes += mutation.removedItems.length;
+                    }
+                }
             }
+
+            return stats;
         } catch (error) {
             if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
                 this.invalidateRejectedMutations(this.transactionDiff);
