@@ -3810,7 +3810,7 @@ paths:
 
   /host-axes/publish:
     post:
-      summary: "Publish host-edge COMPOSED_HOST_AXES operational snapshots (managed-seat harness metadata) to the plane."
+      summary: "Write host-edge managed-seat harness metadata to the plane; use when Fleet publishes configured seats."
       operationId: publish_host_axes
       x-neo-tool-tier: extended
       x-pass-as-object: true

@@ -113,6 +113,7 @@ export function installIdentityPublicationCompositionHooks({
         [url('ai/mcp/server/shared/services/BootEnvelopeResolver.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
         [url('ai/services/memory-core/openWorkWakeIntake.mjs'), NOOP_FUNCTION_EXPORTS([
             'admitOpenWorkWake',
+            'publishHostAxes',
             'publishOpenWorkCopy',
             'readOpenWorkWakeDelivery',
             'readOwnOpenWork'
