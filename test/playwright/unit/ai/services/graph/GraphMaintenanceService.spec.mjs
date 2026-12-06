@@ -185,20 +185,34 @@ test.describe('Neo.ai.services.graph.GraphMaintenanceService', () => {
         expect(orphaned, 'a faded, unowned concept is still collectable').toContain('CONCEPT:gc-faded')
     });
 
-    test('an orphan loses its vectors only together with its node', async () => {
+    test('default runGarbageCollection runs dry-run census on orphaned CONCEPTs without deleting rows or vectors (#517)', async () => {
+        GraphService.db.addNode({id: 'CONCEPT:gc-cached-census', label: 'CONCEPT', properties: {}});
+        GraphService.db.addNode({id: 'CONCEPT:gc-stored-census', label: 'CONCEPT', properties: {}});
+        evict('CONCEPT:gc-stored-census');
+
+        const summary = await GraphMaintenanceService.runGarbageCollection();
+
+        expect(summary).toEqual({severedEdges: 0, orphanedCount: 2, removedNodes: 0, pruned: false});
+        expect(nodeRow('CONCEPT:gc-cached-census')).toBeDefined();
+        expect(nodeRow('CONCEPT:gc-stored-census')).toBeDefined();
+        expect(vectors.graph).toEqual([]);
+        expect(vectors.summary).toEqual([]);
+    });
+
+    test('opt-in pruneOrphanedConcepts deletes both cached and evicted CONCEPT orphans together with their vectors (#517)', async () => {
         GraphService.db.addNode({id: 'CONCEPT:gc-cached', label: 'CONCEPT', properties: {}});
         GraphService.db.addNode({id: 'CONCEPT:gc-stored', label: 'CONCEPT', properties: {}});
         evict('CONCEPT:gc-stored');
 
-        await GraphMaintenanceService.runGarbageCollection();
+        const summary = await GraphMaintenanceService.runGarbageCollection({pruneOrphanedConcepts: true});
 
-        expect(nodeRow('CONCEPT:gc-cached'), 'precondition: the cached orphan left storage').toBeUndefined();
+        expect(summary).toEqual({severedEdges: 0, orphanedCount: 2, removedNodes: 2, pruned: true});
+        expect(nodeRow('CONCEPT:gc-cached'), 'the cached orphan left storage').toBeUndefined();
+        expect(nodeRow('CONCEPT:gc-stored'), 'the evicted orphan also left storage').toBeUndefined();
 
         for (const id of ['CONCEPT:gc-cached', 'CONCEPT:gc-stored']) {
-            const leftStorage = !nodeRow(id);
-
-            expect(vectors.graph.includes(id), `${id}: graph vector purged exactly when the node left storage`).toBe(leftStorage);
-            expect(vectors.summary.includes(id), `${id}: summary vector purged exactly when the node left storage`).toBe(leftStorage)
+            expect(vectors.graph.includes(id), `${id}: graph vector purged with its node`).toBe(true);
+            expect(vectors.summary.includes(id), `${id}: summary vector purged with its node`).toBe(true);
         }
     });
 
@@ -209,7 +223,7 @@ test.describe('Neo.ai.services.graph.GraphMaintenanceService', () => {
         logger.warn = message => warnings.push(message);
         GraphService.db.addNode({id: 'CONCEPT:gc-unpurged', label: 'CONCEPT', properties: {}});
 
-        await GraphMaintenanceService.runGarbageCollection();
+        await GraphMaintenanceService.runGarbageCollection({pruneOrphanedConcepts: true});
 
         expect(warnings.some(message => message.includes('vector store refused the delete')), 'the pass warns with the store\'s error').toBe(true)
     });

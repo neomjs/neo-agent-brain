@@ -2606,11 +2606,12 @@ class GraphService extends Base {
     }
 
     /**
-     * Bulk atomic deletion of graph nodes mapping back to SQLite natively.
+     * @summary Bulk atomic deletion of graph nodes across cache and SQLite storage.
      * @param {String[]} nodeIds
+     * @returns {Number} Exact count of nodes removed from storage (or cache when storage-less).
      */
     removeNodes(nodeIds) {
-        if (!nodeIds || nodeIds.length === 0) return;
+        if (!nodeIds || nodeIds.length === 0) return 0;
 
         const invalidNodeIds = nodeIds.filter(id => !isValidGraphNodeId(id));
 
@@ -2618,10 +2619,9 @@ class GraphService extends Base {
             throw new Error(`[GraphService] removeNodes received invalid node id(s): ${invalidNodeIds.map(id => String(id)).join(', ')}`);
         }
 
-        this.db.transaction(() => {
-            nodeIds.forEach(id => this.db.removeNode(id));
-        });
-        logger.debug(`[GraphService] Obliterated ${nodeIds.length} Nodes from Native Engine synchronously.`);
+        const removedCount = this.db.transaction(() => nodeIds.forEach(id => this.db.removeNode(id)))?.removedNodes ?? 0;
+        logger.debug(`[GraphService] Obliterated ${removedCount} of ${nodeIds.length} Nodes from Native Engine synchronously.`);
+        return removedCount;
     }
 
     /**
