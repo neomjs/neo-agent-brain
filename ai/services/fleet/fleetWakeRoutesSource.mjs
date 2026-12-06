@@ -80,7 +80,7 @@ const
  *     (`defineAgent` persists `githubUsername` unchanged, so `@`-prefixed rows are accepted
  *     spellings; blind prefixing would fabricate `seat absent` for them on every axis).
  * @param {Function} [options.now] Clock override for tests.
- * @returns {{readWakeRoutes: Function}}
+ * @returns {{readRotationRoutes: Function, readWakeRoutes: Function}}
  */
 export function createFleetWakeRoutesSource({
     listAgents,
@@ -107,42 +107,64 @@ export function createFleetWakeRoutesSource({
         : null);
 
     /**
-     * @summary Reads one decomposed wake-route snapshot across the registered roster.
+     * @summary Reads the registered roster while containing throws so both full and rotation-only
+     * snapshots share one unreadable-roster fallback.
+     * @returns {Promise<Object[]|Error|*>}
+     * @private
+     */
+    async function readAgents() {
+        try {
+            return await listAgents()
+        } catch (error) {
+            return error
+        }
+    }
+
+    /**
+     * @summary Builds the source-level degraded response when the registry roster cannot be read.
+     * @param {*} agents
+     * @param {String|null} viewer
+     * @returns {Object}
+     * @private
+     */
+    function unreadableRosterResponse(agents, viewer) {
+        // No roster means no rows CAN exist — a throw AND a non-array answer are both a
+        // source-level degrade, never an empty fleet: "we cannot see the registry" must stay
+        // distinguishable from "the registry is empty".
+        return {
+            capability: {
+                source    : WAKE_ROUTES_SOURCE_LABEL,
+                state     : 'degraded',
+                confidence: 'none',
+                capturedAt: toIsoString(now()),
+                reason    : (agents instanceof Error ? redactReason(agents) : 'fleet roster answer unreadable') || 'fleet roster unreadable'
+            },
+            viewer,
+            count: 0,
+            seats: []
+        }
+    }
+
+    /**
+     * @summary Reads one decomposed wake-route snapshot across the registered roster, launching
+     * all five independent axes and the roster read concurrently so slow plane axes (`who_is_online`)
+     * do not wait serially behind subscription observations.
      * @returns {Promise<Object>} `{capability, viewer, count, seats}` — see the module note.
      */
     async function readWakeRoutes() {
         const
-            viewer       = safeViewer(resolveViewerIdentity),
-            subscription = await readSubscriptionAxis(listActiveSubscriptionObservations),
-            arming       = await readArmingAxis(resolveSeatArming),
-            delivery     = await readDeliveryAxis(resolveDeliveryLiveness),
-            failures     = await readFailuresAxis(resolveTerminalDeliveryFailures),
-            presence     = await readPresenceAxis(readPresence)
-
-        let agents
-
-        try {
-            agents = await listAgents()
-        } catch (error) {
-            agents = error
-        }
+            viewer                                                       = safeViewer(resolveViewerIdentity),
+            [subscription, arming, delivery, failures, presence, agents] = await Promise.all([
+                readSubscriptionAxis(listActiveSubscriptionObservations),
+                readArmingAxis(resolveSeatArming),
+                readDeliveryAxis(resolveDeliveryLiveness),
+                readFailuresAxis(resolveTerminalDeliveryFailures),
+                readPresenceAxis(readPresence),
+                readAgents()
+            ]);
 
         if (!Array.isArray(agents)) {
-            // No roster means no rows CAN exist — a throw AND a non-array answer are both a
-            // source-level degrade, never an empty fleet: "we cannot see the registry" must stay
-            // distinguishable from "the registry is empty".
-            return {
-                capability: {
-                    source    : WAKE_ROUTES_SOURCE_LABEL,
-                    state     : 'degraded',
-                    confidence: 'none',
-                    capturedAt: toIsoString(now()),
-                    reason    : (agents instanceof Error ? redactReason(agents) : 'fleet roster answer unreadable') || 'fleet roster unreadable'
-                },
-                viewer,
-                count: 0,
-                seats: []
-            }
+            return unreadableRosterResponse(agents, viewer)
         }
 
         const seats = []
@@ -198,7 +220,54 @@ export function createFleetWakeRoutesSource({
         }
     }
 
-    return {readWakeRoutes}
+    /**
+     * @summary Reads only the subscription axis and roster concurrently to project per-seat
+     * rotation records for `fleetActivity`'s rotation slot through the same single projection seam
+     * as {@link #readWakeRoutes}, avoiding unrelated presence (`who_is_online`), arming, delivery,
+     * and failure reads on every activity snapshot.
+     * @returns {Promise<Object>} `{capability, viewer, count, seats}` where each seat carries `{agentId, agentIdentity, rotation}`.
+     */
+    async function readRotationRoutes() {
+        const
+            viewer                 = safeViewer(resolveViewerIdentity),
+            [subscription, agents] = await Promise.all([
+                readSubscriptionAxis(listActiveSubscriptionObservations),
+                readAgents()
+            ]);
+
+        if (!Array.isArray(agents)) {
+            return unreadableRosterResponse(agents, viewer)
+        }
+
+        const seats = [];
+
+        for (const agent of agents) {
+            if (!agent?.id) continue
+
+            const identity = wakeIdentityFor(agent);
+
+            seats.push({
+                agentId      : agent.id,
+                agentIdentity: identity,
+                rotation     : subscription.rotationFor(identity)
+            })
+        }
+
+        return {
+            capability: {
+                source    : WAKE_ROUTES_SOURCE_LABEL,
+                state     : subscription.ok ? 'wired' : 'degraded',
+                confidence: subscription.ok ? 'observed' : 'none',
+                capturedAt: toIsoString(now()),
+                reason    : subscription.ok ? null : `subscription axis: ${subscription.reason}`
+            },
+            viewer,
+            count: seats.length,
+            seats
+        }
+    }
+
+    return {readRotationRoutes, readWakeRoutes}
 }
 
 /**

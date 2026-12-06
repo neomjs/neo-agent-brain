@@ -607,5 +607,78 @@ test.describe('fleetWakeRoutesSource — the decomposed per-seat wake-route read
 
         expect(clio.lastFailure.receipt).toEqual({errorClass: 'receiver-unreachable', failedAt: '2026-08-03T19:00:00.000Z'});
         expect(ada.lastFailure).toEqual({state: 'observed', reason: null, receipt: null})
+    });
+
+    test('readWakeRoutes runs independent axes concurrently so presence does not wait behind subscription (#2120)', async () => {
+        const
+            subGate      = Promise.withResolvers(),
+            presenceGate = Promise.withResolvers(),
+            entered      = [];
+
+        const reading = harness({
+            listActiveSubscriptionObservations: async () => {
+                entered.push('subscription');
+                return subGate.promise
+            },
+            readPresence: async () => {
+                entered.push('presence');
+                return presenceGate.promise
+            }
+        }).readWakeRoutes();
+
+        // Both plane reads must have entered before either resolves (serial awaits would stall presence behind subscription)
+        await Promise.resolve();
+        expect(entered).toContain('subscription');
+        expect(entered).toContain('presence');
+
+        subGate.resolve([{identity: '@neo-fable-clio', lastPollAt: '2026-08-03T19:58:00.000Z', pullRoute: null}]);
+        presenceGate.resolve(PRESENCE_PAYLOAD);
+
+        const snapshot = await reading;
+
+        expect(snapshot.count).toBe(2);
+        expect(snapshot.seats.find(seat => seat.agentId === 'clio')?.presence.state).toBe('online')
+    });
+
+    test('readRotationRoutes projects seat rotations without invoking presence, arming, delivery, or failure reads (#2120)', async () => {
+        const
+            record       = {state: 'completed', reason: null, receiptId: 'MESSAGE:r21', decidedAt: '2026-08-03T19:45:00.000Z', oldSessionId: 's-1', newSessionId: 's-2', nextEligibleAt: null},
+            unusedCalls  = [],
+            recordUnused = name => () => { unusedCalls.push(name); throw new Error(`${name} must not run`) },
+            source       = harness({
+                listActiveSubscriptionObservations: () => [{identity: '@neo-fable-clio', lastPollAt: null, rotation: record}],
+                readPresence                      : recordUnused('readPresence'),
+                resolveSeatArming                 : recordUnused('resolveSeatArming'),
+                resolveDeliveryLiveness           : recordUnused('resolveDeliveryLiveness'),
+                resolveTerminalDeliveryFailures   : recordUnused('resolveTerminalDeliveryFailures')
+            });
+
+        const snapshot = await source.readRotationRoutes();
+
+        expect(unusedCalls).toEqual([]);
+        expect(snapshot.capability).toEqual({
+            source    : 'fleet:wakeRoutes',
+            state     : 'wired',
+            confidence: 'observed',
+            capturedAt: '2026-08-03T20:01:00.000Z',
+            reason    : null
+        });
+        expect(snapshot.viewer).toBe('@e2e-operator');
+        expect(snapshot.count).toBe(2);
+        expect(snapshot.seats).toEqual([
+            {agentId: 'ada',  agentIdentity: '@neo-opus-ada',  rotation: {state: 'unobserved', reason: null}},
+            {agentId: 'clio', agentIdentity: '@neo-fable-clio', rotation: record}
+        ]);
+
+        // Unreadable roster degrades identically to readWakeRoutes
+        const unreadable = await harness({
+            listAgents  : () => { throw new Error('registry unavailable') },
+            readPresence: recordUnused('readPresence')
+        }).readRotationRoutes();
+
+        expect(unusedCalls).toEqual([]);
+        expect(unreadable.capability).toMatchObject({state: 'degraded', confidence: 'none'});
+        expect(unreadable.capability.reason).toContain('registry unavailable');
+        expect(unreadable.seats).toEqual([])
     })
 });
