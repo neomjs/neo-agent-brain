@@ -125,8 +125,22 @@ export function isUrgentWakeRecord(record) {
 }
 
 /**
+ * @summary Reads a wake receiver record from live `records/` or `archive/` when supported,
+ * falling back to `state.read(key)` for minimal test doubles.
+ * @param {Object} state The receiver's record store.
+ * @param {String} key   The 64-hex stable record key.
+ * @returns {Promise<Object|null>}
+ */
+export function readWakeRecord(state, key) {
+    return typeof state?.readIncludingRetired === 'function'
+        ? state.readIncludingRetired(key)
+        : state.read(key)
+}
+
+/**
  * @summary Keeps a staged pointer occupied until its persisted receipt covers every linked record,
- * or until a staged-but-uncommitted record is superseded into a terminal receiver state.
+ * or until a staged-but-uncommitted record is superseded into a terminal receiver state (including
+ * terminal records retired into `archive/` by `pruneRecords()`).
  * @param {Object|null} entry The selected spool pointer.
  * @param {Object} state The receiver's record store.
  * @param {Object|null} [attempt] The corresponding native attempt, when present.
@@ -139,13 +153,14 @@ export async function isSpoolPointerActive(entry, state, attempt) {
         if (attempt?.recordKey === entry.recordKey) {
             if (attempt.members) {
                 return attempt.status !== 'delivered' ||
-                    !await primaryWakeAttemptRecorded(attempt, async key => (await state.read(key)).state === 'delivered')
+                    !await primaryWakeAttemptRecorded(attempt, async key => (await readWakeRecord(state, key))?.state === 'delivered')
             }
 
-            return attempt.status !== 'delivered' || (await state.read(entry.recordKey)).state !== 'delivered'
+            return attempt.status !== 'delivered' || (await readWakeRecord(state, entry.recordKey))?.state !== 'delivered'
         }
 
-        return !TERMINAL_STATES.has((await state.read(entry.recordKey)).state)
+        const record = await readWakeRecord(state, entry.recordKey);
+        return !record || !TERMINAL_STATES.has(record.state)
     } catch {
         return true
     }
@@ -269,6 +284,7 @@ export async function stagePrimaryWake(record, {state, stateDir}) {
                     await fs.rm(normalPointer, {force: true});
                     await fs.rm(normalPointer + '.status', {force: true});
                 }
+                await fs.rm(urgentPointer + '.status', {force: true});
                 await writeFileAtomic(urgentPointer, JSON.stringify({recordKey: key, urgent: true}), {mode: 0o600, fsync: true})
             }
             return readSpoolOutcome(urgentPointer, record, seat, key)
@@ -279,9 +295,14 @@ export async function stagePrimaryWake(record, {state, stateDir}) {
         if (currentNormal?.recordKey === key) return readSpoolOutcome(normalPointer, record, seat, key);
         const attempt = sessionState?.inflight;
 
-        if (sessionState?.inflight?.recordKey !== key && currentUrgent?.recordKey !== key &&
-            await isSpoolPointerActive(currentUrgent, state, urgentAttempt)) {
-            return {status: 'pending', reason: 'urgent native wake outstanding'}
+        if (sessionState?.inflight?.recordKey !== key && currentUrgent?.recordKey !== key) {
+            if (await isSpoolPointerActive(currentUrgent, state, urgentAttempt)) {
+                return {status: 'pending', reason: 'urgent native wake outstanding'}
+            }
+            if (currentUrgent) {
+                await fs.rm(urgentPointer, {force: true});
+                await fs.rm(urgentPointer + '.status', {force: true})
+            }
         }
 
         if (await isSpoolPointerActive(currentNormal, state, attempt)) {

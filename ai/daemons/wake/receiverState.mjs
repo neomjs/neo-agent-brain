@@ -237,6 +237,21 @@ export class WakeReceiverState {
     }
 
     /**
+     * @summary Reads one record by stable key from live `records/`, falling back to `archive/` on `ENOENT`.
+     * Returns `null` when absent from both live and archived storage; rethrows corrupt or non-`ENOENT` errors.
+     * @param {String} recordKey
+     * @returns {Promise<Object|null>}
+     */
+    async readIncludingRetired(recordKey) {
+        try {
+            return await this.read(recordKey);
+        } catch (error) {
+            if (error?.code === 'ENOENT') return this._readRetired(recordKey);
+            throw error;
+        }
+    }
+
+    /**
      * @summary Lists records in acceptance order, optionally filtered by state.
      * @param {String|null} [state=null]
      * @returns {Promise<Object[]>}

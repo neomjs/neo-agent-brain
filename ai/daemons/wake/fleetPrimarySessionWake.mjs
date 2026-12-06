@@ -42,6 +42,7 @@ import {
     isUrgentWakeRecord,
     NATIVE_DISPATCH_REASONS,
     primaryWakeSpoolPath,
+    readWakeRecord,
     ROOT_START_CHANGED,
     STALLED_ACTIVE_TURN_MS,
     STALLED_ACTIVE_TURN_REASON,
@@ -342,7 +343,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     if (config.projectRoot && config.projectRoot !== live.workspaceRoot) return pending('workspace changed');
     const isCodex     = family === 'codex-desktop', home = isCodex && deriveCodexHome({harnessType:family, instanceHome});
     const generation  = live.generation;
-    const recorded    = async key => (await state.read(key)).state === 'delivered';
+    const recorded    = async key => (await readWakeRecord(state, key))?.state === 'delivered';
     const readBinding = () => readPrimarySessionWake({statePath});
     const select      = async () => {
         const now = await inspectResident(config);
@@ -643,7 +644,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
           urgentFairnessPath = urgentPath + '.fairness',
           normalPath         = primaryWakeSpoolPath(stateDir,route.agentIdentity),
           statePath          = statePathFor(stateDir,route.agentIdentity),
-          isRecorded         = async key => (await state.read(key))?.state === 'delivered',
+          isRecorded         = async key => (await readWakeRecord(state, key))?.state === 'delivered',
           urgentSlotReady    = async attempt => !attempt || (attempt.status === 'delivered' && await primaryWakeAttemptRecorded(attempt, isRecorded));
 
     const isAdmittedUrgentCandidate = record =>
@@ -706,7 +707,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         );
         const fairness        = await readPrivate(urgentFairnessPath),
               anchorDelivered = isKey(fairness?.anchorRecordKey) &&
-                  (await state.read(fairness.anchorRecordKey).catch(() => null))?.state === 'delivered',
+                  (await readWakeRecord(state, fairness.anchorRecordKey).catch(() => null))?.state === 'delivered',
               effectivePreferFreshTail = anchorDelivered
                   ? fairness?.preferFreshTail === true
                   : fairness?.fallbackPreferFreshTail === true,
@@ -812,7 +813,8 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
     const drainPointer = async pointerPath => {
         const pointer = await readPrivate(pointerPath);
         if (!pointer || !isKey(pointer.recordKey)) return {active:false};
-        const record = await state.read(pointer.recordKey);
+        const record = await readWakeRecord(state, pointer.recordKey);
+        if (!record) throw Object.assign(new Error(`Wake receiver record '${pointer.recordKey}' missing`), {code: 'ENOENT'});
         if (!validReceiverRecord(record,subscriptionId,route.agentIdentity) || !['pending','dispatching'].includes(record.state)) {
             return {active:false}
         }
