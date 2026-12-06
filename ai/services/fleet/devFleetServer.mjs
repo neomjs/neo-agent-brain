@@ -224,6 +224,27 @@ export function createBridgeTopicDispatch({
 }
 
 /**
+ * @summary Builds `FleetManager.presenceStateOptions` so a timed-out presence read that resolves
+ * late emits a `'roster'` SSE invalidation topic, letting push-connected cockpits recover without
+ * waiting out the fallback safety sweep while fast in-bound reads emit nothing.
+ * @param {Object} options
+ * @param {Function} options.readPresence Active plane or host presence reader.
+ * @param {Function} options.emitTopic `(topic, observedAt) => *` SSE topic emitter.
+ * @returns {{readPresence: Function, onLatePresence: Function}}
+ */
+export function createPresenceStateOptions({readPresence, emitTopic}) {
+    return {
+        readPresence,
+        onLatePresence: (payload, settledAtMs) => emitTopic?.(
+            'roster',
+            typeof payload?.generatedAt === 'string' && payload.generatedAt
+                ? payload.generatedAt
+                : new Date(settledAtMs).toISOString()
+        )
+    }
+}
+
+/**
  * @summary Composes the launch contract and starts the authenticated Fleet transport.
  * @returns {Promise<void>}
  * @private
@@ -629,7 +650,7 @@ async function boot() {
             return {wakeSubscriptions, graph}
         });
 
-    FleetManager.presenceStateOptions = {readPresence};
+    FleetManager.presenceStateOptions = createPresenceStateOptions({readPresence, emitTopic: emitFleetTopic});
 
     // The throttle axis rides the same answer: each row's plan-capacity reading, joined like presence.
     FleetManager.throttleStateOptions = {resolveThrottleState: createCapacityThrottleReader(readPresence)};
