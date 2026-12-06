@@ -30,8 +30,9 @@ import {
     projectIdentityWakeReachability,
     projectPullRouteVerdict
 } from './wakeDeliveryProjection.mjs';
-import {readWakeDelivery} from './wakeDeliveryReader.mjs';
-import {ownOpenWorkOf}    from './openWorkCopyStore.mjs';
+import {readWakeDelivery}  from './wakeDeliveryReader.mjs';
+import {ownOpenWorkOf}     from './openWorkCopyStore.mjs';
+import {readHostSeatsAxes} from './hostAxesStore.mjs';
 import {
     WAKE_SETTLE_EVENT_TYPE, isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent, resolveCoalesceWindowMs
 } from './wakeCoalescePolicy.mjs';
@@ -877,7 +878,8 @@ class WakeSubscriptionService extends Base {
               operatorPresence  = OperatorPresenceService.getOperatorPresence(nowMs),
               reviewTrail       = this._readReviewLifecycleLoad(nowMs),
               wake              = await this._readWakeReachability({now: nowMs}),
-              axes              = this._composedAxesEnvelope(generatedAt, reviewTrail, wake);
+              seatsAxes         = readHostSeatsAxes({now: nowMs, ttlMs: AiConfig.whoIsOnline.hostAxesTtlMs}),
+              axes              = this._composedAxesEnvelope(generatedAt, reviewTrail, wake, seatsAxes);
 
         // Snapshot once per projection. The registry is request-live and deletes its entry on fresh
         // provider validation, so every who_is_online build is naturally latch-free. Values are keyed
@@ -917,6 +919,12 @@ class WakeSubscriptionService extends Base {
                     githubLogin: nodes[index]?.properties?.githubLogin ?? null,
                     trustTier  : trustTierOf(nodes[index]),
                     axes       : this._unobservedComposedAxes(),
+                    // Configured managed seats from the latest fresh host-axes publication; null when
+                    // absent/stale/post-restart (never fabricated []), empty [] only when a fresh Fleet
+                    // snapshot positively reports zero managed seats for this identity.
+                    seats      : seatsAxes.state === 'fresh'
+                        ? (seatsAxes.byIdentity.get(row.identity.toLowerCase()) ?? [])
+                        : null,
                     // an unreadable trail serves honest absence (null), never a fabricated zero —
                     // the load envelope above carries the degraded reason
                     reviewLoad: reviewTrail.available
@@ -954,7 +962,7 @@ class WakeSubscriptionService extends Base {
             // "nothing published" on every call — diagnostics by definition — so terse DECLARES
             // their axes unobserved and verbose serves the full envelopes. The load envelope is
             // the second owned axis: wired, container-plane, its trail named in the reason.
-            axes: {presence: axes.presence, load: axes.load, wake: axes.wake, unobserved: [...COMPOSED_HOST_AXES]},
+            axes: {presence: axes.presence, load: axes.load, wake: axes.wake, seats: axes.seats, unobserved: [...COMPOSED_HOST_AXES]},
             // The summary states the windows it applied: the same counts mean different things under
             // a 15-minute and a 4-hour window, so a bare number is not interpretable without them.
             // Counts and labels derive from the same imported taxonomy as the buckets — a rename at
@@ -1162,7 +1170,7 @@ class WakeSubscriptionService extends Base {
      * @returns {Object} `{presence, load, wake, throttle, lifecycle, liveness}` capability envelopes.
      * @protected
      */
-    _composedAxesEnvelope(capturedAt, reviewTrail, wake = {available: false, reason: 'not read'}) {
+    _composedAxesEnvelope(capturedAt, reviewTrail, wake = {available: false, reason: 'not read'}, seatsAxes = {state: 'absent', receivedAt: null, publishedAt: null, reason: 'no fleet seats observation has been published to the plane — null is the platform truth until one lands'}) {
         const unobserved = axis => ({
             capability: {
                 source    : null,
@@ -1174,6 +1182,38 @@ class WakeSubscriptionService extends Base {
                             `unknown is the platform truth until one lands`
             }
         });
+
+        const seatsCapability = seatsAxes.state === 'fresh'
+            ? {
+                source     : 'fleet:host-axes',
+                plane      : 'host',
+                signal     : 'fleet-registry-seats',
+                state      : 'wired',
+                confidence : 'observed',
+                capturedAt : seatsAxes.receivedAt,
+                publishedAt: seatsAxes.publishedAt,
+                reason     : seatsAxes.reason
+            }
+            : seatsAxes.state === 'stale'
+                ? {
+                    source     : 'fleet:host-axes',
+                    plane      : 'host',
+                    signal     : 'fleet-registry-seats',
+                    state      : 'stale',
+                    confidence : 'none',
+                    capturedAt : seatsAxes.receivedAt,
+                    publishedAt: seatsAxes.publishedAt,
+                    reason     : seatsAxes.reason
+                }
+                : {
+                    source    : null,
+                    plane     : 'host',
+                    signal    : 'fleet-registry-seats',
+                    state     : 'degraded',
+                    confidence: 'none',
+                    capturedAt,
+                    reason    : seatsAxes.reason
+                };
 
         const loadCapability = reviewTrail.available
             ? {
@@ -1225,6 +1265,7 @@ class WakeSubscriptionService extends Base {
                         : wake.reason
                 }
             },
+            seats: {capability: seatsCapability},
             ...Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, unobserved(axis)]))
         };
     }

@@ -271,9 +271,10 @@ const expectedMemoryCoreToolTiers = {
     get_nl_transaction          : 'extended',
     mark_nl_transaction_replayed: 'extended',
     admit_nl_actions            : 'extended',
-    // The Fleet host's open-work intake, its delivery read-back and its copy's publication, not agent tools.
+    // The Fleet host's open-work intake, its delivery read-back, host-axes publication, and open-work copy, not agent tools.
     admit_open_work_wake        : 'extended',
     read_open_work_wake_delivery: 'extended',
+    publish_host_axes           : 'extended',
     publish_open_work_copy      : 'extended',
     // a seat's read of its own entry in that copy
     read_own_open_work                     : 'read',
@@ -353,6 +354,7 @@ const memoryCoreDangerousReadForbidden = [
     'grant_permission',
     'revoke_permission',
     'delete_message',
+    'publish_host_axes',
     'publish_open_work_copy'
 ];
 

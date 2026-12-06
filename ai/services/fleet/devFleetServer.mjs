@@ -103,6 +103,7 @@ import {wireFleetMemoriesSource}                                         from '.
 import {fileStore, seatReaders, wireFleetOpenWorkSource}                 from './wireFleetOpenWorkSource.mjs';
 import {createExternalIssueReplyRound}                                   from './externalIssueReplyWakes.mjs';
 import {wireFleetOpenWorkWakes}                                          from './wireFleetOpenWorkWakes.mjs';
+import {wireFleetHostAxes}                                               from './wireFleetHostAxes.mjs';
 import {wireFleetOpenWorkCopy}                                           from './wireFleetOpenWorkCopy.mjs';
 import {wireFleetRecentTurnsSource}                                      from './wireFleetRecentTurnsSource.mjs';
 import {wireFleetSessionMemoriesSource}                                  from './wireFleetSessionMemoriesSource.mjs';
@@ -283,6 +284,7 @@ async function boot() {
         armedAdmissionBearer    = '',
         openWork                = null,
         harnessAcquisition      = null,
+        hostAxesRound           = null,
         nativeWakePump          = null,
         wakeRound               = null,
         server                  = null,
@@ -415,6 +417,7 @@ async function boot() {
         const stopped = await Promise.allSettled([
             Promise.resolve().then(() => fleetWakeStreamConsumer?.stop()),
             Promise.resolve().then(() => openWork?.stop()),
+            Promise.resolve().then(() => hostAxesRound?.stop()),
             Promise.resolve().then(() => wakeRound?.stop()),
             Promise.resolve().then(() => harnessAcquisition?.stop()),
             Promise.resolve().then(() => { FleetManager.harnessAcquisitionStatusReader = null }),
@@ -928,8 +931,11 @@ async function boot() {
             readPresence
         }) : null;
 
-        // The same session publishes each pulse's projection to the plane, whose copy every seat's digest reads.
+        // The same session publishes each pulse's projection to the plane, whose copy every seat's digest reads,
+        // and publishes managed-seat harness metadata on startup, definitionChange, and every pulse (`publish_host_axes`).
         const copyRound = planeClient ? wireFleetOpenWorkCopy({publish: args => planeClient.callTool('publish_open_work_copy', args)}) : null;
+        hostAxesRound   = planeClient ? wireFleetHostAxes({registry: FleetRegistryService, publish: args => planeClient.callTool('publish_host_axes', args)}) : null;
+        void hostAxesRound?.publishNow();
 
         const externalIssueRound = wakeRound ? createExternalIssueReplyRound({
             watchStore : fileStore(path.join(FleetRegistryService.getDataDir(), 'external-issue-watches.json')),
@@ -949,7 +955,7 @@ async function boot() {
                 const externalIssueRead = externalIssueRound?.().catch(() => {
                     console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
                 });
-                return Promise.all([wakeRound?.(state), copyRound?.(state), externalIssueRead])
+                return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead])
             }});
 
         // Nothing but the Fleet ever updates a seat's harness: it fetches and admits every opted-in family's

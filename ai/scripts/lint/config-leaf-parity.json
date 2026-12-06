@@ -879,6 +879,7 @@
         "wakeDaemon.wakeSubscriptionLiveCursorPathOverride",
         "whoIsOnline",
         "whoIsOnline.activityFreshMs",
+        "whoIsOnline.hostAxesTtlMs",
         "whoIsOnline.idleCutoffMs"
     ],
     "ai/mcp/server/neural-link/config.template.mjs": [

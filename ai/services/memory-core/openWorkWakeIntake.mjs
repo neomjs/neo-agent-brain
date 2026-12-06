@@ -6,6 +6,7 @@ import {SYSTEM_SENDER}                                                  from '..
 import {normalizeAgentIdentityNodeId}                                   from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {composeOpenWorkWake, validateOpenWorkObservation}               from '../fleet/openWorkWakeMessage.mjs';
 import {ownOpenWorkOf, writeOpenWorkCopy}                               from './openWorkCopyStore.mjs';
+import {writeHostAxes}                                                  from './hostAxesStore.mjs';
 
 /**
  * @module ai/services/memory-core/openWorkWakeIntake
@@ -135,6 +136,20 @@ export async function publishOpenWorkCopy(args) {
     const {db, operator} = operatorOf('publishOpenWorkCopy', 'publish the open-work copy', 'the open-work copy is');
 
     return writeOpenWorkCopy(operator, args, {isAgent: seat => resolvePrincipalClass(db, seat) === 'agent'})
+}
+
+/**
+ * @summary Publishes the Fleet's `COMPOSED_HOST_AXES` operational snapshot (`seats`) from the Fleet's
+ * human operator. Uses the exact same verified human-operator gate as {@link publishOpenWorkCopy};
+ * managed-seat callers, unbound callers, and Bridge tokens are refused, and this channel carries zero
+ * class-9 governance authority. A malformed publication writes nothing so the prior copy ages cleanly.
+ * @param {Object} args `{publishedAt, seats}`, per `hostAxesStore#writeHostAxes`.
+ * @returns {Promise<{receivedAt: String, publishedAt: String, seatCount: Number, identityCount: Number}>}
+ */
+export async function publishHostAxes(args) {
+    const {operator} = operatorOf('publishHostAxes', 'publish host axes', 'host-axes operational publications are');
+
+    return writeHostAxes(operator, args)
 }
 
 /**
