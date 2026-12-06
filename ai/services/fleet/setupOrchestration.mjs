@@ -362,8 +362,9 @@ export async function performEffects({record, recordPath, host, layout, target, 
     };
     // only a plane this setup creates may imply the empty founding seed: nothing running yet, no carrier but the one
     // this record wrote (a renderer may run write-env and compose-up as separate calls), and no primary store. A stopped
-    // plane keeps its volume and answers no lineage, so only the volume's measured absence proves a first install.
-    const primaryStore = publication && consented?.publicationState === 'absent' && !planeIsUp()
+    // plane keeps its volume and answers no lineage, so only the volume's measured absence proves a first install. A
+    // request that cannot provision measures nothing.
+    const primaryStore = publicationAdmitted && consented?.publicationState === 'absent' && !planeIsUp()
         ? await observePrimaryStoreVolume({composeProject: layout.composeProject, execFileFn: host.run})
         : null;
     const freshPlane = primaryStore?.state === PRIMARY_VOLUME_STATE.ABSENT && (writeEnvAcceptedForCurrentCarrier ||
