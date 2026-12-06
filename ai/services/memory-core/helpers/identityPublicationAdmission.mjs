@@ -1,7 +1,7 @@
 import {stringifyCanonicalJson} from '../../shared/canonicalJson.mjs';
 import {familyAdmissionKey, familyFoundingKey, familyLineageKey, familyMembershipKey, familyPlaneStateKey,
     familyReceiptKey, familySubjectStateKey} from '../../shared/identityPublicationKeys.mjs';
-import {IDENTITY_PUBLICATION_EDGE_SQL, IDENTITY_PUBLICATION_NODE_SQL} from '../../../graph/identityPublicationProtection.mjs';
+import {readIdentityPublicationCensus} from '../../../graph/identityPublicationProtection.mjs';
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationBinding, isIdentityPublicationIdentifier,
     validateIdentityPublicationOperation} from '../../shared/identityPublicationOperation.mjs';
 import {IDENTITY_PUBLICATION_VALIDITY_MS}                                                      from '../../shared/identityPublicationSignature.mjs';
@@ -140,8 +140,8 @@ function load(db, target, authority) {
     const issuer = authority.issuer, founding = readIdentityFoundingSourceInTransaction(db, {target});
     requireState(founding.provenance.issuer === issuer && founding.provenance.lineageHead === authority.head);
     // This protocol stores its complete history as nodes; no protected relation is an optional row.
-    requireState(!db.prepare(`SELECT 1 FROM Edges WHERE ${IDENTITY_PUBLICATION_EDGE_SQL} LIMIT 1`).get());
-    const rows     = db.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${IDENTITY_PUBLICATION_NODE_SQL}`).all();
+    const {nodes: rows, hasEdges} = readIdentityPublicationCensus(db);
+    requireState(!hasEdges);
     const planeId  = familyPlaneStateKey(target), lineageId = familyLineageKey(target), foundingId = familyFoundingKey(target);
     const planeRow = rows.find(row => row.id === planeId);
     if (!planeRow) {

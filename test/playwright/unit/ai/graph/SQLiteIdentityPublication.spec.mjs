@@ -53,6 +53,20 @@ test.beforeEach(async () => {
 });
 test.afterEach(() => storage.destroy());
 
+test('opening an existing graph installs publication census indexes with no graph writes', () => {
+    storage.db.exec('DROP INDEX idx_nodes_publication_census; DROP INDEX idx_edges_publication_census');
+    node('existing-class', 'CLASS');
+    node('identity-family-founding-fixture', 'IDENTITY_FAMILY_FOUNDING');
+    edge('existing-relation', 'existing-class', 'identity-family-founding-fixture');
+    const before = physical();
+
+    storage.initSchema();
+
+    expect(storage.db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_%_publication_census' ORDER BY name").all())
+        .toEqual([{name: 'idx_edges_publication_census'}, {name: 'idx_nodes_publication_census'}]);
+    expect(physical()).toEqual(before);
+});
+
 test('ordinary node inserts refuse reserved IDs and labels without retaining earlier writes or GraphLog', () => {
     for (const value of [
         {id: 'identity-family-founding-fixture', label: 'ORDINARY'},
