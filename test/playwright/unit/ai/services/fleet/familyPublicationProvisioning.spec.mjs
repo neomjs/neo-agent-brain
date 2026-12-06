@@ -786,11 +786,41 @@ test.describe('familyPublicationProvisioning', () => {
             expect(await run(async () => ({state: 'unavailable', code: 'publication-history-unavailable'}))).toMatchObject({state: 'unavailable', code: 'publication-history-unavailable'});
             expect(await run(async () => { throw COLD; })).toMatchObject({state: 'unavailable', code: 'publication-snapshot-unavailable'});
 
+            // a baseline admitted during the run shows another review's provenance: the pre-write read saw none
             const snapshot = await fixture.readSnapshot();
-            expect(await run(async () => ({...snapshot, state: 'available', snapshot: {foundingProvenance: {sourceRevision: 'another-review'}}})))
+            let   reads    = 0;
+            expect(await run(async () => ++reads === 1 ? snapshot : {...snapshot, state: 'available', snapshot: {foundingProvenance: {sourceRevision: 'another-review'}}}))
                 .toMatchObject({state: 'refused', code: 'founding-provenance-mismatch'});
             expect(await run(async () => ({...snapshot, state: 'available', snapshot: {foundingProvenance: {sourceRevision: 'empty-founding-seed'}}})))
                 .toMatchObject({state: 'bound', founding: {kind: 'installed', baseline: true}});
+        });
+    });
+
+    test('an input other than the installed founding is refused before any write: another seed, the same seed from another review, or another line than a bound carrier\'s while the snapshot is down', async () => {
+        await withBoundFixture(async ({fixture, envPath}) => {
+            const
+                carrier   = await fs.readFile(envPath, 'utf8'),
+                composes  = fixture.composeLog.length,
+                available = {...await fixture.readSnapshot(), state: 'available', snapshot: {foundingProvenance: {sourceRevision: 'empty-founding-seed'}}},
+                review    = {seed: JSON.parse(EMPTY_FOUNDING_TEXT).seed, sourceRevision: 'another-review'},
+                run       = (founding, readSnapshot) => fixture.runProvision({founding, readSnapshot, generateKeyPair: () => { throw new Error('must not mint'); }});
+
+            expect(await run(FOUNDING, fixture.readSnapshot)).toMatchObject({state: 'refused', code: 'founding-source-conflict'});
+            expect(await run(FOUNDING, async () => { throw COLD; })).toMatchObject({state: 'refused', code: 'founding-source-conflict'});
+
+            // with the carrier's founding line lost, only the snapshot's provenance tells the review apart
+            const withoutFounding = carrier.split('\n').filter(line => !line.startsWith('NEO_IDENTITY_PUBLICATION_FOUNDING=')).join('\n');
+            await fs.writeFile(envPath, withoutFounding, {mode: 0o600});
+            expect(await run(review, async () => available)).toMatchObject({state: 'refused', code: 'founding-source-conflict'});
+            expect(await fs.readFile(envPath, 'utf8')).toBe(withoutFounding);
+            await fs.writeFile(envPath, carrier, {mode: 0o600});
+            expect(fixture.composeLog).toHaveLength(composes);
+
+            // the installed input itself passes and writes nothing, before a baseline and after it
+            expect(await run(EMPTY_FOUNDING_TEXT, fixture.readSnapshot)).toMatchObject({state: 'bound', founding: {kind: 'installed', baseline: false}});
+            expect(await run(EMPTY_FOUNDING_TEXT, async () => available)).toMatchObject({state: 'bound', founding: {kind: 'installed', baseline: true}});
+            expect(await fs.readFile(envPath, 'utf8')).toBe(carrier);
+            expect(fixture.composeLog).toHaveLength(composes);
         });
     });
 });

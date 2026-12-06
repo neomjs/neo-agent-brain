@@ -814,13 +814,14 @@ export async function readRunningComposeContext(host, project) {
 
 /**
  * @summary `--publication-only`: class 9 for a plane its operator composes by hand, outside the recipe. The
- * running plane names its compose files and its carrier, which must be the one this state root holds; the
- * reviewed founding input is required; only the carrier's publication keys change. Completion is reported as
- * the founding observation: installed before a baseline is not restored reviews.
+ * running plane names its compose files and its carrier, which must be the one this state root holds, and the
+ * endpoint must serve the target's plane before anything is written: an unprovisioned lineage names no target.
+ * The reviewed founding input is required; only the carrier's publication keys change. Completion is reported
+ * as the founding observation: installed before a baseline is not restored reviews.
  * @param {Object} options
  * @returns {Promise<Number>} The exit code: 0 once bound with the founding installed.
  */
-export async function runPublicationOnly({options, host, layout, target, stdout, stderr}) {
+export async function runPublicationOnly({options, host, layout, target, stdout, stderr, healthcheck = runHealthcheck}) {
     if (options.identityFounding === null || options.planeCredential === null) {
         stderr.write('--publication-only needs --identity-founding <file>|empty and --plane-credential <file>\n');
         return 1;
@@ -836,10 +837,18 @@ export async function runPublicationOnly({options, host, layout, target, stdout,
     }
 
     const
+        credential = (await host.fsModule.readFile(path.resolve(options.planeCredential), 'utf8')).trim(),
+        served     = (await healthcheck({url: target.endpoint, mcpPath: PLANE_MEMORY_CORE_PATH, bearerToken: credential, expectedStatus: 'healthy,degraded', reportServedPlane: true}).catch(() => null))?.plane;
+
+    if (served?.id !== target.planeId || served?.dataRoot !== target.dataRoot) {
+        stderr.write(`${target.endpoint} serves ${served ? `${served.id} at ${served.dataRoot}` : 'no plane identity'}, not ${target.planeId} at ${target.dataRoot}: nothing written\n`);
+        return 1;
+    }
+
+    const
         runId      = options.runId ?? randomUUID(),
         recordPath = setupRecordPath(options.setupRoot, runId),
         record     = (await readSetupRecord(recordPath, {fsModule: host.fsModule})).record ?? createSetupRecord({runId, target, recipeVersion: RECIPE_VERSION, now: host.now}),
-        credential = (await host.fsModule.readFile(path.resolve(options.planeCredential), 'utf8')).trim(),
         readPlane  = async read => {
             const client = createPlaneWitnessClient({endpoint: target.endpoint, credential});
             try {
@@ -902,7 +911,11 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     let target, host = io.host ?? createHost(), observers, answers = {};
 
     if (options.publicationOnly) {
-        return runPublicationOnly({options, host, layout, target: runTarget({record: null, named, profile: layout.target}), stdout, stderr});
+        return runPublicationOnly({
+            options, host, layout, stdout, stderr,
+            target: runTarget({record: null, named, profile: layout.target}),
+            ...(io.healthcheck ? {healthcheck: io.healthcheck} : {})
+        });
     }
 
     if (fake) {

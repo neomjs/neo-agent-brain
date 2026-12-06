@@ -519,13 +519,15 @@ test.describe('firstRun CLI', () => {
             await fs.writeFile(reviewed, JSON.stringify({...input, seed: {...input.seed, digest: 'sha256:0'}}));
             await expect(readFoundingInput(reviewed, fs)).rejects.toThrow(/no valid reviewed/);
 
-            const stateRoot = path.join(root, 'state'), carrier = path.join(stateRoot, 'config', 'local-agent-os.env');
-            const runCli = async (argv, labels = null) => {
+            const stateRoot = path.join(root, 'state'), carrier = path.join(stateRoot, 'config', 'local-agent-os.env'), composeCalls = [];
+            const runCli = async (argv, labels = null, servedPlane = null) => {
                 const out = [], err = [];
-                const host = createHost({run: async (command, args) => ({
-                    stdout: args[0] === 'ps' ? (labels ? 'cid-mc\n' : '') : JSON.stringify(labels ?? {}), stderr: ''
-                })});
-                const code = await main(['--state-root', stateRoot, ...argv], {host, stdout: {write: line => out.push(line)}, stderr: {write: line => err.push(line)}, env: {}});
+                const host = createHost({run: async (command, args) => {
+                    if (args[0] === 'compose') composeCalls.push(args);
+                    return {stdout: args[0] === 'ps' ? (labels ? 'cid-mc\n' : '') : JSON.stringify(labels ?? {}), stderr: ''};
+                }});
+                const io   = {host, stdout: {write: line => out.push(line)}, stderr: {write: line => err.push(line)}, env: {}, healthcheck: async () => ({plane: servedPlane, status: 'healthy'})};
+                const code = await main(['--state-root', stateRoot, ...argv], io);
                 return {code, stderr: err.join('')};
             };
 
@@ -537,6 +539,21 @@ test.describe('firstRun CLI', () => {
                 'com.docker.compose.project.environment_file': '/elsewhere/local-agent-os.env',
                 'com.docker.compose.project.working_dir'     : '/plane'
             })).toMatchObject({code: 1, stderr: expect.stringContaining(`not on this state root's ${carrier}`)});
+
+            // the local compose project and carrier match, but the endpoint serves another plane: nothing is written
+            const handWritten = 'KB_MODE="as typed"\n', ownLabels = {
+                'com.docker.compose.project.config_files'    : '/plane/a.yml,/plane/b.yml',
+                'com.docker.compose.project.environment_file': carrier,
+                'com.docker.compose.project.working_dir'     : '/plane'
+            };
+            await fs.mkdir(path.dirname(carrier), {recursive: true});
+            await fs.writeFile(carrier, handWritten);
+            await fs.writeFile(path.join(root, 'pat'), 'plane-pat\n');
+            expect(await runCli(flags, ownLabels, {id: 'another-plane', dataRoot: '/elsewhere'}))
+                .toMatchObject({code: 1, stderr: expect.stringContaining('serves another-plane at /elsewhere')});
+            expect(await runCli(flags, ownLabels, null)).toMatchObject({code: 1, stderr: expect.stringContaining('no plane identity')});
+            expect(await fs.readFile(carrier, 'utf8')).toBe(handWritten);
+            expect(composeCalls).toHaveLength(0);
             await expect(fs.access(path.join(stateRoot, 'setup'))).rejects.toThrow();
         } finally {
             await fs.rm(root, {recursive: true, force: true});

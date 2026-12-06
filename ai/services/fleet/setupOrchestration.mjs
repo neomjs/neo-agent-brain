@@ -607,8 +607,20 @@ export async function provisionPublicationInSetup({
     if (founding !== null && !foundingText) return refused('founding-input-invalid');
     if (preserved.state !== 'refused' && !foundingText) return refused('founding-input-required');
 
-    const installedDigest = founding === null ? null : (await readSnapshot?.().catch(() => null))?.publicationObservation?.founding?.digest ?? null;
-    if (installedDigest && installedDigest !== JSON.parse(foundingText).seed.digest) return refused('founding-source-conflict');
+    // the installed founding is immutable: an input other than it (seed, or source once a baseline shows it) or
+    // than a bound carrier's line refuses here, before a write could restart the plane on it
+    if (foundingText) {
+        const
+            input    = JSON.parse(foundingText),
+            snapshot = typeof readSnapshot === 'function' ? await readSnapshot().catch(() => null) : null,
+            digest   = snapshot?.publicationObservation?.founding?.digest,
+            revision = snapshot?.snapshot?.foundingProvenance?.sourceRevision;
+
+        if ((digest && digest !== input.seed.digest) || (revision && revision !== input.sourceRevision) ||
+            (preserved.state === 'bound' && carried && carried !== foundingText)) {
+            return refused('founding-source-conflict');
+        }
+    }
 
     const context = composeContextOf(layout);
     const runJournalCommand = async (command, {issuer: resolvedIssuer, target: resolvedTarget}) => {
