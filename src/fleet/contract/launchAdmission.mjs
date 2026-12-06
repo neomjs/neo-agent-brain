@@ -116,6 +116,8 @@ export const LAUNCH_ADMISSION_REFUSALS = Object.freeze({
     CREDENTIAL_MISSING     : 'credential-missing',
     /** The credential's owner refused the value, for example because it belongs to another account. */
     CREDENTIAL_UNPROVEN    : 'credential-unproven',
+    /** Fleet publication could not confirm the original binding of this seat's generation. */
+    BINDING_UNPROVEN       : 'admitted-binding-unproven',
     /** The owner could not finish a proof; the launcher may retry within its startup deadline. */
     PROOF_UNAVAILABLE      : 'proof-unavailable',
     /** The launcher could not reach an issuer, for example after a Fleet restart. */
@@ -136,7 +138,7 @@ export const LAUNCH_ADMISSION_REFUSALS = Object.freeze({
  * @type {ReadonlyArray<String>}
  */
 export const LAUNCH_ADMISSION_PROOF_REASONS = Object.freeze([
-    'proof-timeout', 'proof-unavailable', 'mismatch', 'unknown',
+    'proof-timeout', 'proof-unavailable', 'mismatch', 'unknown', 'admitted-binding-unavailable', 'admitted-binding-pending',
     'plane endpoint unreachable', 'plane rejected the credential', 'plane authentication failed',
     'the seat holds no proven plane credential', 'the credential resolves to another identity',
     'the plane at this endpoint is not the one the credential was stored for',

@@ -4,6 +4,7 @@ import path                                                                     
 import {acquireFileLease, holdFileLease}                                        from '../../daemons/shared/fileLease.mjs';
 import {writeFileAtomicSync}                                                    from '../shared/atomicFileWrite.mjs';
 import {LAUNCH_ADMISSION_REASONS as REASONS, LAUNCH_ADMISSION_STATES as STATES} from '../../../src/fleet/contract/launchAdmission.mjs';
+import {isAdmittedBindingFloor, normalizeAdmittedBindingReference}                                    from './familyAdmittedBindingContract.mjs';
 import {isRuntimeGenerationPin}                                                 from './runtimeGeneration.mjs';
 import {isSeatRuntimeSnapshot}                                                  from './seatRuntimeRecord.mjs';
 import {isLaunchCredentialBinding, isResidentMcpBinding}                        from './launchCredentialOwners.mjs';
@@ -18,8 +19,10 @@ import {isAdmissibleEnvName, isLaunchIdentity}                                  
  * owns publication and inspection, never the grants or their recovery.
  */
 const VERSION  = 1, MAX_BYTES = 8 * 1024 * 1024;
-/** Snapshot producers at this version participate in runtime-reference exclusion. */
-export const RUNTIME_REFERENCE_SNAPSHOT_VERSION = 7;
+/** @summary First snapshot version published under runtime-reference exclusion. */
+const RUNTIME_REFERENCE_SNAPSHOT_VERSION = 7;
+/** @summary Current snapshot version, with each generation's expected admitted seat binding. */
+export const ADMISSION_SNAPSHOT_VERSION = 8;
 const isId     = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 const isOrigin = value => typeof value === 'string' && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(value) && Number(value.split(':').at(-1)) <= 65535;
 
@@ -150,12 +153,24 @@ export function isAdmissionSnapshot(value) {
     const unique    = (rows, key) => new Set(rows.map(row => row[key])).size === rows.length;
     const phase     = row => Object.values(STATES).includes(row.state) &&
         (row.reason === null || Object.values(REASONS).includes(row.reason));
-    return exact(value, ['version', 'generations', 'seats']) && [6, RUNTIME_REFERENCE_SNAPSHOT_VERSION].includes(value.version) && Array.isArray(value.generations) &&
+    if (!exact(value, ['version', 'generations', 'seats']) ||
+        ![6, RUNTIME_REFERENCE_SNAPSHOT_VERSION, ADMISSION_SNAPSHOT_VERSION].includes(value.version)) return false;
+
+    const hasBinding = value.version === ADMISSION_SNAPSHOT_VERSION;
+    const generationKeys = [
+        'id', 'agentId', 'identity', 'state', 'reason', 'reservedAt', 'activatedAt', 'revokedAt',
+        'definitionHash', 'runtime', 'credentialBindings', 'residentBindings', 'servers'
+    ];
+    if (hasBinding) generationKeys.push('admittedBinding', 'admittedBindingFloor');
+
+    return Array.isArray(value.generations) &&
         Array.isArray(value.seats) && value.seats.every(isSeatRuntimeSnapshot) &&
         new Set(value.seats.map(row => row.start.agentId)).size === value.seats.length &&
-        value.generations.every(row => exact(row, [
-            'id', 'agentId', 'identity', 'state', 'reason', 'reservedAt', 'activatedAt', 'revokedAt', 'definitionHash', 'runtime', 'credentialBindings', 'residentBindings', 'servers'
-        ]) && text(row.id) && text(row.agentId) && isLaunchIdentity(row.identity) && phase(row) && hash(row.definitionHash) &&
+        value.generations.every(row => exact(row, generationKeys) &&
+            text(row.id) && text(row.agentId) && isLaunchIdentity(row.identity) && phase(row) && hash(row.definitionHash) &&
+            (!hasBinding || (row.admittedBinding === null ? row.admittedBindingFloor === null
+                : normalizeAdmittedBindingReference(row.admittedBinding)?.seatId === row.agentId &&
+                    (row.admittedBindingFloor === null ? row.state !== STATES.ACTIVE : isAdmittedBindingFloor(row.admittedBindingFloor)))) &&
             (row.runtime === null || isRuntimeGenerationPin(row.runtime)) &&
             row.credentialBindings && typeof row.credentialBindings === 'object' && !Array.isArray(row.credentialBindings) &&
             Object.entries(row.credentialBindings).every(([name, binding]) => isAdmissibleEnvName(name) &&
@@ -177,7 +192,7 @@ export function isAdmissionSnapshot(value) {
  * @returns {Boolean} Whether the closed snapshot was published by a reference-excluding writer.
  */
 export function isRuntimeReferenceSnapshot(value) {
-    return isAdmissionSnapshot(value) && value.version === RUNTIME_REFERENCE_SNAPSHOT_VERSION;
+    return isAdmissionSnapshot(value) && value.version >= RUNTIME_REFERENCE_SNAPSHOT_VERSION;
 }
 
 /**

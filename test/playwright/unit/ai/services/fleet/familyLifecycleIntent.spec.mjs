@@ -22,6 +22,7 @@ import path                                                  from 'node:path';
 import Neo                                                   from 'neo.mjs/src/Neo.mjs';
 import * as core                                             from 'neo.mjs/src/core/_export.mjs';
 import {compileFoundingFamilySeed}                           from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import FleetLifecycleService                                 from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
 import FleetManager                                          from '../../../../../../ai/services/fleet/FleetManager.mjs';
 import FleetRegistryService                                  from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
 import SeatOperatorRegistryService                           from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
@@ -704,6 +705,16 @@ test.describe('AC-2: single same-incarnation rekey, queue serialization, and pen
     });
 });
 
+/** @summary Uses the removal owner with a stub Stop, so the exact registry and completion checks stay real. */
+function removalLifecycle(stop) {
+    return Object.assign(Object.create(FleetLifecycleService), {
+        getRegistry: () => FleetRegistryService,
+        adoptLeasedSeats() {},
+        processes: new Map(),
+        stop
+    });
+}
+
 test.describe('AC-3: managed removal authority, refusals, grant non-authority, FleetManager.removeAgent, and fail-closed registry', () => {
     test('beginAgentRemoval is idempotent across retries and rejects conflicting removalId without emitting retire', () => {
         expect(FleetRegistryService.beginAgentRemoval('absent')).toBeNull();
@@ -839,10 +850,9 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         await dispatchAndAdmit(initialRetain.operations[0].operation.operationId);
 
         let cleanupUnresolved = true;
-        FleetManager.lifecycleService = {
-            getRegistry: () => FleetRegistryService,
-            stop       : async id => ({success: !cleanupUnresolved, id, state: cleanupUnresolved ? 'failed' : 'stopped', cleanupUnresolved})
-        };
+        FleetManager.lifecycleService = removalLifecycle(async id => ({
+            success: !cleanupUnresolved, id, state: cleanupUnresolved ? 'failed' : 'stopped', cleanupUnresolved
+        }));
 
         await expect(FleetManager.removeAgent('alice')).rejects.toThrow(/cleanup failed.*refusing to deregister/);
         expect(FleetRegistryService.getAgent('alice')).not.toBeNull();
@@ -851,7 +861,13 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         expect(pendingAfterFailure[0]).toMatchObject({seatId: 'alice', incarnation: alice.bindingIncarnation});
         expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
 
+        FleetManager.lifecycleService = removalLifecycle(async id => ({success: false, id, state: 'running', cleanupUnresolved: false}));
+        await expect(FleetManager.removeAgent('alice')).rejects.toThrow(/exact completed Stop/);
+        expect(FleetRegistryService.getPendingRemovals()).toEqual(pendingAfterFailure);
+        expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
+
         cleanupUnresolved = false;
+        FleetManager.lifecycleService = removalLifecycle(async id => ({success: true, id, state: 'stopped', cleanupUnresolved}));
         const removed = await FleetManager.removeAgent('alice');
         expect(removed).toEqual({success: true, id: 'alice'});
         expect(FleetRegistryService.getAgent('alice')).toBeNull();
@@ -888,10 +904,7 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         await establishAndAdmitBaseline({seedEmptyRegistry: true});
         const alice = defineSeat('alice');
 
-        FleetManager.lifecycleService = {
-            getRegistry: () => FleetRegistryService,
-            stop       : async id => ({success: true, id, state: 'stopped', cleanupUnresolved: false})
-        };
+        FleetManager.lifecycleService = removalLifecycle(async id => ({success: true, id, state: 'stopped', cleanupUnresolved: false}));
 
         // First attempt: forge temporarily unavailable -> must leave seat, PAT, and pending removal intact with zero retire emitted
         await expect(FleetManager.removeAgent('alice', {

@@ -471,9 +471,14 @@ class FleetRegistryService extends Base {
      *     operator ({@link Neo.ai.services.fleet.SeatOperatorRegistryService#claim}), before anything else is
      *     written. Without one the seat has no operator until the plane host assigns it. A refused claim
      *     refuses the create.
+     * @param {String|null} [planeBindingIncarnation=null] Canonical incarnation from the authenticated plane's
+     *     accepted definition when applying a host mirror. Never sourced from the caller's definition.
      * @returns {Object} The public agent definition (no credential).
      */
-    defineAgent(options={}, admission={}) {
+    defineAgent(options={}, admission={}, planeBindingIncarnation=null) {
+        if (planeBindingIncarnation !== null && !isIdentityPublicationIdentifier(planeBindingIncarnation)) {
+            throw new TypeError('FleetRegistryService.defineAgent: the plane binding incarnation is invalid.');
+        }
         if (Object.hasOwn(options || {}, RETIRED_TARGET_FIELD)) {
             throw new TypeError(
                 "FleetRegistryService.defineAgent: retired target-as-transport input is not accepted; use 'mcpTarget'."
@@ -594,6 +599,7 @@ class FleetRegistryService extends Base {
             def                = {
                 id            : agentId,
                 bindingIncarnation,
+                ...(planeBindingIncarnation ? {planeBindingIncarnation} : {}),
                 githubUsername,
                 harnessType,
                 ...account,
@@ -1363,9 +1369,11 @@ class FleetRegistryService extends Base {
         if (!subject) return {state: 'unavailable', code: 'lifecycle-subject-unavailable'};
 
         using mutation = this.acquireRegistryMutation('captureSeatPublicationSubject');
-        const current = this.agents.get(id);
-        if (!current || current.bindingIncarnation !== agent.bindingIncarnation) {
-            return {state: 'available', subject};
+        const current = this.agents.get(id), retainedCredential = this.readCredentialsForMutation()[id];
+        if (!current || current.bindingIncarnation !== agent.bindingIncarnation || current.githubUsername !== agent.githubUsername ||
+            current.forge !== agent.forge || current.forgeHost !== agent.forgeHost ||
+            typeof retainedCredential !== 'string' || retainedCredential.trim() !== credential) {
+            return {state: 'unavailable', code: 'lifecycle-subject-changed'};
         }
 
         const
@@ -1445,7 +1453,7 @@ class FleetRegistryService extends Base {
 
         // Do not erase the seat row and PAT while its generation still lacks proved subject evidence;
         // leave the removal pending with its proof source intact so retention can succeed after recovery.
-        if (!resolvedSubject && matchesActiveSeat) {
+        if (!resolvedSubject) {
             return Object.freeze({state: 'refused', code: 'removal-subject-unproved'});
         }
 
@@ -1713,8 +1721,9 @@ class FleetRegistryService extends Base {
      * @private
      */
     toPublic(def) {
+        const {planeBindingIncarnation, ...definition} = def;
         return redactPublicFields(structuredClone({
-            ...def,
+            ...definition,
             launchOwner: def.launchOwner || 'external',
             mcpTarget  : normalizeStoredMcpTarget(def.mcpTarget)
         }))

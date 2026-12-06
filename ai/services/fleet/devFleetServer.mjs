@@ -523,6 +523,24 @@ async function boot() {
         // stream degrades the axis back to honest `unknown` with the disconnect reason.
         armFleetSurface(assertFleetPlaneAdmissionBearerClass({planeCredential}));
 
+        const seatPlaneRegistry = await FleetManager.getTenantService();
+        lifecycle.readStartBindingTarget = agentId => {
+            const binding = seatPlaneRegistry.resolveSeatPlaneCredential({planeBase, agentId});
+            return binding ? {planeId: binding.plane.id, dataRoot: binding.plane.dataRoot} : null;
+        };
+        const launchAdmission = lifecycle.getLaunchAdmission();
+        launchAdmission.readAdmittedBinding = async reference => {
+            const client = FleetControlBridge.planeFleet;
+            const local = lifecycle.readStartBindingIdentity(reference.seatId);
+            if (local.planeIncarnation !== reference.incarnation) throw new Error('The local seat registration changed.');
+            lifecycle.assertStartBindingCurrent(reference.seatId, {local, reference});
+            const observation = await client.readAdmittedBinding(reference);
+            lifecycle.assertStartBindingCurrent(reference.seatId, {local, reference});
+            if (client !== FleetControlBridge.planeFleet) throw new Error('Fleet credential changed during the binding observation.');
+            return observation;
+        };
+        launchAdmission.requireAdmittedBinding = true;
+
         FleetManager.wakeStateOptions = {
             // The proven client returns PARSED payloads (its mapToolResult owns envelope handling)
             // — the reader consumes them directly; a second parse here would reject every healthy

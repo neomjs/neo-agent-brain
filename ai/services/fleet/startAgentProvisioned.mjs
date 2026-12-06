@@ -417,6 +417,7 @@ async function provisionAgent({
     const registry = lifecycleService.getRegistry(),
           agent    = registry.getDefinition?.(agentId) ?? registry.getAgent(agentId);
     if (!agent) throw new Error(`startAgentProvisioned: unknown agent '${agentId}'.`);
+    lifecycleService.assertNoPendingRemoval?.(agentId);
 
     // What the seat says about its model belongs to this start: one refused before the model check, or with
     // nothing declared, must not leave an earlier refusal standing as its cause.
@@ -444,6 +445,10 @@ async function provisionAgent({
     if (repo && agent.metadata?.launch) {
         throw new Error(`startAgentProvisioned: repo-bearing agent '${agentId}' uses a raw metadata.launch override; curated managed-workspace preparation is required.`);
     }
+
+    let bindingProof = await lifecycleService.verifyStartBinding?.(agentId, {
+        agent, startSignal, allowFirstPlaneBind: placement?.kind === 'plane'
+    });
 
     // Every seat the Fleet launches itself has a seat directory under the agents root — the managed
     // clone, the harness home, the survivor lease — repo or not; only a raw `metadata.launch` override
@@ -785,6 +790,8 @@ async function provisionAgent({
             planeBase: placement.endpoint, expectedIdentity, provenPlane});
     }
 
+    if (!bindingProof && placement?.kind === 'plane') bindingProof = await lifecycleService.verifyStartBinding?.(agentId, {agent, startSignal});
+
     // Ensure the checkout exists (clone-or-reuse, never clobber). A throw here propagates: the harness
     // is never spawned into an unprovisioned / conflicting directory (fail-closed). Input validation
     // (managedRoot / agentId / repoSlug / a missing cloneUrl when a clone is needed) is inherited from
@@ -890,7 +897,8 @@ async function provisionAgent({
         startSignal.throwIfAborted();
         if (installedRuntime) assertRuntimeGenerationReferences(runtimeReferenceGuard, path.dirname(installedRuntime.generation.directory));
         reservation = admission && await admission.reserve({agent, registry, since: admissionSince, startSignal,
-            runtimeGeneration: installedRuntime?.generation ?? null, runtimeReferenceGuard, servers: launchedRows});
+            runtimeGeneration: installedRuntime?.generation ?? null, runtimeReferenceGuard,
+            admittedBinding: bindingProof?.reference ?? null, bindingFloor: bindingProof?.floor ?? null, servers: launchedRows});
         // Import before create-only birth files: the adopted seat's own notes take precedence.
         memory = await importMemory({agent, instanceRoot: seatInstanceRoot});
         startSignal.throwIfAborted();

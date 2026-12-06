@@ -610,7 +610,7 @@ class FleetManager extends Base {
      * @param {String} [options.expectedStartedAt] Exact observed launch epoch; required for native setup.
      * @returns {Promise<Object>} the agent's lifecycle status.
      */
-    async startAgent(agentId, {activateNativeWake = false, expectedStartedAt = null} = {}) {
+    async startAgent(agentId, {activateNativeWake = false, expectedStartedAt = null} = {}, restartBinding = null) {
         this.assertStartPermitted('startAgent', agentId);
 
         const lifecycle            = this.getLifecycleService(),
@@ -637,6 +637,7 @@ class FleetManager extends Base {
                         return {...live, nativeWakePreparation:{state:'refused', reason:'running-seat-changed'}}
                     }
                 }
+                if (restartBinding) await lifecycle.verifyStartBinding(agentId, {startSignal, expected: restartBinding});
                 const registry = lifecycle.getRegistry(), agent = registry.getDefinition?.(agentId) ?? registry.getAgent(agentId);
                 const family   = agent?.harnessType, supported = ['codex-desktop', 'antigravity'].includes(family);
                 const managed  = supported ? nativeWakeSeat(agent, this.getManagedRoot(), lifecycle) : null;
@@ -1238,14 +1239,19 @@ class FleetManager extends Base {
         this.assertStartPermitted('restartAgent', agentId, await this.seatParticipation(agentId));
         this.assertRuntimeRestartTarget(expectedRuntimeGeneration);
 
+        const lifecycle = this.getLifecycleService();
+        if (lifecycle.getLaunchAdmission?.()?.requireAdmittedBinding && lifecycle.isRunning?.(agentId) === false) {
+            return this.startAgent(agentId);
+        }
+        const binding = await lifecycle.verifyStartBinding?.(agentId);
         const stopped = await this.stopAgent(agentId);
 
-        if (stopped.cleanupUnresolved) {
+        if (stopped.cleanupUnresolved || (binding && stopped.state !== 'stopped')) {
             throw new Error(`FleetManager.restartAgent: cleanup failed for agent '${agentId}'; refusing to spawn a replacement over ambiguous residual processes.`);
         }
 
         this.assertRuntimeRestartTarget(expectedRuntimeGeneration);
-        return this.startAgent(agentId);
+        return binding ? this.startAgent(agentId, {}, binding) : this.startAgent(agentId);
     }
 
     /**
@@ -1313,17 +1319,13 @@ class FleetManager extends Base {
      */
     async removeAgent(agentId, {fetchFn} = {}) {
         const
-            registry = this.getLifecycleService().getRegistry(),
-            managed  = typeof registry.beginAgentRemoval === 'function' && typeof registry.completeAgentRemoval === 'function',
+            lifecycle = this.getLifecycleService(),
+            registry  = lifecycle.getRegistry(),
+            managed   = typeof registry.beginAgentRemoval === 'function' && typeof registry.completeAgentRemoval === 'function',
             pending  = managed ? registry.beginAgentRemoval(agentId) : null;
 
-        const stopped = await this.stopAgent(agentId);
-
-        if (stopped.cleanupUnresolved) {
-            throw new Error(`FleetManager.removeAgent: cleanup failed for agent '${agentId}'; refusing to deregister an agent with ambiguous residual processes.`);
-        }
-
         if (pending) {
+            const completion = await lifecycle.stopForRemoval(pending);
             if (!pending.subject && typeof registry.captureSeatPublicationSubject === 'function') {
                 const captured = await registry.captureSeatPublicationSubject(agentId, {fetchFn});
                 if (captured?.state !== 'available') {
@@ -1331,14 +1333,8 @@ class FleetManager extends Base {
                 }
             }
 
-            const retired = registry.completeAgentRemoval({
-                cleanupUnresolved: false,
-                completedAt      : Date.now(),
-                incarnation      : pending.incarnation,
-                outcome          : 'removed',
-                removalId        : pending.removalId,
-                seatId           : agentId
-            });
+            completion.assertCurrent();
+            const retired = registry.completeAgentRemoval(completion.result);
 
             if (retired.state !== 'retired') {
                 throw new Error(`FleetManager.removeAgent: managed removal completion refused for agent '${agentId}' (${retired.code}).`);
@@ -1347,6 +1343,10 @@ class FleetManager extends Base {
             return {success: retired.success, id: retired.id};
         }
 
+        const stopped = await this.stopAgent(agentId);
+        if (stopped.cleanupUnresolved) {
+            throw new Error(`FleetManager.removeAgent: cleanup failed for agent '${agentId}'; refusing to deregister an agent with ambiguous residual processes.`);
+        }
         return registry.removeAgent(agentId);
     }
 

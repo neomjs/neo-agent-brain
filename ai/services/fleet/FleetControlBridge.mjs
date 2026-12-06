@@ -30,7 +30,7 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
-import {unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
+import {admittedBindingRefusalReason, unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
 import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 
@@ -461,6 +461,9 @@ async function startOutcome(start) {
         if (error?.name === 'RuntimeReferencesHeldError' && error.code === 'RUNTIME_REFERENCES_HELD') {
             return {status: 'rejected', reason: error.message, code: error.code}
         }
+
+        const bindingRefusal = admittedBindingRefusalReason(error?.code);
+        if (bindingRefusal) return {status: 'rejected', code: error.code, reason: bindingRefusal};
 
         const rejection = rejectionOf(error, START_REFUSAL_CALLERS);
 
@@ -949,7 +952,7 @@ class FleetControlBridge extends Base {
         let applied;
 
         try {
-            applied = this.defineAgentHere(local, null)
+            applied = this.defineAgentHere(local, null, accepted.bindingIncarnation ?? null)
         } catch {
             applied = {status: 'rejected', reason: 'an unexpected local failure'}
         }
@@ -964,10 +967,11 @@ class FleetControlBridge extends Base {
      * registry's create-only write.
      * @param {Object}      definition See {@link #defineAgent}.
      * @param {Object|null} admission  See {@link #defineAgent}.
+     * @param {String|null} [planeBindingIncarnation=null] The accepted plane incarnation on a mirrored define.
      * @returns {Object} The public agent definition, or `{status:'rejected', reason}`.
      * @protected
      */
-    defineAgentHere(definition, admission) {
+    defineAgentHere(definition, admission, planeBindingIncarnation=null) {
         try {
             const
                 registry        = this.getRegistry(),
@@ -982,7 +986,7 @@ class FleetControlBridge extends Base {
 
             if (rejected) return rejected;
 
-            return registry.defineAgent(definition, admission ?? {})
+            return registry.defineAgent(definition, admission ?? {}, planeBindingIncarnation)
         } catch (error) {
             const prefix = 'FleetRegistryService.defineAgent:';
 

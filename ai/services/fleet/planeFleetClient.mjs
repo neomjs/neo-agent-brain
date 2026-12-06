@@ -15,6 +15,8 @@ import {normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
  * @type {String}
  */
 const UNREACHABLE = 'fleet: the plane did not answer';
+/** @summary Maximum wait for a fresh admitted-binding projection. */
+const ADMITTED_BINDING_TIMEOUT_MS = 5000;
 
 /**
  * @module ai/services/fleet/planeFleetClient
@@ -49,11 +51,12 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
         throw new TypeError('createPlaneFleetClient: the plane fleet endpoint must be https, or http on loopback, with no credentials in the URL')
     }
 
-    const sendWire = async (request, meta = null) => {
+    const sendWire = async (request, meta = null, signal = undefined) => {
         const response = await fetchImpl(endpoint, {
             method : 'POST',
             headers: {Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json'},
-            body   : JSON.stringify(request)
+            body   : JSON.stringify(request),
+            signal
         });
         const httpStatus = typeof response?.status === 'number' ? response.status : null;
         const failedHttp = response?.ok === false || (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300));
@@ -158,7 +161,8 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
 
             const meta = {failedHttp: false, status: null};
             try {
-                const callBridge = createFleetRegistryBridge(request => sendWire(request, meta), {transportFailureMessage: UNREACHABLE});
+                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
+                const callBridge = createFleetRegistryBridge(request => sendWire(request, meta, signal), {transportFailureMessage: UNREACHABLE});
                 const answer     = await callBridge.fleetAdmittedBinding(params);
                 return validateAdmittedBindingProjection(answer, parsed.query);
             } catch (error) {
