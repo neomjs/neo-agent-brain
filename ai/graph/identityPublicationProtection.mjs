@@ -156,6 +156,17 @@ export function ensureIdentityPublicationCensusIndexes(sqlite) {
 }
 
 /**
+ * @summary Reads the complete protected-node candidate population using the sparse node census index.
+ * The caller owns the physical transaction. Retains physical reserved IDs, JSON-only aliases, typed
+ * labels/types, and malformed JSON so callers cannot miss corrupt or spoofed records.
+ * @param {Object} sqlite Physical graph connection.
+ * @returns {Object[]} Candidate `{id, user_id, data}` rows from `Nodes`.
+ */
+export function readIdentityPublicationNodeCensus(sqlite) {
+    return sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${nodeCensusSql}`).all();
+}
+
+/**
  * @summary Reads the complete node population and proves that no protected edge exists.
  * The caller owns the physical transaction. Sparse candidates retain JSON aliases and corrupt
  * records; the reverse adjacency check covers ordinary-looking edges to any protected node.
@@ -163,7 +174,7 @@ export function ensureIdentityPublicationCensusIndexes(sqlite) {
  * @returns {{nodes: Object[], hasEdges: Boolean}}
  */
 export function readIdentityPublicationCensus(sqlite) {
-    const nodes = sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${nodeCensusSql}`).all();
+    const nodes = readIdentityPublicationNodeCensus(sqlite);
     const edge  = sqlite.prepare(`
         SELECT 1 FROM Edges
         WHERE ${edgeCensusSql} AND (CASE WHEN json_valid(Edges.data) THEN ${IDENTITY_PUBLICATION_EDGE_SQL} ELSE 1 END)

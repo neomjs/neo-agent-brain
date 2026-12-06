@@ -1,10 +1,10 @@
-import {validateFoundingFamilySeed}                                from '../../../graph/identityFoundingSeed.mjs';
-import {readIdentityPublicationPreservation}                       from '../../../graph/identityPublicationProtection.mjs';
-import {stringifyCanonicalJson}                                    from '../../shared/canonicalJson.mjs';
-import {FAMILY_RECORD_PREFIX, familyFoundingKey, familyLineageKey} from '../../shared/identityPublicationKeys.mjs';
-import {isIdentityPublicationIdentifier}                           from '../../shared/identityPublicationOperation.mjs';
-import {readIdentityPublicationAuthorityInTransaction}             from './identityPublicationLineage.mjs';
-import {readIdentityPublicationFence}                              from './identityPublicationFence.mjs';
+import {validateFoundingFamilySeed}                                             from '../../../graph/identityFoundingSeed.mjs';
+import {readIdentityPublicationNodeCensus, readIdentityPublicationPreservation} from '../../../graph/identityPublicationProtection.mjs';
+import {stringifyCanonicalJson}                                                 from '../../shared/canonicalJson.mjs';
+import {FAMILY_RECORD_PREFIX, familyFoundingKey, familyLineageKey}              from '../../shared/identityPublicationKeys.mjs';
+import {isIdentityPublicationIdentifier}                                        from '../../shared/identityPublicationOperation.mjs';
+import {readIdentityPublicationAuthorityInTransaction}                          from './identityPublicationLineage.mjs';
+import {readIdentityPublicationFence}                                           from './identityPublicationFence.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/identityFoundingStorage
@@ -16,11 +16,22 @@ import {readIdentityPublicationFence}                              from './ident
  * protected history requires reconciliation rather than silently re-establishing founding authority.
  */
 
-const LABEL         = 'IDENTITY_FAMILY_FOUNDING';
-const PREFIX        = FAMILY_RECORD_PREFIX + 'founding-';
-const FOUNDING_ROWS = 'SELECT id, user_id, data FROM Nodes WHERE substr(id, 1, ?) = ? OR ' +
-    'CASE WHEN json_valid(data) THEN (substr(json_extract(data, \'$.id\'), 1, ?) = ? OR ' +
-    'json_extract(data, \'$.label\') = ? OR json_extract(data, \'$.type\') = ?) ELSE 0 END';
+const LABEL  = 'IDENTITY_FAMILY_FOUNDING';
+const PREFIX = FAMILY_RECORD_PREFIX + 'founding-';
+
+/** @summary Selects founding-domain candidates from the indexed publication node census; malformed JSON fails closed. */
+function isFoundingCandidate(row) {
+    if (typeof row.id === 'string' && row.id.startsWith(PREFIX)) return true;
+    let node;
+    try {
+        node = JSON.parse(row.data);
+    } catch {
+        return true;
+    }
+    return (typeof node?.id === 'string' && node.id.startsWith(PREFIX)) ||
+        node?.label === LABEL ||
+        node?.type === LABEL;
+}
 
 /** @summary Refuses source gaps without echoing retained provenance or caller input. */
 function unavailable(reason) {
@@ -55,7 +66,7 @@ function readSource(db, target, allowMissing = false) {
     if (!db?.open || !db.inTransaction) throw unavailable('a physical transaction is required.');
     validateTarget(target);
     if (readIdentityPublicationFence(db, target).state !== 'clear') throw unavailable('publication is fenced.');
-    const rows = db.prepare(FOUNDING_ROWS).all(PREFIX.length, PREFIX, PREFIX.length, PREFIX, LABEL, LABEL);
+    const rows = readIdentityPublicationNodeCensus(db).filter(isFoundingCandidate);
     if (rows.length === 0 && allowMissing) return null;
     if (rows.length !== 1) throw unavailable('missing or conflicting founding population.');
     const row = rows[0], node = JSON.parse(row.data), source = node?.properties, provenance = source?.provenance;
