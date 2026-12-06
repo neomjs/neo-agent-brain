@@ -1,4 +1,4 @@
-import {isDeepStrictEqual}                              from 'node:util';
+import {isDeepStrictEqual}                                                           from 'node:util';
 import {FAMILY_GRAPH_TYPE_PREFIX, FAMILY_RECORD_KIND_PREFIXES, FAMILY_RECORD_PREFIX} from '../services/shared/identityPublicationKeys.mjs';
 
 /** @type {String} Durable publication fence storage, outside the graph record populations. */
@@ -99,11 +99,61 @@ const edgeCensusSql = `(CASE WHEN json_valid(Edges.data) THEN
     ${protectedEdgeSql} OR ${differentJsonEndpointSql('source')} OR ${differentJsonEndpointSql('target')}
     ELSE 1 END)`;
 
+/** @summary Canonical partial-index definitions used to build and verify publication census indexes. */
+export const IDENTITY_PUBLICATION_CENSUS_INDEXES = Object.freeze([
+    Object.freeze({
+        name: 'idx_nodes_publication_census',
+        sql : `CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE ${nodeCensusSql}`
+    }),
+    Object.freeze({
+        name: 'idx_edges_publication_census',
+        sql : `CREATE INDEX idx_edges_publication_census ON Edges(id) WHERE ${edgeCensusSql}`
+    })
+]);
+
 /** @summary Builds sparse publication indexes when the graph storage opens, including existing databases. */
-export const IDENTITY_PUBLICATION_CENSUS_INDEX_SQL = `
-    CREATE INDEX IF NOT EXISTS idx_nodes_publication_census ON Nodes(id) WHERE ${nodeCensusSql};
-    CREATE INDEX IF NOT EXISTS idx_edges_publication_census ON Edges(id) WHERE ${edgeCensusSql};
-`;
+export const IDENTITY_PUBLICATION_CENSUS_INDEX_SQL = IDENTITY_PUBLICATION_CENSUS_INDEXES
+    .map(({sql}) => `${sql.replace(/^CREATE INDEX /, 'CREATE INDEX IF NOT EXISTS ')};`)
+    .join('\n');
+
+/**
+ * @summary Installs or atomically rebuilds publication census partial indexes when missing or stale.
+ * Compares `sqlite_master.sql` against the current definitions before opening a write transaction so
+ * steady-state opens incur zero rebuilds or write locks; when any definition differs or is absent,
+ * re-checks inside one `BEGIN IMMEDIATE` transaction and drops/recreates only stale or missing indexes
+ * without modifying graph rows or `GraphLog`.
+ * @param {Object} sqlite Physical graph connection.
+ * @returns {{rebuilt: String[]}} Names of indexes created or rebuilt.
+ */
+export function ensureIdentityPublicationCensusIndexes(sqlite) {
+    const readExisting = sqlite.prepare(`
+        SELECT name, sql FROM sqlite_master
+        WHERE type = 'index' AND name IN ('idx_nodes_publication_census', 'idx_edges_publication_census')
+    `);
+    const findStale = () => {
+        const existing = new Map(readExisting.all().map(row => [row.name, row.sql]));
+        return IDENTITY_PUBLICATION_CENSUS_INDEXES
+            .filter(({name, sql}) => existing.get(name) !== sql)
+            .map(index => ({...index, exists: existing.has(index.name)}));
+    };
+
+    if (findStale().length === 0) {
+        return {rebuilt: []};
+    }
+
+    const apply = () => {
+        const stale = findStale();
+        for (const {name, sql, exists} of stale) {
+            if (exists) {
+                sqlite.exec(`DROP INDEX IF EXISTS ${name}`);
+            }
+            sqlite.exec(sql);
+        }
+        return {rebuilt: stale.map(({name}) => name)};
+    };
+
+    return sqlite.inTransaction ? apply() : sqlite.transaction(apply).immediate();
+}
 
 /**
  * @summary Reads the complete node population and proves that no protected edge exists.
