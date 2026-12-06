@@ -8,7 +8,7 @@ import {
     validateAdmittedBindingProjection
 } from './familyAdmittedBindingContract.mjs';
 import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
-import {normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
+import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
  * The static transport-failure message handed to the wire bridge, so an unreachable plane is told
@@ -140,8 +140,13 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
                 const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
                 const client = createFleetRegistryBridge(request => sendWire(request, null, signal), {transportFailureMessage: UNREACHABLE});
                 const result = await client.fleetManagedRemoval(parsed);
-                if (result?.seatId === seatId && result.incarnation === incarnation && result.removalId === removalId &&
-                    (result.state === 'retired' || (parsed.phase === 'prepare' && result.state === 'pending'))) return result;
+                const target = normalizeExpectedPlaneTarget(result?.target);
+                const matchesTarget = target && (!parsed.target ||
+                    (target.planeId === parsed.target.planeId && target.dataRoot === parsed.target.dataRoot));
+                if (matchesTarget && result.seatId === seatId && result.incarnation === incarnation && result.removalId === removalId &&
+                    (result.state === 'retired' || (parsed.phase === 'prepare' && result.state === 'pending'))) {
+                    return {state: result.state, seatId, incarnation, removalId, target};
+                }
                 if (result?.state === 'refused' && typeof result.code === 'string' && /^removal-[a-z-]{1,48}$/.test(result.code)) {
                     return {state: 'refused', code: result.code};
                 }

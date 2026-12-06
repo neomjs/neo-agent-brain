@@ -917,6 +917,7 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
             const result = await dispatchFleetS1Request(request, bridge, {ownerPrincipal});
             sent.push([request.params.phase, result.result?.state]);
             if (request.params.phase === 'complete' && result.result?.state === 'retired' && loseCompletionReply) {
+                expect(request.params.target).toEqual(target);
                 loseCompletionReply = false;
                 throw Error('fixture dropped the response after canonical retirement');
             }
@@ -951,7 +952,7 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         FleetManager.lifecycleService = Object.assign(removalLifecycle(async id => {
             stopped++;
             return {success: true, id, state: 'stopped', cleanupUnresolved: false};
-        }), {getRegistry: () => local, readStartBindingTarget: () => target});
+        }), {getRegistry: () => local, readStartBindingTarget: () => null});
 
         expect(await FleetManager.removeAgent('alice', {planeFleet})).toMatchObject({state: 'pending', success: false});
         expect(live).toBe(true);

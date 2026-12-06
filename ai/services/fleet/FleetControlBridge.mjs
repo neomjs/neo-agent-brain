@@ -2403,7 +2403,7 @@ class FleetControlBridge extends Base {
         if (!parsed) return {state: 'refused', code: 'removal-result-invalid'};
         const {target, registry} = this.managedRemovalOwner ?? {};
         if (!target || !registry) return {state: 'refused', code: 'removal-publication-unavailable'};
-        if (target.planeId !== parsed.target.planeId || target.dataRoot !== parsed.target.dataRoot) {
+        if (parsed.target && (target.planeId !== parsed.target.planeId || target.dataRoot !== parsed.target.dataRoot)) {
             return {state: 'refused', code: 'removal-target-mismatch'};
         }
 
@@ -2428,7 +2428,7 @@ class FleetControlBridge extends Base {
         }
 
         return result?.state === 'pending' || result?.state === 'retired'
-            ? {state: result.state, seatId, incarnation, removalId}
+            ? {state: result.state, seatId, incarnation, removalId, target}
             : {state: 'refused', code: result?.code ?? 'removal-result-invalid'};
     }
 }

@@ -246,7 +246,8 @@ export function validateCompletedRemovalResult(result) {
 export function parseManagedRemovalRequest(value) {
     if (!isPlainExact(value, ['phase', 'removal', 'target'])) return null;
     const target = normalizeExpectedPlaneTarget(value.target), {phase, removal} = value;
-    if (!target || (phase !== 'prepare' && phase !== 'complete')) return null;
+    if (phase !== 'prepare' && phase !== 'complete') return null;
+    if (!target && (phase !== 'prepare' || value.target !== null)) return null;
     if (phase === 'prepare') {
         if (!isPlainExact(removal, ['seatId', 'incarnation', 'removalId']) ||
             !Object.values(removal).every(isIdentityPublicationIdentifier)) return null;

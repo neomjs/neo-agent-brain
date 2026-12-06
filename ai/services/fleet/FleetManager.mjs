@@ -1329,13 +1329,13 @@ class FleetManager extends Base {
             let remote = null;
             if (planeFleet) {
                 const agent = registry.getDefinition(agentId);
-                const target = lifecycle.readStartBindingTarget?.(agentId);
+                const target = lifecycle.readStartBindingTarget?.(agentId) ?? null;
                 const removal = {seatId: agentId, incarnation: agent?.planeBindingIncarnation, removalId: pending.removalId};
                 const prepared = await planeFleet.managedRemoval({phase: 'prepare', target, removal});
                 if (prepared.state !== 'pending' && prepared.state !== 'retired') {
                     return {success: false, id: agentId, state: 'pending', code: prepared.code};
                 }
-                remote = {target, removal, alreadyRetired: prepared.state === 'retired'};
+                remote = {target: prepared.target, removal, alreadyRetired: prepared.state === 'retired'};
             }
 
             const completion = await lifecycle.stopForRemoval(pending);
