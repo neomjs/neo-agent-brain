@@ -355,7 +355,7 @@ test.describe('reconcileRawMemoryGraphIdentities migration', () => {
     });
 
     test('a canonical target cannot manufacture a new protected population', () => {
-        const id = 'identity-family-new';
+        const id = 'identity-family-episode-new';
         insertNode(db, {id: 'memory:' + id, label: 'MEMORY', properties: {chromaId: id}});
         const read = readGraphSnapshot(db);
         const plan = planRawMemoryIdentityReconciliation({

@@ -8,8 +8,17 @@ import {stringifyCanonicalJson} from './canonicalJson.mjs';
  * Provider/API-base normalization belongs to authentication, not to a later key lookup.
  */
 
-/** @type {String} Reserved family record-id namespace, including lineage and receipts. */
+/** @type {String} Common stem of the typed family record-id domains. */
 export const FAMILY_RECORD_PREFIX = 'identity-family-';
+/**
+ * @summary Closed key domains reserved by the publication writer and graph protection guards.
+ * The common stem is shared with older ordinary graph slugs.
+ * @type {ReadonlyArray<String>}
+ */
+export const FAMILY_RECORD_KIND_PREFIXES = Object.freeze([
+    'membership', 'queue', 'plane-state', 'founding', 'subject-state', 'receipt',
+    'episode', 'correction', 'lineage', 'lineage-head', 'intent'
+].map(kind => FAMILY_RECORD_PREFIX + kind + '-'));
 /** @type {String} Reserved graph label/relation namespace owned by typed family admission. */
 export const FAMILY_GRAPH_TYPE_PREFIX = 'IDENTITY_FAMILY_';
 
@@ -49,12 +58,15 @@ function subjectTuple(subject) {
  * @returns {String} A fixed prefix and lowercase SHA-256 digest; raw principals never enter paths.
  */
 function recordKey(kind, tuple) {
+    const prefix = FAMILY_RECORD_PREFIX + kind + '-';
+    if (!FAMILY_RECORD_KIND_PREFIXES.includes(prefix)) throw new TypeError('Unknown family record key domain.');
+
     const digest = crypto.createHash('sha256')
         .update('neo.identity-family.' + kind + '.v1\0', 'utf8')
         .update(stringifyCanonicalJson(tuple), 'utf8')
         .digest('hex');
 
-    return FAMILY_RECORD_PREFIX + kind + '-' + digest;
+    return prefix + digest;
 }
 
 /**

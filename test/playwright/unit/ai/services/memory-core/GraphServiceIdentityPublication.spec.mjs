@@ -184,7 +184,7 @@ test('committed existing-edge reinforcement synchronizes cached references and a
 
 test('frontier mutation refuses before touching a protected cached edge', () => {
     storage.addNodes(['frontier', 'history', 'next'].map(id => ({id, label: 'TEST', properties: {}})));
-    const edge = {id: 'identity-family-frontier-edge', source: 'frontier', target: 'history',
+    const edge = {id: 'identity-family-episode-frontier-edge', source: 'frontier', target: 'history',
         type: 'RELATED_TO', properties: {weight: 0.5}};
     storage.db.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)')
         .run(edge.id, edge.source, edge.target, edge.type, JSON.stringify(edge));
@@ -215,7 +215,7 @@ test('a late physical frontier refusal evicts speculative weights and leaves the
 
 test('ambient decay preserves protected bytes while ordinary edges still decay and prune', () => {
     storage.addNodes(['a', 'b'].map(id => ({id, label: 'TEST', properties: {}})));
-    const protectedEdge = {id: 'identity-family-decay', source: 'a', target: 'b', type: 'RELATED_TO', properties: {weight: 0.1}};
+    const protectedEdge = {id: 'identity-family-correction-decay', source: 'a', target: 'b', type: 'RELATED_TO', properties: {weight: 0.1}};
     storage.db.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)')
         .run(protectedEdge.id, 'a', 'b', protectedEdge.type, JSON.stringify(protectedEdge));
     storage.addEdges([{id: 'ordinary-decay', source: 'a', target: 'b', type: 'RELATED_TO', properties: {weight: 0.1}}]);

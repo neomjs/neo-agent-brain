@@ -1,11 +1,12 @@
 import {isDeepStrictEqual}                              from 'node:util';
-import {FAMILY_GRAPH_TYPE_PREFIX, FAMILY_RECORD_PREFIX} from '../services/shared/identityPublicationKeys.mjs';
+import {FAMILY_GRAPH_TYPE_PREFIX, FAMILY_RECORD_KIND_PREFIXES, FAMILY_RECORD_PREFIX} from '../services/shared/identityPublicationKeys.mjs';
 
 /** @type {String} Durable publication fence storage, outside the graph record populations. */
 export const IDENTITY_PUBLICATION_FENCE_TABLE = 'IdentityPublicationFence';
 
 /** @summary Tests reserved identity-publication record IDs without coercing caller data. */
-const reservedId = value => typeof value === 'string' && value.startsWith(FAMILY_RECORD_PREFIX);
+const reservedId = value => typeof value === 'string' && value.startsWith(FAMILY_RECORD_PREFIX) &&
+    FAMILY_RECORD_KIND_PREFIXES.some(prefix => value.startsWith(prefix));
 /** @summary Tests the typed admission owner's graph vocabulary. */
 const reservedType = value => typeof value === 'string' && value.startsWith(FAMILY_GRAPH_TYPE_PREFIX);
 /** @summary Reads a graph DTO or the corresponding Neo record field. */
@@ -43,10 +44,15 @@ function refuse(message = 'Protected identity-publication records require the ty
 /** @summary Builds a null-safe prefix test over a fixed internal SQL expression and namespace. */
 const prefixSql = (expression, prefix) => `COALESCE(substr(${expression}, 1, ${prefix.length}) = '${prefix}', 0)`;
 
+/** @summary Uses the writer's typed domains in SQL without claiming ordinary slugs sharing the stem. */
+const recordIdSql = expression => `(${prefixSql(expression, FAMILY_RECORD_PREFIX)} AND (
+    ${FAMILY_RECORD_KIND_PREFIXES.map(prefix => prefixSql(expression, prefix)).join(' OR ')}
+))`;
+
 /** @summary Fixed persisted-node predicate shared by the raw migration census. */
 export const IDENTITY_PUBLICATION_NODE_SQL = `(
-    ${prefixSql('Nodes.id', FAMILY_RECORD_PREFIX)} OR
-    ${prefixSql("json_extract(Nodes.data, '$.id')", FAMILY_RECORD_PREFIX)} OR
+    ${recordIdSql('Nodes.id')} OR
+    ${recordIdSql("json_extract(Nodes.data, '$.id')")} OR
     ${prefixSql("json_extract(Nodes.data, '$.label')", FAMILY_GRAPH_TYPE_PREFIX)} OR
     ${prefixSql("json_extract(Nodes.data, '$.type')", FAMILY_GRAPH_TYPE_PREFIX)}
 )`;
@@ -57,19 +63,19 @@ export const IDENTITY_PUBLICATION_NODE_SQL = `(
  * @type {String}
  */
 export const IDENTITY_PUBLICATION_EDGE_SQL = `(
-    ${prefixSql('Edges.id', FAMILY_RECORD_PREFIX)} OR
+    ${recordIdSql('Edges.id')} OR
     ${prefixSql('Edges.type', FAMILY_GRAPH_TYPE_PREFIX)} OR
-    ${prefixSql('Edges.source', FAMILY_RECORD_PREFIX)} OR
-    ${prefixSql('Edges.target', FAMILY_RECORD_PREFIX)} OR
-    ${prefixSql("json_extract(Edges.data, '$.id')", FAMILY_RECORD_PREFIX)} OR
+    ${recordIdSql('Edges.source')} OR
+    ${recordIdSql('Edges.target')} OR
+    ${recordIdSql("json_extract(Edges.data, '$.id')")} OR
     ${prefixSql("json_extract(Edges.data, '$.type')", FAMILY_GRAPH_TYPE_PREFIX)} OR
-    ${prefixSql("json_extract(Edges.data, '$.source')", FAMILY_RECORD_PREFIX)} OR
-    ${prefixSql("json_extract(Edges.data, '$.target')", FAMILY_RECORD_PREFIX)} OR
+    ${recordIdSql("json_extract(Edges.data, '$.source')")} OR
+    ${recordIdSql("json_extract(Edges.data, '$.target')")} OR
     EXISTS (SELECT 1 FROM Nodes AS familyEndpoint
         WHERE familyEndpoint.id IN (Edges.source, Edges.target,
             json_extract(Edges.data, '$.source'), json_extract(Edges.data, '$.target'))
-          AND (${prefixSql('familyEndpoint.id', FAMILY_RECORD_PREFIX)} OR
-               ${prefixSql("json_extract(familyEndpoint.data, '$.id')", FAMILY_RECORD_PREFIX)} OR
+          AND (${recordIdSql('familyEndpoint.id')} OR
+               ${recordIdSql("json_extract(familyEndpoint.data, '$.id')")} OR
                ${prefixSql("json_extract(familyEndpoint.data, '$.label')", FAMILY_GRAPH_TYPE_PREFIX)} OR
                ${prefixSql("json_extract(familyEndpoint.data, '$.type')", FAMILY_GRAPH_TYPE_PREFIX)}))
 )`;

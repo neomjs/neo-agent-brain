@@ -78,7 +78,7 @@ test('edge inserts and rewrites refuse reserved identity, typed relations and pr
     const ordinary      = edge('ordinary', 'a', 'b');
     const protectedEdge = edge('existing', 'a', 'b', 'IDENTITY_FAMILY_DECLARES');
     for (const value of [
-        {...ordinary, id: 'identity-family-edge'},
+        {...ordinary, id: 'identity-family-correction-edge'},
         {...ordinary, id: 'new-typed', type: 'IDENTITY_FAMILY_DECLARES'},
         {...ordinary, id: 'new-endpoint', target: 'founder'},
         {...protectedEdge, type: 'ORDINARY'}
@@ -186,7 +186,7 @@ for (const kind of ['lowercase-fence', 'unfenced-protected-history']) {
     test('schema reset refuses ' + kind + ' with the maintenance gate enabled', () => {
         node('ordinary');
         if (kind === 'lowercase-fence') storage.db.exec('CREATE TABLE identitypublicationfence (data TEXT)');
-        else node('identity-family-retained', 'ORDINARY');
+        else node('identity-family-episode-retained', 'ORDINARY');
         const before = physical(), schema = storage.db.prepare('SELECT name, sql FROM sqlite_master ORDER BY name').all();
         withSchemaWipe(() => expect(() => storage.resetGraphSchemaOrThrow('fixture'))
             .toThrow(expect.objectContaining({code: 'IDENTITY_PUBLICATION_RECOVERY_REQUIRED'})));
@@ -211,7 +211,7 @@ test('clear refuses protected history and its durable fence even on a disposable
 for (const kind of ['node', 'edge', 'empty-fence-table']) {
     test(`clear refuses ${kind} publication state independently of the other forms`, () => {
         node('a'); node('b');
-        if (kind === 'node') node('identity-family-unadmitted', 'ORDINARY');
+        if (kind === 'node') node('identity-family-receipt-unadmitted', 'ORDINARY');
         if (kind === 'edge') edge('history', 'a', 'b', 'IDENTITY_FAMILY_DECLARES');
         if (kind === 'empty-fence-table') storage.db.exec('CREATE TABLE IdentityPublicationFence (unreadable TEXT)');
         const before = physical(), schema = storage.db.prepare('SELECT name, sql FROM sqlite_master ORDER BY name').all();
