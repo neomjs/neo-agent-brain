@@ -21,6 +21,7 @@ import Neo                      from 'neo.mjs/src/Neo.mjs';
 import * as core                from 'neo.mjs/src/core/_export.mjs';
 import {createPlaneFleetClient} from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
 import {dispatchFleetS1Request} from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import {relayManualFamilyAct}   from '../../../../../../ai/services/fleet/familyManualAct.mjs';
 import {familyMembershipKey}    from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
@@ -209,6 +210,72 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
         expect(await unreachableClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
             status: 'unavailable', code: 'plane-unreachable', binding: null
         });
+    });
+
+    test('the family relay distinguishes an HTTP credential denial from a plane outage', async () => {
+        const seatId = 'seat-one', incarnation = 'inc-active-1', target = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'};
+        const query = {seatId, incarnation, target};
+        const params = {
+            seatId, target, selection: {incarnation, admissionRevision: 1, membershipRevision: 2},
+            retryToken: 'attempt-1', family: 'gpt', newFamily: false, model: 'gpt-6', unattestedReason: null
+        };
+        const acts = [
+            {kind: 'confirm', method: 'confirmSeatFamily', payload: params},
+            {kind: 'correct', method: 'correctSeatFamily',
+                payload: {...params, targetAdmissionId: 'admission-1', reason: 'Correct the recorded family'}}
+        ];
+
+        for (const [status, code] of [[401, 'fleet-credential-refused'], [403, 'fleet-credential-refused'], [503, 'family-detail-unavailable']]) {
+            const client = createPlaneFleetClient({
+                baseUrl   : BASE,
+                credential: CREDENTIAL,
+                fetchImpl : async () => ({status, json: async () => ({error: 'remote detail must stay private'})})
+            });
+            expect(await client.readSeatFamilyDetail(query), `Detail HTTP ${status}`).toMatchObject({
+                state: 'unavailable', code, selection: null, classification: null, canConfirm: false
+            });
+            for (const {kind, method, payload} of acts) {
+                const answer = await relayManualFamilyAct(kind, payload, () => incarnation, request => client[method](request));
+                expect(answer, `${method} HTTP ${status}`).toEqual({
+                    code   : status === 503 ? 'manual-family-publication-unavailable' : 'fleet-credential-refused',
+                    status : status === 503 ? 'unavailable' : 'refused',
+                    kind, seatId, digest: null, operationId: null, receipt: null
+                });
+            }
+        }
+
+        const broken = createPlaneFleetClient({
+            baseUrl: BASE, credential: CREDENTIAL,
+            fetchImpl: async () => { throw new Error('Untrusted transport text including 403'); }
+        });
+        expect(await broken.readSeatFamilyDetail(query)).toMatchObject({code: 'family-detail-unavailable'});
+        expect(await broken.confirmSeatFamily(params)).toMatchObject({
+            status: 'unavailable', code: 'manual-family-publication-unavailable'
+        });
+
+        const empty = createPlaneFleetClient({
+            baseUrl: BASE, credential: '', fetchImpl: async () => { throw new Error('must not send'); }
+        });
+        expect(await empty.confirmSeatFamily()).toMatchObject({
+            status: 'refused', code: 'fleet-credential-unavailable', seatId: null
+        });
+    });
+
+    test('a possession-only Fleet credential cannot confirm or correct a family', async () => {
+        const denied = plane({ownerResolution: {state: 'unregistered', reason: 'verified fixture without operator authority'}});
+        const client = createPlaneFleetClient({baseUrl: BASE, credential: CREDENTIAL, fetchImpl: denied.fetchImpl});
+        const params = {
+            seatId: 'seat-one', target: {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
+            selection: {incarnation: 'inc-active-1', admissionRevision: 0, membershipRevision: 1},
+            retryToken: 'attempt-1', family: 'gpt', newFamily: false, model: 'gpt-6', unattestedReason: null
+        };
+
+        expect(await client.confirmSeatFamily(params)).toMatchObject({
+            status: 'refused', code: 'fleet-credential-refused', operationId: null
+        });
+        expect(await client.correctSeatFamily({...params, targetAdmissionId: 'admission-1', reason: 'Correct the recorded family'}))
+            .toMatchObject({status: 'refused', code: 'fleet-credential-refused', operationId: null});
+        expect(denied.exchanges.map(({request}) => request.method)).toEqual(['confirmSeatFamily', 'correctSeatFamily']);
     });
 
     test('non-success HTTP status codes (401/403/4xx/5xx/ok:false) refuse or report unavailable even when response bodies spoof an ok wire envelope', async () => {

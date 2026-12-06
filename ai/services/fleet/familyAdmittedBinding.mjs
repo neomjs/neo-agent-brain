@@ -1,16 +1,20 @@
 import path                                  from 'node:path';
+import {buildSubjectFamilyProjection}        from '../../graph/identityFamilyProjection.mjs';
 import {validateIdentityPublicationSnapshot} from '../shared/identityPublicationClient.mjs';
 import {familyMembershipKey}                 from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier}     from '../shared/identityPublicationOperation.mjs';
 import {
     boundedProjection,
     freeze,
+    parseSeatFamilyDetailQuery,
+    seatFamilyDetailUnavailable,
     parseAdmittedBindingQuery,
     safeCode,
     sameSubject,
     unwiredAdmittedBindingResponse,
     validateAdmittedBindingProjection
 } from './familyAdmittedBindingContract.mjs';
+import {resolveSeatBindingIncarnation} from './familyLifecycleIntent.mjs';
 import {wireManualFamilyActHandler}   from './familyManualAct.mjs';
 import {openFamilyPublicationJournal} from './familyPublicationJournal.mjs';
 import {normalizeExpectedPlaneTarget} from './mcpWireParsing.mjs';
@@ -287,6 +291,70 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
 }
 
 /**
+ * @summary Projects one subject and selected incarnation from the same observation as the binding.
+ * @private
+ */
+function projectSeatFamilyDetail({binding, entry, ownerPrincipal, registry, snapshot, subjectRecord, target}) {
+    const {seatId, incarnation, admissionRevision, admittedMembershipRevision: membershipRevision} = binding;
+    const selection = {incarnation, admissionRevision, membershipRevision};
+    const projection = buildSubjectFamilyProjection({
+        subject: subjectRecord.subject,
+        source : subjectRecord.source,
+        founding: snapshot.founding
+    });
+    if (!projection.valid) {
+        return seatFamilyDetailUnavailable({seatId, incarnation, target, code: 'family-projection-unavailable'});
+    }
+
+    const effective = projection.intervals.at(-1), membership = projection.membership.intervals.at(-1);
+    const members = new Map(membership.members.map(member => [member.bindingId, member]));
+    const seats = subjectRecord.bindings.filter(item => members.has(item.bindingId))
+        .map(item => ({seatId: item.currentSeatId, family: members.get(item.bindingId).family}));
+    const selected = members.get(entry.bindingId);
+    const canConfirm = Boolean(ownerPrincipal && registry?.operatesSeat?.(ownerPrincipal, seatId).operates);
+    const declarations = subjectRecord.source.declarations.filter(item => item.bindingId === entry.bindingId);
+    const targets = new Set(declarations.map(item => item.admissionId));
+    const corrections = subjectRecord.source.corrections.filter(item => targets.has(item.targetAdmissionId));
+    const latestCorrection = new Map();
+    for (const correction of corrections) {
+        const previous = latestCorrection.get(correction.targetAdmissionId);
+        if (!previous || previous.revision < correction.revision) latestCorrection.set(correction.targetAdmissionId, correction);
+    }
+    const active = declarations.find(item => item.admissionId === selected.admissionId);
+    const summarize = declaration => {
+        const correction = latestCorrection.get(declaration.admissionId);
+        return {
+            admissionId: declaration.admissionId,
+            since      : declaration.since,
+            family     : declaration.family,
+            model      : declaration.model,
+            canCorrect : canConfirm && declaration.operatorPrincipal === ownerPrincipal,
+            correction : correction ? {admissionId: correction.admissionId, revision: correction.revision,
+                family: correction.family, model: correction.model} : null
+        };
+    };
+
+    return freeze({
+        seatId,
+        incarnation,
+        target,
+        selection,
+        state             : membership.state,
+        code              : null,
+        classification    : {state: effective.state, family: effective.family, origin: effective.origin},
+        affectedSeats     : seats.filter(seat => seat.seatId === seatId).concat(seats.filter(seat => seat.seatId !== seatId)),
+        affectedSeatCount : seats.length,
+        activeDeclaration : active ? summarize(active) : null,
+        declarationHistory: declarations.toSorted((a, b) => b.revision - a.revision).slice(0, 16).map(summarize),
+        declarationCount  : declarations.length,
+        correctionHistory : corrections.toSorted((a, b) => b.revision - a.revision).slice(0, 16).map(
+            ({admissionId, targetAdmissionId, revision, family, model}) => ({admissionId, targetAdmissionId, revision, family, model})),
+        correctionCount   : corrections.length,
+        canConfirm
+    });
+}
+
+/**
  * @summary Creates the authenticated Fleet admitted-binding reader backed by a qualified Memory
  * Core snapshot reader and Fleet's positively readable journal and registry pending state. Never
  * caches snapshots and never upgrades local registry presence, unproved pending state, stale
@@ -296,7 +364,7 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
  * @param {Function} options.readSnapshot Async qualified Memory Core snapshot reader.
  * @param {Object|null} [options.journal=null] Opened `openFamilyPublicationJournal` instance.
  * @param {Object|null} [options.registry=null] FleetRegistryService exposing pending state reads.
- * @returns {Readonly<{readAdmittedBinding: Function}>}
+ * @returns {Readonly<Object>} Binding and Detail reads sharing the qualified observation.
  */
 export function createAdmittedBindingReader({target, readSnapshot, journal = null, registry = null} = {}) {
     const normalizedTarget = normalizeExpectedPlaneTarget(target);
@@ -306,199 +374,126 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
         });
     }
 
-    return Object.freeze({
-        /**
-         * @summary Reads the seat's current admitted membership binding and pending transition state.
-         * @param {Object} params Closed `{seatId, target, incarnation?, providerSubject?}`.
-         * @returns {Promise<Readonly<Object>>}
-         */
-        async readAdmittedBinding(params) {
-            const parsed = parseAdmittedBindingQuery(params);
-            if (!parsed.ok) {
-                return boundedProjection({status: 'refused', code: parsed.code});
-            }
-            const {seatId, target: requestedTarget, incarnation, providerSubject} = parsed.query;
+    /**
+     * @summary Reads the binding and projects additional data only for a qualified active match.
+     * @param {Object} params Closed binding query.
+     * @param {Function|null} [project=null] Internal projector over the already qualified observation.
+     * @returns {Promise<Readonly<Object>>}
+     */
+    async function readBinding(params, project = null) {
+        const parsed = parseAdmittedBindingQuery(params);
+        if (!parsed.ok) {
+            return boundedProjection({status: 'refused', code: parsed.code});
+        }
+        const {seatId, target: requestedTarget, incarnation, providerSubject} = parsed.query;
 
-            if (requestedTarget.planeId !== normalizedTarget.planeId ||
-                requestedTarget.dataRoot !== normalizedTarget.dataRoot) {
-                return boundedProjection({
-                    code  : 'target-mismatch',
-                    seatId,
-                    status: 'unavailable',
-                    target: normalizedTarget
-                });
-            }
+        if (requestedTarget.planeId !== normalizedTarget.planeId ||
+            requestedTarget.dataRoot !== normalizedTarget.dataRoot) {
+            return boundedProjection({
+                code  : 'target-mismatch',
+                seatId,
+                status: 'unavailable',
+                target: normalizedTarget
+            });
+        }
 
-            let raw;
-            try {
-                raw = await readSnapshot();
-            } catch {
-                return boundedProjection({
-                    code  : 'family-source-unavailable',
-                    seatId,
-                    status: 'unavailable',
-                    target: normalizedTarget
-                });
-            }
-            if (raw?.state !== 'available') {
-                return boundedProjection({
-                    code  : safeCode(raw?.code, 'family-source-unavailable'),
-                    seatId,
-                    status: 'unavailable',
-                    target: normalizedTarget
-                });
-            }
-            const checked = validateIdentityPublicationSnapshot(raw.snapshot, normalizedTarget);
-            if (!checked.valid) {
-                return boundedProjection({
-                    code  : safeCode(checked.code, 'family-snapshot-invalid'),
-                    seatId,
-                    status: 'unavailable',
-                    target: normalizedTarget
-                });
-            }
-            const snapshot = checked.snapshot;
+        let raw;
+        try {
+            raw = await readSnapshot();
+        } catch {
+            return boundedProjection({
+                code  : 'family-source-unavailable',
+                seatId,
+                status: 'unavailable',
+                target: normalizedTarget
+            });
+        }
+        if (raw?.state !== 'available') {
+            return boundedProjection({
+                code  : safeCode(raw?.code, 'family-source-unavailable'),
+                seatId,
+                status: 'unavailable',
+                target: normalizedTarget
+            });
+        }
+        const checked = validateIdentityPublicationSnapshot(raw.snapshot, normalizedTarget);
+        if (!checked.valid) {
+            return boundedProjection({
+                code  : safeCode(checked.code, 'family-snapshot-invalid'),
+                seatId,
+                status: 'unavailable',
+                target: normalizedTarget
+            });
+        }
+        const snapshot = checked.snapshot;
 
-            const activeMatches           = [];
-            const admittedByIncarnation   = new Map();
-            let   retiredIncarnationMatch = false;
+        const activeMatches           = [];
+        const admittedByIncarnation   = new Map();
+        let   retiredIncarnationMatch = false;
 
-            for (const subjectRecord of snapshot.subjects) {
-                const membershipById = new Map(
-                    subjectRecord.source.memberships.map(member => [member.bindingId, member])
-                );
-                for (const entry of subjectRecord.bindings) {
-                    const member = membershipById.get(entry.bindingId);
-                    admittedByIncarnation.set(entry.binding.incarnation, {
-                        currentSeatId     : entry.currentSeatId,
-                        membershipRevision: subjectRecord.membershipRevision,
-                        retired           : member?.until !== null
-                    });
-                    if (member?.until === null && entry.currentSeatId === seatId) {
-                        activeMatches.push({entry, subjectRecord});
-                    } else if (member?.until !== null && (
-                        (incarnation !== null && entry.binding.incarnation === incarnation) ||
-                        (incarnation === null && entry.currentSeatId === seatId)
-                    )) {
-                        retiredIncarnationMatch = true;
-                    }
+        for (const subjectRecord of snapshot.subjects) {
+            const membershipById = new Map(
+                subjectRecord.source.memberships.map(member => [member.bindingId, member])
+            );
+            for (const entry of subjectRecord.bindings) {
+                const member = membershipById.get(entry.bindingId);
+                admittedByIncarnation.set(entry.binding.incarnation, {
+                    currentSeatId     : entry.currentSeatId,
+                    membershipRevision: subjectRecord.membershipRevision,
+                    retired           : member?.until !== null
+                });
+                if (member?.until === null && entry.currentSeatId === seatId) {
+                    activeMatches.push({entry, subjectRecord});
+                } else if (member?.until !== null && (
+                    (incarnation !== null && entry.binding.incarnation === incarnation) ||
+                    (incarnation === null && entry.currentSeatId === seatId)
+                )) {
+                    retiredIncarnationMatch = true;
                 }
             }
+        }
 
-            if (activeMatches.length > 1) {
-                return boundedProjection({
-                    code  : 'ambiguous-active-binding',
-                    seatId,
-                    status: 'unavailable',
-                    target: normalizedTarget
-                });
-            }
+        if (activeMatches.length > 1) {
+            return boundedProjection({
+                code  : 'ambiguous-active-binding',
+                seatId,
+                status: 'unavailable',
+                target: normalizedTarget
+            });
+        }
 
-            const activeIncarnation = activeMatches[0]?.entry.binding.incarnation ?? incarnation;
-            const pendingState      = inspectPendingForSeat({journal, registry, seatId, activeIncarnation, admittedByIncarnation});
-            if (!pendingState.ok) {
-                return boundedProjection({
-                    code  : pendingState.code,
-                    seatId,
-                    status: 'unavailable',
-                    target: normalizedTarget
-                });
-            }
+        const activeIncarnation = activeMatches[0]?.entry.binding.incarnation ?? incarnation;
+        const pendingState      = inspectPendingForSeat({journal, registry, seatId, activeIncarnation, admittedByIncarnation});
+        if (!pendingState.ok) {
+            return boundedProjection({
+                code  : pendingState.code,
+                seatId,
+                status: 'unavailable',
+                target: normalizedTarget
+            });
+        }
 
-            if (pendingState.pendingBaseline) {
-                return boundedProjection({
-                    code   : 'baseline-pending',
-                    pending: pendingState.pendingBaseline,
-                    seatId,
-                    status : 'pending',
-                    target : normalizedTarget
-                });
-            }
+        if (pendingState.pendingBaseline) {
+            return boundedProjection({
+                code   : 'baseline-pending',
+                pending: pendingState.pendingBaseline,
+                seatId,
+                status : 'pending',
+                target : normalizedTarget
+            });
+        }
 
-            if (activeMatches.length === 0) {
-                if (incarnation !== null && retiredIncarnationMatch) {
-                    return boundedProjection({
-                        code  : 'binding-retired',
-                        seatId,
-                        status: 'refused',
-                        target: normalizedTarget
-                    });
-                }
-                if (pendingState.pendingRetirement) {
-                    return boundedProjection({
-                        code   : 'pending-retirement',
-                        pending: pendingState.pendingRetirement,
-                        seatId,
-                        status : 'pending',
-                        target : normalizedTarget
-                    });
-                }
-                if (pendingState.pendingReplacement) {
-                    const pendingCode = pendingState.pendingReplacement.operationKind === 'bind'
-                        ? 'pending-bind'
-                        : 'pending-replacement';
-                    return boundedProjection({
-                        code   : pendingCode,
-                        pending: pendingState.pendingReplacement,
-                        seatId,
-                        status : 'pending',
-                        target : normalizedTarget
-                    });
-                }
-                if (retiredIncarnationMatch) {
-                    return boundedProjection({
-                        code  : 'binding-retired',
-                        seatId,
-                        status: 'refused',
-                        target: normalizedTarget
-                    });
-                }
+        if (activeMatches.length === 0) {
+            if (incarnation !== null && retiredIncarnationMatch) {
                 return boundedProjection({
-                    code  : 'binding-not-admitted',
+                    code  : 'binding-retired',
                     seatId,
                     status: 'refused',
                     target: normalizedTarget
                 });
             }
-
-            const {entry, subjectRecord} = activeMatches[0];
-            const binding                = {
-                admissionRevision         : subjectRecord.admissionRevision,
-                admittedMembershipRevision: subjectRecord.membershipRevision,
-                bindingId                 : entry.bindingId,
-                incarnation               : entry.binding.incarnation,
-                planeRevision             : snapshot.revision,
-                providerSubject           : {
-                    authProvider   : subjectRecord.subject.authProvider,
-                    providerBaseUrl: subjectRecord.subject.providerBaseUrl,
-                    providerUserId : subjectRecord.subject.providerUserId
-                },
-                seatId: entry.currentSeatId
-            };
-
-            if (incarnation !== null && binding.incarnation !== incarnation) {
-                return boundedProjection({
-                    binding,
-                    code  : retiredIncarnationMatch ? 'binding-retired' : 'incarnation-mismatch',
-                    seatId,
-                    status: 'refused',
-                    target: normalizedTarget
-                });
-            }
-
-            if (providerSubject !== null && !sameSubject(binding.providerSubject, providerSubject)) {
-                return boundedProjection({
-                    binding,
-                    code  : 'subject-mismatch',
-                    seatId,
-                    status: 'refused',
-                    target: normalizedTarget
-                });
-            }
-
             if (pendingState.pendingRetirement) {
                 return boundedProjection({
-                    binding,
                     code   : 'pending-retirement',
                     pending: pendingState.pendingRetirement,
                     seatId,
@@ -506,26 +501,148 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
                     target : normalizedTarget
                 });
             }
-
             if (pendingState.pendingReplacement) {
+                const pendingCode = pendingState.pendingReplacement.operationKind === 'bind'
+                    ? 'pending-bind'
+                    : 'pending-replacement';
                 return boundedProjection({
-                    binding,
-                    code   : 'pending-replacement',
+                    code   : pendingCode,
                     pending: pendingState.pendingReplacement,
                     seatId,
                     status : 'pending',
                     target : normalizedTarget
                 });
             }
+            if (retiredIncarnationMatch) {
+                return boundedProjection({
+                    code  : 'binding-retired',
+                    seatId,
+                    status: 'refused',
+                    target: normalizedTarget
+                });
+            }
+            return boundedProjection({
+                code  : 'binding-not-admitted',
+                seatId,
+                status: 'refused',
+                target: normalizedTarget
+            });
+        }
 
+        const {entry, subjectRecord} = activeMatches[0];
+        const binding                = {
+            admissionRevision         : subjectRecord.admissionRevision,
+            admittedMembershipRevision: subjectRecord.membershipRevision,
+            bindingId                 : entry.bindingId,
+            incarnation               : entry.binding.incarnation,
+            planeRevision             : snapshot.revision,
+            providerSubject           : {
+                authProvider   : subjectRecord.subject.authProvider,
+                providerBaseUrl: subjectRecord.subject.providerBaseUrl,
+                providerUserId : subjectRecord.subject.providerUserId
+            },
+            seatId: entry.currentSeatId
+        };
+
+        if (incarnation !== null && binding.incarnation !== incarnation) {
             return boundedProjection({
                 binding,
-                code   : null,
-                pending: null,
+                code  : retiredIncarnationMatch ? 'binding-retired' : 'incarnation-mismatch',
                 seatId,
-                status : 'admitted',
+                status: 'refused',
+                target: normalizedTarget
+            });
+        }
+
+        if (providerSubject !== null && !sameSubject(binding.providerSubject, providerSubject)) {
+            return boundedProjection({
+                binding,
+                code  : 'subject-mismatch',
+                seatId,
+                status: 'refused',
+                target: normalizedTarget
+            });
+        }
+
+        if (pendingState.pendingRetirement) {
+            return boundedProjection({
+                binding,
+                code   : 'pending-retirement',
+                pending: pendingState.pendingRetirement,
+                seatId,
+                status : 'pending',
                 target : normalizedTarget
             });
+        }
+
+        if (pendingState.pendingReplacement) {
+            return boundedProjection({
+                binding,
+                code   : 'pending-replacement',
+                pending: pendingState.pendingReplacement,
+                seatId,
+                status : 'pending',
+                target : normalizedTarget
+            });
+        }
+
+        return project ? project({binding, entry, snapshot, subjectRecord, target: normalizedTarget}) : boundedProjection({
+            binding,
+            code   : null,
+            pending: null,
+            seatId,
+            status : 'admitted',
+            target : normalizedTarget
+        });
+    }
+
+    return Object.freeze({
+        /**
+         * @summary Reads current admitted membership and pending transitions for exact launch binding.
+         * @param {Object} params Closed binding query.
+         * @returns {Promise<Readonly<Object>>}
+         */
+        readAdmittedBinding: params => readBinding(params),
+
+        /**
+         * @summary Reads an exact seat's canonical family and the admitted operator's available acts.
+         * @param {Object} params Closed seat, incarnation and optional independently observed target.
+         * @param {Object|null} admission Server-resolved principal from Fleet transport.
+         * @returns {Promise<Readonly<Object>>}
+         */
+        async readSeatFamilyDetail(params, admission) {
+            const query = parseSeatFamilyDetailQuery(params);
+            if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+            const {seatId, incarnation, target} = query;
+            const unavailable = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
+            if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
+                return unavailable('target-mismatch');
+            }
+            const readIncarnation = () => {
+                const definition = registry?.getDefinition?.(seatId);
+                return definition ? resolveSeatBindingIncarnation(seatId, definition) : null;
+            };
+            try {
+                const before = readIncarnation();
+                if (before && before !== incarnation) return unavailable('selection-changed');
+                const result = await readBinding({seatId, incarnation, target: normalizedTarget},
+                    facts => projectSeatFamilyDetail({...facts, ownerPrincipal: admission?.ownerPrincipal, registry}));
+                const current = readIncarnation();
+                if (current && current !== incarnation) return unavailable('selection-changed');
+                if (Object.hasOwn(result, 'selection')) {
+                    return current === incarnation ? result : unavailable('selection-changed');
+                }
+                if (!current && (result.code !== 'pending-retirement' || result.pending?.incarnation !== incarnation)) {
+                    return unavailable('selection-changed');
+                }
+
+                const state = result.code === 'pending-retirement' ? 'retirement-pending' :
+                    result.code === 'pending-bind' ? 'proposed' :
+                    ['membership-unknown', 'baseline-pending'].includes(result.code) ? 'membership-unknown' : 'unavailable';
+                return unavailable(result.code, state);
+            } catch {
+                return unavailable('family-detail-unavailable');
+            }
         }
     });
 }

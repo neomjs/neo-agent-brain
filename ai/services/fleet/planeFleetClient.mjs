@@ -5,7 +5,10 @@ import {
 import {createFleetRegistryBridge}  from './createFleetRegistryBridge.mjs';
 import {
     parseAdmittedBindingQuery,
-    validateAdmittedBindingProjection
+    parseSeatFamilyDetailQuery,
+    seatFamilyDetailUnavailable,
+    validateAdmittedBindingProjection,
+    validateSeatFamilyDetail
 } from './familyAdmittedBindingContract.mjs';
 import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
 import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
@@ -16,8 +19,15 @@ import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWir
  * @type {String}
  */
 const UNREACHABLE = 'fleet: the plane did not answer';
-/** @summary Maximum wait for a fresh admitted-binding projection. */
-const ADMITTED_BINDING_TIMEOUT_MS = 5000;
+/** @summary Maximum wait for a bounded binding read or lifecycle response. */
+const FLEET_REQUEST_TIMEOUT_MS = 5000;
+
+/** @summary Identifies HTTP auth refusal independently of the response body. */
+const isHttpAuthRefusal = status => status === 401 || status === 403;
+
+/** @summary Identifies an auth denial or a negotiated refusal of a selected family verb. */
+const isFamilyAdmissionRefusal = (error, meta) => isHttpAuthRefusal(meta.status) ||
+    (!meta.failedHttp && error.wireState === FLEET_WIRE_RESPONSE_STATES.refused);
 
 /**
  * @module ai/services/fleet/planeFleetClient
@@ -42,7 +52,7 @@ const ADMITTED_BINDING_TIMEOUT_MS = 5000;
  * @param {String}   options.baseUrl     The plane base; the client addresses `<baseUrl>/fleet`.
  * @param {String}   options.credential  The fleet-surface credential; empty refuses every call unsent.
  * @param {Function} [options.fetchImpl] Injection seam for tests; defaults to the global `fetch`.
- * @returns {{defineAgent: Function, readAdmittedBinding: Function}}
+ * @returns {Object} Host client for registration, binding reads, and family lifecycle operations.
  * @throws {TypeError} When `<baseUrl>/fleet` fails the shared secure-endpoint policy.
  */
 export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalThis.fetch}) {
@@ -74,7 +84,7 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
             } catch {
                 // Non-JSON auth/HTTP error falls back to closed refusal below.
             }
-            const statusError = httpStatus === 401 || httpStatus === 403
+            const statusError = isHttpAuthRefusal(httpStatus)
                 ? 'fleet: unauthorized'
                 : httpStatus !== null
                     ? `fleet: HTTP ${httpStatus}`
@@ -97,7 +107,45 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
 
     const bridge = createFleetRegistryBridge(request => sendWire(request), {transportFailureMessage: UNREACHABLE});
 
+    /** @summary Bounds a Fleet operation and optionally retains the HTTP result for failure classification. */
+    const timedBridge = (meta = null) => {
+        const signal = AbortSignal.timeout(FLEET_REQUEST_TIMEOUT_MS);
+        return createFleetRegistryBridge(request => sendWire(request, meta, signal), {transportFailureMessage: UNREACHABLE});
+    };
+
+    /** @summary Sends a typed act and returns a bounded outcome even when Fleet denies it before dispatch. */
+    const manualAct = async (method, params) => {
+        const failure = (status, code) => ({
+            status, code, kind: method === 'confirmSeatFamily' ? 'confirm' : 'correct',
+            seatId: params?.seatId ?? null, operationId: null, digest: null, receipt: null
+        });
+        if (!credential) return failure('refused', 'fleet-credential-unavailable');
+
+        const meta = {};
+        try {
+            return await timedBridge(meta)[method](params);
+        } catch (error) {
+            return isFamilyAdmissionRefusal(error, meta)
+                ? failure('refused', 'fleet-credential-refused')
+                : failure('unavailable', 'manual-family-publication-unavailable');
+        }
+    };
+
     return {
+        /**
+         * @summary Submits a selected confirmation with independently admitted plane authority.
+         * @param {Object} params Closed manual family confirmation.
+         * @returns {Promise<Object>}
+         */
+        confirmSeatFamily: params => manualAct('confirmSeatFamily', params),
+
+        /**
+         * @summary Submits a selected correction to the original declaration on the plane.
+         * @param {Object} params Closed manual family correction.
+         * @returns {Promise<Object>}
+         */
+        correctSeatFamily: params => manualAct('correctSeatFamily', params),
+
         /**
          * @summary Define a seat on the plane, which records its operator from its own admission.
          * @param {Object} definition The operator's definition, credential included.
@@ -137,9 +185,7 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
             if (!parsed || !credential) return {state: 'refused', code: 'removal-publication-unavailable'};
             const {seatId, incarnation, removalId} = parsed.removal;
             try {
-                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
-                const client = createFleetRegistryBridge(request => sendWire(request, null, signal), {transportFailureMessage: UNREACHABLE});
-                const result = await client.fleetManagedRemoval(parsed);
+                const result = await timedBridge().fleetManagedRemoval(parsed);
                 const target = normalizeExpectedPlaneTarget(result?.target);
                 const matchesTarget = target && (!parsed.target ||
                     (target.planeId === parsed.target.planeId && target.dataRoot === parsed.target.dataRoot));
@@ -153,6 +199,25 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
                 return {state: 'refused', code: 'removal-result-invalid'};
             } catch {
                 return {state: 'refused', code: 'removal-publication-unavailable'};
+            }
+        },
+
+        /**
+         * @summary Reads the selected family projection from the connected plane's Fleet surface.
+         * @param {Object} request Closed exact binding query.
+         * @returns {Promise<Readonly<Object>>}
+         */
+        async readSeatFamilyDetail(request) {
+            const query = parseSeatFamilyDetailQuery(request);
+            if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+            if (!credential) return seatFamilyDetailUnavailable({...query, code: 'fleet-credential-unavailable'});
+
+            const meta = {};
+            try {
+                return validateSeatFamilyDetail(await timedBridge(meta).fleetSeatFamilyDetail(query), query);
+            } catch (error) {
+                const code = isFamilyAdmissionRefusal(error, meta) ? 'fleet-credential-refused' : 'family-detail-unavailable';
+                return seatFamilyDetailUnavailable({...query, code});
             }
         },
 
@@ -191,9 +256,7 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
 
             const meta = {failedHttp: false, status: null};
             try {
-                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
-                const callBridge = createFleetRegistryBridge(request => sendWire(request, meta, signal), {transportFailureMessage: UNREACHABLE});
-                const answer     = await callBridge.fleetAdmittedBinding(params);
+                const answer = await timedBridge(meta).fleetAdmittedBinding(params);
                 return validateAdmittedBindingProjection(answer, parsed.query);
             } catch (error) {
                 if (meta.status !== null && meta.status >= 500) {
@@ -204,7 +267,7 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
                 }
                 return Object.freeze({
                     binding: null,
-                    code   : meta.status === 401 || meta.status === 403 || /unauthorized|forbidden|authentication required|provider identity required|401|403/i.test(error.message)
+                    code   : isHttpAuthRefusal(meta.status) || /unauthorized|forbidden|authentication required|provider identity required|401|403/i.test(error.message)
                         ? 'fleet-credential-refused'
                         : 'binding-projection-refused',
                     pending: null,

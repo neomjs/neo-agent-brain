@@ -1,6 +1,9 @@
 import {familyMembershipKey}            from '../shared/identityPublicationKeys.mjs';
 import {
+    IDENTITY_PUBLICATION_LIMITS,
+    isIdentityPublicationFamily,
     isIdentityPublicationIdentifier,
+    isIdentityPublicationModel,
     isIdentityPublicationSubject
 }                                         from '../shared/identityPublicationOperation.mjs';
 import {normalizeExpectedPlaneTarget}     from './mcpWireParsing.mjs';
@@ -59,6 +62,71 @@ const hasExactKeys = (value, keys) => isPlainObject(value) &&
 
 /** @summary Checks for a safe non-negative integer without `-0`. */
 const isNonNegInt = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+
+/** @summary Validates an exact seat observation and an optional independently held plane target. */
+export function parseSeatFamilyDetailQuery(params) {
+    if (!hasExactKeys(params, ['seatId', 'incarnation', 'target']) ||
+        !isIdentityPublicationIdentifier(params.seatId) || !isIdentityPublicationIdentifier(params.incarnation)) return null;
+    const target = params.target === null ? null : normalizeExpectedPlaneTarget(params.target);
+    return params.target === null || target ? {seatId: params.seatId, incarnation: params.incarnation, target} : null;
+}
+
+/** @summary Produces the same closed Detail shape for pending, incomplete and unavailable data. */
+export function seatFamilyDetailUnavailable({seatId = null, incarnation = null, target = null, code, state = 'unavailable'}) {
+    return freeze({
+        seatId, incarnation, target, state, code, selection: null, classification: null,
+        affectedSeats: seatId ? [{seatId, family: null}] : [], affectedSeatCount: seatId ? 1 : 0,
+        activeDeclaration: null, declarationHistory: [], declarationCount: 0,
+        correctionHistory: [], correctionCount: 0, canConfirm: false
+    });
+}
+
+/** @summary Validates a family and nullable attested model on a selected declaration or amendment. */
+const detailFact = row => isIdentityPublicationIdentifier(row.admissionId) &&
+    isIdentityPublicationFamily(row.family) && isIdentityPublicationModel(row.model);
+
+/** @summary Validates the bounded report against the host-controlled request and exact wire shape. */
+export function validateSeatFamilyDetail(value, query) {
+    const fallback = () => seatFamilyDetailUnavailable({...query, code: 'invalid-family-detail-result'});
+    const keys = Object.keys(seatFamilyDetailUnavailable({code: null}));
+    if (!hasExactKeys(value, keys) || value.seatId !== query.seatId || value.incarnation !== query.incarnation) return fallback();
+    const target = normalizeExpectedPlaneTarget(value.target);
+    if (!target) return fallback();
+    if (query.target && (query.target.planeId !== target.planeId || query.target.dataRoot !== target.dataRoot)) {
+        return seatFamilyDetailUnavailable({...query, code: 'target-mismatch'});
+    }
+    const {state, code, selection, classification, affectedSeats, affectedSeatCount, activeDeclaration,
+        declarationHistory, declarationCount, correctionHistory, correctionCount, canConfirm} = value;
+
+    if (['membership-unknown', 'proposed', 'retirement-pending', 'unavailable'].includes(state)) {
+        return selection === null && safeCode(code, null)
+            ? seatFamilyDetailUnavailable({...query, target, code, state}) : fallback();
+    }
+
+    const amendment = row => hasExactKeys(row, ['admissionId', 'revision', 'family', 'model']) && detailFact(row) && isNonNegInt(row.revision);
+    const declaration = row => hasExactKeys(row, ['admissionId', 'since', 'family', 'model', 'canCorrect', 'correction']) &&
+        detailFact(row) && isNonNegInt(row.since) && typeof row.canCorrect === 'boolean' &&
+        (row.correction === null || amendment(row.correction));
+    const list = (rows, max, total, valid) => Array.isArray(rows) && rows.length <= max &&
+        isNonNegInt(total) && rows.length === Math.min(total, max) && rows.every(valid);
+    const nullableFamily = family => family === null || isIdentityPublicationFamily(family);
+
+    if (code !== null || !['classified', 'unconfirmed-seat', 'ambiguous-seats'].includes(state) || typeof canConfirm !== 'boolean' ||
+        !hasExactKeys(selection, ['incarnation', 'admissionRevision', 'membershipRevision']) || selection.incarnation !== query.incarnation ||
+        !isNonNegInt(selection.admissionRevision) || !isNonNegInt(selection.membershipRevision) || selection.membershipRevision < 1 ||
+        !hasExactKeys(classification, ['state', 'family', 'origin']) ||
+        !['classified', 'unconfirmed-seat', 'ambiguous-seats', 'ambiguous-founders'].includes(classification.state) ||
+        !['admitted', 'founding'].includes(classification.origin) ||
+        (classification.state === 'classified' ? !isIdentityPublicationFamily(classification.family) : classification.family !== null) ||
+        !list(affectedSeats, IDENTITY_PUBLICATION_LIMITS.baselineBindings, affectedSeatCount, row => hasExactKeys(row, ['seatId', 'family']) &&
+            isIdentityPublicationIdentifier(row.seatId) && nullableFamily(row.family)) || affectedSeats[0]?.seatId !== query.seatId ||
+        (activeDeclaration !== null && !declaration(activeDeclaration)) ||
+        !list(declarationHistory, 16, declarationCount, declaration) ||
+        !list(correctionHistory, 16, correctionCount, row => hasExactKeys(row, ['admissionId', 'targetAdmissionId', 'revision', 'family', 'model']) &&
+            detailFact(row) && isNonNegInt(row.revision) && isIdentityPublicationIdentifier(row.targetAdmissionId))) return fallback();
+
+    return freeze(structuredClone(value));
+}
 
 /** @summary Checks the durable pair of monotonic revisions from a confirmed binding. */
 export function isAdmittedBindingFloor(value) {

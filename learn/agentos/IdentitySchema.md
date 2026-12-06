@@ -482,6 +482,26 @@ console.log(envelope.result ?? {state: envelope.state});
 JS
 ```
 
+### Read and confirm a seat family from Agent Detail
+
+Send `fleetSeatFamilyDetail({seatId})` through the local Fleet bridge. The host resolves the
+registered mirror's canonical incarnation and supplies the connection's Fleet credential. The
+composed plane reads one qualified Memory Core snapshot and joins Fleet's pending lifecycle state.
+The result distinguishes `unconfirmed-seat`, `ambiguous-seats`, `membership-unknown`, `proposed`,
+and `retirement-pending`. It includes the affected seats, the effective classification and its
+origin, and the selected seat's original declaration and amendments. The founding classification
+retains its precedence while the membership state can still identify an unconfirmed seat.
+
+Use the returned `target` and `selection` (`incarnation`, `admissionRevision`, `membershipRevision`)
+with the existing `confirmSeatFamily` or `correctSeatFamily` request. Both require the current
+operating principal. The original confirming principal can correct that declaration while they
+still operate its seat. With no bound model proposal, send `model: null` and an explicit
+`unattestedReason`. On a lost reply, retry the same selection and intent with the same
+`retryToken`, then read Detail again. A receipt records an admitted act. A fresh Detail read
+supplies the current classification. The result includes every affected active seat within the
+publication capacity limit. It includes the latest 16 declarations and the latest 16 amendments
+for the selected seat, with counts for the complete retained history.
+
 ### Retry and recovery limits
 
 - **Complete baseline capture:** `preparePublicationBaseline` admits one plane-wide baseline up to `IDENTITY_PUBLICATION_LIMITS.baselineBindings` (`128` seats). Any overflow (`> 128`) or unresolvable/invalid seat refuses the entire capture (`remedy: 'correct-or-retire'`) while leaving Memory Core unbaselined.
@@ -492,7 +512,7 @@ JS
 
 | Hop | Credential class & transport | Boundary rule |
 | --- | --- | --- |
-| Host / cockpit → Fleet `/fleet` (`fleetAdmittedBinding`, `confirmSeatFamily`, `correctSeatFamily`) | Fleet-surface credential (`fleet.planeAdmissionBearer` or forge-PAT class via `createPlaneFleetClient`) | Ordinary MC bearers never authenticate `/fleet` (`fleet-credential-refused`). |
+| Host / cockpit → Fleet `/fleet` (`fleetAdmittedBinding`, `fleetSeatFamilyDetail`, `confirmSeatFamily`, `correctSeatFamily`) | Fleet-surface credential (`fleet.planeAdmissionBearer` or forge-PAT class via `createPlaneFleetClient`) | Ordinary MC bearers never authenticate `/fleet` (`fleet-credential-refused`). |
 | Fleet publisher → MC `POST /mc/identity/family-publications` | Dedicated class-9 Ed25519 signing custody (`fleet.identityPublicationSignerFile`, provisioned verifier-first by [`familyPublicationProvisioning.mjs`](../../ai/services/fleet/familyPublicationProvisioning.mjs)) | Only class-9 signatures authorize publication admission; forge PATs and MC bearers never do. |
 | Fleet publisher → MC qualified reads (`get_identity_publication_snapshot`, `get_identity_publication_lineage`) | Distinct class-3 plane bearer (`fleet.planeBearer`) with viewer-bound session proof via [`identityPublicationClient.mjs`](../../ai/services/shared/identityPublicationClient.mjs) | Private keys, forge PATs, and bearer tokens are excluded from wire responses, logs, and `publication-intents.json`. |
 

@@ -63,7 +63,7 @@ export function createFleetRegistryBridge(send, {transportFailureMessage = 'flee
         }
 
         if (envelope.state !== FLEET_WIRE_RESPONSE_STATES.ok) {
-            throw new Error(envelope?.error || `fleet: '${method}' failed`);
+            throw Object.assign(new Error(envelope.error), {wireState: envelope.state});
         }
 
         return envelope.result;
