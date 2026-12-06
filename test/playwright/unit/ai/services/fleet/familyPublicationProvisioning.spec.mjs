@@ -812,6 +812,8 @@ test.describe('familyPublicationProvisioning', () => {
             const withoutFounding = carrier.split('\n').filter(line => !line.startsWith('NEO_IDENTITY_PUBLICATION_FOUNDING=')).join('\n');
             await fs.writeFile(envPath, withoutFounding, {mode: 0o600});
             expect(await run(review, async () => available)).toMatchObject({state: 'refused', code: 'founding-source-conflict'});
+            // neither the line nor an observation proves the installed founding: even the matching input waits
+            expect(await run(EMPTY_FOUNDING_TEXT, async () => { throw COLD; })).toMatchObject({state: 'unavailable', code: 'publication-snapshot-unavailable'});
             expect(await fs.readFile(envPath, 'utf8')).toBe(withoutFounding);
             await fs.writeFile(envPath, carrier, {mode: 0o600});
             expect(fixture.composeLog).toHaveLength(composes);

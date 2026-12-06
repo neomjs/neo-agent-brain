@@ -20,6 +20,7 @@ import path                                                                     
 import {composeCredentialEffects, credentialEnvEntries, presetEnvRefusals, secretFileNames} from './credentialStep.mjs';
 import {
     EMPTY_FOUNDING_TEXT,
+    UNFOUNDED_SNAPSHOT_CODES,
     classifyFoundingObservation,
     foundingCarrierText,
     inspectPreservedPublicationEnv,
@@ -202,8 +203,8 @@ export function consentedInputs({record, layout, target, supported = true, publi
  * @param {String[]} [options.effectIds] The effects to run now; every effect when absent.
  * @param {Boolean}  [options.newAttempt=false] The operator's explicit consent to write the witness again.
  * @param {Function} [options.evaluate=null] Optional `(record) → Promise<evaluation>` to refresh gated observations after preceding effects apply.
- * @param {Function} [options.createPlaneClient=createPlaneWitnessClient] `({endpoint, credential}) → {addMemory, recentTurns, recall, close}`; a renderer without a plane (a fake host) passes `null` and `verify` is reported, not run.
- * @param {Object}   [options.publication] `{setupRoot, readLineage, readSnapshot, founding?}` for {@link provisionPublicationInSetup}.
+ * @param {Function} [options.createPlaneClient=createPlaneWitnessClient] `({endpoint, credential}) → {addMemory, recentTurns, recall, publicationSnapshot, close}`; a renderer without a plane (a fake host) passes `null` and `verify` is reported, not run.
+ * @param {Object}   [options.publication] `{setupRoot, readLineage, readSnapshot?, founding?}` for {@link provisionPublicationInSetup}; without `readSnapshot` the snapshot is read through `createPlaneClient` with the consented plane credential.
  * @returns {Promise<Object>} The record after the run.
  */
 export async function performEffects({record, recordPath, host, layout, target, evaluation, report, configSourcePath, effectIds, newAttempt = false, evaluate = null, createPlaneClient = createPlaneWitnessClient, publication = null}) {
@@ -409,12 +410,23 @@ export async function performEffects({record, recordPath, host, layout, target, 
         return true;
     };
 
+    // a renderer that brings no snapshot reader gets one through the run's consented plane credential, as `verify` does
+    const readSnapshot = publication?.readSnapshot ?? (typeof createPlaneClient === 'function' && patPath ? async () => {
+        const plane = createPlaneClient({endpoint: target.endpoint, credential: (await host.fsModule.readFile(patPath, 'utf8')).trim()});
+        try {
+            return await plane.publicationSnapshot();
+        } finally {
+            await plane.close?.();
+        }
+    } : null);
+
     const runPublicationProvisioning = async () => {
         if (!publicationAdmitted || publicationProvisioned) return {ok: true};
         publicationProvisioned = true;
         const pubResult = await provisionPublicationInSetup({
             ...publication,
             freshPlane,
+            readSnapshot,
             host,
             layout,
             record   : current,
@@ -619,6 +631,10 @@ export async function provisionPublicationInSetup({
         if ((digest && digest !== input.seed.digest) || (revision && revision !== input.sourceRevision) ||
             (preserved.state === 'bound' && carried && carried !== foundingText)) {
             return refused('founding-source-conflict');
+        }
+        // a bound carrier without its line retains no proof: the plane must show its founding, or that it holds none
+        if (preserved.state === 'bound' && !carried && !digest && !UNFOUNDED_SNAPSHOT_CODES.includes(snapshot?.code)) {
+            return Object.freeze({code: snapshot?.code ?? 'publication-snapshot-unavailable', record, state: snapshot ? 'refused' : 'unavailable'});
         }
     }
 

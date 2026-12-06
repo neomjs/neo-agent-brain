@@ -328,6 +328,12 @@ export function foundingCarrierText(value) {
 export const EMPTY_FOUNDING_TEXT = foundingCarrierText({seed: compileFoundingFamilySeed({identities: [], subjects: []}), sourceRevision: 'empty-founding-seed'});
 
 /**
+ * @summary The snapshot answers by which a plane proves it holds no founding row: publication unprovisioned,
+ * or a bound plane that installed none.
+ */
+export const UNFOUNDED_SNAPSHOT_CODES = Object.freeze(['publication-not-provisioned', 'publication-history-unavailable']);
+
+/**
  * @summary Whether Memory Core installed the expected founding input, read from its publication snapshot.
  * Until the Fleet publisher admits a baseline the snapshot answers `membership-unknown` and shows only the
  * founding digest; the source revision becomes readable with `foundingProvenance`. An installed founding is
