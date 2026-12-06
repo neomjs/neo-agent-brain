@@ -1441,7 +1441,7 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
             return {status: 'degraded'};
         };
         serverInstance.connectTransport = async () => calls.push('connectTransport');
-        serverInstance.resolveStdioIdentity = async () => null;
+        serverInstance.resolveStdioIdentity = async () => calls.push('resolveStdioIdentity');
         serverInstance.logIdentityStatus = () => calls.push('logIdentityStatus');
         serverInstance.logSiblingConcurrency = () => calls.push('logSiblingConcurrency');
 
@@ -1476,11 +1476,9 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
                 'inferenceReady',
                 'sessionReady',
                 'toolTelemetryReady',
-                ['setStdioIdentityState', null],
                 'runHealthcheckAndLogStatus',
                 'logSiblingConcurrency',
-                'connectTransport',
-                'logIdentityStatus'
+                'connectTransport'
             ]);
             expect(startupStates).toEqual([
                 {name: 'wake-subscription', status: 'degraded', error: 'attempt to write a readonly database'},
@@ -1533,6 +1531,42 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
                 'connectTransport'
             ]);
         } finally {
+            serverInstance.destroy();
+        }
+    });
+
+    test('getSupportedTransports returns streamable-http only and boot rejects custom-overlay stdio before identity publication, coalescing, or resolveStdioIdentity', async () => {
+        const SDK                         = await import('../../../../../../../ai/services.mjs');
+        const IdentityPublicationService  = (await import('../../../../../../../ai/services/memory-core/IdentityPublicationService.mjs')).default;
+        const originalConfigureBoot       = IdentityPublicationService.configureBoot;
+        const originalCoalescingConfigure = SDK.Memory_CoalescingEngineService.configure;
+        const serverInstance              = await createServerWithoutBoot();
+        const calls                       = [];
+
+        expect(serverInstance.getSupportedTransports()).toEqual(['streamable-http']);
+
+        serverInstance.aiConfig = {transport: 'stdio'};
+        serverInstance.loadCustomConfig = async () => calls.push('loadCustomConfig');
+        serverInstance.createMcpServer = () => {
+            calls.push('createMcpServer-SHOULD-NOT-FIRE');
+            return {server: {setRequestHandler() {}}};
+        };
+        serverInstance.resolveStdioIdentity = async () => calls.push('resolveStdioIdentity-SHOULD-NOT-FIRE');
+        IdentityPublicationService.configureBoot = () => {
+            calls.push('configureBoot-SHOULD-NOT-FIRE');
+            return null;
+        };
+        SDK.Memory_CoalescingEngineService.configure = () => calls.push('coalescingConfigure-SHOULD-NOT-FIRE');
+
+        try {
+            await expect(serverInstance.boot()).rejects.toMatchObject({
+                code   : 'UNSUPPORTED_TRANSPORT',
+                message: expect.stringMatching(/retired.*npx neo-memory-core/i)
+            });
+            expect(calls).toEqual(['loadCustomConfig']);
+        } finally {
+            IdentityPublicationService.configureBoot = originalConfigureBoot;
+            SDK.Memory_CoalescingEngineService.configure = originalCoalescingConfigure;
             serverInstance.destroy();
         }
     });

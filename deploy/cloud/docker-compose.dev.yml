@@ -193,7 +193,6 @@ services:
         TARGET_SERVER: knowledge-base
     environment:
       <<: [*plane-env, *provider-auth-env]
-      NEO_TRANSPORT: streamable-http
       NEO_CHROMA_HOST: chroma
       # Embedding-batch recovery levers. Declared HERE and not only in the base profile: this is a
       # STANDALONE parity stack, not an overlay on docker-compose.yml, so nothing is inherited. A
@@ -283,7 +282,6 @@ services:
         TARGET_SERVER: memory-core
     environment:
       <<: [*plane-env, *provider-auth-env]
-      NEO_TRANSPORT: streamable-http
       NEO_CHROMA_HOST: chroma
       # Read-side D2 admission against the receipt on this parity plane's shared root.
       # MC compares source identity and never owns the mirror/writer.

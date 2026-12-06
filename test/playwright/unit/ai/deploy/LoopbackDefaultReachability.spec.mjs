@@ -103,7 +103,7 @@ test.describe('Loopback-default leaves are reachable through the deployment', ()
 
         expect(inCompose.size).toBeGreaterThan(20);
         expect(inCompose.has('NEO_CHROMA_HOST')).toBe(true);
-        expect(inCompose.has('NEO_TRANSPORT')).toBe(true);
+        expect(inCompose.has('NEO_MEMORY_DB_PATH')).toBe(true);
     });
 
     test('every exemption names a reason', () => {

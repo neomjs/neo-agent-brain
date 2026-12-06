@@ -728,32 +728,43 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
     });
 
     test('captures health-gate and policy failures through Memory Core server hooks', async () => {
-        const Server = (await import('../../../../../../ai/mcp/server/memory-core/Server.mjs')).default;
-        const server = Neo.create(Server);
+        const Server       = (await import('../../../../../../ai/mcp/server/memory-core/Server.mjs')).default,
+              originalBoot = Server.prototype.boot;
+        let   server;
 
-        await server.onHealthGateFailure({
-            toolName: 'query_summaries',
-            args    : {prompt: secret},
-            error   : new Error(`health gate saw ${secret}`),
-            t0      : Date.now() - 6
-        });
+        Server.prototype.boot = async () => {};
 
-        await expect(server.beforeToolDispatch({
-            toolName: 'add_message',
-            args    : {from: '@spoofed', body: secret},
-            t0      : Date.now() - 3
-        })).rejects.toThrow();
+        try {
+            server = Neo.create(Server);
+            await server.ready();
 
-        const rows = MemoryCoreRecorderService.db.prepare(`
-            SELECT tool, failure_stage, error_message
-              FROM mc_tool_call_log
-             WHERE success = 0
-             ORDER BY timestamp ASC
-        `).all();
+            await server.onHealthGateFailure({
+                toolName: 'query_summaries',
+                args    : {prompt: secret},
+                error   : new Error(`health gate saw ${secret}`),
+                t0      : Date.now() - 6
+            });
 
-        expect(rows.some(row => row.tool === 'query_summaries' && row.failure_stage === 'health_gate')).toBe(true);
-        expect(rows.some(row => row.tool === 'add_message' && row.failure_stage === 'policy')).toBe(true);
-        expect(JSON.stringify(rows)).not.toContain(secret);
+            await expect(server.beforeToolDispatch({
+                toolName: 'add_message',
+                args    : {from: '@spoofed', body: secret},
+                t0      : Date.now() - 3
+            })).rejects.toThrow();
+
+            const rows = MemoryCoreRecorderService.db.prepare(`
+                SELECT tool, failure_stage, error_message
+                  FROM mc_tool_call_log
+                 WHERE success = 0
+                 ORDER BY timestamp ASC
+            `).all();
+
+            expect(rows.some(row => row.tool === 'query_summaries' && row.failure_stage === 'health_gate')).toBe(true);
+            expect(rows.some(row => row.tool === 'add_message' && row.failure_stage === 'policy')).toBe(true);
+            expect(JSON.stringify(rows)).not.toContain(secret);
+        } finally {
+            server?.destroy();
+            Server.prototype.boot = originalBoot
+        }
     });
 
     test('returns the bounded empty projection when telemetry is disabled', () => {

@@ -12,8 +12,8 @@ import {describeCollectionStats, STATS_LEVEL}  from './describeCollectionStats.m
  * @summary The Knowledge Base MCP Server application.
  *
  * Handles initialization, configuration, and lifecycle management for the Knowledge Base MCP server.
- * This server uses a dual-transport architecture, allowing it to communicate with local CLI clients
- * via `stdio` (the default) or with cloud-native/remote clients via `streamable-http`.
+ * This server communicates with clients via `streamable-http` (the only supported transport;
+ * `stdio` is retired for the full-plane Knowledge Base server).
  *
  * The transport mode and HTTP port can be configured using `aiConfig.transport` and `aiConfig.mcpHttpPort`.
  *
@@ -55,6 +55,15 @@ class Server extends BaseServer {
             localPaths         : PLANE_MEMBER_PATHS,
             localDescriptorData: ConfigBase.config.data
         });
+    }
+
+    /**
+     * @summary Full-plane Knowledge Base supports only `streamable-http` (`stdio` is retired).
+     * @returns {Array<String>}
+     * @protected
+     */
+    getSupportedTransports() {
+        return ['streamable-http'];
     }
 
     /**
