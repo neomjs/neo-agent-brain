@@ -91,7 +91,10 @@ export function validateSeatFamilyDetail(value, query) {
     const keys = Object.keys(seatFamilyDetailUnavailable({code: null}));
     if (!hasExactKeys(value, keys) || value.seatId !== query.seatId || value.incarnation !== query.incarnation) return fallback();
     const target = normalizeExpectedPlaneTarget(value.target);
-    if (!target || (query.target && (query.target.planeId !== target.planeId || query.target.dataRoot !== target.dataRoot))) return fallback();
+    if (!target) return fallback();
+    if (query.target && (query.target.planeId !== target.planeId || query.target.dataRoot !== target.dataRoot)) {
+        return seatFamilyDetailUnavailable({...query, code: 'target-mismatch'});
+    }
     const {state, code, selection, classification, affectedSeats, affectedSeatCount, activeDeclaration,
         declarationHistory, declarationCount, correctionHistory, correctionCount, canConfirm} = value;
 

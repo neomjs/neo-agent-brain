@@ -1663,7 +1663,7 @@ function jointWitnessScript(root) {
             const hostClientA = createPlaneFleetClient({baseUrl: fleetBase, credential: OPERATOR_A_PAT, fetchImpl: forgeFetch});
 
             await baselineGate.entered.promise;
-            let loseNextConfirmReply = false, changeHostSelectionOnRead = false, replacementIncarnation = null;
+            let loseNextConfirmReply = false, changeHostSelectionOnRead = false, replacementIncarnation = null, hostTarget = null;
             const host = {
                 planeFleet: createPlaneFleetClient({
                     baseUrl: fleetBase,
@@ -1685,7 +1685,7 @@ function jointWitnessScript(root) {
                     const def = FleetRegistryService.getDefinition(id);
                     return def && {planeBindingIncarnation: replacementIncarnation ?? def.bindingIncarnation};
                 }}),
-                getManager: () => ({getLifecycleService: () => ({})}),
+                getManager: () => ({getLifecycleService: () => ({readStartBindingTarget: () => hostTarget})}),
                 fleetSeatFamilyDetail: FleetControlBridge.fleetSeatFamilyDetail,
                 confirmSeatFamily: FleetControlBridge.confirmSeatFamily,
                 correctSeatFamily: FleetControlBridge.correctSeatFamily
@@ -1760,6 +1760,20 @@ function jointWitnessScript(root) {
                 unattestedReason: 'operator-verified-without-bound-model'
             };
 
+            // The same plane ID over different storage is a stale selection.
+            const staleTarget = {...target, dataRoot: '/obsolete-family-plane'};
+            hostTarget = staleTarget;
+            const wrongDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(wrongDetail.code, 'target-mismatch');
+            assert.deepEqual(wrongDetail.target, staleTarget);
+            assert.equal(wrongDetail.selection, null);
+            assert.equal(wrongDetail.canConfirm, false);
+            const wrongConfirm = await onHost('confirmSeatFamily', {...confirmParams, target: staleTarget});
+            assert.equal(wrongConfirm.status, 'refused');
+            assert.equal(wrongConfirm.code, 'target-mismatch');
+            assert.equal(wrongConfirm.operationId, null);
+            hostTarget = null;
+
             // Non-owner Operator B is refused cleanly
             const nonOwnerConfirm = await postWire(OPERATOR_B_PAT, 'confirmSeatFamily', confirmParams);
             assert.equal(nonOwnerConfirm.ok, true);
@@ -1798,6 +1812,10 @@ function jointWitnessScript(root) {
                 targetAdmissionId: firstAdmissionId,
                 unattestedReason : 'operator-corrected-without-bound-model'
             };
+            const wrongCorrection = await onHost('correctSeatFamily', {...correct, target: staleTarget});
+            assert.equal(wrongCorrection.status, 'refused');
+            assert.equal(wrongCorrection.code, 'target-mismatch');
+            assert.equal(wrongCorrection.operationId, null);
             const staleCorrection = await onHost('correctSeatFamily', {...correct, selection: beforeConfirm.selection});
             assert.equal(staleCorrection.code, 'selection-changed');
             const correctRes = {result: await onHost('correctSeatFamily', correct)};
