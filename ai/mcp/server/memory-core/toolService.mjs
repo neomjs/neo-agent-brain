@@ -347,12 +347,36 @@ async function readCorpusProjectionFreshness(now = Date.now()) {
  * @param {Object} options.health Base HealthService response.
  * @param {Object} options.memoryWalDrain Measured MemoryService drain response.
  * @param {Object} options.plane Observed Memory Core plane identity.
+/**
+ * @summary Projects the bounded readiness state of the `identity-publication` dependency.
+ * @param {Object|null} snapshot Output of `IdentityPublicationService.getIdentityPublicationSnapshot()`.
+ * @returns {{ready: Boolean, state: String, code: String|null}}
+ */
+export function describeIdentityPublicationHealth(snapshot) {
+    if (snapshot?.state === 'available') {
+        return {ready: true, state: 'available', code: null};
+    }
+
+    return {
+        ready: false,
+        state: typeof snapshot?.state === 'string' && snapshot.state ? snapshot.state : 'unavailable',
+        code : typeof snapshot?.code === 'string' && snapshot.code ? snapshot.code : 'publication-unavailable'
+    };
+}
+
+/**
+ * @summary Composes the full Memory Core healthcheck payload from HealthService and fresh tool-layer state.
+ * @param {Object} options
+ * @param {Object} options.health Base healthcheck payload.
+ * @param {Object} options.memoryWalDrain Current WAL drain projection.
+ * @param {Object} options.plane Served plane `{id, dataRoot}`.
  * @param {Object|null} [options.vectorGeneration=null] Vector-generation election health.
  * @param {Object|null} [options.deploymentInspection=null] Current orchestrator bridge inspection.
  * @param {String} [options.serviceKey='mc-server'] Compose service key for the last-death projection.
  * @param {Object|null} [options.corpusProjectionFreshness=null] Shared receipt SLA classification.
  * @param {Number} [options.starvationNow=Date.now()] Receipt-freshness clock.
  * @param {Number|null} [options.starvationStaleAfterMs=null] Receipt-freshness bound.
+ * @param {Object|null} [options.identityPublication=null] Request-fresh `identity-publication` readiness state.
  * @returns {Object}
  */
 export function composeMemoryCoreHealthcheck({
@@ -365,7 +389,8 @@ export function composeMemoryCoreHealthcheck({
     corpusProjectionFreshness = null,
     starvationNow = Date.now(),
     starvationStaleAfterMs = null,
-    deathChannelEnabled = null
+    deathChannelEnabled = null,
+    identityPublication = null
 }) {
     const
         bridgeReceipt   = deploymentInspection?.ok === true
@@ -415,7 +440,8 @@ export function composeMemoryCoreHealthcheck({
                 // "no death" is the expected answer, and only this layer knows whether it is off.
                 channelEnabled: deathChannelEnabled ?? AiConfig.orchestrator.deploymentStateBridge.includeEvents
             }),
-            corpusProjectionFreshness
+            corpusProjectionFreshness,
+            ...(identityPublication ? {identityPublication} : {})
         },
         drainStalled   = memoryWalDrain.state === 'stalled',
         backupDegraded = backupHealth?.status === 'degraded',
@@ -595,6 +621,13 @@ export async function readMemoryCoreHealthcheck(args) {
         }
     }
 
+    let identityPublicationSnapshot = null;
+    try {
+        identityPublicationSnapshot = IdentityPublicationService.getIdentityPublicationSnapshot();
+    } catch {
+        identityPublicationSnapshot = {state: 'unavailable', code: 'publication-probe-error'};
+    }
+
     return composeMemoryCoreHealthcheck({
         health                   : await HealthService.healthcheck(args),
         memoryWalDrain           : await MemoryService.describeDrainState(),
@@ -612,7 +645,8 @@ export async function readMemoryCoreHealthcheck(args) {
         // Generation-cutover acceptance consumes this block.
         vectorGeneration         : await projectVectorGenerationHealth({
             dir: resolveVectorGenerationElectionDir({planeDataRoot: mcConfig.plane.dataRoot})
-        })
+        }),
+        identityPublication      : describeIdentityPublicationHealth(identityPublicationSnapshot)
     })
 }
 

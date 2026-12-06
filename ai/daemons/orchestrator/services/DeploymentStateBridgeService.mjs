@@ -25,121 +25,13 @@ import {
     runHealthcheck
 }                            from '../../../scripts/diagnostics/mcpHealthcheck.mjs';
 import {writeFileAtomicSync} from '../../../services/shared/atomicFileWrite.mjs';
+import {
+    classifyDirectProbeOutcome,
+    projectIdentityPublicationObservation,
+    resolveBridgeProbeDisposition
+} from './deploymentDirectProbe.mjs';
 
-/**
- * The message `runHealthcheck` produces when the server ANSWERED and reported a status outside the
- * accepted set. Matched rather than re-thrown with a code because that module is also a container
- * healthcheck entrypoint, and adding an error taxonomy to it for one consumer would widen a surface
- * whose whole value is that it stays small.
- * @member {RegExp} STATUS_MISMATCH_MESSAGE
- */
-const STATUS_MISMATCH_MESSAGE = /^Expected healthcheck status /;
-
-/**
- * @summary Resolves definition-owned probe disposition metadata from a probe result, error, or function.
- * @param {Object|Error|null} carrier Result or error carrier.
- * @param {Function|null} probe Probe function definition.
- * @param {Object} fallbackDisposition Canonical definition-owned disposition descriptor.
- * @returns {{probeDisposition: *, interventionEffect: *, declaredProbeDisposition: String}}
- * @private
- */
-function resolveBridgeProbeDisposition(carrier, probe, fallbackDisposition) {
-    const hasCarrierDisposition = Boolean(
-        carrier && typeof carrier === 'object' &&
-        (Object.hasOwn(carrier, 'probeDisposition') || Object.hasOwn(carrier, 'disposition'))
-    );
-    const hasProbeDisposition = Boolean(
-        probe && (typeof probe === 'function' || typeof probe === 'object') &&
-        (Object.hasOwn(probe, 'probeDisposition') || Object.hasOwn(probe, 'disposition'))
-    );
-    const probeDisposition = hasCarrierDisposition
-        ? (carrier.probeDisposition ?? carrier.disposition)
-        : hasProbeDisposition
-            ? (probe.probeDisposition ?? probe.disposition)
-            : fallbackDisposition.probeDisposition;
-
-    const hasCarrierEffect = Boolean(
-        carrier && typeof carrier === 'object' &&
-        (Object.hasOwn(carrier, 'interventionEffect') || Object.hasOwn(carrier, 'probeEffects') || Object.hasOwn(carrier, 'effects'))
-    );
-    const hasProbeEffect = Boolean(
-        probe && (typeof probe === 'function' || typeof probe === 'object') &&
-        (Object.hasOwn(probe, 'interventionEffect') || Object.hasOwn(probe, 'probeEffects') || Object.hasOwn(probe, 'effects'))
-    );
-    const rawEffect = hasCarrierEffect
-        ? (carrier.interventionEffect ?? carrier.probeEffects ?? carrier.effects)
-        : hasProbeEffect
-            ? (probe.interventionEffect ?? probe.probeEffects ?? probe.effects)
-            : fallbackDisposition.interventionEffect;
-
-    return {
-        probeDisposition,
-        interventionEffect      : Array.isArray(rawEffect) ? [...rawEffect] : rawEffect,
-        declaredProbeDisposition: fallbackDisposition.probeDisposition
-    };
-}
-
-/**
- * @summary Decides whether a failed direct probe is evidence about the SERVICE or about the PROBE.
- *
- * Pure, exported, and separate from the call that produces the error, because this is the single
- * decision that separates "a wedged container gets restarted" from "a healthy container gets
- * restarted on every sweep" — it has to be exhaustively testable without a live server or a mutated
- * config singleton.
- *
- * Exactly two shapes are statements about the service, and both are discriminated upstream by
- * `mcpHealthcheck` rather than re-derived here:
- *
- * 1. a timeout it classified `service-unresponsive` — the probe was ready well inside its budget and
- *    the service still produced nothing. Its sibling verdict `probe-starved` is explicitly evidence
- *    about the BOX, and on a saturated host that difference is our own scheduling latency versus a
- *    real fault;
- * 2. the server answered and reported a status outside the accepted set.
- *
- * Everything else — refused, unresolved, malformed URL, auth — describes the probe's own
- * configuration. Those return `null`, because a misconfigured probe read as a failed service would
- * complete the evidence pair on every sweep and restart a container that was never unwell.
- *
- * @param {Error} error The rejection from the probe.
- * @param {Object} [options={}]
- * @param {Function} [options.probe=runHealthcheck] Probe definition for disposition inheritance.
- * @param {Boolean} [options.acknowledgeIntervention] Explicit consuming-seam acknowledgement override.
- * @returns {Object|null} A failed-probe descriptor, or `null` when the failure is not service evidence.
- */
-export function classifyDirectProbeOutcome(error, {
-    probe = runHealthcheck,
-    acknowledgeIntervention
-} = {}) {
-    const verdict     = error?.probeTiming?.verdict,
-          disposition = resolveBridgeProbeDisposition(error, probe, RUN_HEALTHCHECK_PROBE_DISPOSITION),
-          ackEnvelope = acknowledgeIntervention === undefined
-              ? {}
-              : {acknowledgeIntervention: Boolean(acknowledgeIntervention)};
-
-    if (verdict === 'service-unresponsive') {
-        return {
-            ok     : false,
-            name   : 'direct-endpoint-probe',
-            message: 'service-unresponsive',
-            ...disposition,
-            ...ackEnvelope
-        };
-    }
-
-    if (verdict === 'probe-starved') {
-        return null;
-    }
-
-    return STATUS_MISMATCH_MESSAGE.test(error?.message || '')
-        ? {
-            ok     : false,
-            name   : 'direct-endpoint-probe',
-            message: 'status-not-accepted',
-            ...disposition,
-            ...ackEnvelope
-        }
-        : null
-}
+export {classifyDirectProbeOutcome};
 import {
     isTenantRepoAccessReadinessOutcome
 } from '../../../services/knowledge-base/helpers/tenantRepoAccessContract.mjs';
@@ -745,19 +637,24 @@ export class DeploymentStateBridgeService extends Base {
         }
 
         try {
-            await probe({
-                url,
-                clientName    : 'neo-orchestrator-direct-probe',
-                expectedStatus: bridgeConfig.directProbeExpectedStatus,
-                identity      : 'neo-orchestrator-direct-probe',
-                timeoutMs     : bridgeConfig.directProbeTimeoutMs,
-                bearerToken
-            });
+            const isMemoryCore = serviceKey === 'mc-server',
+                  probeResult  = await probe({
+                      url,
+                      clientName               : 'neo-orchestrator-direct-probe',
+                      expectedStatus           : bridgeConfig.directProbeExpectedStatus,
+                      identity                 : 'neo-orchestrator-direct-probe',
+                      timeoutMs                : bridgeConfig.directProbeTimeoutMs,
+                      bearerToken,
+                      reportServedPlane        : isMemoryCore,
+                      reportIdentityPublication: isMemoryCore
+                  });
 
             return {
                 ok     : true,
                 name   : 'direct-endpoint-probe',
                 message: null,
+                ...(probeResult?.plane ? {plane: probeResult.plane} : {}),
+                ...(probeResult?.identityPublication ? {identityPublication: probeResult.identityPublication} : {}),
                 ...disposition,
                 acknowledgeIntervention: Boolean(acknowledgeIntervention)
             };
@@ -1209,7 +1106,8 @@ export class DeploymentStateBridgeService extends Base {
         // its own: it means either "measured, below the ceiling" or "never measurable". Only the
         // projection's memory-clock span separates them, and answering `below` for the second is an
         // all-clear nobody observed.
-        const memoryPressure = deriveMemoryPressure({classification, diagnosis});
+        const memoryPressure      = deriveMemoryPressure({classification, diagnosis}),
+              identityPublication = serviceKey === 'mc-server' ? projectIdentityPublicationObservation(endpointProbe) : null;
 
         return {
             schemaVersion : 1,
@@ -1226,6 +1124,7 @@ export class DeploymentStateBridgeService extends Base {
             // asked about — and `unknown` is the reading an operator most needs to see, because it
             // says the ceiling question could not be answered rather than that it was answered well.
             memoryPressure,
+            ...(identityPublication ? {identityPublication} : {}),
             inspect: inspectSummary,
             stats  : summarizeStats(stats),
             logs   : logSummary,

@@ -1,12 +1,13 @@
-import Neo                        from 'neo.mjs/src/Neo.mjs';
-import * as core                  from 'neo.mjs/src/core/_export.mjs';
-import {readFile}                 from 'node:fs/promises';
-import {createPlaneMailboxClient} from '../../services/fleet/planeMailboxClient.mjs';
+import Neo                                                                     from 'neo.mjs/src/Neo.mjs';
+import * as core                                                               from 'neo.mjs/src/core/_export.mjs';
+import {readFile}                                                              from 'node:fs/promises';
+import {createPlaneMailboxClient}                                              from '../../services/fleet/planeMailboxClient.mjs';
 import {censusDefectNoteCaptures, foldDefectObservations, isDefectNoteSubject} from '../../services/memory-core/helpers/defectObservationFold.mjs';
 import {
     buildDigestBody,
     collectSuppressedFingerprints,
     DIGEST_SUBJECT_PREFIX,
+    isImmediateAttention,
     parseDigestCoverage,
     selectDigestRecords
 } from '../../services/memory-core/helpers/defectObservationTriggers.mjs';
@@ -132,7 +133,10 @@ async function runDigest() {
             return;
         }
 
-        const subject = `${DIGEST_SUBJECT_PREFIX} ${newly.length} observation(s) crossed independent-second-occurrence`,
+        const hasP0   = newly.some(isImmediateAttention),
+              subject = hasP0
+                  ? `${DIGEST_SUBJECT_PREFIX} ${newly.length} observation(s) require attention (includes P0 alarm)`
+                  : `${DIGEST_SUBJECT_PREFIX} ${newly.length} observation(s) crossed independent-second-occurrence`,
               body    = buildDigestBody({records: newly});
 
         if (dryRun) {
@@ -211,7 +215,7 @@ async function readLocalMessages() {
     });
 }
 
-const input = inputFile ? JSON.parse(await readFile(inputFile, 'utf8')) : null,
+const input    = inputFile ? JSON.parse(await readFile(inputFile, 'utf8')) : null,
       messages = inputFile ? (Array.isArray(input) ? input : input?.messages)
           : useLocal ? await readLocalMessages() : await readPlaneMessages();
 

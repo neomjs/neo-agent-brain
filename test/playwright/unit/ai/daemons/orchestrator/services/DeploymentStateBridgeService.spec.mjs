@@ -5040,7 +5040,7 @@ test.describe('Neo.ai.daemons.services.DeploymentStateBridgeService — resolved
 });
 
 test.describe('direct-probe bearer credential — evidence that cannot authenticate must name why (#17668)', () => {
-    const PROBE_URLS = ['http://kb-server:3000'];
+    const PROBE_URLS = ['http://kb-server:3000', 'http://mc-server:3001'];
 
     let restoreConfig;
 
@@ -5138,5 +5138,28 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
 
         expect(orchestratorBlock).toMatch(/NEO_DEPLOYMENT_STATE_BRIDGE_BEARER_TOKEN_FILE=\/run\/secrets\/mcp-auth-token/);
         expect(orchestratorBlock).toMatch(/^ {4}secrets:\n {6}- mcp-auth-token$/m);
+    });
+
+    test('mc-server direct probe opts into served plane + identityPublication reporting (#2147)', async () => {
+        let captured;
+        const bridge = createService({
+            directProbeFn: async options => {
+                captured = options;
+                return {
+                    status             : 'healthy',
+                    plane              : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
+                    identityPublication: {ready: false, state: 'unavailable', code: 'membership-unknown'}
+                };
+            }
+        });
+        const outcome = await bridge.collectDirectProbe({serviceKey: 'mc-server'});
+
+        expect(captured.reportServedPlane).toBe(true);
+        expect(captured.reportIdentityPublication).toBe(true);
+        expect(outcome).toMatchObject({
+            ok                 : true,
+            plane              : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
+            identityPublication: {ready: false, state: 'unavailable', code: 'membership-unknown'}
+        });
     });
 });

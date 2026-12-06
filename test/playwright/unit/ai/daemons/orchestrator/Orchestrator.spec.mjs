@@ -3499,6 +3499,89 @@ test.describe('#1756 — Orchestrator defect-note publisher and DiskPressureDefe
         }
     });
 
+    test('consumeContainerHealthDecisions wires mc-server identityPublication to identityPublicationDefectService and syncs dataDir (#2147)', async () => {
+        const tmpDir    = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-idpub-wiring-')),
+              relocated = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-idpub-relocated-')),
+              published = [];
+
+        let   clockMs      = Date.parse('2026-12-06T20:00:00.000Z');
+        const orchestrator = Neo.create(Orchestrator, {
+            dataDir      : tmpDir,
+            healthService: {recordTaskOutcome() {}}
+        });
+
+        try {
+            orchestrator.deploymentRuntimeAccessService = {};
+            orchestrator.deploymentRuntimeAccessService.runtimeAccessConfig = {
+                enabled        : true,
+                allowedServices: ['mc-server']
+            };
+            orchestrator.recoveryActuatorService = {};
+            orchestrator.containerHealthDiagnosisService = {};
+            orchestrator.containerHealthControllerService = {};
+            orchestrator.identityPublicationDefectService = {};
+            orchestrator.identityPublicationDefectService.nowFn = () => clockMs;
+            orchestrator.pulseAuthorityLease = () => 'held';
+            orchestrator.publishDefectNote   = async note => {
+                published.push(note);
+                return {messageId: `MESSAGE:idpub-${published.length}`};
+            };
+
+            expect(orchestrator.identityPublicationDefectService.stateDir).toBe(tmpDir);
+            orchestrator.dataDir = relocated;
+            expect(orchestrator.identityPublicationDefectService.stateDir).toBe(relocated);
+
+            const nonReadySnapshot = {
+                status  : 'written',
+                snapshot: {
+                    services: [{
+                        serviceKey         : 'mc-server',
+                        identityPublication: {
+                            ready  : false,
+                            state  : 'unavailable',
+                            code   : 'publication-not-provisioned',
+                            planeId: 'neo-local-canonical'
+                        }
+                    }]
+                }
+            };
+
+            await orchestrator.consumeContainerHealthDecisions(nonReadySnapshot);
+            expect(published).toHaveLength(0);
+
+            clockMs += 5 * 60 * 1000;
+            await orchestrator.consumeContainerHealthDecisions(nonReadySnapshot);
+            expect(published).toHaveLength(1);
+            expect(published[0]).toMatchObject({
+                subject       : 'defect-note: identity-publication broke non-ready on plane neo-local-canonical (publication-not-provisioned)',
+                priority      : 'high',
+                wakeSuppressed: false
+            });
+
+            clockMs += 60_000;
+            await orchestrator.consumeContainerHealthDecisions({
+                status  : 'written',
+                snapshot: {
+                    services: [{
+                        serviceKey         : 'mc-server',
+                        identityPublication: {
+                            ready  : true,
+                            state  : 'available',
+                            code   : null,
+                            planeId: 'neo-local-canonical'
+                        }
+                    }]
+                }
+            });
+            expect(published).toHaveLength(2);
+            expect(published[1].subject).toBe('defect-note: [recovered] identity-publication broke non-ready on plane neo-local-canonical (publication-not-provisioned)');
+        } finally {
+            orchestrator.destroy();
+            fs.removeSync(tmpDir);
+            fs.removeSync(relocated);
+        }
+    });
+
     test('registers healOperations.defrag on DataRecoveryActuatorService and refuses non-KB targets with unsafe-input', async () => {
         const tmpDir       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-orch-defrag-heal-')),
               relocatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-orch-defrag-heal-reloc-')),

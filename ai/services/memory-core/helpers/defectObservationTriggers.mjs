@@ -47,6 +47,17 @@ export function independentSecondOccurrence(record) {
 }
 
 /**
+ * @summary Immediate first-occurrence digest qualification for P0 (`priority: 'high'`) operational alarms.
+ * A single authoritative plane alarm (such as sustained non-ready `identity-publication`) cannot wait
+ * for a second independent reporter before surfacing in the defect digest.
+ * @param {Object} record One standing observation record from the fold.
+ * @returns {Boolean}
+ */
+export function isImmediateAttention(record) {
+    return Boolean(record) && record.count >= 1 && record.priority === 'high';
+}
+
+/**
  * @summary Fingerprints whose promotion or dismissal is already on the record.
  *
  * A `[promoted #N]` note from any seat suppresses: the ticket reference IS the ceremony — any
@@ -107,7 +118,7 @@ export function selectDigestRecords({records, suppressedFingerprints, priorCover
 
     return (Array.isArray(records) ? records : []).filter(record =>
         record.state === 'red'
-        && independentSecondOccurrence(record)
+        && (independentSecondOccurrence(record) || isImmediateAttention(record))
         && !suppressed.has(record.fingerprint)
         && (priorCoverage[record.fingerprint] ?? 0) < record.count
     );
@@ -156,16 +167,19 @@ export function parseDigestCoverage(bodies) {
  * @returns {String} The digest body.
  */
 export function buildDigestBody({records}) {
-    const lines = records.map(record =>
-        `- \`${record.fingerprint}\` **${record.surface}** — ${record.symptom || '(unparsed note)'}\n` +
-        `  ${record.count} notes · reporters ${record.reporters.join(', ') || 'unknown'} · last seen ${record.lastSeenAt}`
-    );
+    const lines = records.map(record => {
+        const badge = isImmediateAttention(record) ? '[P0] ' : '';
+
+        return `- \`${record.fingerprint}\` ${badge}**${record.surface}** — ${record.symptom || '(unparsed note)'}\n` +
+            `  ${record.count} notes · reporters ${record.reporters.join(', ') || 'unknown'} · last seen ${record.lastSeenAt}`;
+    });
 
     const coverage = records.map(record => ({fingerprint: record.fingerprint, count: record.count}));
 
     return [
-        'Newly-qualifying defect observations — each crossed independent second occurrence with no',
-        'promotion or dismissal on record. Promotion to a ticket runs full ceremony (ticket-create);',
+        'Newly-qualifying defect observations — each either crossed independent second occurrence or',
+        'landed as a P0 high-priority outage alarm, with no promotion or dismissal on record.',
+        'Promotion to a ticket runs full ceremony (ticket-create);',
         'this digest is attention, never admission. A `defect-note: [promoted #N] <same note>` or an',
         'operator `defect-note: [dismissed] <same note>` takes a row off this ledger.',
         '',

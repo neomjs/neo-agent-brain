@@ -38,9 +38,9 @@ import {createHash} from 'node:crypto';
  * trails an id-noun; short runs stay verbatim. Long hex runs (hashes) always collapse.
  * @type {RegExp}
  */
-const ID_NOUN_DIGIT_PATTERN = /\b(repo|id|pid|port|issue|pr|ticket|message|session|run|job|worker|shard|row|line|epoch)(s?\s*[:#-]?\s*)\d+/gi;
-const LONG_HEX_PATTERN      = /[0-9a-f]{8,}/gi;
-const LONG_DIGIT_PATTERN    = /\d{6,}/g;
+const ID_NOUN_DIGIT_PATTERN       = /\b(repo|id|pid|port|issue|pr|ticket|message|session|run|job|worker|shard|row|line|epoch)(s?\s*[:#-]?\s*)\d+/gi;
+const LONG_HEX_PATTERN            = /[0-9a-f]{8,}/gi;
+const LONG_DIGIT_PATTERN          = /\d{6,}/g;
 const DEFECT_NOTE_SUBJECT_PATTERN = /^\s*defect-note:\s*/i;
 const DEFECT_NOTE_MENTION_PATTERN = /^\s*defect-note\b|\bdefect-note\s*(?=:|[×x]\s*\d|\[)|\[\s*defect-note\b/i;
 
@@ -73,12 +73,12 @@ function hasDefectNoteTag(taggedConcepts) {
  */
 function findDefectNoteDelimiter(body) {
     for (let index = 0; index < body.length; index++) {
-        const character = body[index],
-              previous = body[index - 1],
+        const character             = body[index],
+              previous              = body[index - 1],
               apostropheStartsQuote = character === "'" && (!previous || !/[\p{L}\p{N}_`"\])}]/u.test(previous));
 
         if (character === '"' || character === '`' || apostropheStartsQuote) {
-            let end = index + 1,
+            let end     = index + 1,
                 escaped = false;
 
             for (; end < body.length; end++) {
@@ -133,10 +133,10 @@ export function defectNoteFingerprint(line) {
  * @returns {{surface: String, symptom: String, recovered: Boolean, parseable: Boolean}}
  */
 export function parseDefectNote(line) {
-    const text       = String(line ?? '').replace(DEFECT_NOTE_SUBJECT_PATTERN, '').trim(),
-          recovered  = /^\[recovered\]\s*/i.test(text),
-          body       = text.replace(/^\[recovered\]\s*/i, ''),
-          delimiter  = findDefectNoteDelimiter(body);
+    const text      = String(line ?? '').replace(DEFECT_NOTE_SUBJECT_PATTERN, '').trim(),
+          recovered = /^\[recovered\]\s*/i.test(text),
+          body      = text.replace(/^\[recovered\]\s*/i, ''),
+          delimiter = findDefectNoteDelimiter(body);
 
     if (!delimiter) {
         return {parseable: false, recovered, surface: body, symptom: ''};
@@ -256,7 +256,8 @@ export function foldDefectObservations(rows, {now = Date.now(), quietAfterMs = 7
         const fingerprint = defectNoteFingerprint(text),
               parsed      = parseDefectNote(text),
               existing    = records.get(fingerprint),
-              thread      = typeof row.partOfThread === 'string' && row.partOfThread.trim() ? row.partOfThread : null;
+              thread      = typeof row.partOfThread === 'string' && row.partOfThread.trim() ? row.partOfThread : null,
+              priority    = row?.priority === 'high' ? 'high' : row?.priority === 'low' ? 'low' : 'normal';
 
         if (!existing) {
             records.set(fingerprint, {
@@ -267,6 +268,7 @@ export function foldDefectObservations(rows, {now = Date.now(), quietAfterMs = 7
                 count      : 1,
                 reporters  : [...new Set([row.from].filter(Boolean))],
                 threads    : thread ? [thread] : [],
+                priority,
                 firstSeenAt: new Date(at).toISOString(),
                 lastSeenAt : new Date(at).toISOString(),
                 state      : parsed.recovered ? 'recovered' : 'red'
@@ -278,10 +280,14 @@ export function foldDefectObservations(rows, {now = Date.now(), quietAfterMs = 7
         if (row.from && !existing.reporters.includes(row.from)) existing.reporters.push(row.from);
         if (thread && !existing.threads.includes(thread)) existing.threads.push(thread);
         if (at < Date.parse(existing.firstSeenAt)) existing.firstSeenAt = new Date(at).toISOString();
-        if (at > Date.parse(existing.lastSeenAt)) {
+        const existingLastAt = Date.parse(existing.lastSeenAt);
+        if (at > existingLastAt) {
             existing.lastSeenAt = new Date(at).toISOString();
             // The newest transition wins: a recovery note closes, a fresh sighting re-opens.
             existing.state      = parsed.recovered ? 'recovered' : 'red';
+            existing.priority   = priority;
+        } else if (at === existingLastAt && priority === 'high') {
+            existing.priority = 'high';
         }
     }
 

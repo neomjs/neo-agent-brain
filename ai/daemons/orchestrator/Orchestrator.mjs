@@ -50,6 +50,7 @@ import RecoveryActuatorService                                                  
 import ContainerHealthControllerService                                           from './services/ContainerHealthControllerService.mjs';
 import ContainerHealthDiagnosisService                                            from './services/ContainerHealthDiagnosisService.mjs';
 import DiskPressureDefectService                                                  from './services/DiskPressureDefectService.mjs';
+import IdentityPublicationDefectService, {reconcileSnapshotDefects}               from './services/IdentityPublicationDefectService.mjs';
 import {buildBootIdentitySource}                                                  from './services/buildBootIdentitySource.mjs';
 import {recordBootIdentityFact}                                                   from './services/recordBootIdentityFact.mjs';
 import DataIntegrityDiagnosisService                                              from './services/DataIntegrityDiagnosisService.mjs';
@@ -278,6 +279,7 @@ export class Orchestrator extends Base {
         containerHealthDiagnosisService_ : null,
         containerHealthControllerService_: null,
         diskPressureDefectService_       : null,
+        identityPublicationDefectService_: null,
         dataRecoveryActuatorService_     : null,
         dataIntegrityDiagnosisService_   : null,
         maintenanceBackpressureService_  : MaintenanceBackpressureService,
@@ -424,7 +426,7 @@ export class Orchestrator extends Base {
 
         return RequestContextService.run({
             agentIdentityNodeId: identity ? normalizeAgentIdentityNodeId(identity) : '@system'
-        }, () => MailboxService.addMessage({...note, to: 'AGENT:*', priority: 'normal', wakeSuppressed: true}, {deferProjection: true}));
+        }, () => MailboxService.addMessage({priority: 'normal', wakeSuppressed: true, ...note, to: 'AGENT:*'}, {deferProjection: true}));
     }
 
     /**
@@ -723,16 +725,33 @@ export class Orchestrator extends Base {
     }
 
     /**
-     * @summary Builds the episode-scoped defect-note reconciler paired with the container-health controller.
+     * @summary Shared options for snapshot-backed defect-note reconciler services.
+     * @returns {Object}
+     */
+    getDefectReconcilerOptions() {
+        return {
+            stateDir                    : this.dataDir,
+            hasObservationWriteAuthority: () => this.hasObservationWriteAuthority(),
+            publishDefectNote           : note => this.publishDefectNote(note)
+        };
+    }
+
+    /**
+     * @summary Builds the episode-scoped disk-pressure defect-note reconciler paired with the container-health controller.
      * @param {Neo.ai.daemons.orchestrator.services.DiskPressureDefectService|Object|null} value
      * @returns {Neo.ai.daemons.orchestrator.services.DiskPressureDefectService}
      */
     beforeSetDiskPressureDefectService(value) {
-        return ClassSystemUtil.beforeSetInstance(value, DiskPressureDefectService, {
-            stateDir                    : this.dataDir,
-            hasObservationWriteAuthority: () => this.hasObservationWriteAuthority(),
-            publishDefectNote           : note => this.publishDefectNote(note)
-        });
+        return ClassSystemUtil.beforeSetInstance(value, DiskPressureDefectService, this.getDefectReconcilerOptions());
+    }
+
+    /**
+     * @summary Builds the episode-scoped identity-publication defect-note reconciler paired with the deployment bridge.
+     * @param {Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectService|Object|null} value
+     * @returns {Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectService}
+     */
+    beforeSetIdentityPublicationDefectService(value) {
+        return ClassSystemUtil.beforeSetInstance(value, IdentityPublicationDefectService, this.getDefectReconcilerOptions());
     }
 
     /**
@@ -1450,19 +1469,7 @@ export class Orchestrator extends Base {
             return [];
         }
 
-        if (result.snapshot?.engineDisk && this.diskPressureDefectService && this.hasObservationWriteAuthority()) {
-            try {
-                await this.diskPressureDefectService.reconcile({
-                    engineDisk                  : result.snapshot.engineDisk,
-                    outcomes,
-                    stateDir                    : this.dataDir,
-                    hasObservationWriteAuthority: () => this.hasObservationWriteAuthority(),
-                    publishDefectNote           : note => this.publishDefectNote(note)
-                });
-            } catch (error) {
-                this.writeLog('WARN', `[Orchestrator] Disk-pressure defect episode reconciliation failed: ${error.message}`);
-            }
-        }
+        await reconcileSnapshotDefects({orchestrator: this, snapshot: result.snapshot, outcomes});
 
         return outcomes;
     }
@@ -1598,9 +1605,8 @@ export class Orchestrator extends Base {
         if (this.containerHealthControllerService) {
             this.containerHealthControllerService.healLedgerDir = path.join(value, HEAL_LEDGER_DIR_NAME);
         }
-        if (this.diskPressureDefectService) {
-            this.diskPressureDefectService.stateDir = value;
-        }
+        if (this.diskPressureDefectService) this.diskPressureDefectService.stateDir = value;
+        if (this.identityPublicationDefectService) this.identityPublicationDefectService.stateDir = value;
     }
     afterSetTaskDefinitions(value, oldValue) {
         if (oldValue === undefined) return;
@@ -2110,6 +2116,7 @@ export class Orchestrator extends Base {
         // `afterSetRecoveryActuatorService` only back-links a controller that already exists.
         this.containerHealthControllerService = {};
         this.diskPressureDefectService = {};
+        this.identityPublicationDefectService = {};
         this.dataRecoveryActuatorService = {};
         this.dataIntegrityDiagnosisService = {};
         this.processSupervisorService.recoverTasks();

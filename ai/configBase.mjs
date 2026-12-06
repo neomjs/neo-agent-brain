@@ -1643,6 +1643,19 @@ class ConfigBase extends ConfigProvider {
                      */
                     buildCacheWarmFloorBytes: leaf(2 * 1024 * 1024 * 1024, 'NEO_DISK_PRESSURE_BUILD_CACHE_WARM_FLOOR_BYTES', 'positiveInt')
                 },
+                /**
+                 * Sustained non-ready grace window for the `identity-publication` dependency alarm.
+                 * Keeps transient restarts or boot-time admission quiet while ensuring an unprovisioned
+                 * or degraded plane emits one P0 defect-note once the grace window elapses. `<= 0` disables.
+                 * @type {Object}
+                 */
+                identityPublicationAlarm: {
+                    /**
+                     * Minimum continuous non-ready duration (ms) before emitting the P0 defect-note (default 5 min).
+                     * @type {Number}
+                     */
+                    graceWindowMs: leaf(5 * 60 * 1000, 'NEO_ORCHESTRATOR_IDENTITY_PUBLICATION_GRACE_WINDOW_MS', 'number')
+                },
                 authorityProfile: leaf('', 'NEO_AI_ORCHESTRATOR_AUTHORITY_PROFILE', 'string', {
                     requiredFor: [{
                         entrypoints: ['orchestrator-daemon'],
