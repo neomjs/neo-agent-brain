@@ -19,11 +19,11 @@ function assertDirectoryChain(directory) {
  */
 
 const DIRECT_FAILURE_CODES = new Set(['AGY_ANCESTOR_UNAVAILABLE', 'AGY_CAPABILITY_UNAVAILABLE']);
-const STAGE_FAILURE_CODES  = {
+const STAGE_FAILURE_CODES  = Object.freeze(Object.assign(Object.create(null), {
     args    : 'AGY_ARGS_INVALID',
     dispatch: 'AGY_DISPATCH_FAILURE',
     import  : 'AGY_IMPORT_FAILURE'
-};
+}));
 const SAFE_SYMBOLIC_CODE = /^[A-Z][A-Z0-9_]{1,47}$/;
 
 /**
@@ -58,7 +58,9 @@ export function classifyAntigravitySidecarFailure(error) {
     const directCode = typeof error?.code === 'string' ? error.code : null;
     if (directCode && DIRECT_FAILURE_CODES.has(directCode)) return directCode;
 
-    const stage    = typeof error?.sidecarStage === 'string' ? STAGE_FAILURE_CODES[error.sidecarStage] : null;
+    const stage = typeof error?.sidecarStage === 'string' && Object.hasOwn(STAGE_FAILURE_CODES, error.sidecarStage)
+        ? STAGE_FAILURE_CODES[error.sidecarStage]
+        : null;
     const base     = stage || 'AGY_STARTUP_FAILURE';
     const rawCode  = directCode ?? (typeof error?.cause?.code === 'string' ? error.cause.code : null);
     const safeCode = rawCode && SAFE_SYMBOLIC_CODE.test(rawCode) && rawCode !== base ? rawCode : null;
@@ -154,8 +156,9 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
 
 async function main() {
     const args = process.argv.slice(2);
-    if (args.length !== 4 || args[0] !== '--manifest' || args[2] !== '--state') {
-        throw tagSidecarError('args', new Error('Expected --manifest and --state'));
+    if (args.length !== 4 || args[0] !== '--manifest' || args[2] !== '--state' ||
+        !path.isAbsolute(args[1] || '') || !path.isAbsolute(args[3] || '')) {
+        throw tagSidecarError('args', new Error('Expected absolute --manifest and --state paths'));
     }
     let dispatchAntigravitySidecarRecords;
     try {

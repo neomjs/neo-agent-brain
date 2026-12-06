@@ -543,6 +543,13 @@ test('sidecar failure classifier distinguishes stages and safe codes while strip
         expect(classifyAntigravitySidecarFailure({sidecarStage:'dispatch', code:unsafeCode})).toBe('AGY_DISPATCH_FAILURE');
     }
 
+    // Unknown, malformed, or Object.prototype stage names fall back to AGY_STARTUP_FAILURE as a string.
+    for (const unknownStage of ['unknown', '', 'toString', 'constructor', '__proto__', 'hasOwnProperty', 42, null]) {
+        const token = classifyAntigravitySidecarFailure({sidecarStage:unknownStage});
+        expect(typeof token).toBe('string');
+        expect(token).toBe('AGY_STARTUP_FAILURE');
+    }
+
     // runAntigravitySidecar tags uncaught dispatch failures (including frozen objects) without dropping safe codes.
     const rows = [{pid:1,ppid:0,command:'/a/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/profile',startedAt:'epoch'}];
     let caught;
@@ -569,13 +576,22 @@ test('sidecar failure classifier distinguishes stages and safe codes while strip
 
     // Real CLI subprocess execution emits the classified token with zero path/value leakage.
     const sidecarModule = fileURLToPath(new URL('../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs', import.meta.url));
-    let cliError;
-    try {
-        execFileSync(process.execPath, [sidecarModule, '--unexpected-secret-path=/Users/secret'], {encoding:'utf8', stdio:['ignore', 'pipe', 'pipe']});
-    } catch (error) { cliError = error }
-    expect(cliError?.status).toBe(1);
-    expect(cliError?.stderr?.trim()).toBe('Antigravity sidecar stopped: AGY_ARGS_INVALID');
-    expect(cliError?.stderr).not.toContain('secret');
+    for (const badArgs of [
+        ['--unexpected-secret-path=/Users/secret'],
+        ['--manifest', 'relative/secret.json', '--state', '/tmp/secret-state'],
+        ['--manifest', '/tmp/secret.json', '--state', ''],
+        ['--manifest', '', '--state', '/tmp/secret-state'],
+        ['--manifest', '/tmp/secret.json', '--state', 'relative/secret-state']
+    ]) {
+        let cliError;
+        try {
+            execFileSync(process.execPath, [sidecarModule, ...badArgs], {encoding:'utf8', stdio:['ignore', 'pipe', 'pipe']});
+        } catch (error) { cliError = error }
+        expect(cliError?.status, JSON.stringify(badArgs)).toBe(1);
+        expect(cliError?.stderr?.trim(), JSON.stringify(badArgs)).toBe('Antigravity sidecar stopped: AGY_ARGS_INVALID');
+        expect(cliError?.stderr, JSON.stringify(badArgs)).not.toContain('secret');
+        expect(cliError?.stderr, JSON.stringify(badArgs)).not.toContain('relative');
+    }
 });
 
 test('wake correlation survives truncated steps and internal Plan Mode/task envelopes, and settles finished unacknowledged turns', () => {
