@@ -31,6 +31,7 @@ import {
 import {admitNlActions}              from '../../../services/memory-core/helpers/nlActionTelemetryStore.mjs';
 import {
     admitOpenWorkWake,
+    publishHostAxes,
     publishOpenWorkCopy,
     readOpenWorkWakeDelivery,
     readOwnOpenWork
@@ -657,6 +658,7 @@ const serviceMapping = {
     add_message                            : addMessageTool,
     admit_open_work_wake                   : admitOpenWorkWake,
     read_open_work_wake_delivery           : readOpenWorkWakeDelivery,
+    publish_host_axes                      : publishHostAxes,
     publish_open_work_copy                 : publishOpenWorkCopy,
     read_own_open_work                     : readOwnOpenWork,
     get_community_activity                 : getCommunityActivity,

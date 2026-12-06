@@ -331,7 +331,8 @@ class ConfigBase extends ConfigProvider {
              */
             whoIsOnline: {
                 activityFreshMs: leaf(15 * 60 * 1000,     'NEO_WHO_IS_ONLINE_ACTIVITY_FRESH_MS', 'number', {parse: parsePositiveWindowMs}),
-                idleCutoffMs   : leaf(4 * 60 * 60 * 1000, 'NEO_WHO_IS_ONLINE_IDLE_CUTOFF_MS',    'number', {parse: parsePositiveWindowMs})
+                idleCutoffMs   : leaf(4 * 60 * 60 * 1000, 'NEO_WHO_IS_ONLINE_IDLE_CUTOFF_MS',    'number', {parse: parsePositiveWindowMs}),
+                hostAxesTtlMs  : leaf(180 * 1000,         'NEO_WHO_IS_ONLINE_HOST_AXES_TTL_MS',  'number', {parse: parsePositiveWindowMs})
             },
             /**
              * Redacted Memory Core MCP tool-call telemetry. The recorder reads these resolved

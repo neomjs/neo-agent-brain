@@ -1103,7 +1103,7 @@ test.describe('Neo MCP servers — cross-server listTools smoke (#11687)', () =>
             'github-workflow': 26,
             'gitlab-workflow': 14,
             'knowledge-base' : 13,
-            'memory-core'    : 62,
+            'memory-core'    : 63,
             'neural-link'    : 61
         };
 

@@ -1356,6 +1356,64 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
         }
     });
 
+    test('#2122: publish_host_axes is health-exempt and admitted through CallTool while the health service is unhealthy', async () => {
+        const serverInstance = await createServerWithoutBoot();
+
+        try {
+            expect(serverInstance.getHealthExemptTools()).toEqual(
+                expect.arrayContaining(['publish_open_work_copy', 'publish_host_axes', 'who_is_online'])
+            );
+
+            let callToolHandler = null;
+            const dispatched    = [];
+            const mockMcp       = {
+                server: {
+                    setRequestHandler(schema, handler) {
+                        if (schema === CallToolRequestSchema) {
+                            callToolHandler = handler;
+                        }
+                    }
+                }
+            };
+
+            serverInstance.logger           = silentLogger;
+            serverInstance.getHealthService = () => ({
+                ensureHealthy: async () => { throw new Error('Embedder down'); }
+            });
+            serverInstance.getToolService = () => ({
+                listTools: () => ({tools: []}),
+                callTool : async (name, args) => {
+                    dispatched.push({name, args});
+                    return {receivedAt: '2026-12-06T06:00:00.000Z', publishedAt: args.publishedAt, seatCount: args.seats.length, identityCount: 1};
+                }
+            });
+
+            serverInstance.setupRequestHandlers(mockMcp);
+
+            const payload = {
+                publishedAt: '2026-12-06T06:00:00.000Z',
+                seats      : [{identity: '@neo-gemini-julia', seatId: 'julia-1', harnessType: 'antigravity'}]
+            };
+            const admitted = await callToolHandler({
+                params: {name: 'publish_host_axes', arguments: payload}
+            });
+
+            expect(admitted.isError).toBe(false);
+            expect(dispatched).toEqual([{name: 'publish_host_axes', args: payload}]);
+
+            // Control arm: a non-exempt embedding tool is still refused while unhealthy.
+            const blocked = await callToolHandler({
+                params: {name: 'query_raw_memories', arguments: {query: 'outage'}}
+            });
+
+            expect(blocked.isError).toBe(true);
+            expect(blocked.content[0].text).toContain('Embedder down');
+            expect(dispatched).toHaveLength(1);
+        } finally {
+            serverInstance.destroy();
+        }
+    });
+
     test('#13312: boot keeps MCP handlers available when graph startup tiers degrade', async () => {
         const SDK                   = await import('../../../../../../../ai/services.mjs');
         const HealthService         = (await import('../../../../../../../ai/services/memory-core/HealthService.mjs')).default;

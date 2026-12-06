@@ -57,6 +57,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             },
             wireFleetOpenWorkWakes               : options => { wakeOptions = options; events.push('wake'); return round },
             wireFleetOpenWorkCopy                : () => { events.push('copy'); return state => { pulses.push(['copy', state]) } },
+            wireFleetHostAxes                    : () => { events.push('host-axes'); return {publishNow: () => { pulses.push(['host-axes']) }, stop() {}} },
             wireFleetOpenWorkSource              : options => { onPulse = options.onPulse; events.push('observe'); return {} },
             readGithubToken                      : () => null, readPresence: async () => ({}),
             assertFleetViewerMcAuthorizationClass: () => null,
@@ -66,7 +67,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             emitFleetTopic                       : topic => topics.push(topic),
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
         },
-        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, nativeWakePump; ${source.slice(begin, end)} })()`);
+        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, nativeWakePump; ${source.slice(begin, end)} })()`);
     return {events, pulses, topics, manager: seams.FleetManager, config: seams.AiConfig, wakeOptions: () => wakeOptions,
         replyOptions: () => replyOptions, acquireOptions: () => acquireOptions,
         pulse       : state => onPulse(state), run: () => run(...Object.values(seams))}
@@ -106,13 +107,13 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             await h.run();
             // the harness acquisition is wired after the observer in every mode, reading the lifecycle's context
             const acquire = ['acquire', {family: 'codex-desktop', optedIn: false}, 6 * 3_600_000];
-            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy'] : [], ...wakes ? ['watch-replies'] : [], 'observe', acquire]);
+            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy', 'host-axes'] : [], ...wakes ? ['watch-replies'] : [], 'observe', acquire]);
             expect(h.manager.harnessAcquisitionStatusReader?.()).toEqual([{family: 'claude-desktop', state: 'checked', outcome: 'rejected'}]);
             h.acquireOptions().onUpdate();
             expect(h.topics).toEqual(['health', 'roster']);
-            // one pulse reaches the wake round when it is wired and the copy whenever a plane session exists
+            // one pulse reaches the wake round when it is wired and the copy + host-axes publisher whenever a plane session exists
             await h.pulse(state);
-            expect(h.pulses.filter(([kind]) => kind !== 'watch-replies')).toEqual([...wakes ? [['wake', state]] : [], ...plane ? [['copy', state]] : []]);
+            expect(h.pulses.filter(([kind]) => kind !== 'watch-replies')).toEqual([...plane ? [['host-axes']] : [], ...wakes ? [['wake', state]] : [], ...plane ? [['copy', state], ['host-axes']] : []]);
             expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(wakes ? 1 : 0);
             if (wakes) {
                 // the round reads routes from the shared verbose presence read, never a terse-only field
@@ -144,6 +145,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             stop     = cleanup({
                 fleetWakeStreamConsumer: {stop() { events.push('stream') }},
                 openWork               : {stop: () => { events.push('observer'); return active }},
+                hostAxesRound          : {stop() { events.push('host-axes') }},
                 wakeRound              : {stop: async () => { events.push('wake'); throw new Error('stop failure') }},
                 harnessAcquisition     : {stop() { events.push('acquisition') }},
                 FleetManager           : manager,
@@ -152,7 +154,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             }),
             running = stop();
         await Promise.resolve();
-        expect(events).toEqual(['stream', 'observer', 'wake', 'acquisition', 'native-pump']);
+        expect(events).toEqual(['stream', 'observer', 'host-axes', 'wake', 'acquisition', 'native-pump']);
         expect(manager.harnessAcquisitionStatusReader).toBeNull();
         release();
         await expect(running).rejects.toThrow('stop failure');

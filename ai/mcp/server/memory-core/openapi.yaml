@@ -1027,10 +1027,13 @@ paths:
                       cannot own, so the plane travels on the envelope). Terse: the presence
                       envelope (wired/observed, proxy declared), the load envelope (wired/observed,
                       the A2A review-lifecycle trail's blind class named), the wake envelope (the
-                      receiver's dispatch records, degraded when unreadable), plus an unobserved marker
-                      naming the host-originated axes (throttle, lifecycle, liveness). Verbose: each
-                      host axis as its full degraded/none envelope until the fleet publishes. An
-                      unknown axis never ranks a seat top and never renders as fine.
+                      receiver's dispatch records, degraded when unreadable), the seats envelope
+                      (host-published managed-seat harness metadata via publish_host_axes;
+                      wired/observed when fresh within whoIsOnline.hostAxesTtlMs, stale/none when
+                      expired, degraded/none when absent or after restart), plus an unobserved
+                      marker naming the remaining host-originated axes (throttle, lifecycle,
+                      liveness). Verbose: each host axis as its full envelope. An unknown axis
+                      never ranks a seat top and never renders as fine.
                   reviewLoad:
                     type: object
                     additionalProperties: {type: integer}
@@ -1147,6 +1150,21 @@ paths:
                             Per-row composed axes: every host-originated axis the tool cannot
                             observe (throttle, lifecycle, liveness) is unknown until the fleet
                             publishes — never a verdict fabricated from the recency primitive.
+                        seats:
+                          type: array
+                          nullable: true
+                          description: >
+                            verbose:true only — configured managed seats for this identity from the
+                            latest fresh host-axes publication, deterministically sorted by seatId
+                            ([{seatId, harnessType}]). Null when no fresh publication is held
+                            (absent, expired past whoIsOnline.hostAxesTtlMs, or after Memory Core
+                            restart before the next Fleet pulse); empty array only when a fresh
+                            Fleet snapshot positively reports zero managed seats for this identity.
+                          items:
+                            type: object
+                            properties:
+                              seatId: {type: string}
+                              harnessType: {type: string}
                         reviewLoad:
                           type: object
                           description: >
@@ -3779,6 +3797,59 @@ paths:
       responses:
         '200':
           description: "`{deliveryReadable, deliveryReadReason, messages}` keyed by message id (`{state, at}`), plus optional `messageStages`."
+          content:
+            application/json:
+              schema:
+                type: object
+        '500':
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /host-axes/publish:
+    post:
+      summary: "Write host-edge managed-seat harness metadata to the plane; use when Fleet publishes configured seats."
+      operationId: publish_host_axes
+      x-neo-tool-tier: extended
+      x-pass-as-object: true
+      description: "Admitted only from the Fleet's verified human operator (matching publish_open_work_copy; managed-seat callers, unbound callers, and Bridge tokens are refused, with zero class-9 governance authority). Each publication replaces the publisher's copy whole in process memory; a malformed publication writes nothing so the prior copy stays and ages by Memory Core's receipt clock (receivedAt) against whoIsOnline.hostAxesTtlMs. harnessType values validate against the closed canonical HARNESS_TYPES vocabulary."
+      tags: [Presence]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [publishedAt, seats]
+              properties:
+                publishedAt:
+                  type: string
+                  description: Producer ISO timestamp retained for diagnostics; staleness uses Memory Core's receivedAt clock.
+                seats:
+                  type: array
+                  maxItems: 200
+                  description: Configured managed-seat harness entries projected from FleetRegistryService.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [identity, seatId, harnessType]
+                    properties:
+                      identity:
+                        type: string
+                        description: Canonical `@identity` owning the seat.
+                      seatId:
+                        type: string
+                        description: Fleet registry seat identifier.
+                      harnessType:
+                        type: string
+                        enum: [codex, codex-desktop, claude-code, claude-desktop, opencode, kimi-code, antigravity, native-neo]
+                        description: Registered canonical HARNESS_TYPES key.
+      responses:
+        '200':
+          description: "`{receivedAt, publishedAt, seatCount, identityCount}` receipt."
           content:
             application/json:
               schema:
