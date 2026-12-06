@@ -356,11 +356,22 @@ start on fresh ephemeral loopback ports with empty in-memory Streamable HTTP ses
   `initialize` handshake against the unchanged loopback URL and bearer token without closing
   `stdio` — the next call on the same running bridge process succeeds with no manual reconnect or
   seat restart.
-- **Direct Streamable HTTP harnesses (`codex`, `codex-desktop`, `claude-code`, `opencode`):**
+- **Direct Streamable HTTP harnesses (`claude-code`, `codex`, `codex-desktop`, `opencode`):**
   Their rendered `/mc/mcp` and `/kb/mcp` URLs and `NEO_MCP_REMOTE_TOKEN` remain valid across cockpit
-  reopens. Clients that auto-reinitialize on MCP `404 Session not found` recover transparently;
-  clients that surface `404 Session not found` reconnect cleanly via the client's MCP reconnect
-  command (or starting a new MCP session) without restarting the seat or re-provisioning credentials.
+  reopens — no Fleet Stop/Start or credential re-provisioning is needed. Clients that auto-reinitialize
+  on MCP `404 Session not found` recover transparently; when a live detached session surfaces
+  `404 Session not found` instead of auto-reinitializing, use that harness's supported reconnect path:
+  - **`claude-code`:** run `/mcp` inside the active session, select `neo-mjs-memory-core` and
+    `neo-mjs-knowledge-base`, and choose **Reconnect** (if the active transport pool still reports
+    `404 Session not found`, exit with `/exit` or `Ctrl+D` and relaunch `claude` in the seat's repo).
+  - **`codex` (CLI):** `codex mcp` exposes no `reconnect` subcommand (`list`, `get`, `add`, `remove`,
+    `login`, `logout` only); exit and relaunch `codex` (or `codex resume --last`) in the seat's repo so
+    Codex opens a fresh `initialize` handshake against the unchanged `.codex/config.toml` URLs.
+  - **`codex-desktop`:** open **Settings → MCP servers** and restart or toggle `neo-mjs-memory-core`
+    and `neo-mjs-knowledge-base` (or start a new thread / reopen Codex Desktop) to trigger a fresh
+    `initialize` handshake.
+  - **`opencode`:** reconnect or toggle `neo-mjs-memory-core` and `neo-mjs-knowledge-base` in the
+    OpenCode MCP panel, or start a fresh OpenCode session against the unchanged `opencode.jsonc` URLs.
 
 ### Bring an existing agent into a Fleet seat
 
