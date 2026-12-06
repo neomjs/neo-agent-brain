@@ -297,5 +297,35 @@ test.describe('ai/daemons/wake/receiverState', () => {
             expect(await exists(state.getRecordPath(key))).toBe(false);
             expect(await exists(state.getArchivePath(key))).toBe(true);
         });
+
+        test('readIncludingRetired reads live and archived records, returns null when absent, and rethrows corrupt/invalid input (#2117)', async () => {
+            const liveKey      = (await accept({acceptedAt: recent, sourceEventIds: ['MESSAGE:live']})).record.recordKey;
+            const archivedKey  = (await accept({acceptedAt: expired, sourceEventIds: ['MESSAGE:archived-skipped']})).record.recordKey;
+            const deliveredKey = await acceptDelivered({acceptedAt: expired, sourceEventIds: ['MESSAGE:archived-delivered']});
+
+            await state.transition(archivedKey, 'pending', 'skipped', {outcomeReason: 'superseded'});
+            expect(await state.pruneRecords({now})).toBe(2);
+            expect(await exists(state.getRecordPath(archivedKey))).toBe(false);
+            expect(await exists(state.getRecordPath(deliveredKey))).toBe(false);
+
+            await expect(state.readIncludingRetired(liveKey)).resolves.toMatchObject({recordKey: liveKey, state: 'pending'});
+            await expect(state.read(archivedKey)).rejects.toMatchObject({code: 'ENOENT'});
+            await expect(state.readIncludingRetired(archivedKey)).resolves.toMatchObject({recordKey: archivedKey, state: 'skipped'});
+            await expect(state.readIncludingRetired(deliveredKey)).resolves.toMatchObject({recordKey: deliveredKey, state: 'delivered'});
+            await expect(state.readIncludingRetired('0'.repeat(64))).resolves.toBeNull();
+
+            const corruptLiveKey    = 'a'.repeat(64);
+            const corruptArchiveKey = 'b'.repeat(64);
+            await fs.writeFile(state.getRecordPath(corruptLiveKey), '{corrupt-live');
+            await fs.mkdir(path.dirname(state.getArchivePath(corruptArchiveKey)), {recursive: true});
+            await fs.writeFile(state.getArchivePath(corruptArchiveKey), '{corrupt-archive');
+
+            await expect(state.readIncludingRetired(corruptLiveKey)).rejects.toThrow(SyntaxError);
+            await expect(state.readIncludingRetired(corruptArchiveKey)).rejects.toThrow(SyntaxError);
+
+            for (const invalidKey of ['not-a-key', '', null]) {
+                await expect(state.readIncludingRetired(invalidKey)).rejects.toThrow('Invalid wake receiver record key');
+            }
+        });
     });
 });

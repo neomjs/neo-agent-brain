@@ -3,7 +3,7 @@ import fs                                                                       
 import os                                                                                                                             from 'node:os';
 import path                                                                                                                           from 'node:path';
 import {randomUUID}                                                                                                                   from 'node:crypto';
-import {WakeReceiverState}                                                                                                            from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {RECORD_RETENTION_MS, WakeReceiverState}                                                                                        from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, enrollNativeWake, readNativeWakeOptIn, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {
     ACTIVE_TURN_UNAVAILABLE_REASON,
@@ -1003,4 +1003,117 @@ test('Codex hook admission denials write closed native-recipient:codex-hook-* di
     await runDrain();
     await expect(fs.stat(normalPath + '.status')).rejects.toThrow();
     expect((await stagePrimaryWake(record, {state, stateDir})).status).toBe('delivered')
+});
+
+test('drainFleetPrimaryWakeRecord drains ordinary wakes past archived urgent pointers and fails closed on missing unarchived urgent keys (#2117)', async () => {
+    const seat     = '@fixture', family = 'codex-desktop', sub = 'WAKE_SUB:drain-archived-urgent';
+    const home     = path.join(tempDir, 'home'), workspace = tempDir, appBundle = path.join(tempDir, 'gen', 'Codex.app');
+    const threadId = randomUUID(), generation = '801:birth';
+    const config   = {agentId: 'fixture', family, instanceHome: home, appBundle, projectRoot: workspace};
+    const route    = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
+
+    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
+    await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}), {mode: 0o600});
+
+    const sent           = [];
+    const codexTransport = {
+        listCodexWakeTargets    : async () => [{threadId, root: true, startedAt: 1000, workspaceRoot: workspace, receiptOffset: 0}],
+        readCodexWakeActivity   : async () => ({state: 'idle'}),
+        verifyCodexWakeAdmission: async () => ({verified: true}),
+        sendCodexSessionWake    : async req => { sent.push(req); return {state: 'enqueued'} },
+        readCodexWakeReceipt    : async () => ({state: 'unknown'})
+    };
+
+    const now     = Date.now(),
+          day     = 24 * 60 * 60 * 1000,
+          expired = new Date(now - RECORD_RETENTION_MS - day).toISOString(),
+          recent  = new Date(now - day).toISOString();
+
+    const accept = (eventId, urgent, acceptedAt) => state.accept({
+        subscriptionId: sub,
+        eventId,
+        sourceEventIds: [`MESSAGE:${eventId}`],
+        acceptedAt,
+        route,
+        metadata: {urgent},
+        envelope: {
+            eventType     : 'wake/digest',
+            agentIdentity : seat,
+            subscriptionId: sub,
+            payload       : {
+                totalEvents   : 1,
+                urgent,
+                sourceEventIds: [`MESSAGE:${eventId}`],
+                breakdown     : {sent_to_me: {count: 1, highestPriority: urgent ? 'high' : 'normal', latest: {priority: urgent ? 'high' : 'normal', sentAt: acceptedAt, subject: eventId}}}
+            }
+        }
+    }).then(result => result.record);
+
+    const normalPath  = primaryWakeSpoolPath(stateDir, seat);
+    const urgentPath  = urgentPrimaryWakeSpoolPath(stateDir, seat);
+    const sessionPath = path.join(stateDir, 'primary-sessions', 'fixture.json');
+    const runDrain    = () => drainFleetPrimaryWakeRecord({
+        state, stateDir, manifestPath, subscriptionId: sub, route,
+        dispatch: (rec, opts) => dispatchFleetPrimarySessionWake(rec, {
+            ...opts,
+            codexTransport,
+            inspectResident: async () => ({generation, pid: 801, startedAt: 'birth', workspaceRoot: workspace})
+        })
+    });
+
+    // 1. Archived delivered urgent pointer + archived delivered urgentInflight slot allows pending ordinary wake to drain cleanly.
+    const deliveredUrgent = await accept('arch-urgent-delivered', true, expired);
+    const ordinaryOne     = await accept('ord-after-delivered', false, recent);
+    await fs.mkdir(path.dirname(urgentPath), {recursive: true, mode: 0o700});
+    await fs.writeFile(urgentPath, JSON.stringify({recordKey: deliveredUrgent.recordKey, urgent: true}), {mode: 0o600});
+    await fs.writeFile(urgentPath + '.fairness', JSON.stringify({
+        anchorRecordKey        : deliveredUrgent.recordKey,
+        preferFreshTail        : false,
+        fallbackPreferFreshTail: false
+    }), {mode: 0o600});
+    await fs.writeFile(normalPath, JSON.stringify({recordKey: ordinaryOne.recordKey}), {mode: 0o600});
+    await fs.writeFile(sessionPath, JSON.stringify({
+        version       : 1,
+        binding       : {seat, family, generation, threadId},
+        inflight      : null,
+        urgentInflight: {status: 'delivered', recordKey: deliveredUrgent.recordKey, nonce: randomUUID()}
+    }), {mode: 0o600});
+    await state.transition(deliveredUrgent.recordKey, 'pending', 'delivered');
+    expect(await state.pruneRecords({now})).toBe(1);
+
+    await runDrain();
+    expect(sent).toHaveLength(1);
+    await state.transition(ordinaryOne.recordKey, 'pending', 'delivered');
+
+    // 2. Archived skipped urgent pointer (no urgentInflight) also allows pending ordinary wake to drain cleanly.
+    const skippedUrgent = await accept('arch-urgent-skipped', true, expired);
+    const ordinaryTwo   = await accept('ord-after-skipped', false, recent);
+    await fs.writeFile(urgentPath, JSON.stringify({recordKey: skippedUrgent.recordKey, urgent: true}), {mode: 0o600});
+    await fs.writeFile(normalPath, JSON.stringify({recordKey: ordinaryTwo.recordKey}), {mode: 0o600});
+    await fs.writeFile(sessionPath, JSON.stringify({
+        version       : 1,
+        binding       : {seat, family, generation, threadId},
+        inflight      : null,
+        urgentInflight: null
+    }), {mode: 0o600});
+    await state.transition(skippedUrgent.recordKey, 'pending', 'skipped');
+    expect(await state.pruneRecords({now})).toBe(1);
+
+    await runDrain();
+    expect(sent).toHaveLength(2);
+    await state.transition(ordinaryTwo.recordKey, 'pending', 'delivered');
+
+    // 3. Unarchived missing .urgent.request.json key fails closed and does NOT drain the pending ordinary wake.
+    const ordinaryThree = await accept('ord-blocked-missing', false, recent);
+    await fs.writeFile(urgentPath, JSON.stringify({recordKey: 'e'.repeat(64), urgent: true}), {mode: 0o600});
+    await fs.writeFile(normalPath, JSON.stringify({recordKey: ordinaryThree.recordKey}), {mode: 0o600});
+    await fs.writeFile(sessionPath, JSON.stringify({
+        version       : 1,
+        binding       : {seat, family, generation, threadId},
+        inflight      : null,
+        urgentInflight: null
+    }), {mode: 0o600});
+
+    await expect(runDrain()).rejects.toMatchObject({code: 'ENOENT'});
+    expect(sent).toHaveLength(2);
 });
