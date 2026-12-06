@@ -33,8 +33,8 @@ export const
 const
     // The installation this launcher belongs to: an admitted target must be one of its files.
     INSTALL_ROOT      = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
-    // Longer than the issuer's own bounds together: a Start still in progress, then a credential proof.
-    REQUEST_TIMEOUT_MS = 45000,
+    // Allows time for a pending Start, the credential proofs and the last admitted-binding read.
+    REQUEST_TIMEOUT_MS = 50000,
     STARTUP_BUDGET_MS  = 60000,
     PARENT_IPC_ENV_VAR = 'NEO_FLEET_MCP_PARENT_IPC',
     TRANSIENT_CODES    = new Set([REFUSALS.PROOF_UNAVAILABLE, REFUSALS.ISSUER_UNAVAILABLE, REFUSALS.PENDING_TIMEOUT]),
@@ -53,10 +53,12 @@ export class LaunchRefusal extends Error {
      *     `LAUNCH_ADMISSION_CREDENTIALS` value for a credential refusal.
      */
     constructor(code, reason = null) {
-        // a restart does not mend a credential: its owner does, and the next child redeems it again
-        const restart = code !== REFUSALS.CREDENTIAL_MISSING && code !== REFUSALS.CREDENTIAL_UNPROVEN && code !== REFUSALS.PROOF_UNAVAILABLE;
+        const nextStep = code === REFUSALS.BINDING_UNPROVEN || reason === 'admitted-binding-pending' || reason === 'admitted-binding-unavailable'
+            ? '; check the seat identity publication' : code === REFUSALS.PROOF_UNAVAILABLE
+                ? '; retry when the credential service is available' : [REFUSALS.CREDENTIAL_MISSING, REFUSALS.CREDENTIAL_UNPROVEN].includes(code)
+                    ? '' : '; restart the seat there';
 
-        super(`Neo MCP launch refused (${code}${reason ? `, ${reason}` : ''}). Fleet Manager shows this seat's admission${restart ? '; restart the seat there' : code === REFUSALS.PROOF_UNAVAILABLE ? '; retry when the credential service is available' : ''}.`);
+        super(`Neo MCP launch refused (${code}${reason ? `, ${reason}` : ''}). Fleet Manager shows this seat's admission${nextStep}.`);
 
         this.name   = 'LaunchRefusal';
         this.code   = code;

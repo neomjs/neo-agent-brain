@@ -14,11 +14,11 @@ export const SEAT_CREATING_METHODS = Object.freeze(['defineAgent']);
 
 /**
  * The verbs that receive the server-stamped admission (`{ownerPrincipal}`) as their second argument:
- * seat creation plus narrow manual family confirmation and correction, so caller params never supply
+ * seat creation, manual family acts, and completed managed removal, so caller params never supply
  * provenance or operator authority.
  * @type {String[]}
  */
-export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily']);
+export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetManagedRemoval']);
 
 /**
  * @summary Negotiate one transport-delivered Fleet request, then route it through the
@@ -37,8 +37,8 @@ export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmS
  *                                   omitted for `listAgents` / `fleetStatus`.
  * @param {Object} [bridge=FleetControlBridge] The control surface; inject a stub in tests.
  * @param {Object|null} [admission=null] `{ownerPrincipal}` from the admitted request context. Only a
- *     {@link SEAT_CREATING_METHODS} verb receives it, as its second argument, so a new seat records its
- *     operator from admission, never from `params`.
+ *     {@link ADMISSION_BEARING_METHODS} verb receives it, as its second argument, so operator
+ *     authority comes from admission.
  * @returns {Promise<Object>} Versioned finite-state response envelope.
  */
 export async function dispatchFleetRequest(request = {}, bridge = FleetControlBridge, admission = null) {

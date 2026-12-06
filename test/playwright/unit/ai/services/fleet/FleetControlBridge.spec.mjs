@@ -1611,7 +1611,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — in plane mode a seat
     const DEFINITION = Object.freeze({githubUsername: 'seat-one', harnessType: 'codex', credential: `ghp_${'x'.repeat(36)}`});
 
     // the plane's canonical answer, with a default this host would not pick and metadata it never submitted
-    const ACCEPTED = Object.freeze({id: 'seat-one', githubUsername: 'seat-one', harnessType: 'codex', modelProvider: 'plane-default', metadata: {canonical: true}});
+    const ACCEPTED = Object.freeze({id: 'seat-one', bindingIncarnation: 'plane-birth', githubUsername: 'seat-one',
+        harnessType: 'codex', modelProvider: 'plane-default', metadata: {canonical: true}});
 
     let calls, tmpDir;
 
@@ -1641,9 +1642,23 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — in plane mode a seat
         expect(calls).toEqual([DEFINITION]);
         expect(result).toMatchObject({id: 'seat-one', harnessType: 'codex', modelProvider: 'plane-default', metadata: {canonical: true}});
         expect(FleetRegistryService.getAgent('seat-one'), 'the local copy holds the plane\'s answer, not this host\'s default').toMatchObject({modelProvider: 'plane-default', metadata: {canonical: true}});
+        const mirror = FleetRegistryService.getDefinition('seat-one');
+        expect(mirror.planeBindingIncarnation).toBe('plane-birth');
+        expect(mirror.bindingIncarnation).not.toBe(mirror.planeBindingIncarnation);
+        expect(result).not.toHaveProperty('planeBindingIncarnation');
         expect(JSON.stringify(result)).not.toContain(DEFINITION.credential);
         expect(FleetRegistryService.resolveCredential('seat-one'), 'this host keeps the PAT it starts the seat with').toBe(DEFINITION.credential);
         expect(SeatOperatorRegistryService.operatorOf('seat-one'), 'the operator relation is the plane\'s').toEqual({principal: null, state: 'ok'})
+    });
+
+    test('a declared incarnation cannot supply a missing plane incarnation', async () => {
+        const {bindingIncarnation, ...legacyAnswer} = ACCEPTED;
+        FleetControlBridge.planeFleet = planeAnswering({status: 'defined', definition: legacyAnswer});
+
+        const result = await FleetControlBridge.defineAgent({...DEFINITION, planeBindingIncarnation: 'declared'});
+
+        expect(result.id).toBe('seat-one');
+        expect(FleetRegistryService.getDefinition('seat-one')).not.toHaveProperty('planeBindingIncarnation');
     });
 
     test('a refusal or an unreachable plane answers as itself and writes nothing here', async () => {

@@ -1,4 +1,5 @@
 import {execFile, execFileSync, spawn}                                                    from 'child_process';
+import {createHash}                                                                        from 'node:crypto';
 import fs                                                                                 from 'fs';
 import os                                                                                 from 'os';
 import path                                                                               from 'path';
@@ -9,6 +10,8 @@ import Base                                                                     
 import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                     from '../../../src/fleet/contract/mcpServers.mjs';
 import {listHarnessTypes, resolveHarnessSeatSettings}                                     from '../../../src/fleet/contract/harnessTypes.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                           from './mcpServers.mjs';
+import {admittedBindingError, admittedBindingStatus, normalizeAdmittedBindingReference}                         from './familyAdmittedBindingContract.mjs';
+import {isIdentityPublicationIdentifier}                                                 from '../shared/identityPublicationOperation.mjs';
 import {normalizeExpectedPlaneTarget}                                                     from './mcpWireParsing.mjs';
 import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}                       from './operatorPresenceRecord.mjs';
 import {deriveAgentInstanceHome}                                                          from './deriveAgentInstanceHome.mjs';
@@ -365,6 +368,15 @@ function readShebangLine(file) {
     }
 }
 
+/** @summary Matches an exact Electron profile argument in a process command line. */
+function hasSeatProfile(command, profileArg) {
+    for (let at = command.indexOf(profileArg); at !== -1; at = command.indexOf(profileArg, at + 1)) {
+        const end = at + profileArg.length;
+        if (command[at - 1] === ' ' && (end === command.length || command[end] === ' ')) return true;
+    }
+    return false;
+}
+
 /**
  * @summary Whether a live command line is this seat's own main process: the launch binary as `argv[0]`,
  * or a launched script behind exactly the interpreter line its shebang names, and the profile argument
@@ -381,18 +393,9 @@ function readShebangLine(file) {
 function runsSeatLaunch(command, {launchCommand, launchInterpreter, profileArg}) {
     const
         isProgram = line => line === launchCommand || line.startsWith(`${launchCommand} `),
-        hasWord   = line => {
-            for (let at = line.indexOf(profileArg); at !== -1; at = line.indexOf(profileArg, at + 1)) {
-                const end = at + profileArg.length;
-
-                if (line[at - 1] === ' ' && (end === line.length || line[end] === ' ')) return true
-            }
-
-            return false
-        },
         isScript  = Boolean(launchInterpreter) && command.startsWith(`${launchInterpreter} `) && isProgram(command.slice(launchInterpreter.length + 1));
 
-    return Boolean(launchCommand && profileArg) && (isProgram(command) || isScript) && hasWord(command)
+    return Boolean(launchCommand && profileArg) && (isProgram(command) || isScript) && hasSeatProfile(command, profileArg)
 }
 
 /**
@@ -667,6 +670,9 @@ class FleetLifecycleService extends Base {
      */
     launchAdmission = null
 
+    /** @member {Function|null} readStartBindingTarget Reads the seat's independently stored registration plane. @private */
+    readStartBindingTarget = null
+
     /**
      * Override path to Claude Desktop's `main.log` for unplanned-exit classification ({@link exitReasonFor}).
      * @member {String|null} claudeMainLogPath=null
@@ -760,7 +766,7 @@ class FleetLifecycleService extends Base {
      * Starts still preparing or arming, including those queued for a seat's home, keyed by each attempt's Stop signal.
      * Every attempt owns two fences: Stop aborts its `stop` controller synchronously, and the operator's Skip its `skip`
      * controller ({@link skipDependencies}). Finishing one attempt cannot remove another attempt's cancellation.
-     * @member {Map<String, Map<AbortSignal, {stop: AbortController, skip: AbortController}>>} pendingStarts
+     * @member {Map<String, Map<AbortSignal, Object>>} pendingStarts
      * @private
      */
     pendingStarts = new Map()
@@ -810,6 +816,88 @@ class FleetLifecycleService extends Base {
         if (!pending) this.pendingStarts.set(id, pending = new Map());
         pending.set(attempt.stop.signal, attempt);
         return attempt.stop.signal
+    }
+
+    /**
+     * @summary Proves the exact admitted binding of the registry seat being started. The registered
+     * attempt keeps its original local definition and reference through preparation and the final check.
+     * @param {String} id Registry seat id.
+     * @param {Object} [options]
+     * @param {AbortSignal|null} [options.startSignal] Existing lifecycle attempt, required for Start.
+     * @param {Object|null} [options.agent] The registry snapshot the provisioner started preparing.
+     * @param {Boolean} [options.allowFirstPlaneBind] Let provisioning establish the ordinary seat credential binding before verification.
+     * @param {Object|null} [options.expected] Exact binding and local identity held by a managed Restart before Stop.
+     * @returns {Promise<Object|null>} Frozen reference and local identity, or null until the supported first plane bind.
+     */
+    async verifyStartBinding(id, {startSignal = null, agent = null, allowFirstPlaneBind = false, expected = null} = {}) {
+        const issuer = this.getLaunchAdmission();
+        if (!issuer.requireAdmittedBinding) return null;
+
+        startSignal?.throwIfAborted();
+        const registry = this.getRegistry(),
+              attempt  = startSignal ? this.pendingStarts.get(id)?.get(startSignal) : null,
+              local    = this.readStartBindingIdentity(id);
+        if ((startSignal && !attempt) || (agent && !isDeepStrictEqual(local, startBindingIdentity(agent))) ||
+            attempt?.bindingIdentity && !isDeepStrictEqual(local, attempt.bindingIdentity) ||
+            expected && !isDeepStrictEqual(local, expected.local)) throw admittedBindingError('changed');
+        if (attempt) attempt.bindingIdentity = local;
+
+        const target = normalizeExpectedPlaneTarget(this.readStartBindingTarget?.(id));
+        if (!target) {
+            if (allowFirstPlaneBind && attempt && !attempt.verifiedBinding && !expected) return null;
+            throw admittedBindingError('missing');
+        }
+
+        const prior = attempt?.verifiedBinding ?? expected;
+        if (prior && !isDeepStrictEqual(target, prior.reference.target)) throw admittedBindingError('changed');
+
+        let reference = prior?.reference;
+        if (!reference) {
+            const captured = await registry.captureSeatPublicationSubject(id);
+            startSignal?.throwIfAborted();
+            if (captured?.state !== 'available' || !captured.subject) throw admittedBindingError('unavailable');
+            const {authProvider, providerBaseUrl, providerUserId} = captured.subject;
+            reference = normalizeAdmittedBindingReference({
+                seatId: id, target, incarnation: local.planeIncarnation,
+                providerSubject: {authProvider, providerBaseUrl, providerUserId}
+            });
+            if (!reference) throw admittedBindingError('missing');
+        }
+
+        const proof = Object.freeze({local, reference});
+        this.assertStartBindingCurrent(id, proof);
+        const observation = await issuer.observeAdmittedBinding(reference);
+        startSignal?.throwIfAborted();
+        this.assertStartBindingCurrent(id, proof);
+        const status = admittedBindingStatus(observation, attempt?.verifiedBinding?.floor ?? prior?.floor);
+        if (status !== 'admitted') throw admittedBindingError(status);
+        const verified = Object.freeze({...proof, floor: observation.floor});
+        if (attempt) attempt.verifiedBinding = verified;
+        return verified;
+    }
+
+    /** @summary Reads the underlying registry identity, excluding a seat with pending local removal. @protected */
+    readStartBindingIdentity(id) {
+        const registry = this.getRegistry(),
+              local    = startBindingIdentity(registry.getDefinition(id));
+        if (!isIdentityPublicationIdentifier(local?.incarnation) ||
+            !isIdentityPublicationIdentifier(local?.planeIncarnation)) throw admittedBindingError('missing');
+        if (registry.getPendingRemovals().some(removal => removal.seatId === id && removal.incarnation === local.incarnation)) {
+            throw admittedBindingError('pending');
+        }
+        return local;
+    }
+
+    /** @summary Synchronously fences an observation against the current local birth, subject and target. @protected */
+    assertStartBindingCurrent(id, {local, reference}) {
+        if (!isDeepStrictEqual(local, this.readStartBindingIdentity(id)) ||
+            !isDeepStrictEqual(reference.target, normalizeExpectedPlaneTarget(this.readStartBindingTarget?.(id)))) {
+            throw admittedBindingError('changed');
+        }
+        const subject = this.getRegistry().getDefinition(id)?.publicationSubject;
+        if (subject?.authProvider !== reference.providerSubject.authProvider ||
+            subject.providerBaseUrl !== reference.providerSubject.providerBaseUrl ||
+            subject.providerUserId !== reference.providerSubject.providerUserId) throw admittedBindingError('changed');
     }
 
     /**
@@ -928,6 +1016,23 @@ class FleetLifecycleService extends Base {
      * @returns {Object|Promise<Object>} status (see {@link status}); the trusted Antigravity binding path and Codex Desktop helper re-proof are async.
      */
     start(id, opts = {}) {
+        return this.getLaunchAdmission().requireAdmittedBinding && !opts.startSignal
+            ? this.startRegistered(id, opts) : this.startSeat(id, opts);
+    }
+
+    /** @summary Registers a direct checkout Start so Stop also cancels it while waiting or retrying cleanup. @protected */
+    async startRegistered(id, opts, expected = null) {
+        const startSignal = this.beginStart(id);
+        try {
+            if (expected) await this.verifyStartBinding(id, {startSignal, expected});
+            return await this.startSeat(id, {...opts, startSignal});
+        } finally {
+            this.finishStart(id, startSignal);
+        }
+    }
+
+    /** @summary Resolves and spawns one Start after matching its proof to the lifecycle-owned attempt. @protected */
+    startSeat(id, opts, bindingProof = null) {
         const bindAntigravityProject = opts.bindAntigravityProject ?? null;
         if (bindAntigravityProject !== null && typeof bindAntigravityProject !== 'function') {
             throw new Error('FleetLifecycleService.start: Antigravity project binding callback is invalid.')
@@ -944,6 +1049,7 @@ class FleetLifecycleService extends Base {
             return this.status(id)
         }
         if (this.getLaunchAdmission().journalFailed) throw new Error('Fleet Start refused: runtime custody is frozen.');
+        this.assertNoPendingRemoval(id);
 
         if (this.installedRuntime && !opts.runtimeGeneration) {
             throw new Error('Fleet Start refused: a packaged Start requires its prepared runtime.');
@@ -961,6 +1067,9 @@ class FleetLifecycleService extends Base {
 
         const priorRecord = this.processes.get(id);
 
+        if (priorRecord?.cleanupObservationUnknown) {
+            throw new Error(`FleetLifecycleService.start: cleanup is unverified for agent '${id}'. After confirming the harness and its helpers are stopped, move the invalid lease aside and restart Fleet.`);
+        }
         if (priorRecord?.ownershipUnresolved) {
             throw new Error(`FleetLifecycleService.start: refusing to spawn agent '${id}' while its leased seat process is alive but cannot be identified.`);
         }
@@ -996,6 +1105,13 @@ class FleetLifecycleService extends Base {
         // override — reads through the registry's definition surface instead.
         const agent = this.getRegistry().getDefinition(id);
         if (!agent) throw new Error(`FleetLifecycleService.start: unknown agent '${id}'.`);
+
+        if (this.getLaunchAdmission().requireAdmittedBinding && !bindingProof) {
+            return this.verifyStartBinding(id, {agent, startSignal: opts.startSignal}).then(proof => this.startSeat(id, opts, proof), error => {
+                if (opts.startSignal?.aborted) return this.canceledStart(id);
+                throw error;
+            });
+        }
 
         const resolvedMcpTarget = Object.hasOwn(opts, 'resolvedMcpTarget')
             ? normalizeExpectedPlaneTarget(opts.resolvedMcpTarget) : null;
@@ -1301,6 +1417,11 @@ class FleetLifecycleService extends Base {
             }
         }
 
+        if (bindingProof) {
+            if (this.pendingStarts.get(id)?.get(opts.startSignal)?.verifiedBinding !== bindingProof) throw admittedBindingError('changed');
+            this.assertStartBindingCurrent(id, bindingProof);
+        }
+
         let child;
         try {
             const spawn = this.getSpawnFn();
@@ -1318,6 +1439,7 @@ class FleetLifecycleService extends Base {
 
         const record = {
             id, child,
+            bindingIncarnation: agent.bindingIncarnation ?? null,
             bridgeAuthority: opts.runtimeGeneration ? structuredClone(bridgeToken.authority) : null,
             cwd            : cwd ?? null,
             pid            : child.pid ?? null,
@@ -1462,15 +1584,28 @@ class FleetLifecycleService extends Base {
                 if (bindAntigravityProject) {
                     return this.finishAntigravityStart({id, agent, record, env, opts, callback: bindAntigravityProject});
                 }
-                this.activateLaunchAdmission({id, agent, record, env, launchAdmission: opts.launchAdmission});
+                const activation = this.activateLaunchAdmission({id, agent, record, env, launchAdmission: opts.launchAdmission});
+                if (activation instanceof Promise) {
+                    return activation.then(
+                        () => opts.startSignal?.aborted ? this.canceledStart(id) : this.status(id),
+                        error => this.failLaunchCommit(record, error)
+                    );
+                }
             }
         } catch (error) {
-            record.failureReason = 'the original Start could not be committed; the new seat is being stopped';
-            void this.stop(id, {cancelPending: false});
-            throw error
+            this.failLaunchCommit(record, error);
         }
 
         return this.status(id);
+    }
+
+    /** @summary Stops only the process tracked by the failed Start, even after an asynchronous activation. @private */
+    failLaunchCommit(record, error) {
+        if (this.processes.get(record.id) === record && !record.stopRequested) {
+            record.failureReason = 'the original Start could not be committed; the new seat is being stopped';
+            void this.stop(record.id, {cancelPending: false});
+        }
+        throw error;
     }
 
     /** @summary Binds the same original credential owners for durable Start capture and later activation. */
@@ -1492,7 +1627,7 @@ class FleetLifecycleService extends Base {
         if (!launchAdmission) return;
         const slots = this.launchAdmissionOwners({agent, record, launchAdmission});
         record.admissionGeneration = launchAdmission.generation;
-        this.getLaunchAdmission().activate({
+        return this.getLaunchAdmission().activate({
             generation    : launchAdmission.generation,
             agentId       : id,
             plan          : launchAdmission.plan,
@@ -1558,7 +1693,7 @@ class FleetLifecycleService extends Base {
                         if (reservation?.state !== 'reserved' || reservation.generation !== generation) {
                             failureReason = LAUNCH_ADMISSION_REASONS.PLAN_CHANGED
                         } else {
-                            this.activateLaunchAdmission({id, agent, record, env, launchAdmission});
+                            await this.activateLaunchAdmission({id, agent, record, env, launchAdmission});
                             await this.markHarnessGenerationProven(opts.remoteMcpCapability?.harnessGeneration);
                             return this.status(id)
                         }
@@ -1662,6 +1797,54 @@ class FleetLifecycleService extends Base {
         throw error
     }
 
+    /** @summary A pending removal fences every new Start, including service paths without a plane relay. */
+    assertNoPendingRemoval(id) {
+        if (this.getRegistry().getPendingRemovals?.().some(removal => removal.seatId === id)) {
+            throw admittedBindingError('pending');
+        }
+    }
+
+    /**
+     * @summary Stop the exact registered incarnation for one pending removal. Keep the original process
+     * observation bound to the completion while the caller proves and retains its publication subject.
+     * @param {Object} removal Registry-owned pending removal.
+     * @returns {Promise<{result: Readonly<Object>, assertCurrent: Function}>} A completed, locally verified Stop.
+     */
+    async stopForRemoval(removal) {
+        const {seatId, incarnation, removalId} = removal,
+              registry = this.getRegistry(),
+              refusal = () => new Error(`FleetManager.removeAgent: cleanup failed for agent '${seatId}'; refusing to deregister without the exact completed Stop.`),
+              assertPending = () => {
+                  const current = registry.getDefinition(seatId);
+                  if (current?.bindingIncarnation !== incarnation || !registry.getPendingRemovals().some(row =>
+                      row.seatId === seatId && row.incarnation === incarnation && row.removalId === removalId)) throw refusal();
+              };
+
+        assertPending();
+        this.adoptLeasedSeats();
+        const record = this.processes.get(seatId);
+        this.refreshInvalidSeatLease(record);
+        if (record?.cleanupObservationUnknown ||
+            (record?.bindingIncarnation && record.bindingIncarnation !== incarnation) ||
+            (record?.state === 'running' && record.bindingIncarnation !== incarnation)) throw refusal();
+
+        const stopped = await this.stop(seatId);
+        if (stopped.id !== seatId || stopped.state !== 'stopped' || stopped.cleanupUnresolved) throw refusal();
+
+        const assertCurrent = () => {
+            assertPending();
+            const current = this.processes.get(seatId);
+            if (current !== record || current && (current.state !== 'stopped' || current.child ||
+                current.ownershipUnresolved || current.cleanupUnresolved || current.cleanupObservationUnknown)) throw refusal();
+        };
+        assertCurrent();
+
+        return {
+            assertCurrent,
+            result: Object.freeze({seatId, incarnation, removalId, outcome: 'removed', completedAt: Date.now(), cleanupUnresolved: false})
+        };
+    }
+
     /**
      * @summary Cancel pending Starts immediately, then gracefully stop an existing process:
      * `SIGTERM`, then `SIGKILL` after `sigkillTimeoutMs`.
@@ -1731,7 +1914,7 @@ class FleetLifecycleService extends Base {
         }
 
         if (!record || !record.child || (record.state !== 'running' && !record.cleanupUnresolved)) {
-            return Promise.resolve({success: canceledStarts > 0, id, state: record?.state ?? 'stopped', cleanupUnresolved: Boolean(record?.cleanupUnresolved), ...(canceledStarts ? {canceledStarts} : {})});
+            return Promise.resolve({success: canceledStarts > 0, id, state: record?.state ?? 'stopped', cleanupUnresolved: Boolean(record?.cleanupUnresolved || record?.cleanupObservationUnknown || record?.ownershipUnresolved), ...(canceledStarts ? {canceledStarts} : {})});
         }
 
         const child = record.child;
@@ -1785,14 +1968,17 @@ class FleetLifecycleService extends Base {
      */
     async restart(id) {
         if (this.installedRuntime) throw new Error('Fleet restart refused: a packaged seat requires a prepared managed restart.');
+        const guarded  = this.getLaunchAdmission().requireAdmittedBinding;
+        const binding  = guarded ? await this.verifyStartBinding(id) : null;
         const priorCwd = this.processes.get(id)?.cwd ?? null;
         const stopped  = await this.stop(id);
 
-        if (stopped.cleanupUnresolved) {
+        if (stopped.cleanupUnresolved || (guarded && stopped.state !== 'stopped')) {
             throw new Error(`FleetLifecycleService.restart: cleanup failed for agent '${id}'; refusing to spawn a replacement over ambiguous residual processes.`);
         }
 
-        return this.start(id, priorCwd != null ? {cwd: priorCwd} : {});
+        const opts = priorCwd != null ? {cwd: priorCwd} : {};
+        return binding ? this.startRegistered(id, opts, binding) : this.start(id, opts);
     }
 
     /**
@@ -1864,7 +2050,7 @@ class FleetLifecycleService extends Base {
             authCommand      : record.authCommand ?? null,
             binaryVersion    : record.binaryVersion ?? null,
             failureReason    : record.failureReason ?? null,
-            cleanupUnresolved: Boolean(record.cleanupUnresolved),
+            cleanupUnresolved: Boolean(record.cleanupUnresolved || record.cleanupObservationUnknown || record.ownershipUnresolved),
             wakeRoute        : record.wakeRoute ? {
                 state          : record.wakeRoute.state,
                 reason         : record.wakeRoute.reason,
@@ -2274,7 +2460,7 @@ class FleetLifecycleService extends Base {
      * app-bundle agent's lease is checked against the live process: the pid answers, its start time
      * is the leased one, and its command line carries the profile this agent's home derives — never a
      * profile the lease names. A verified seat becomes a `running` record marked `adopted`, with no
-     * child handle; a lease failing any check is removed and the agent reads `stopped` with why.
+     * child handle. Unreadable or invalid leases retain evidence and block a new launch or completed removal.
      * Runs once per process, before its first lifecycle read or write.
      */
     adoptLeasedSeats() {
@@ -2299,7 +2485,7 @@ class FleetLifecycleService extends Base {
                     // One unreadable seat home must not take every agent's lifecycle reads down with it.
                     const words = failureWords(error, `the seat lease of agent '${id}' could not be read`);
 
-                    this.processes.set(id, {id, child: null, adopted: false, state: 'failed', pid: null, startedAt: null, exitCode: null, exitedAt: null, stderrBytes: 0, failureReason: words ? `the seat lease could not be read: ${words}` : 'the seat lease could not be read; the Fleet log names the cause'})
+                    this.processes.set(id, {id, child: null, adopted: false, state: 'failed', cleanupObservationUnknown: true, pid: null, startedAt: null, exitCode: null, exitedAt: null, stderrBytes: 0, failureReason: words ? `the seat lease could not be read: ${words}` : 'the seat lease could not be read; the Fleet log names the cause'})
                 }
             }
         }
@@ -2318,10 +2504,11 @@ class FleetLifecycleService extends Base {
             instanceHome  = deriveAgentInstanceHome({instanceRoot: this.getInstanceRoot(), agentId: agent.id, harnessType}),
             leasePath     = path.join(instanceHome, SEAT_LEASE_FILE),
             record        = {id: agent.id, child: null, adopted: false, pid: null, startedAt: null, exitCode: null, signal: null, exitedAt: null, stderrBytes: 0, harnessType, instanceHome, stopRequested: false, exitReason: null};
-        let launch = null, lease;
+        let launch = null, lease, leaseSource;
 
         try {
-            lease = JSON.parse(fs.readFileSync(leasePath, 'utf8'))
+            leaseSource = fs.readFileSync(leasePath, 'utf8');
+            lease = JSON.parse(leaseSource)
         } catch (error) {
             if (error?.code === 'ENOENT') return;   // no lease: the seat never outlived a server
         }
@@ -2342,11 +2529,17 @@ class FleetLifecycleService extends Base {
             launch = deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath: pinned ? pinned.launchBinaryPath : this.getHarnessBinaryPath(harnessType), cwd: record.cwd})
         } catch {}
 
-        if (!launch || (generationId !== null && !pinned) || lease?.agentId !== agent.id || !Number.isInteger(lease.pid) || typeof lease.pidStartedAt !== 'string') {
-            this.removeSeatLease(record);
-            this.processes.set(agent.id, {...record, state: 'stopped', failureReason: 'the seat lease is invalid'});
+        if (!launch || (generationId !== null && !pinned) || lease?.agentId !== agent.id || !Number.isInteger(lease.pid) ||
+            typeof lease.pidStartedAt !== 'string' || (lease.bindingIncarnation != null && lease.bindingIncarnation !== agent.bindingIncarnation)) {
+            Object.assign(record, {state: 'stopped', cleanupObservationUnknown: true, failureReason: 'the seat lease is invalid'});
+            if (Number.isSafeInteger(lease?.pid) && lease.pid > 0) {
+                record.invalidLease = {pid: lease.pid, pidStartedAt: lease.pidStartedAt, digest: createHash('sha256').update(leaseSource).digest('hex')};
+                this.refreshInvalidSeatLease(record);
+            }
+            this.processes.set(agent.id, record);
             return
         }
+        record.bindingIncarnation = lease.bindingIncarnation ?? null;
 
         record.launchCommand = this.resolveExecutable(launch.command, process.env.PATH, record.cwd);
 
@@ -2427,6 +2620,7 @@ class FleetLifecycleService extends Base {
                 pidStartedAt,
                 startedAt  : record.startedAt,
                 cwd        : record.cwd,
+                ...(record.bindingIncarnation ? {bindingIncarnation: record.bindingIncarnation} : {}),
                 ...(record.harnessGeneration && {harnessGenerationId: record.harnessGeneration.generationId})
             }, null, 4), {mode: 0o600, fsync: true});
             record.pidStartedAt = pidStartedAt;
@@ -2452,6 +2646,46 @@ class FleetLifecycleService extends Base {
     }
 
     /**
+     * @summary Clears an invalid lease only after proving its original process is gone and the file is unchanged.
+     * An unreadable lease has no process identity. It remains held for explicit operator reconciliation.
+     * @param {Object|undefined} record Held seat record.
+     * @protected
+     */
+    refreshInvalidSeatLease(record) {
+        const lease = record?.invalidLease;
+        if (!lease) return;
+        try {
+            let gone = false;
+            try {
+                this.getProcessSignalFn()(lease.pid, 0);
+            } catch (error) {
+                if (error?.code === 'ESRCH') gone = true;
+                else if (error?.code !== 'EPERM') return;
+            }
+
+            if (!gone) {
+                const observed = this.getProcessInspectFn()(lease.pid);
+                const originalBirth = typeof lease.pidStartedAt === 'string' ? Date.parse(lease.pidStartedAt) : NaN,
+                      currentBirth = typeof observed?.startedAt === 'string' ? Date.parse(observed.startedAt) : NaN;
+                gone = observed?.exited === true ||
+                    (Number.isFinite(originalBirth) && Number.isFinite(currentBirth) && originalBirth !== currentBirth);
+            }
+            if (!gone) return;
+
+            const profileArg = `--user-data-dir=${guiProfileDir(record.harnessType, record.instanceHome)}`;
+            const commands = (this.processListFn || listProcessCommands)();
+            if (!Array.isArray(commands) || commands.some(command => hasSeatProfile(command, profileArg))) return;
+
+            const leasePath = path.join(record.instanceHome, SEAT_LEASE_FILE);
+            if (createHash('sha256').update(fs.readFileSync(leasePath)).digest('hex') !== lease.digest) return;
+            fs.rmSync(leasePath);
+            Object.assign(record, {invalidLease: null, cleanupObservationUnknown: false, failureReason: UNSUPERVISED_EXIT});
+        } catch {
+            // Keep the hold when process inspection or lease custody cannot be verified.
+        }
+    }
+
+    /**
      * @summary Re-prove an adopted seat on each read: there is no child `exit` event to announce it. A
      * seat proven gone is finalized; one that answers but cannot be identified is held (see
      * {@link holdUnidentifiedSeat}); a held seat identified again runs as before. This also rechecks
@@ -2460,6 +2694,7 @@ class FleetLifecycleService extends Base {
      * @private
      */
     refreshAdoptedSeat(record) {
+        this.refreshInvalidSeatLease(record);
         if (!record || (!record.adopted && !record.ownershipUnresolved) || record.adoptedStop ||
             (record.state !== 'running' && !record.ownershipUnresolved)) return;
 
@@ -2504,7 +2739,8 @@ class FleetLifecycleService extends Base {
 
         const
             signal = this.getProcessSignalFn(),
-            result = () => ({success: record.state === 'stopped', id: record.id, state: record.state, cleanupUnresolved: Boolean(record.cleanupUnresolved)});
+            result = () => ({success: record.state === 'stopped', id: record.id, state: record.state,
+                cleanupUnresolved: Boolean(record.cleanupUnresolved || record.ownershipUnresolved)});
         let exitSignal = null,
             seat       = this.probeSeat(record);
 
@@ -4462,6 +4698,17 @@ class FleetLifecycleService extends Base {
 
         return null;
     }
+}
+
+/** @summary Selects the exact local birth and remote registration the Start is preparing. */
+function startBindingIdentity(agent) {
+    return agent ? Object.freeze({
+        incarnation: agent.bindingIncarnation,
+        planeIncarnation: agent.planeBindingIncarnation,
+        login: agent.githubUsername,
+        forge: agent.forge,
+        forgeHost: agent.forgeHost
+    }) : null;
 }
 
 export default Neo.setupClass(FleetLifecycleService);

@@ -5,7 +5,7 @@ import path                                                                     
 import {spawn}                                                                                                                               from 'node:child_process';
 import {once}                                                                                                                                from 'node:events';
 import {holdLaunchAdmissionHandoff, holdLaunchAdmissionVacancy, isAdmissionSnapshot, openLaunchAdmissionJournal, readLaunchAdmissionJournal} from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
-import {isRuntimeReferenceSnapshot, RUNTIME_REFERENCE_SNAPSHOT_VERSION}                                                                      from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
+import {ADMISSION_SNAPSHOT_VERSION, isRuntimeReferenceSnapshot}                                                                      from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
 import {writeFileAtomicSync}                                                                                                                 from '../../../../../../ai/services/shared/atomicFileWrite.mjs';
 import {acquireFileLease}                                                                                                                    from '../../../../../../ai/daemons/shared/fileLease.mjs';
 
@@ -16,11 +16,13 @@ const origin        = 'http://127.0.0.1:47123';
 
 test('legacy snapshots remain recoverable but only the guarded producer version authorizes retirement', () => {
     const legacy  = {version: 6, generations: [], seats: []};
-    const current = {...legacy, version: RUNTIME_REFERENCE_SNAPSHOT_VERSION};
+    const guarded = {...legacy, version: 7};
+    const current = {...legacy, version: ADMISSION_SNAPSHOT_VERSION};
     expect(isAdmissionSnapshot(legacy)).toBe(true);
     expect(isRuntimeReferenceSnapshot(legacy)).toBe(false);
+    expect(isRuntimeReferenceSnapshot(guarded)).toBe(true);
     expect(isRuntimeReferenceSnapshot(current)).toBe(true);
-    expect(isAdmissionSnapshot({...current, version: 8})).toBe(false);
+    expect(isAdmissionSnapshot({...current, version: ADMISSION_SNAPSHOT_VERSION + 1})).toBe(false);
     const old = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: legacy});
     old.handoff(legacy);
     const next = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: current});

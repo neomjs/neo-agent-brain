@@ -53,6 +53,7 @@ import {
     verifyLaunchResponse
 }                                   from '../../../../ai/services/fleet/mcpLaunchAdmission.mjs';
 
+import {familyMembershipKey}                                                              from '../../../../ai/services/shared/identityPublicationKeys.mjs';
 import {createFleetWireRequest, FLEET_WIRE_RESPONSE_STATES} from '../../../../src/fleet/contract/wire.mjs';
 
 /** @summary Keeps the real fixture guard through synchronous or asynchronous reference publication. */
@@ -230,12 +231,13 @@ function testSeams({spawnStub, registry} = {}) {
         adoptedExitPollMs     : 5,
         leasesAdopted         : false,
         processListFn         : null,
-        launchAdmission       : null
+        launchAdmission       : null,
+        readStartBindingTarget: null
     }
 }
 
 /** The admission singleton's fields {@link install} resets beside them. */
-const ADMISSION_SEAMS = {handoffPromise: null, continuityPhase: 'ready'};
+const ADMISSION_SEAMS = {handoffPromise: null, continuityPhase: 'ready', requireAdmittedBinding: false, readAdmittedBinding: null};
 
 /** The `keys` of `target`, by value. */
 function pick(target, keys) {
@@ -274,6 +276,172 @@ test.afterAll(() => {
     clearProcesses();
     Object.assign(McpLaunchAdmissionService, SEAM_ORIGINALS.admission);
     Object.assign(FleetLifecycleService,     SEAM_ORIGINALS.lifecycle)
+});
+
+test.describe('FleetLifecycleService — admitted plane registration', () => {
+    const
+        target  = {planeId: 'original-plane', dataRoot: '/verified-plane'},
+        subject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '101'};
+
+    function projection({seatId, incarnation, providerSubject, target}) {
+        return {seatId, target, status: 'admitted', code: null, pending: null,
+            binding: {
+                seatId, incarnation, providerSubject, admissionRevision: 7, admittedMembershipRevision: 8, planeRevision: 8,
+                bindingId: familyMembershipKey({incarnation, planeId: target.planeId, subject: providerSubject})
+            }};
+    }
+
+    /** @summary Runs the real lifecycle and launch issuer with a controlled projection and no process launch. */
+    function installBinding() {
+        const agent = agentDef('a', {bindingIncarnation: 'host-birth', planeBindingIncarnation: 'plane-birth',
+            publicationSubject: {...subject, providerUsername: 'a'}});
+        const spawn = install({agents: {a: agent}, creds: {}});
+        const registry = FleetLifecycleService.getRegistry();
+        registry.getPendingRemovals = () => [];
+        registry.captureSeatPublicationSubject = async () => ({state: 'available', subject: agent.publicationSubject});
+        FleetLifecycleService.readStartBindingTarget = () => target;
+        McpLaunchAdmissionService.requireAdmittedBinding = true;
+        McpLaunchAdmissionService.readAdmittedBinding = async reference => {
+            expect(reference).toEqual({seatId: 'a', target, incarnation: 'plane-birth', providerSubject: subject});
+            return projection(reference);
+        };
+        return {agent, spawn, registry};
+    }
+
+    test('a direct checkout Start requires exact registration and keeps reporting an already-running seat', async () => {
+        const {spawn} = installBinding();
+        const reader = McpLaunchAdmissionService.readAdmittedBinding;
+        McpLaunchAdmissionService.readAdmittedBinding = null;
+        await expect(FleetLifecycleService.start('a')).rejects.toMatchObject({code: 'admitted-binding-unavailable'});
+        expect(spawn.calls).toHaveLength(0);
+
+        McpLaunchAdmissionService.readAdmittedBinding = reader;
+        const running = await FleetLifecycleService.start('a');
+        expect(running).toMatchObject({id: 'a', running: true});
+        expect(spawn.calls).toHaveLength(1);
+
+        McpLaunchAdmissionService.readAdmittedBinding = null;
+        expect(await FleetLifecycleService.start('a')).toMatchObject({running: true, pid: running.pid});
+        await expect(FleetLifecycleService.restart('a')).rejects.toMatchObject({code: 'admitted-binding-unavailable'});
+        expect(spawn.calls[0].child.signals).toEqual([]);
+    });
+
+    test('a replacement while the final projection is pending cannot spawn on the old proof', async () => {
+        const {spawn, agent} = installBinding();
+        let finish, entered;
+        const received = new Promise(resolve => { entered = resolve; });
+        McpLaunchAdmissionService.readAdmittedBinding = reference => {
+            entered();
+            return new Promise(resolve => { finish = () => resolve(projection(reference)); });
+        };
+
+        const started = FleetLifecycleService.start('a');
+        await received;
+        agent.bindingIncarnation = 'replacement-host-birth';
+        agent.planeBindingIncarnation = 'replacement-plane-birth';
+        finish();
+
+        await expect(started).rejects.toMatchObject({code: 'admitted-binding-changed'});
+        expect(spawn.calls).toHaveLength(0);
+    });
+
+    test('Stop cancels a registered direct Start while its projection is pending', async () => {
+        const {spawn} = installBinding();
+        let finish, entered;
+        const received = new Promise(resolve => { entered = resolve; });
+        McpLaunchAdmissionService.readAdmittedBinding = reference => {
+            entered();
+            return new Promise(resolve => { finish = () => resolve(projection(reference)); });
+        };
+
+        const started = FleetLifecycleService.start('a');
+        await received;
+        expect(await FleetLifecycleService.stop('a')).toMatchObject({state: 'stopped', canceledStarts: 1});
+        finish();
+
+        await expect(started).resolves.toMatchObject({canceled: true});
+        expect(spawn.calls).toHaveLength(0);
+    });
+
+    test('a refused canonical Remove keeps the same registered seat startable', async () => {
+        const {spawn, registry} = installBinding();
+        const priorLifecycle = FleetManager.lifecycleService;
+        FleetManager.lifecycleService = FleetLifecycleService;
+        registry.beginAgentRemoval = () => { throw Error('A refused prepare must never create a local pending removal.'); };
+        registry.completeAgentRemoval = () => { throw Error('A refused prepare must not retire a seat.'); };
+
+        try {
+            const refuse = {managedRemoval: async () => ({state: 'refused', code: 'removal-operator-refused'})};
+            expect(await FleetManager.removeAgent('a', {planeFleet: refuse}))
+                .toEqual({success: false, id: 'a', state: 'refused', code: 'removal-operator-refused'});
+            expect(await FleetLifecycleService.start('a')).toMatchObject({running: true});
+            expect(spawn.calls).toHaveLength(1);
+        } finally {
+            FleetManager.lifecycleService = priorLifecycle;
+        }
+    });
+
+    test('a cleanup retry cannot spawn while the admitted projection is unavailable', async () => {
+        const {spawn} = installBinding();
+        const finalize = FleetLifecycleService.finalizeCodexDesktopHelpers;
+        const held = {id: 'a', child: null, state: 'failed', cleanupUnresolved: true,
+            electronProfile: {}, crashpadExecutable: '/fixture/crashpad'};
+        FleetLifecycleService.processes.set('a', held);
+        let cleaned = 0;
+        FleetLifecycleService.finalizeCodexDesktopHelpers = async record => {
+            expect(record).toBe(held);
+            cleaned++;
+            record.state = 'stopped';
+            record.cleanupUnresolved = false;
+        };
+        McpLaunchAdmissionService.readAdmittedBinding = null;
+
+        try {
+            await expect(FleetLifecycleService.start('a')).rejects.toMatchObject({code: 'admitted-binding-unavailable'});
+            expect(cleaned).toBe(1);
+            expect(spawn.calls).toHaveLength(0);
+        } finally {
+            FleetLifecycleService.finalizeCodexDesktopHelpers = finalize;
+        }
+    });
+
+    test('a provisioned Start observes the binding again at final spawn', async () => {
+        const {spawn} = installBinding();
+        let reads = 0;
+        McpLaunchAdmissionService.readAdmittedBinding = async reference => {
+            if (++reads === 1) return projection(reference);
+            return {seatId: reference.seatId, target, status: 'unavailable', code: 'plane-unavailable', pending: null, binding: null};
+        };
+        await expect(startAgentProvisioned({lifecycleService: FleetLifecycleService, agentId: 'a',
+            readModelCatalog: async () => ({state: 'unsupported'})})).rejects.toMatchObject({code: 'admitted-binding-unavailable'});
+        expect(reads).toBe(2);
+        expect(spawn.calls).toHaveLength(0);
+    });
+});
+
+test.describe('FleetLifecycleService — completed removal evidence', () => {
+    test('only the Stop of the exact pending incarnation may complete removal', async () => {
+        const agent = agentDef('a', {bindingIncarnation: 'birth-one'});
+        const spawn = install({agents: {a: agent}, creds: {}});
+        const registry = FleetLifecycleService.getRegistry();
+        const removal = {seatId: 'a', incarnation: 'birth-one', removalId: 'removal-one'};
+        let pending = [];
+        registry.getPendingRemovals = () => pending;
+
+        FleetLifecycleService.start('a');
+        pending = [removal];
+        await expect(FleetLifecycleService.stopForRemoval({...removal, incarnation: 'birth-two'})).rejects.toThrow(/exact completed Stop/);
+        expect(spawn.calls[0].child.signals).toEqual([]);
+
+        const completed = await FleetLifecycleService.stopForRemoval(removal);
+        expect(completed.result).toMatchObject({...removal, outcome: 'removed', cleanupUnresolved: false});
+        expect(spawn.calls[0].child.signals).toEqual(['SIGTERM']);
+        expect(() => FleetLifecycleService.start('a')).toThrow('admitted-binding-pending');
+
+        agent.bindingIncarnation = 'birth-two';
+        expect(() => completed.assertCurrent()).toThrow(/exact completed Stop/);
+        expect(spawn.calls).toHaveLength(1);
+    });
 });
 
 test.describe('Neo.ai.services.fleet.FleetLifecycleService', () => {
@@ -3752,7 +3920,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
         }
     });
 
-    test('a lease that is unreadable or names another agent is invalid: removed, and nothing is adopted', () => {
+    test('an unreadable or foreign lease is retained and cannot authorize a replacement or completed cleanup', () => {
         const cases = {
             stranger  : home => writeLease(home, {agentId: 'another-seat'}),   // pid, start time and profile all match
             unreadable: home => fs.writeFileSync(path.join(home, LEASE_FILE), '{"pid": 42')
@@ -3764,8 +3932,33 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             plant(home);
             stubProcessTable(seatRow(profile));
 
-            expect(FleetLifecycleService.status('seat'), name).toMatchObject({state: 'stopped', adopted: false, failureReason: 'the seat lease is invalid'});
-            expect(fs.existsSync(path.join(home, LEASE_FILE)), name).toBe(false)
+            expect(FleetLifecycleService.status('seat'), name).toMatchObject({state: 'stopped', adopted: false,
+                cleanupUnresolved: true, failureReason: 'the seat lease is invalid'});
+            expect(fs.existsSync(path.join(home, LEASE_FILE)), name).toBe(true);
+            expect(() => FleetLifecycleService.start('seat'), name).toThrow(/move the invalid lease aside and restart Fleet/);
+        }
+    });
+
+    test('a held invalid lease clears once its recorded process exits or the PID is reused', () => {
+        for (const reused of [false, true]) {
+            const {home, profile} = installSeat('claude-desktop');
+            const rows = seatRow(profile), signals = stubProcessTable(rows);
+            FleetLifecycleService.processListFn = () => Object.values(rows).filter(row => row.alive).map(row => row.command);
+            writeLease(home, {bindingIncarnation: 'older-incarnation'});
+
+            expect(FleetLifecycleService.status('seat').cleanupUnresolved).toBe(true);
+            expect(fs.existsSync(path.join(home, LEASE_FILE))).toBe(true);
+            if (reused) {
+                rows[4242].startedAt = 'Thu Oct 1 11:00:00 2026';
+                expect(FleetLifecycleService.status('seat').cleanupUnresolved).toBe(true);
+                rows[4242].command = '/usr/bin/sleep 120';
+            } else {
+                rows[4242].alive = false;
+            }
+
+            expect(FleetLifecycleService.status('seat')).toMatchObject({state: 'stopped', cleanupUnresolved: false});
+            expect(fs.existsSync(path.join(home, LEASE_FILE))).toBe(false);
+            expect(signals).toEqual([]);
         }
     });
 
@@ -4109,6 +4302,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             const seat = installSeat('claude-desktop');
 
             FleetLifecycleService.processInspectFn = () => ({startedAt: STARTED_AT, command: ''});
+            FleetLifecycleService.status('seat');   // observe the empty home before obstructing the new lease write
             breakLease(seat);
 
             expect(() => FleetLifecycleService.start('seat', {cwd: CHECKOUT}), name).toThrow(/the seat could not be leased \(.+\), so it was stopped/);

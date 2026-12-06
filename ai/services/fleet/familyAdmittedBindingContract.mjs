@@ -14,6 +14,13 @@ import {normalizeExpectedPlaneTarget}     from './mcpWireParsing.mjs';
  */
 
 const
+    REFUSAL_REASONS = Object.freeze({
+        'admitted-binding-changed'    : 'The seat binding changed during this Start. Review the current seat before starting it again.',
+        'admitted-binding-missing'    : 'The seat has no proven registration on this Fleet plane. Check its plane registration and credential binding.',
+        'admitted-binding-pending'    : 'The seat has a pending identity publication. Wait for Fleet to publish the binding, then retry.',
+        'admitted-binding-refused'    : 'The Fleet plane did not admit this exact seat binding. Check the seat registration and identity publication.',
+        'admitted-binding-unavailable': 'The Fleet plane could not verify the seat binding. Retry when Fleet identity publication is available.'
+    }),
     QUERY_KEYS      = new Set(['incarnation', 'providerSubject', 'seatId', 'target']),
     PROJECTION_KEYS = Object.freeze(['binding', 'code', 'pending', 'seatId', 'status', 'target']),
     BINDING_KEYS    = Object.freeze([
@@ -30,6 +37,17 @@ const
     PENDING_KINDS       = new Set(['baseline', 'replacement', 'retirement']),
     SAFE_CODE_RE        = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
+/** @summary Creates a bounded Start refusal for an exact-binding check. */
+export function admittedBindingError(status) {
+    const code = 'admitted-binding-' + status;
+    return Object.assign(new Error(code), {code});
+}
+
+/** @summary Returns only a static, user-facing refusal reason for a recognized code. */
+export function admittedBindingRefusalReason(code) {
+    return Object.hasOwn(REFUSAL_REASONS, code) ? REFUSAL_REASONS[code] : null;
+}
+
 /** @summary Checks for a plain JSON-compatible object with no custom prototype chain. */
 const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
     [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -41,6 +59,18 @@ const hasExactKeys = (value, keys) => isPlainObject(value) &&
 
 /** @summary Checks for a safe non-negative integer without `-0`. */
 const isNonNegInt = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+
+/** @summary Checks the durable pair of monotonic revisions from a confirmed binding. */
+export function isAdmittedBindingFloor(value) {
+    return hasExactKeys(value, ['membership', 'plane']) && isNonNegInt(value.membership) && value.membership > 0 &&
+        isNonNegInt(value.plane) && value.plane >= value.membership;
+}
+
+/** @summary Rejects an admitted projection that moved behind either established revision. */
+export function admittedBindingStatus({status, floor}, minimum = null) {
+    return status === 'admitted' && minimum && (floor.membership < minimum.membership || floor.plane < minimum.plane)
+        ? 'refused' : status;
+}
 
 /** @summary Clamps diagnostic codes to safe bounded tokens. */
 export function safeCode(value, fallback) {
@@ -118,6 +148,17 @@ export function parseAdmittedBindingQuery(params) {
         ok   : true,
         query: {incarnation, providerSubject, seatId: params.seatId, target}
     };
+}
+
+/**
+ * @summary Detaches the complete expected identity of one managed seat binding for durable launch custody.
+ * A general projection query may omit identity fields. A launch reference must name the exact incarnation and subject.
+ * @param {*} value Closed `{seatId, target, incarnation, providerSubject}` reference.
+ * @returns {Readonly<Object>|null} A complete reference, or null if incomplete or invalid.
+ */
+export function normalizeAdmittedBindingReference(value) {
+    const parsed = parseAdmittedBindingQuery(value);
+    return parsed.ok && parsed.query.incarnation && parsed.query.providerSubject ? freeze(parsed.query) : null;
 }
 
 /**

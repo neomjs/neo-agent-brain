@@ -12,6 +12,7 @@ import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier} from '../s
 import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}       from '../../../src/fleet/contract/mcpServers.mjs';
 import {REPO_FORGES, assertSeatSegment}                               from './deriveAgentRepoPath.mjs';
 import {mcpDeclarationRefusal}                                        from './managedAgentWorkspacePlan.mjs';
+import {sameSubject}                                                   from './familyAdmittedBindingContract.mjs';
 import {normalizeMcpTarget}                                           from './mcpServers.mjs';
 import {normalizeMemoryImport}                                        from './seatMemoryImport.mjs';
 import {normalizeGitIdentityDeclaration, readSeatForgeSubject}        from './seatGitIdentity.mjs';
@@ -471,9 +472,14 @@ class FleetRegistryService extends Base {
      *     operator ({@link Neo.ai.services.fleet.SeatOperatorRegistryService#claim}), before anything else is
      *     written. Without one the seat has no operator until the plane host assigns it. A refused claim
      *     refuses the create.
+     * @param {String|null} [planeBindingIncarnation=null] Canonical incarnation from the authenticated plane's
+     *     accepted definition when applying a host mirror. Never sourced from the caller's definition.
      * @returns {Object} The public agent definition (no credential).
      */
-    defineAgent(options={}, admission={}) {
+    defineAgent(options={}, admission={}, planeBindingIncarnation=null) {
+        if (planeBindingIncarnation !== null && !isIdentityPublicationIdentifier(planeBindingIncarnation)) {
+            throw new TypeError('FleetRegistryService.defineAgent: the plane binding incarnation is invalid.');
+        }
         if (Object.hasOwn(options || {}, RETIRED_TARGET_FIELD)) {
             throw new TypeError(
                 "FleetRegistryService.defineAgent: retired target-as-transport input is not accepted; use 'mcpTarget'."
@@ -594,6 +600,7 @@ class FleetRegistryService extends Base {
             def                = {
                 id            : agentId,
                 bindingIncarnation,
+                ...(planeBindingIncarnation ? {planeBindingIncarnation} : {}),
                 githubUsername,
                 harnessType,
                 ...account,
@@ -697,6 +704,28 @@ class FleetRegistryService extends Base {
         this.announceDefinition(id, existing, def);
 
         return this.toPublic(def);
+    }
+
+    /**
+     * @summary Commits a confirmed current plane registration to the unchanged historical mirror.
+     * @param {Object} proof Exact local birth, expected canonical birth and proved stable subject.
+     * @returns {Boolean} Whether the mirror was registered.
+     * @protected
+     */
+    reconcilePlaneBinding({id, localIncarnation, incarnation, providerSubject}) {
+        using mutation = this.acquireRegistryMutation('reconcilePlaneBinding');
+        const current = this.agents.get(id);
+        if (!current || current.planeBindingIncarnation != null || !isIdentityPublicationIdentifier(incarnation) ||
+            resolveSeatBindingIncarnation(id, current) !== localIncarnation ||
+            !sameSubject(current.publicationSubject, providerSubject) || this.pendingRemovals.some(row => row.seatId === id)) return false;
+
+        const nextAgent = {...current, bindingIncarnation: localIncarnation, planeBindingIncarnation: incarnation};
+        const nextAgents = new Map(this.agents);
+        nextAgents.set(id, nextAgent);
+        this.writeRegistry(nextAgents, mutation);
+        this.agents = nextAgents;
+        this.announceDefinition(id, current, nextAgent);
+        return true;
     }
 
     /**
@@ -1242,11 +1271,34 @@ class FleetRegistryService extends Base {
      * @param {Object} [options]
      * @param {String|null} [options.removalId=null] Optional caller-supplied pending removal identifier.
      * @param {Object|null} [options.subject=null] Optional already-proved forge provider subject.
-     * @returns {Readonly<Object>|null} Pending removal record, or `null` when the seat does not exist.
+     * @param {String|null} [options.expectedIncarnation] The original registry birth to fence through remote prepare.
+     * @param {String|null} [options.expectedPlaneIncarnation] The canonical incarnation prepared for a local mirror.
+     * @param {String|null} [options.ownerPrincipal] Stamped operator authority when called on the registration plane.
+     * @returns {Readonly<Object>|null} Pending removal, previous completion, typed refusal or absence.
      */
-    beginAgentRemoval(id, {removalId = null, subject = null} = {}) {
+    beginAgentRemoval(id, {removalId = null, subject = null, expectedIncarnation = null, expectedPlaneIncarnation = null, ownerPrincipal = null} = {}) {
         using mutation = this.acquireRegistryMutation('beginAgentRemoval');
         const existing = this.agents.get(id);
+
+        if (ownerPrincipal !== null) {
+            const retired = this.publicationTransitions.find(item => item.kind === 'retire' && item.removal.operationId === removalId);
+            if (retired) {
+                if (retired.ownerPrincipal === ownerPrincipal && isOwnerPrincipal(ownerPrincipal) &&
+                    retired.incarnation === expectedIncarnation && retired.seatId === id) {
+                    return Object.freeze({state: 'retired', seatId: id, incarnation: expectedIncarnation, removalId});
+                }
+                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
+            }
+            if (!this.operatesSeat(ownerPrincipal, id).operates) return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
+        }
+
+        if ((expectedIncarnation !== null && (!existing || resolveSeatBindingIncarnation(id, existing) !== expectedIncarnation)) ||
+            (expectedPlaneIncarnation !== null && existing?.planeBindingIncarnation !== expectedPlaneIncarnation)) {
+            return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
+        }
+        if (expectedIncarnation !== null && this.pendingRemovals.some(item => item.removalId === removalId && item.seatId !== id)) {
+            return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
+        }
 
         if (!existing) {
             const existingPending = this.pendingRemovals.find(item => item.seatId === id);
@@ -1268,7 +1320,11 @@ class FleetRegistryService extends Base {
             existingPending = this.pendingRemovals.find(item => item.seatId === id && item.incarnation === incarnation);
 
         if (existingPending) {
+            if ((ownerPrincipal !== null || existingPending.ownerPrincipal) && existingPending.ownerPrincipal !== ownerPrincipal) {
+                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
+            }
             if (removalId !== null && existingPending.removalId !== removalId) {
+                if (expectedIncarnation !== null) return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
                 throw new Error(`FleetRegistryService.beginAgentRemoval: seat '${id}' already has pending removal '${existingPending.removalId}'.`);
             }
             const provedNow = existingPending.subject ?? normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject) ??
@@ -1298,6 +1354,7 @@ class FleetRegistryService extends Base {
                 createdAt        : Date.now(),
                 incarnation,
                 removalId        : removalId ?? crypto.randomUUID(),
+                ...(ownerPrincipal ? {ownerPrincipal} : {}),
                 retireOperationId: crypto.randomUUID(),
                 seatId           : id,
                 subject          : storedSubject
@@ -1363,9 +1420,11 @@ class FleetRegistryService extends Base {
         if (!subject) return {state: 'unavailable', code: 'lifecycle-subject-unavailable'};
 
         using mutation = this.acquireRegistryMutation('captureSeatPublicationSubject');
-        const current = this.agents.get(id);
-        if (!current || current.bindingIncarnation !== agent.bindingIncarnation) {
-            return {state: 'available', subject};
+        const current = this.agents.get(id), retainedCredential = this.readCredentialsForMutation()[id];
+        if (!current || current.bindingIncarnation !== agent.bindingIncarnation || current.githubUsername !== agent.githubUsername ||
+            current.forge !== agent.forge || current.forgeHost !== agent.forgeHost ||
+            typeof retainedCredential !== 'string' || retainedCredential.trim() !== credential) {
+            return {state: 'unavailable', code: 'lifecycle-subject-changed'};
         }
 
         const
@@ -1393,7 +1452,7 @@ class FleetRegistryService extends Base {
      * @param {Object} result Completed managed removal result `{removalId, seatId, incarnation, outcome, completedAt, cleanupUnresolved}`.
      * @returns {Readonly<Object>} `{state: 'retired', ...}` or `{state: 'refused', code}`.
      */
-    completeAgentRemoval(result) {
+    completeAgentRemoval(result, {ownerPrincipal = null} = {}) {
         const checked = validateCompletedRemovalResult(result);
         if (!checked.valid) {
             return Object.freeze({state: 'refused', code: checked.code});
@@ -1405,6 +1464,9 @@ class FleetRegistryService extends Base {
             item => item.kind === 'retire' && item.removal.operationId === checked.removalId
         );
         if (priorRetire) {
+            if ((ownerPrincipal !== null || priorRetire.ownerPrincipal) && priorRetire.ownerPrincipal !== ownerPrincipal) {
+                return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
+            }
             if (priorRetire.seatId === checked.seatId &&
                 priorRetire.incarnation === checked.incarnation &&
                 priorRetire.removal.completedAt === checked.completedAt) {
@@ -1436,6 +1498,15 @@ class FleetRegistryService extends Base {
         if (pending.incarnation !== checked.incarnation) {
             return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
         }
+        if (ownerPrincipal !== null || pending.ownerPrincipal) {
+            if (pending.ownerPrincipal !== ownerPrincipal || !this.operatesSeat(ownerPrincipal, pending.seatId).operates) {
+                return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
+            }
+            const current = this.agents.get(pending.seatId);
+            if (!current || resolveSeatBindingIncarnation(pending.seatId, current) !== checked.incarnation) {
+                return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
+            }
+        }
 
         const
             existing          = this.agents.get(pending.seatId) ?? null,
@@ -1445,7 +1516,7 @@ class FleetRegistryService extends Base {
 
         // Do not erase the seat row and PAT while its generation still lacks proved subject evidence;
         // leave the removal pending with its proof source intact so retention can succeed after recovery.
-        if (!resolvedSubject && matchesActiveSeat) {
+        if (!resolvedSubject) {
             return Object.freeze({state: 'refused', code: 'removal-subject-unproved'});
         }
 
@@ -1462,6 +1533,7 @@ class FleetRegistryService extends Base {
                     operationId: pending.removalId,
                     outcome    : 'removed'
                 },
+                ...(pending.ownerPrincipal ? {ownerPrincipal: pending.ownerPrincipal} : {}),
                 retainedOperationId: null,
                 seatId             : pending.seatId,
                 subject            : resolvedSubject
@@ -1713,8 +1785,9 @@ class FleetRegistryService extends Base {
      * @private
      */
     toPublic(def) {
+        const {planeBindingIncarnation, ...definition} = def;
         return redactPublicFields(structuredClone({
-            ...def,
+            ...definition,
             launchOwner: def.launchOwner || 'external',
             mcpTarget  : normalizeStoredMcpTarget(def.mcpTarget)
         }))

@@ -22,6 +22,13 @@ import path                                                  from 'node:path';
 import Neo                                                   from 'neo.mjs/src/Neo.mjs';
 import * as core                                             from 'neo.mjs/src/core/_export.mjs';
 import {compileFoundingFamilySeed}                           from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import FleetControlBridge                                    from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import {createPlaneFleetClient}                             from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
+import {relayRemovalOperationId}                            from '../../../../../../ai/services/fleet/familyLifecycleIntent.mjs';
+import McpLaunchAdmissionService                            from '../../../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
+import {familyMembershipKey}                               from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {dispatchFleetS1Request}                             from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import FleetLifecycleService                                 from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
 import FleetManager                                          from '../../../../../../ai/services/fleet/FleetManager.mjs';
 import FleetRegistryService                                  from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
 import SeatOperatorRegistryService                           from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
@@ -704,6 +711,16 @@ test.describe('AC-2: single same-incarnation rekey, queue serialization, and pen
     });
 });
 
+/** @summary Uses the removal owner with a stub Stop, so the exact registry and completion checks stay real. */
+function removalLifecycle(stop) {
+    return Object.assign(Object.create(FleetLifecycleService), {
+        getRegistry: () => FleetRegistryService,
+        adoptLeasedSeats() {},
+        processes: new Map(),
+        stop
+    });
+}
+
 test.describe('AC-3: managed removal authority, refusals, grant non-authority, FleetManager.removeAgent, and fail-closed registry', () => {
     test('beginAgentRemoval is idempotent across retries and rejects conflicting removalId without emitting retire', () => {
         expect(FleetRegistryService.beginAgentRemoval('absent')).toBeNull();
@@ -839,10 +856,9 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         await dispatchAndAdmit(initialRetain.operations[0].operation.operationId);
 
         let cleanupUnresolved = true;
-        FleetManager.lifecycleService = {
-            getRegistry: () => FleetRegistryService,
-            stop       : async id => ({success: !cleanupUnresolved, id, state: cleanupUnresolved ? 'failed' : 'stopped', cleanupUnresolved})
-        };
+        FleetManager.lifecycleService = removalLifecycle(async id => ({
+            success: !cleanupUnresolved, id, state: cleanupUnresolved ? 'failed' : 'stopped', cleanupUnresolved
+        }));
 
         await expect(FleetManager.removeAgent('alice')).rejects.toThrow(/cleanup failed.*refusing to deregister/);
         expect(FleetRegistryService.getAgent('alice')).not.toBeNull();
@@ -851,7 +867,13 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         expect(pendingAfterFailure[0]).toMatchObject({seatId: 'alice', incarnation: alice.bindingIncarnation});
         expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
 
+        FleetManager.lifecycleService = removalLifecycle(async id => ({success: false, id, state: 'running', cleanupUnresolved: false}));
+        await expect(FleetManager.removeAgent('alice')).rejects.toThrow(/exact completed Stop/);
+        expect(FleetRegistryService.getPendingRemovals()).toEqual(pendingAfterFailure);
+        expect(FleetRegistryService.getPublicationTransitions().some(t => t.kind === 'retire')).toBe(false);
+
         cleanupUnresolved = false;
+        FleetManager.lifecycleService = removalLifecycle(async id => ({success: true, id, state: 'stopped', cleanupUnresolved}));
         const removed = await FleetManager.removeAgent('alice');
         expect(removed).toEqual({success: true, id: 'alice'});
         expect(FleetRegistryService.getAgent('alice')).toBeNull();
@@ -884,14 +906,164 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         expect(subj.source.memberships[0].until).not.toBeNull();
     });
 
+    test('a legacy mirror can explicitly confirm a current plane birth after a stale candidate is refused', async () => {
+        const alice = defineSeat('alice');
+        simulateRegistryRestart();
+        expect(FleetRegistryService.getDefinition('alice')).not.toHaveProperty('planeBindingIncarnation');
+
+        const stableSubject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '101'};
+        let canonical = 'original-remote-birth', running = false;
+        const registered = createPlaneFleetClient({baseUrl: 'https://fleet.example.test', credential: 'fixture-fleet-owner',
+            fetchImpl: async (url, init) => {
+                const request = JSON.parse(init.body);
+                expect(init.headers.Authorization).toBe('Bearer fixture-fleet-owner');
+                const result = await dispatchFleetS1Request(request, {
+                    fleetAdmittedBinding(query) {
+                        expect(query).toMatchObject({seatId: 'alice', target, providerSubject: stableSubject});
+                        return {status: 'admitted', seatId: 'alice', target, code: null, pending: null,
+                            binding: {seatId: 'alice', incarnation: canonical, providerSubject: stableSubject,
+                                admissionRevision: 0, admittedMembershipRevision: 1, planeRevision: 1,
+                                bindingId: familyMembershipKey({incarnation: canonical, planeId: target.planeId, subject: stableSubject})}};
+                    }
+                }, {});
+                return new Response(JSON.stringify(result), {status: 200});
+            }
+        });
+        const registry = {
+            getDefinition: id => FleetRegistryService.getDefinition(id),
+            getPendingRemovals: () => FleetRegistryService.getPendingRemovals(),
+            captureSeatPublicationSubject: id => FleetRegistryService.captureSeatPublicationSubject(id, {fetchFn: forgeResponse}),
+            reconcilePlaneBinding: proof => FleetRegistryService.reconcilePlaneBinding(proof)
+        };
+        const issuer = Object.assign(Object.create(McpLaunchAdmissionService), {
+            requireAdmittedBinding: true,
+            readAdmittedBinding: query => registered.readAdmittedBinding(query)
+        });
+        const lifecycle = Object.assign(Object.create(FleetLifecycleService), {
+            getLaunchAdmission: () => issuer,
+            getRegistry: () => registry,
+            readStartBindingTarget: () => target,
+            status: () => ({state: running ? 'running' : 'stopped', running, cleanupUnresolved: false, pid: running ? 42 : null})
+        });
+        FleetManager.lifecycleService = lifecycle;
+        const relay = Object.assign(Object.create(FleetControlBridge), {planeFleet: registered, manager: FleetManager});
+
+        await expect(lifecycle.verifyStartBinding('alice')).rejects.toMatchObject({code: 'admitted-binding-missing'});
+        expect(await relay.reconcileFleetRegistration({id: 'alice'})).toMatchObject({state: 'candidate', incarnation: canonical});
+        canonical = 'replacement-remote-birth';
+        expect(await relay.reconcileFleetRegistration({id: 'alice', expectedIncarnation: 'original-remote-birth'}))
+            .toEqual({state: 'refused', code: 'admitted-binding-refused'});
+        expect(FleetRegistryService.getDefinition('alice')).not.toHaveProperty('planeBindingIncarnation');
+
+        running = true;
+        expect(await relay.reconcileFleetRegistration({id: 'alice', expectedIncarnation: canonical}))
+            .toEqual({state: 'refused', code: 'registration-stop-required'});
+        running = false;
+        expect(await relay.reconcileFleetRegistration({id: 'alice', expectedIncarnation: canonical}))
+            .toEqual({state: 'reconciled', id: 'alice', incarnation: canonical});
+
+        simulateRegistryRestart();
+        expect(FleetRegistryService.getDefinition('alice')).toMatchObject({
+            bindingIncarnation: alice.bindingIncarnation, planeBindingIncarnation: canonical
+        });
+        expect(await lifecycle.verifyStartBinding('alice')).toMatchObject({
+            reference: {seatId: 'alice', incarnation: canonical, providerSubject: stableSubject, target}
+        });
+    });
+
+    test('the relay completes the canonical removal over Fleet and adopts its exact receipt after a lost reply', async () => {
+        await establishAndAdmitBaseline({seedEmptyRegistry: true});
+        const alice = defineSeat('alice');
+        await FleetRegistryService.captureSeatPublicationSubject('alice', {fetchFn: forgeResponse});
+        const bridge = Object.assign(Object.create(FleetControlBridge), {managedRemovalOwner: {target, registry: FleetRegistryService}});
+        const sent = [];
+        let losePrepareReply = true, loseCompletionReply = true;
+        const fetchImpl = async (url, init) => {
+            const request = JSON.parse(init.body);
+            const authorization = init.headers.Authorization;
+            const ownerPrincipal = authorization === 'Bearer fixture-fleet-owner' ? 'owner:github:tobiu' : 'owner:github:other';
+            const result = await dispatchFleetS1Request(request, bridge, {ownerPrincipal});
+            sent.push([request.params.phase, result.result?.state]);
+            if (request.params.phase === 'prepare' && result.result?.state === 'pending' && losePrepareReply) {
+                losePrepareReply = false;
+                throw Error('fixture dropped the response after canonical prepare');
+            }
+            if (request.params.phase === 'complete' && result.result?.state === 'retired' && loseCompletionReply) {
+                expect(request.params.target).toEqual(target);
+                loseCompletionReply = false;
+                throw Error('fixture dropped the response after canonical retirement');
+            }
+            return new Response(JSON.stringify(result), {status: 200});
+        };
+        const planeFleet = createPlaneFleetClient({baseUrl: 'https://fleet.example.test', credential: 'fixture-fleet-owner', fetchImpl});
+        const other = createPlaneFleetClient({baseUrl: 'https://fleet.example.test', credential: 'fixture-other-owner', fetchImpl});
+        const identity = {seatId: 'alice', incarnation: alice.bindingIncarnation,
+            removalId: relayRemovalOperationId('alice', alice.bindingIncarnation)};
+        const prepare = {phase: 'prepare', target, removal: identity};
+
+        expect(await planeFleet.managedRemoval({...prepare, target: {...target, planeId: 'wrong-plane'}}))
+            .toEqual({state: 'refused', code: 'removal-target-mismatch'});
+        expect(await other.managedRemoval(prepare)).toEqual({state: 'refused', code: 'removal-operator-refused'});
+        expect(await planeFleet.managedRemoval({...prepare, removal: {...identity, incarnation: 'older-birth'}}))
+            .toEqual({state: 'refused', code: 'removal-incarnation-mismatch'});
+        expect(await planeFleet.managedRemoval({phase: 'complete', target,
+            removal: {...identity, completedAt: Date.now(), outcome: 'removed', cleanupUnresolved: false}}))
+            .toEqual({state: 'refused', code: 'removal-not-pending'});
+
+        let live = true, stopped = 0, localPending = null;
+        const local = {
+            beginAgentRemoval(id, options) {
+                expect(id).toBe('alice');
+                expect(options).toEqual({removalId: identity.removalId, expectedIncarnation: 'local-birth',
+                    expectedPlaneIncarnation: alice.bindingIncarnation});
+                return localPending = {state: 'pending', ...identity, incarnation: 'local-birth', subject: {proved: true}};
+            },
+            getPendingRemovals: () => localPending ? [localPending] : [],
+            getDefinition: () => live ? {id: 'alice', bindingIncarnation: 'local-birth', planeBindingIncarnation: alice.bindingIncarnation} : null,
+            completeAgentRemoval(result) {
+                expect(result).toMatchObject({seatId: 'alice', incarnation: 'local-birth', removalId: identity.removalId});
+                live = false;
+                return {state: 'retired', id: 'alice', success: true};
+            }
+        };
+        FleetManager.lifecycleService = Object.assign(removalLifecycle(async id => {
+            stopped++;
+            return {success: true, id, state: 'stopped', cleanupUnresolved: false};
+        }), {getRegistry: () => local, readStartBindingTarget: () => null});
+
+        expect(await FleetManager.removeAgent('alice', {planeFleet: other}))
+            .toMatchObject({state: 'refused', success: false, code: 'removal-operator-refused'});
+        expect(local.getPendingRemovals()).toEqual([]);
+        expect(() => FleetManager.lifecycleService.assertNoPendingRemoval('alice')).not.toThrow();
+        expect(stopped).toBe(0);
+        expect(await FleetManager.removeAgent('alice', {planeFleet}))
+            .toMatchObject({state: 'refused', success: false, code: 'removal-publication-unavailable'});
+        expect(local.getPendingRemovals()).toEqual([]);
+        expect(FleetRegistryService.getPendingRemovals()).toMatchObject([identity]);
+        expect(stopped).toBe(0);
+
+        expect(await FleetManager.removeAgent('alice', {planeFleet})).toMatchObject({state: 'pending', success: false});
+        expect(live).toBe(true);
+        expect(stopped).toBe(1);
+        expect(FleetRegistryService.getAgent('alice')).toBeNull();
+        simulateRegistryRestart();
+        expect(await other.managedRemoval(prepare)).toEqual({state: 'refused', code: 'removal-operation-conflict'});
+        expect(await FleetManager.removeAgent('alice', {planeFleet})).toEqual({success: true, id: 'alice'});
+        expect(live).toBe(false);
+        expect(stopped).toBe(2);
+        expect(sent.slice(-4)).toEqual([['prepare', 'pending'], ['complete', 'retired'], ['prepare', 'refused'], ['prepare', 'retired']]);
+        expect(FleetRegistryService.getPublicationTransitions().filter(row => row.kind === 'retire')).toMatchObject([
+            {seatId: 'alice', incarnation: alice.bindingIncarnation, removal: {operationId: identity.removalId, outcome: 'removed'}}
+        ]);
+        const retained = await FleetRegistryService.retainPublicationLifecycleIntents({journal: openJournal(), fetchFn: forgeResponse});
+        expect(retained.operations.some(row => row.operation.kind === 'retire' && row.operation.removal.operationId === identity.removalId)).toBe(true);
+    });
+
     test('FleetManager.removeAgent before first retention pass leaves removal pending with custody intact on forge outage, then captures subject before erasure so bind and retire retain and admit in order', async () => {
         await establishAndAdmitBaseline({seedEmptyRegistry: true});
         const alice = defineSeat('alice');
 
-        FleetManager.lifecycleService = {
-            getRegistry: () => FleetRegistryService,
-            stop       : async id => ({success: true, id, state: 'stopped', cleanupUnresolved: false})
-        };
+        FleetManager.lifecycleService = removalLifecycle(async id => ({success: true, id, state: 'stopped', cleanupUnresolved: false}));
 
         // First attempt: forge temporarily unavailable -> must leave seat, PAT, and pending removal intact with zero retire emitted
         await expect(FleetManager.removeAgent('alice', {

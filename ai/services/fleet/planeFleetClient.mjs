@@ -7,7 +7,8 @@ import {
     parseAdmittedBindingQuery,
     validateAdmittedBindingProjection
 } from './familyAdmittedBindingContract.mjs';
-import {normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
+import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
+import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
  * The static transport-failure message handed to the wire bridge, so an unreachable plane is told
@@ -15,6 +16,8 @@ import {normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
  * @type {String}
  */
 const UNREACHABLE = 'fleet: the plane did not answer';
+/** @summary Maximum wait for a fresh admitted-binding projection. */
+const ADMITTED_BINDING_TIMEOUT_MS = 5000;
 
 /**
  * @module ai/services/fleet/planeFleetClient
@@ -49,11 +52,12 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
         throw new TypeError('createPlaneFleetClient: the plane fleet endpoint must be https, or http on loopback, with no credentials in the URL')
     }
 
-    const sendWire = async (request, meta = null) => {
+    const sendWire = async (request, meta = null, signal = undefined) => {
         const response = await fetchImpl(endpoint, {
             method : 'POST',
             headers: {Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json'},
-            body   : JSON.stringify(request)
+            body   : JSON.stringify(request),
+            signal
         });
         const httpStatus = typeof response?.status === 'number' ? response.status : null;
         const failedHttp = response?.ok === false || (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300));
@@ -124,6 +128,35 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
         },
 
         /**
+         * @summary Submits a typed removal stage through the same authenticated Fleet surface as registration.
+         * @param {Object} request Closed phase, target and pending tuple or completed Stop.
+         * @returns {Promise<Object>} Exact pending or retired state, or bounded refusal.
+         */
+        async managedRemoval(request) {
+            const parsed = parseManagedRemovalRequest(request);
+            if (!parsed || !credential) return {state: 'refused', code: 'removal-publication-unavailable'};
+            const {seatId, incarnation, removalId} = parsed.removal;
+            try {
+                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
+                const client = createFleetRegistryBridge(request => sendWire(request, null, signal), {transportFailureMessage: UNREACHABLE});
+                const result = await client.fleetManagedRemoval(parsed);
+                const target = normalizeExpectedPlaneTarget(result?.target);
+                const matchesTarget = target && (!parsed.target ||
+                    (target.planeId === parsed.target.planeId && target.dataRoot === parsed.target.dataRoot));
+                if (matchesTarget && result.seatId === seatId && result.incarnation === incarnation && result.removalId === removalId &&
+                    (result.state === 'retired' || (parsed.phase === 'prepare' && result.state === 'pending'))) {
+                    return {state: result.state, seatId, incarnation, removalId, target};
+                }
+                if (result?.state === 'refused' && typeof result.code === 'string' && /^removal-[a-z-]{1,48}$/.test(result.code)) {
+                    return {state: 'refused', code: result.code};
+                }
+                return {state: 'refused', code: 'removal-result-invalid'};
+            } catch {
+                return {state: 'refused', code: 'removal-publication-unavailable'};
+            }
+        },
+
+        /**
          * @summary Reads a seat's admitted membership binding and pending transition state through
          * the registered Fleet projection using the fleet-surface credential. Validates the returned
          * target, seatId, incarnation, and providerSubject client-side; wrong credentials, wrong
@@ -158,7 +191,8 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
 
             const meta = {failedHttp: false, status: null};
             try {
-                const callBridge = createFleetRegistryBridge(request => sendWire(request, meta), {transportFailureMessage: UNREACHABLE});
+                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
+                const callBridge = createFleetRegistryBridge(request => sendWire(request, meta, signal), {transportFailureMessage: UNREACHABLE});
                 const answer     = await callBridge.fleetAdmittedBinding(params);
                 return validateAdmittedBindingProjection(answer, parsed.query);
             } catch (error) {

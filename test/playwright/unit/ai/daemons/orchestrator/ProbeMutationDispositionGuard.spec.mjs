@@ -134,6 +134,11 @@ const
             deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'Host-side chat + embedding canary validation probe (`post`, `probeValidation`).'
         },
+        'services/fleet/planeFleetClient.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Authenticated Fleet request transport for admitted binding reads and managed retirement.'
+        },
         'services/fleet/seatGitIdentity.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],
@@ -1187,7 +1192,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(26);
+        expect(liveModules.length).toBe(27);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

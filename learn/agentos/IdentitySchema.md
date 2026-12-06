@@ -435,7 +435,52 @@ The Fleet control plane composes publication custody, issuance, manual family ac
 | Current admitted membership & family history | Memory Core protected SQLite ([`IdentityPublicationService.mjs`](../../ai/services/memory-core/IdentityPublicationService.mjs), [`identityPublicationAdmission.mjs`](../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs)) | Sole truth for active/retired incarnations, `admittedMembershipRevision`, and temporal family projections. |
 | Durable intent & dispatch custody | Fleet publication journal ([`familyPublicationJournal.mjs`](../../ai/services/fleet/familyPublicationJournal.mjs), [`familyPublicationJournalCustody.mjs`](../../ai/services/fleet/familyPublicationJournalCustody.mjs), [`ai/scripts/fleet/familyPublicationJournal.mjs`](../../ai/scripts/fleet/familyPublicationJournal.mjs), `publication-intents.json`) | Provisioned inside the composed `fleet-server` service's mounted `fleet-data` root (`AiConfig.fleet.dataDir/family-publication`, `/app/.neo-ai-data/fleet/family-publication`) via `provisionPublicationInSetup` → `runFleetPublicationJournal` (`docker compose exec -T fleet-server node ai/scripts/fleet/familyPublicationJournal.mjs init\|verify`), so setup and composed `fleetServer.mjs` open the exact same volume custody and UID while preserving existing Fleet data. First-time bind initializes custody once via `initializeFamilyPublicationJournal` before phase-2 bind; previously bound runs verify custody read-only via `verifyFamilyPublicationJournalCustody` (refusing `journal-missing` without recreating files), and runtime `openFamilyPublicationJournal` fails closed (`journal-missing`, `journal-custody-unproved`, `journal-invalid`). |
 | Authenticated host-facing binding projection | Fleet `/fleet` verb `fleetAdmittedBinding` ([`FleetControlBridge.mjs`](../../ai/services/fleet/FleetControlBridge.mjs), [`familyAdmittedBindingContract.mjs`](../../ai/services/fleet/familyAdmittedBindingContract.mjs), [`planeFleetClient.mjs`](../../ai/services/fleet/planeFleetClient.mjs)) | Binds exact `target`, `providerSubject`, `seatId`/`incarnation`, and `admittedMembershipRevision` from a fresh qualified MC snapshot joined with positively readable Fleet journal and registry pending state (`FleetRegistryService.readPublicationPendingState()` → `pending-retirement`, `pending-replacement`, `pending-bind`, `baseline-pending`). Pending `rekey` transitions clear only once an accepted journal receipt is proved reflected by the current snapshot's monotonic `membershipRevision` (never by seat-name match alone across `A -> B -> A` rename cycles or unaccepted entries). Absent or unreadable journal/registry custody (`journal-unavailable`, `registry-unavailable`), non-success HTTP statuses, local registry presence, unreflected historical journal receipts, wrong credentials, wrong targets, and stale or retired incarnations never upgrade present authority. |
-| Host spawn/recovery gate | Host runtime (`#1298`) | Consumes `createPlaneFleetClient.readAdmittedBinding`; Fleet exposes the projection and does not enforce host launch locally. |
+| Host spawn and recovery | Plane-connected Fleet host ([`devFleetServer.mjs`](../../ai/services/fleet/devFleetServer.mjs), [`FleetLifecycleService.mjs`](../../ai/services/fleet/FleetLifecycleService.mjs), [`McpLaunchAdmissionService.mjs`](../../ai/services/fleet/McpLaunchAdmissionService.mjs)) | The registered Fleet client observes the exact admitted binding before preparation, final spawn, restart, issuer activation, recovery and credential handoff. The launch journal retains the expected binding and its revision floor. |
+
+### When Fleet allows a new Start
+
+A running process and permission to launch another process are separate observations. If the Fleet plane stops answering while a seat runs, its process status remains readable. A restart checks registration before issuing Stop. An older process can stay visible after Fleet restarts, while its old launch record may lack the admitted binding needed to recover MCP launch authority.
+
+The host joins three sources before a new launch. The accepted plane definition supplies the original incarnation, verified seat credentials establish the stable forge subject and stored plane identity, and the authenticated Fleet projection confirms the exact tuple. A first default-plane Start can establish the ordinary seat credential binding before checkout or workspace preparation. A hosted MCP tenant remains separate from the seat's Fleet registration. A hosted seat needs a binding to the registration plane even when its MCP servers use another tenant. Relay definitions written before the host recorded the plane-issued incarnation need explicit registration repair before a new Start or Remove. Fleet retains the earlier observation's revision floor through preparation and in the launch journal, so a response behind it cannot authorize a launch or handoff.
+
+- `admitted-binding-missing` means the host lacks a proven registration or stored registration-plane binding. Use the existing seat plane credential action for a missing binding. Repair an older mirror as described below.
+- `admitted-binding-pending` means identity publication or local removal is pending. Recheck after the owning operation settles.
+- `admitted-binding-changed` or `admitted-binding-refused` means the attempt no longer matches an admitted binding. Inspect the current registration before trying another Start.
+- `admitted-binding-unavailable` means Fleet could not complete its read. Restore the plane's Fleet and identity-publication services before retrying.
+
+In plane mode, **Remove** first records the pending operation on the registration plane through the authenticated Fleet client. A refused prepare leaves the local registration usable. The relay retries a lost reply using the same operation ID. After canonical prepare succeeds, the lifecycle owner binds successful cleanup to the same operation and the process it observed. The composed Fleet verifies the authenticated operator, target and canonical incarnation before recording retirement. A seat that has never started can obtain its removal target from the authenticated prepare response. Completion requires that exact target. If the reply is lost, the original operator can recover the exact retained retirement while the host still holds its pending operation. An unresolved lease, a still-running process or unresolved helper cleanup leaves removal pending. Fleet clears a held lease after it verifies that the recorded PID exited or belongs to a later process and the seat profile has no live process or helpers. If Fleet cannot parse the lease, confirm that the harness and its profile helpers have stopped, move the invalid lease aside, and restart Fleet. The publisher consumes the completed registry transition.
+
+### Repair an older host registration
+
+Use this action on the relay host that owns the existing mirror. Establish its registration-plane credential through the existing seat credential action, then stop the seat and resolve any pending cleanup before confirmation.
+
+1. Call the authenticated local Fleet API method `reconcileFleetRegistration` with `{"id":"<seat-id>"}`. The `candidate` response names the current canonical incarnation, plane target, and forge subject.
+2. Check that the plane and forge account are the registration you intend to use. Call the same method with `{"id":"<seat-id>","expectedIncarnation":"<candidate-incarnation>"}`. Fleet checks the exact incarnation again and saves it only if the mirror has stayed current and stopped.
+3. After `reconciled`, retry Start or Remove. If the candidate disappeared or changed, inspect again and confirm the intended registration explicitly.
+
+Use the same versioned request and local authorization as the Fleet cockpit. For example, from a Brain checkout with the relay's configured `NEO_FLEET_BEARER` already in your environment, invoke the following with `SEAT_ID` set. Set `EXPECTED_INCARNATION` only after inspecting the candidate.
+
+```bash
+node --input-type=module - "$SEAT_ID" "${EXPECTED_INCARNATION:-}" <<'JS'
+import {createFleetWireRequest, createFleetWireOffer} from './src/fleet/contract/wire.mjs';
+
+const [id, incarnation] = process.argv.slice(2);
+const bearer = process.env.NEO_FLEET_BEARER;
+const port = Number(process.env.NEO_FLEET_PORT ?? 8083);
+if (!bearer || !id || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Set the local Fleet bearer, port and seat id.');
+}
+const params = incarnation ? {id, expectedIncarnation: incarnation} : {id};
+const response = await fetch(`http://127.0.0.1:${port}/fleet`, {
+    method: 'POST',
+    headers: {Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json'},
+    body: JSON.stringify(createFleetWireRequest('reconcileFleetRegistration', params, createFleetWireOffer()))
+});
+if (!response.ok) throw new Error(`Fleet returned HTTP ${response.status}.`);
+const envelope = await response.json();
+console.log(envelope.result ?? {state: envelope.state});
+JS
+```
 
 ### Retry and recovery limits
 

@@ -30,7 +30,8 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
-import {unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
+import {admittedBindingRefusalReason, unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
+import {parseManagedRemovalRequest}     from './familyLifecycleIntent.mjs';
 import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 
@@ -461,6 +462,9 @@ async function startOutcome(start) {
         if (error?.name === 'RuntimeReferencesHeldError' && error.code === 'RUNTIME_REFERENCES_HELD') {
             return {status: 'rejected', reason: error.message, code: error.code}
         }
+
+        const bindingRefusal = admittedBindingRefusalReason(error?.code);
+        if (bindingRefusal) return {status: 'rejected', code: error.code, reason: bindingRefusal};
 
         const rejection = rejectionOf(error, START_REFUSAL_CALLERS);
 
@@ -949,7 +953,7 @@ class FleetControlBridge extends Base {
         let applied;
 
         try {
-            applied = this.defineAgentHere(local, null)
+            applied = this.defineAgentHere(local, null, accepted.bindingIncarnation ?? null)
         } catch {
             applied = {status: 'rejected', reason: 'an unexpected local failure'}
         }
@@ -964,10 +968,11 @@ class FleetControlBridge extends Base {
      * registry's create-only write.
      * @param {Object}      definition See {@link #defineAgent}.
      * @param {Object|null} admission  See {@link #defineAgent}.
+     * @param {String|null} [planeBindingIncarnation=null] The accepted plane incarnation on a mirrored define.
      * @returns {Object} The public agent definition, or `{status:'rejected', reason}`.
      * @protected
      */
-    defineAgentHere(definition, admission) {
+    defineAgentHere(definition, admission, planeBindingIncarnation=null) {
         try {
             const
                 registry        = this.getRegistry(),
@@ -982,7 +987,7 @@ class FleetControlBridge extends Base {
 
             if (rejected) return rejected;
 
-            return registry.defineAgent(definition, admission ?? {})
+            return registry.defineAgent(definition, admission ?? {}, planeBindingIncarnation)
         } catch (error) {
             const prefix = 'FleetRegistryService.defineAgent:';
 
@@ -1258,7 +1263,16 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>} `{success, id}` (`success` ⇒ the agent existed and was deregistered).
      */
     removeAgent(id) {
-        return this.getManager().removeAgent(id);
+        return this.getManager().removeAgent(id, {planeFleet: this.planeFleet});
+    }
+
+    /**
+     * @summary Host operator action to inspect or explicitly confirm a historical relay registration.
+     * @param {Object} request Closed `{id, expectedIncarnation?}` form.
+     * @returns {Promise<Object>} Candidate, confirmation or refusal from the registration owner.
+     */
+    reconcileFleetRegistration(request) {
+        return this.getManager().reconcileFleetRegistration(request, () => this.planeFleet);
     }
 
     /**
@@ -2381,6 +2395,50 @@ class FleetControlBridge extends Base {
     fleetAdmittedBinding(params) {
         return this.admittedBindingReader?.readAdmittedBinding?.(params)
             ?? unwiredAdmittedBindingResponse(params)
+    }
+
+    /** @member {Object|null} managedRemovalOwner Canonical registry and exactly bound publication target. @private */
+    managedRemovalOwner = null
+
+    /**
+     * @summary Accepts the relay's exact pending tuple or typed completed Stop through Fleet transport admission.
+     * The remote operator relation is checked on this plane and receipt replay keeps the original operator.
+     * @param {Object} params Closed phase, target and pending tuple or completed removal result.
+     * @param {Object|null} admission Server-resolved operator authority.
+     * @returns {Promise<Object>} Bounded pending, retired or refused result.
+     */
+    async fleetManagedRemoval(params, admission) {
+        const parsed = parseManagedRemovalRequest(params);
+        if (!parsed) return {state: 'refused', code: 'removal-result-invalid'};
+        const {target, registry} = this.managedRemovalOwner ?? {};
+        if (!target || !registry) return {state: 'refused', code: 'removal-publication-unavailable'};
+        if (parsed.target && (target.planeId !== parsed.target.planeId || target.dataRoot !== parsed.target.dataRoot)) {
+            return {state: 'refused', code: 'removal-target-mismatch'};
+        }
+
+        const {phase, removal} = parsed, {seatId, incarnation, removalId} = removal;
+        const ownerPrincipal = admission?.ownerPrincipal ?? null;
+        if (!ownerPrincipal) return {state: 'refused', code: 'removal-operator-refused'};
+
+        let result;
+        if (phase === 'prepare') {
+            result = registry.beginAgentRemoval(seatId, {removalId, expectedIncarnation: incarnation, ownerPrincipal});
+        } else {
+            const pending = registry.getPendingRemovals().find(row => row.removalId === removalId && row.incarnation === incarnation && row.seatId === seatId);
+            if (pending && !pending.subject && pending.ownerPrincipal === ownerPrincipal && registry.operatesSeat(ownerPrincipal, seatId).operates) {
+                try {
+                    const captured = await registry.captureSeatPublicationSubject(seatId);
+                    if (captured?.state !== 'available') return {state: 'refused', code: 'removal-subject-unproved'};
+                } catch {
+                    return {state: 'refused', code: 'removal-subject-unproved'};
+                }
+            }
+            result = registry.completeAgentRemoval(removal, {ownerPrincipal});
+        }
+
+        return result?.state === 'pending' || result?.state === 'retired'
+            ? {state: result.state, seatId, incarnation, removalId, target}
+            : {state: 'refused', code: result?.code ?? 'removal-result-invalid'};
     }
 }
 

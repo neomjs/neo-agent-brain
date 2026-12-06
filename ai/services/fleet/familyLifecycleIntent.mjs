@@ -1,5 +1,6 @@
 import {createHash}                                   from 'node:crypto';
 import fs                                             from 'node:fs';
+import {normalizeExpectedPlaneTarget}                from './mcpWireParsing.mjs';
 import {stringifyCanonicalJson}                       from '../shared/canonicalJson.mjs';
 import {familyQueueKey, familySubjectStateKey}        from '../shared/identityPublicationKeys.mjs';
 import {isIdentityPublicationIdentifier,
@@ -32,6 +33,11 @@ function isPlainExact(value, keys) {
     }
     const own = Reflect.ownKeys(value);
     return own.length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+/** @summary Gives an exact canonical removal the same id after a lost prepare reply. */
+export function relayRemovalOperationId(seatId, incarnation) {
+    return createHash('sha256').update(stringifyCanonicalJson(['fleet-managed-removal', seatId, incarnation])).digest('hex');
 }
 
 /** @summary Checks a finite non-negative integer timestamp representable by Date. */
@@ -150,7 +156,8 @@ export function normalizeStoredTransition(raw) {
         !isIdentityPublicationIdentifier(raw.removal.operationId) ||
         !isValidTime(raw.removal.completedAt) ||
         raw.removal.outcome !== 'removed' ||
-        raw.removal.completedAt > raw.effectiveAt) {
+        raw.removal.completedAt > raw.effectiveAt ||
+        (raw.ownerPrincipal != null && !isIdentityPublicationIdentifier(raw.ownerPrincipal))) {
         return null;
     }
 
@@ -164,6 +171,7 @@ export function normalizeStoredTransition(raw) {
             operationId: raw.removal.operationId,
             outcome    : 'removed'
         },
+        ...(raw.ownerPrincipal ? {ownerPrincipal: raw.ownerPrincipal} : {}),
         retainedOperationId,
         seatId             : raw.seatId,
         subject
@@ -176,9 +184,9 @@ export function normalizeStoredTransition(raw) {
  * @returns {Object|null} Detached normalized pending removal, or `null` when malformed.
  */
 export function normalizeStoredPendingRemoval(raw) {
-    if (!isPlainExact(raw, ['createdAt', 'incarnation', 'removalId', 'retireOperationId', 'seatId', 'subject'])) {
-        return null;
-    }
+    const keys = ['createdAt', 'incarnation', 'removalId', 'retireOperationId', 'seatId', 'subject'];
+    if (raw?.ownerPrincipal != null) keys.push('ownerPrincipal');
+    if (!isPlainExact(raw, keys) || (raw.ownerPrincipal != null && !isIdentityPublicationIdentifier(raw.ownerPrincipal))) return null;
     if (!isIdentityPublicationIdentifier(raw.removalId) ||
         !isIdentityPublicationIdentifier(raw.retireOperationId) ||
         !isIdentityPublicationIdentifier(raw.seatId) ||
@@ -193,6 +201,7 @@ export function normalizeStoredPendingRemoval(raw) {
         createdAt        : raw.createdAt,
         incarnation      : raw.incarnation,
         removalId        : raw.removalId,
+        ...(raw.ownerPrincipal ? {ownerPrincipal: raw.ownerPrincipal} : {}),
         retireOperationId: raw.retireOperationId,
         seatId           : raw.seatId,
         subject
@@ -233,6 +242,25 @@ export function validateCompletedRemovalResult(result) {
         seatId           : result.seatId,
         valid            : true
     });
+}
+
+/**
+ * @summary Parses the plane's closed two-phase managed removal request. Operator authority comes from
+ * Fleet transport admission, outside this payload.
+ */
+export function parseManagedRemovalRequest(value) {
+    if (!isPlainExact(value, ['phase', 'removal', 'target'])) return null;
+    const target = normalizeExpectedPlaneTarget(value.target), {phase, removal} = value;
+    if (phase !== 'prepare' && phase !== 'complete') return null;
+    if (!target && (phase !== 'prepare' || value.target !== null)) return null;
+    if (phase === 'prepare') {
+        if (!isPlainExact(removal, ['seatId', 'incarnation', 'removalId']) ||
+            !Object.values(removal).every(isIdentityPublicationIdentifier)) return null;
+        return freeze({phase, removal: {...removal}, target});
+    }
+
+    const {valid, ...result} = validateCompletedRemovalResult(removal);
+    return valid ? freeze({phase, removal: result, target}) : null;
 }
 
 /**
