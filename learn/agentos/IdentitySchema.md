@@ -484,8 +484,12 @@ JS
 
 ### Read and confirm a seat family from Agent Detail
 
-Send `fleetSeatFamilyDetail({seatId})` through the local Fleet bridge. The host resolves the
-registered mirror's canonical incarnation and supplies the connection's Fleet credential. The
+Send `fleetSeatFamilyDetail({seatId})` through the local Fleet bridge (`fleetBridgeServer.mjs`). Only
+that server-proved local cockpit entry accepts `{seatId}` / `{seatId, includeKnownFamilies: true}`
+shorthand (resolving the local mirror's canonical incarnation and target before relaying over
+`planeFleetClient`, or resolving against the local registry and wired plane target in own-plane mode);
+the canonical plane `/fleet` route (`fleetServer.mjs`) always requires the exact
+`{seatId, incarnation, target, includeKnownFamilies?}` query and fails closed on shorthand. The
 composed plane reads one qualified Memory Core snapshot and joins Fleet's pending lifecycle state.
 The result distinguishes `unconfirmed-seat`, `ambiguous-seats`, `membership-unknown`, `proposed`,
 and `retirement-pending`. It includes the affected seats, the effective classification and its

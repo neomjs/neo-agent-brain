@@ -13,9 +13,9 @@ import {
 export const SEAT_CREATING_METHODS = Object.freeze(['defineAgent']);
 
 /**
- * The verbs that receive the server-stamped admission (`{ownerPrincipal}`) as their second argument:
+ * The verbs that receive the server-stamped admission (`{ownerPrincipal?, localCockpit?}`) as their second argument:
  * seat creation, manual family acts and Detail authority reads, and completed managed removal, so caller params never supply
- * provenance or operator authority.
+ * provenance, operator authority, or local-cockpit trust.
  * @type {String[]}
  */
 export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail', 'fleetManagedRemoval']);
@@ -36,9 +36,11 @@ export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmS
  *                                   object for `defineAgent`, an id string for the lifecycle ops,
  *                                   omitted for `listAgents` / `fleetStatus`.
  * @param {Object} [bridge=FleetControlBridge] The control surface; inject a stub in tests.
- * @param {Object|null} [admission=null] `{ownerPrincipal}` from the admitted request context. Only a
+ * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal?, localCockpit?}` from the admitted transport.
+ *     Only the local cockpit ingress (`fleetBridgeServer.mjs`) stamps `localCockpit: true`; the canonical plane
+ *     transport (`dispatchFleetS1Request`) supplies only `{ownerPrincipal}`. Only a
  *     {@link ADMISSION_BEARING_METHODS} verb receives it, as its second argument, so operator
- *     authority comes from admission.
+ *     authority and local-cockpit shorthand trust come solely from server admission.
  * @returns {Promise<Object>} Versioned finite-state response envelope.
  */
 export async function dispatchFleetRequest(request = {}, bridge = FleetControlBridge, admission = null) {

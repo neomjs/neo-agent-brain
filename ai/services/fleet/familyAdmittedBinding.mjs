@@ -607,7 +607,7 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
         });
     }
 
-    return Object.freeze({
+    const reader = Object.freeze({
         /**
          * @summary Reads current admitted membership and pending transitions for exact launch binding.
          * @param {Object} params Closed binding query.
@@ -617,36 +617,24 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
 
         /**
          * @summary Reads an exact seat's canonical family and the admitted operator's available acts.
-         * @param {Object} params Canonical exact binding query or closed own-plane `{seatId, includeKnownFamilies?}` query.
+         * @param {Object} params Closed canonical `{seatId, incarnation, target, includeKnownFamilies?}` query.
          * @param {Object|null} admission Server-resolved principal from Fleet transport.
          * @returns {Promise<Readonly<Object>>}
          */
         async readSeatFamilyDetail(params, admission) {
-            let   query      = parseSeatFamilyDetailQuery(params);
-            const localQuery = query ? null : parseSeatFamilyDetailHostQuery(params);
-            if (!query && !localQuery) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
-            const seatId          = query ? query.seatId : localQuery.seatId;
+            const query = parseSeatFamilyDetailQuery(params);
+            if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+            const {seatId, incarnation, target, includeKnownFamilies} = query;
+            const unavailable                                         = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
+            if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
+                return unavailable('target-mismatch');
+            }
             const readIncarnation = () => {
                 const definition = registry?.getDefinition?.(seatId);
                 return definition ? resolveSeatBindingIncarnation(seatId, definition) : null;
             };
-            let   incarnation = query?.incarnation ?? null;
-            const unavailable = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
             try {
-                if (!query) {
-                    const resolved = readIncarnation();
-                    query = resolved ? parseSeatFamilyDetailQuery({
-                        seatId, incarnation: resolved, target: normalizedTarget,
-                        ...(localQuery.includeKnownFamilies ? {includeKnownFamilies: true} : {})
-                    }) : null;
-                    if (!query) return unavailable('local-binding-unproved');
-                    incarnation = query.incarnation;
-                }
-                const {target, includeKnownFamilies} = query;
-                if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
-                    return unavailable('target-mismatch');
-                }
-                const before = localQuery ? incarnation : readIncarnation();
+                const before = readIncarnation();
                 if (before && before !== incarnation) return unavailable('selection-changed');
                 const result = await readBinding({seatId, incarnation, target: normalizedTarget},
                     facts => projectSeatFamilyDetail({...facts, includeKnownFamilies, ownerPrincipal: admission?.ownerPrincipal, registry}));
@@ -666,8 +654,36 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
             } catch {
                 return unavailable('family-detail-unavailable');
             }
+        },
+
+        /**
+         * @summary Resolves a server-proved local cockpit `{seatId, includeKnownFamilies?}` query against
+         * the local registry and wired plane target, then delegates to the canonical exact reader.
+         * @param {Object} params Closed local cockpit query or canonical exact binding query.
+         * @param {Object|null} admission Server-stamped local cockpit admission (`{localCockpit: true, ownerPrincipal?}`).
+         * @returns {Promise<Readonly<Object>>}
+         */
+        async readLocalSeatFamilyDetail(params, admission) {
+            if (parseSeatFamilyDetailQuery(params)) return reader.readSeatFamilyDetail(params, admission);
+            const localQuery = parseSeatFamilyDetailHostQuery(params);
+            if (!localQuery) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+            const {seatId, includeKnownFamilies} = localQuery;
+            const unavailable                    = code => seatFamilyDetailUnavailable({seatId, target: normalizedTarget, code});
+            try {
+                const definition  = registry?.getDefinition?.(seatId),
+                      incarnation = definition ? resolveSeatBindingIncarnation(seatId, definition) : null,
+                      query       = incarnation ? parseSeatFamilyDetailQuery({
+                          seatId, incarnation, target: normalizedTarget,
+                          ...(includeKnownFamilies ? {includeKnownFamilies: true} : {})
+                      }) : null;
+                return query ? reader.readSeatFamilyDetail(query, admission) : unavailable('local-binding-unproved');
+            } catch {
+                return unavailable('family-detail-unavailable');
+            }
         }
     });
+
+    return reader;
 }
 
 /**

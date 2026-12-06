@@ -267,7 +267,11 @@ export function startFleetBridgeServer({
             // dispatch never throws (it returns a fail-closed envelope), but guard the transport
             // anyway — and never leak a raw error / stack to the client.
             let envelope;
-            const work = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request)));
+            const cockpitAdmission = Object.freeze({
+                localCockpit: true,
+                ...(viewerContext.ownerPrincipal ? {ownerPrincipal: viewerContext.ownerPrincipal} : {})
+            });
+            const work = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request, undefined, cockpitAdmission)));
             pending.add(work);
 
             try {

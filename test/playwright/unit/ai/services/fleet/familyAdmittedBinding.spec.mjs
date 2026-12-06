@@ -30,8 +30,13 @@ import {
     wireAdmittedBindingReader
 }                                               from '../../../../../../ai/services/fleet/familyAdmittedBinding.mjs';
 import {openFamilyPublicationJournal} from '../../../../../../ai/services/fleet/familyPublicationJournal.mjs';
+import {dispatchFleetRequest}         from '../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {startFleetBridgeServer}       from '../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
 import {startFleetServer}             from '../../../../../../ai/services/fleet/fleetServer.mjs';
 import {createPlaneFleetClient}       from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
+import {generateLocalBearerToken}     from '../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
+import RequestContextService          from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
+import {createFleetWireRequest}       from '../../../../../../src/fleet/contract/wire.mjs';
 import {compileFoundingFamilySeed}    from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {stringifyCanonicalJson}       from '../../../../../../ai/services/shared/canonicalJson.mjs';
 import {
@@ -477,16 +482,25 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
         });
     });
 
-    test('own-plane fleetSeatFamilyDetail accepts closed seatId-only queries while keeping canonical relay validation and fail-closed guards (#2140)', async () => {
-        const owner    = 'owner:test:1001',
-              binding  = makeSubjectRecord(),
-              snapshot = makeSnapshot({subjects: [binding]});
+    test('own-plane fleetSeatFamilyDetail accepts closed seatId-only queries on the local cockpit ingress while keeping the canonical plane transport strictly canonical (#2140)', async () => {
+        const owner           = 'owner:test:1001',
+              binding         = makeSubjectRecord(),
+              snapshot        = makeSnapshot({subjects: [binding]}),
+              fleetSurfacePat = 'ghp_canonical_plane_surface_token',
+              cockpitBearer   = generateLocalBearerToken(),
+              nonOpBearer     = generateLocalBearerToken(),
+              cockpitOrigin   = 'http://127.0.0.1:8080',
+              canonicalRoot   = path.join(tempRoot, 'canonical-detail-transport'),
+              canonicalFleet  = path.join(canonicalRoot, 'fleet'),
+              canonicalAgents = path.join(canonicalRoot, 'agents');
         snapshot.founding = compileFoundingFamilySeed({
             identities: [{id: '@seat-a', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}],
             subjects  : [{identityKey: '@seat-a', subject: SUBJECT_A}]
         });
         snapshot.subjects.shift();
         snapshot.counts.subjects--;
+        fs.mkdirSync(canonicalFleet, {recursive: true, mode: 0o700});
+        fs.mkdirSync(canonicalAgents, {recursive: true, mode: 0o700});
 
         let currentIncarnation = 'inc-a-1',
             mutateDuringRead   = false,
@@ -503,106 +517,190 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
             readPublicationPendingState: () => ({state: 'available', pendingRemovals: [], transitions: []}),
             operatesSeat               : principal => ({operates: principal === owner})
         };
+        const readSnapshot = async () => {
+            if (mutateDuringRead) {
+                currentIncarnation = 'inc-a-replaced';
+            }
+            return {state: 'available', snapshot};
+        };
 
         try {
             FleetControlBridge.planeFleet = null;
+
+            // AC-2 (canonical HTTP transport): startFleetServer (/fleet via dispatchFleetS1Request) refuses seatId-only
+            // and spoofed-localCockpit queries while enforcing exact canonical binding, target-mismatch, and selection-changed.
+            const canonicalServer = await startFleetServer({
+                admittedBinding: {journal: {listEntries: () => []}, readSnapshot, registry},
+                aiConfig       : makeFleetConfig({agentsRoot: canonicalAgents, dataDir: canonicalFleet}),
+                authService    : {
+                    setupPreCors() {},
+                    async setup({app}) {
+                        app.use((req, res, next) => {
+                            if (req.headers.authorization !== `Bearer ${fleetSurfacePat}`) {
+                                res.status(401).json({error: 'unauthorized'});
+                                return;
+                            }
+                            req.auth = {userId: 'plane-relay', source: 'fleet-ingress'};
+                            next();
+                        });
+                    }
+                },
+                host            : '127.0.0.1',
+                logger          : {error() {}, info() {}, warn() {}},
+                planeGuard      : () => ({dataRoot: FIXTURE_TARGET.dataRoot, planeId: FIXTURE_TARGET.planeId}),
+                port            : 0,
+                transportService: {computeAllowedHosts: () => ['127.0.0.1'], installCors() {}}
+            });
+            try {
+                const canonicalUrl = `http://127.0.0.1:${canonicalServer.address().port}/fleet`,
+                      postPlane    = async params => {
+                          const response = await fetch(canonicalUrl, {
+                              method : 'POST',
+                              headers: {Authorization: `Bearer ${fleetSurfacePat}`, 'Content-Type': 'application/json'},
+                              body   : JSON.stringify(createFleetWireRequest('fleetSeatFamilyDetail', params))
+                          });
+                          expect(response.status).toBe(200);
+                          return (await response.json()).result;
+                      };
+
+                for (const shortOrSpoofed of [
+                    {seatId: 'seat-a'},
+                    {seatId: 'seat-a', includeKnownFamilies: true},
+                    {seatId: 'seat-a', localCockpit: true}
+                ]) {
+                    expect(await postPlane(shortOrSpoofed))
+                        .toMatchObject({state: 'unavailable', code: 'invalid-family-detail-query', canConfirm: false});
+                }
+
+                expect(await postPlane({seatId: 'seat-a', incarnation: 'inc-a-1', target: FIXTURE_TARGET}))
+                    .toMatchObject({seatId: 'seat-a', incarnation: 'inc-a-1', target: FIXTURE_TARGET, state: 'unconfirmed-seat', canConfirm: false});
+
+                expect(await postPlane({seatId: 'seat-a', incarnation: 'inc-a-1', target: {planeId: 'other-plane', dataRoot: '/other'}}))
+                    .toMatchObject({state: 'unavailable', code: 'target-mismatch', canConfirm: false});
+
+                expect(await postPlane({seatId: 'seat-a', incarnation: 'inc-stale', target: FIXTURE_TARGET}))
+                    .toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
+            } finally {
+                await new Promise(resolve => canonicalServer.close(resolve));
+            }
+
+            // AC-1 & AC-3 (local cockpit HTTP transport): startFleetBridgeServer stamps server-proved localCockpit
+            // admission and resolves closed {seatId} / {seatId, includeKnownFamilies: true} queries on the own-plane bridge.
             wireAdmittedBindingReader({
                 bridge : FleetControlBridge,
                 target : FIXTURE_TARGET,
                 journal: {listEntries: () => []},
                 registry,
-                async readSnapshot() {
-                    if (mutateDuringRead) {
-                        currentIncarnation = 'inc-a-replaced';
-                    }
-                    return {state: 'available', snapshot};
-                }
+                readSnapshot
             });
 
-            // AC-1: own-plane {seatId} resolves local incarnation + wired target and omits knownFamilies when not requested
-            const detail = await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-a'}, {ownerPrincipal: owner});
-            expect(detail).toMatchObject({
-                seatId           : 'seat-a',
-                incarnation      : 'inc-a-1',
-                target           : FIXTURE_TARGET,
-                state            : 'unconfirmed-seat',
-                canConfirm       : true,
-                classification   : {state: 'classified', family: 'gpt', origin: 'founding'},
-                activeDeclaration: null
-            });
-            expect(Object.hasOwn(detail, 'knownFamilies')).toBe(false);
-
-            // AC-1: own-plane {seatId, includeKnownFamilies: true} includes exact knownFamilies for operating principal only
-            const withChooser = await FleetControlBridge.fleetSeatFamilyDetail(
-                {seatId: 'seat-a', includeKnownFamilies: true},
-                {ownerPrincipal: owner}
-            );
-            expect(withChooser).toMatchObject({
-                seatId          : 'seat-a',
-                incarnation     : 'inc-a-1',
-                target          : FIXTURE_TARGET,
-                canConfirm      : true,
-                knownFamilies   : ['gpt'],
-                knownFamilyCount: 1
-            });
-
-            const nonOperator = await FleetControlBridge.fleetSeatFamilyDetail(
-                {seatId: 'seat-a', includeKnownFamilies: true},
-                {ownerPrincipal: 'owner:other:9999'}
-            );
-            expect(nonOperator.canConfirm).toBe(false);
-            expect(Object.hasOwn(nonOperator, 'knownFamilies')).toBe(false);
-
-            // AC-1: mid-read incarnation change fences own-plane reads as selection-changed
-            mutateDuringRead = true;
-            const raced = await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-a'}, {ownerPrincipal: owner});
-            expect(raced).toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
-            mutateDuringRead   = false;
-            currentIncarnation = 'inc-a-1';
-
-            // AC-2: canonical relay queries retain exact-key, target-mismatch, and selection-changed checks
-            const canonical = await FleetControlBridge.fleetSeatFamilyDetail(
-                {seatId: 'seat-a', incarnation: 'inc-a-1', target: FIXTURE_TARGET},
-                {ownerPrincipal: owner}
-            );
-            expect(canonical).toMatchObject({seatId: 'seat-a', incarnation: 'inc-a-1', state: 'unconfirmed-seat', canConfirm: true});
-
-            expect(await FleetControlBridge.fleetSeatFamilyDetail(
-                {seatId: 'seat-a', incarnation: 'inc-a-1', target: {planeId: 'other-plane', dataRoot: '/other'}},
-                {ownerPrincipal: owner}
-            )).toMatchObject({state: 'unavailable', code: 'target-mismatch', canConfirm: false});
-
-            expect(await FleetControlBridge.fleetSeatFamilyDetail(
-                {seatId: 'seat-a', incarnation: 'inc-stale', target: FIXTURE_TARGET},
-                {ownerPrincipal: owner}
-            )).toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
-
-            // AC-3: malformed queries fail closed with invalid-family-detail-query
-            const customProto = Object.assign(Object.create({inherited: true}), {seatId: 'seat-a'});
-            for (const bad of [
-                null,
-                [],
-                {seatId: ' bad '},
-                {seatId: 'seat-a', extra: true},
-                {seatId: 'seat-a', includeKnownFamilies: false},
-                {seatId: 'seat-a', incarnation: 'inc-a-1'},
-                {seatId: 'seat-a', target: FIXTURE_TARGET},
-                customProto
-            ]) {
-                expect(await FleetControlBridge.fleetSeatFamilyDetail(bad, {ownerPrincipal: owner}))
-                    .toMatchObject({state: 'unavailable', code: 'invalid-family-detail-query', canConfirm: false});
-            }
-
-            // AC-3: absent local registry seat fails closed with local-binding-unproved; local-only seat stays binding-not-admitted
-            expect(await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-missing'}, {ownerPrincipal: owner}))
-                .toMatchObject({seatId: 'seat-missing', incarnation: null, target: FIXTURE_TARGET, state: 'unavailable', code: 'local-binding-unproved', canConfirm: false});
-            expect(await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-local-only'}, {ownerPrincipal: owner}))
-                .toMatchObject({seatId: 'seat-local-only', target: FIXTURE_TARGET, state: 'unavailable', code: 'binding-not-admitted', canConfirm: false});
-
-            // Registry errors stay bounded (never throw)
-            throwOnRegistry = true;
+            // Direct unprivileged bridge call without localCockpit admission refuses short queries fail-closed.
             expect(await FleetControlBridge.fleetSeatFamilyDetail({seatId: 'seat-a'}, {ownerPrincipal: owner}))
-                .toMatchObject({seatId: 'seat-a', target: FIXTURE_TARGET, state: 'unavailable', code: 'family-detail-unavailable', canConfirm: false});
+                .toMatchObject({state: 'unavailable', code: 'invalid-family-detail-query', canConfirm: false});
+
+            const cockpitServer = await startFleetBridgeServer({
+                port          : 0,
+                bearerToken   : cockpitBearer,
+                allowedOrigins: [cockpitOrigin],
+                viewerContext : {userId: 'operator-a', agentIdentityNodeId: '@operator-a', ownerPrincipal: owner},
+                runInContext  : (context, fn) => RequestContextService.run(context, fn),
+                dispatch      : dispatchFleetRequest
+            });
+            const nonOpServer = await startFleetBridgeServer({
+                port          : 0,
+                bearerToken   : nonOpBearer,
+                allowedOrigins: [cockpitOrigin],
+                viewerContext : {userId: 'other-user', agentIdentityNodeId: '@other-user', ownerPrincipal: 'owner:other:9999'},
+                runInContext  : (context, fn) => RequestContextService.run(context, fn),
+                dispatch      : dispatchFleetRequest
+            });
+            try {
+                const postCockpit = async (srv, token, params) => {
+                    const response = await fetch(`http://127.0.0.1:${srv.address().port}/fleet`, {
+                        method : 'POST',
+                        headers: {
+                            Authorization : `Bearer ${token}`,
+                            Origin        : cockpitOrigin,
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify(createFleetWireRequest('fleetSeatFamilyDetail', params))
+                    });
+                    expect(response.status).toBe(200);
+                    return (await response.json()).result;
+                };
+
+                // AC-1: own-plane {seatId} resolves local incarnation + wired target and omits knownFamilies when not requested
+                const detail = await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-a'});
+                expect(detail).toMatchObject({
+                    seatId           : 'seat-a',
+                    incarnation      : 'inc-a-1',
+                    target           : FIXTURE_TARGET,
+                    state            : 'unconfirmed-seat',
+                    canConfirm       : true,
+                    classification   : {state: 'classified', family: 'gpt', origin: 'founding'},
+                    activeDeclaration: null
+                });
+                expect(Object.hasOwn(detail, 'knownFamilies')).toBe(false);
+
+                // AC-1: own-plane {seatId, includeKnownFamilies: true} includes exact knownFamilies for operating principal only
+                const withChooser = await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-a', includeKnownFamilies: true});
+                expect(withChooser).toMatchObject({
+                    seatId          : 'seat-a',
+                    incarnation     : 'inc-a-1',
+                    target          : FIXTURE_TARGET,
+                    canConfirm      : true,
+                    knownFamilies   : ['gpt'],
+                    knownFamilyCount: 1
+                });
+
+                const nonOperator = await postCockpit(nonOpServer, nonOpBearer, {seatId: 'seat-a', includeKnownFamilies: true});
+                expect(nonOperator.canConfirm).toBe(false);
+                expect(Object.hasOwn(nonOperator, 'knownFamilies')).toBe(false);
+
+                // AC-1: mid-read incarnation change fences own-plane cockpit reads as selection-changed
+                mutateDuringRead = true;
+                const raced = await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-a'});
+                expect(raced).toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
+                mutateDuringRead   = false;
+                currentIncarnation = 'inc-a-1';
+
+                // AC-2: canonical queries over the local cockpit also preserve target-mismatch and selection-changed checks
+                expect(await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-a', incarnation: 'inc-a-1', target: {planeId: 'other-plane', dataRoot: '/other'}}))
+                    .toMatchObject({state: 'unavailable', code: 'target-mismatch', canConfirm: false});
+                expect(await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-a', incarnation: 'inc-stale', target: FIXTURE_TARGET}))
+                    .toMatchObject({state: 'unavailable', code: 'selection-changed', canConfirm: false});
+
+                // AC-3: malformed queries fail closed with invalid-family-detail-query
+                for (const bad of [
+                    null,
+                    [],
+                    {seatId: ' bad '},
+                    {seatId: 'seat-a', extra: true},
+                    {seatId: 'seat-a', includeKnownFamilies: false},
+                    {seatId: 'seat-a', incarnation: 'inc-a-1'},
+                    {seatId: 'seat-a', target: FIXTURE_TARGET}
+                ]) {
+                    expect(await postCockpit(cockpitServer, cockpitBearer, bad))
+                        .toMatchObject({state: 'unavailable', code: 'invalid-family-detail-query', canConfirm: false});
+                }
+                const customProto = Object.assign(Object.create({inherited: true}), {seatId: 'seat-a'});
+                expect(await FleetControlBridge.fleetSeatFamilyDetail(customProto, {localCockpit: true, ownerPrincipal: owner}))
+                    .toMatchObject({state: 'unavailable', code: 'invalid-family-detail-query', canConfirm: false});
+
+                // AC-3: absent local registry seat fails closed with local-binding-unproved; local-only seat stays binding-not-admitted
+                expect(await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-missing'}))
+                    .toMatchObject({seatId: 'seat-missing', incarnation: null, target: FIXTURE_TARGET, state: 'unavailable', code: 'local-binding-unproved', canConfirm: false});
+                expect(await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-local-only'}))
+                    .toMatchObject({seatId: 'seat-local-only', target: FIXTURE_TARGET, state: 'unavailable', code: 'binding-not-admitted', canConfirm: false});
+
+                // Registry errors stay bounded (never throw)
+                throwOnRegistry = true;
+                expect(await postCockpit(cockpitServer, cockpitBearer, {seatId: 'seat-a'}))
+                    .toMatchObject({seatId: 'seat-a', target: FIXTURE_TARGET, state: 'unavailable', code: 'family-detail-unavailable', canConfirm: false});
+            } finally {
+                await new Promise(resolve => cockpitServer.close(resolve));
+                await new Promise(resolve => nonOpServer.close(resolve));
+            }
         } finally {
             FleetControlBridge.planeFleet            = savedPlaneFleet;
             FleetControlBridge.admittedBindingReader = savedReader;

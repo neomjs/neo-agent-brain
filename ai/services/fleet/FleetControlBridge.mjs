@@ -2412,16 +2412,18 @@ class FleetControlBridge extends Base {
 
     /**
      * @summary Reads seat family Detail over the canonical transport, fencing a relayed result to
-     * the same local mirror, connection and independently held target.
+     * the same local mirror, connection and independently held target. In own-plane mode, only a
+     * server-proved local cockpit admission (`{localCockpit: true}`) resolves `{seatId}` shorthand;
+     * canonical plane callers must supply the exact `{seatId, incarnation, target}` tuple.
      * @param {Object} params Host request `{seatId}` or canonical exact binding query.
-     * @param {Object|null} [admission=null] Server-stamped operator provenance.
+     * @param {Object|null} [admission=null] Server-stamped operator/ingress provenance (`{ownerPrincipal?, localCockpit?}`).
      * @returns {Promise<Readonly<Object>>}
      */
     async fleetSeatFamilyDetail(params, admission = null) {
         const client = this.planeFleet;
         if (!client) {
-            return this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
-                seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
+            const read = admission?.localCockpit === true ? 'readLocalSeatFamilyDetail' : 'readSeatFamilyDetail';
+            return this.admittedBindingReader?.[read]?.(params, admission) ?? seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
         }
         const hostQuery = parseSeatFamilyDetailHostQuery(params);
         if (!hostQuery) {
