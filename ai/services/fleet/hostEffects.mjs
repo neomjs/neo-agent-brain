@@ -276,6 +276,33 @@ export function renderEnvFile(entries) {
 }
 
 /**
+ * @summary Sets env entries in a carrier its operator writes by hand and leaves every other line as it is:
+ * an entry replaces its key's first line, drops that key's later lines, and is appended when absent.
+ * @param {String} text The carrier's current content.
+ * @param {Object} entries Env names to single-line values, checked as {@link renderEnvFile} checks them.
+ * @returns {String}
+ */
+export function patchEnvFile(text, entries) {
+    const rendered = new Map(renderEnvFile(entries).split('\n').filter(Boolean).map(line => [line.slice(0, line.indexOf('=')), line]));
+    const lines    = text.split('\n'), out = [];
+
+    if (lines.at(-1) === '') lines.pop();
+
+    for (const line of lines) {
+        const key = line.match(/^([A-Z][A-Z0-9_]*)=/)?.[1];
+
+        if (!rendered.has(key)) {
+            out.push(line);
+        } else if (rendered.get(key) !== null) {
+            out.push(rendered.get(key));
+            rendered.set(key, null);
+        }
+    }
+
+    return [...out, ...[...rendered.values()].filter(Boolean)].map(line => `${line}\n`).join('');
+}
+
+/**
  * @summary The identity of one application of an effect: the digest of its full input. The same effect
  * applied again with the same input is a resume and never re-runs; a different input is a new application.
  * @param {*} input
@@ -296,7 +323,14 @@ export function effectInputKey(effectId, input, effects = hostEffectHandlers) {
     return effects[effectId]?.key ? effects[effectId].key(input) : effectInputDigest(input);
 }
 
-async function writeOwnerOnly(filePath, content, host) {
+/**
+ * @summary Writes one file owner-only (`0600`) and atomically, creating its directory owner-only.
+ * @param {String} filePath Absolute path.
+ * @param {String} content
+ * @param {Object} host
+ * @returns {Promise<String>} The content digest.
+ */
+export async function writeOwnerOnly(filePath, content, host) {
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
         throw new Error(`hostEffects: '${filePath}' is not an absolute path.`);
     }

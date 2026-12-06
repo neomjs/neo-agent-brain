@@ -276,6 +276,19 @@ an exact retry retains its original installation provenance. A failed boot consu
 publication and snapshot reads unavailable, while the read-only lineage witness remains available
 for reconciliation. Graph failures do not remove the server's WAL-local tools.
 
+Setup's class 9 writes the founding line beside BOOT from its first carrier write, so a resumed run
+keeps its input, and every later rewrite preserves a valid line. The input is the operator's reviewed
+file (`--identity-founding <file>`), else the line the carrier holds, else the empty seed on a plane
+setup itself creates. Only the measured absence of the plane's primary store volume proves that: a
+stopped plane keeps its volume and answers no lineage. Any other plane refuses
+`founding-input-required` before writing, and a seed other than the installed one refuses
+`founding-source-conflict`, because the install is one-way.
+Compose passes the line with a `:-null` default. Class 9 completes when the snapshot shows the input's
+founding digest. Until the Fleet publisher admits a baseline that digest is all the snapshot shows, so
+an installed founding never means restored reviews. A plane its operator composes by hand gets the
+same trust through `firstRun.mjs --publication-only`, which changes only the carrier's publication
+keys and recomposes through the running plane's own compose files.
+
 [AuthService](../../ai/mcp/server/shared/services/AuthService.mjs) owns
 `POST /identity/family-publications`, after the common host/origin/CORS guards and before ordinary
 bearer middleware. Its fixed vendor-media parser admits the complete bounded compact carrier without

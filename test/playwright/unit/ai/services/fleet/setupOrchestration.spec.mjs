@@ -23,7 +23,7 @@ import {
     withClass9Failure,
     withReceipt
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
-import {expectedLineageHead}                               from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
+import {EMPTY_FOUNDING_TEXT, expectedLineageHead}          from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
 import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
 import {compileIdentityPublicationBoot}                    from '../../../../../../ai/services/memory-core/helpers/identityPublicationBoot.mjs';
 import {extractReceiverDeclaration, parseLaunchAgentPlist} from '../../../../../../ai/services/fleet/wakeReceiverPlist.mjs';
@@ -1114,6 +1114,14 @@ test.describe('setupOrchestration', () => {
                     addMemory  : async function(content) { this.written = content.prompt; return {id: 'mem-1', sessionId: 's', timestamp: 't-1'}; },
                     recentTurns: async function() { return {count: 1, turns: [{id: 'mem-1', prompt: this.written}], nextCursor: null}; },
                     recall     : async function() { return {count: 1, results: [{id: 'mem-1', prompt: this.written}]}; },
+                    // the plane before a baseline: once bound with a founding line, it shows that founding's digest only
+                    publicationSnapshot: async () => {
+                        const env = await fs.readFile(run.layout.envFile, 'utf8').catch(() => '');
+                        const boot = env.match(/^NEO_IDENTITY_PUBLICATION_BOOT=(.*)$/m)?.[1], founding = env.match(/^NEO_IDENTITY_PUBLICATION_FOUNDING=(.*)$/m)?.[1];
+                        return founding && boot && boot !== 'null' && JSON.parse(boot).trust
+                            ? {state: 'unavailable', code: 'membership-unknown', publicationObservation: {founding: {digest: JSON.parse(founding).seed.digest, revision: 1}}}
+                            : {state: 'unavailable', code: 'publication-not-provisioned'};
+                    },
                     close      : async () => {}
                 };
 
@@ -1184,6 +1192,7 @@ test.describe('setupOrchestration', () => {
                         createPlaneClient: plane,
                         publication      : {
                             setupRoot,
+                            founding   : EMPTY_FOUNDING_TEXT,
                             readLineage: async () => lineageFailure
                         }
                     });
@@ -1252,6 +1261,7 @@ test.describe('setupOrchestration', () => {
                 createPlaneClient: plane,
                 publication     : {
                     setupRoot,
+                    founding   : EMPTY_FOUNDING_TEXT,
                     readLineage: async () => ({state: 'unadmitted', code: 'publication-not-provisioned', target: mcTarget})
                 }
             });
@@ -1308,8 +1318,10 @@ test.describe('setupOrchestration', () => {
                 report          : () => {},
                 configSourcePath,
                 createPlaneClient: plane,
+                // the desktop broker's shape: no snapshot reader, so the run reads it through the consented plane client
                 publication     : {
                     setupRoot,
+                    founding   : EMPTY_FOUNDING_TEXT,
                     readLineage: async () => {
                         if (!mcBootText) {
                             return {state: 'unadmitted', code: 'publication-not-provisioned', target: mcTarget};

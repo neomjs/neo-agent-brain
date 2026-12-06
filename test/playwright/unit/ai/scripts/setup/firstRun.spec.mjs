@@ -14,8 +14,10 @@ import {
     observeRunningCompose,
     parseArgs,
     productionObservers,
+    readFoundingInput,
     renderText
 } from '../../../../../../ai/scripts/setup/firstRun.mjs';
+import {EMPTY_FOUNDING_TEXT, foundingCarrierText} from '../../../../../../ai/services/fleet/familyPublicationProvisioning.mjs';
 import {RECIPE_VERSION, evaluateRecipe}                                                                       from '../../../../../../ai/services/fleet/firstRunRecipe.mjs';
 import {composeInvocationDigest, createHost, persistSetupRecord}                                              from '../../../../../../ai/services/fleet/hostEffects.mjs';
 import {presets}                                                                                              from '../../../../../../ai/services/fleet/placementPresets.mjs';
@@ -502,6 +504,60 @@ test.describe('firstRun CLI', () => {
 
         expect(answers).toEqual({preset: 'hosted'});
         return expect(observers.done()).rejects.toThrow('kb unreachable');
+    });
+
+    test('--identity-founding is read whole before any write; --publication-only refuses without its inputs, without one running plane, or when that plane runs on another carrier', async () => {
+        const
+            root     = await fs.mkdtemp(path.join(os.tmpdir(), 'first-run-founding-')),
+            reviewed = path.join(root, 'reviewed.json'),
+            input    = {sourceRevision: 'reviewed-rev', seed: JSON.parse(EMPTY_FOUNDING_TEXT).seed};
+
+        try {
+            await fs.writeFile(reviewed, JSON.stringify(input, null, 4));
+            expect(await readFoundingInput(reviewed, fs)).toBe(foundingCarrierText(input));
+            expect(await readFoundingInput('empty', fs)).toBe(EMPTY_FOUNDING_TEXT);
+            await fs.writeFile(reviewed, JSON.stringify({...input, seed: {...input.seed, digest: 'sha256:0'}}));
+            await expect(readFoundingInput(reviewed, fs)).rejects.toThrow(/no valid reviewed/);
+
+            const stateRoot = path.join(root, 'state'), carrier = path.join(stateRoot, 'config', 'local-agent-os.env'), composeCalls = [];
+            const runCli = async (argv, labels = null, servedPlane = null) => {
+                const out = [], err = [];
+                const host = createHost({run: async (command, args) => {
+                    if (args[0] === 'compose') composeCalls.push(args);
+                    return {stdout: args[0] === 'ps' ? (labels ? 'cid-mc\n' : '') : JSON.stringify(labels ?? {}), stderr: ''};
+                }});
+                const io   = {host, stdout: {write: line => out.push(line)}, stderr: {write: line => err.push(line)}, env: {}, healthcheck: async () => ({plane: servedPlane, status: 'healthy'})};
+                const code = await main(['--state-root', stateRoot, ...argv], io);
+                return {code, stderr: err.join('')};
+            };
+
+            expect(await runCli(['--publication-only', '--identity-founding', 'empty'])).toMatchObject({code: 1, stderr: expect.stringContaining('needs --identity-founding')});
+            const flags = ['--publication-only', '--identity-founding', 'empty', '--plane-credential', path.join(root, 'pat')];
+            expect(await runCli(flags)).toMatchObject({code: 1, stderr: expect.stringContaining('runs 0 mc-server containers')});
+            expect(await runCli(flags, {
+                'com.docker.compose.project.config_files'    : '/plane/a.yml,/plane/b.yml,/retained/fragment.yml',
+                'com.docker.compose.project.environment_file': '/elsewhere/local-agent-os.env',
+                'com.docker.compose.project.working_dir'     : '/plane'
+            })).toMatchObject({code: 1, stderr: expect.stringContaining(`not on this state root's ${carrier}`)});
+
+            // the local compose project and carrier match, but the endpoint serves another plane: nothing is written
+            const handWritten = 'KB_MODE="as typed"\n', ownLabels = {
+                'com.docker.compose.project.config_files'    : '/plane/a.yml,/plane/b.yml',
+                'com.docker.compose.project.environment_file': carrier,
+                'com.docker.compose.project.working_dir'     : '/plane'
+            };
+            await fs.mkdir(path.dirname(carrier), {recursive: true});
+            await fs.writeFile(carrier, handWritten);
+            await fs.writeFile(path.join(root, 'pat'), 'plane-pat\n');
+            expect(await runCli(flags, ownLabels, {id: 'another-plane', dataRoot: '/elsewhere'}))
+                .toMatchObject({code: 1, stderr: expect.stringContaining('serves another-plane at /elsewhere')});
+            expect(await runCli(flags, ownLabels, null)).toMatchObject({code: 1, stderr: expect.stringContaining('no plane identity')});
+            expect(await fs.readFile(carrier, 'utf8')).toBe(handWritten);
+            expect(composeCalls).toHaveLength(0);
+            await expect(fs.access(path.join(stateRoot, 'setup'))).rejects.toThrow();
+        } finally {
+            await fs.rm(root, {recursive: true, force: true});
+        }
     });
 
     test('the production served-plane observer asks the plane the way its clients do: the Memory Core route, the consented credential as the bearer, the block as observed; no consent sends no bearer, and the recipe keeps the verdict', async () => {

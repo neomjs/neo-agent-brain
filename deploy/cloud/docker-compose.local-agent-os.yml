@@ -91,6 +91,8 @@ services:
       # `null` when unprovisioned). Holds public SPKI material only; private signing custody stays
       # mounted exclusively on `fleet-server`.
       NEO_IDENTITY_PUBLICATION_BOOT: ${NEO_IDENTITY_PUBLICATION_BOOT:-null}
+      # The reviewed founding payload `{sourceRevision, seed}` as canonical JSON, or `null`; installed once, immutably, on bound lineage.
+      NEO_IDENTITY_PUBLICATION_FOUNDING: ${NEO_IDENTITY_PUBLICATION_FOUNDING:-null}
     secrets:
       - mcp-auth-token
       - gemini-api-key
