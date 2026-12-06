@@ -30,9 +30,12 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
-import {admittedBindingRefusalReason, unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
+import {
+    admittedBindingRefusalReason, parseSeatFamilyDetailQuery, seatFamilyDetailUnavailable, unwiredAdmittedBindingResponse
+} from './familyAdmittedBindingContract.mjs';
+import {isIdentityPublicationIdentifier} from '../shared/identityPublicationOperation.mjs';
 import {parseManagedRemovalRequest}     from './familyLifecycleIntent.mjs';
-import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
+import {relayManualFamilyAct, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
@@ -2369,6 +2372,11 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Readonly<Object>>|Readonly<Object>}
      */
     confirmSeatFamily(params, admission = null) {
+        if (this.planeFleet) {
+            return relayManualFamilyAct('confirm', params,
+                seatId => this.getRegistry().getDefinition(seatId)?.planeBindingIncarnation,
+                request => this.planeFleet.confirmSeatFamily(request));
+        }
         return this.manualFamilyActHandler?.confirmSeatFamily?.(params, admission)
             ?? unwiredManualFamilyActResponse('confirm', params, admission)
     }
@@ -2382,6 +2390,11 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Readonly<Object>>|Readonly<Object>}
      */
     correctSeatFamily(params, admission = null) {
+        if (this.planeFleet) {
+            return relayManualFamilyAct('correct', params,
+                seatId => this.getRegistry().getDefinition(seatId)?.planeBindingIncarnation,
+                request => this.planeFleet.correctSeatFamily(request));
+        }
         return this.manualFamilyActHandler?.correctSeatFamily?.(params, admission)
             ?? unwiredManualFamilyActResponse('correct', params, admission)
     }
@@ -2395,6 +2408,42 @@ class FleetControlBridge extends Base {
     fleetAdmittedBinding(params) {
         return this.admittedBindingReader?.readAdmittedBinding?.(params)
             ?? unwiredAdmittedBindingResponse(params)
+    }
+
+    /**
+     * @summary Reads seat family Detail over the canonical transport, fencing a relayed result to
+     * the same local mirror, connection and independently held target.
+     * @param {Object} params Host request `{seatId}` or canonical exact binding query.
+     * @param {Object|null} [admission=null] Server-stamped operator provenance.
+     * @returns {Promise<Readonly<Object>>}
+     */
+    async fleetSeatFamilyDetail(params, admission = null) {
+        const client = this.planeFleet;
+        if (!client) {
+            return this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
+                seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
+        }
+        if (!params || Object.keys(params).length !== 1 || !Object.hasOwn(params, 'seatId') ||
+            !isIdentityPublicationIdentifier(params.seatId)) {
+            return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
+        }
+
+        const {seatId} = params;
+        const registry = this.getRegistry(), lifecycle = this.getManager().getLifecycleService();
+        const readQuery = () => parseSeatFamilyDetailQuery({
+            seatId,
+            incarnation: registry.getDefinition(seatId)?.planeBindingIncarnation,
+            target     : lifecycle.readStartBindingTarget?.(seatId) ?? null
+        });
+        const query = readQuery();
+        if (!query) return seatFamilyDetailUnavailable({seatId, code: 'local-binding-unproved'});
+        const result = await client.readSeatFamilyDetail(query);
+        const current = readQuery();
+        if (client !== this.planeFleet || current?.incarnation !== query.incarnation ||
+            current.target?.planeId !== query.target?.planeId || current.target?.dataRoot !== query.target?.dataRoot) {
+            return seatFamilyDetailUnavailable({...query, code: 'selection-changed'});
+        }
+        return result;
     }
 
     /** @member {Object|null} managedRemovalOwner Canonical registry and exactly bound publication target. @private */

@@ -795,6 +795,66 @@ test.describe('familyManualAct — server-owned manual family confirmation and c
         expect(fs.readFileSync(journalFile, 'utf8')).toBe(beforeJournal);
     });
 
+    test('a manual act checks the selected seat and revisions before retaining it, and retries the original selection', async () => {
+        const {principal} = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
+        const journal = await initJournalWithBaseline(),
+              initial = fs.readFileSync(journalFile, 'utf8'),
+              incarnation = FleetRegistryService.getDefinition('seat-a').bindingIncarnation,
+              selection = {incarnation, admissionRevision: 0, membershipRevision: 1},
+              calls = [];
+        let snapshot = buildSnapshot({incarnation});
+        const handler = createManualFamilyActHandler({
+            clock            : () => TIMESTAMP + 100,
+            createOperationId: () => 'op-selected-confirm',
+            issueOperation   : async ({operation}) => {
+                calls.push(operation);
+                return {state: 'pending'};
+            },
+            journal,
+            readSnapshot     : async () => ({state: 'available', snapshot}),
+            registry         : FleetRegistryService,
+            target           : TARGET
+        });
+        const admission = {ownerPrincipal: principal};
+
+        for (const mismatch of [{incarnation: 'replacement'}, {admissionRevision: 1}, {membershipRevision: 2}]) {
+            const stale = {...selection, ...mismatch};
+            expect(await handler.confirmSeatFamily(confirmParams({selection: stale}), admission))
+                .toMatchObject({status: 'conflict', code: 'selection-changed'});
+            expect(await handler.correctSeatFamily(correctParams({selection: stale}), admission))
+                .toMatchObject({status: 'conflict', code: 'selection-changed'});
+        }
+        expect(await handler.confirmSeatFamily(confirmParams({selection: {...selection, operatorPrincipal: principal}}), admission))
+            .toMatchObject({status: 'refused', code: 'invalid-selection'});
+        expect(fs.readFileSync(journalFile, 'utf8')).toBe(initial);
+        expect(calls).toEqual([]);
+
+        const params = confirmParams({selection});
+        const first = await handler.confirmSeatFamily(params, admission);
+        expect(first).toMatchObject({status: 'pending', operationId: 'op-selected-confirm'});
+        expect(calls[0]).toMatchObject({
+            operatorPrincipal: principal, binding: {incarnation},
+            expectedAdmissionRevision: 0, expectedMembershipRevision: 1
+        });
+
+        snapshot = buildSnapshot({incarnation: 'replacement'});
+        const changed = await handler.confirmSeatFamily({...params, selection: {...selection, incarnation: 'replacement'}}, admission);
+        expect(changed).toMatchObject({status: 'conflict', code: 'intent-conflict'});
+        expect(calls).toHaveLength(1);
+        const retry = await handler.confirmSeatFamily(params, admission);
+        expect(retry).toMatchObject({status: 'pending', operationId: first.operationId, digest: first.digest});
+        expect(calls[1]).toEqual(calls[0]);
+
+        snapshot = buildSnapshot({incarnation});
+        const removal = FleetRegistryService.beginAgentRemoval('seat-a', {removalId: 'selection-retire',
+            expectedIncarnation: incarnation, ownerPrincipal: principal});
+        expect(removal.state).toBe('pending');
+        const late = await handler.confirmSeatFamily({...params, retryToken: 'late-retirement-confirm'}, admission);
+        expect(late).toMatchObject({status: 'conflict', code: 'pending-retirement'});
+        expect(journal.readByIntent({principal, seatId: 'seat-a', retryToken: 'late-retirement-confirm'})).toBeNull();
+        expect(calls).toHaveLength(2);
+    });
+
     test('AC-1: Preserves all 5 distinct operatesSeat failure codes and former operator refusal after transfer', async () => {
         const {connectionId, principal: principalA} = setupSeatWithOperator({seatId: 'seat-a', userId: '1001'});
         const principalB                            = `owner:${connectionId}:2002`;

@@ -421,6 +421,61 @@ test.describe('familyAdmittedBinding — authenticated Fleet binding projection 
         });
     });
 
+    test('Detail uses founding authority and reports each of the conflicting active seats', async () => {
+        const owner = 'owner:test:1001';
+        const binding = makeSubjectRecord();
+        const founding = makeSnapshot({subjects: [binding]});
+        founding.founding = compileFoundingFamilySeed({
+            identities: [{id: '@seat-a', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}],
+            subjects  : [{identityKey: '@seat-a', subject: SUBJECT_A}]
+        });
+        founding.subjects.shift();
+        founding.counts.subjects--;
+
+        const sibling = makeSubjectRecord({
+            planeRevision: 3,
+            extraBindings: [{incarnation: 'inc-a-2', seatId: 'seat-a-sibling', since: founding.baselineSince}]
+        });
+        sibling.admissionRevision = 2;
+        sibling.source.declarations = sibling.bindings.map(({bindingId}, index) => ({
+            admissionId: 'admission-' + index,
+            bindingId,
+            operatorPrincipal: owner,
+            since: founding.baselineSince + index + 10,
+            revision: index + 2,
+            family: index === 0 ? 'gpt' : 'claude',
+            model: null
+        }));
+        const ambiguous = makeSnapshot({revision: 3, subjects: [sibling]});
+        ambiguous.counts.declarations = 2;
+
+        let snapshot = founding;
+        const reader = createAdmittedBindingReader({
+            target: FIXTURE_TARGET,
+            readSnapshot: async () => ({state: 'available', snapshot}),
+            journal: {listEntries: () => []},
+            registry: {
+                getDefinition: () => ({bindingIncarnation: 'inc-a-1'}),
+                readPublicationPendingState: () => ({state: 'available', pendingRemovals: [], transitions: []}),
+                operatesSeat: () => ({operates: true})
+            }
+        });
+        const query = {seatId: 'seat-a', incarnation: 'inc-a-1', target: FIXTURE_TARGET};
+        expect(await reader.readSeatFamilyDetail(query, {ownerPrincipal: owner})).toMatchObject({
+            state: 'unconfirmed-seat',
+            classification: {state: 'classified', family: 'gpt', origin: 'founding'},
+            activeDeclaration: null
+        });
+
+        snapshot = ambiguous;
+        expect(await reader.readSeatFamilyDetail(query, {ownerPrincipal: owner})).toMatchObject({
+            state: 'ambiguous-seats',
+            classification: {state: 'ambiguous-seats', family: null, origin: 'admitted'},
+            affectedSeats: [{seatId: 'seat-a', family: 'gpt'}, {seatId: 'seat-a-sibling', family: 'claude'}],
+            activeDeclaration: {admissionId: 'admission-0', canCorrect: true}
+        });
+    });
+
     test('reports pending retirement, pending replacement/rekey, pending bind, and unavailable MC/journal states without upgrading retired incarnations', async () => {
         const
             journalDir = path.join(tempRoot, 'journal-pending'),
@@ -1152,6 +1207,7 @@ function jointWitnessScript(root) {
         const {createSetupRecord, setupRecordPath} = await import(url('ai/services/fleet/setupRunRecord.mjs'));
         const {createHost, persistSetupRecord, recordConsent} = await import(url('ai/services/fleet/hostEffects.mjs'));
         const {createFleetWireRequest} = await import(url('src/fleet/contract/wire.mjs'));
+        const {dispatchFleetRequest} = await import(url('ai/services/fleet/dispatchFleetRequest.mjs'));
 
         const PLANE_BEARER = 'ghp' + '_planeBearerSecretToken0123456789abcdef';
         const OPERATOR_A_PAT = 'ghp' + '_operatorAPatSecretToken0123456789abcdef';
@@ -1607,6 +1663,38 @@ function jointWitnessScript(root) {
             const hostClientA = createPlaneFleetClient({baseUrl: fleetBase, credential: OPERATOR_A_PAT, fetchImpl: forgeFetch});
 
             await baselineGate.entered.promise;
+            let loseNextConfirmReply = false, changeHostSelectionOnRead = false, replacementIncarnation = null, hostTarget = null;
+            const host = {
+                planeFleet: createPlaneFleetClient({
+                    baseUrl: fleetBase,
+                    credential: OPERATOR_A_PAT,
+                    async fetchImpl(endpoint, init) {
+                        const reply = await forgeFetch(endpoint, init);
+                        if (loseNextConfirmReply && JSON.parse(init.body).method === 'confirmSeatFamily') {
+                            loseNextConfirmReply = false;
+                            await reply.json();
+                            throw new Error('test dropped an already admitted reply');
+                        }
+                        if (changeHostSelectionOnRead && JSON.parse(init.body).method === 'fleetSeatFamilyDetail') {
+                            replacementIncarnation = 'replacement-after-read';
+                        }
+                        return reply;
+                    }
+                }),
+                getRegistry: () => ({getDefinition: id => {
+                    const def = FleetRegistryService.getDefinition(id);
+                    return def && {planeBindingIncarnation: replacementIncarnation ?? def.bindingIncarnation};
+                }}),
+                getManager: () => ({getLifecycleService: () => ({readStartBindingTarget: () => hostTarget})}),
+                fleetSeatFamilyDetail: FleetControlBridge.fleetSeatFamilyDetail,
+                confirmSeatFamily: FleetControlBridge.confirmSeatFamily,
+                correctSeatFamily: FleetControlBridge.correctSeatFamily
+            };
+            const onHost = async (method, params) => (await dispatchFleetRequest(createFleetWireRequest(method, params), host)).result;
+            const preBaselineDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(preBaselineDetail.state, 'membership-unknown', JSON.stringify(preBaselineDetail));
+            assert.equal(preBaselineDetail.canConfirm, false);
+
             const preBaselineRead = await hostClientA.readAdmittedBinding({seatId: 'seat-1', target});
             assert.equal(preBaselineRead.status, 'unavailable');
             assert.equal(preBaselineRead.code, 'membership-unknown');
@@ -1645,7 +1733,24 @@ function jointWitnessScript(root) {
                 return res.json();
             };
 
+            const beforeConfirm = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(beforeConfirm.state, 'unconfirmed-seat', JSON.stringify(beforeConfirm));
+            assert.equal(beforeConfirm.canConfirm, true);
+            assert.equal(beforeConfirm.activeDeclaration, null);
+            assert.deepEqual(beforeConfirm.target, target);
+            changeHostSelectionOnRead = true;
+            const lateDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(lateDetail.code, 'selection-changed');
+            assert.equal(lateDetail.canConfirm, false);
+            changeHostSelectionOnRead = false;
+            replacementIncarnation = null;
+
+            const hostClientB = createPlaneFleetClient({baseUrl: fleetBase, credential: OPERATOR_B_PAT, fetchImpl: forgeFetch});
+            const query = {seatId: 'seat-1', incarnation: beforeConfirm.incarnation, target};
+            assert.equal((await hostClientB.readSeatFamilyDetail(query)).canConfirm, false);
+
             const confirmParams = {
+                selection       : beforeConfirm.selection,
                 family          : 'gpt',
                 model           : null,
                 newFamily       : true,
@@ -1655,15 +1760,32 @@ function jointWitnessScript(root) {
                 unattestedReason: 'operator-verified-without-bound-model'
             };
 
+            // The same plane ID over different storage is a stale selection.
+            const staleTarget = {...target, dataRoot: '/obsolete-family-plane'};
+            hostTarget = staleTarget;
+            const wrongDetail = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(wrongDetail.code, 'target-mismatch');
+            assert.deepEqual(wrongDetail.target, staleTarget);
+            assert.equal(wrongDetail.selection, null);
+            assert.equal(wrongDetail.canConfirm, false);
+            const wrongConfirm = await onHost('confirmSeatFamily', {...confirmParams, target: staleTarget});
+            assert.equal(wrongConfirm.status, 'refused');
+            assert.equal(wrongConfirm.code, 'target-mismatch');
+            assert.equal(wrongConfirm.operationId, null);
+            hostTarget = null;
+
             // Non-owner Operator B is refused cleanly
             const nonOwnerConfirm = await postWire(OPERATOR_B_PAT, 'confirmSeatFamily', confirmParams);
             assert.equal(nonOwnerConfirm.ok, true);
             assert.equal(nonOwnerConfirm.result.status, 'refused');
             assert.equal(nonOwnerConfirm.result.code, 'other-operator');
 
-            // Owner Operator A confirms seat-1 -> admitted in MC SQLite
-            const confirmRes = await postWire(OPERATOR_A_PAT, 'confirmSeatFamily', confirmParams);
-            assert.equal(confirmRes.ok, true);
+            // The plane commits before the host loses its reply. The original intent still recovers.
+            loseNextConfirmReply = true;
+            const lost = await onHost('confirmSeatFamily', confirmParams);
+            assert.equal(lost.status, 'unavailable', JSON.stringify(lost));
+            const accepted = await onHost('confirmSeatFamily', confirmParams);
+            const confirmRes = {result: accepted};
             assert.equal(confirmRes.result.status, 'accepted', JSON.stringify(confirmRes));
             assert.equal(confirmRes.result.receipt.kind, 'confirm');
             const firstAdmissionId = confirmRes.result.receipt.admissionId;
@@ -1675,7 +1797,11 @@ function jointWitnessScript(root) {
             assert.equal(confirmRetry.result.operationId, confirmRes.result.operationId);
 
             // Owner Operator A corrects seat-1 from gpt -> claude
-            const correctRes = await postWire(OPERATOR_A_PAT, 'correctSeatFamily', {
+            const afterConfirm = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(afterConfirm.classification.family, 'gpt');
+            assert.equal(afterConfirm.activeDeclaration.canCorrect, true);
+            const correct = {
+                selection        : afterConfirm.selection,
                 family           : 'claude',
                 model            : null,
                 newFamily        : false,
@@ -1685,10 +1811,25 @@ function jointWitnessScript(root) {
                 target,
                 targetAdmissionId: firstAdmissionId,
                 unattestedReason : 'operator-corrected-without-bound-model'
-            });
-            assert.equal(correctRes.ok, true);
+            };
+            const wrongCorrection = await onHost('correctSeatFamily', {...correct, target: staleTarget});
+            assert.equal(wrongCorrection.status, 'refused');
+            assert.equal(wrongCorrection.code, 'target-mismatch');
+            assert.equal(wrongCorrection.operationId, null);
+            const staleCorrection = await onHost('correctSeatFamily', {...correct, selection: beforeConfirm.selection});
+            assert.equal(staleCorrection.code, 'selection-changed');
+            const correctRes = {result: await onHost('correctSeatFamily', correct)};
             assert.equal(correctRes.result.status, 'accepted');
             assert.equal(correctRes.result.receipt.kind, 'correct');
+            const afterCorrect = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-1'});
+            assert.equal(afterCorrect.classification.family, 'claude');
+            assert.equal(afterCorrect.activeDeclaration.family, 'gpt');
+            assert.equal(afterCorrect.activeDeclaration.correction.family, 'claude');
+            assert.equal(afterCorrect.correctionHistory[0].targetAdmissionId, firstAdmissionId);
+            assert.equal((await hostClientB.readSeatFamilyDetail(query)).activeDeclaration.canCorrect, false);
+            const serializedDetail = JSON.stringify(afterCorrect);
+            assert.equal(serializedDetail.includes(operatorAPrincipal), false);
+            assert.equal(serializedDetail.includes(OPERATOR_A_PAT), false);
 
             // Verify real #1296 qualified MC client + admitted family resolver reads claude for seat-1's subject
             mcReadClient = createIdentityPublicationClient({
@@ -1763,6 +1904,9 @@ function jointWitnessScript(root) {
             });
             assert.equal(pendingRetire.status, 'pending');
             assert.equal(pendingRetire.code, 'pending-retirement');
+            const retirement = await hostClientA.readSeatFamilyDetail({seatId: 'seat-127', incarnation: seat127Def.bindingIncarnation, target});
+            assert.equal(retirement.state, 'retirement-pending', JSON.stringify(retirement));
+            assert.equal(retirement.canConfirm, false);
 
             retireGate.release.resolve();
             const retireSettled = await fleetServer.familyPublication.whenSettled();
@@ -1797,6 +1941,9 @@ function jointWitnessScript(root) {
             });
             assert.equal(pendingBind.status, 'pending');
             assert.equal(pendingBind.code, 'pending-bind');
+            const proposal = await onHost('fleetSeatFamilyDetail', {seatId: 'seat-129'});
+            assert.equal(proposal.state, 'proposed', JSON.stringify(proposal));
+            assert.equal(proposal.canConfirm, false);
 
             bindGate.release.resolve();
             const bindSettled = await fleetServer.familyPublication.whenSettled();

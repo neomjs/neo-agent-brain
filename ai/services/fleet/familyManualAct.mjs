@@ -3,6 +3,7 @@ import {validateIdentityPublicationSnapshot} from '../shared/identityPublication
 import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationFamily,
         isIdentityPublicationIdentifier, isIdentityPublicationModel,
         validateIdentityPublicationOperation}                    from '../shared/identityPublicationOperation.mjs';
+import {resolveSeatBindingIncarnation} from './familyLifecycleIntent.mjs';
 import {normalizeExpectedPlaneTarget} from './mcpWireParsing.mjs';
 import {isOwnerPrincipal}             from './SeatOperatorRegistryService.mjs';
 
@@ -11,12 +12,13 @@ import {isOwnerPrincipal}             from './SeatOperatorRegistryService.mjs';
  * @summary Server-owned producer for narrow manual family confirmations (`confirmSeatFamily`) and
  * corrections (`correctSeatFamily`). Stamps authenticated principal and provenance exclusively from
  * the Fleet admission context (rejecting forged provenance and ordinary seat credentials), binds
- * active admitted seat state from a qualified Memory Core snapshot, persists durable retry intent
- * before issuance, freshly re-checks `operatesSeat` at the issuance boundary while preserving
+ * active admitted seat state from a qualified Memory Core snapshot, checks any expected selection,
+ * and persists durable retry intent before issuance, freshly re-checks `operatesSeat` at the issuance boundary while preserving
  * distinct failure codes, and returns only bounded secret-free status or receipt data to the Body.
  */
 
 const
+    SELECTION_KEYS = ['incarnation', 'admissionRevision', 'membershipRevision'],
     CONFIRM_PARAM_KEYS = new Set([
         'family', 'model', 'newFamily', 'retryToken', 'seatId', 'target', 'unattestedReason'
     ]),
@@ -125,12 +127,20 @@ function findActiveAdmittedBinding(snapshot, seatId) {
     return {active: matches[0], status: 'found'};
 }
 
+/** @summary Compares a caller's observed selection to canonical state without giving the selection authority. */
+function matchesSelection(selection, incarnation, admissionRevision, membershipRevision) {
+    return selection === null ||
+        (selection.incarnation === incarnation && selection.admissionRevision === admissionRevision &&
+            selection.membershipRevision === membershipRevision);
+}
+
 /** @summary Checks whether a retry request carries the exact same semantic intent as a retained act. */
 function matchesPriorSemanticIntent(priorOp, kind, params, principal) {
     if (priorOp.kind !== kind || priorOp.operatorPrincipal !== principal || priorOp.binding.seatId !== params.seatId) {
         return false;
     }
-    if (priorOp.family !== params.family || priorOp.newFamily !== params.newFamily ||
+    if (!matchesSelection(params.selection, priorOp.binding.incarnation, priorOp.expectedAdmissionRevision, priorOp.expectedMembershipRevision) ||
+        priorOp.family !== params.family || priorOp.newFamily !== params.newFamily ||
         priorOp.model !== params.model || priorOp.unattestedReason !== params.unattestedReason) {
         return false;
     }
@@ -155,7 +165,7 @@ function validateManualParams(kind, params) {
         if (FORGED_PROVENANCE_KEYS.has(key)) {
             return {code: 'forged-provenance', seatId, status: 'refused'};
         }
-        if (!allowedKeys.has(key)) {
+        if (!allowedKeys.has(key) && key !== 'selection') {
             return {code: 'invalid-input', seatId, status: 'refused'};
         }
     }
@@ -198,7 +208,17 @@ function validateManualParams(kind, params) {
         }
     }
 
-    return {seatId, status: 'valid', target};
+    const hasSelection = Object.hasOwn(params, 'selection');
+    const selection = hasSelection ? params.selection : null;
+    if (hasSelection && (!isPlainObject(selection) || Object.keys(selection).length !== SELECTION_KEYS.length ||
+        SELECTION_KEYS.some(key => !Object.hasOwn(selection, key)) ||
+        !isIdentityPublicationIdentifier(selection.incarnation) ||
+        [selection.admissionRevision, selection.membershipRevision].some(revision =>
+            !Number.isSafeInteger(revision) || revision < 0 || Object.is(revision, -0)))) {
+        return {code: 'invalid-selection', seatId, status: 'refused'};
+    }
+
+    return {seatId, selection: selection && {...selection}, status: 'valid', target};
 }
 
 /** @summary Verifies authenticated admission context without trusting caller params or seat credentials. */
@@ -231,6 +251,51 @@ export function unwiredManualFamilyActResponse(kind, params, admission = null) {
         seatId: checkedParams.seatId,
         status: 'unavailable'
     });
+}
+
+/**
+ * @summary Relays one selected act while keeping verification and issuance on the composed plane.
+ * @param {String} kind Either confirm or correct.
+ * @param {Object} params Closed manual act request and its observed selection.
+ * @param {Function} readIncarnation Reads the mirrored definition's canonical incarnation.
+ * @param {Function} submit Sends the act through the authenticated Fleet surface.
+ * @returns {Promise<Readonly<Object>>} Bounded result for the selected seat.
+ */
+export async function relayManualFamilyAct(kind, params, readIncarnation, submit) {
+    const checked = validateManualParams(kind, params);
+    const {seatId, selection} = checked;
+    const respond = (status, code) => boundedResponse({status, code, kind, seatId});
+    if (checked.status !== 'valid') return respond(checked.status, checked.code);
+    if (!selection) return respond('refused', 'selection-required');
+
+    let incarnation;
+    try {
+        incarnation = readIncarnation(seatId);
+    } catch {
+        return respond('unavailable', 'local-binding-unproved');
+    }
+    if (!incarnation) return respond('unavailable', 'local-binding-unproved');
+    if (incarnation !== selection.incarnation) return respond('conflict', 'selection-changed');
+
+    try {
+        const answer = await submit({...params, selection, target: checked.target});
+        const receipt = sanitizeReceipt(answer?.receipt);
+        const accepted = ['accepted', 'already-accepted', 'idempotent'].includes(answer?.status);
+
+        if (answer?.kind !== kind || answer.seatId !== seatId || !VALID_OUTCOME_STATUSES.has(answer.status) ||
+            (answer.code !== null && safeCode(answer.code, null) === null) ||
+            (answer.operationId !== null && !isIdentityPublicationIdentifier(answer.operationId)) ||
+            (answer.digest !== null && (typeof answer.digest !== 'string' || !/^[a-f0-9]{64}$/.test(answer.digest))) ||
+            (answer.receipt !== null && (!receipt || receipt.kind !== kind || receipt.operationId !== answer.operationId)) ||
+            (accepted && (!answer.operationId || !answer.digest || !receipt))) {
+            return respond('unavailable', 'manual-family-result-invalid');
+        }
+
+        return boundedResponse({status: answer.status, code: answer.code, kind, seatId,
+            operationId: answer.operationId, digest: answer.digest, receipt});
+    } catch {
+        return respond('unavailable', 'manual-family-publication-unavailable');
+    }
 }
 
 /**
@@ -283,6 +348,27 @@ export function createManualFamilyActHandler({
         }
     }
 
+    /** @summary Refuses a stale or retiring canonical definition even before Memory Core observes the change. */
+    function checkSelectedDefinition(seatId, selection) {
+        if (!selection) return {authorized: true};
+        try {
+            const definition = registry.getDefinition(seatId);
+            if (!definition || resolveSeatBindingIncarnation(seatId, definition) !== selection.incarnation) {
+                return {authorized: false, code: 'selection-changed', status: 'conflict'};
+            }
+            const pending = registry.readPublicationPendingState();
+            if (pending.state !== 'available') {
+                return {authorized: false, code: 'registry-unavailable', status: 'unavailable'};
+            }
+            if (pending.pendingRemovals.some(entry => entry.incarnation === selection.incarnation)) {
+                return {authorized: false, code: 'pending-retirement', status: 'conflict'};
+            }
+            return {authorized: true};
+        } catch {
+            return {authorized: false, code: 'registry-unavailable', status: 'unavailable'};
+        }
+    }
+
     /** @summary Reads an already-retained manual act for `(principal, seatId, retryToken)` if present. */
     function readRetainedIntent(principal, seatId, retryToken) {
         if (typeof journal.readByIntent !== 'function') return {entry: null, ok: true};
@@ -324,7 +410,8 @@ export function createManualFamilyActHandler({
         if (checkedParams.status !== 'valid') {
             return boundedResponse({code: checkedParams.code, kind, seatId: checkedParams.seatId, status: checkedParams.status});
         }
-        const {seatId, target: requestTarget} = checkedParams;
+        const {seatId, selection, target: requestTarget} = checkedParams;
+        params = {...params, selection};
 
         const checkedAdmission = validateAdmission(admission);
         if (checkedAdmission.status !== 'valid') {
@@ -404,6 +491,14 @@ export function createManualFamilyActHandler({
                     return boundedResponse({code: bindingLookup.code, kind, seatId, status: bindingLookup.status});
                 }
                 const {entry, subjectRecord} = bindingLookup.active;
+                if (!matchesSelection(selection, entry.binding.incarnation, subjectRecord.admissionRevision, subjectRecord.membershipRevision)) {
+                    return boundedResponse({code: 'selection-changed', kind, seatId, status: 'conflict'});
+                }
+
+                const definition = checkSelectedDefinition(seatId, selection);
+                if (!definition.authorized) {
+                    return boundedResponse({code: definition.code, kind, seatId, status: definition.status});
+                }
 
                 if (kind === 'correct') {
                     const original = subjectRecord.source.declarations.find(item => item.admissionId === params.targetAdmissionId);
@@ -494,7 +589,11 @@ export function createManualFamilyActHandler({
         }
 
         // Freshly recheck current operatesSeat at the actual issuance boundary before issuing.
-        const issuanceAuthority = checkOperatesSeat(principal, seatId);
+        const checkIssuance = () => {
+            const ownership = checkOperatesSeat(principal, seatId);
+            return ownership.authorized ? checkSelectedDefinition(seatId, selection) : ownership;
+        };
+        const issuanceAuthority = checkIssuance();
         if (!issuanceAuthority.authorized) {
             return boundedResponse({
                 code       : issuanceAuthority.code,
@@ -507,7 +606,7 @@ export function createManualFamilyActHandler({
         }
 
         const authorize = () => {
-            const fresh = checkOperatesSeat(principal, seatId);
+            const fresh = checkIssuance();
             return fresh.authorized ? {authorized: true} : {authorized: false, code: fresh.code};
         };
 
@@ -553,7 +652,7 @@ export function createManualFamilyActHandler({
     return Object.freeze({
         /**
          * @summary Admits one typed manual family confirmation through current seat authority.
-         * @param {Object} params Closed `{seatId, target, retryToken, family, newFamily, model, unattestedReason}`.
+         * @param {Object} params Closed `{seatId, target, retryToken, family, newFamily, model, unattestedReason, selection?}`.
          * @param {Object|null} admission Server-stamped `{ownerPrincipal}` from Fleet admission context.
          * @returns {Promise<Readonly<Object>>} Bounded secret-free status or receipt.
          */
@@ -563,7 +662,7 @@ export function createManualFamilyActHandler({
 
         /**
          * @summary Admits one typed manual family correction naming the original admission and confirming tenure.
-         * @param {Object} params Closed `{seatId, target, retryToken, targetAdmissionId, reason, family, newFamily, model, unattestedReason}`.
+         * @param {Object} params Closed `{seatId, target, retryToken, targetAdmissionId, reason, family, newFamily, model, unattestedReason, selection?}`.
          * @param {Object|null} admission Server-stamped `{ownerPrincipal}` from Fleet admission context.
          * @returns {Promise<Readonly<Object>>} Bounded secret-free status or receipt.
          */
