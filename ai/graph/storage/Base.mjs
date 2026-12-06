@@ -84,9 +84,12 @@ class Base extends NeoBase {
 
     /**
      * Purges specific Nodes array data natively resolving cascade anomalies internally at the driver stratum.
-     * @param {Object[]} nodes
+     * @param {Object[]|String[]} nodes
+     * @returns {Number} Count of physical rows removed from storage.
      */
-    removeNodes(nodes) {}
+    removeNodes(nodes) {
+        return 0;
+    }
 
     /**
      * Atomically removes one node only when it has no persisted incident edges and
@@ -118,8 +121,11 @@ class Base extends NeoBase {
     /**
      * Executes a combined difflog batch inside an atomic array natively safely.
      * @param {Object[]} diffLog Array of mutation traces
+     * @returns {{removedNodes: Number}} Physical mutation counts.
      */
-    executeTransaction(diffLog) {}
+    executeTransaction(diffLog) {
+        return {removedNodes: 0};
+    }
     /**
      * Executes localized sequence polling isolating un-processed Native SQL edits securely.
      * Evaluates Database Logs verifying structurally exactly which remote Application Workers modified Graph limits.

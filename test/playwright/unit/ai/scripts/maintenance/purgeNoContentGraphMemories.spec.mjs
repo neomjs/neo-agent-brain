@@ -195,4 +195,86 @@ test.describe('purgeNoContentGraphMemories.mjs', () => {
         expect(db.prepare('SELECT id FROM Nodes ORDER BY id ASC').all().map(row => row.id)).toEqual(['memory-other']);
         expect(db.prepare('SELECT COUNT(*) AS count FROM Edges').get().count).toBe(0);
     });
+
+    test('apply deletes uncached SQLite rows via real Database/SQLite and reports exact rows removed (#517)', async () => {
+        const {default: SQLiteStorage} = await import('../../../../../../ai/graph/storage/SQLite.mjs');
+        const {default: GraphDatabase} = await import('../../../../../../ai/graph/Database.mjs');
+        const storage                  = Neo.create(SQLiteStorage, {dbPath: ':memory:'});
+        await storage.initAsync();
+        const graphDb = Neo.create(GraphDatabase, {id: 'purge-uncached-db', storage});
+
+        try {
+            // Seed directly in SQLite (simulating the script's fresh process where the lazy cache holds nothing).
+            storage.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('memory-uncached', JSON.stringify({
+                id        : 'memory-uncached',
+                label     : 'AGENT_MEMORY',
+                properties: {
+                    sessionId     : 'session-uncached',
+                    agentIdentity : '@neo-gemini-maryam',
+                    timestamp     : '2026-06-20T22:00:00.000Z',
+                    archivedAt    : '2026-06-20T22:01:00.000Z',
+                    archivedReason: 'no-content'
+                }
+            }));
+            storage.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('memory-keep', JSON.stringify({
+                id        : 'memory-keep',
+                label     : 'AGENT_MEMORY',
+                properties: {sessionId: 'session-keep'}
+            }));
+            storage.db.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)').run(
+                'edge-uncached', 'memory-uncached', 'memory-keep', 'RELATED_TO', '{}'
+            );
+            expect(graphDb.nodes.has('memory-uncached')).toBe(false);
+
+            const result = await runNoContentGraphMemoryCleanup({
+                apply       : true,
+                confirmation: APPLY_CONFIRMATION_TOKEN,
+                lifecycle   : {ready: async () => {}},
+                graphService: {
+                    ready      : async () => {},
+                    db         : graphDb,
+                    removeNodes: ids => graphDb.transaction(() => {
+                        ids.forEach(id => graphDb.removeNode(id));
+                    })?.removedNodes ?? 0
+                },
+                collection: fakeCollection(),
+                logger    : {log: () => {}}
+            });
+
+            expect(result.deletedNodes).toBe(1);
+            expect(storage.db.prepare('SELECT id FROM Nodes WHERE id = ?').get('memory-uncached')).toBeUndefined();
+            expect(storage.db.prepare('SELECT id FROM Edges WHERE id = ?').get('edge-uncached')).toBeUndefined();
+            expect(storage.db.prepare('SELECT id FROM Nodes WHERE id = ?').get('memory-keep')).toBeDefined();
+
+            // When removeNodes leaves rows untouched, deletedNodes must report 0 (not plan.nodeIds.length).
+            storage.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('memory-noop', JSON.stringify({
+                id        : 'memory-noop',
+                label     : 'AGENT_MEMORY',
+                properties: {
+                    sessionId     : 'session-noop',
+                    agentIdentity : '@neo-gemini-maryam',
+                    timestamp     : '2026-06-20T22:00:00.000Z',
+                    archivedAt    : '2026-06-20T22:01:00.000Z',
+                    archivedReason: 'no-content'
+                }
+            }));
+            const noopResult = await runNoContentGraphMemoryCleanup({
+                apply       : true,
+                confirmation: APPLY_CONFIRMATION_TOKEN,
+                lifecycle   : {ready: async () => {}},
+                graphService: {
+                    ready      : async () => {},
+                    db         : graphDb,
+                    removeNodes: () => {}
+                },
+                collection: fakeCollection(),
+                logger    : {log: () => {}}
+            });
+            expect(noopResult.deletableNodes).toBe(1);
+            expect(noopResult.deletedNodes).toBe(0);
+        } finally {
+            graphDb.destroy();
+            storage.destroy();
+        }
+    });
 });

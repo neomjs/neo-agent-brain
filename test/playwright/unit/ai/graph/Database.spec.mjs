@@ -1065,4 +1065,81 @@ test.describe('Neo.ai.graph.Database', () => {
         dbA.destroy();
         dbB.destroy();
     });
+
+    test('removes uncached nodes and cascaded edges from SQLite inside and outside transactions, enforces protected guards, and rolls back without stub injection (#517)', async () => {
+        const storage = Neo.create(SQLite, {dbPath: ':memory:'});
+        await storage.initAsync();
+        const graph = Neo.create(Database, {id: 'uncached-remove-test', storage});
+
+        try {
+            const nodeRow = id => storage.db.prepare('SELECT id FROM Nodes WHERE id = ?').get(id);
+            const edgeRow = id => storage.db.prepare('SELECT id FROM Edges WHERE id = ?').get(id);
+            const evict   = id => {
+                const prev = graph.autoSave;
+                graph.autoSave = false;
+                graph.nodes.remove(id);
+                graph.autoSave = prev;
+            };
+
+            // Seed three nodes with incident edges; evict two from the lazy LRU cache.
+            graph.addNode({id: 'keep-anchor', label: 'CONCEPT', properties: {}});
+            graph.addNode({id: 'uncached-tx', label: 'CONCEPT', properties: {}});
+            graph.addNode({id: 'uncached-direct', label: 'CONCEPT', properties: {}});
+            graph.addNode({id: 'cached-tx', label: 'CONCEPT', properties: {}});
+            graph.addEdge({id: 'e-tx', source: 'uncached-tx', target: 'keep-anchor', type: 'LINKS'});
+            graph.addEdge({id: 'e-direct', source: 'uncached-direct', target: 'keep-anchor', type: 'LINKS'});
+            graph.addEdge({id: 'e-cached', source: 'cached-tx', target: 'keep-anchor', type: 'LINKS'});
+
+            evict('uncached-tx');
+            evict('uncached-direct');
+            expect(graph.nodes.has('uncached-tx')).toBe(false);
+            expect(graph.nodes.has('uncached-direct')).toBe(false);
+
+            // 1. Inside transaction: removes both uncached and cached nodes + cascaded edges, returns exact storage count.
+            const txStats = graph.transaction(() => {
+                graph.removeNode('uncached-tx');
+                graph.removeNode('cached-tx');
+                graph.removeNode('already-absent');
+            });
+
+            expect(nodeRow('uncached-tx')).toBeUndefined();
+            expect(edgeRow('e-tx')).toBeUndefined();
+            expect(nodeRow('cached-tx')).toBeUndefined();
+            expect(edgeRow('e-cached')).toBeUndefined();
+            expect(txStats).toEqual({removedNodes: 2});
+
+            // 2. Outside transaction (autoSave): removes uncached node + cascaded edge from SQLite.
+            graph.removeNode('uncached-direct');
+            expect(nodeRow('uncached-direct')).toBeUndefined();
+            expect(edgeRow('e-direct')).toBeUndefined();
+
+            // 3. Rollback of an uncached removeNode inside transaction must NOT inject a stub into graph.nodes
+            //    and must leave SQLite untouched.
+            graph.addNode({id: 'uncached-rollback', label: 'CONCEPT', properties: {}});
+            evict('uncached-rollback');
+            expect(() => graph.transaction(() => {
+                graph.removeNode('uncached-rollback');
+                throw new Error('forced rollback');
+            })).toThrow('forced rollback');
+            expect(graph.nodes.has('uncached-rollback')).toBe(false);
+            expect(nodeRow('uncached-rollback')).toBeDefined();
+
+            // 4. Protected identity-publication node remains guarded even when uncached (both direct and transactional).
+            storage.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(
+                'identity-family-state-plane',
+                JSON.stringify({id: 'identity-family-state-plane', label: 'IDENTITY_FAMILY_STATE', properties: {}})
+            );
+            expect(graph.nodes.has('identity-family-state-plane')).toBe(false);
+
+            expect(() => graph.removeNode('identity-family-state-plane')).toThrow(/protected/i);
+            expect(nodeRow('identity-family-state-plane')).toBeDefined();
+            expect(() => graph.transaction(() => {
+                graph.removeNode('identity-family-state-plane');
+            })).toThrow(/protected/i);
+            expect(nodeRow('identity-family-state-plane')).toBeDefined();
+        } finally {
+            graph.destroy();
+            storage.destroy();
+        }
+    });
 });
