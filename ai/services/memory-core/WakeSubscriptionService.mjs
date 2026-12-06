@@ -843,18 +843,24 @@ class WakeSubscriptionService extends Base {
      *   interpretable without reading source. `reviewLoad` is the sparse load map — identity →
      *   open re-review loop count, only seats holding at least one; absent IS the counted zero.
      *   Terse `axes` carries ONLY what the default answer needs (the tool is terse-by-default —
-     *   diagnostics live behind `verbose`, never bloat the context window): the full `presence`
-     *   and `load` capability envelopes with their plane declarations, and a compact `unobserved`
-     *   marker naming the host-originated axes — declared, never fabricated.
-     *   Verbose: `{generatedAt, operatorPresence, axes, signalStatus, pools, agents}` — `axes` serves every host-originated
-     *   axis as its full `degraded/none` envelope, `pools` groups the seats' plan-capacity readings
-     *   ({@link WakeSubscriptionService#_capacityPools}), and each agent row is
-     *   `{identity, name, family, participationStatus, online, state, reason, signals, axes, reviewLoad, wake, capacity}` —
-     *   the per-row `axes` holds every host-originated axis as `unknown` until the fleet publishes,
-     *   and the per-row `reviewLoad` is `{open, returned, loops[]}` (loops oldest-first, so the
-     *   stalest obligation surfaces at the head). A row whose GitHub identity is currently admitted
-     *   from the validation cache additionally carries `{validationState: 'stale-validated', since}`;
-     *   both fields disappear on the first projection after fresh provider validation.
+     *   diagnostics live behind `verbose`, never bloat the context window): the full `presence`,
+     *   `load`, `wake`, and host-published `seats` capability envelopes with their plane
+     *   declarations, plus a compact `unobserved` marker naming the remaining host-originated axes
+     *   (`throttle`, `lifecycle`, `liveness`) — declared, never fabricated.
+     *   Verbose: `{generatedAt, operatorPresence, axes, signalStatus, pools, agents}` — `axes` serves
+     *   `seats` from the in-memory host-axes copy (`wired/observed` while fresh, `stale/none` past
+     *   `whoIsOnline.hostAxesTtlMs`, `degraded/none` when absent/restarted) and the remaining
+     *   host-originated axes as `degraded/none` envelopes, `pools` groups the seats' plan-capacity
+     *   readings ({@link WakeSubscriptionService#_capacityPools}), and each agent row is
+     *   `{identity, name, family, participationStatus, online, state, reason, signals, seats, axes, reviewLoad, wake, capacity}` —
+     *   per-row `seats` is `Array<{seatId, harnessType}>` sorted by `seatId` (including `[]` when a
+     *   fresh snapshot positively reports zero seats) or `null` when `axes.seats` is degraded/stale
+     *   (omitted in terse mode), per-row `axes` holds the remaining host-originated axes as `unknown`
+     *   until the fleet publishes, and per-row `reviewLoad` is `{open, returned, loops[]}` (loops
+     *   oldest-first, so the stalest obligation surfaces at the head). A row whose GitHub identity is
+     *   currently admitted from the validation cache additionally carries
+     *   `{validationState: 'stale-validated', since}`; both fields disappear on the first projection
+     *   after fresh provider validation.
      */
     async whoIsOnline({family, verbose = false, now = new Date()} = {}) {
         const nowMs          = this._coerceDate(now).getTime(),

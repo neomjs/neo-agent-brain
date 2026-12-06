@@ -10,6 +10,11 @@ import {resolveHarnessType} from '../../../src/fleet/contract/harnessTypes.mjs';
  * its publisher's copy whole; a malformed publication throws and writes nothing so the prior snapshot stays
  * intact and ages by Memory Core's receipt clock (`receivedAt`). Plain data, no I/O: the intake verifies
  * the publisher before any write reaches here.
+ *
+ * Single-publisher reader assumption: {@link readHostSeatsAxes} evaluates the single newest publisher's
+ * whole snapshot (matching the one host-side Fleet producer model). Unlike `openWorkCopyStore`'s per-seat
+ * merge, a second concurrent publisher would shadow an older publisher's seats until multi-publisher merging
+ * is explicitly added.
  */
 
 const
@@ -129,7 +134,8 @@ export function writeHostAxes(publisher, {publishedAt, seats} = {}, {now = Date.
 
 /**
  * @summary Reads the freshest published `seats` host axis evaluated strictly against Memory Core's
- * receipt clock (`receivedAt`) and the caller-supplied config TTL (`ttlMs`).
+ * receipt clock (`receivedAt`) and the caller-supplied config TTL (`ttlMs`). Selects the single newest
+ * publisher's whole snapshot (single host-Fleet publisher model; does not merge across publishers).
  * @param {Object} options
  * @param {Number} options.ttlMs Resolved `AiConfig.whoIsOnline.hostAxesTtlMs` TTL in ms.
  * @param {Number} [options.now=Date.now()] Current Memory Core clock in epoch ms.

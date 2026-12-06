@@ -19,6 +19,7 @@ import {
     hostAxesPublicationOf,
     wireFleetHostAxes
 } from '../../../../../../ai/services/fleet/wireFleetHostAxes.mjs';
+import {HARNESS_TYPES} from '../../../../../../src/fleet/contract/harnessTypes.mjs';
 
 const
     root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
@@ -129,6 +130,7 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         identities = [
             [operator,         {accountType: 'human', trustTier: 'owner'}],
             ['@axes-human',    {accountType: 'human', operator: false}],
+            ['@axes-bridge',   {accountType: 'service'}],
             ['@axes-multi',    {accountType: 'agent', githubLogin: 'axes-multi',  participationStatus: 'active'}],
             ['@axes-benched',  {accountType: 'agent', githubLogin: 'axes-benched', participationStatus: 'operator_benched'}],
             ['@axes-dark',     {accountType: 'agent', githubLogin: 'axes-dark',   participationStatus: 'active'}],
@@ -163,23 +165,33 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         resetHostAxesStore()
     });
 
-    test('authorizes verified human operator only; refuses managed seats, non-operator humans, and unbound callers (AC-2)', async () => {
+    test('authorizes verified human operator only; refuses managed seats, non-operator humans, Bridge-token/service callers, and unbound callers (AC-2)', async () => {
         const payload = {
             publishedAt: new Date().toISOString(),
             seats      : [{identity: '@axes-multi', seatId: 'multi-cli', harnessType: 'claude-code'}]
         };
 
         await expect(publishHostAxes(payload)).rejects.toThrow();
-        for (const caller of ['@axes-multi', '@axes-human']) {
+        // A Neural Link Bridge bearer does not bind a human-operator identity on Memory Core; even a
+        // non-human service identity is refused at the operator gate.
+        await expect(RequestContextService.run({auth: {token: 'nl-bridge-token'}}, () => publishHostAxes(payload)))
+            .rejects.toThrow();
+        for (const caller of ['@axes-multi', '@axes-human', '@axes-bridge']) {
             await expect(as(caller, () => publishHostAxes(payload)), caller)
                 .rejects.toThrow(/host-axes operational publications are admitted from the Fleet's human operator only/)
         }
 
-        // Unpopulated store reports degraded/none and seats: null (never []).
+        // Unpopulated store reports degraded/none in both verbose and terse modes, and seats: null (never []).
         const before = await WakeSubscriptionService.whoIsOnline({verbose: true});
         expect(before.axes.seats.capability).toMatchObject({state: 'degraded', confidence: 'none', source: null, plane: 'host'});
         expect(before.agents.find(a => a.identity === '@axes-multi')?.seats).toBeNull();
-        expect(before.agents.find(a => a.identity === '@axes-unmanaged')?.seats).toBeNull()
+        expect(before.agents.find(a => a.identity === '@axes-unmanaged')?.seats).toBeNull();
+
+        const beforeTerse = await WakeSubscriptionService.whoIsOnline({verbose: false});
+        expect(beforeTerse.axes.seats.capability).toMatchObject({state: 'degraded', confidence: 'none', source: null, plane: 'host'});
+        expect(beforeTerse.axes.unobserved).toEqual(['throttle', 'lifecycle', 'liveness']);
+        expect(beforeTerse.agents).toBeUndefined();
+        expect(beforeTerse.seats).toBeUndefined()
     });
 
     test('projects multi-seat, offline/benched seats, terse omission, TTL staleness, restart honesty, and class-9 family isolation (AC-3, AC-4)', async () => {
@@ -227,23 +239,39 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         expect(terse.agents).toBeUndefined();
         expect(terse.seats).toBeUndefined();
 
-        // Past TTL (receivedAt + 181s) -> stale + seats: null.
+        // Past TTL (receivedAt + 181s) -> stale + seats: null in verbose, stale capability with omitted seats in terse.
         const staleVerbose = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(receivedMs + TTL + 1000)});
         expect(staleVerbose.axes.seats.capability).toMatchObject({state: 'stale', confidence: 'none'});
         expect(staleVerbose.agents.find(a => a.identity === '@axes-multi').seats).toBeNull();
         expect(staleVerbose.agents.find(a => a.identity === '@axes-unmanaged').seats).toBeNull();
 
-        // Memory Core restart clears in-memory copy -> degraded/none + seats: null.
+        const staleTerse = await WakeSubscriptionService.whoIsOnline({verbose: false, now: new Date(receivedMs + TTL + 1000)});
+        expect(staleTerse.axes.seats.capability).toMatchObject({state: 'stale', confidence: 'none'});
+        expect(staleTerse.axes.unobserved).toEqual(['throttle', 'lifecycle', 'liveness']);
+        expect(staleTerse.agents).toBeUndefined();
+        expect(staleTerse.seats).toBeUndefined();
+
+        // Memory Core restart clears in-memory copy -> degraded/none + seats: null (verbose) and degraded/none (terse).
         resetHostAxesStore();
         const postRestart = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(receivedMs + 2000)});
         expect(postRestart.axes.seats.capability).toMatchObject({state: 'degraded', confidence: 'none', source: null});
-        expect(postRestart.agents.find(a => a.identity === '@axes-multi').seats).toBeNull()
+        expect(postRestart.agents.find(a => a.identity === '@axes-multi').seats).toBeNull();
+
+        const postRestartTerse = await WakeSubscriptionService.whoIsOnline({verbose: false, now: new Date(receivedMs + 2000)});
+        expect(postRestartTerse.axes.seats.capability).toMatchObject({state: 'degraded', confidence: 'none', source: null});
+        expect(postRestartTerse.agents).toBeUndefined();
+        expect(postRestartTerse.seats).toBeUndefined()
     });
 
     test('dispatches publish_host_axes through Memory Core toolService OpenAPI validation without touching class-9 identity publication (AC-2)', async () => {
-        const {callTool}                 = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs');
+        const {callTool, listTools}      = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs');
         const IdentityPublicationService = (await import('../../../../../../ai/services/memory-core/IdentityPublicationService.mjs')).default;
         const beforeClass9               = IdentityPublicationService.getIdentityPublicationSnapshot();
+
+        // OpenAPI harnessType enum stays locked to canonical HARNESS_TYPES without drift.
+        const toolDef     = listTools({tier: 'all'}).tools.find(t => t.name === 'publish_host_axes');
+        const schemaEnum  = toolDef?.inputSchema?.properties?.seats?.items?.properties?.harnessType?.enum;
+        expect(schemaEnum).toEqual(HARNESS_TYPES.map(entry => entry.type));
 
         // Schema-invalid harnessType is refused at the OpenAPI boundary before hitting the store.
         await expect(as(operator, () => callTool('publish_host_axes', {
