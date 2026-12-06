@@ -370,6 +370,8 @@ export function parseExpectedStatuses(expectedStatus) {
  *     for a caller that compares the identity itself (the first-run recipe); an absent block adds no key.
  * @param {Boolean} [options.reportWriteGate=false] Report the served `writeGate` block (`{gate, leaseId, inFlightWrites}`)
  *     when present on `kb-server` healthcheck payloads; omitted by default so existing callers keep their exact shape.
+ * @param {Boolean} [options.reportIdentityPublication=false] Report the served `identityPublication` readiness block
+ *     when present on `mc-server` healthcheck payloads; omitted by default so existing callers keep their exact shape.
  * @param {Number} [options.timeoutMs=DEFAULT_TIMEOUT_MS]
  * @param {Function} [options.ClientClass=Client] Injectable SDK client constructor for tests.
  * @param {Function} [options.TransportClass=StreamableHTTPClientTransport] Injectable transport constructor for tests.
@@ -385,9 +387,10 @@ export async function runHealthcheck({
     expectedPlaneDataRoot = null,
     clientName            = 'neo-container-healthcheck',
     mcpPath               = '/mcp',
-    reportServedPlane     = false,
-    reportWriteGate       = false,
-    timeoutMs             = DEFAULT_TIMEOUT_MS,
+    reportServedPlane        = false,
+    reportWriteGate          = false,
+    reportIdentityPublication = false,
+    timeoutMs                = DEFAULT_TIMEOUT_MS,
     ClientClass           = Client,
     TransportClass        = StreamableHTTPClientTransport,
     // Time from process start to "ready to issue the request". `process.uptime()` is the only
@@ -457,14 +460,18 @@ export async function runHealthcheck({
             );
         }
 
-        const plane     = assertServedPlane(health, {expectedPlaneId, expectedPlaneDataRoot}) ?? (reportServedPlane ? describeServedPlane(health) : null),
-              writeGate = reportWriteGate && health?.writeGate && typeof health.writeGate === 'object' ? health.writeGate : null;
+        const plane               = assertServedPlane(health, {expectedPlaneId, expectedPlaneDataRoot}) ?? (reportServedPlane ? describeServedPlane(health) : null),
+              writeGate           = reportWriteGate && health?.writeGate && typeof health.writeGate === 'object' ? health.writeGate : null,
+              identityPublication = reportIdentityPublication && health?.identityPublication && typeof health.identityPublication === 'object'
+                  ? health.identityPublication
+                  : null;
 
         return {
             status: health.status,
             url   : baseUrl.toString(),
             ...(plane ? {plane} : {}),
             ...(writeGate ? {writeGate} : {}),
+            ...(identityPublication ? {identityPublication} : {}),
             // Emitted on SUCCESS too, not only on failure. A starvation verdict is only readable
             // against a baseline, and the baseline has to come from the same probe on the same box
             // — a healthy run is the only place it can be recorded. Docker keeps the last few

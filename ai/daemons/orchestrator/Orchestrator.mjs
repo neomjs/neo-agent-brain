@@ -50,6 +50,7 @@ import RecoveryActuatorService                                                  
 import ContainerHealthControllerService                                           from './services/ContainerHealthControllerService.mjs';
 import ContainerHealthDiagnosisService                                            from './services/ContainerHealthDiagnosisService.mjs';
 import DiskPressureDefectService                                                  from './services/DiskPressureDefectService.mjs';
+import IdentityPublicationDefectService, {reconcileSnapshotDefects}               from './services/IdentityPublicationDefectService.mjs';
 import {buildBootIdentitySource}                                                  from './services/buildBootIdentitySource.mjs';
 import {recordBootIdentityFact}                                                   from './services/recordBootIdentityFact.mjs';
 import DataIntegrityDiagnosisService                                              from './services/DataIntegrityDiagnosisService.mjs';
@@ -278,6 +279,7 @@ export class Orchestrator extends Base {
         containerHealthDiagnosisService_ : null,
         containerHealthControllerService_: null,
         diskPressureDefectService_       : null,
+        identityPublicationDefectService_: null,
         dataRecoveryActuatorService_     : null,
         dataIntegrityDiagnosisService_   : null,
         maintenanceBackpressureService_  : MaintenanceBackpressureService,
@@ -424,7 +426,7 @@ export class Orchestrator extends Base {
 
         return RequestContextService.run({
             agentIdentityNodeId: identity ? normalizeAgentIdentityNodeId(identity) : '@system'
-        }, () => MailboxService.addMessage({...note, to: 'AGENT:*', priority: 'normal', wakeSuppressed: true}, {deferProjection: true}));
+        }, () => MailboxService.addMessage({priority: 'normal', wakeSuppressed: true, ...note, to: 'AGENT:*'}, {deferProjection: true}));
     }
 
     /**
@@ -723,16 +725,33 @@ export class Orchestrator extends Base {
     }
 
     /**
-     * @summary Builds the episode-scoped defect-note reconciler paired with the container-health controller.
+     * @summary Shared options for snapshot-backed defect-note reconciler services.
+     * @returns {Object}
+     */
+    getDefectReconcilerOptions() {
+        return {
+            stateDir                    : this.dataDir,
+            hasObservationWriteAuthority: () => this.hasObservationWriteAuthority(),
+            publishDefectNote           : note => this.publishDefectNote(note)
+        };
+    }
+
+    /**
+     * @summary Builds the episode-scoped disk-pressure defect-note reconciler paired with the container-health controller.
      * @param {Neo.ai.daemons.orchestrator.services.DiskPressureDefectService|Object|null} value
      * @returns {Neo.ai.daemons.orchestrator.services.DiskPressureDefectService}
      */
     beforeSetDiskPressureDefectService(value) {
-        return ClassSystemUtil.beforeSetInstance(value, DiskPressureDefectService, {
-            stateDir                    : this.dataDir,
-            hasObservationWriteAuthority: () => this.hasObservationWriteAuthority(),
-            publishDefectNote           : note => this.publishDefectNote(note)
-        });
+        return ClassSystemUtil.beforeSetInstance(value, DiskPressureDefectService, this.getDefectReconcilerOptions());
+    }
+
+    /**
+     * @summary Builds the episode-scoped identity-publication defect-note reconciler paired with the deployment bridge.
+     * @param {Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectService|Object|null} value
+     * @returns {Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectService}
+     */
+    beforeSetIdentityPublicationDefectService(value) {
+        return ClassSystemUtil.beforeSetInstance(value, IdentityPublicationDefectService, this.getDefectReconcilerOptions());
     }
 
     /**
@@ -1416,55 +1435,39 @@ export class Orchestrator extends Base {
      * @returns {Promise<Object[]>} Per-service control outcomes, or `[]` when nothing was routed.
      */
     async consumeContainerHealthDecisions(result) {
-        if (result?.status !== 'written' || this.authorityLeaseLost || !this.containerHealthControllerService) {
+        if (result?.status !== 'written' || this.authorityLeaseLost) {
             return [];
         }
 
-        if (this.deploymentRuntimeAccessService?.runtimeAccessConfig?.enabled !== true) {
-            return [];
-        }
+        let outcomes = null;
 
-        // LIVE re-pulse, not another read of the latch, and the distinction is the whole point.
-        // `authorityLeaseLost` is set by `pulseAuthorityLease` once at poll start, so it reports what
-        // was true when the sweep began. A predecessor paused past the lease TTL — a long GC pause, a
-        // suspended VM — resumes with that latch still `false` after a successor has already reclaimed
-        // the lease, and would then restart a container on a plane it no longer owns. Every other
-        // deferred-write fence in this class re-reads the latch, which is adequate when the effect is a
-        // stale fact file and is NOT adequate for a privileged lifecycle write: two orchestrators
-        // restarting the same containers is the failure this lease exists to prevent.
-        //
-        // `pulse()` touches the lease itself, so `held` is an answer about the present rather than
-        // about the start of the sweep. Anything else — `lost` or `contended` — declines to act;
-        // unverified is not held, and the next cadence re-observes an unhealthy service anyway.
-        if (this.pulseAuthorityLease() !== 'held') {
-            return [];
-        }
+        if (this.containerHealthControllerService && this.deploymentRuntimeAccessService?.runtimeAccessConfig?.enabled === true) {
+            // LIVE re-pulse, not another read of the latch, and the distinction is the whole point.
+            // `authorityLeaseLost` is set by `pulseAuthorityLease` once at poll start, so it reports what
+            // was true when the sweep began. A predecessor paused past the lease TTL — a long GC pause, a
+            // suspended VM — resumes with that latch still `false` after a successor has already reclaimed
+            // the lease, and would then restart a container on a plane it no longer owns. Every other
+            // deferred-write fence in this class re-reads the latch, which is adequate when the effect is a
+            // stale fact file and is NOT adequate for a privileged lifecycle write: two orchestrators
+            // restarting the same containers is the failure this lease exists to prevent.
+            //
+            // `pulse()` touches the lease itself, so `held` is an answer about the present rather than
+            // about the start of the sweep. Anything else — `lost` or `contended` — declines to act;
+            // unverified is not held, and the next cadence re-observes an unhealthy service anyway.
+            if (this.pulseAuthorityLease() !== 'held') {
+                return [];
+            }
 
-        let outcomes;
-
-        try {
-            outcomes = await this.containerHealthControllerService.consumeSnapshot({snapshot: result.snapshot});
-        } catch (error) {
-            this.writeLog('ERROR', `[Orchestrator] Container-health control cycle failed: ${error.message}`);
-
-            return [];
-        }
-
-        if (result.snapshot?.engineDisk && this.diskPressureDefectService && this.hasObservationWriteAuthority()) {
             try {
-                await this.diskPressureDefectService.reconcile({
-                    engineDisk                  : result.snapshot.engineDisk,
-                    outcomes,
-                    stateDir                    : this.dataDir,
-                    hasObservationWriteAuthority: () => this.hasObservationWriteAuthority(),
-                    publishDefectNote           : note => this.publishDefectNote(note)
-                });
+                outcomes = await this.containerHealthControllerService.consumeSnapshot({snapshot: result.snapshot});
             } catch (error) {
-                this.writeLog('WARN', `[Orchestrator] Disk-pressure defect episode reconciliation failed: ${error.message}`);
+                this.writeLog('ERROR', `[Orchestrator] Container-health control cycle failed: ${error.message}`);
             }
         }
 
-        return outcomes;
+        await reconcileSnapshotDefects({orchestrator: this, snapshot: result.snapshot, outcomes});
+
+        return outcomes ?? [];
     }
 
     /**
@@ -1598,9 +1601,8 @@ export class Orchestrator extends Base {
         if (this.containerHealthControllerService) {
             this.containerHealthControllerService.healLedgerDir = path.join(value, HEAL_LEDGER_DIR_NAME);
         }
-        if (this.diskPressureDefectService) {
-            this.diskPressureDefectService.stateDir = value;
-        }
+        if (this.diskPressureDefectService) this.diskPressureDefectService.stateDir = value;
+        if (this.identityPublicationDefectService) this.identityPublicationDefectService.stateDir = value;
     }
     afterSetTaskDefinitions(value, oldValue) {
         if (oldValue === undefined) return;
@@ -2110,6 +2112,7 @@ export class Orchestrator extends Base {
         // `afterSetRecoveryActuatorService` only back-links a controller that already exists.
         this.containerHealthControllerService = {};
         this.diskPressureDefectService = {};
+        this.identityPublicationDefectService = {};
         this.dataRecoveryActuatorService = {};
         this.dataIntegrityDiagnosisService = {};
         this.processSupervisorService.recoverTasks();

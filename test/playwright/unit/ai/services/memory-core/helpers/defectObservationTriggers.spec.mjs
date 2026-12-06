@@ -5,6 +5,7 @@ import {
     collectSuppressedFingerprints,
     DIGEST_SUBJECT_PREFIX,
     independentSecondOccurrence,
+    isImmediateAttention,
     parseDigestCoverage,
     selectDigestRecords
 } from '../../../../../../../ai/services/memory-core/helpers/defectObservationTriggers.mjs';
@@ -140,5 +141,22 @@ test.describe('defectObservationTriggers — the defect-ledger observer layer', 
     test('the digest subject prefix is a stable, filterable channel marker', () => {
         expect(DIGEST_SUBJECT_PREFIX).toBe('defect-ledger-digest:');
         expect(DIGEST_SUBJECT_PREFIX.startsWith('defect-note:')).toBe(false);
+    });
+
+    test('high-priority (P0) open observations qualify for immediate first-occurrence digest attention (#2147)', () => {
+        const p0Record = record({
+            count    : 1,
+            reporters: ['@system'],
+            threads  : [],
+            priority : 'high'
+        });
+
+        expect(independentSecondOccurrence(p0Record)).toBe(false);
+        expect(isImmediateAttention(p0Record)).toBe(true);
+        expect(selectDigestRecords({records: [p0Record]})).toHaveLength(1);
+        expect(buildDigestBody({records: [p0Record]})).toContain('[P0]');
+        expect(selectDigestRecords({records: [p0Record], priorCoverage: {aaaabbbbccccdddd: 1}})).toHaveLength(0);
+        expect(selectDigestRecords({records: [{...p0Record, state: 'recovered'}]})).toHaveLength(0);
+        expect(selectDigestRecords({records: [{...p0Record, priority: 'normal'}]})).toHaveLength(0);
     });
 });

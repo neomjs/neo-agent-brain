@@ -423,6 +423,8 @@
         "orchestrator.heavyMaintenanceLease.staleAfterMs",
         "orchestrator.heavyMaintenanceLease.starvationDegradeAfterMs",
         "orchestrator.heavyMaintenanceLease.starvationReceiptStaleAfterMsOverride",
+        "orchestrator.identityPublicationAlarm",
+        "orchestrator.identityPublicationAlarm.graceWindowMs",
         "orchestrator.intervals",
         "orchestrator.intervals.backupMs",
         "orchestrator.intervals.backupRetryDelayMs",
