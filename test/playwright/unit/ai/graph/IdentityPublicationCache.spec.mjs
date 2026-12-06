@@ -11,7 +11,7 @@ import SQLite                from '../../../../../ai/graph/storage/SQLite.mjs';
 setup({appConfig: {name: 'IdentityPublicationCacheTest'}});
 
 let graph, storage;
-const protectedId = 'identity-family-cache-fixture';
+const protectedId = 'identity-family-membership-cache-fixture';
 const refusal     = /typed admission owner/;
 
 /** @summary Supplies admitted fixture bytes directly to the isolated physical owner. */

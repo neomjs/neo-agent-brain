@@ -237,7 +237,7 @@ test.describe('ai/scripts/migrations/canonicalizeStoredAgentIdentities', () => {
 
     for (const mutation of [
         "UPDATE Nodes SET data = ' ' || data WHERE id = 'history';",
-        "INSERT INTO Nodes (id, data) VALUES ('identity-family-forged', '{\"id\":\"identity-family-forged\",\"label\":\"ORDINARY\"}');"
+        "INSERT INTO Nodes (id, data) VALUES ('identity-family-receipt-forged', '{\"id\":\"identity-family-receipt-forged\",\"label\":\"ORDINARY\"}');"
     ]) {
         test(`protected postcondition rolls back ordinary effects and GraphLog: ${mutation}`, () => {
             const db = new Database(':memory:');

@@ -3,7 +3,14 @@ import Database                                                               fr
 import {mkdtempSync, rmSync}                                                  from 'node:fs';
 import {tmpdir}                                                               from 'node:os';
 import {join}                                                                 from 'node:path';
-import {assertIdentityPublicationAbsent, runWithIdentityPublicationPreserved} from '../../../../../ai/graph/identityPublicationProtection.mjs';
+import {
+    assertIdentityPublicationAbsent,
+    isIdentityPublicationEdge,
+    isIdentityPublicationNode,
+    readIdentityPublicationPreservation,
+    runWithIdentityPublicationPreserved
+} from '../../../../../ai/graph/identityPublicationProtection.mjs';
+import {FAMILY_RECORD_KIND_PREFIXES} from '../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 let db;
 
@@ -52,6 +59,33 @@ test.beforeEach(() => {
     edge('history-link', 'founder', 'historical');
 });
 test.afterEach(() => db.close());
+
+test('JavaScript and SQLite agree on typed IDs, ordinary REM slugs, and protected endpoints', () => {
+    const legacy = 'identity-family-projection', invalidKind = 'identity-family-receiptish-ordinary';
+    node(legacy, 'CLASS');
+    node(invalidKind, 'CLASS');
+    edge('rem-link', legacy, invalidKind);
+
+    const known = FAMILY_RECORD_KIND_PREFIXES.map(prefix => prefix + 'malformed');
+    for (const id of known) {
+        node(id, 'CLASS');
+        expect(isIdentityPublicationNode({id, label: 'CLASS'})).toBe(true);
+    }
+
+    edge('known-endpoint', known[0], invalidKind);
+    edge('stored-json-endpoint', legacy, invalidKind, 'RELATED_TO', known[1]);
+    expect(isIdentityPublicationEdge({source: known[0], target: invalidKind})).toBe(true);
+    expect(isIdentityPublicationEdge({source: legacy, target: invalidKind})).toBe(false);
+    expect(isIdentityPublicationNode({id: legacy, label: 'CLASS'})).toBe(false);
+    expect(isIdentityPublicationNode({id: invalidKind, label: 'CLASS'})).toBe(false);
+    expect(isIdentityPublicationNode({id: legacy, label: 'IDENTITY_FAMILY_RECEIPT'})).toBe(true);
+    expect(isIdentityPublicationEdge({type: 'IDENTITY_FAMILY_DECLARES', source: legacy, target: invalidKind})).toBe(true);
+
+    const census = readIdentityPublicationPreservation(db);
+    expect(census.nodes).toEqual(new Set(['founder', ...known]));
+    expect(census.edges).toEqual(new Set(['history-link', 'known-endpoint', 'stored-json-endpoint']));
+    expect(census.endpoints.has(legacy)).toBe(true);
+});
 
 test('ordinary changes commit under the owned transaction with a frozen classification-only context', () => {
     const history = db.prepare('SELECT * FROM Nodes WHERE id = ?').get('historical');
@@ -142,7 +176,7 @@ test('historical endpoint bytes are preserved even when no protected record itse
 test('a mixed ordinary migration cannot manufacture a new protected node', () => {
     refused(() => {
         node('permitted-new');
-        node('identity-family-new', 'ORDINARY');
+        node('identity-family-episode-new', 'ORDINARY');
     });
 });
 
@@ -222,7 +256,7 @@ test.describe('fixed publication-absence policy', () => {
     for (const kind of ['node', 'edge', 'fence']) {
         test('refuses ' + kind + ' publication state without changing graph bytes', () => {
             schema(db); node('a'); node('b');
-            if (kind === 'node') node('identity-family-history');
+            if (kind === 'node') node('identity-family-receipt-history');
             if (kind === 'edge') edge('protected', 'a', 'b', 'IDENTITY_FAMILY_DECLARES');
             if (kind === 'fence') db.exec('CREATE TABLE IdentityPublicationFence (data TEXT)');
             const before = physical();
@@ -239,7 +273,7 @@ test.describe('fixed publication-absence policy', () => {
     test('SQLite case-insensitive graph names cannot hide protected history', () => {
         db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL, audit_slot INTEGER);
             CREATE TABLE edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT);`);
-        node('identity-family-history');
+        node('identity-family-receipt-history');
         expect(assertAbsent).toThrow(expect.objectContaining({code: 'IDENTITY_PUBLICATION_RECOVERY_REQUIRED'}));
     });
 

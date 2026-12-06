@@ -193,8 +193,8 @@ test.describe('restoreReceipts maintenance script', () => {
 
     test('a colliding protected bundle id cannot become an ordinary edge through id replacement', async () => {
         seedLive([node('@a', 'AgentIdentity'), node('@b', 'AgentIdentity'),
-            edge('identity-family-collision', '@a', '@b', 'RELATES_TO')]);
-        writeBundle([edge('identity-family-collision', '@b', '@a', 'RELATES_TO')]);
+            edge('identity-family-receipt-collision', '@a', '@b', 'RELATES_TO')]);
+        writeBundle([edge('identity-family-receipt-collision', '@b', '@a', 'RELATES_TO')]);
         await expect(runRestoreReceipts({dbPath, source: jsonlPath, apply: true,
             edgeTypes: ['RELATES_TO'], logger: quiet})).rejects.toThrow(/Protected identity-publication/);
         expect(liveEdges()).toHaveLength(1);

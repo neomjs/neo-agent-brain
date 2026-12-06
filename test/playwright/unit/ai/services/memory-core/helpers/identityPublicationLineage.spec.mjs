@@ -155,8 +155,31 @@ test('a live restore fence survives every reservation/binding retry and ordinary
     expect(rows()).toEqual(before);
 });
 
+test('legacy REM class concepts and their edges leave first publication reservation available', () => {
+    const ids = ['identity-family-projection', 'identity-family-projection-mjs', 'roster-policy'];
+    const addNode = db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)');
+    for (const id of ids) {
+        addNode.run(id, text({id, label: 'CLASS', properties: {name: id}}))
+    }
+
+    const edges = [
+        {id: 'rem-implements', source: ids[0], target: ids[2], type: 'IMPLEMENTS'},
+        {id: 'rem-relates', source: ids[2], target: ids[1], type: 'RELATES_TO'},
+        {id: 'rem-sibling', source: ids[1], target: ids[0], type: 'RELATES_TO'}
+    ];
+    const addEdge = db.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)');
+    for (const edge of edges) addEdge.run(edge.id, edge.source, edge.target, edge.type, text(edge));
+
+    const beforeNodes = rows(),
+          beforeEdges = db.prepare('SELECT * FROM Edges ORDER BY id').all();
+    expect(consumeIdentityPublicationBoot(db, text(descriptor()), target).state).toBe('reserved');
+    expect(consumeIdentityPublicationBoot(db, text(trusted()), target).state).toBe('bound');
+    expect(rows().filter(row => ids.includes(row.id))).toEqual(beforeNodes);
+    expect(db.prepare('SELECT * FROM Edges ORDER BY id').all()).toEqual(beforeEdges)
+});
+
 test('orphaned protected history cannot be mistaken for a fresh plane', () => {
-    db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('identity-family-old-receipt', text({id: 'identity-family-old-receipt'}));
+    db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('identity-family-receipt-malformed', text({id: 'identity-family-receipt-malformed'}));
     const before = rows();
     expect(consumeIdentityPublicationBoot(db, text(descriptor()), target).code).toBe('publication-history-unreconciled');
     expect(rows()).toEqual(before);
