@@ -2733,6 +2733,62 @@ test.describe('startAgentProvisioned — a seat\'s Memory Core is the plane the 
         expect((await start({lifecycle: raw, planeService, planeBase: null})).running).toBe(true);
         expect(planeService.calls.resolve).toEqual([])
     });
+
+    test('with planeBase: null, a repo-bearing curated seat disabling both MC and KB starts without tenant/mcpTarget, while enabling either refuses before reading secrets', async () => {
+        const
+            localOnlyAgents = {
+                a: {
+                    ...repoAgent('a').a,
+                    mcpServers: {
+                        'memory-core'    : false,
+                        'knowledge-base' : false,
+                        'neural-link'    : true,
+                        'github-workflow': false,
+                        'gitlab-workflow': false
+                    }
+                }
+            },
+            lifecycle        = makePlaneLifecycle({agents: localOnlyAgents}),
+            planeService     = makePlaneService(),
+            prepareWorkspace = makePrepareWorkspace();
+
+        const status = await start({lifecycle, planeService, planeBase: null, prepareWorkspace});
+
+        expect(status.running).toBe(true);
+        expect(planeService.calls.resolve).toEqual([]);
+        expect(planeService.calls.probe).toEqual([]);
+        expect(prepareWorkspace.calls[0].mcpTarget).toBeNull();
+
+        for (const server of ['memory-core', 'knowledge-base']) {
+            const
+                partialAgents = {
+                    a: {
+                        ...localOnlyAgents.a,
+                        mcpServers: {
+                            ...localOnlyAgents.a.mcpServers,
+                            [server]: true
+                        }
+                    }
+                },
+                refusedLifecycle = makePlaneLifecycle({agents: partialAgents}),
+                refusedPlane     = makePlaneService(),
+                refusedPrepare   = makePrepareWorkspace();
+
+            await expect(start({
+                lifecycle       : refusedLifecycle,
+                planeService    : refusedPlane,
+                planeBase       : null,
+                prepareWorkspace: refusedPrepare
+            }), `${server}: true with planeBase: null`).rejects.toThrow(
+                /the Fleet serves no plane.*private per-seat stdio Memory Core and Knowledge Base fallback is retired/
+            );
+
+            expect(refusedLifecycle.calls.credential, server).toEqual([]);
+            expect(refusedPlane.calls.resolve, server).toEqual([]);
+            expect(refusedPrepare.calls, server).toEqual([]);
+            expect(refusedLifecycle.calls.start, server).toEqual([])
+        }
+    });
 });
 
 test.describe('startAgentProvisioned — an adopted seat\'s memory import', () => {

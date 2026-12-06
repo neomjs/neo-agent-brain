@@ -1107,16 +1107,23 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
         expect(ingress2.baseUrl).toBe(stableBaseUrl);
 
         // Bridged witness: reuse the exact Boot-1 bridge processes transparently on Boot 2.
-        // The bridge never replays an answered request; if its Boot-1 session was still active on the
-        // wire, the first post-reopen call sees the 404 refusal (`Cause: http-404.`) and retires/renews
-        // the remote session without closing stdio, after which all calls succeed on the same process.
+        // The bridge never replays an answered request. Depending on GET-SSE teardown timing across
+        // Boot-1 shutdown, the first post-reopen call either sees `Cause: http-404.` directly (and
+        // renews in-place), or sees `Cause: sse-disconnect.` / `Cause: sse-reconnect-exhausted.` first
+        // (resuming with the Boot-1 id) and then sees `Cause: http-404.` on the resumed flight before
+        // renewing in-place — without closing stdio, after which all calls succeed on the same process.
         const callAcrossReopen = async (label, client, toolName) => {
-            try {
-                return await client.callTool({name: toolName, arguments: {}})
-            } catch (error) {
-                expect(error.message, `${label} stale-session refusal before renewal`).toContain('Cause: http-404.');
-                return await client.callTool({name: toolName, arguments: {}})
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return await client.callTool({name: toolName, arguments: {}})
+                } catch (error) {
+                    const message = error?.message ?? String(error);
+                    expect(message, `${label} reopen transition error #${attempt + 1}`)
+                        .toMatch(/Cause: (http-404|sse-disconnect|sse-reconnect-exhausted)\./);
+                    if (attempt === 2) throw error
+                }
             }
+            return null
         };
 
         const mcBoot2Who = await callAcrossReopen('mc', mcBridge.client, 'list_permissions');
@@ -1131,8 +1138,10 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
         const kbBoot2Query = await kbBridge.client.callTool({name: 'query_documents', arguments: {}});
         expect(JSON.parse(kbBoot2Query.content[0].text)).toEqual({ok: true, tool: 'query_documents'});
 
-        expect(bridgeStderr.mc).toContain('Neo MCP bridge is renewing its remote session. Cause: http-404.');
-        expect(bridgeStderr.kb).toContain('Neo MCP bridge is renewing its remote session. Cause: http-404.');
+        await expect.poll(() => bridgeStderr.mc, {timeout: 5_000})
+            .toContain('Neo MCP bridge is renewing its remote session. Cause: http-404.');
+        await expect.poll(() => bridgeStderr.kb, {timeout: 5_000})
+            .toContain('Neo MCP bridge is renewing its remote session. Cause: http-404.');
         expect(bridgeStderr.mc).not.toContain(seatToken);
         expect(bridgeStderr.kb).not.toContain(seatToken);
         expect(unexpectedCloses).toEqual([]);
