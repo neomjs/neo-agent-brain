@@ -1459,6 +1459,10 @@ export async function startFleetServer(options={}) {
     app.familyPublication      = composedPublisher;
     app.manualFamilyActHandler = manualHandler;
     app.admittedBindingReader  = bindingReader;
+    const managedRemovalOwner = composedPublisher ? {
+        target: publicationCustody.target, registry: familyPublication?.registry ?? FleetRegistryService
+    } : null;
+    if (managedRemovalOwner) manualBridge.managedRemovalOwner = managedRemovalOwner;
 
     logger.info(manualHandler
         ? `[FleetServer] manual family act handler wired (${observedTarget.planeId})`
@@ -1506,6 +1510,9 @@ export async function startFleetServer(options={}) {
             composedPublisher?.close();
             if (manualHandler && manualBridge.manualFamilyActHandler === manualHandler) {
                 manualBridge.manualFamilyActHandler = null;
+            }
+            if (managedRemovalOwner && manualBridge.managedRemovalOwner === managedRemovalOwner) {
+                manualBridge.managedRemovalOwner = null;
             }
             if (bindingReader && manualBridge.admittedBindingReader === bindingReader) {
                 manualBridge.admittedBindingReader = null;

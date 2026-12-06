@@ -31,6 +31,7 @@ import {
     createPublishSwitchStore
 } from './publishExecutor.mjs';
 import {admittedBindingRefusalReason, unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
+import {parseManagedRemovalRequest}     from './familyLifecycleIntent.mjs';
 import {unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
 
@@ -1262,7 +1263,7 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>} `{success, id}` (`success` ⇒ the agent existed and was deregistered).
      */
     removeAgent(id) {
-        return this.getManager().removeAgent(id);
+        return this.getManager().removeAgent(id, {planeFleet: this.planeFleet});
     }
 
     /**
@@ -2385,6 +2386,50 @@ class FleetControlBridge extends Base {
     fleetAdmittedBinding(params) {
         return this.admittedBindingReader?.readAdmittedBinding?.(params)
             ?? unwiredAdmittedBindingResponse(params)
+    }
+
+    /** @member {Object|null} managedRemovalOwner Canonical registry and exactly bound publication target. @private */
+    managedRemovalOwner = null
+
+    /**
+     * @summary Accepts the relay's exact pending tuple or typed completed Stop through Fleet transport admission.
+     * The remote operator relation is checked on this plane and receipt replay keeps the original operator.
+     * @param {Object} params Closed phase, target and pending tuple or completed removal result.
+     * @param {Object|null} admission Server-resolved operator authority.
+     * @returns {Promise<Object>} Bounded pending, retired or refused result.
+     */
+    async fleetManagedRemoval(params, admission) {
+        const parsed = parseManagedRemovalRequest(params);
+        if (!parsed) return {state: 'refused', code: 'removal-result-invalid'};
+        const {target, registry} = this.managedRemovalOwner ?? {};
+        if (!target || !registry) return {state: 'refused', code: 'removal-publication-unavailable'};
+        if (target.planeId !== parsed.target.planeId || target.dataRoot !== parsed.target.dataRoot) {
+            return {state: 'refused', code: 'removal-target-mismatch'};
+        }
+
+        const {phase, removal} = parsed, {seatId, incarnation, removalId} = removal;
+        const ownerPrincipal = admission?.ownerPrincipal ?? null;
+        if (!ownerPrincipal) return {state: 'refused', code: 'removal-operator-refused'};
+
+        let result;
+        if (phase === 'prepare') {
+            result = registry.beginAgentRemoval(seatId, {removalId, expectedIncarnation: incarnation, ownerPrincipal});
+        } else {
+            const pending = registry.getPendingRemovals().find(row => row.removalId === removalId && row.incarnation === incarnation && row.seatId === seatId);
+            if (pending && !pending.subject && pending.ownerPrincipal === ownerPrincipal && registry.operatesSeat(ownerPrincipal, seatId).operates) {
+                try {
+                    const captured = await registry.captureSeatPublicationSubject(seatId);
+                    if (captured?.state !== 'available') return {state: 'refused', code: 'removal-subject-unproved'};
+                } catch {
+                    return {state: 'refused', code: 'removal-subject-unproved'};
+                }
+            }
+            result = registry.completeAgentRemoval(removal, {ownerPrincipal});
+        }
+
+        return result?.state === 'pending' || result?.state === 'retired'
+            ? {state: result.state, seatId, incarnation, removalId}
+            : {state: 'refused', code: result?.code ?? 'removal-result-invalid'};
     }
 }
 

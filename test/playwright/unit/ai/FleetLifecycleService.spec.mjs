@@ -363,6 +363,30 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
         expect(spawn.calls).toHaveLength(0);
     });
 
+    test('a cleanup retry cannot spawn while the admitted projection is unavailable', async () => {
+        const {spawn} = installBinding();
+        const finalize = FleetLifecycleService.finalizeCodexDesktopHelpers;
+        const held = {id: 'a', child: null, state: 'failed', cleanupUnresolved: true,
+            electronProfile: {}, crashpadExecutable: '/fixture/crashpad'};
+        FleetLifecycleService.processes.set('a', held);
+        let cleaned = 0;
+        FleetLifecycleService.finalizeCodexDesktopHelpers = async record => {
+            expect(record).toBe(held);
+            cleaned++;
+            record.state = 'stopped';
+            record.cleanupUnresolved = false;
+        };
+        McpLaunchAdmissionService.readAdmittedBinding = null;
+
+        try {
+            await expect(FleetLifecycleService.start('a')).rejects.toMatchObject({code: 'admitted-binding-unavailable'});
+            expect(cleaned).toBe(1);
+            expect(spawn.calls).toHaveLength(0);
+        } finally {
+            FleetLifecycleService.finalizeCodexDesktopHelpers = finalize;
+        }
+    });
+
     test('a provisioned Start observes the binding again at final spawn', async () => {
         const {spawn} = installBinding();
         let reads = 0;

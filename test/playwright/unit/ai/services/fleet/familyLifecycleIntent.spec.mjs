@@ -22,6 +22,9 @@ import path                                                  from 'node:path';
 import Neo                                                   from 'neo.mjs/src/Neo.mjs';
 import * as core                                             from 'neo.mjs/src/core/_export.mjs';
 import {compileFoundingFamilySeed}                           from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import FleetControlBridge                                    from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import {createPlaneFleetClient}                             from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
+import {dispatchFleetS1Request}                             from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
 import FleetLifecycleService                                 from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
 import FleetManager                                          from '../../../../../../ai/services/fleet/FleetManager.mjs';
 import FleetRegistryService                                  from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
@@ -898,6 +901,73 @@ test.describe('AC-3: managed removal authority, refusals, grant non-authority, F
         const subj = snap.snapshot.subjects.find(s => s.subject.providerUserId === '101');
         expect(subj.membershipRevision).toBe(2);
         expect(subj.source.memberships[0].until).not.toBeNull();
+    });
+
+    test('the relay completes the canonical removal over Fleet and adopts its exact receipt after a lost reply', async () => {
+        await establishAndAdmitBaseline({seedEmptyRegistry: true});
+        const alice = defineSeat('alice');
+        await FleetRegistryService.captureSeatPublicationSubject('alice', {fetchFn: forgeResponse});
+        const bridge = Object.assign(Object.create(FleetControlBridge), {managedRemovalOwner: {target, registry: FleetRegistryService}});
+        const sent = [];
+        let loseCompletionReply = true;
+        const fetchImpl = async (url, init) => {
+            const request = JSON.parse(init.body);
+            const authorization = init.headers.Authorization;
+            const ownerPrincipal = authorization === 'Bearer fixture-fleet-owner' ? 'owner:github:tobiu' : 'owner:github:other';
+            const result = await dispatchFleetS1Request(request, bridge, {ownerPrincipal});
+            sent.push([request.params.phase, result.result?.state]);
+            if (request.params.phase === 'complete' && result.result?.state === 'retired' && loseCompletionReply) {
+                loseCompletionReply = false;
+                throw Error('fixture dropped the response after canonical retirement');
+            }
+            return new Response(JSON.stringify(result), {status: 200});
+        };
+        const planeFleet = createPlaneFleetClient({baseUrl: 'https://fleet.example.test', credential: 'fixture-fleet-owner', fetchImpl});
+        const other = createPlaneFleetClient({baseUrl: 'https://fleet.example.test', credential: 'fixture-other-owner', fetchImpl});
+        const identity = {seatId: 'alice', incarnation: alice.bindingIncarnation, removalId: 'relay-removal'};
+        const prepare = {phase: 'prepare', target, removal: identity};
+
+        expect(await planeFleet.managedRemoval({...prepare, target: {...target, planeId: 'wrong-plane'}}))
+            .toEqual({state: 'refused', code: 'removal-target-mismatch'});
+        expect(await other.managedRemoval(prepare)).toEqual({state: 'refused', code: 'removal-operator-refused'});
+        expect(await planeFleet.managedRemoval({...prepare, removal: {...identity, incarnation: 'older-birth'}}))
+            .toEqual({state: 'refused', code: 'removal-incarnation-mismatch'});
+        expect(await planeFleet.managedRemoval({phase: 'complete', target,
+            removal: {...identity, completedAt: Date.now(), outcome: 'removed', cleanupUnresolved: false}}))
+            .toEqual({state: 'refused', code: 'removal-not-pending'});
+
+        const localPending = {...identity, incarnation: 'local-birth', subject: {proved: true}};
+        let live = true, stopped = 0;
+        const local = {
+            beginAgentRemoval: () => localPending,
+            getPendingRemovals: () => [localPending],
+            getDefinition: () => live ? {id: 'alice', bindingIncarnation: 'local-birth', planeBindingIncarnation: alice.bindingIncarnation} : null,
+            completeAgentRemoval(result) {
+                expect(result).toMatchObject({seatId: 'alice', incarnation: 'local-birth', removalId: identity.removalId});
+                live = false;
+                return {state: 'retired', id: 'alice', success: true};
+            }
+        };
+        FleetManager.lifecycleService = Object.assign(removalLifecycle(async id => {
+            stopped++;
+            return {success: true, id, state: 'stopped', cleanupUnresolved: false};
+        }), {getRegistry: () => local, readStartBindingTarget: () => target});
+
+        expect(await FleetManager.removeAgent('alice', {planeFleet})).toMatchObject({state: 'pending', success: false});
+        expect(live).toBe(true);
+        expect(stopped).toBe(1);
+        expect(FleetRegistryService.getAgent('alice')).toBeNull();
+        simulateRegistryRestart();
+        expect(await other.managedRemoval(prepare)).toEqual({state: 'refused', code: 'removal-operation-conflict'});
+        expect(await FleetManager.removeAgent('alice', {planeFleet})).toEqual({success: true, id: 'alice'});
+        expect(live).toBe(false);
+        expect(stopped).toBe(2);
+        expect(sent.slice(-4)).toEqual([['prepare', 'pending'], ['complete', 'retired'], ['prepare', 'refused'], ['prepare', 'retired']]);
+        expect(FleetRegistryService.getPublicationTransitions().filter(row => row.kind === 'retire')).toMatchObject([
+            {seatId: 'alice', incarnation: alice.bindingIncarnation, removal: {operationId: identity.removalId, outcome: 'removed'}}
+        ]);
+        const retained = await FleetRegistryService.retainPublicationLifecycleIntents({journal: openJournal(), fetchFn: forgeResponse});
+        expect(retained.operations.some(row => row.operation.kind === 'retire' && row.operation.removal.operationId === identity.removalId)).toBe(true);
     });
 
     test('FleetManager.removeAgent before first retention pass leaves removal pending with custody intact on forge outage, then captures subject before erasure so bind and retire retain and admit in order', async () => {

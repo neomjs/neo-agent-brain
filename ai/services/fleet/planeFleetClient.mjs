@@ -7,6 +7,7 @@ import {
     parseAdmittedBindingQuery,
     validateAdmittedBindingProjection
 } from './familyAdmittedBindingContract.mjs';
+import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
 import {normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
@@ -123,6 +124,30 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
                 return error.message === UNREACHABLE
                     ? {status: 'unavailable', reason: `the plane did not answer at ${endpoint}`}
                     : {status: 'rejected', reason: error.message}
+            }
+        },
+
+        /**
+         * @summary Submits a typed removal stage through the same authenticated Fleet surface as registration.
+         * @param {Object} request Closed phase, target and pending tuple or completed Stop.
+         * @returns {Promise<Object>} Exact pending or retired state, or bounded refusal.
+         */
+        async managedRemoval(request) {
+            const parsed = parseManagedRemovalRequest(request);
+            if (!parsed || !credential) return {state: 'refused', code: 'removal-publication-unavailable'};
+            const {seatId, incarnation, removalId} = parsed.removal;
+            try {
+                const signal = AbortSignal.timeout(ADMITTED_BINDING_TIMEOUT_MS);
+                const client = createFleetRegistryBridge(request => sendWire(request, null, signal), {transportFailureMessage: UNREACHABLE});
+                const result = await client.fleetManagedRemoval(parsed);
+                if (result?.seatId === seatId && result.incarnation === incarnation && result.removalId === removalId &&
+                    (result.state === 'retired' || (parsed.phase === 'prepare' && result.state === 'pending'))) return result;
+                if (result?.state === 'refused' && typeof result.code === 'string' && /^removal-[a-z-]{1,48}$/.test(result.code)) {
+                    return {state: 'refused', code: result.code};
+                }
+                return {state: 'refused', code: 'removal-result-invalid'};
+            } catch {
+                return {state: 'refused', code: 'removal-publication-unavailable'};
             }
         },
 

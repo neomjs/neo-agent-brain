@@ -1314,10 +1314,11 @@ class FleetManager extends Base {
      * @param {String} agentId Registry agent id.
      * @param {Object} [options]
      * @param {Function} [options.fetchFn] Isolated forge transport seam used to capture unproved subjects before PAT removal.
+     * @param {Object|null} [options.planeFleet] Registered client for canonical retirement in relay mode.
      * @returns {Promise<Object>} `{success, id}` from the registry's `removeAgent` (`success` ⇒ the agent
      * existed and was deregistered).
      */
-    async removeAgent(agentId, {fetchFn} = {}) {
+    async removeAgent(agentId, {fetchFn, planeFleet = null} = {}) {
         const
             lifecycle = this.getLifecycleService(),
             registry  = lifecycle.getRegistry(),
@@ -1325,6 +1326,18 @@ class FleetManager extends Base {
             pending  = managed ? registry.beginAgentRemoval(agentId) : null;
 
         if (pending) {
+            let remote = null;
+            if (planeFleet) {
+                const agent = registry.getDefinition(agentId);
+                const target = lifecycle.readStartBindingTarget?.(agentId);
+                const removal = {seatId: agentId, incarnation: agent?.planeBindingIncarnation, removalId: pending.removalId};
+                const prepared = await planeFleet.managedRemoval({phase: 'prepare', target, removal});
+                if (prepared.state !== 'pending' && prepared.state !== 'retired') {
+                    return {success: false, id: agentId, state: 'pending', code: prepared.code};
+                }
+                remote = {target, removal, alreadyRetired: prepared.state === 'retired'};
+            }
+
             const completion = await lifecycle.stopForRemoval(pending);
             if (!pending.subject && typeof registry.captureSeatPublicationSubject === 'function') {
                 const captured = await registry.captureSeatPublicationSubject(agentId, {fetchFn});
@@ -1334,6 +1347,12 @@ class FleetManager extends Base {
             }
 
             completion.assertCurrent();
+            if (remote && !remote.alreadyRetired) {
+                const accepted = await planeFleet.managedRemoval({phase: 'complete', target: remote.target,
+                    removal: {...completion.result, incarnation: remote.removal.incarnation}});
+                if (accepted.state !== 'retired') return {success: false, id: agentId, state: 'pending', code: accepted.code};
+                completion.assertCurrent();
+            }
             const retired = registry.completeAgentRemoval(completion.result);
 
             if (retired.state !== 'retired') {

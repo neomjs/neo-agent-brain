@@ -1250,9 +1250,27 @@ class FleetRegistryService extends Base {
      * @param {Object|null} [options.subject=null] Optional already-proved forge provider subject.
      * @returns {Readonly<Object>|null} Pending removal record, or `null` when the seat does not exist.
      */
-    beginAgentRemoval(id, {removalId = null, subject = null} = {}) {
+    beginAgentRemoval(id, {removalId = null, subject = null, expectedIncarnation = null, ownerPrincipal = null} = {}) {
         using mutation = this.acquireRegistryMutation('beginAgentRemoval');
         const existing = this.agents.get(id);
+
+        if (expectedIncarnation !== null) {
+            const retired = this.publicationTransitions.find(item => item.kind === 'retire' && item.removal.operationId === removalId);
+            if (retired) {
+                if (retired.ownerPrincipal === ownerPrincipal && isOwnerPrincipal(ownerPrincipal) &&
+                    retired.incarnation === expectedIncarnation && retired.seatId === id) {
+                    return Object.freeze({state: 'retired', seatId: id, incarnation: expectedIncarnation, removalId});
+                }
+                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
+            }
+            if (!this.operatesSeat(ownerPrincipal, id).operates) return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
+            if (!existing || resolveSeatBindingIncarnation(id, existing) !== expectedIncarnation) {
+                return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
+            }
+            if (this.pendingRemovals.some(item => item.removalId === removalId && item.seatId !== id)) {
+                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
+            }
+        }
 
         if (!existing) {
             const existingPending = this.pendingRemovals.find(item => item.seatId === id);
@@ -1274,7 +1292,11 @@ class FleetRegistryService extends Base {
             existingPending = this.pendingRemovals.find(item => item.seatId === id && item.incarnation === incarnation);
 
         if (existingPending) {
+            if (expectedIncarnation !== null && existingPending.ownerPrincipal !== ownerPrincipal) {
+                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
+            }
             if (removalId !== null && existingPending.removalId !== removalId) {
+                if (expectedIncarnation !== null) return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
                 throw new Error(`FleetRegistryService.beginAgentRemoval: seat '${id}' already has pending removal '${existingPending.removalId}'.`);
             }
             const provedNow = existingPending.subject ?? normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject) ??
@@ -1304,6 +1326,7 @@ class FleetRegistryService extends Base {
                 createdAt        : Date.now(),
                 incarnation,
                 removalId        : removalId ?? crypto.randomUUID(),
+                ...(ownerPrincipal ? {ownerPrincipal} : {}),
                 retireOperationId: crypto.randomUUID(),
                 seatId           : id,
                 subject          : storedSubject
@@ -1401,7 +1424,7 @@ class FleetRegistryService extends Base {
      * @param {Object} result Completed managed removal result `{removalId, seatId, incarnation, outcome, completedAt, cleanupUnresolved}`.
      * @returns {Readonly<Object>} `{state: 'retired', ...}` or `{state: 'refused', code}`.
      */
-    completeAgentRemoval(result) {
+    completeAgentRemoval(result, {ownerPrincipal = null} = {}) {
         const checked = validateCompletedRemovalResult(result);
         if (!checked.valid) {
             return Object.freeze({state: 'refused', code: checked.code});
@@ -1413,6 +1436,9 @@ class FleetRegistryService extends Base {
             item => item.kind === 'retire' && item.removal.operationId === checked.removalId
         );
         if (priorRetire) {
+            if ((ownerPrincipal !== null || priorRetire.ownerPrincipal) && priorRetire.ownerPrincipal !== ownerPrincipal) {
+                return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
+            }
             if (priorRetire.seatId === checked.seatId &&
                 priorRetire.incarnation === checked.incarnation &&
                 priorRetire.removal.completedAt === checked.completedAt) {
@@ -1444,6 +1470,15 @@ class FleetRegistryService extends Base {
         if (pending.incarnation !== checked.incarnation) {
             return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
         }
+        if (ownerPrincipal !== null || pending.ownerPrincipal) {
+            if (pending.ownerPrincipal !== ownerPrincipal || !this.operatesSeat(ownerPrincipal, pending.seatId).operates) {
+                return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
+            }
+            const current = this.agents.get(pending.seatId);
+            if (!current || resolveSeatBindingIncarnation(pending.seatId, current) !== checked.incarnation) {
+                return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
+            }
+        }
 
         const
             existing          = this.agents.get(pending.seatId) ?? null,
@@ -1470,6 +1505,7 @@ class FleetRegistryService extends Base {
                     operationId: pending.removalId,
                     outcome    : 'removed'
                 },
+                ...(pending.ownerPrincipal ? {ownerPrincipal: pending.ownerPrincipal} : {}),
                 retainedOperationId: null,
                 seatId             : pending.seatId,
                 subject            : resolvedSubject
