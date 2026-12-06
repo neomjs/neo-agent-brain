@@ -2423,15 +2423,15 @@ class FleetControlBridge extends Base {
             return this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
                 seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
         }
-        if (!params || Object.keys(params).length !== 1 || !Object.hasOwn(params, 'seatId') ||
-            !isIdentityPublicationIdentifier(params.seatId)) {
+        if (!params || !Object.hasOwn(params, 'seatId') || !isIdentityPublicationIdentifier(params.seatId) ||
+            Object.keys(params).some(key => key !== 'seatId' && (key !== 'includeKnownFamilies' || params[key] !== true))) {
             return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
         }
 
-        const {seatId} = params;
+        const {seatId, includeKnownFamilies} = params;
         const registry = this.getRegistry(), lifecycle = this.getManager().getLifecycleService();
         const readQuery = () => parseSeatFamilyDetailQuery({
-            seatId,
+            seatId, ...(includeKnownFamilies ? {includeKnownFamilies} : {}),
             incarnation: registry.getDefinition(seatId)?.planeBindingIncarnation,
             target     : lifecycle.readStartBindingTarget?.(seatId) ?? null
         });

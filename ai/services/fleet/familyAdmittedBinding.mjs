@@ -5,6 +5,7 @@ import {familyMembershipKey}                 from '../shared/identityPublication
 import {isIdentityPublicationIdentifier}     from '../shared/identityPublicationOperation.mjs';
 import {
     boundedProjection,
+    FAMILY_VOCABULARY_LIMIT,
     freeze,
     parseSeatFamilyDetailQuery,
     seatFamilyDetailUnavailable,
@@ -294,7 +295,7 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
  * @summary Projects one subject and selected incarnation from the same observation as the binding.
  * @private
  */
-function projectSeatFamilyDetail({binding, entry, ownerPrincipal, registry, snapshot, subjectRecord, target}) {
+function projectSeatFamilyDetail({binding, entry, includeKnownFamilies, ownerPrincipal, registry, snapshot, subjectRecord, target}) {
     const {seatId, incarnation, admissionRevision, admittedMembershipRevision: membershipRevision} = binding;
     const selection = {incarnation, admissionRevision, membershipRevision};
     const projection = buildSubjectFamilyProjection({
@@ -334,11 +335,20 @@ function projectSeatFamilyDetail({binding, entry, ownerPrincipal, registry, snap
         };
     };
 
+    const vocabulary = includeKnownFamilies && canConfirm ? [...new Set([
+        ...snapshot.founding.entries.map(entry => entry.family),
+        ...snapshot.subjects.flatMap(({source}) => [
+            ...source.declarations.map(entry => entry.family),
+            ...source.corrections.map(entry => entry.family)
+        ])
+    ])].sort() : null;
+
     return freeze({
         seatId,
         incarnation,
         target,
         selection,
+        ...(vocabulary ? {knownFamilies: vocabulary.slice(0, FAMILY_VOCABULARY_LIMIT), knownFamilyCount: vocabulary.length} : {}),
         state             : membership.state,
         code              : null,
         classification    : {state: effective.state, family: effective.family, origin: effective.origin},
@@ -613,7 +623,7 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
         async readSeatFamilyDetail(params, admission) {
             const query = parseSeatFamilyDetailQuery(params);
             if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
-            const {seatId, incarnation, target} = query;
+            const {seatId, incarnation, target, includeKnownFamilies} = query;
             const unavailable = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
             if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
                 return unavailable('target-mismatch');
@@ -626,7 +636,7 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
                 const before = readIncarnation();
                 if (before && before !== incarnation) return unavailable('selection-changed');
                 const result = await readBinding({seatId, incarnation, target: normalizedTarget},
-                    facts => projectSeatFamilyDetail({...facts, ownerPrincipal: admission?.ownerPrincipal, registry}));
+                    facts => projectSeatFamilyDetail({...facts, includeKnownFamilies, ownerPrincipal: admission?.ownerPrincipal, registry}));
                 const current = readIncarnation();
                 if (current && current !== incarnation) return unavailable('selection-changed');
                 if (Object.hasOwn(result, 'selection')) {

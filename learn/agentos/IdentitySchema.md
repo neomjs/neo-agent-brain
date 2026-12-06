@@ -489,7 +489,11 @@ registered mirror's canonical incarnation and supplies the connection's Fleet cr
 composed plane reads one qualified Memory Core snapshot and joins Fleet's pending lifecycle state.
 The result distinguishes `unconfirmed-seat`, `ambiguous-seats`, `membership-unknown`, `proposed`,
 and `retirement-pending`. It includes the affected seats, the effective classification and its
-origin, and the selected seat's original declaration and amendments. The founding classification
+origin, and the selected seat's original declaration and amendments. A Detail caller can send
+`includeKnownFamilies: true` to get the plane's exact known labels for the chooser while it can
+confirm. The qualified observation supplies the founding, declaration and correction labels. The
+result returns up to 128 labels and the complete count. Admission still checks the exact value and
+explicit introduction intent. The founding classification
 retains its precedence while the membership state can still identify an unconfirmed seat.
 
 Use the returned `target` and `selection` (`incarnation`, `admissionRevision`, `membershipRevision`)
