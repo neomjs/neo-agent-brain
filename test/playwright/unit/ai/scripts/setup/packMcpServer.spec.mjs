@@ -227,6 +227,14 @@ test.describe('ai/scripts/setup/packMcpServer', () => {
                     'query_raw_memories'
                 ]));
 
+                const health = await session1.client.callTool({name: 'healthcheck', arguments: {}});
+                expect(health.isError).toBeFalsy();
+                expect(health.structuredContent).toMatchObject({
+                    deployedRevision: null,
+                    mode            : 'standalone',
+                    status          : 'healthy'
+                });
+
                 const writeRes = await session1.client.callTool({
                     name     : 'add_memory',
                     arguments: {

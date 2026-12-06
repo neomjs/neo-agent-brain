@@ -124,11 +124,12 @@ class StandaloneServer extends BaseServer {
             : {walBytes: 0, indexBytes: 0, memoryCount: 0};
 
         return {
-            status   : 'healthy',
-            mode     : 'standalone',
-            version  : STANDALONE_SERVER_VERSION,
-            timestamp: new Date().toISOString(),
-            plane    : {
+            status          : 'healthy',
+            mode            : 'standalone',
+            version         : STANDALONE_SERVER_VERSION,
+            deployedRevision: null,
+            timestamp       : new Date().toISOString(),
+            plane           : {
                 id      : this.aiConfig.plane.id,
                 dataRoot: this.aiConfig.plane.dataRoot
             },
