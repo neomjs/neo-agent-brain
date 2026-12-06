@@ -86,7 +86,7 @@ export const IDENTITY_PUBLICATION_EDGE_SQL = `(
 )`;
 
 /** @summary Indexes malformed JSON as a candidate so a cold read still refuses it. */
-const nodeCensusSql = `(CASE WHEN json_valid(Nodes.data) THEN ${IDENTITY_PUBLICATION_NODE_SQL} ELSE 1 END)`;
+export const IDENTITY_PUBLICATION_NODE_CENSUS_SQL = `(CASE WHEN json_valid(Nodes.data) THEN ${IDENTITY_PUBLICATION_NODE_SQL} ELSE 1 END)`;
 
 /** @summary Isolates stale or tampered JSON endpoints from the usual physical-index lookup. */
 const differentJsonEndpointSql = column => `(
@@ -103,7 +103,7 @@ const edgeCensusSql = `(CASE WHEN json_valid(Edges.data) THEN
 export const IDENTITY_PUBLICATION_CENSUS_INDEXES = Object.freeze([
     Object.freeze({
         name: 'idx_nodes_publication_census',
-        sql : `CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE ${nodeCensusSql}`
+        sql : `CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}`
     }),
     Object.freeze({
         name: 'idx_edges_publication_census',
@@ -156,17 +156,6 @@ export function ensureIdentityPublicationCensusIndexes(sqlite) {
 }
 
 /**
- * @summary Reads the complete protected-node candidate population using the sparse node census index.
- * The caller owns the physical transaction. Retains physical reserved IDs, JSON-only aliases, typed
- * labels/types, and malformed JSON so callers cannot miss corrupt or spoofed records.
- * @param {Object} sqlite Physical graph connection.
- * @returns {Object[]} Candidate `{id, user_id, data}` rows from `Nodes`.
- */
-export function readIdentityPublicationNodeCensus(sqlite) {
-    return sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${nodeCensusSql}`).all();
-}
-
-/**
  * @summary Reads the complete node population and proves that no protected edge exists.
  * The caller owns the physical transaction. Sparse candidates retain JSON aliases and corrupt
  * records; the reverse adjacency check covers ordinary-looking edges to any protected node.
@@ -174,7 +163,7 @@ export function readIdentityPublicationNodeCensus(sqlite) {
  * @returns {{nodes: Object[], hasEdges: Boolean}}
  */
 export function readIdentityPublicationCensus(sqlite) {
-    const nodes = readIdentityPublicationNodeCensus(sqlite);
+    const nodes = sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}`).all();
     const edge  = sqlite.prepare(`
         SELECT 1 FROM Edges
         WHERE ${edgeCensusSql} AND (CASE WHEN json_valid(Edges.data) THEN ${IDENTITY_PUBLICATION_EDGE_SQL} ELSE 1 END)

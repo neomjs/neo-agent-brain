@@ -8,10 +8,10 @@ import {
     ensureIdentityPublicationCensusIndexes,
     IDENTITY_PUBLICATION_CENSUS_INDEXES,
     IDENTITY_PUBLICATION_CENSUS_INDEX_SQL,
+    IDENTITY_PUBLICATION_NODE_CENSUS_SQL,
     isIdentityPublicationEdge,
     isIdentityPublicationNode,
     readIdentityPublicationCensus,
-    readIdentityPublicationNodeCensus,
     readIdentityPublicationPreservation,
     runWithIdentityPublicationPreserved
 } from '../../../../../ai/graph/identityPublicationProtection.mjs';
@@ -118,12 +118,9 @@ test('publication reads use sparse candidate indexes and reverse physical adjace
         expect.stringContaining('USING COVERING INDEX idx_edges_target')
     ]));
 
-    const nodePlans  = [];
-    const nodeReader = {prepare(sql) {
-        nodePlans.push(...db.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(row => row.detail));
-        return db.prepare(sql);
-    }};
-    expect(readIdentityPublicationNodeCensus(nodeReader).map(row => row.id)).toEqual(['founder']);
+    const nodeSql   = `SELECT id, user_id, data FROM Nodes WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}`;
+    const nodePlans = db.prepare('EXPLAIN QUERY PLAN ' + nodeSql).all().map(row => row.detail);
+    expect(db.prepare(nodeSql).all().map(row => row.id)).toEqual(['founder']);
     expect(nodePlans).toEqual([expect.stringContaining('USING INDEX idx_nodes_publication_census')]);
 });
 

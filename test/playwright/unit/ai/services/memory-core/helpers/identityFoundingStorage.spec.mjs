@@ -215,13 +215,9 @@ test('malformed source input refuses without invoking accessors or mutating call
     for (const sourceRevision of ['', '  ', null]) expect(install({sourceRevision}).state).toBe('unavailable');
 });
 
-test('readIdentityFoundingSourceInTransaction queries idx_nodes_publication_census without scanning Nodes', () => {
-    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
-    const installed = install();
-    expect(installed.state).toBe('installed');
-
-    const plans  = [];
-    const reader = new Proxy(db, {
+/** @summary Captures SQLite query plans for every Nodes query run through the wrapped connection. */
+function withNodePlanCapture(plans) {
+    return new Proxy(db, {
         get(targetObj, prop) {
             if (prop === 'prepare') {
                 return sql => {
@@ -245,8 +241,15 @@ test('readIdentityFoundingSourceInTransaction queries idx_nodes_publication_cens
             return typeof value === 'function' ? value.bind(targetObj) : value;
         }
     });
+}
 
-    const source = db.transaction(() => readIdentityFoundingSourceInTransaction(reader, {target})).deferred();
+test('readIdentityFoundingSourceInTransaction queries idx_nodes_publication_census without scanning Nodes', () => {
+    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+    const installed = install();
+    expect(installed.state).toBe('installed');
+
+    const plans  = [];
+    const source = db.transaction(() => readIdentityFoundingSourceInTransaction(withNodePlanCapture(plans), {target})).deferred();
     expect(source).toEqual(installed.source);
     expect(plans.length).toBeGreaterThan(0);
     expect(plans.some(detail => detail.includes('USING INDEX idx_nodes_publication_census'))).toBe(true);
@@ -267,6 +270,28 @@ test('malformed JSON under an ordinary id refuses under the census index while s
     expect(() => read()).toThrow(/founding/i);
     expect(install().state).toBe('unavailable');
 });
+
+for (const [name, rawJson] of [
+    ['duplicate label (founding first, ordinary last)', '{"label":"IDENTITY_FAMILY_FOUNDING","label":"ordinary"}'],
+    ['duplicate id (founding first, ordinary last)', '{"id":"identity-family-founding-dup","id":"ordinary"}'],
+    ['duplicate type (founding first, ordinary last)', '{"type":"IDENTITY_FAMILY_FOUNDING","type":"ordinary"}'],
+    ['duplicate label (protected first, founding last)', '{"label":"IDENTITY_FAMILY_STATE","label":"IDENTITY_FAMILY_FOUNDING"}'],
+    ['duplicate label (protected first, founding middle, ordinary last)', '{"label":"IDENTITY_FAMILY_STATE","label":"IDENTITY_FAMILY_FOUNDING","label":"ordinary"}'],
+    ['escaped duplicate label (founding first, ordinary last)', '{"\\u006cabel":"IDENTITY_FAMILY_FOUNDING","label":"ordinary"}']
+]) {
+    test('noncanonical JSON with ' + name + ' refuses under idx_nodes_publication_census', () => {
+        db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+        expect(install().state).toBe('installed');
+        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('ordinary-noncanonical', rawJson);
+
+        const plans = [];
+        expect(() => db.transaction(() => readIdentityFoundingSourceInTransaction(withNodePlanCapture(plans), {target})).deferred())
+            .toThrow(/founding/i);
+        expect(install().state).toBe('unavailable');
+        expect(plans.some(detail => detail.includes('USING INDEX idx_nodes_publication_census'))).toBe(true);
+        expect(plans.some(detail => detail.includes('SCAN Nodes') && !detail.includes('USING INDEX'))).toBe(false);
+    });
+}
 
 test('readIdentityFoundingSourceInTransaction stays bounded over 50,000 ordinary Nodes rows', () => {
     db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);

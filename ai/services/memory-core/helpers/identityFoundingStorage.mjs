@@ -1,10 +1,10 @@
-import {validateFoundingFamilySeed}                                             from '../../../graph/identityFoundingSeed.mjs';
-import {readIdentityPublicationNodeCensus, readIdentityPublicationPreservation} from '../../../graph/identityPublicationProtection.mjs';
-import {stringifyCanonicalJson}                                                 from '../../shared/canonicalJson.mjs';
-import {FAMILY_RECORD_PREFIX, familyFoundingKey, familyLineageKey}              from '../../shared/identityPublicationKeys.mjs';
-import {isIdentityPublicationIdentifier}                                        from '../../shared/identityPublicationOperation.mjs';
-import {readIdentityPublicationAuthorityInTransaction}                          from './identityPublicationLineage.mjs';
-import {readIdentityPublicationFence}                                           from './identityPublicationFence.mjs';
+import {validateFoundingFamilySeed}                                                from '../../../graph/identityFoundingSeed.mjs';
+import {IDENTITY_PUBLICATION_NODE_CENSUS_SQL, readIdentityPublicationPreservation} from '../../../graph/identityPublicationProtection.mjs';
+import {stringifyCanonicalJson}                                                    from '../../shared/canonicalJson.mjs';
+import {FAMILY_RECORD_PREFIX, familyFoundingKey, familyLineageKey}                 from '../../shared/identityPublicationKeys.mjs';
+import {isIdentityPublicationIdentifier}                                           from '../../shared/identityPublicationOperation.mjs';
+import {readIdentityPublicationAuthorityInTransaction}                             from './identityPublicationLineage.mjs';
+import {readIdentityPublicationFence}                                              from './identityPublicationFence.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/identityFoundingStorage
@@ -19,19 +19,26 @@ import {readIdentityPublicationFence}                                           
 const LABEL  = 'IDENTITY_FAMILY_FOUNDING';
 const PREFIX = FAMILY_RECORD_PREFIX + 'founding-';
 
-/** @summary Selects founding-domain candidates from the indexed publication node census; malformed JSON fails closed. */
-function isFoundingCandidate(row) {
-    if (typeof row.id === 'string' && row.id.startsWith(PREFIX)) return true;
-    let node;
-    try {
-        node = JSON.parse(row.data);
-    } catch {
-        return true;
-    }
-    return (typeof node?.id === 'string' && node.id.startsWith(PREFIX)) ||
-        node?.label === LABEL ||
-        node?.type === LABEL;
-}
+/**
+ * @summary Selects founding-domain candidates under `idx_nodes_publication_census` in SQLite.
+ * Uses `json_each` across every top-level JSON object member so noncanonical duplicate keys
+ * cannot hide behind SQLite-vs-JS first/last-key divergence, while malformed JSON fails closed.
+ */
+const FOUNDING_ROWS = `
+    SELECT id, user_id, data FROM Nodes
+    WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}
+      AND (
+          COALESCE(substr(Nodes.id, 1, ?) = ?, 0) OR
+          CASE WHEN json_valid(Nodes.data) THEN (
+              json_type(Nodes.data) = 'object' AND EXISTS (
+                  SELECT 1 FROM json_each(Nodes.data)
+                  WHERE (key = 'id'    AND type = 'text' AND COALESCE(substr(value, 1, ?) = ?, 0))
+                     OR (key = 'label' AND type = 'text' AND value = ?)
+                     OR (key = 'type'  AND type = 'text' AND value = ?)
+              )
+          ) ELSE 1 END
+      )
+`;
 
 /** @summary Refuses source gaps without echoing retained provenance or caller input. */
 function unavailable(reason) {
@@ -66,7 +73,7 @@ function readSource(db, target, allowMissing = false) {
     if (!db?.open || !db.inTransaction) throw unavailable('a physical transaction is required.');
     validateTarget(target);
     if (readIdentityPublicationFence(db, target).state !== 'clear') throw unavailable('publication is fenced.');
-    const rows = readIdentityPublicationNodeCensus(db).filter(isFoundingCandidate);
+    const rows = db.prepare(FOUNDING_ROWS).all(PREFIX.length, PREFIX, PREFIX.length, PREFIX, LABEL, LABEL);
     if (rows.length === 0 && allowMissing) return null;
     if (rows.length !== 1) throw unavailable('missing or conflicting founding population.');
     const row = rows[0], node = JSON.parse(row.data), source = node?.properties, provenance = source?.provenance;
