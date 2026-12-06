@@ -895,6 +895,27 @@ test.describe('familyPublicationProvisioning containment, preservation, and conc
             expect(await fs.readFile(fixture.envPath, 'utf8')).not.toContain('NEO_IDENTITY_PUBLICATION_BOOT');
             expect(res.class9).toBeUndefined();
         });
+
+        // the primary store is measured only for a request that can provision: a blocked compose-up asks the host nothing
+        await withFixture(async fixture => {
+            const probes  = [],
+                  probing = createHost({
+                      fsModule: fixture.host.fsModule, platform: fixture.host.platform, uid: fixture.host.uid, now: fixture.host.now,
+                      run     : async (command, args, options) => {
+                          command === 'docker' && args[0] === 'volume' && probes.push(args.join(' '));
+                          return fixture.host.run(command, args, options);
+                      }
+                  }),
+                  record  = await fixture.runEffects({effectIds: [EFFECT_IDS.writeSecrets], createPlaneClient: null});
+
+            await expectBlockedEffects(fixture, {record, effectIds: [EFFECT_IDS.composeUp], createPlaneClient: null, host: probing,
+                expectedToken: EFFECT_IDS.writeEnv, expectedComposeLen: 0, expectEnvAbsent: true, expectNoCustody: true});
+            expect(probes, 'a blocked compose-up measures nothing').toEqual([]);
+
+            await fixture.runEffects({record, effectIds: [EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp], createPlaneClient: null, host: probing,
+                publication: makeCountedPublication(fixture).publication});
+            expect(probes.length, 'an admitted cold compose-up measures the primary store').toBeGreaterThan(0);
+        });
     });
 
     test('preserves bound .env byte-for-byte and refuses before write-env/compose-up on missing/mismatched custody or malformed carrier, returning absent only on genuine first provisioning', async () => {
