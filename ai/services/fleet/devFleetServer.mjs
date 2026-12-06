@@ -137,7 +137,7 @@ export function formatFleetBootPhaseLine(phase, elapsedMs, detail = '') {
 
 const ROSTER_MUTATION_METHODS = new Set([
     'adoptAgent', 'configureAgent', 'connectTenant', 'defineAgent', 'prepareRepos',
-    'releaseAgent', 'removeAgent', 'removeRepoCheckout', 'replaceSeatCredential',
+    'reconcileFleetRegistration', 'releaseAgent', 'removeAgent', 'removeRepoCheckout', 'replaceSeatCredential',
     'restartAgent', 'setAvatar', 'setPlaneCredential', 'setRepo', 'setRepos',
     'skipAgentDependencies', 'startAgent', 'stopAgent'
 ]);

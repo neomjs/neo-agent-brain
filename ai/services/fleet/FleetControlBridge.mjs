@@ -1267,6 +1267,15 @@ class FleetControlBridge extends Base {
     }
 
     /**
+     * @summary Host operator action to inspect or explicitly confirm a historical relay registration.
+     * @param {Object} request Closed `{id, expectedIncarnation?}` form.
+     * @returns {Promise<Object>} Candidate, confirmation or refusal from the registration owner.
+     */
+    reconcileFleetRegistration(request) {
+        return this.getManager().reconcileFleetRegistration(request, () => this.planeFleet);
+    }
+
+    /**
      * @summary Set an agent's working-repo coordinates (`metadata.repo = {cloneUrl, repoSlug}`) on its
      * definition (fleet authority — the FM owns the registry, as with `defineAgent`). Functional
      * end-to-end: the provisioner already honors `metadata.repo`, so the next start launches the agent in

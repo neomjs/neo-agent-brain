@@ -1106,6 +1106,7 @@ test.describe('Fleet S1 wire policy', () => {
             skipAgentDependencies : 'awaiting-s5',
             restartAgent          : 'awaiting-s5',
             removeAgent           : 'awaiting-s5',
+            reconcileFleetRegistration: 'awaiting-s5',
             fleetMemories         : 'awaiting-s5',
             fleetSessionMemories  : 'awaiting-s5',
             fleetRecentTurns      : 'awaiting-s5',

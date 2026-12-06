@@ -12,6 +12,7 @@ import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier} from '../s
 import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}       from '../../../src/fleet/contract/mcpServers.mjs';
 import {REPO_FORGES, assertSeatSegment}                               from './deriveAgentRepoPath.mjs';
 import {mcpDeclarationRefusal}                                        from './managedAgentWorkspacePlan.mjs';
+import {sameSubject}                                                   from './familyAdmittedBindingContract.mjs';
 import {normalizeMcpTarget}                                           from './mcpServers.mjs';
 import {normalizeMemoryImport}                                        from './seatMemoryImport.mjs';
 import {normalizeGitIdentityDeclaration, readSeatForgeSubject}        from './seatGitIdentity.mjs';
@@ -706,6 +707,28 @@ class FleetRegistryService extends Base {
     }
 
     /**
+     * @summary Commits a confirmed current plane registration to the unchanged historical mirror.
+     * @param {Object} proof Exact local birth, expected canonical birth and proved stable subject.
+     * @returns {Boolean} Whether the mirror was registered.
+     * @protected
+     */
+    reconcilePlaneBinding({id, localIncarnation, incarnation, providerSubject}) {
+        using mutation = this.acquireRegistryMutation('reconcilePlaneBinding');
+        const current = this.agents.get(id);
+        if (!current || current.planeBindingIncarnation != null || !isIdentityPublicationIdentifier(incarnation) ||
+            resolveSeatBindingIncarnation(id, current) !== localIncarnation ||
+            !sameSubject(current.publicationSubject, providerSubject) || this.pendingRemovals.some(row => row.seatId === id)) return false;
+
+        const nextAgent = {...current, bindingIncarnation: localIncarnation, planeBindingIncarnation: incarnation};
+        const nextAgents = new Map(this.agents);
+        nextAgents.set(id, nextAgent);
+        this.writeRegistry(nextAgents, mutation);
+        this.agents = nextAgents;
+        this.announceDefinition(id, current, nextAgent);
+        return true;
+    }
+
+    /**
      * Configure an existing agent through the ONE wire-serializable curated intent. Only `id`,
      * `harnessType`, sparse `mcpServers` overrides, the narrow `mcpTarget` intent, the declared commit
      * identity (`gitName` with `gitEmail`, or both `null` to return to derivation) and the declared `model`
@@ -1248,13 +1271,16 @@ class FleetRegistryService extends Base {
      * @param {Object} [options]
      * @param {String|null} [options.removalId=null] Optional caller-supplied pending removal identifier.
      * @param {Object|null} [options.subject=null] Optional already-proved forge provider subject.
-     * @returns {Readonly<Object>|null} Pending removal record, or `null` when the seat does not exist.
+     * @param {String|null} [options.expectedIncarnation] The original registry birth to fence through remote prepare.
+     * @param {String|null} [options.expectedPlaneIncarnation] The canonical incarnation prepared for a local mirror.
+     * @param {String|null} [options.ownerPrincipal] Stamped operator authority when called on the registration plane.
+     * @returns {Readonly<Object>|null} Pending removal, previous completion, typed refusal or absence.
      */
-    beginAgentRemoval(id, {removalId = null, subject = null, expectedIncarnation = null, ownerPrincipal = null} = {}) {
+    beginAgentRemoval(id, {removalId = null, subject = null, expectedIncarnation = null, expectedPlaneIncarnation = null, ownerPrincipal = null} = {}) {
         using mutation = this.acquireRegistryMutation('beginAgentRemoval');
         const existing = this.agents.get(id);
 
-        if (expectedIncarnation !== null) {
+        if (ownerPrincipal !== null) {
             const retired = this.publicationTransitions.find(item => item.kind === 'retire' && item.removal.operationId === removalId);
             if (retired) {
                 if (retired.ownerPrincipal === ownerPrincipal && isOwnerPrincipal(ownerPrincipal) &&
@@ -1264,12 +1290,14 @@ class FleetRegistryService extends Base {
                 return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
             }
             if (!this.operatesSeat(ownerPrincipal, id).operates) return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
-            if (!existing || resolveSeatBindingIncarnation(id, existing) !== expectedIncarnation) {
-                return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
-            }
-            if (this.pendingRemovals.some(item => item.removalId === removalId && item.seatId !== id)) {
-                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
-            }
+        }
+
+        if ((expectedIncarnation !== null && (!existing || resolveSeatBindingIncarnation(id, existing) !== expectedIncarnation)) ||
+            (expectedPlaneIncarnation !== null && existing?.planeBindingIncarnation !== expectedPlaneIncarnation)) {
+            return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
+        }
+        if (expectedIncarnation !== null && this.pendingRemovals.some(item => item.removalId === removalId && item.seatId !== id)) {
+            return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
         }
 
         if (!existing) {
@@ -1292,7 +1320,7 @@ class FleetRegistryService extends Base {
             existingPending = this.pendingRemovals.find(item => item.seatId === id && item.incarnation === incarnation);
 
         if (existingPending) {
-            if (expectedIncarnation !== null && existingPending.ownerPrincipal !== ownerPrincipal) {
+            if ((ownerPrincipal !== null || existingPending.ownerPrincipal) && existingPending.ownerPrincipal !== ownerPrincipal) {
                 return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
             }
             if (removalId !== null && existingPending.removalId !== removalId) {

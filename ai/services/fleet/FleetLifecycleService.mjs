@@ -1,4 +1,5 @@
 import {execFile, execFileSync, spawn}                                                    from 'child_process';
+import {createHash}                                                                        from 'node:crypto';
 import fs                                                                                 from 'fs';
 import os                                                                                 from 'os';
 import path                                                                               from 'path';
@@ -367,6 +368,15 @@ function readShebangLine(file) {
     }
 }
 
+/** @summary Matches an exact Electron profile argument in a process command line. */
+function hasSeatProfile(command, profileArg) {
+    for (let at = command.indexOf(profileArg); at !== -1; at = command.indexOf(profileArg, at + 1)) {
+        const end = at + profileArg.length;
+        if (command[at - 1] === ' ' && (end === command.length || command[end] === ' ')) return true;
+    }
+    return false;
+}
+
 /**
  * @summary Whether a live command line is this seat's own main process: the launch binary as `argv[0]`,
  * or a launched script behind exactly the interpreter line its shebang names, and the profile argument
@@ -383,18 +393,9 @@ function readShebangLine(file) {
 function runsSeatLaunch(command, {launchCommand, launchInterpreter, profileArg}) {
     const
         isProgram = line => line === launchCommand || line.startsWith(`${launchCommand} `),
-        hasWord   = line => {
-            for (let at = line.indexOf(profileArg); at !== -1; at = line.indexOf(profileArg, at + 1)) {
-                const end = at + profileArg.length;
-
-                if (line[at - 1] === ' ' && (end === line.length || line[end] === ' ')) return true
-            }
-
-            return false
-        },
         isScript  = Boolean(launchInterpreter) && command.startsWith(`${launchInterpreter} `) && isProgram(command.slice(launchInterpreter.length + 1));
 
-    return Boolean(launchCommand && profileArg) && (isProgram(command) || isScript) && hasWord(command)
+    return Boolean(launchCommand && profileArg) && (isProgram(command) || isScript) && hasSeatProfile(command, profileArg)
 }
 
 /**
@@ -1066,7 +1067,10 @@ class FleetLifecycleService extends Base {
 
         const priorRecord = this.processes.get(id);
 
-        if (priorRecord?.ownershipUnresolved || priorRecord?.cleanupObservationUnknown) {
+        if (priorRecord?.cleanupObservationUnknown) {
+            throw new Error(`FleetLifecycleService.start: cleanup is unverified for agent '${id}'. After confirming the harness and its helpers are stopped, move the invalid lease aside and restart Fleet.`);
+        }
+        if (priorRecord?.ownershipUnresolved) {
             throw new Error(`FleetLifecycleService.start: refusing to spawn agent '${id}' while its leased seat process is alive but cannot be identified.`);
         }
 
@@ -1819,6 +1823,7 @@ class FleetLifecycleService extends Base {
         assertPending();
         this.adoptLeasedSeats();
         const record = this.processes.get(seatId);
+        this.refreshInvalidSeatLease(record);
         if (record?.cleanupObservationUnknown ||
             (record?.bindingIncarnation && record.bindingIncarnation !== incarnation) ||
             (record?.state === 'running' && record.bindingIncarnation !== incarnation)) throw refusal();
@@ -2499,10 +2504,11 @@ class FleetLifecycleService extends Base {
             instanceHome  = deriveAgentInstanceHome({instanceRoot: this.getInstanceRoot(), agentId: agent.id, harnessType}),
             leasePath     = path.join(instanceHome, SEAT_LEASE_FILE),
             record        = {id: agent.id, child: null, adopted: false, pid: null, startedAt: null, exitCode: null, signal: null, exitedAt: null, stderrBytes: 0, harnessType, instanceHome, stopRequested: false, exitReason: null};
-        let launch = null, lease;
+        let launch = null, lease, leaseSource;
 
         try {
-            lease = JSON.parse(fs.readFileSync(leasePath, 'utf8'))
+            leaseSource = fs.readFileSync(leasePath, 'utf8');
+            lease = JSON.parse(leaseSource)
         } catch (error) {
             if (error?.code === 'ENOENT') return;   // no lease: the seat never outlived a server
         }
@@ -2525,7 +2531,12 @@ class FleetLifecycleService extends Base {
 
         if (!launch || (generationId !== null && !pinned) || lease?.agentId !== agent.id || !Number.isInteger(lease.pid) ||
             typeof lease.pidStartedAt !== 'string' || (lease.bindingIncarnation != null && lease.bindingIncarnation !== agent.bindingIncarnation)) {
-            this.processes.set(agent.id, {...record, state: 'stopped', cleanupObservationUnknown: true, failureReason: 'the seat lease is invalid'});
+            Object.assign(record, {state: 'stopped', cleanupObservationUnknown: true, failureReason: 'the seat lease is invalid'});
+            if (Number.isSafeInteger(lease?.pid) && lease.pid > 0) {
+                record.invalidLease = {pid: lease.pid, pidStartedAt: lease.pidStartedAt, digest: createHash('sha256').update(leaseSource).digest('hex')};
+                this.refreshInvalidSeatLease(record);
+            }
+            this.processes.set(agent.id, record);
             return
         }
         record.bindingIncarnation = lease.bindingIncarnation ?? null;
@@ -2635,6 +2646,46 @@ class FleetLifecycleService extends Base {
     }
 
     /**
+     * @summary Clears an invalid lease only after proving its original process is gone and the file is unchanged.
+     * An unreadable lease has no process identity. It remains held for explicit operator reconciliation.
+     * @param {Object|undefined} record Held seat record.
+     * @protected
+     */
+    refreshInvalidSeatLease(record) {
+        const lease = record?.invalidLease;
+        if (!lease) return;
+        try {
+            let gone = false;
+            try {
+                this.getProcessSignalFn()(lease.pid, 0);
+            } catch (error) {
+                if (error?.code === 'ESRCH') gone = true;
+                else if (error?.code !== 'EPERM') return;
+            }
+
+            if (!gone) {
+                const observed = this.getProcessInspectFn()(lease.pid);
+                const originalBirth = typeof lease.pidStartedAt === 'string' ? Date.parse(lease.pidStartedAt) : NaN,
+                      currentBirth = typeof observed?.startedAt === 'string' ? Date.parse(observed.startedAt) : NaN;
+                gone = observed?.exited === true ||
+                    (Number.isFinite(originalBirth) && Number.isFinite(currentBirth) && originalBirth !== currentBirth);
+            }
+            if (!gone) return;
+
+            const profileArg = `--user-data-dir=${guiProfileDir(record.harnessType, record.instanceHome)}`;
+            const commands = (this.processListFn || listProcessCommands)();
+            if (!Array.isArray(commands) || commands.some(command => hasSeatProfile(command, profileArg))) return;
+
+            const leasePath = path.join(record.instanceHome, SEAT_LEASE_FILE);
+            if (createHash('sha256').update(fs.readFileSync(leasePath)).digest('hex') !== lease.digest) return;
+            fs.rmSync(leasePath);
+            Object.assign(record, {invalidLease: null, cleanupObservationUnknown: false, failureReason: UNSUPERVISED_EXIT});
+        } catch {
+            // Keep the hold when process inspection or lease custody cannot be verified.
+        }
+    }
+
+    /**
      * @summary Re-prove an adopted seat on each read: there is no child `exit` event to announce it. A
      * seat proven gone is finalized; one that answers but cannot be identified is held (see
      * {@link holdUnidentifiedSeat}); a held seat identified again runs as before. This also rechecks
@@ -2643,6 +2694,7 @@ class FleetLifecycleService extends Base {
      * @private
      */
     refreshAdoptedSeat(record) {
+        this.refreshInvalidSeatLease(record);
         if (!record || (!record.adopted && !record.ownershipUnresolved) || record.adoptedStop ||
             (record.state !== 'running' && !record.ownershipUnresolved)) return;
 

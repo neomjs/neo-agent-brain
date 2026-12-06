@@ -363,6 +363,24 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
         expect(spawn.calls).toHaveLength(0);
     });
 
+    test('a refused canonical Remove keeps the same registered seat startable', async () => {
+        const {spawn, registry} = installBinding();
+        const priorLifecycle = FleetManager.lifecycleService;
+        FleetManager.lifecycleService = FleetLifecycleService;
+        registry.beginAgentRemoval = () => { throw Error('A refused prepare must never create a local pending removal.'); };
+        registry.completeAgentRemoval = () => { throw Error('A refused prepare must not retire a seat.'); };
+
+        try {
+            const refuse = {managedRemoval: async () => ({state: 'refused', code: 'removal-operator-refused'})};
+            expect(await FleetManager.removeAgent('a', {planeFleet: refuse}))
+                .toEqual({success: false, id: 'a', state: 'refused', code: 'removal-operator-refused'});
+            expect(await FleetLifecycleService.start('a')).toMatchObject({running: true});
+            expect(spawn.calls).toHaveLength(1);
+        } finally {
+            FleetManager.lifecycleService = priorLifecycle;
+        }
+    });
+
     test('a cleanup retry cannot spawn while the admitted projection is unavailable', async () => {
         const {spawn} = installBinding();
         const finalize = FleetLifecycleService.finalizeCodexDesktopHelpers;
@@ -3914,7 +3932,30 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             expect(FleetLifecycleService.status('seat'), name).toMatchObject({state: 'stopped', adopted: false,
                 cleanupUnresolved: true, failureReason: 'the seat lease is invalid'});
             expect(fs.existsSync(path.join(home, LEASE_FILE)), name).toBe(true);
-            expect(() => FleetLifecycleService.start('seat'), name).toThrow(/cannot be identified/);
+            expect(() => FleetLifecycleService.start('seat'), name).toThrow(/move the invalid lease aside and restart Fleet/);
+        }
+    });
+
+    test('a held invalid lease clears once its recorded process exits or the PID is reused', () => {
+        for (const reused of [false, true]) {
+            const {home, profile} = installSeat('claude-desktop');
+            const rows = seatRow(profile), signals = stubProcessTable(rows);
+            FleetLifecycleService.processListFn = () => Object.values(rows).filter(row => row.alive).map(row => row.command);
+            writeLease(home, {bindingIncarnation: 'older-incarnation'});
+
+            expect(FleetLifecycleService.status('seat').cleanupUnresolved).toBe(true);
+            expect(fs.existsSync(path.join(home, LEASE_FILE))).toBe(true);
+            if (reused) {
+                rows[4242].startedAt = 'Thu Oct 1 11:00:00 2026';
+                expect(FleetLifecycleService.status('seat').cleanupUnresolved).toBe(true);
+                rows[4242].command = '/usr/bin/sleep 120';
+            } else {
+                rows[4242].alive = false;
+            }
+
+            expect(FleetLifecycleService.status('seat')).toMatchObject({state: 'stopped', cleanupUnresolved: false});
+            expect(fs.existsSync(path.join(home, LEASE_FILE))).toBe(false);
+            expect(signals).toEqual([]);
         }
     });
 

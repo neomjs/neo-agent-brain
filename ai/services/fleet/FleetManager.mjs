@@ -11,6 +11,10 @@ import {DEPENDENCY_RECEIPT, readDependencyReceipt}                              
 import {inspectAgentRepo}                                                            from './inspectAgentRepo.mjs';
 import {inspectRepoRemoval, removeAgentRepo}                                         from './removeAgentRepo.mjs';
 import {inspectFleetRepos}                                                           from './inspectFleetRepos.mjs';
+import {sameSubject, validateAdmittedBindingProjection}                             from './familyAdmittedBindingContract.mjs';
+import {normalizeExpectedPlaneTarget}                                              from './mcpWireParsing.mjs';
+import {relayRemovalOperationId, resolveSeatBindingIncarnation}                     from './familyLifecycleIntent.mjs';
+import {isIdentityPublicationIdentifier}                                           from '../shared/identityPublicationOperation.mjs';
 import {launchRefusalOf}                                                             from '../../../src/fleet/contract/launchAuthority.mjs';
 import {readFleetPresenceSnapshot}                                                   from './fleetPresenceStateAdapter.mjs';
 import {readFleetThrottleStateSnapshot}                                              from './fleetThrottleStateAdapter.mjs';
@@ -1322,22 +1326,36 @@ class FleetManager extends Base {
         const
             lifecycle = this.getLifecycleService(),
             registry  = lifecycle.getRegistry(),
-            managed   = typeof registry.beginAgentRemoval === 'function' && typeof registry.completeAgentRemoval === 'function',
-            pending  = managed ? registry.beginAgentRemoval(agentId) : null;
+            managed   = typeof registry.beginAgentRemoval === 'function' && typeof registry.completeAgentRemoval === 'function';
+        let pending, remote;
 
-        if (pending) {
-            let remote = null;
-            if (planeFleet) {
-                const agent = registry.getDefinition(agentId);
-                const target = lifecycle.readStartBindingTarget?.(agentId) ?? null;
-                const removal = {seatId: agentId, incarnation: agent?.planeBindingIncarnation, removalId: pending.removalId};
-                const prepared = await planeFleet.managedRemoval({phase: 'prepare', target, removal});
-                if (prepared.state !== 'pending' && prepared.state !== 'retired') {
-                    return {success: false, id: agentId, state: 'pending', code: prepared.code};
-                }
-                remote = {target: prepared.target, removal, alreadyRetired: prepared.state === 'retired'};
+        if (planeFleet) {
+            const agent = registry.getDefinition(agentId);
+            if (!agent) return {success: false, id: agentId, state: 'refused', code: 'removal-seat-missing'};
+            const expectedIncarnation = resolveSeatBindingIncarnation(agentId, agent);
+            const expectedPlaneIncarnation = agent.planeBindingIncarnation;
+            if (!isIdentityPublicationIdentifier(expectedPlaneIncarnation)) {
+                return {success: false, id: agentId, state: 'refused', code: 'removal-registration-unproved'};
             }
 
+            const prior = registry.getPendingRemovals().find(row => row.seatId === agentId && row.incarnation === expectedIncarnation);
+            const removalId = prior?.removalId ?? relayRemovalOperationId(agentId, expectedPlaneIncarnation);
+            const removal = {seatId: agentId, incarnation: expectedPlaneIncarnation, removalId};
+            const prepared = await planeFleet.managedRemoval({phase: 'prepare', target: lifecycle.readStartBindingTarget?.(agentId) ?? null, removal});
+            if (prepared.state !== 'pending' && prepared.state !== 'retired') {
+                return {success: false, id: agentId, state: 'refused', code: prepared.code};
+            }
+
+            pending = registry.beginAgentRemoval(agentId, {removalId, expectedIncarnation, expectedPlaneIncarnation});
+            if (pending?.state !== 'pending') {
+                return {success: false, id: agentId, state: 'refused', code: pending?.code ?? 'removal-incarnation-mismatch'};
+            }
+            remote = {target: prepared.target, removal, alreadyRetired: prepared.state === 'retired'};
+        } else if (managed) {
+            pending = registry.beginAgentRemoval(agentId);
+        }
+
+        if (pending) {
             const completion = await lifecycle.stopForRemoval(pending);
             if (!pending.subject && typeof registry.captureSeatPublicationSubject === 'function') {
                 const captured = await registry.captureSeatPublicationSubject(agentId, {fetchFn});
@@ -1650,6 +1668,68 @@ class FleetManager extends Base {
             identity : agent.githubUsername,
             credential
         })
+    }
+
+    /**
+     * @summary Helps an operator re-register a stopped historical mirror against one explicitly
+     * selected current plane birth. Without an expected incarnation the action only reports a candidate.
+     * @param {Object} request Closed `{id, expectedIncarnation?}` form.
+     * @param {Function} getPlaneFleet Returns the relay's current authenticated Fleet client.
+     * @returns {Promise<Object>} A bounded candidate, confirmation or refusal.
+     */
+    async reconcileFleetRegistration(request, getPlaneFleet) {
+        const refuse = code => ({state: 'refused', code});
+        if (!request || Array.isArray(request) || typeof request !== 'object' ||
+            Object.keys(request).some(key => key !== 'id' && key !== 'expectedIncarnation') ||
+            !isIdentityPublicationIdentifier(request.id) ||
+            (Object.hasOwn(request, 'expectedIncarnation') && !isIdentityPublicationIdentifier(request.expectedIncarnation))) {
+            return refuse('registration-request-invalid');
+        }
+
+        const {id, expectedIncarnation = null} = request,
+              lifecycle = this.getLifecycleService(),
+              registry = lifecycle.getRegistry(),
+              planeFleet = getPlaneFleet(),
+              agent = registry.getDefinition(id);
+        if (!planeFleet || !agent || agent.planeBindingIncarnation != null) return refuse('registration-not-repairable');
+
+        const target = normalizeExpectedPlaneTarget(lifecycle.readStartBindingTarget?.(id));
+        if (!target) return refuse('registration-target-unproved');
+        const localIncarnation = resolveSeatBindingIncarnation(id, agent);
+
+        let captured;
+        try {
+            captured = await registry.captureSeatPublicationSubject(id);
+        } catch {
+            return refuse('registration-subject-unavailable');
+        }
+        if (captured?.state !== 'available' || !captured.subject) return refuse('registration-subject-unavailable');
+
+        const {authProvider, providerBaseUrl, providerUserId} = captured.subject;
+        const providerSubject = {authProvider, providerBaseUrl, providerUserId};
+        const query = {seatId: id, target, providerSubject, ...(expectedIncarnation ? {incarnation: expectedIncarnation} : {})};
+        const projection = validateAdmittedBindingProjection(await planeFleet.readAdmittedBinding(query), query);
+        if (projection.status !== 'admitted') return refuse('admitted-binding-' + projection.status);
+
+        const current = registry.getDefinition(id);
+        if (getPlaneFleet() !== planeFleet || !current || current.planeBindingIncarnation != null ||
+            resolveSeatBindingIncarnation(id, current) !== localIncarnation ||
+            !sameSubject(current.publicationSubject, providerSubject) ||
+            !isDeepStrictEqual(normalizeExpectedPlaneTarget(lifecycle.readStartBindingTarget?.(id)), target)) {
+            return refuse('registration-changed');
+        }
+
+        const incarnation = projection.binding.incarnation;
+        if (!expectedIncarnation) return {state: 'candidate', id, incarnation, providerSubject, target};
+
+        const status = lifecycle.status(id);
+        if (status.running || status.cleanupUnresolved ||
+            (status.state !== 'stopped' && (status.state !== 'failed' || status.pid != null))) {
+            return refuse('registration-stop-required');
+        }
+
+        return registry.reconcilePlaneBinding({id, localIncarnation, incarnation, providerSubject})
+            ? {state: 'reconciled', id, incarnation} : refuse('registration-changed');
     }
 
     /**

@@ -35,6 +35,11 @@ function isPlainExact(value, keys) {
     return own.length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+/** @summary Gives an exact canonical removal the same id after a lost prepare reply. */
+export function relayRemovalOperationId(seatId, incarnation) {
+    return createHash('sha256').update(stringifyCanonicalJson(['fleet-managed-removal', seatId, incarnation])).digest('hex');
+}
+
 /** @summary Checks a finite non-negative integer timestamp representable by Date. */
 function isValidTime(value) {
     return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0) &&
