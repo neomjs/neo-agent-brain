@@ -1,11 +1,12 @@
-import {resolveAntigravitySidecarAncestor, runAntigravitySidecar, materializeAntigravitySidecar, validateAntigravitySidecarCapability, materializeAntigravityWakeHooks} from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
-import protobuf                                                                                                                                                         from 'protobufjs/minimal.js';
-import {test, expect}                                                                                                                                                   from '@playwright/test';
-import fs                                                                                                                                                               from 'node:fs';
-import {execFileSync}                                                                                                                                                   from 'node:child_process';
-import os                                                                                                                                                               from 'node:os';
-import path                                                                                                                                                             from 'node:path';
-import Database                                                                                                                                                         from 'better-sqlite3';
+import {classifyAntigravitySidecarFailure, resolveAntigravitySidecarAncestor, runAntigravitySidecar, materializeAntigravitySidecar, validateAntigravitySidecarCapability, materializeAntigravityWakeHooks} from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
+import protobuf                                                                                                                                                                                            from 'protobufjs/minimal.js';
+import {test, expect}                                                                                                                                                                                      from '@playwright/test';
+import fs                                                                                                                                                                                                  from 'node:fs';
+import {execFileSync}                                                                                                                                                                                      from 'node:child_process';
+import os                                                                                                                                                                                                  from 'node:os';
+import path                                                                                                                                                                                                from 'node:path';
+import {fileURLToPath}                                                                                                                                                                                     from 'node:url';
+import Database                                                                                                                                                                                            from 'better-sqlite3';
 import {
     readAntigravityWakeTarget,
     readAntigravityWakeThreadState,
@@ -525,6 +526,56 @@ test('sidecar startup classifies ancestor and capability failures without values
     const rows = [{pid:1,ppid:0,command:'/a/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/profile',startedAt:'epoch'}];
     await expect(runAntigravitySidecar({stateDir:'/state',manifestPath:'/manifest',sidecarPid:9,readRows:()=>rows,dispatch:async()=>{}})).rejects.toMatchObject({code:'AGY_ANCESTOR_UNAVAILABLE'});
     await expect(runAntigravitySidecar({stateDir:'/state',manifestPath:'/manifest',sidecarPid:1,readRows:()=>rows,environment:{},dispatch:async()=>{}})).rejects.toMatchObject({code:'AGY_CAPABILITY_UNAVAILABLE'});
+});
+
+test('sidecar failure classifier distinguishes stages and safe codes while stripping paths and values', async () => {
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('/secret/path'), {code:'AGY_ANCESTOR_UNAVAILABLE'}))).toBe('AGY_ANCESTOR_UNAVAILABLE');
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('/secret/path'), {code:'AGY_CAPABILITY_UNAVAILABLE'}))).toBe('AGY_CAPABILITY_UNAVAILABLE');
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('Expected --manifest and --state'), {sidecarStage:'args'}))).toBe('AGY_ARGS_INVALID');
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('Cannot find /private/mod.mjs'), {sidecarStage:'import', code:'ERR_MODULE_NOT_FOUND'}))).toBe('AGY_IMPORT_FAILURE:ERR_MODULE_NOT_FOUND');
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('ENOENT: /Users/secret/records/abc.json'), {sidecarStage:'dispatch', code:'ENOENT'}))).toBe('AGY_DISPATCH_FAILURE:ENOENT');
+    expect(classifyAntigravitySidecarFailure({sidecarStage:'dispatch', cause:{code:'SQLITE_CANTOPEN'}})).toBe('AGY_DISPATCH_FAILURE:SQLITE_CANTOPEN');
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('boom'), {code:'EACCES'}))).toBe('AGY_STARTUP_FAILURE:EACCES');
+    expect(classifyAntigravitySidecarFailure(null)).toBe('AGY_STARTUP_FAILURE');
+
+    // Unsafe codes (paths, spaces, lowercase, punctuation, or >48 chars) are dropped so values never leak.
+    for (const unsafeCode of ['/Users/secret', 'ENOENT /secret', 'enoent', 'BAD-CODE', 'A'.repeat(49), 'A']) {
+        expect(classifyAntigravitySidecarFailure({sidecarStage:'dispatch', code:unsafeCode})).toBe('AGY_DISPATCH_FAILURE');
+    }
+
+    // runAntigravitySidecar tags uncaught dispatch failures (including frozen objects) without dropping safe codes.
+    const rows = [{pid:1,ppid:0,command:'/a/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/profile',startedAt:'epoch'}];
+    let caught;
+    try {
+        await runAntigravitySidecar({
+            stateDir:'/state', manifestPath:'/manifest', sidecarPid:1, readRows:()=>rows,
+            validateCapability:()=>true,
+            dispatch:async()=>{ throw Object.assign(new Error('missing /Users/secret/file.json'), {code:'ENOENT'}) }
+        });
+    } catch (error) { caught = error }
+    expect(caught?.sidecarStage).toBe('dispatch');
+    expect(classifyAntigravitySidecarFailure(caught)).toBe('AGY_DISPATCH_FAILURE:ENOENT');
+
+    let frozenCaught;
+    try {
+        await runAntigravitySidecar({
+            stateDir:'/state', manifestPath:'/manifest', sidecarPid:1, readRows:()=>rows,
+            validateCapability:()=>true,
+            dispatch:async()=>{ throw Object.freeze(Object.assign(new Error('locked /Users/secret/db'), {code:'SQLITE_BUSY'})) }
+        });
+    } catch (error) { frozenCaught = error }
+    expect(frozenCaught?.sidecarStage).toBe('dispatch');
+    expect(classifyAntigravitySidecarFailure(frozenCaught)).toBe('AGY_DISPATCH_FAILURE:SQLITE_BUSY');
+
+    // Real CLI subprocess execution emits the classified token with zero path/value leakage.
+    const sidecarModule = fileURLToPath(new URL('../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs', import.meta.url));
+    let cliError;
+    try {
+        execFileSync(process.execPath, [sidecarModule, '--unexpected-secret-path=/Users/secret'], {encoding:'utf8', stdio:['ignore', 'pipe', 'pipe']});
+    } catch (error) { cliError = error }
+    expect(cliError?.status).toBe(1);
+    expect(cliError?.stderr?.trim()).toBe('Antigravity sidecar stopped: AGY_ARGS_INVALID');
+    expect(cliError?.stderr).not.toContain('secret');
 });
 
 test('wake correlation survives truncated steps and internal Plan Mode/task envelopes, and settles finished unacknowledged turns', () => {
