@@ -345,11 +345,12 @@ export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknow
  *   stays the bound.
  * - `waiting`: `pending`, which includes a deferral (`deferReason`, a locked screen among them), or
  *   `dispatching`.
- * - `delivered`: the prompt was typed; the fresh session's marker completes the receipt.
+ * - `delivered`: the prompt was typed at `at`. That proves the keystrokes ran, not that a session started:
+ *   the fresh session's marker completes the receipt.
  * - `ended`: one of {@link RECEIVER_ENDED_STATES}; nothing more happens on the host.
  *
  * @param {Object|null} record A receiver record, `{state, outcomeReason?, deferReason?, dispatchFinishedAt?}`.
- * @returns {{answer: String, state?: String, reason?: String, at?: String}}
+ * @returns {{answer: String, state?: String, reason?: String, at?: String|null}}
  */
 export function readReceiverAnswer(record) {
     const state = record?.state;
@@ -357,7 +358,7 @@ export function readReceiverAnswer(record) {
     if (RECEIVER_ENDED_STATES.includes(state)) {
         return {answer: 'ended', state, reason: record.outcomeReason ?? null, at: record.dispatchFinishedAt ?? record.updatedAt ?? null}
     }
-    if (state === 'delivered')                          return {answer: 'delivered', state};
+    if (state === 'delivered')                          return {answer: 'delivered', state, at: record.dispatchFinishedAt ?? null};
     if (state === 'pending' || state === 'dispatching') return {answer: 'waiting', state, reason: record.deferReason ?? null};
 
     return {answer: 'none'}
@@ -455,8 +456,9 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * - `complete`: a successor marker replies to the receipt since the request. A Memory Core session id
  *   that changes inside the old transcript is no successor.
  * - `refuse`: the receipt never gets a rotation, with the reason recorded on it.
- * - `incomplete`: the receiver's record ended the rotation (`receiver-<state>`), or the window passed
- *   without a fresh session.
+ * - `incomplete`: the receiver's record ended the rotation (`receiver-<state>`), the receiver typed it and no
+ *   successor marker came within `deliveredWithoutSuccessorMs` (`no-successor-after-delivery`), or the window
+ *   passed without a fresh session.
  * - `wait`: nothing to do yet: the turn that wrote the receipt is still live, the receiver has the request,
  *   or (`writer-close-pending`) a receipt after a predecessor's successor marker shows no close by the
  *   seat's newest saver. Nothing then tells the successor's own sunset from the predecessor's late writer,
@@ -471,11 +473,13 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * @param {Number} options.now
  * @param {Number} options.windowMs How long a receipt may stay open, counted from its `sentAt`.
  * @param {Number} options.minIntervalMs Minimum time between two rotation requests of one seat.
+ * @param {Number} options.deliveredWithoutSuccessorMs How long a typed rotation may wait for its successor
+ *   marker, counted from the receiver's dispatch.
  * @param {Object} [options.receiverAnswer] {@link readReceiverAnswer} for the receipt's record; absent when
  *   the plane reads no records.
  * @returns {{action: String, reason?: String}}
  */
-export function decideRotation({read, now, windowMs, minIntervalMs, receiverAnswer}) {
+export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer}) {
     const rotation = read?.receipt.sessionRotation;
 
     if (!read || TERMINAL_ROTATION_STATES.includes(rotation?.state)) return {action: 'none'};
@@ -486,6 +490,10 @@ export function decideRotation({read, now, windowMs, minIntervalMs, receiverAnsw
         if (read.successor)       return {action: 'complete'};
         // a record that ended on the host closes the receipt now, not at the window's end
         if (rotation.deliveredAt && receiverAnswer?.answer === 'ended') return {action: 'incomplete', reason: `receiver-${receiverAnswer.state}`};
+        // a typed prompt no session answers closes at the bound; a record without its dispatch time keeps the window
+        if (rotation.deliveredAt && receiverAnswer?.answer === 'delivered' && now - Date.parse(receiverAnswer.at) >= deliveredWithoutSuccessorMs) {
+            return {action: 'incomplete', reason: 'no-successor-after-delivery'}
+        }
         if (pastWindow)           return {action: 'incomplete', reason: rotation.deliveredAt ? 'no-fresh-session' : 'undelivered'};
         if (rotation.deliveredAt) return {action: 'wait', reason: 'receiver-has-request'};
         // a re-send answers to the guards a first send answers to

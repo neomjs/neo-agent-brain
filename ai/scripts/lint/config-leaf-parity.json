@@ -529,6 +529,7 @@
         "orchestrator.restartChurn.threshold",
         "orchestrator.restartChurn.windowMs",
         "orchestrator.sessionRotation",
+        "orchestrator.sessionRotation.deliveredWithoutSuccessorMs",
         "orchestrator.sessionRotation.minIntervalMs",
         "orchestrator.sessionRotation.windowMs",
         "orchestrator.supervisedTaskHeapMb",
