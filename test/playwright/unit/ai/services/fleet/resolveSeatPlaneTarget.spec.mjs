@@ -44,11 +44,11 @@ test.describe('resolveSeatPlaneTarget — a seat\'s memories live where its peer
         }
     });
 
-    test('a Fleet that serves no plane keeps the per-seat store, and says why', () => {
+    test('a Fleet that serves no plane refuses non-tenant starts rather than falling back to per-seat stdio', () => {
         for (const planeBase of ['', undefined, null]) {
             expect(resolveSeatPlaneTarget({target: null, harnessType: 'claude-code', planeBase})).toEqual({
-                kind  : 'resident',
-                reason: 'the Fleet serves no plane, and own mode serves no Memory Core or Knowledge Base endpoint yet'
+                kind  : 'refused',
+                reason: 'the Fleet serves no plane — configure fleet.planeBase (NEO_FLEET_PLANE_BASE) or fleet.localPlaneBase (NEO_FLEET_LOCAL_PLANE_BASE), or bind the seat to a connected tenant; private per-seat stdio Memory Core and Knowledge Base fallback is retired'
             });
         }
     });
@@ -59,7 +59,10 @@ test.describe('resolveSeatPlaneTarget — a seat\'s memories live where its peer
                 kind  : 'refused',
                 reason: `${harnessType} cannot reach a remote Memory Core, and on a Fleet that serves a plane a private per-seat store would write memories no peer reads`
             });
-            expect(resolveSeatPlaneTarget({target: null, harnessType, planeBase: null}).kind).toBe('resident');
+            expect(resolveSeatPlaneTarget({target: null, harnessType, planeBase: null})).toEqual({
+                kind  : 'refused',
+                reason: 'the Fleet serves no plane — configure fleet.planeBase (NEO_FLEET_PLANE_BASE) or fleet.localPlaneBase (NEO_FLEET_LOCAL_PLANE_BASE), or bind the seat to a connected tenant; private per-seat stdio Memory Core and Knowledge Base fallback is retired'
+            });
         }
     });
 

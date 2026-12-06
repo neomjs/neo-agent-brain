@@ -342,8 +342,8 @@ test.describe('Neo.ai.services.fleet.FleetManager — wake arming after start', 
         expect(armCalls[0].tenantService).toBe(tenants);
     });
 
-    test('a resident seat, on a Fleet that serves no plane, is handed no tenant service', async () => {
-        const {armCalls} = configure({agent: {...TENANT_AGENT, mcpTarget: null}, planeBase: null, arm: () => ({state: 'unarmed', reason: 'resident'})});
+    test('a seat on a Fleet that serves no plane is handed no tenant service', async () => {
+        const {armCalls} = configure({agent: {...TENANT_AGENT, mcpTarget: null}, planeBase: null, arm: () => ({state: 'unarmed', reason: 'refused'})});
 
         await FleetManager.startAgent('agent-a');
         expect(armCalls[0].tenantService).toBeNull();

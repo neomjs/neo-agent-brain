@@ -8,11 +8,11 @@ import {normalizeSecureMcpEndpoint, planeMcpResources} from './mcpWireParsing.mj
  * that silently forks the team's memory.
  *
  * - A seat bound to a connected tenant keeps that tenant.
- * - Any other seat on a Fleet that serves a plane (`fleet.planeBase`) reaches that plane's MC and KB.
- * - A Fleet that serves no plane keeps the per-seat store, the one named exception: own mode serves no
- *   MC or KB endpoint yet.
- * - A seat that cannot reach the plane refuses to start rather than fall back to a private store: a
- *   declared plane that is not a secure MCP endpoint, or a harness with no remote Memory Core.
+ * - Any other seat on a Fleet that serves a plane (`fleet.planeBase` in plane-attach mode or
+ *   `fleet.localPlaneBase` in own mode) reaches that plane's `/mc/mcp` and `/kb/mcp` Streamable HTTP endpoints.
+ * - A seat that cannot reach a plane refuses to start rather than fall back to a private per-seat `stdio`
+ *   store: a Fleet that serves no plane, a declared plane that is not a secure MCP endpoint, or a harness
+ *   with no remote Memory Core.
  */
 
 /**
@@ -20,9 +20,10 @@ import {normalizeSecureMcpEndpoint, planeMcpResources} from './mcpWireParsing.mj
  * @param {Object} options
  * @param {Object|null} options.target The row's `mcpTarget`: `null`, or `{kind: 'tenant', tenantId}`.
  * @param {String} options.harnessType
- * @param {String} [options.planeBase] The plane the Fleet serves, as its entrypoint resolved it.
+ * @param {String} [options.planeBase] The plane the Fleet serves (`fleet.planeBase` or `fleet.localPlaneBase`),
+ *     as its entrypoint resolved it.
  * @returns {Object} `{kind: 'tenant', tenantId}`, `{kind: 'plane', endpoint, resources}`,
- *     `{kind: 'resident', reason}` or `{kind: 'refused', reason}`.
+ *     or `{kind: 'refused', reason}`.
  */
 export function resolveSeatPlaneTarget({target, harnessType, planeBase}) {
     if (target?.kind === 'tenant') {
@@ -30,7 +31,10 @@ export function resolveSeatPlaneTarget({target, harnessType, planeBase}) {
     }
 
     if (!planeBase) {
-        return {kind: 'resident', reason: 'the Fleet serves no plane, and own mode serves no Memory Core or Knowledge Base endpoint yet'}
+        return {
+            kind  : 'refused',
+            reason: 'the Fleet serves no plane — configure fleet.planeBase (NEO_FLEET_PLANE_BASE) or fleet.localPlaneBase (NEO_FLEET_LOCAL_PLANE_BASE), or bind the seat to a connected tenant; private per-seat stdio Memory Core and Knowledge Base fallback is retired'
+        }
     }
 
     const endpoint = normalizeSecureMcpEndpoint(planeBase);

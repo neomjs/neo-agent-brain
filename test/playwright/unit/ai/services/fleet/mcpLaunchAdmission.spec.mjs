@@ -18,7 +18,7 @@ import {createManagedAgentWorkspacePlan, launchRowEnvNames} from '../../../../..
 /** @summary One bound plan row as preparation returns it, for the canonical servers. */
 function boundRow(key, {tenant = false, placement = {}} = {}) {
     const
-        mcpMatrix = {'memory-core': true, 'knowledge-base': true, 'neural-link': true, 'github-workflow': true, 'gitlab-workflow': false},
+        mcpMatrix = {'memory-core': tenant, 'knowledge-base': tenant, 'neural-link': true, 'github-workflow': true, 'gitlab-workflow': false},
         mcpTarget = tenant ? {kind: 'tenant', credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN', resources: {
             'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}
         }} : null,

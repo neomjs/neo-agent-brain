@@ -37,12 +37,30 @@ const ANTIGRAVITY_RUNTIME_FIXTURE = Object.freeze({
     appAsarSha256: 'a'.repeat(64), languageServerSha256: 'b'.repeat(64)
 });
 
+const
+    DEFAULT_PLANE_BASE   = 'https://plane.example.test',
+    DEFAULT_SERVED_PLANE = Object.freeze({id: 'fixture-plane', dataRoot: '/plane'});
+
+function makeDefaultTenantService() {
+    return {
+        getDataDir                : () => os.tmpdir(),
+        resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: DEFAULT_SERVED_PLANE}),
+        probeSeatPlaneCredential  : async () => ({ok: true})
+    }
+}
+
 /**
  * Every repo-bearing start resolves and converges the seat's Git identity and installs its checkouts' dependencies.
  * Cases about anything else get a resolved identity, converged checkouts and installed dependencies, so no case reads
- * a forge, runs git or runs npm.
+ * a forge, runs git or runs npm. Unrelated repo-bearing curated starts that do not pass `planeBase` or `mcpTarget`
+ * also receive a default served plane fixture.
  */
 function startAgentProvisioned(options) {
+    const
+        registry          = options.lifecycleService?.getRegistry?.(),
+        agent             = options.agentId && registry ? (registry.getDefinition?.(options.agentId) ?? registry.getAgent?.(options.agentId)) : null,
+        needsDefaultPlane = !Object.hasOwn(options, 'planeBase') && Boolean(agent?.metadata?.repo) && !agent?.mcpTarget && !agent?.metadata?.launch;
+
     return startProvisioned({
         resolveGitIdentity   : async () => SEAT_GIT_IDENTITY,
         convergeGitIdentity  : async () => ({state: 'converged', scope: 'local', action: 'kept'}),
@@ -50,6 +68,10 @@ function startAgentProvisioned(options) {
         installDependencies  : async ({checkouts}) => checkouts.map(({repoSlug}) => ({repoSlug, state: 'present'})),
         importMemory         : async () => ({state: 'none'}),
         excludeWorkspaceFiles: ({targetRepoRoot}) => ({repoRoot: targetRepoRoot, paths: [], verified: true}),
+        ...(needsDefaultPlane ? {
+            planeBase    : DEFAULT_PLANE_BASE,
+            tenantService: options.tenantService ?? makeDefaultTenantService()
+        } : {}),
         ...options
     })
 }
@@ -553,10 +575,20 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
             nodePath          : '/usr/bin/node'
         });
         // the PAT is resolved once, before the checkout, and that exact value reaches the spawn
-        expect(events).toEqual(['credential', 'ensure', 'prepare', 'start']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'prepare', 'inspect', 'start']);
         // Runtime authority stays AgentOS-owned; the harness cwd stays the provisioned target root.
         expect(lifecycle.calls.start).toHaveLength(1);
-        expect(lifecycle.calls.start[0]).toEqual({id: 'a', opts: {cwd: '/managed/a/neomjs-neo', resolvedCredential: FIXTURE_PAT, resolvedResidentMcpEnv: {}, gitIdentity: {name: 'Seat Agent', email: 'seat@example.test'}, startSignal: lifecycle.calls.signals[0]}});
+        expect(lifecycle.calls.start[0]).toEqual({id: 'a', opts: {
+            cwd                   : '/managed/a/neomjs-neo',
+            resolvedCredential    : FIXTURE_PAT,
+            resolvedResidentMcpEnv: {},
+            resolvedMcpCredential : 'seat-plane-token',
+            resolvedMcpEndpoint   : DEFAULT_PLANE_BASE,
+            resolvedMcpTarget     : {planeId: 'fixture-plane', dataRoot: '/plane'},
+            remoteMcpCapability   : {harnessType: 'codex', binaryPath: '/bin/harness', launchBinaryPath: '/bin/harness'},
+            gitIdentity           : {name: 'Seat Agent', email: 'seat@example.test'},
+            startSignal           : lifecycle.calls.signals[0]
+        }});
         expect(status.state).toBe('running');
         expect(status.cwd).toBe('/managed/a/neomjs-neo');
         expect(status).not.toHaveProperty('repos');
@@ -588,7 +620,7 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         expect(ensureRepo.calls[2].cloneUrl).toBe('https://github.com/neomjs/neo-agent-institution.git');
         expect(prepareWorkspace.calls[0].assignedRepos).toEqual([REPO, ...agents.a.metadata.repos]
             .map(repo => ({...repo, repoPath: '/managed/a/neomjs/neo'})));
-        expect(events).toEqual(['credential', 'ensure', 'ensure', 'ensure', 'prepare', 'start']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'ensure', 'ensure', 'prepare', 'inspect', 'start']);
         expect(lifecycle.calls.start[0].opts.cwd).toBe('/managed/a/neomjs/neo');
         expect(status.repos).toEqual([
             {repoSlug: 'neomjs/neo-agent-brain',       state: 'prepared', via: 'start', at: expect.any(String)},
@@ -717,7 +749,7 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
                   agentosRuntimeRoot : '/installed/neo'
               });
 
-        expect(events).toEqual(['credential', 'ensure', 'ensure', 'ensure', 'identity', 'identity', 'install', 'prepare', 'start']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'ensure', 'ensure', 'identity', 'identity', 'install', 'prepare', 'inspect', 'start']);
         // only the checkouts that exist, the working one first, under the Start's own signal
         expect(installs).toEqual([{
             checkouts: [
@@ -1366,7 +1398,10 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         expect(lifecycle.calls.start[0].opts.launchAdmission).toEqual({
             generation: 'generation-seat',
             plan      : expect.any(Array),
-            owners    : {pat: expect.objectContaining({credential: 'seat-pat'})}
+            owners    : {
+                pat  : expect.objectContaining({credential: 'seat-pat'}),
+                plane: expect.objectContaining({binding: expect.objectContaining({kind: 'seat-plane-bearer', agentId: 'seat', endpoint: DEFAULT_PLANE_BASE})})
+            }
         });
         expect(lifecycle.calls.revoke).toEqual([]);
 
@@ -1808,7 +1843,7 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
     test('while a server an earlier read started still runs in the home, the start refuses before asking for a login', async () => {
         const
             {EventEmitter} = await import('node:events'),
-            lifecycle      = makeLifecycle({agents: {held: {id: 'held', githubUsername: 'held', harnessType: 'codex', metadata: {}, seatHome: '/managed/held'}}}),
+            lifecycle      = makeLifecycle({agents: repoAgent('held')}),
             codexHome      = deriveCodexHome({harnessType: 'codex', instanceHome: deriveAgentInstanceHome({instanceRoot: '/instances', agentId: 'held', harnessType: 'codex'})}),
             // a Configuration read whose app-server never answers and ignores both signals
             deaf           = Object.assign(new EventEmitter(), {pid: 5150, kill: () => {}, stdin: Object.assign(new EventEmitter(), {write: () => {}}), stdout: new EventEmitter()});
@@ -1823,22 +1858,44 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         deaf.emit('exit', null, 'SIGKILL');
     });
 
-    test('a seat without a repository reads its catalog too, and refuses a declared model its harness lacks', async () => {
+    test('a raw launch seat without a repository reads its catalog, while a curated seat without a repository refuses before reading it', async () => {
         const
-            agents    = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex', metadata: {}, seatHome: '/managed/a', model: 'gpt-6-astra'}},
-            lifecycle = makeLifecycle({agents}),
-            kept      = [];
+            rawAgents    = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex', metadata: {launch: {command: 'h'}}, model: 'gpt-6-astra'}},
+            rawLifecycle = makeLifecycle({agents: rawAgents}),
+            kept         = [];
 
-        lifecycle.setSeatCatalog = id => kept.push(id);
+        rawLifecycle.setSeatCatalog = id => kept.push(id);
 
         await expect(startAgentProvisioned({
-            lifecycleService: lifecycle,
+            lifecycleService: rawLifecycle,
             agentId         : 'a',
             managedRoot     : '/managed',
             readModelCatalog: async () => ({state: 'complete', models: [{id: 'gpt-6-luna', slug: 'gpt-6-luna', efforts: []}], reason: null})
         })).rejects.toMatchObject({code: 'FLEET_SEAT_MODEL_UNAVAILABLE'});
 
-        expect([kept, lifecycle.calls.start.length]).toEqual([['a'], 0]);
+        expect([kept, rawLifecycle.calls.start.length]).toEqual([['a'], 0]);
+
+        const
+            curatedAgents    = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex', metadata: {}, seatHome: '/managed/a', model: 'gpt-6-astra'}},
+            curatedLifecycle = makeLifecycle({agents: curatedAgents});
+        let catalogCalls     = 0;
+
+        for (const [planeBase, pattern] of [
+            ['https://plane.example.test', /requires a managed repo/],
+            [null, /the Fleet serves no plane/]
+        ]) {
+            await expect(startAgentProvisioned({
+                lifecycleService: curatedLifecycle,
+                tenantService   : makeDefaultTenantService(),
+                planeBase,
+                agentId         : 'a',
+                managedRoot     : '/managed',
+                readModelCatalog: async () => { catalogCalls++; return {state: 'complete', models: [], reason: null} }
+            })).rejects.toThrow(pattern);
+        }
+
+        expect(catalogCalls).toBe(0);
+        expect(curatedLifecycle.calls.start).toHaveLength(0)
     });
 
     test('a provisioning failure propagates and the harness is NEVER spawned (fail-closed)', async () => {
@@ -2024,7 +2081,7 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
             }
         })).rejects.toThrow(/released while its start was being prepared/);
 
-        expect(events).toEqual(['credential', 'ensure', 'release', 'prepare']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'release', 'prepare', 'inspect']);
         expect(lifecycle.calls.start).toEqual([])
     });
 
@@ -2077,7 +2134,7 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
             return basePrepare(args)
         })).rejects.toThrow("agent 'a' was benched by the operator on 2026-10-05: the flatrate ended; it was benched while its start was being prepared");
 
-        expect(events).toEqual(['credential', 'ensure', 'bench', 'prepare']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'bench', 'prepare', 'inspect']);
         expect(lifecycle.calls.start).toEqual([]);
 
         participation = {status: 'active', reason: null, since: '2026-10-05T12:30:00.000Z'};
@@ -2257,35 +2314,28 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         expect(elsewhere.code).toBe('FLEET_SEAT_HOME_MISMATCH')
     });
 
-    test('a curated seat without a managed repo is guarded too: its harness home and lease live under the agents root', async () => {
-        // unbound: refused before the envelope, the PAT read and the spawn — nothing under the root is touched
-        const
-            events  = [],
-            unbound = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex-desktop', metadata: {}}},
-            refusal = await startAgentProvisioned({lifecycleService: makeLifecycle({agents: unbound, events}), agentId: 'a', managedRoot: '/moved'}).catch(error => error);
+    test('a curated seat without a managed repo refuses structurally before touching secrets or seat home', async () => {
+        for (const [planeBase, pattern] of [
+            ['https://plane.example.test', /requires a managed repo/],
+            [null, /the Fleet serves no plane/]
+        ]) {
+            const
+                events    = [],
+                agents    = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex-desktop', metadata: {}, seatHome: '/managed/a'}},
+                lifecycle = makeLifecycle({agents, events});
 
-        expect(refusal.code).toBe('FLEET_SEAT_HOME_UNBOUND');
-        expect(refusal.derivedSeatHome).toBe('/moved/a');
-        expect(events).toEqual([]);
+            await expect(startAgentProvisioned({
+                lifecycleService: lifecycle,
+                tenantService   : makeDefaultTenantService(),
+                planeBase,
+                agentId         : 'a',
+                managedRoot     : '/moved'
+            })).rejects.toThrow(pattern);
 
-        // bound elsewhere: the same mismatch refusal a repo-bearing seat gets
-        const
-            moved     = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex-desktop', metadata: {}, seatHome: '/managed/a'}},
-            lifecycle = makeLifecycle({agents: moved, events}),
-            mismatch  = await startAgentProvisioned({lifecycleService: lifecycle, agentId: 'a', managedRoot: '/moved'}).catch(error => error);
-
-        expect(mismatch.code).toBe('FLEET_SEAT_HOME_MISMATCH');
-        expect(mismatch.recordedSeatHome).toBe('/managed/a');
-        expect(lifecycle.calls.start).toEqual([]);
-        expect(events).toEqual([]);
-
-        // bound where the root derives it: starts in the inherited cwd as before
-        const status = await startAgentProvisioned({lifecycleService: makeLifecycle({agents: moved}), agentId: 'a', managedRoot: '/managed'});
-
-        expect(status.running).toBe(true);
-
-        // the managed root is required to place the home even without a repo
-        await expect(startAgentProvisioned({lifecycleService: makeLifecycle({agents: moved}), agentId: 'a'})).rejects.toThrow(/'managedRoot' is required to place the seat home/)
+            expect(lifecycle.calls.credential).toEqual([]);
+            expect(lifecycle.calls.start).toEqual([]);
+            expect(events).toEqual([])
+        }
     });
 
     test('a raw metadata.launch override derives no home, so it is the one row the guard leaves alone', async () => {
@@ -2664,23 +2714,80 @@ test.describe('startAgentProvisioned — a seat\'s Memory Core is the plane the 
         }
     });
 
-    test('a Fleet that serves no plane keeps the per-seat servers, and a raw launch override has no placement', async () => {
+    test('a Fleet that serves no plane refuses curated non-tenant starts before reading secrets, while a raw launch override has no placement', async () => {
         const
             lifecycle        = makePlaneLifecycle({agents: repoAgent('a')}),
             planeService     = makePlaneService(),
             prepareWorkspace = makePrepareWorkspace();
 
-        await start({lifecycle, planeService, planeBase: null, prepareWorkspace});
+        await expect(start({lifecycle, planeService, planeBase: null, prepareWorkspace}))
+            .rejects.toThrow(/the Fleet serves no plane.*private per-seat stdio Memory Core and Knowledge Base fallback is retired/);
 
-        expect(lifecycle.calls.resident).toEqual([{remote: false}]);
+        expect(lifecycle.calls.credential).toEqual([]);
         expect(planeService.calls.resolve).toEqual([]);
-        expect(prepareWorkspace.calls[0].mcpTarget).toBeNull();
-        expect(lifecycle.calls.start[0].opts).not.toHaveProperty('resolvedMcpCredential');
+        expect(prepareWorkspace.calls).toEqual([]);
+        expect(lifecycle.calls.start).toEqual([]);
 
         const raw = makePlaneLifecycle({agents: {a: {id: 'a', githubUsername: 'a', metadata: {launch: {command: 'h'}}}}});
 
-        expect((await start({lifecycle: raw, planeService})).running).toBe(true);
+        expect((await start({lifecycle: raw, planeService, planeBase: null})).running).toBe(true);
         expect(planeService.calls.resolve).toEqual([])
+    });
+
+    test('with planeBase: null, a repo-bearing curated seat disabling both MC and KB starts without tenant/mcpTarget, while enabling either refuses before reading secrets', async () => {
+        const
+            localOnlyAgents = {
+                a: {
+                    ...repoAgent('a').a,
+                    mcpServers: {
+                        'memory-core'    : false,
+                        'knowledge-base' : false,
+                        'neural-link'    : true,
+                        'github-workflow': false,
+                        'gitlab-workflow': false
+                    }
+                }
+            },
+            lifecycle        = makePlaneLifecycle({agents: localOnlyAgents}),
+            planeService     = makePlaneService(),
+            prepareWorkspace = makePrepareWorkspace();
+
+        const status = await start({lifecycle, planeService, planeBase: null, prepareWorkspace});
+
+        expect(status.running).toBe(true);
+        expect(planeService.calls.resolve).toEqual([]);
+        expect(planeService.calls.probe).toEqual([]);
+        expect(prepareWorkspace.calls[0].mcpTarget).toBeNull();
+
+        for (const server of ['memory-core', 'knowledge-base']) {
+            const
+                partialAgents = {
+                    a: {
+                        ...localOnlyAgents.a,
+                        mcpServers: {
+                            ...localOnlyAgents.a.mcpServers,
+                            [server]: true
+                        }
+                    }
+                },
+                refusedLifecycle = makePlaneLifecycle({agents: partialAgents}),
+                refusedPlane     = makePlaneService(),
+                refusedPrepare   = makePrepareWorkspace();
+
+            await expect(start({
+                lifecycle       : refusedLifecycle,
+                planeService    : refusedPlane,
+                planeBase       : null,
+                prepareWorkspace: refusedPrepare
+            }), `${server}: true with planeBase: null`).rejects.toThrow(
+                /the Fleet serves no plane.*private per-seat stdio Memory Core and Knowledge Base fallback is retired/
+            );
+
+            expect(refusedLifecycle.calls.credential, server).toEqual([]);
+            expect(refusedPlane.calls.resolve, server).toEqual([]);
+            expect(refusedPrepare.calls, server).toEqual([]);
+            expect(refusedLifecycle.calls.start, server).toEqual([])
+        }
     });
 });
 
@@ -2717,7 +2824,7 @@ test.describe('startAgentProvisioned — an adopted seat\'s memory import', () =
             },
             status = await start({lifecycle, events, importMemory});
 
-        expect(events).toEqual(['credential', 'ensure', 'import', 'prepare', 'start']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'import', 'prepare', 'inspect', 'start']);
         expect(calls).toEqual([{agent: adopted().a, instanceRoot: '/instances'}]);
         expect(status.memoryImport).toEqual({state: 'copied', source: SOURCE, destination: '/instances/a/memory', files: 33})
     });
@@ -2804,7 +2911,7 @@ test.describe('startAgentProvisioned — the seat commits as itself', () => {
             fn.calls = [];
             return fn
         },
-        start      = ({lifecycle, events, resolveGitIdentity, convergeGitIdentity, failing}) => startProvisioned({
+        start      = ({lifecycle, events, resolveGitIdentity, convergeGitIdentity, failing}) => startAgentProvisioned({
             lifecycleService: lifecycle,
             agentId         : 'a',
             managedRoot     : '/managed',
@@ -2825,7 +2932,7 @@ test.describe('startAgentProvisioned — the seat commits as itself', () => {
 
         await start({lifecycle, events, resolveGitIdentity: resolve, convergeGitIdentity: converge});
 
-        expect(events).toEqual(['credential', 'resolve', 'ensure', 'ensure', 'converge', 'converge', 'prepare', 'start']);
+        expect(events).toEqual(['credential', 'resolve', 'capability', 'ensure', 'ensure', 'converge', 'converge', 'prepare', 'inspect', 'start']);
         expect(resolve.calls).toEqual([{agent: withRepos(BRAIN).a, credential: FIXTURE_PAT}]);
         expect(converge.calls).toEqual([
             {repoPath: '/managed/a/neomjs-neo',             identity: {name: 'Seat Agent', email: 'seat@example.test'}},
@@ -2898,7 +3005,7 @@ test.describe('startAgentProvisioned — the seat commits as itself', () => {
             found,
             message : "startAgentProvisioned: agent 'a' commits as 'Seat Agent <seat@example.test>', but its checkout '/managed/a/neomjs-neo' holds 'Operator <operator@example.test>' in its local config, which the Fleet did not write. The harness is not spawned, and no identity the Fleet did not write was changed. Declare the identity the seat commits as, or remove the other one from that checkout's Git config, then start it again."
         });
-        expect(events).toEqual(['credential', 'ensure', 'converge']);
+        expect(events).toEqual(['credential', 'capability', 'ensure', 'converge']);
         expect(lifecycle.calls.start).toHaveLength(0);
         expect(lifecycle.calls.gitIdentity).toEqual([{id: 'a', gitIdentity: {...SEAT_GIT_IDENTITY, state: 'mismatch'}}]);
     });

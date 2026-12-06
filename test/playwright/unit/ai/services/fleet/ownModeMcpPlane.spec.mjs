@@ -18,6 +18,7 @@ import crypto                          from 'node:crypto';
 import fs                              from 'node:fs';
 import os                              from 'node:os';
 import path                            from 'node:path';
+import {fileURLToPath}                 from 'node:url';
 import {z}                             from 'zod';
 import {McpServer}                     from '@modelcontextprotocol/sdk/server/mcp.js';
 import {createMcpExpressApp}           from '@modelcontextprotocol/sdk/server/express.js';
@@ -25,6 +26,7 @@ import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/st
 import {requireBearerAuth}             from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import {InvalidTokenError}             from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import {Client}                        from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport}          from '@modelcontextprotocol/sdk/client/stdio.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import Neo                             from 'neo.mjs/src/Neo.mjs';
 import * as core                       from 'neo.mjs/src/core/_export.mjs';
@@ -45,7 +47,9 @@ import {resolveSeatPlaneTarget}          from '../../../../../../ai/services/fle
 import {createManagedAgentWorkspacePlan} from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
 import {startAgentProvisioned}           from '../../../../../../ai/services/fleet/startAgentProvisioned.mjs';
 
-const QUIET_LOGGER = {info: () => {}, warn: () => {}, error: () => {}};
+const
+    BRIDGE_ENTRYPOINT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../../ai/mcp/client/stdioToStreamableHttp.mjs'),
+    QUIET_LOGGER      = {info: () => {}, warn: () => {}, error: () => {}};
 
 /**
  * @summary Starts a real Streamable HTTP Express+MCP server protected by `AuthService.createSeatTokenVerifier`.
@@ -938,5 +942,253 @@ test.describe.serial('own-mode local HTTP MCP plane end-to-end', () => {
             token           : tokenB,
             expectedIdentity: '@neo-gemini-julia'
         })
+    });
+
+    test('AC-4 real-process reopen witness: stdioToStreamableHttp bridges and direct HTTP clients survive quit/reopen with rotated backend ports on stable ingress', async () => {
+        const
+            planeId      = 'own-mode-reopen-plane',
+            dataDir      = makeTempDir('neo-own-reopen-data-'),
+            dataRoot     = makeTempDir('neo-own-reopen-root-'),
+            registryPath = path.join(dataDir, 'seat-tokens', 'registry.json');
+
+        FleetTenantService.dataDir = dataDir;
+        FleetTenantService.probeFn = null;
+
+        await ensureOwnModeSeatTokenRegistry({registryPath, planeId});
+
+        const provision = createOwnModeSeatTokenProvisioner({registryPath, planeId});
+        const seatToken = await provision({agentIdentityNodeId: 'AGENT_IDENTITY:@neo-gemini-julia'});
+
+        let
+            mcServer1     = await startSeatTokenMcpServer({
+                name      : 'neo-mjs-memory-core',
+                registryPath,
+                planeId,
+                dataRoot,
+                extraTools: [{name: 'add_memory', description: 'Persist memory'}]
+            }),
+            kbServer1     = await startSeatTokenMcpServer({
+                name      : 'neo-mjs-knowledge-base',
+                registryPath,
+                planeId,
+                dataRoot,
+                extraTools: [{name: 'query_documents', description: 'Query KB documents'}]
+            }),
+            ingress1      = await startLoopbackPlaneIngress({host: '127.0.0.1', port: 0, mcPort: mcServer1.port, kbPort: kbServer1.port});
+
+        const
+            stablePort    = ingress1.port,
+            stableBaseUrl = ingress1.baseUrl;
+
+        closers.push(async () => { await ingress1?.close().catch(() => {}) });
+        closers.push(async () => { await mcServer1?.close().catch(() => {}) });
+        closers.push(async () => { await kbServer1?.close().catch(() => {}) });
+
+        const
+            unexpectedCloses = [],
+            transportErrors  = [],
+            bridgeStderr     = {mc: '', kb: ''};
+        let closingBridges   = false;
+
+        const createBridgedClient = async (label, routePath) => {
+            const transport = new StdioClientTransport({
+                command: process.execPath,
+                args   : [BRIDGE_ENTRYPOINT, '--url', `${stableBaseUrl}${routePath}`, '--token-env', 'NEO_MCP_REMOTE_TOKEN'],
+                env    : {...process.env, NEO_MCP_REMOTE_TOKEN: seatToken},
+                stderr : 'pipe'
+            });
+
+            transport.stderr?.on('data', chunk => {
+                bridgeStderr[label] += chunk.toString('utf8')
+            });
+            transport.onclose = () => {
+                if (!closingBridges) unexpectedCloses.push(label)
+            };
+            transport.onerror = error => {
+                if (!closingBridges) transportErrors.push({label, message: error?.message ?? String(error)})
+            };
+
+            const client = new Client({name: `reopen-bridge-${label}`, version: '1.0.0'}, {capabilities: {}});
+
+            await client.connect(transport);
+            closers.push(async () => {
+                closingBridges = true;
+                await client.close().catch(() => {})
+            });
+
+            return {client, transport}
+        };
+
+        const
+            mcBridge = await createBridgedClient('mc', '/mc/mcp'),
+            kbBridge = await createBridgedClient('kb', '/kb/mcp');
+
+        const
+            mcDirectTransport1 = new StreamableHTTPClientTransport(new URL(`${stableBaseUrl}/mc/mcp`), {
+                requestInit: {headers: {Authorization: `Bearer ${seatToken}`}}
+            }),
+            mcDirectClient1    = new Client({name: 'reopen-direct-mc-1', version: '1.0.0'}, {capabilities: {}});
+
+        await mcDirectClient1.connect(mcDirectTransport1);
+        closers.push(() => mcDirectClient1.close().catch(() => {}));
+
+        const
+            kbDirectTransport1 = new StreamableHTTPClientTransport(new URL(`${stableBaseUrl}/kb/mcp`), {
+                requestInit: {headers: {Authorization: `Bearer ${seatToken}`}}
+            }),
+            kbDirectClient1    = new Client({name: 'reopen-direct-kb-1', version: '1.0.0'}, {capabilities: {}});
+
+        await kbDirectClient1.connect(kbDirectTransport1);
+        closers.push(() => kbDirectClient1.close().catch(() => {}));
+
+        const
+            mcBoot1SessionId = mcDirectTransport1.sessionId,
+            kbBoot1SessionId = kbDirectTransport1.sessionId;
+
+        expect(typeof mcBoot1SessionId).toBe('string');
+        expect(mcBoot1SessionId.length).toBeGreaterThan(0);
+        expect(typeof kbBoot1SessionId).toBe('string');
+        expect(kbBoot1SessionId.length).toBeGreaterThan(0);
+
+        // Boot 1: verify all 4 clients execute real tool calls cleanly.
+        for (const [label, client] of [['mc-bridge', mcBridge.client], ['mc-direct', mcDirectClient1]]) {
+            const who = await client.callTool({name: 'list_permissions', arguments: {}});
+            expect(JSON.parse(who.content[0].text), `${label} Boot-1 identity`).toEqual({identity: '@neo-gemini-julia'});
+            const added = await client.callTool({name: 'add_memory', arguments: {}});
+            expect(JSON.parse(added.content[0].text), `${label} Boot-1 add_memory`).toEqual({ok: true, tool: 'add_memory'})
+        }
+        for (const [label, client] of [['kb-bridge', kbBridge.client], ['kb-direct', kbDirectClient1]]) {
+            const who = await client.callTool({name: 'list_permissions', arguments: {}});
+            expect(JSON.parse(who.content[0].text), `${label} Boot-1 identity`).toEqual({identity: '@neo-gemini-julia'});
+            const queried = await client.callTool({name: 'query_documents', arguments: {}});
+            expect(JSON.parse(queried.content[0].text), `${label} Boot-1 query_documents`).toEqual({ok: true, tool: 'query_documents'})
+        }
+
+        // Quit Boot 1 (keeping both stdioToStreamableHttp.mjs child processes alive).
+        await mcDirectClient1.close().catch(() => {});
+        await kbDirectClient1.close().catch(() => {});
+        await ingress1.close();
+        ingress1 = null;
+        await mcServer1.close();
+        mcServer1 = null;
+        await kbServer1.close();
+        kbServer1 = null;
+
+        // Reopen Boot 2: fresh MC/KB servers on rotated ephemeral ports behind the exact same stablePort ingress.
+        const
+            mcServer2 = await startSeatTokenMcpServer({
+                name      : 'neo-mjs-memory-core',
+                registryPath,
+                planeId,
+                dataRoot,
+                extraTools: [{name: 'add_memory', description: 'Persist memory'}]
+            });
+        closers.push(mcServer2.close);
+
+        const
+            kbServer2 = await startSeatTokenMcpServer({
+                name      : 'neo-mjs-knowledge-base',
+                registryPath,
+                planeId,
+                dataRoot,
+                extraTools: [{name: 'query_documents', description: 'Query KB documents'}]
+            });
+        closers.push(kbServer2.close);
+
+        const ingress2 = await startLoopbackPlaneIngress({
+            host  : '127.0.0.1',
+            port  : stablePort,
+            mcPort: mcServer2.port,
+            kbPort: kbServer2.port
+        });
+        closers.push(ingress2.close);
+
+        expect(ingress2.port).toBe(stablePort);
+        expect(ingress2.baseUrl).toBe(stableBaseUrl);
+
+        // Bridged witness: reuse the exact Boot-1 bridge processes transparently on Boot 2.
+        // The bridge never replays an answered request. Depending on GET-SSE teardown timing across
+        // Boot-1 shutdown, the first post-reopen call either sees `Cause: http-404.` directly (and
+        // renews in-place), or sees `Cause: sse-disconnect.` / `Cause: sse-reconnect-exhausted.` first
+        // (resuming with the Boot-1 id) and then sees `Cause: http-404.` on the resumed flight before
+        // renewing in-place — without closing stdio, after which all calls succeed on the same process.
+        const callAcrossReopen = async (label, client, toolName) => {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return await client.callTool({name: toolName, arguments: {}})
+                } catch (error) {
+                    const message = error?.message ?? String(error);
+                    expect(message, `${label} reopen transition error #${attempt + 1}`)
+                        .toMatch(/Cause: (http-404|sse-disconnect|sse-reconnect-exhausted)\./);
+                    if (attempt === 2) throw error
+                }
+            }
+            return null
+        };
+
+        const mcBoot2Who = await callAcrossReopen('mc', mcBridge.client, 'list_permissions');
+        expect(JSON.parse(mcBoot2Who.content[0].text)).toEqual({identity: '@neo-gemini-julia'});
+
+        const mcBoot2Add = await mcBridge.client.callTool({name: 'add_memory', arguments: {}});
+        expect(JSON.parse(mcBoot2Add.content[0].text)).toEqual({ok: true, tool: 'add_memory'});
+
+        const kbBoot2Who = await callAcrossReopen('kb', kbBridge.client, 'list_permissions');
+        expect(JSON.parse(kbBoot2Who.content[0].text)).toEqual({identity: '@neo-gemini-julia'});
+
+        const kbBoot2Query = await kbBridge.client.callTool({name: 'query_documents', arguments: {}});
+        expect(JSON.parse(kbBoot2Query.content[0].text)).toEqual({ok: true, tool: 'query_documents'});
+
+        await expect.poll(() => bridgeStderr.mc, {timeout: 5_000})
+            .toContain('Neo MCP bridge is renewing its remote session. Cause: http-404.');
+        await expect.poll(() => bridgeStderr.kb, {timeout: 5_000})
+            .toContain('Neo MCP bridge is renewing its remote session. Cause: http-404.');
+        expect(bridgeStderr.mc).not.toContain(seatToken);
+        expect(bridgeStderr.kb).not.toContain(seatToken);
+        expect(unexpectedCloses).toEqual([]);
+        expect(transportErrors).toEqual([]);
+
+        // Direct HTTP witness: Boot-1 stale Mcp-Session-Id is rejected with HTTP 404 Session not found.
+        for (const [routePath, staleSessionId] of [['/mc/mcp', mcBoot1SessionId], ['/kb/mcp', kbBoot1SessionId]]) {
+            const staleResp = await fetch(`${stableBaseUrl}${routePath}`, {
+                method : 'POST',
+                headers: {
+                    Accept          : 'application/json, text/event-stream',
+                    Authorization   : `Bearer ${seatToken}`,
+                    'Content-Type'  : 'application/json',
+                    'Mcp-Session-Id': staleSessionId
+                },
+                body: JSON.stringify({
+                    jsonrpc: '2.0',
+                    id     : 99,
+                    method : 'tools/list',
+                    params : {}
+                })
+            });
+
+            expect(staleResp.status, `${routePath} stale Boot-1 session status`).toBe(404);
+            expect(await staleResp.json(), `${routePath} stale Boot-1 session body`).toEqual({error: 'Session not found'})
+        }
+
+        // Fresh direct StreamableHTTP clients reconnect to the unchanged baseUrl + seatToken cleanly.
+        const
+            mcDirectClient2 = new Client({name: 'reopen-direct-mc-2', version: '1.0.0'}, {capabilities: {}}),
+            kbDirectClient2 = new Client({name: 'reopen-direct-kb-2', version: '1.0.0'}, {capabilities: {}});
+
+        await mcDirectClient2.connect(new StreamableHTTPClientTransport(new URL(`${stableBaseUrl}/mc/mcp`), {
+            requestInit: {headers: {Authorization: `Bearer ${seatToken}`}}
+        }));
+        closers.push(() => mcDirectClient2.close().catch(() => {}));
+
+        await kbDirectClient2.connect(new StreamableHTTPClientTransport(new URL(`${stableBaseUrl}/kb/mcp`), {
+            requestInit: {headers: {Authorization: `Bearer ${seatToken}`}}
+        }));
+        closers.push(() => kbDirectClient2.close().catch(() => {}));
+
+        expect(JSON.parse((await mcDirectClient2.callTool({name: 'list_permissions', arguments: {}})).content[0].text))
+            .toEqual({identity: '@neo-gemini-julia'});
+        expect(JSON.parse((await mcDirectClient2.callTool({name: 'add_memory', arguments: {}})).content[0].text))
+            .toEqual({ok: true, tool: 'add_memory'});
+        expect(JSON.parse((await kbDirectClient2.callTool({name: 'query_documents', arguments: {}})).content[0].text))
+            .toEqual({ok: true, tool: 'query_documents'})
     })
 });

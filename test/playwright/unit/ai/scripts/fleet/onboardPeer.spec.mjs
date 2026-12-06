@@ -11,6 +11,7 @@ import FleetControlBridge         from '../../../../../../ai/services/fleet/Flee
 import FleetLifecycleService      from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
 import FleetManager               from '../../../../../../ai/services/fleet/FleetManager.mjs';
 import FleetRegistryService       from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import FleetTenantService         from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
 import {deriveAgentRepoPath}      from '../../../../../../ai/services/fleet/deriveAgentRepoPath.mjs';
 import {startFleetBridgeServer}   from '../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
 import {generateLocalBearerToken} from '../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
@@ -558,18 +559,24 @@ test.describe('onboardPeer — long-lived Fleet owner transport', () => {
               instanceRoot = managedRoot,
               repoPath     = deriveAgentRepoPath({managedRoot, agentId: 'neo-gpt-2', repoSlug: 'x/y'}),
               original     = {
-                  bridgeManager        : FleetControlBridge.manager,
-                  bridgeRegistry       : FleetControlBridge.registry,
-                  lifecycleBinaries    : FleetLifecycleService.harnessBinaryPaths,
-                  lifecycleExecFile    : FleetLifecycleService.execFileFn,
-                  lifecycleInstanceRoot: FleetLifecycleService.instanceRoot,
-                  lifecycleRegistry    : FleetLifecycleService.registry,
-                  lifecycleSpawn       : FleetLifecycleService.spawnFn,
-                  managerLifecycle     : FleetManager.lifecycleService,
-                  managerManagedRoot   : FleetManager.managedRoot,
-                  managerProvision     : FleetManager.provisionAndStartFn,
-                  registryDataDir      : FleetRegistryService.dataDir,
-                  registryAgentsRoot   : FleetRegistryService.agentsRoot
+                  bridgeManager            : FleetControlBridge.manager,
+                  bridgeRegistry           : FleetControlBridge.registry,
+                  lifecycleBinaries        : FleetLifecycleService.harnessBinaryPaths,
+                  lifecycleExecFile        : FleetLifecycleService.execFileFn,
+                  lifecycleInstanceRoot    : FleetLifecycleService.instanceRoot,
+                  lifecycleRegistry        : FleetLifecycleService.registry,
+                  lifecycleRemoteCapability: FleetLifecycleService.assertRemoteMcpCapability,
+                  lifecycleRemoteInspect   : FleetLifecycleService.inspectPreparedRemoteMcpAdapter,
+                  lifecycleSpawn           : FleetLifecycleService.spawnFn,
+                  managerLifecycle         : FleetManager.lifecycleService,
+                  managerManagedRoot       : FleetManager.managedRoot,
+                  managerPlaneBase         : FleetManager.planeBase,
+                  managerProvision         : FleetManager.provisionAndStartFn,
+                  managerTenantService     : FleetManager.tenantService,
+                  registryDataDir          : FleetRegistryService.dataDir,
+                  registryAgentsRoot       : FleetRegistryService.agentsRoot,
+                  tenantDataDir            : FleetTenantService.dataDir,
+                  tenantProbeFn            : FleetTenantService.probeFn
               };
 
         // a real repository: the provisioned start asks git where the checkout's git directory is
@@ -582,12 +589,25 @@ test.describe('onboardPeer — long-lived Fleet owner transport', () => {
         FleetRegistryService.loadedDir  = null;
         FleetRegistryService.agents.clear();
 
+        FleetTenantService.dataDir = path.join(root, 'tenant');
+        FleetTenantService.probeFn = async ({expectedIdentity, servedPlane}) => ({
+            ok       : true,
+            status   : 200,
+            verdict  : 'proved',
+            resources: {
+                'memory-core'   : {ok: true, status: 200, verdict: 'proved', identity: expectedIdentity, ...(servedPlane ? {plane: {id: 'onboard-plane', dataRoot: path.join(root, 'plane')}} : {})},
+                'knowledge-base': {ok: true, status: 200, verdict: 'proved', ...(servedPlane ? {plane: {id: 'onboard-plane', dataRoot: path.join(root, 'plane')}} : {})}
+            }
+        });
+
         FleetLifecycleService.processes.clear();
-        FleetLifecycleService.registry           = FleetRegistryService;
-        FleetLifecycleService.instanceRoot       = instanceRoot;
-        FleetLifecycleService.harnessBinaryPaths = {codex: process.execPath};
-        FleetLifecycleService.execFileFn         = () => {};
-        FleetLifecycleService.spawnFn            = (command, args, options) => {
+        FleetLifecycleService.registry                        = FleetRegistryService;
+        FleetLifecycleService.instanceRoot                    = instanceRoot;
+        FleetLifecycleService.harnessBinaryPaths              = {codex: process.execPath};
+        FleetLifecycleService.execFileFn                      = () => {};
+        FleetLifecycleService.assertRemoteMcpCapability       = async () => ({harnessType: 'codex', binaryPath: process.execPath, launchBinaryPath: process.execPath});
+        FleetLifecycleService.inspectPreparedRemoteMcpAdapter = async () => ({harnessType: 'codex', inspected: true});
+        FleetLifecycleService.spawnFn                         = (command, args, options) => {
             spawnCount++;
             capturedSpawn = {command, args, options};
 
@@ -600,7 +620,9 @@ test.describe('onboardPeer — long-lived Fleet owner transport', () => {
 
         FleetManager.lifecycleService    = FleetLifecycleService;
         FleetManager.managedRoot         = managedRoot;
+        FleetManager.planeBase           = 'http://127.0.0.1:3102';
         FleetManager.provisionAndStartFn = null;
+        FleetManager.tenantService       = FleetTenantService;
         FleetControlBridge.registry      = FleetRegistryService;
         FleetControlBridge.manager       = FleetManager;
 
@@ -658,18 +680,24 @@ test.describe('onboardPeer — long-lived Fleet owner transport', () => {
             FleetLifecycleService.processes.clear();
             FleetControlBridge.manager                 = original.bridgeManager;
             FleetControlBridge.registry                = original.bridgeRegistry;
-            FleetLifecycleService.harnessBinaryPaths   = original.lifecycleBinaries;
-            FleetLifecycleService.execFileFn           = original.lifecycleExecFile;
-            FleetLifecycleService.instanceRoot         = original.lifecycleInstanceRoot;
-            FleetLifecycleService.registry             = original.lifecycleRegistry;
-            FleetLifecycleService.spawnFn              = original.lifecycleSpawn;
-            FleetManager.lifecycleService              = original.managerLifecycle;
-            FleetManager.managedRoot                   = original.managerManagedRoot;
-            FleetManager.provisionAndStartFn           = original.managerProvision;
-            FleetRegistryService.dataDir               = original.registryDataDir;
-            FleetRegistryService.agentsRoot            = original.registryAgentsRoot;
-            FleetRegistryService.loadedDir             = null;
+            FleetLifecycleService.harnessBinaryPaths              = original.lifecycleBinaries;
+            FleetLifecycleService.execFileFn                      = original.lifecycleExecFile;
+            FleetLifecycleService.instanceRoot                    = original.lifecycleInstanceRoot;
+            FleetLifecycleService.registry                        = original.lifecycleRegistry;
+            FleetLifecycleService.assertRemoteMcpCapability       = original.lifecycleRemoteCapability;
+            FleetLifecycleService.inspectPreparedRemoteMcpAdapter = original.lifecycleRemoteInspect;
+            FleetLifecycleService.spawnFn                         = original.lifecycleSpawn;
+            FleetManager.lifecycleService                         = original.managerLifecycle;
+            FleetManager.managedRoot                              = original.managerManagedRoot;
+            FleetManager.planeBase                                = original.managerPlaneBase;
+            FleetManager.provisionAndStartFn                      = original.managerProvision;
+            FleetManager.tenantService                            = original.managerTenantService;
+            FleetRegistryService.dataDir                          = original.registryDataDir;
+            FleetRegistryService.agentsRoot                       = original.registryAgentsRoot;
+            FleetRegistryService.loadedDir                        = null;
             FleetRegistryService.agents.clear();
+            FleetTenantService.dataDir                            = original.tenantDataDir;
+            FleetTenantService.probeFn                            = original.tenantProbeFn;
             fs.rmSync(root, {recursive: true, force: true});
         }
     });

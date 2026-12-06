@@ -118,7 +118,8 @@ function options(agent, repoName = agent.id) {
         agentosRuntimeRoot,
         nodePath        : NODE_PATH,
         claudeConfigRoot: path.join(root, 'operator'),
-        hydrateWorkspace: makeHydrate()
+        hydrateWorkspace: makeHydrate(),
+        mcpTarget       : tenantTarget()
     };
 
     result.residentMcpEnv = Object.fromEntries(['memory-core', 'knowledge-base', 'neural-link', 'github-workflow'].map(key => [key, {
@@ -275,7 +276,7 @@ function canonicalMcpMatrix(overrides={}) {
     }
 }
 
-function logicalInput({harnessType='codex', mcpMatrix=canonicalMcpMatrix(), mcpTarget=null, forge}={}) {
+function logicalInput({harnessType='codex', mcpMatrix=canonicalMcpMatrix(), mcpTarget=tenantTarget(), forge}={}) {
     return {
         agent: {id: 'agent-a', harnessType, ...(forge ? {forge} : {})},
         mcpMatrix,
@@ -375,6 +376,14 @@ test.describe('managed workspace logical plan → host apply boundary', () => {
                         'neural-link': true,
                         'github-workflow': false,
                         'gitlab-workflow': false
+                    },
+                    mcpTarget: {
+                        kind: 'tenant',
+                        credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN',
+                        resources: {
+                            'memory-core': {url: 'https://tenant.example.com/agentos/mc/mcp'},
+                            'knowledge-base': {url: 'https://tenant.example.com/agentos/kb/mcp'}
+                        }
                     }
                 });
 
@@ -500,11 +509,51 @@ test.describe('managed workspace logical plan → host apply boundary', () => {
             harnessType: 'claude-desktop',
             mcpMatrix  : canonicalMcpMatrix({'github-workflow': true})
         }))).not.toThrow();
+
+        // Resident stdio MC/KB fallback is retired: enabled MC or KB without mcpTarget throws RangeError.
+        for (const [overrides, pattern] of [
+            [{}, /'memory-core' and 'knowledge-base'.*retired/],
+            [{'knowledge-base': false}, /'memory-core'.*retired/],
+            [{'memory-core': false}, /'knowledge-base'.*retired/]
+        ]) {
+            expect(() => createManagedAgentWorkspacePlan(logicalInput({
+                mcpMatrix: canonicalMcpMatrix(overrides),
+                mcpTarget: null
+            }))).toThrow(RangeError);
+            expect(() => createManagedAgentWorkspacePlan(logicalInput({
+                mcpMatrix: canonicalMcpMatrix(overrides),
+                mcpTarget: null
+            }))).toThrow(pattern);
+        }
+
+        // Local-only stdio tool servers succeed with mcpTarget: null when MC and KB are disabled.
+        const localOnly = createManagedAgentWorkspacePlan(logicalInput({
+            harnessType: 'codex',
+            forge      : 'gitlab',
+            mcpMatrix  : canonicalMcpMatrix({'memory-core': false, 'knowledge-base': false, 'github-workflow': true, 'gitlab-workflow': true}),
+            mcpTarget  : null
+        }));
+
+        for (const key of ['neural-link', 'github-workflow', 'gitlab-workflow']) {
+            expect(localOnly.mcpServers.find(server => server.key === key)).toMatchObject({
+                enabled  : true,
+                target   : 'resident',
+                transport: 'stdio'
+            });
+        }
+        for (const key of ['memory-core', 'knowledge-base']) {
+            expect(localOnly.mcpServers.find(server => server.key === key)).toMatchObject({
+                enabled  : false,
+                target   : 'resident',
+                transport: 'streamable-http',
+                url      : null
+            });
+        }
     });
 
     test('the plan refuses an MCP declaration for exactly the reason the registry is told', () => {
         const declarations = [
-            {harnessType: 'codex', mcpMatrix: canonicalMcpMatrix({'gitlab-workflow': true}), tenant: false}
+            {harnessType: 'codex', mcpMatrix: canonicalMcpMatrix({'gitlab-workflow': true}), tenant: true}
         ];
 
         for (const declaration of declarations) {
@@ -648,7 +697,7 @@ test.describe('managed workspace logical plan → host apply boundary', () => {
             coherentPlan   = structuredClone(plan),
             hydrationCalls = [];
 
-        divergentPlan.mcpServers.find(server => server.key === 'memory-core').transport = 'streamable-http';
+        divergentPlan.mcpServers.find(server => server.key === 'memory-core').transport = 'stdio';
 
         await expect(applyManagedAgentWorkspacePlan({
             plan            : divergentPlan,
@@ -914,7 +963,8 @@ test.describe('prepareManagedAgentWorkspace', () => {
             const table    = tomlMcpTable(home, 'neo-mjs-neural-link');
 
             expect(tomlMcpTable(project, 'neo-mjs-neural-link')).toBe('');
-            expect(tomlMcpTable(project, 'neo-mjs-memory-core')).toContain('mcp-server.mjs');
+            expect(tomlMcpTable(project, 'neo-mjs-memory-core')).toContain('https://tenant.example.com/agentos/mc/mcp');
+            expect(tomlMcpTable(project, 'neo-mjs-github-workflow')).toContain('mcp-server.mjs');
             expect(table).toContain('fleetMcpLauncher.mjs');
             expect(table).toContain(opts.launchAdmission.grants['neural-link']);
             expect(table).toContain('NEO_FLEET_LAUNCH_ISSUER');
@@ -1056,8 +1106,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
             args   : [path.join(agentosRuntimeRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'memory-core'],
             env    : {
                 NEO_AGENT_IDENTITY     : 'neo-opus-ada',
-                NEO_PLANE_DATA_ROOT    : path.join(root, 'placed-plane'),
-                NEO_MEMORY_WAL_DIR     : path.join(root, 'placed-plane/memory-wal'),
                 NEO_FLEET_LAUNCH_ISSUER: 'http://127.0.0.1:47123',
                 NEO_FLEET_LAUNCH_GRANT : opts.launchAdmission.grants['memory-core']
             }
@@ -1243,12 +1291,16 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(result.match(/ELECTRON_RUN_AS_NODE/g)).toHaveLength(3);
         expect(await read(authPath)).toBe('private login fixture\n');
 
+        opts.agent     = makeAgent('codex-desktop', {mcpServers: {'memory-core': false, 'knowledge-base': false}});
         opts.mcpTarget = null;
         await prepareManagedAgentWorkspace(opts);
-        expect((await read(configPath)).match(/ELECTRON_RUN_AS_NODE/g)).toHaveLength(5);
+        expect((await read(configPath)).match(/ELECTRON_RUN_AS_NODE/g)).toHaveLength(3);
+        expect(await read(configPath)).not.toContain('https://tenant.example.com/agentos/mc/mcp');
+        opts.agent     = makeAgent('codex-desktop');
         opts.mcpTarget = tenantTarget();
         await prepareManagedAgentWorkspace(opts);
         expect((await read(configPath)).match(/ELECTRON_RUN_AS_NODE/g)).toHaveLength(3);
+        expect(await read(configPath)).toContain('https://tenant.example.com/agentos/mc/mcp');
     });
 
     test.describe('a packaged runtime an install moved (#1136)', () => {
@@ -1629,15 +1681,17 @@ test.describe('prepareManagedAgentWorkspace', () => {
             Array.isArray(server.runtimeEnv) &&
             Array.isArray(server.requiredRuntimeEnv) &&
             Array.isArray(server.secretEnv) &&
-            server.target === 'resident' &&
-            server.transport === 'stdio'
+            (['memory-core', 'knowledge-base'].includes(server.key)
+                ? server.target === 'tenant' && server.transport === 'streamable-http'
+                : server.target === 'resident' && server.transport === 'stdio')
         )).toBe(true);
-        expect(result.artifacts.map(item => item.status)).toEqual(new Array(8).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
+        expect(result.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
 
         // Fresh target clones have no dependencies: every executable and Neural Link's package cwd
         // come from AgentOS, while project artifacts remain under the target repository.
         expect(projectConfig).toContain(`command = ${JSON.stringify(NODE_PATH)}`);
-        expect(projectConfig).toContain(path.join(agentosRuntimeRoot, 'ai/mcp/server/memory-core/mcp-server.mjs'));
+        expect(projectConfig).toContain(path.join(agentosRuntimeRoot, 'ai/mcp/server/neural-link/mcp-server.mjs'));
+        expect(projectConfig).toContain('https://tenant.example.com/agentos/mc/mcp');
         expect(projectConfig).toContain(JSON.stringify(['--cwd', agentosRuntimeRoot]).slice(1, -1));
         expect(projectConfig).not.toContain('command = "npm"');
         await expect(fs.stat(path.join(opts.targetRepoRoot, 'node_modules'))).rejects.toMatchObject({code: 'ENOENT'});
@@ -1654,12 +1708,17 @@ test.describe('prepareManagedAgentWorkspace', () => {
         ]);
         expect(homeConfig).toContain('cli_auth_credentials_store = "file"');
         expect(homeConfig).toContain('mcp_oauth_credentials_store = "file"');
-        expect(homeConfig).not.toContain(`[projects.${JSON.stringify(opts.targetRepoRoot)}]`);
-        expect(homeConfig).not.toContain('trust_level = "trusted"');
+        expect(homeConfig).toContain(`[projects.${JSON.stringify(opts.targetRepoRoot)}]`);
+        expect(homeConfig).toContain('trust_level = "trusted"');
         expect(homeConfig).toBe([
             '# Fleet-owned Codex home policy. Authentication material itself is created by Codex login, never by Fleet.',
             'cli_auth_credentials_store = "file"',
             'mcp_oauth_credentials_store = "file"',
+            '',
+            '# Fleet-managed remote MCP project trust begin',
+            `[projects.${JSON.stringify(opts.targetRepoRoot)}]`,
+            'trust_level = "trusted"',
+            '# Fleet-managed remote MCP project trust end',
             '',
             '[features]',
             'memories = true',
@@ -1721,7 +1780,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
 
         const second = await prepareManagedAgentWorkspace(opts);
 
-        expect(second.artifacts.map(item => item.status)).toEqual(new Array(8).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
+        expect(second.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
         expect(await read(projectPath)).toBe(residentProject);
         expect(await read(homePath)).toContain('[operator]');
     });
@@ -1821,6 +1880,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
             await prepareManagedAgentWorkspace(opts);
             expect(await read(homePath)).toBe(equivalent);
 
+            opts.agent     = makeAgent(harness, {mcpServers: {'memory-core': false, 'knowledge-base': false}});
             opts.mcpTarget = null;
             await expect(prepareManagedAgentWorkspace(opts)).rejects.toMatchObject({code: 'FLEET_WORKSPACE_DIVERGENT'});
             expect(await read(homePath)).toBe(equivalent);
@@ -1956,6 +2016,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(await read(homePath)).toBe(expected);
         await prepareManagedAgentWorkspace(opts);
         expect(await read(homePath)).toBe(expected);
+        opts.agent     = makeAgent('codex', {mcpServers: {'memory-core': false, 'knowledge-base': false}});
         opts.mcpTarget = null;
         await prepareManagedAgentWorkspace(opts);
         expect(await read(homePath)).toBe(expected);
@@ -2217,7 +2278,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
         await expect(fs.stat(path.join(missingNode.targetRepoRoot, '.codex', 'config.toml'))).rejects.toMatchObject({code: 'ENOENT'});
 
         const missingEntrypoint = options(makeAgent('codex'), 'missing-entrypoint');
-        await fs.rm(path.join(agentosRuntimeRoot, MCP_ENTRYPOINTS[0]));
+        await fs.rm(path.join(agentosRuntimeRoot, MCP_ENTRYPOINTS[2]));
         await expect(prepareManagedAgentWorkspace(missingEntrypoint)).rejects.toMatchObject({
             code: 'FLEET_WORKSPACE_UNSUPPORTED'
         });
@@ -2244,7 +2305,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
         });
 
         const directoryEntrypoint = options(makeAgent('codex'), 'directory-entrypoint');
-        const directoryPath       = path.join(agentosRuntimeRoot, MCP_ENTRYPOINTS[0]);
+        const directoryPath       = path.join(agentosRuntimeRoot, MCP_ENTRYPOINTS[2]);
         await fs.rm(directoryPath);
         await fs.mkdir(directoryPath);
 
@@ -2811,8 +2872,8 @@ test.describe('prepareManagedAgentWorkspace', () => {
             hook   = await read(path.join(result.instanceHome, 'hooks', 'identityAnchorHook.mjs')),
             memory = await read(path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md'));
 
-        // 8 artifacts: common seat memory directory + config.toml + mcp.json + 4 memory-layer files + hook.
-        expect(result.artifacts.map(item => item.status)).toEqual(new Array(8).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
+        // 9 artifacts: common seat memory directory + config.toml + mcp.json + 4 memory-layer files + hook + transport receipt.
+        expect(result.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
 
         // The curated matrix narrows the wiring: gitlab stays OUT, the four enabled servers wire in.
         expect(Object.keys(mcp.mcpServers).sort()).toEqual(['neo-mjs-github-workflow', 'neo-mjs-knowledge-base', 'neo-mjs-memory-core', 'neo-mjs-neural-link']);
@@ -2847,7 +2908,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
 
         const second = await prepareManagedAgentWorkspace(opts);
 
-        expect(second.artifacts.map(item => item.status)).toEqual(new Array(8).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
+        expect(second.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
         expect(await read(identityPath)).toBe('# Identity — MINE\n\nThe bearer wrote this.\n');
         expect(await read(indexPath)).toContain('bearer-accreted line');
     });
@@ -2874,11 +2935,11 @@ test.describe('prepareManagedAgentWorkspace', () => {
             jsoncSource = await read(path.join(opts.targetRepoRoot, 'opencode.jsonc')),
             config      = JSON.parse(jsoncSource.split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n'));
 
-        // 8 artifacts: common seat memory directory + opencode.jsonc + 4 memory-layer files + hook + plant.
+        // 9 artifacts: common seat memory directory + opencode.jsonc + 4 memory-layer files + hook + plant + transport receipt.
         // The plant is a SIBLING artifact, not a payload inside the hook: the hook runs after the server
         // is listening, so a plant it installed could only be loaded by a later process. Converged here,
         // before spawn, at the seat's own plugins path.
-        expect(result.artifacts.map(item => item.status)).toEqual(new Array(8).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
+        expect(result.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
 
         // The always-loaded slot carries the boot files ONLY; detail files load on demand by path.
         expect(config.instructions).toEqual([
@@ -2923,7 +2984,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
 
         const second = await prepareManagedAgentWorkspace(opts);
 
-        expect(second.artifacts.map(item => item.status)).toEqual(new Array(8).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
+        expect(second.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
         expect(await read(memory)).toBe('# bearer index\n');
     });
 
@@ -3089,10 +3150,11 @@ test.describe('prepareManagedAgentWorkspace', () => {
         }
     });
 
-    test('transport transition is local → remote → different remote → local, preserving unrelated TOML bytes', async () => {
+    test('transport transition is local-only → remote → different remote → local-only, preserving unrelated TOML bytes', async () => {
         const
-            opts        = options(makeAgent('codex'), 'transition-codex'),
-            projectPath = path.join(opts.targetRepoRoot, '.codex', 'config.toml');
+            localServers = {'memory-core': false, 'knowledge-base': false},
+            opts         = {...options(makeAgent('codex', {mcpServers: localServers}), 'transition-codex'), mcpTarget: null},
+            projectPath  = path.join(opts.targetRepoRoot, '.codex', 'config.toml');
 
         const local              = await prepareManagedAgentWorkspace(opts);
         const localBaseline      = await read(projectPath);
@@ -3100,7 +3162,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
         const homeBaseline       = await read(homePath);
         const operatorBlock      = '\n# operator bytes begin\n[mcp_servers."operator-local"]\ncommand = "custom --do-not-touch"\n# operator bytes end\n';
         const operatorArrayBlock = '# operator route policy\n[[operator."routes]#keep"]] # legal inline-commented array header\nname = "custom --do-not-touch"\n';
-        const insertionAnchor    = '[mcp_servers."neo-mjs-knowledge-base"]';
+        const insertionAnchor    = '[mcp_servers."neo-mjs-neural-link"]';
 
         await fs.writeFile(
             projectPath,
@@ -3108,6 +3170,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
             'utf8'
         );
 
+        opts.agent     = makeAgent('codex');
         opts.mcpTarget = tenantTarget();
         const firstRemote = await prepareManagedAgentWorkspace(opts);
         const firstSource = await read(projectPath);
@@ -3130,32 +3193,175 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(secondSource).toContain('https://other.example.com/agentos/mc/mcp');
         expect(secondSource).not.toContain('https://tenant.example.com/agentos/mc/mcp');
 
+        opts.agent     = makeAgent('codex', {mcpServers: localServers});
         opts.mcpTarget = null;
         const backToLocal = await prepareManagedAgentWorkspace(opts);
         const localSource = await read(projectPath);
 
         expect(localSource).toContain(operatorBlock);
         expect(localSource).toContain(operatorArrayBlock);
-        expect(tomlMcpTable(localSource, 'neo-mjs-memory-core')).toContain('command = ');
+        expect(tomlMcpTable(localSource, 'neo-mjs-memory-core')).toBe('');
+        expect(tomlMcpTable(localSource, 'neo-mjs-knowledge-base')).toBe('');
         expect(localSource).not.toContain('https://other.example.com');
-        expect(localSource.replace(operatorArrayBlock, '').replace(operatorBlock, '')).toBe(localBaseline);
+        expect(localSource.replace(operatorArrayBlock, '').replace(operatorBlock, '').trimEnd() + '\n').toBe(localBaseline);
         expect(await read(homePath)).toBe(homeBaseline);
         await expect(fs.stat(receiptPath)).rejects.toMatchObject({code: 'ENOENT'});
         expect(backToLocal.artifacts.some(item => item.ownedKeys === 'transport receipt removed')).toBe(true);
         expect(local.instanceHome).toBe(backToLocal.instanceHome)
     });
 
-    test('a Claude Desktop profile keeps its operator content while the seat moves between resident and tenant MC/KB', async () => {
+    test('fresh local-only Codex seat omits MC/KB tables, keeps valid stdio tables, and is MATCH on re-run', async () => {
         const
-            opts = options(makeAgent('claude-desktop', {id: 'transition-claude-desktop'})),
-            file = path.join(instanceRoot, 'transition-claude-desktop/harness/claude-desktop/claude_desktop_config.json'),
-            rows = async () => JSON.parse(await read(file)).mcpServers;
+            localServers = {'memory-core': false, 'knowledge-base': false},
+            opts         = {...options(makeAgent('codex', {mcpServers: localServers}), 'fresh-local-codex'), mcpTarget: null},
+            projectPath  = path.join(opts.targetRepoRoot, '.codex', 'config.toml');
+
+        const first       = await prepareManagedAgentWorkspace(opts);
+        const content     = await read(projectPath);
+        const receiptPath = path.join(first.instanceHome, '.neo-fleet-mcp-transport.json');
+
+        expect(tomlMcpTable(content, 'neo-mjs-memory-core')).toBe('');
+        expect(tomlMcpTable(content, 'neo-mjs-knowledge-base')).toBe('');
+        expect(content).not.toContain('neo-mjs-memory-core');
+        expect(content).not.toContain('neo-mjs-knowledge-base');
+        expect(tomlMcpTable(content, 'neo-mjs-neural-link')).toContain('command = ');
+        expect(tomlMcpTable(content, 'neo-mjs-github-workflow')).toContain('command = ');
+        expect(tomlMcpTable(content, 'neo-mjs-gitlab-workflow')).toContain('command = ');
+        expect(content).not.toMatch(/url\s*=\s*null/);
+        await expect(fs.stat(receiptPath)).rejects.toMatchObject({code: 'ENOENT'});
+
+        const second = await prepareManagedAgentWorkspace(opts);
+        expect(second.artifacts.every(item => item.status === WORKSPACE_ARTIFACT_STATES.MATCH)).toBe(true);
+    });
+
+    test('remote-to-local Codex transition retires MC/KB cleanly, preserves [mcp_servers.custom], removes transport receipt, and is MATCH on re-run', async () => {
+        const
+            localServers = {'memory-core': false, 'knowledge-base': false},
+            opts         = {...options(makeAgent('codex'), 'remote-to-local-codex'), mcpTarget: tenantTarget()},
+            projectPath  = path.join(opts.targetRepoRoot, '.codex', 'config.toml'),
+            customTable  = '\n[mcp_servers.custom]\ncommand = "custom-stdio-tool"\nargs = ["--flag"]\n';
+
+        const remote      = await prepareManagedAgentWorkspace(opts);
+        const receiptPath = path.join(remote.instanceHome, '.neo-fleet-mcp-transport.json');
+
+        expect((await fs.stat(receiptPath)).isFile()).toBe(true);
+        await fs.writeFile(projectPath, await read(projectPath) + customTable, 'utf8');
+
+        opts.agent     = makeAgent('codex', {mcpServers: localServers});
+        opts.mcpTarget = null;
+
+        const retired = await prepareManagedAgentWorkspace(opts);
+        const content = await read(projectPath);
+
+        expect(retired.artifacts.find(item => item.path === projectPath).status).toBe(WORKSPACE_ARTIFACT_STATES.UPDATED);
+        expect(retired.artifacts.some(item => item.ownedKeys === 'transport receipt removed')).toBe(true);
+        expect(tomlMcpTable(content, 'neo-mjs-memory-core')).toBe('');
+        expect(tomlMcpTable(content, 'neo-mjs-knowledge-base')).toBe('');
+        expect(content).not.toContain('neo-mjs-memory-core');
+        expect(content).not.toContain('neo-mjs-knowledge-base');
+        expect(content).not.toContain('https://tenant.example.com');
+        expect(content).toContain(customTable.trim());
+        expect(tomlMcpTable(content, 'neo-mjs-neural-link')).toContain('command = ');
+        await expect(fs.stat(receiptPath)).rejects.toMatchObject({code: 'ENOENT'});
+
+        const rerun = await prepareManagedAgentWorkspace(opts);
+        expect(rerun.artifacts.every(item => item.status === WORKSPACE_ARTIFACT_STATES.MATCH)).toBe(true);
+    });
+
+    test('local-only-to-remote Codex transition appends valid streamable-http MC/KB tables with url and bearer_token_env_var', async () => {
+        const
+            localServers = {'memory-core': false, 'knowledge-base': false},
+            opts         = {...options(makeAgent('codex', {mcpServers: localServers}), 'local-to-remote-codex'), mcpTarget: null},
+            projectPath  = path.join(opts.targetRepoRoot, '.codex', 'config.toml');
+
+        await prepareManagedAgentWorkspace(opts);
+        expect(tomlMcpTable(await read(projectPath), 'neo-mjs-memory-core')).toBe('');
+        expect(tomlMcpTable(await read(projectPath), 'neo-mjs-knowledge-base')).toBe('');
+
+        opts.agent     = makeAgent('codex');
+        opts.mcpTarget = tenantTarget();
+
+        const remote  = await prepareManagedAgentWorkspace(opts);
+        const content = await read(projectPath);
+
+        expect(remote.artifacts.find(item => item.path === projectPath).status).toBe(WORKSPACE_ARTIFACT_STATES.UPDATED);
+        expect(tomlMcpTable(content, 'neo-mjs-memory-core')).toContain('url = "https://tenant.example.com/agentos/mc/mcp"');
+        expect(tomlMcpTable(content, 'neo-mjs-memory-core')).toContain('bearer_token_env_var = "NEO_MCP_REMOTE_TOKEN"');
+        expect(tomlMcpTable(content, 'neo-mjs-memory-core')).not.toContain('command = ');
+        expect(tomlMcpTable(content, 'neo-mjs-knowledge-base')).toContain('url = "https://tenant.example.com/agentos/kb/mcp"');
+        expect(tomlMcpTable(content, 'neo-mjs-knowledge-base')).toContain('bearer_token_env_var = "NEO_MCP_REMOTE_TOKEN"');
+        expect(tomlMcpTable(content, 'neo-mjs-knowledge-base')).not.toContain('command = ');
+        expect(tomlMcpTable(content, 'neo-mjs-neural-link')).toContain('command = ');
+        expect((await fs.stat(path.join(remote.instanceHome, '.neo-fleet-mcp-transport.json'))).isFile()).toBe(true);
+
+        const rerun = await prepareManagedAgentWorkspace(opts);
+        expect(rerun.artifacts.every(item => item.status === WORKSPACE_ARTIFACT_STATES.MATCH)).toBe(true);
+    });
+
+    test('legacy markerless stdio Codex seat transitions cleanly to local-only without restoring resident MC/KB', async () => {
+        const
+            localServers = {'memory-core': false, 'knowledge-base': false},
+            opts         = {...options(makeAgent('codex', {mcpServers: localServers}), 'legacy-stdio-codex'), mcpTarget: null},
+            projectPath  = path.join(opts.targetRepoRoot, '.codex', 'config.toml'),
+            customTable  = '\n[mcp_servers.custom]\ncommand = "custom-stdio-tool"\n';
+
+        const seeded      = await prepareManagedAgentWorkspace(opts);
+        const receiptPath = path.join(seeded.instanceHome, '.neo-fleet-mcp-project.json');
+        const legacyPlan  = createManagedAgentWorkspacePlan(logicalInput({harnessType: 'codex', mcpTarget: tenantTarget()}));
+        const legacyTables = ['memory-core', 'knowledge-base'].map(key => {
+            const server = legacyPlan.mcpServers.find(entry => entry.key === key);
+            const envVars = [...new Set([...server.runtimeEnv, ...Object.keys(opts.residentMcpEnv[key] || {})])];
+
+            return [
+                `[mcp_servers."${server.name}"]`,
+                `command = ${JSON.stringify(NODE_PATH)}`,
+                `args = ${JSON.stringify([path.join(agentosRuntimeRoot, server.entrypoint)])}`,
+                `env_vars = ${JSON.stringify(envVars)}`,
+                'startup_timeout_sec = 30',
+                'tool_timeout_sec = 120'
+            ].join('\n');
+        }).join('\n\n');
+
+        await fs.unlink(receiptPath);
+        await fs.writeFile(projectPath, `${await read(projectPath)}\n${legacyTables}\n${customTable}`, 'utf8');
+
+        const converged = await prepareManagedAgentWorkspace(opts);
+        const content   = await read(projectPath);
+
+        expect(converged.artifacts.find(item => item.path === projectPath).status).toBe(WORKSPACE_ARTIFACT_STATES.UPDATED);
+        expect(tomlMcpTable(content, 'neo-mjs-memory-core')).toBe('');
+        expect(tomlMcpTable(content, 'neo-mjs-knowledge-base')).toBe('');
+        expect(content).not.toContain('neo-mjs-memory-core');
+        expect(content).not.toContain('neo-mjs-knowledge-base');
+        expect(content).toContain(customTable.trim());
+        expect(tomlMcpTable(content, 'neo-mjs-neural-link')).toContain('command = ');
+        await expect(fs.stat(path.join(seeded.instanceHome, '.neo-fleet-mcp-transport.json'))).rejects.toMatchObject({code: 'ENOENT'});
+
+        const rerun = await prepareManagedAgentWorkspace(opts);
+        expect(rerun.artifacts.every(item => item.status === WORKSPACE_ARTIFACT_STATES.MATCH)).toBe(true);
+    });
+
+    test('a Claude Desktop profile keeps its operator content while the seat moves between local-only stdio and tenant MC/KB', async () => {
+        const
+            localServers = {'memory-core': false, 'knowledge-base': false},
+            opts         = {...options(makeAgent('claude-desktop', {id: 'transition-claude-desktop', mcpServers: localServers})), mcpTarget: null},
+            file         = path.join(instanceRoot, 'transition-claude-desktop/harness/claude-desktop/claude_desktop_config.json'),
+            rows         = async () => JSON.parse(await read(file)).mcpServers;
 
         await prepareManagedAgentWorkspace(opts);
         await fs.writeFile(file, JSON.stringify({operatorOwned: {keep: true}, mcpServers: {foreign: {command: 'keep'}, ...await rows()}}));
 
-        for (const mcpTarget of [tenantTarget(), tenantTarget('https://other.example.com/agentos'), null]) {
-            const next = {...opts, mcpTarget, launchAdmission: desktopAdmission()};
+        for (const [agentOverrides, mcpTarget] of [
+            [{}, tenantTarget()],
+            [{}, tenantTarget('https://other.example.com/agentos')],
+            [{mcpServers: localServers}, null]
+        ]) {
+            const next = {
+                ...opts,
+                agent          : makeAgent('claude-desktop', {id: 'transition-claude-desktop', ...agentOverrides}),
+                mcpTarget,
+                launchAdmission: desktopAdmission()
+            };
 
             await prepareManagedAgentWorkspace(next);
 
@@ -3163,9 +3369,14 @@ test.describe('prepareManagedAgentWorkspace', () => {
 
             expect(config.operatorOwned).toEqual({keep: true});
             expect(config.mcpServers.foreign).toEqual({command: 'keep'});
-            // a tenant row names no URL; a resident row names its placement; both name this Start's grant
-            expect('NEO_PLANE_DATA_ROOT' in config.mcpServers['neo-mjs-memory-core'].env).toBe(!mcpTarget);
-            expect(config.mcpServers['neo-mjs-memory-core'].env.NEO_FLEET_LAUNCH_GRANT).toBe(next.launchAdmission.grants['memory-core']);
+            expect('NEO_PLANE_DATA_ROOT' in config.mcpServers['neo-mjs-neural-link'].env).toBe(true);
+            expect(config.mcpServers['neo-mjs-neural-link'].env.NEO_FLEET_LAUNCH_GRANT).toBe(next.launchAdmission.grants['neural-link']);
+            if (mcpTarget) {
+                expect('NEO_PLANE_DATA_ROOT' in config.mcpServers['neo-mjs-memory-core'].env).toBe(false);
+                expect(config.mcpServers['neo-mjs-memory-core'].env.NEO_FLEET_LAUNCH_GRANT).toBe(next.launchAdmission.grants['memory-core']);
+            } else {
+                expect(config.mcpServers['neo-mjs-memory-core']).toBeUndefined()
+            }
             expect(JSON.stringify(config)).not.toContain('example.com')
         }
     });
@@ -3191,24 +3402,19 @@ test.describe('prepareManagedAgentWorkspace', () => {
         for (const entry of cases) {
             const
                 id                = `transition-${entry.harnessType}`,
-                opts              = options(makeAgent(entry.harnessType, {id}), id),
-                local             = await prepareManagedAgentWorkspace(opts),
-                artifactPath      = entry.artifactPath(opts, local),
-                localBaseline     = await read(artifactPath),
-                localWithOperator = localBaseline.replace('{\n', `{\n${entry.operatorBlock}`);
+                opts              = {...options(makeAgent(entry.harnessType, {id}), id), mcpTarget: tenantTarget()},
+                firstRemote       = await prepareManagedAgentWorkspace(opts),
+                artifactPath      = entry.artifactPath(opts, firstRemote),
+                firstBaseline     = await read(artifactPath),
+                firstWithOperator = firstBaseline.replace('{\n', `{\n${entry.operatorBlock}`),
+                receiptPath       = path.join(firstRemote.instanceHome, '.neo-fleet-mcp-transport.json');
 
-            await fs.writeFile(artifactPath, localWithOperator, 'utf8');
-
-            opts.mcpTarget = tenantTarget();
-            const firstRemote = await prepareManagedAgentWorkspace(opts);
-            const firstSource = await read(artifactPath);
-            const receiptPath = path.join(firstRemote.instanceHome, '.neo-fleet-mcp-transport.json');
-
-            expect(firstSource, entry.harnessType).toContain(entry.operatorBlock);
-            expect(firstSource, entry.harnessType).toContain('https://tenant.example.com/agentos/mc/mcp');
+            expect(firstBaseline, entry.harnessType).toContain('https://tenant.example.com/agentos/mc/mcp');
             expect(JSON.parse(await read(receiptPath)).adapter).toBe(entry.harnessType);
 
-            const edited = firstSource.replace(
+            await fs.writeFile(artifactPath, firstWithOperator, 'utf8');
+
+            const edited = firstWithOperator.replace(
                 'https://tenant.example.com/agentos/mc/mcp',
                 'https://operator.example.com/agentos/mc/mcp'
             );
@@ -3221,7 +3427,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
             });
             expect(await read(artifactPath), entry.harnessType).toBe(edited);
 
-            await fs.writeFile(artifactPath, firstSource, 'utf8');
+            await fs.writeFile(artifactPath, firstWithOperator, 'utf8');
             await prepareManagedAgentWorkspace(opts);
 
             const secondSource = await read(artifactPath);
@@ -3230,11 +3436,14 @@ test.describe('prepareManagedAgentWorkspace', () => {
             expect(secondSource, entry.harnessType).toContain('https://other.example.com/agentos/mc/mcp');
             expect(secondSource, entry.harnessType).not.toContain('https://tenant.example.com/agentos/mc/mcp');
 
-            opts.mcpTarget = null;
+            opts.mcpTarget = tenantTarget('https://third.example.com/agentos');
             await prepareManagedAgentWorkspace(opts);
 
-            expect(await read(artifactPath), entry.harnessType).toBe(localWithOperator);
-            await expect(fs.stat(receiptPath), entry.harnessType).rejects.toMatchObject({code: 'ENOENT'})
+            const thirdSource = await read(artifactPath);
+
+            expect(thirdSource, entry.harnessType).toContain(entry.operatorBlock);
+            expect(thirdSource, entry.harnessType).toContain('https://third.example.com/agentos/mc/mcp');
+            expect(thirdSource, entry.harnessType).not.toContain('https://other.example.com/agentos/mc/mcp')
         }
     });
 
@@ -3551,15 +3760,22 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
                 finishStart() {},
                 isRunning                    : () => false,
                 status                       : id => ({id, running: false, state: 'stopped'}),
-                resolveHarnessGeneration     : async () => null,
-                getInstanceRoot              : () => instanceRoot,
-                resolveResidentMcpEnvironment: () => options(makeAgent('claude-code')).residentMcpEnv,
-                getRegistry                  : () => ({getAgent: () => agent, getDefinition: () => agent, resolveCredential: () => 'ghp_fixture_only'}),
-                setPendingDependencies       : () => true,
-                start                        : (id, opts) => { started.push(id); return {id, running: true, state: 'running', cwd: opts.cwd} }
+                resolveHarnessGeneration       : async () => null,
+                getInstanceRoot                : () => instanceRoot,
+                resolveResidentMcpEnvironment  : () => options(makeAgent('claude-code')).residentMcpEnv,
+                assertRemoteMcpCapability      : async () => ({harnessType: 'claude-code', binaryPath: '/bin/claude', launchBinaryPath: '/bin/claude'}),
+                inspectPreparedRemoteMcpAdapter: async () => ({harnessType: 'claude-code', inspected: false}),
+                getRegistry                    : () => ({getAgent: () => agent, getDefinition: () => agent, resolveCredential: () => 'ghp_fixture_only'}),
+                setPendingDependencies         : () => true,
+                start                          : (id, opts) => { started.push(id); return {id, running: true, state: 'running', cwd: opts.cwd} }
             }),
             start = async (agent, repoRoot) => startAgentProvisioned({
                 lifecycleService: lifecycle(agent),
+                tenantService   : {
+                    resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: {id: 'plane', dataRoot: '/plane'}}),
+                    probeSeatPlaneCredential  : async () => ({ok: true})
+                },
+                planeBase       : 'https://plane.example.test',
                 agentId         : agent.id,
                 managedRoot     : root,
                 ensureRepo      : async () => ({repoPath: repoRoot}),

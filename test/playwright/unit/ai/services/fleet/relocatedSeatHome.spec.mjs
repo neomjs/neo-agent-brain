@@ -9,7 +9,7 @@ import {LAUNCHABLE_HARNESS_TYPES}     from '../../../../../../ai/services/fleet/
 /**
  * @summary A seat folder copied to another agents root, on real temp folders: every Fleet-owned file
  * that names the old home is re-derived for the new one when the preparation is told the previous root,
- * and only then. Each family that prepares a workspace, with resident and with remote MCP.
+ * and only then. Each family that prepares a workspace, with local-only stdio and with remote MCP.
  */
 
 const MCP_ENTRYPOINTS = [
@@ -101,12 +101,20 @@ async function filesNaming(dir, needle) {
     return hits.sort()
 }
 
+const LOCAL_STDIO_MCP = Object.freeze({
+    'memory-core'    : false,
+    'knowledge-base' : false,
+    'neural-link'    : true,
+    'github-workflow': true,
+    'gitlab-workflow': false
+});
+
 /**
  * @summary A seat prepared under root A, then its folder copied under each of the given roots.
  */
 async function preparedAndCopied({harnessType, remote, copies}) {
     const
-        agent = {id: 'seat-a', githubUsername: 'shared-login', harnessType, mcpServers: null},
+        agent = {id: 'seat-a', githubUsername: 'shared-login', harnessType, mcpServers: remote ? null : LOCAL_STDIO_MCP},
         rootA = path.join(root, 'A');
 
     await prepare({agent, agentsRoot: rootA, remote});
@@ -127,9 +135,9 @@ const outcomeOf = promise => promise.then(() => 'converged', error => error.code
 
 for (const harnessType of PREPARED_HARNESS_TYPES) {
     for (const remote of [false, true]) {
-        // A resident Codex seat can re-render its receipt-owned home instructions without an old-root hint.
+        // A local-only stdio Codex seat can re-render its receipt-owned home instructions without an old-root hint.
         const requiresPreviousRoot = !(harnessType.startsWith('codex') && !remote);
-        const label                = `${harnessType} seat (${remote ? 'remote' : 'resident'} MCP)`;
+        const label                = `${harnessType} seat (${remote ? 'remote' : 'local-only stdio'} MCP)`;
 
         test(`a copied ${label} converges at its new root when told the previous one, and only then`, async () => {
             const
@@ -175,7 +183,7 @@ for (const harnessType of PREPARED_HARNESS_TYPES) {
 
 for (const harnessType of PREPARED_HARNESS_TYPES) {
     for (const remote of [false, true]) {
-        const label = `${harnessType} seat (${remote ? 'remote' : 'resident'} MCP)`;
+        const label = `${harnessType} seat (${remote ? 'remote' : 'local-only stdio'} MCP)`;
 
         test(`a ${label} renamed in place converges under its new id when told the previous one, and only then (#1173)`, async () => {
             const
@@ -266,14 +274,17 @@ test('a moved Codex trust block leaves one valid table for the new checkout', as
 });
 
 test('antigravity prepares no workspace, so a relocation has nothing to converge', async () => {
-    const agent = {id: 'seat-a', githubUsername: 'shared-login', harnessType: 'antigravity', mcpServers: null};
+    const
+        agent = {id: 'seat-a', githubUsername: 'shared-login', harnessType: 'antigravity', mcpServers: null},
+        err   = await prepare({agent, agentsRoot: path.join(root, 'A'), remote: true}).catch(error => error);
 
-    expect(await outcomeOf(prepare({agent, agentsRoot: path.join(root, 'A'), remote: false}))).toBe('FLEET_WORKSPACE_UNSUPPORTED')
+    expect(err.code).toBe('FLEET_WORKSPACE_UNSUPPORTED');
+    expect(err.message).toContain('Antigravity requires a measured installed app')
 });
 
 test('a previous root equal to this one is no relocation, and a relative one is refused', async () => {
     const
-        agent = {id: 'seat-a', githubUsername: 'shared-login', harnessType: 'claude-code', mcpServers: null},
+        agent = {id: 'seat-a', githubUsername: 'shared-login', harnessType: 'claude-code', mcpServers: LOCAL_STDIO_MCP},
         rootA = path.join(root, 'A');
 
     await prepare({agent, agentsRoot: rootA, remote: false});

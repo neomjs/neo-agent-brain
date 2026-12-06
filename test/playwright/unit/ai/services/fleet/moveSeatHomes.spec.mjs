@@ -325,6 +325,11 @@ test('a moved Claude seat starts at its new root with its memory pin re-derived'
         agentosRuntimeRoot: runtime,
         nodePath          : process.execPath,
         hydrateWorkspace  : async ({projectRoot}) => { await fs.mkdir(projectRoot, {recursive: true}); return {hydrated: true} },
+        mcpTarget         : {
+            kind            : 'tenant',
+            credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN',
+            resources       : {'memory-core': {url: 'http://127.0.0.1:8084/mc/mcp'}, 'knowledge-base': {url: 'http://127.0.0.1:8084/kb/mcp'}}
+        },
         residentMcpEnv    : Object.fromEntries(['memory-core', 'knowledge-base', 'neural-link', 'github-workflow'].map(key => [key, {NEO_PLANE_DATA_ROOT: path.join(root, 'plane')}]))
     });
 

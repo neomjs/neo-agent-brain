@@ -2730,14 +2730,16 @@ function everyLine(source) {
 }
 
 /**
- * @summary Render only Fleet-owned MCP tables from the resolved plan. Project policy belongs to
- * the resident; convergence preserves existing settings without a runtime-root setup template.
+ * @summary Render only structurally valid Fleet-owned MCP tables from the resolved plan. Disabled
+ * `streamable-http` rows with no plane target (`url: null`) are omitted rather than written without
+ * a transport (`codex mcp list` rejects tables lacking both `url` and `command`). Project policy
+ * belongs to the resident; convergence preserves existing settings without a runtime-root setup template.
  * @private
  */
 function renderCodexProjectConfig(plan) {
     return [
         CODEX_PROJECT_HEADER,
-        plan.map(renderCodexMcpTable).join('\n\n'),
+        plan.filter(server => server.transport !== 'streamable-http' || Boolean(server.url)).map(renderCodexMcpTable).join('\n\n'),
         ''
     ].join('\n');
 }
@@ -3214,7 +3216,7 @@ function rebindRuntime(plan, {agentosRuntimeRoot, nodePath}) {
 
 /** @private */
 function localizePlan(plan) {
-    return plan.map(server => server.target === 'tenant'
+    return plan.map(server => server.target === 'tenant' || server.transport === 'streamable-http'
         ? {...server, target: 'resident', transport: 'stdio', url: null, credentialEnvVar: null}
         : {...server});
 }
@@ -3624,9 +3626,8 @@ async function publishTextAtomically({filePath, content, fileSystem}) {
 
 /**
  * @summary Replace each named managed table with its desired one. A table only one side has moves with the
- * server's carrier: it leaves the file when the server is launched from the seat's home, and comes back when
- * it no longer is. A server launched from the home is in neither file; MC and KB always are. The caller's
- * recognised projection vouched for either move.
+ * server's carrier or retires when a disabled `streamable-http` server has no plane target (omitted so
+ * `codex mcp list` stays valid). The caller's recognised projection vouched for the transition.
  * @private
  */
 function mergeCodexTransport(existing, desired, names = TRANSPORT_SERVER_NAMES) {
@@ -3637,16 +3638,18 @@ function mergeCodexTransport(existing, desired, names = TRANSPORT_SERVER_NAMES) 
             current = findTomlMcpTable(existing, name),
             target  = findTomlMcpTable(desired, name);
 
-        if (!current && !target) {
-            if (!TRANSPORT_SERVER_NAMES.includes(name)) return [];
-            throw transportDivergence(name, 'Codex MCP table', 'managed table is missing')
-        }
+        if (!current && !target) return [];
         if (!current) {
             added.push(target.value);
             return []
         }
 
-        return [{start: current.start, end: current.end, value: target ? target.value : ''}]
+        if (target) return [{start: current.start, end: current.end, value: target.value}];
+
+        const after = existing.slice(current.end).startsWith('\n\n') ? 2 : existing.slice(current.end).startsWith('\n') ? 1 : 0;
+        const start = !after && existing.slice(Math.max(0, current.start - 2), current.start) === '\n\n' ? current.start - 1 : current.start;
+
+        return [{start, end: current.end + after, value: ''}]
     }).sort((a, b) => b.start - a.start);
 
     for (const replacement of replacements) {

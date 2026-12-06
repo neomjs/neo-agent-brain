@@ -153,7 +153,7 @@ export async function armFleetSeatWake({
         plan       = placement;
         credential = stored.credential;
     } else {
-        return unarmed('the seat runs a resident Memory Core, which is not the plane that dispatches wakes')
+        return unarmed(placement.reason || 'the seat has no plane placement that dispatches wakes')
     }
 
     if (!receiverBase || !manifestPath) {
