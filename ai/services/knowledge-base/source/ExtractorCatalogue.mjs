@@ -348,7 +348,7 @@ export const ExtractorCatalogue = createExtractorCatalogue([{
     }
 }, {
     extractorId      : 'TestSource',
-    version          : '1.0.0',
+    version          : '2.0.0',
     deltaSafe        : true,
     requiresHierarchy: false,
     normalizeOptions : normalizeFileSourceOptions,

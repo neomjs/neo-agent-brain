@@ -103,6 +103,24 @@ export function coreRowProtectionReason(metadata, scope) {
     return FAMILIES.has(metadata.type) ? null : 'UNMATCHED_FAMILY';
 }
 
+/**
+ * @summary Returns the exact set of 64-hex extraction identities permitted for chunks inside one manifest artifact.
+ * @param {Object} artifact Core corpus manifest artifact record.
+ * @returns {Set<String>}
+ */
+export function artifactExtractionIdentities(artifact) {
+    if (artifact?.routeExtractionIdentities !== undefined) {
+        requireValue(
+            Array.isArray(artifact.routeExtractionIdentities)
+            && artifact.routeExtractionIdentities.length > 0
+            && artifact.routeExtractionIdentities.every(id => /^[a-f0-9]{64}$/u.test(id)),
+            'Invalid profile identity'
+        );
+        return new Set(artifact.routeExtractionIdentities);
+    }
+    return new Set([artifact.extractionIdentity]);
+}
+
 /** @summary Binds exact manifest/artifact bytes, counts and per-row profile identities. */
 function readProfiles(manifest, artifacts, scope) {
     requireValue(typeof manifest?.text === 'string' && fingerprint(manifest.text) === manifest.sha256, 'Manifest bytes do not match captured SHA');
@@ -111,16 +129,17 @@ function readProfiles(manifest, artifacts, scope) {
     for (const [index, artifact] of parsed.artifacts.entries()) {
         requireValue(artifact.repoSlug === REPOS[index] && artifact.tenantId === scope.tenantId
             && /^[a-f0-9]{40}$/u.test(artifact.revision) && /^[a-f0-9]{64}$/u.test(artifact.extractionIdentity), 'Invalid profile identity');
-        const files = artifacts.filter(file => file.path === artifact.path);
+        const allowedIdentities = artifactExtractionIdentities(artifact);
+        const files             = artifacts.filter(file => file.path === artifact.path);
         requireValue(files.length === 1 && fingerprint(files[0].text) === artifact.sha256, 'Artifact bytes do not match manifest SHA');
         const rows = files[0].text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
         requireValue(Number.isSafeInteger(artifact.count) && artifact.count >= 0 && rows.length === artifact.count, 'Artifact count mismatch');
         for (const chunk of rows) {
-            requireValue(chunk.extractionIdentity === artifact.extractionIdentity && typeof chunk.sourcePath === 'string'
+            requireValue(allowedIdentities.has(chunk.extractionIdentity) && typeof chunk.sourcePath === 'string'
                 && chunk.sourcePath.length > 0 && typeof chunk.source === 'string' && typeof chunk.name === 'string'
                 && typeof chunk.type === 'string', 'Artifact chunk identity mismatch');
             const key = targetKey({repoSlug: artifact.repoSlug, revision: artifact.revision,
-                artifactSha256: artifact.sha256, extractionIdentity: artifact.extractionIdentity,
+                artifactSha256: artifact.sha256, extractionIdentity: chunk.extractionIdentity,
                 source        : chunk.source, sourcePath: chunk.sourcePath, type: chunk.type, name: chunk.name, kind: chunk.kind});
             if (!targetsByKey.has(key)) targetsByKey.set(key, []);
             targetsByKey.get(key).push({artifact, chunk});
@@ -173,7 +192,7 @@ function landedReplacement(chunk, artifact, rows, deriveStoredRows) {
     const actual = derived.map(child => {
         requireValue(/^[a-f0-9]{64}$/u.test(child.id) && child.metadata?.hash === child.id
             && child.metadata.tenantId === artifact.tenantId && child.metadata.repoSlug === artifact.repoSlug
-            && child.metadata.extractionIdentity === artifact.extractionIdentity && child.metadata.sourcePath === chunk.sourcePath, 'Invalid derived child identity');
+            && child.metadata.extractionIdentity === chunk.extractionIdentity && child.metadata.sourcePath === chunk.sourcePath, 'Invalid derived child identity');
         const stored = rows.get(child.id);
         requireValue(stored, 'Derived target is not landed');
         const expected = scalars(child.metadata), observed = scalars(stored.metadata);

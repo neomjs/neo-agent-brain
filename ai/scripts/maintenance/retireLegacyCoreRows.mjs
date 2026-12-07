@@ -1,12 +1,12 @@
-import fs                                                   from 'node:fs/promises';
-import path                                                 from 'node:path';
-import Neo                                                  from 'neo.mjs/src/Neo.mjs';
-import * as core                                            from 'neo.mjs/src/core/_export.mjs';
-import {Command}                                            from 'commander';
-import {isEntryModule}                                      from '../../services/shared/isEntryModule.mjs';
-import {writeFileAtomic}                                    from '../../services/shared/atomicFileWrite.mjs';
-import {applyCoreRowRetirement, validateCoreRetirementPlan} from './coreRowRetirement.mjs';
-import {buildCoreRowRetirementPlan, fingerprint}            from './coreRowRetirementPlan.mjs';
+import fs                                                                      from 'node:fs/promises';
+import path                                                                    from 'node:path';
+import Neo                                                                     from 'neo.mjs/src/Neo.mjs';
+import * as core                                                               from 'neo.mjs/src/core/_export.mjs';
+import {Command}                                                               from 'commander';
+import {isEntryModule}                                                         from '../../services/shared/isEntryModule.mjs';
+import {writeFileAtomic}                                                       from '../../services/shared/atomicFileWrite.mjs';
+import {applyCoreRowRetirement, validateCoreRetirementPlan}                    from './coreRowRetirement.mjs';
+import {artifactExtractionIdentities, buildCoreRowRetirementPlan, fingerprint} from './coreRowRetirementPlan.mjs';
 
 /**
  * @module ai.scripts.maintenance.retireLegacyCoreRows
@@ -79,8 +79,9 @@ function parsePlanFile(text) {
 function planReceipt(plan) {
     const scope    = plan.binding.scope, legacyByFamily = {};
     const profiles = plan.binding.artifacts.map(artifact => {
-        const ids = plan.census.filter(row => row.metadata.tenantId === artifact.tenantId
-            && row.metadata.repoSlug === artifact.repoSlug && row.metadata.extractionIdentity === artifact.extractionIdentity)
+        const allowed = artifactExtractionIdentities(artifact);
+        const ids     = plan.census.filter(row => row.metadata.tenantId === artifact.tenantId
+            && row.metadata.repoSlug === artifact.repoSlug && allowed.has(row.metadata.extractionIdentity))
             .map(row => row.id).sort();
         return {repoSlug: artifact.repoSlug, revision: artifact.revision, extractionIdentity: artifact.extractionIdentity,
             artifactSha256: artifact.sha256, artifactCount: artifact.count, landedCount: ids.length, landedIdDigest: fingerprint(ids)};

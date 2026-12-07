@@ -98,6 +98,9 @@ COPY --from=source /neo/package*.json ./
 # installing them here keeps that cost inside this Right-Hemisphere image.
 RUN npm ci --ignore-scripts
 
+# Both `source-git` and `source-local` intentionally preserve `test/playwright/` (matching
+# `deploy/cloud/Dockerfile.dockerignore`) so shared-core `TestSource` indexes file/describe
+# outlines for multi-tenant `query_documents(type: 'test')` identically across build modes.
 COPY --from=source /neo ./
 
 # `neo-agent-skills` ships the corpus; its postinstall linker is what projects it into

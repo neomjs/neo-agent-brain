@@ -4,8 +4,8 @@ import fs                                    from 'node:fs/promises';
 import path                                  from 'node:path';
 import {finished}                            from 'node:stream/promises';
 
-import ExtractorCatalogue, {createExtractorCatalogue} from '../source/ExtractorCatalogue.mjs';
-import {createThemeHookManifestExtractor, loadInstalledThemeHookCompiler} from '../source/ThemeHookManifestSource.mjs';
+import ExtractorCatalogue, {createExtractorCatalogue}                        from '../source/ExtractorCatalogue.mjs';
+import {createThemeHookManifestExtractor, loadInstalledThemeHookCompiler}    from '../source/ThemeHookManifestSource.mjs';
 import {createExtractionProfileIdentity}                                     from './extractionProfileContract.mjs';
 import {compileExtractionProfile, runExtractionProfile}                      from './extractionProfileRunner.mjs';
 import {createBrainImageRevisionReader, createInstalledEngineRevisionReader} from './imageRevisionReader.mjs';
@@ -38,6 +38,34 @@ export function coreCorpusManifestPath(dataPath) {
     }
 
     return `${dataPath}.profiles.json`
+}
+
+/**
+ * @summary Derives a route-scoped extraction identity through the canonical profile-identity authority.
+ *
+ * Wrapping the single route in a minimal profile with `fallback: {action: 'exclude'}` reuses
+ * `createExtractionProfileIdentity` verbatim — binding only that route's territory, options,
+ * extractor descriptor version, and (when `requiresHierarchy` is true) `hierarchyIdentity`.
+ *
+ * @param {Object} route Canonical route record from `compiled.profile.routes`.
+ * @param {Object} compiled Compiled extraction profile (`catalogue`, `hierarchyResolver`).
+ * @returns {String} Lowercase 64-hex SHA-256 route identity.
+ * @private
+ */
+function deriveRouteExtractionIdentity(route, compiled) {
+    const hierarchyIdentity = compiled?.hierarchyResolver
+        ? {id: compiled.hierarchyResolver.id, version: compiled.hierarchyResolver.version}
+        : null;
+
+    return createExtractionProfileIdentity({
+        profile: {
+            profileSchemaVersion: 1,
+            routes              : [route],
+            fallback            : {action: 'exclude'}
+        },
+        catalogue: compiled?.catalogue || ExtractorCatalogue,
+        hierarchyIdentity
+    })
 }
 
 /**
@@ -74,8 +102,8 @@ export async function prepareCoreCorpusProfiles({
     const prepared = [];
 
     for (const repoSlug of CORE_CORPUS_REPO_SLUGS) {
-        const compiler = repoSlug === 'neo' ? await themeHookCompilerLoader(brainRoot) : null,
-              plan = createCoreCorpusProfilePlan(repoSlug, {themeHooks: Boolean(compiler)}),
+        const compiler        = repoSlug === 'neo' ? await themeHookCompilerLoader(brainRoot) : null,
+              plan            = createCoreCorpusProfilePlan(repoSlug, {themeHooks: Boolean(compiler)}),
               activeCatalogue = compiler
                   ? createExtractorCatalogue([...catalogue.list(), createThemeHookManifestExtractor(compiler)])
                   : catalogue;
@@ -95,7 +123,7 @@ export async function prepareCoreCorpusProfiles({
         });
         const extractionIdentity = createExtractionProfileIdentity({
             profile          : compiled.profile,
-            catalogue       : activeCatalogue,
+            catalogue        : activeCatalogue,
             hierarchyIdentity: {id: hierarchyResolver.id, version: hierarchyResolver.version}
         });
 
@@ -157,6 +185,10 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
                             throw refuse('KB_CORE_CORPUS_ROUTE_REQUIRED', 'Shared core chunks require a declared extractor route')
                         },
                         forRoute(route) {
+                            const routeExtractionIdentity = route.route
+                                ? deriveRouteExtractionIdentity(route.route, item.compiled)
+                                : item.extractionIdentity;
+
                             return {
                                 write(line) {
                                     const chunk = JSON.parse(String(line));
@@ -172,11 +204,11 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
                                     }
                                     chunk.extractorId = route.extractorId;
                                     chunk.extractorVersion = route.version;
-                                    chunk.extractionIdentity = item.extractionIdentity;
+                                    chunk.extractionIdentity = routeExtractionIdentity;
                                     chunk.hash = createHashFn(chunk, {
                                         tenantId,
                                         repoSlug          : item.repoSlug,
-                                        extractionIdentity: item.extractionIdentity
+                                        extractionIdentity: routeExtractionIdentity
                                     });
                                     const encoded = JSON.stringify(chunk) + '\n';
 
@@ -201,11 +233,16 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
                 await fs.rename(temporaryPath, artifactPath);
                 temporaryPaths.pop();
 
+                const routeExtractionIdentities = [...new Set(
+                    item.compiled.profile.routes.map(route => deriveRouteExtractionIdentity(route, item.compiled))
+                )].sort();
+
                 artifacts.push({
                     tenantId,
                     repoSlug          : item.repoSlug,
                     revision          : item.reader.revision,
                     extractionIdentity: item.extractionIdentity,
+                    routeExtractionIdentities,
                     path              : artifactPath,
                     sha256,
                     count             : execution.count,
@@ -261,6 +298,11 @@ export async function readCoreCorpusManifest(dataPath) {
             || path.dirname(item.path) !== root
             || !/^[a-f0-9]{40}$/u.test(item.revision)
             || !/^[a-f0-9]{64}$/u.test(item.extractionIdentity)
+            || (item.routeExtractionIdentities !== undefined && (
+                !Array.isArray(item.routeExtractionIdentities)
+                || item.routeExtractionIdentities.length === 0
+                || item.routeExtractionIdentities.some(id => !/^[a-f0-9]{64}$/u.test(id))
+            ))
             || !/^[a-f0-9]{64}$/u.test(item.sha256)
             || !Number.isSafeInteger(item.count) || item.count < 0
         )
@@ -323,10 +365,13 @@ export async function assertCurrentCoreCorpusRevisions({
 }
 
 /**
- * @summary Embeds two separately stamped core repositories without retiring legacy rows.
+ * @summary Embeds two separately stamped core repositories, replacing prior profile rows post-write without retiring legacy rows.
  *
- * Routine stale deletion requires separate migration of legacy conversation and source-code rows.
- * An explicit staleStrategy fails here so VectorService always receives `deleteStale: false`.
+ * Routine stale deletion (`deleteStale: true`) requires separate migration of legacy conversation and
+ * un-stamped core rows, so `deleteStale` stays `false` and explicit `staleStrategy` fails.
+ * Passing `replaceSourceRevisions: true` enables post-write retirement of superseded 64-hex
+ * `extractionIdentity` rows (`PROFILE_ROW`s from whole-profile cutover or route version bumps) only
+ * after all replacement chunks land, leaving un-stamped legacy rows untouched for separate retirement.
  *
  * @param {Object} options
  * @param {String} options.dataPath Resolved absolute Knowledge Base data path.
@@ -372,8 +417,9 @@ export async function embedCoreCorpusProfiles({
 
     for (const artifact of manifest.artifacts) {
         const result = await vectorService.embed(artifact.path, {
-            tenantContext: {tenantId: artifact.tenantId, repoSlug: artifact.repoSlug},
-            deleteStale  : false,
+            tenantContext         : {tenantId: artifact.tenantId, repoSlug: artifact.repoSlug},
+            deleteStale           : false,
+            replaceSourceRevisions: true,
             viaMcp,
             shouldYield
         });
