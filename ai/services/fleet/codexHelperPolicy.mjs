@@ -12,10 +12,13 @@ import {
     verifyCodexHookLauncherCustody
 } from './codexHookLauncher.mjs';
 
+export const HELPER_GUARD_LABEL   = 'Require fresh Terra or Luna helpers';
+export const HELPER_GUARD_MATCHER = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$';
+
 const marker  = '.neo-codex-helper-policy.json',
       policy  = 'fresh-terra-luna',
-      label   = 'Require fresh Terra or Luna helpers',
-      matcher = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$',
+      label   = HELPER_GUARD_LABEL,
+      matcher = HELPER_GUARD_MATCHER,
       // Keep the array literal below as the first helperModels assignment; the host launcher extracts it from this file.
       helperModels    = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
       modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
@@ -51,7 +54,7 @@ function helperInstructions(existing) {
 }
 
 /** @summary Read the operator's bounded, non-executable enrollment outside the replaceable harness home. */
-async function enrolled(seatHome) {
+export async function isCodexHelperPolicyEnrolled(seatHome) {
     const file = path.join(seatHome, marker);
     let handle;
     try {
@@ -162,21 +165,8 @@ export function canConfigureCodexHelpers(agent) {
     return ['codex', 'codex-desktop'].includes(agent.harnessType) && !agent.metadata?.launch && Boolean(agent.seatHome)
 }
 
-/**
- * @summary Before a managed Start, require the enrolled Codex seat's exact guard to be active.
- * Unenrolled and other-harness seats need no Codex CLI operation. Fleet never writes a trust hash.
- * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, selected CLI resolver and Start signal.
- * @returns {Promise<void>}
- */
-export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, signal}) {
-    if (!canConfigureCodexHelpers(agent) || !await enrolled(agent.seatHome)) return;
-    if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath);
-
-    const home = deriveCodexHome({harnessType:agent.harnessType, instanceHome:deriveAgentInstanceHome({
-        instanceRoot, agentId:agent.id, harnessType:agent.harnessType
-    })});
-    cwd ??= agent.seatHome;
-    // A seat with no assigned checkout skips ordinary workspace preparation on its first Start.
+/** @summary Ensure a managed Codex home directory and regular `config.toml` exist with private custody. */
+export async function ensureManagedCodexHome({instanceRoot, home}) {
     let dir = instanceRoot;
     if (await fs.realpath(dir) !== dir) throw new Error('Unexpected helper policy instance root');
     for (const part of path.relative(instanceRoot, home).split(path.sep)) {
@@ -188,6 +178,26 @@ export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolv
     const configPath = path.join(home, 'config.toml');
     try { await fs.writeFile(configPath, '', {flag:'wx', mode:0o600}) } catch (error) { if (error.code !== 'EEXIST') throw error }
     if (!(await fs.lstat(configPath)).isFile()) throw new Error('Expected a regular Codex home config for helper policy');
+    return {configPath}
+}
+
+/**
+ * @summary Before a managed Start, require the enrolled Codex seat's exact guard to be active.
+ * Unenrolled and other-harness seats need no Codex CLI operation. Fleet never writes a trust hash
+ * silently during Start; explicit operator approval runs through `approveCodexFleetHooks`.
+ * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, selected CLI resolver and Start signal.
+ * @returns {Promise<void>}
+ */
+export async function requireCodexHelperPolicy({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, signal}) {
+    if (!canConfigureCodexHelpers(agent) || !await isCodexHelperPolicyEnrolled(agent.seatHome)) return;
+    if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath);
+
+    const home = deriveCodexHome({harnessType:agent.harnessType, instanceHome:deriveAgentInstanceHome({
+        instanceRoot, agentId:agent.id, harnessType:agent.harnessType
+    })});
+    cwd ??= agent.seatHome;
+    // A seat with no assigned checkout skips ordinary workspace preparation on its first Start.
+    await ensureManagedCodexHome({instanceRoot, home});
     signal?.throwIfAborted();
     const result = await withCodexAppServer({binary:resolveBinary(), home, cwd, signal}, request =>
         reconcileCodexHelperPolicy({home, cwd, request, launcherPath}));

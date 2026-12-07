@@ -1,13 +1,14 @@
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR}     from './mcpServers.mjs';
 import {ensureAgentRepo, ensureAgentRepos, fastForwardAgentRepo}
     from './ensureAgentRepo.mjs';
-import {installSeatDependencies}                            from './installAgentRepoDependencies.mjs';
-import {canConfigureCodexHelpers, requireCodexHelperPolicy} from './codexHelperPolicy.mjs';
-import {LAUNCH_ADMISSION_REASONS}                           from '../../../src/fleet/contract/launchAdmission.mjs';
+import {installSeatDependencies}  from './installAgentRepoDependencies.mjs';
+import {canConfigureCodexHelpers} from './codexHelperPolicy.mjs';
+import {requireCodexFleetHooks}   from './codexFleetHookTrust.mjs';
+import {LAUNCH_ADMISSION_REASONS} from '../../../src/fleet/contract/launchAdmission.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, servedPlaneBinding, tenantProvesSeat}
     from './launchCredentialOwners.mjs';
 import {launchRefusalOf}                      from '../../../src/fleet/contract/launchAuthority.mjs';
-import {mcpCatalogFor, resolveMcpMatrix}     from '../../../src/fleet/contract/mcpServers.mjs';
+import {mcpCatalogFor, resolveMcpMatrix}      from '../../../src/fleet/contract/mcpServers.mjs';
 import {prepareManagedAgentWorkspace}         from './prepareManagedAgentWorkspace.mjs';
 import {resolveSeatPlaneTarget}               from './resolveSeatPlaneTarget.mjs';
 import {normalizeExpectedPlaneTarget}         from './mcpWireParsing.mjs';
@@ -18,12 +19,12 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                        from './seatGitIdentity.mjs';
-import {readSeatModelCatalog, unofferedDeclaration}                from './seatModelCatalog.mjs';
-import {bindAntigravityProject}                                    from './antigravityProjectBinding.mjs';
-import {probeAntigravityRuntime, verifyAntigravityProfileListener} from './probeAntigravityRuntime.mjs';
-import {excludeManagedWorkspaceFiles}                              from './excludeManagedWorkspaceFiles.mjs';
-import {readCodexWakeArtifact}                                     from './readCodexWakeArtifact.mjs';
-import {probeCodexHookLauncher, resolveCodexHookLauncherPath}        from './codexHookLauncher.mjs';
+import {readSeatModelCatalog, unofferedDeclaration}                                      from './seatModelCatalog.mjs';
+import {bindAntigravityProject}                                                          from './antigravityProjectBinding.mjs';
+import {probeAntigravityRuntime, verifyAntigravityProfileListener}                       from './probeAntigravityRuntime.mjs';
+import {excludeManagedWorkspaceFiles}                                                    from './excludeManagedWorkspaceFiles.mjs';
+import {readCodexWakeArtifact}                                                           from './readCodexWakeArtifact.mjs';
+import {buildCodexWakeHookCommand, probeCodexHookLauncher, resolveCodexHookLauncherPath} from './codexHookLauncher.mjs';
 import {assertRuntimeGenerationReferences, RUNTIME_REFERENCE_START_WAIT_MS,
         waitForRuntimeGenerationReferences}                                    from './runtimeGenerationLease.mjs';
 import path            from 'node:path';
@@ -121,7 +122,7 @@ async function resolveInstalledCodexHookLauncher(installedRuntime) {
  * @throws {Error} when the seat's launch authority was released, or its identity benched, while preparation ran.
  * @private
  */
-async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, agentId, startOptions, readParticipation}) {
+async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, agentId, startOptions, readParticipation, wakeCommand = null}) {
     const checkAdmission = participation => {
         const definition = registry.getAgent(agentId),
               released   = launchRefusalOf(definition),
@@ -137,8 +138,8 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
     if (canConfigureCodexHelpers(agent)) {
         try {
             const launcherPath = await resolveInstalledCodexHookLauncher(lifecycleService.installedRuntime);
-            await requireCodexHelperPolicy({
-                agent, instanceRoot, cwd:startOptions?.cwd, launcherPath, signal:startOptions?.startSignal,
+            await requireCodexFleetHooks({
+                agent, instanceRoot, cwd:startOptions?.cwd, launcherPath, wakeCommand, signal:startOptions?.startSignal,
                 resolveBinary: () => {
                     if (startOptions?.remoteMcpCapability?.binaryPath) return startOptions.remoteMcpCapability.binaryPath;
                     const generation = lifecycleService.selectedHarnessGeneration(agent.harnessType);
@@ -380,6 +381,7 @@ async function provisionAgent({
     fastForwardRepo = fastForwardAgentRepo,
     prepareWorkspace = prepareManagedAgentWorkspace,
     prepareNativeWake = null,
+    wakeBinding = null,
     importMemory = importSeatMemory,
     installDependencies = installSeatDependencies,
     dependencySkipSignal,
@@ -902,14 +904,14 @@ async function provisionAgent({
             deadlineMs: RUNTIME_REFERENCE_START_WAIT_MS})
         : null;
 
-    let reservation, prepared, memory, status, nativeWakePreparation;
+    let reservation, prepared, memory, status, nativeWakePreparation, preparedCodexWakeCommand = null;
 
     try {
         startSignal.throwIfAborted();
         if (installedRuntime) assertRuntimeGenerationReferences(runtimeReferenceGuard, path.dirname(installedRuntime.generation.directory));
         reservation = admission && await admission.reserve({agent, registry, since: admissionSince, startSignal,
             runtimeGeneration: installedRuntime?.generation ?? null, runtimeReferenceGuard,
-            admittedBinding: bindingProof?.reference ?? null, bindingFloor: bindingProof?.floor ?? null, servers: launchedRows});
+            admittedBinding  : bindingProof?.reference ?? null, bindingFloor: bindingProof?.floor ?? null, servers: launchedRows});
         // Import before create-only birth files: the adopted seat's own notes take precedence.
         memory = await importMemory({agent, instanceRoot: seatInstanceRoot});
         startSignal.throwIfAborted();
@@ -999,6 +1001,13 @@ async function provisionAgent({
                         : null});
                 if (!nativeWakePreparation || typeof nativeWakePreparation !== 'object') {
                     nativeWakePreparation = {state:'refused', reason:'invalid-preparation-result'}
+                } else if (nativeWakePreparation.state === 'prepared' && codexSelection?.launcherPath && wakeBinding) {
+                    preparedCodexWakeCommand = buildCodexWakeHookCommand({
+                        launcherPath: codexSelection.launcherPath,
+                        manifestPath: wakeBinding.manifestPath,
+                        stateDir    : wakeBinding.stateDir,
+                        agentId     : agent.id
+                    })
                 }
             } catch {
                 nativeWakePreparation = {state:'refused', reason:'preparation-failed'}
@@ -1060,6 +1069,7 @@ async function provisionAgent({
             instanceRoot: seatInstanceRoot,
             agentId,
             readParticipation,
+            wakeCommand : preparedCodexWakeCommand,
             startOptions: {
                 startSignal,
                 cwd        : prepared.targetRepoRoot,

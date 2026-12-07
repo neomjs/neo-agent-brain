@@ -33,10 +33,11 @@ import {
 import {
     admittedBindingRefusalReason, parseSeatFamilyDetailQuery, seatFamilyDetailUnavailable, unwiredAdmittedBindingResponse
 } from './familyAdmittedBindingContract.mjs';
-import {isIdentityPublicationIdentifier} from '../shared/identityPublicationOperation.mjs';
-import {parseManagedRemovalRequest}     from './familyLifecycleIntent.mjs';
+import {isIdentityPublicationIdentifier}                      from '../shared/identityPublicationOperation.mjs';
+import {parseManagedRemovalRequest}                           from './familyLifecycleIntent.mjs';
 import {relayManualFamilyAct, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
-import {FLEET_COCKPIT_SOURCES}          from '../../../src/fleet/contract/cockpit.mjs';
+import {FLEET_COCKPIT_SOURCES}                                from '../../../src/fleet/contract/cockpit.mjs';
+import {codexHookStartRefusalOf}                              from './codexFleetHookTrust.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -376,7 +377,7 @@ function mailboxObserverListArgs(params, observer) {
  * spells out. Nothing else of the error crosses.
  * @type {String[]}
  */
-const START_REFUSAL_FIELDS = Object.freeze(['code', 'step', 'source', 'destination', 'cause', 'surface', 'credentialRefusal']);
+const START_REFUSAL_FIELDS = Object.freeze(['code', 'step', 'source', 'destination', 'cause', 'surface', 'credentialRefusal', 'codexHookApproval']);
 
 /**
  * The workspace preparation error's codes, the only part of it the wire carries. Its producer stays
@@ -466,8 +467,10 @@ async function startOutcome(start) {
             return {status: 'rejected', reason: error.message, code: error.code}
         }
 
-        const bindingRefusal = admittedBindingRefusalReason(error?.code);
+        const bindingRefusal = admittedBindingRefusalReason(error?.code) ?? null;
         if (bindingRefusal) return {status: 'rejected', code: error.code, reason: bindingRefusal};
+        const hookRefusal = codexHookStartRefusalOf(error);
+        if (hookRefusal) return hookRefusal;
 
         const rejection = rejectionOf(error, START_REFUSAL_CALLERS);
 
@@ -1257,6 +1260,14 @@ class FleetControlBridge extends Base {
         const {agentId, expectedRuntimeGeneration} = request;
         return startOutcome(() => this.getManager().restartAgent(agentId, {expectedRuntimeGeneration}));
     }
+
+    /**
+     * @summary Applies explicit operator approval for Fleet's custody-verified Codex hooks before Start.
+     * @param {Object} request `{agentId, approvals: [{slot, currentHash}]}`.
+     * @param {Object|null} [admission=null] Server-stamped operator provenance.
+     * @returns {Promise<Object>} `{status: 'approved', agentId, hooks}` or `{status: 'rejected', code, reason}`.
+     */
+    approveCodexFleetHooks(request, admission = null) { return this.getManager().approveCodexFleetHooks(request, admission) }
 
     /**
      * @summary Remove an agent from the fleet — stop its process, then deregister its definition +
@@ -2429,15 +2440,15 @@ class FleetControlBridge extends Base {
         }
 
         const {seatId, includeKnownFamilies} = params;
-        const registry = this.getRegistry(), lifecycle = this.getManager().getLifecycleService();
-        const readQuery = () => parseSeatFamilyDetailQuery({
+        const registry                       = this.getRegistry(), lifecycle = this.getManager().getLifecycleService();
+        const readQuery                      = () => parseSeatFamilyDetailQuery({
             seatId, ...(includeKnownFamilies ? {includeKnownFamilies} : {}),
             incarnation: registry.getDefinition(seatId)?.planeBindingIncarnation,
             target     : lifecycle.readStartBindingTarget?.(seatId) ?? null
         });
         const query = readQuery();
         if (!query) return seatFamilyDetailUnavailable({seatId, code: 'local-binding-unproved'});
-        const result = await client.readSeatFamilyDetail(query);
+        const result  = await client.readSeatFamilyDetail(query);
         const current = readQuery();
         if (client !== this.planeFleet || current?.incarnation !== query.incarnation ||
             current.target?.planeId !== query.target?.planeId || current.target?.dataRoot !== query.target?.dataRoot) {
@@ -2466,7 +2477,7 @@ class FleetControlBridge extends Base {
         }
 
         const {phase, removal} = parsed, {seatId, incarnation, removalId} = removal;
-        const ownerPrincipal = admission?.ownerPrincipal ?? null;
+        const ownerPrincipal   = admission?.ownerPrincipal ?? null;
         if (!ownerPrincipal) return {state: 'refused', code: 'removal-operator-refused'};
 
         let result;
