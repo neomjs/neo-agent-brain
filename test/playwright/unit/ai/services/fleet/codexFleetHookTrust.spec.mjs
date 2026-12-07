@@ -17,7 +17,9 @@ import {
     approveManagedSeatCodexHooks,
     CODEX_FLEET_HOOK_SLOTS,
     CODEX_HOOK_APPROVAL_REQUIRED_CODE,
+    CODEX_HOOK_INVENTORY_UNVERIFIED_CODE,
     codexHookStartRefusalOf,
+    collectPendingCodexFleetHooks,
     parseApproveCodexFleetHooksRequest,
     requireCodexFleetHooks,
     WAKE_ADMISSION_LABEL
@@ -648,6 +650,132 @@ test('Fleet Codex hook declarations stay generation-free and hash-stable across 
         const afterHooksJson = await fs.readFile(hooksFile, 'utf8');
         expect(afterHooksJson).toBe(beforeHooksJson);
         expect(afterStat.mtimeNs).toBe(beforeStat.mtimeNs);
+    } finally {
+        await fs.chmod(hooksDir, 0o700).catch(() => {});
+        await fs.chmod(launcherPath, 0o600).catch(() => {});
+        await fs.rm(root, {recursive: true, force: true})
+    }
+});
+
+test('prepared wake hook missing from native inventory fails closed with a path-free refusal while optional no-wake Start still clears', async () => {
+    const root         = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'codex-hook-missing-wake-')));
+    const hooksDir     = path.join(root, 'brain', 'hooks');
+    const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+    const instanceRoot = path.join(root, 'instances');
+    const seatHome     = path.join(root, 'seat');
+    const workspace    = path.join(root, 'workspace');
+    const stateDir     = path.join(root, 'wake-state');
+    const manifestPath = path.join(root, 'routes.json');
+
+    try {
+        await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.mkdir(instanceRoot, {recursive: true, mode: 0o700});
+        await fs.mkdir(seatHome, {recursive: true, mode: 0o700});
+        await fs.mkdir(workspace, {recursive: true, mode: 0o700});
+        await fs.mkdir(stateDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(manifestPath, '{}', {mode: 0o600});
+
+        const agent         = {id: 'neo-gpt-euclid', seatHome, harnessType: 'codex-desktop'};
+        const codexHome     = deriveCodexHome({harnessType: agent.harnessType, instanceHome: deriveAgentInstanceHome({instanceRoot, agentId: agent.id, harnessType: agent.harnessType})});
+        const hookPath      = path.join(codexHome, 'hooks.json');
+        const helperCommand = buildCodexHelperGuardCommand({launcherPath, codexHome});
+        const wakeCommand   = buildCodexWakeHookCommand({launcherPath, manifestPath, stateDir, agentId: agent.id});
+
+        // 1. Direct collector check: trusted helper + expected wakeCommand with zero wake entry throws unverified refusal.
+        let collectedError;
+        try {
+            collectPendingCodexFleetHooks({
+                report       : {
+                    cwd  : workspace,
+                    hooks: [{
+                        source     : 'user',
+                        sourcePath : hookPath,
+                        eventName  : 'preToolUse',
+                        matcher    : HELPER_GUARD_MATCHER,
+                        command    : helperCommand,
+                        enabled    : true,
+                        trustStatus: 'trusted',
+                        currentHash: HASH_A
+                    }]
+                },
+                hookPath,
+                helperCommand,
+                helperMatcher: HELPER_GUARD_MATCHER,
+                wakeCommand
+            });
+        } catch (error) { collectedError = error }
+        expect(collectedError?.code).toBe(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE);
+
+        const projected = codexHookStartRefusalOf(collectedError);
+        expect(projected).toEqual({
+            status: 'rejected',
+            code  : CODEX_HOOK_INVENTORY_UNVERIFIED_CODE,
+            reason: 'Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.'
+        });
+        expect(JSON.stringify(projected)).not.toContain(root);
+
+        // 2. End-to-end Start check: unenrolled seat with optional no-wake Start clears without calling Codex CLI.
+        let   cliCalls = 0;
+        const {binary} = await writeFakeCodexBinary(root);
+        await expect(requireCodexFleetHooks({
+            agent,
+            instanceRoot,
+            cwd          : workspace,
+            launcherPath,
+            wakeCommand  : null,
+            resolveBinary: () => { cliCalls += 1; return binary }
+        })).resolves.toBeUndefined();
+        expect(cliCalls).toBe(0);
+
+        // 3. Unenrolled seat with prepared wakeCommand omitted from hooks.json/hooks/list fails closed.
+        await expect(requireCodexFleetHooks({
+            agent,
+            instanceRoot,
+            cwd          : workspace,
+            launcherPath,
+            wakeCommand,
+            resolveBinary: () => binary
+        })).rejects.toMatchObject({code: CODEX_HOOK_INVENTORY_UNVERIFIED_CODE});
+
+        // 4. Enrolled seat with trusted helper-guard: optional no-wake Start clears, while missing prepared wakeCommand fails closed.
+        await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
+        let helperRefusal;
+        try {
+            await requireCodexFleetHooks({agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand: null, resolveBinary: () => binary});
+        } catch (error) { helperRefusal = error }
+        expect(helperRefusal?.code).toBe(CODEX_HOOK_APPROVAL_REQUIRED_CODE);
+        expect(helperRefusal.codexHookApproval.hooks.map(h => h.slot)).toEqual(['helper-guard']);
+
+        await approveCodexFleetHooks({
+            agent,
+            instanceRoot,
+            cwd          : workspace,
+            launcherPath,
+            approvals    : helperRefusal.codexHookApproval.hooks.map(({slot, currentHash}) => ({slot, currentHash})),
+            resolveBinary: () => binary
+        });
+
+        await expect(requireCodexFleetHooks({
+            agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand: null, resolveBinary: () => binary
+        })).resolves.toBeUndefined();
+
+        await expect(requireCodexFleetHooks({
+            agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand, resolveBinary: () => binary
+        })).rejects.toMatchObject({code: CODEX_HOOK_INVENTORY_UNVERIFIED_CODE});
+
+        // 5. FleetControlBridge.startAgent surfaces the refusal path-free.
+        const origManager = FleetControlBridge.manager;
+        FleetControlBridge.manager = {
+            startAgent: async () => { throw collectedError }
+        };
+        try {
+            const wire = await FleetControlBridge.startAgent(agent.id);
+            expect(wire).toEqual(projected);
+            expect(JSON.stringify(wire)).not.toContain(root);
+        } finally {
+            FleetControlBridge.manager = origManager
+        }
     } finally {
         await fs.chmod(hooksDir, 0o700).catch(() => {});
         await fs.chmod(launcherPath, 0o600).catch(() => {});

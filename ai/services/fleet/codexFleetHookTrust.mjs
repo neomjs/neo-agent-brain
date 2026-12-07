@@ -36,6 +36,9 @@ import {
 /** Closed Start refusal code when one or more Fleet-owned Codex hooks await operator approval. */
 export const CODEX_HOOK_APPROVAL_REQUIRED_CODE = 'FLEET_CODEX_HOOK_APPROVAL_REQUIRED';
 
+/** Closed Start refusal code when Codex `hooks/list` omits a prepared Fleet wake hook entry. */
+export const CODEX_HOOK_INVENTORY_UNVERIFIED_CODE = 'FLEET_CODEX_HOOK_INVENTORY_UNVERIFIED';
+
 /** Closed slot identifiers for Fleet-owned user hooks in `<codex-home>/hooks.json`. */
 export const CODEX_FLEET_HOOK_SLOTS = Object.freeze({
     helperGuard  : 'helper-guard',
@@ -104,6 +107,13 @@ function sanitizePendingHook(entry) {
  */
 export function codexHookStartRefusalOf(error) {
     const code = error?.code;
+    if (code === CODEX_HOOK_INVENTORY_UNVERIFIED_CODE) {
+        return {
+            status: 'rejected',
+            code  : CODEX_HOOK_INVENTORY_UNVERIFIED_CODE,
+            reason: 'Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.'
+        }
+    }
     if (code !== CODEX_HOOK_APPROVAL_REQUIRED_CODE && code !== 'FLEET_CODEX_HELPER_TRUST_REQUIRED') {
         return null
     }
@@ -209,7 +219,13 @@ export function collectPendingCodexFleetHooks({report, hookPath, helperCommand =
     }
     if (wakeCommand) {
         wake = findExactUserHook(report.hooks, {hookPath, eventName: 'userPromptSubmit', command: wakeCommand});
-        if (wake && (!wake.enabled || !CODEX_HOOK_TRUSTED_STATUSES.includes(wake.trustStatus))) {
+        if (!wake) {
+            throw Object.assign(
+                new Error('Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.'),
+                {code: CODEX_HOOK_INVENTORY_UNVERIFIED_CODE}
+            )
+        }
+        if (!wake.enabled || !CODEX_HOOK_TRUSTED_STATUSES.includes(wake.trustStatus)) {
             pendingHooks.push(sanitizePendingHook({
                 slot       : CODEX_FLEET_HOOK_SLOTS.wakeAdmission,
                 trustStatus: wake.trustStatus,
@@ -249,15 +265,6 @@ export async function requireCodexFleetHooks({
     })});
     const resolvedCwd = cwd ?? agent.seatHome;
     const hookPath    = path.join(home, 'hooks.json');
-
-    if (!enrolled) {
-        let hasWakeHook = false;
-        try {
-            const raw = JSON.parse(await fs.readFile(hookPath, 'utf8'));
-            hasWakeHook = (raw?.hooks?.UserPromptSubmit ?? []).some(group => group?.hooks?.some(hook => hook?.command === wakeCommand));
-        } catch { hasWakeHook = false }
-        if (!hasWakeHook) return
-    }
 
     await ensureManagedCodexHome({instanceRoot, home});
     signal?.throwIfAborted();
