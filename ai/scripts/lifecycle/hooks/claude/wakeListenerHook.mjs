@@ -28,10 +28,18 @@ export const LISTENER_STATE_RELATIVE = 'Library/Application Support/Neo/AgentOS/
 export const POLL_INTERVAL_MS = 15000;
 
 /**
- * Ceiling for the doubling back-off after a failed connect or poll.
+ * Ceiling for the doubling back-off after a failed connect, poll, or non-quota transient failure.
  * @type {Number}
  */
 export const MAX_BACKOFF_MS = 120000;
+
+/**
+ * Ceiling for the doubling back-off after consecutive `rate_limit` `StopFailure` turns (30 min).
+ * Brief burst limits still recover at `15 s → 120 s`; sustained 5-hour or weekly quota exhaustion
+ * ramps to 30 min so a rate-limited seat neither storms the API every 2 min nor stays deaf after reset.
+ * @type {Number}
+ */
+export const RATE_LIMIT_MAX_BACKOFF_MS = 30 * 60 * 1000;
 
 /**
  * The event Claude Code runs instead of `Stop` when a turn ends on an API error. Its payload's `error`
@@ -64,16 +72,26 @@ const SHELLS = new Set(['bash', 'dash', 'env', 'fish', 'ksh', 'sh', 'zsh']);
 
 /**
  * @summary The wait before a re-armed listener's first poll after `count` failed turns in a row: one poll
- * interval, doubling per failure, up to the back-off ceiling. Each rewake costs a model call, so a seat
+ * interval, doubling per failure, up to the back-off ceiling (`rateLimitMaxBackoffMs` for sustained
+ * `rate_limit` quota walls, `maxBackoffMs` otherwise). Each rewake costs a model call, so a seat
  * that keeps failing spends them slower and slower.
  * @param {Number} count
  * @param {Object} [options]
+ * @param {String} [options.error] The `StopFailure` error class.
  * @param {Number} [options.pollIntervalMs=POLL_INTERVAL_MS]
  * @param {Number} [options.maxBackoffMs=MAX_BACKOFF_MS]
+ * @param {Number} [options.rateLimitMaxBackoffMs=RATE_LIMIT_MAX_BACKOFF_MS]
  * @returns {Number}
  */
-export function failureBackoffMs(count, {pollIntervalMs = POLL_INTERVAL_MS, maxBackoffMs = MAX_BACKOFF_MS} = {}) {
-    return Math.min(maxBackoffMs, pollIntervalMs * 2 ** Math.max(0, count - 1))
+export function failureBackoffMs(count, {
+    error,
+    pollIntervalMs        = POLL_INTERVAL_MS,
+    maxBackoffMs          = MAX_BACKOFF_MS,
+    rateLimitMaxBackoffMs = RATE_LIMIT_MAX_BACKOFF_MS
+} = {}) {
+    const ceiling = error === 'rate_limit' ? rateLimitMaxBackoffMs : maxBackoffMs;
+
+    return Math.min(ceiling, pollIntervalMs * 2 ** Math.max(0, count - 1))
 }
 
 /**
@@ -248,22 +266,24 @@ async function writeRecord(statePath, record, fs) {
  * @param {Number} [options.pid=process.pid] This listener.
  * @param {Number} [options.pollIntervalMs=POLL_INTERVAL_MS]
  * @param {Number} [options.maxBackoffMs=MAX_BACKOFF_MS]
+ * @param {Number} [options.rateLimitMaxBackoffMs=RATE_LIMIT_MAX_BACKOFF_MS]
  * @returns {Promise<Object>} `{exit: 2, digest}` or `{exit: 0, reason}`.
  */
 export async function runListener({
     payload,
-    homeDir        = os.homedir(),
+    homeDir               = os.homedir(),
     config,
-    connect        = connectSeatPlane,
-    resolveRoute   = resolvePullRoute,
-    findSession    = findSessionProcess,
-    read           = readProcess,
-    lock           = withOutboxLock,
-    fs             = fsPromises,
-    sleep          = ms => new Promise(resolve => setTimeout(resolve, ms)),
-    pid            = process.pid,
-    pollIntervalMs = POLL_INTERVAL_MS,
-    maxBackoffMs   = MAX_BACKOFF_MS
+    connect               = connectSeatPlane,
+    resolveRoute          = resolvePullRoute,
+    findSession           = findSessionProcess,
+    read                  = readProcess,
+    lock                  = withOutboxLock,
+    fs                    = fsPromises,
+    sleep                 = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    pid                   = process.pid,
+    pollIntervalMs        = POLL_INTERVAL_MS,
+    maxBackoffMs          = MAX_BACKOFF_MS,
+    rateLimitMaxBackoffMs = RATE_LIMIT_MAX_BACKOFF_MS
 } = {}) {
     const sessionId = payload?.session_id,
           event     = payload?.hook_event_name,
@@ -322,7 +342,7 @@ export async function runListener({
 
     let backoff = 0, client = null, subscriptionId = null;
 
-    if (failures > 0) await sleep(failureBackoffMs(failures, {pollIntervalMs, maxBackoffMs}));
+    if (failures > 0) await sleep(failureBackoffMs(failures, {error, pollIntervalMs, maxBackoffMs, rateLimitMaxBackoffMs}));
 
     try {
         for (;;) {

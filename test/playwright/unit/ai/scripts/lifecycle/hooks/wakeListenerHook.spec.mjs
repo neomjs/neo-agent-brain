@@ -7,10 +7,12 @@ import path           from 'node:path';
 
 import {
     decideClaim,
+    failureBackoffMs,
     findSessionProcess,
     LISTENER_STATE_RELATIVE,
     MAX_BACKOFF_MS,
     POLL_INTERVAL_MS,
+    RATE_LIMIT_MAX_BACKOFF_MS,
     runListener
 } from '../../../../../../../ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 
@@ -394,6 +396,36 @@ test.describe('a failed turn neither loses its wake nor leaves the seat deaf', (
         const {sleeps} = await listen({event: 'StopFailure', error: 'overloaded', answers: [{pending: 1, digest: 'D', watermark: 11}]});
 
         expect(sleeps).toEqual([Math.min(MAX_BACKOFF_MS, POLL_INTERVAL_MS * 2 ** 3)])
+    });
+
+    test('sustained rate_limit failures ramp past 120s up to 30m while overloaded stays capped at 120s (#2164)', async () => {
+        expect(failureBackoffMs(1, {error: 'rate_limit'})).toBe(POLL_INTERVAL_MS);
+        expect(failureBackoffMs(4, {error: 'rate_limit'})).toBe(120_000);
+        expect(failureBackoffMs(5, {error: 'rate_limit'})).toBe(240_000);
+        expect(failureBackoffMs(8, {error: 'rate_limit'})).toBe(RATE_LIMIT_MAX_BACKOFF_MS);
+        expect(failureBackoffMs(20, {error: 'rate_limit'})).toBe(RATE_LIMIT_MAX_BACKOFF_MS);
+        expect(failureBackoffMs(8, {error: 'overloaded'})).toBe(MAX_BACKOFF_MS);
+        expect(failureBackoffMs(8)).toBe(MAX_BACKOFF_MS);
+
+        writeState({...delivered, failure: {error: 'rate_limit', count: 7}});
+        const rateLimited = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
+
+        expect(rateLimited.sleeps).toEqual([RATE_LIMIT_MAX_BACKOFF_MS]);
+        expect(readState().failure).toEqual({error: 'rate_limit', count: 8});
+
+        writeState({...delivered, failure: {error: 'overloaded', count: 7}});
+        const overloaded = await listen({event: 'StopFailure', error: 'overloaded', answers: [{pending: 1, digest: 'D', watermark: 11}]});
+
+        expect(overloaded.sleeps).toEqual([MAX_BACKOFF_MS]);
+
+        // Recovery via Stop clears failure count so the next brief rate_limit starts at POLL_INTERVAL_MS again
+        writeState({...delivered, failure: {error: 'rate_limit', count: 8}});
+        await listen({answers: [{pending: 0, watermark: 11}], onSleep: (count, table) => table.delete(OLDER.pid)});
+        expect(readState().failure).toBeUndefined();
+
+        writeState(delivered);
+        const briefBurst = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
+        expect(briefBurst.sleeps).toEqual([POLL_INTERVAL_MS])
     });
 
     test('an auth failure re-arms nothing and keeps the lost events for the next turn that reaches Stop', async () => {
