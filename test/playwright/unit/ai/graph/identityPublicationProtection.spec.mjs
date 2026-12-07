@@ -8,6 +8,7 @@ import {
     ensureIdentityPublicationCensusIndexes,
     IDENTITY_PUBLICATION_CENSUS_INDEXES,
     IDENTITY_PUBLICATION_CENSUS_INDEX_SQL,
+    IDENTITY_PUBLICATION_NODE_CENSUS_SQL,
     isIdentityPublicationEdge,
     isIdentityPublicationNode,
     readIdentityPublicationCensus,
@@ -116,6 +117,11 @@ test('publication reads use sparse candidate indexes and reverse physical adjace
         expect.stringContaining('USING COVERING INDEX idx_edges_source'),
         expect.stringContaining('USING COVERING INDEX idx_edges_target')
     ]));
+
+    const nodeSql   = `SELECT id, user_id, data FROM Nodes WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}`;
+    const nodePlans = db.prepare('EXPLAIN QUERY PLAN ' + nodeSql).all().map(row => row.detail);
+    expect(db.prepare(nodeSql).all().map(row => row.id)).toEqual(['founder']);
+    expect(nodePlans).toEqual([expect.stringContaining('USING INDEX idx_nodes_publication_census')]);
 });
 
 test('ensureIdentityPublicationCensusIndexes rebuilds only stale or missing indexes and skips unchanged ones (#2151)', () => {

@@ -6,6 +6,7 @@ import {familyFoundingKey, familyLineageKey, familyPlaneStateKey}               
 import {stringifyCanonicalJson}                                                 from '../../../../../../../ai/services/shared/canonicalJson.mjs';
 import {consumeIdentityPublicationBoot}                                         from '../../../../../../../ai/services/memory-core/helpers/identityPublicationLineage.mjs';
 import {fenceIdentityPublication, readIdentityPublicationFence}                 from '../../../../../../../ai/services/memory-core/helpers/identityPublicationFence.mjs';
+import {IDENTITY_PUBLICATION_CENSUS_INDEX_SQL}                                  from '../../../../../../../ai/graph/identityPublicationProtection.mjs';
 import {installIdentityFoundingSource, readIdentityFoundingSourceInTransaction} from '../../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
 
 const target     = {planeId: 'founding-fixture', dataRoot: '/fixture/founding'};
@@ -212,4 +213,105 @@ test('malformed source input refuses without invoking accessors or mutating call
     expect(calls).toBe(0);
     expect(rows()).toEqual(before);
     for (const sourceRevision of ['', '  ', null]) expect(install({sourceRevision}).state).toBe('unavailable');
+});
+
+/** @summary Captures SQLite query plans for every Nodes query run through the wrapped connection. */
+function withNodePlanCapture(plans) {
+    return new Proxy(db, {
+        get(targetObj, prop) {
+            if (prop === 'prepare') {
+                return sql => {
+                    const statement = targetObj.prepare(sql);
+                    if (!/\bNodes\b/.test(sql)) return statement;
+                    return new Proxy(statement, {
+                        get(stmt, stmtProp) {
+                            if (stmtProp === 'all' || stmtProp === 'get') {
+                                return (...args) => {
+                                    plans.push(...targetObj.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map(row => row.detail));
+                                    return stmt[stmtProp](...args);
+                                };
+                            }
+                            const value = Reflect.get(stmt, stmtProp, stmt);
+                            return typeof value === 'function' ? value.bind(stmt) : value;
+                        }
+                    });
+                };
+            }
+            const value = Reflect.get(targetObj, prop, targetObj);
+            return typeof value === 'function' ? value.bind(targetObj) : value;
+        }
+    });
+}
+
+test('readIdentityFoundingSourceInTransaction queries idx_nodes_publication_census without scanning Nodes', () => {
+    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+    const installed = install();
+    expect(installed.state).toBe('installed');
+
+    const plans  = [];
+    const source = db.transaction(() => readIdentityFoundingSourceInTransaction(withNodePlanCapture(plans), {target})).deferred();
+    expect(source).toEqual(installed.source);
+    expect(plans.length).toBeGreaterThan(0);
+    expect(plans.some(detail => detail.includes('USING INDEX idx_nodes_publication_census'))).toBe(true);
+    expect(plans.some(detail => detail.includes('SCAN Nodes') && !detail.includes('USING INDEX'))).toBe(false);
+});
+
+test('malformed JSON under an ordinary id refuses under the census index while sibling protected rows are skipped', () => {
+    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+    const installed = install();
+    expect(installed.state).toBe('installed');
+
+    const stateId = familyPlaneStateKey(target);
+    db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(stateId,
+        stringifyCanonicalJson({id: stateId, label: 'IDENTITY_FAMILY_STATE', properties: {revision: 1}}));
+    expect(read()).toEqual(installed.source);
+
+    db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('ordinary-corrupt', '{not-json');
+    expect(() => read()).toThrow(/founding/i);
+    expect(install().state).toBe('unavailable');
+});
+
+for (const [name, rawJson] of [
+    ['duplicate label (founding first, ordinary last)', '{"label":"IDENTITY_FAMILY_FOUNDING","label":"ordinary"}'],
+    ['duplicate id (founding first, ordinary last)', '{"id":"identity-family-founding-dup","id":"ordinary"}'],
+    ['duplicate type (founding first, ordinary last)', '{"type":"IDENTITY_FAMILY_FOUNDING","type":"ordinary"}'],
+    ['duplicate label (protected first, founding last)', '{"label":"IDENTITY_FAMILY_STATE","label":"IDENTITY_FAMILY_FOUNDING"}'],
+    ['duplicate label (protected first, founding middle, ordinary last)', '{"label":"IDENTITY_FAMILY_STATE","label":"IDENTITY_FAMILY_FOUNDING","label":"ordinary"}'],
+    ['escaped duplicate label (founding first, ordinary last)', '{"\\u006cabel":"IDENTITY_FAMILY_FOUNDING","label":"ordinary"}']
+]) {
+    test('noncanonical JSON with ' + name + ' refuses under idx_nodes_publication_census', () => {
+        db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+        expect(install().state).toBe('installed');
+        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('ordinary-noncanonical', rawJson);
+
+        const plans = [];
+        expect(() => db.transaction(() => readIdentityFoundingSourceInTransaction(withNodePlanCapture(plans), {target})).deferred())
+            .toThrow(/founding/i);
+        expect(install().state).toBe('unavailable');
+        expect(plans.some(detail => detail.includes('USING INDEX idx_nodes_publication_census'))).toBe(true);
+        expect(plans.some(detail => detail.includes('SCAN Nodes') && !detail.includes('USING INDEX'))).toBe(false);
+    });
+}
+
+test('readIdentityFoundingSourceInTransaction stays bounded over 50,000 ordinary Nodes rows', () => {
+    db.exec(IDENTITY_PUBLICATION_CENSUS_INDEX_SQL);
+    const installed = install();
+    expect(installed.state).toBe('installed');
+
+    const insert = db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)');
+    db.transaction(() => {
+        for (let i = 0; i < 50_000; i++) {
+            const id = `ordinary-${i}`;
+            insert.run(id, `{"id":"${id}","label":"AGENT_MEMORY"}`);
+        }
+    }).immediate();
+
+    expect(read()).toEqual(installed.source);
+
+    const started   = performance.now();
+    const source    = read();
+    const elapsedMs = performance.now() - started;
+
+    expect(source).toEqual(installed.source);
+    expect(elapsedMs).toBeLessThan(50);
 });

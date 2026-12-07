@@ -1,10 +1,10 @@
-import {validateFoundingFamilySeed}                                from '../../../graph/identityFoundingSeed.mjs';
-import {readIdentityPublicationPreservation}                       from '../../../graph/identityPublicationProtection.mjs';
-import {stringifyCanonicalJson}                                    from '../../shared/canonicalJson.mjs';
-import {FAMILY_RECORD_PREFIX, familyFoundingKey, familyLineageKey} from '../../shared/identityPublicationKeys.mjs';
-import {isIdentityPublicationIdentifier}                           from '../../shared/identityPublicationOperation.mjs';
-import {readIdentityPublicationAuthorityInTransaction}             from './identityPublicationLineage.mjs';
-import {readIdentityPublicationFence}                              from './identityPublicationFence.mjs';
+import {validateFoundingFamilySeed}                                                from '../../../graph/identityFoundingSeed.mjs';
+import {IDENTITY_PUBLICATION_NODE_CENSUS_SQL, readIdentityPublicationPreservation} from '../../../graph/identityPublicationProtection.mjs';
+import {stringifyCanonicalJson}                                                    from '../../shared/canonicalJson.mjs';
+import {FAMILY_RECORD_PREFIX, familyFoundingKey, familyLineageKey}                 from '../../shared/identityPublicationKeys.mjs';
+import {isIdentityPublicationIdentifier}                                           from '../../shared/identityPublicationOperation.mjs';
+import {readIdentityPublicationAuthorityInTransaction}                             from './identityPublicationLineage.mjs';
+import {readIdentityPublicationFence}                                              from './identityPublicationFence.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/identityFoundingStorage
@@ -16,11 +16,29 @@ import {readIdentityPublicationFence}                              from './ident
  * protected history requires reconciliation rather than silently re-establishing founding authority.
  */
 
-const LABEL         = 'IDENTITY_FAMILY_FOUNDING';
-const PREFIX        = FAMILY_RECORD_PREFIX + 'founding-';
-const FOUNDING_ROWS = 'SELECT id, user_id, data FROM Nodes WHERE substr(id, 1, ?) = ? OR ' +
-    'CASE WHEN json_valid(data) THEN (substr(json_extract(data, \'$.id\'), 1, ?) = ? OR ' +
-    'json_extract(data, \'$.label\') = ? OR json_extract(data, \'$.type\') = ?) ELSE 0 END';
+const LABEL  = 'IDENTITY_FAMILY_FOUNDING';
+const PREFIX = FAMILY_RECORD_PREFIX + 'founding-';
+
+/**
+ * @summary Selects founding-domain candidates under `idx_nodes_publication_census` in SQLite.
+ * Uses `json_each` across every top-level JSON object member so noncanonical duplicate keys
+ * cannot hide behind SQLite-vs-JS first/last-key divergence, while malformed JSON fails closed.
+ */
+const FOUNDING_ROWS = `
+    SELECT id, user_id, data FROM Nodes
+    WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}
+      AND (
+          COALESCE(substr(Nodes.id, 1, ?) = ?, 0) OR
+          CASE WHEN json_valid(Nodes.data) THEN (
+              json_type(Nodes.data) = 'object' AND EXISTS (
+                  SELECT 1 FROM json_each(Nodes.data)
+                  WHERE (key = 'id'    AND type = 'text' AND COALESCE(substr(value, 1, ?) = ?, 0))
+                     OR (key = 'label' AND type = 'text' AND value = ?)
+                     OR (key = 'type'  AND type = 'text' AND value = ?)
+              )
+          ) ELSE 1 END
+      )
+`;
 
 /** @summary Refuses source gaps without echoing retained provenance or caller input. */
 function unavailable(reason) {

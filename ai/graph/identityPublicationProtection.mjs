@@ -86,7 +86,7 @@ export const IDENTITY_PUBLICATION_EDGE_SQL = `(
 )`;
 
 /** @summary Indexes malformed JSON as a candidate so a cold read still refuses it. */
-const nodeCensusSql = `(CASE WHEN json_valid(Nodes.data) THEN ${IDENTITY_PUBLICATION_NODE_SQL} ELSE 1 END)`;
+export const IDENTITY_PUBLICATION_NODE_CENSUS_SQL = `(CASE WHEN json_valid(Nodes.data) THEN ${IDENTITY_PUBLICATION_NODE_SQL} ELSE 1 END)`;
 
 /** @summary Isolates stale or tampered JSON endpoints from the usual physical-index lookup. */
 const differentJsonEndpointSql = column => `(
@@ -103,7 +103,7 @@ const edgeCensusSql = `(CASE WHEN json_valid(Edges.data) THEN
 export const IDENTITY_PUBLICATION_CENSUS_INDEXES = Object.freeze([
     Object.freeze({
         name: 'idx_nodes_publication_census',
-        sql : `CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE ${nodeCensusSql}`
+        sql : `CREATE INDEX idx_nodes_publication_census ON Nodes(id) WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}`
     }),
     Object.freeze({
         name: 'idx_edges_publication_census',
@@ -163,7 +163,7 @@ export function ensureIdentityPublicationCensusIndexes(sqlite) {
  * @returns {{nodes: Object[], hasEdges: Boolean}}
  */
 export function readIdentityPublicationCensus(sqlite) {
-    const nodes = sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${nodeCensusSql}`).all();
+    const nodes = sqlite.prepare(`SELECT id, user_id, data FROM Nodes WHERE ${IDENTITY_PUBLICATION_NODE_CENSUS_SQL}`).all();
     const edge  = sqlite.prepare(`
         SELECT 1 FROM Edges
         WHERE ${edgeCensusSql} AND (CASE WHEN json_valid(Edges.data) THEN ${IDENTITY_PUBLICATION_EDGE_SQL} ELSE 1 END)
