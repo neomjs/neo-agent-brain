@@ -3534,6 +3534,48 @@ test.describe('Neo.ai.services.fleet.FleetManager — the roster\'s plane axes a
         expect(FleetManager.retainedPresenceSnapshot).toBeNull();
     });
 
+    test('concurrent timed-out cold presence reads sharing one upstream call write retention before emitting onLatePresence once', async () => {
+        const
+            clock        = {ms: Date.parse('2026-11-11T02:00:00.000Z'), now: () => clock.ms},
+            pending      = [],
+            lateEvents   = [],
+            readPresence = createPlaneWhoIsOnlineReader({
+                callTool: () => new Promise(resolve => pending.push(resolve))
+            });
+
+        FleetManager.lifecycleService = {
+            getRegistry: () => ({
+                listAgents: () => [{id: 'alice', githubUsername: 'alice'}]
+            })
+        };
+
+        FleetManager.presenceStateOptions = {
+            readPresence,
+            onLatePresence: (payload, settledAtMs) => {
+                expect(FleetManager.retainedPresenceSnapshot?.payload).toBe(payload);
+                expect(FleetManager.retainedPresenceSnapshot?.settledAtMs).toBe(settledAtMs);
+                lateEvents.push({generatedAt: payload.generatedAt, settledAtMs})
+            }
+        };
+
+        const [first, second] = await Promise.all([
+            FleetManager.fleetPresenceStatus({timeoutMs: 40, now: clock.now}),
+            FleetManager.fleetPresenceStatus({timeoutMs: 40, now: clock.now})
+        ]);
+
+        expect(first.capability.state).toBe('degraded');
+        expect(second.capability.state).toBe('degraded');
+        expect(pending).toHaveLength(1);
+        expect(lateEvents).toEqual([]);
+
+        clock.ms += 80;
+        pending.shift()(lateReport);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(FleetManager.retainedPresenceSnapshot?.payload).toBe(lateReport);
+        expect(lateEvents).toEqual([{generatedAt: lateReport.generatedAt, settledAtMs: clock.ms}]);
+    });
+
     test('rosterAxisTimeoutMs remains bounded at 4000 ms (#2155)', () => {
         expect(AiConfig.fleet.rosterAxisTimeoutMs).toBe(4000);
     });

@@ -1,5 +1,6 @@
-import {test, expect}  from '@playwright/test';
-import boundRosterRead from '../../../../../../ai/services/fleet/boundRosterRead.mjs';
+import {test, expect}                 from '@playwright/test';
+import boundRosterRead                from '../../../../../../ai/services/fleet/boundRosterRead.mjs';
+import {createPlaneWhoIsOnlineReader} from '../../../../../../ai/services/fleet/planeWhoIsOnlineReader.mjs';
 
 test.describe('boundRosterRead - late-settlement callback (#2155)', () => {
     test('rejects at timeoutMs with FLEET_AXIS_TIMEOUT, writes retention first, and invokes onLateAnswer once on late resolve', async () => {
@@ -110,5 +111,56 @@ test.describe('boundRosterRead - late-settlement callback (#2155)', () => {
         await new Promise(resolve => setImmediate(resolve));
 
         expect(events).toEqual([['write', fresh, 1_700_000_000_080]])
+    });
+
+    test('two timed-out cold waiters sharing one planeWhoIsOnlineReader call write retention first and emit onLateAnswer once', async () => {
+        let nowMs = 1_700_000_000_000;
+        const
+            pending = [],
+            events  = [],
+            shared  = createPlaneWhoIsOnlineReader({
+                callTool: () => new Promise(resolve => pending.push(resolve))
+            }),
+            payload1  = {generatedAt: '2026-12-06T23:55:00.000Z', agents: [{identity: '@alice'}]},
+            payload2  = {generatedAt: '2026-12-06T23:59:00.000Z', agents: [{identity: '@alice'}]},
+            makeBound = label => boundRosterRead(shared, 'presence', 30, {
+                maxRetainedAgeMs: 120_000,
+                now             : () => nowMs,
+                readRetained    : () => null,
+                writeRetained   : (value, settledAtMs) => events.push(['write', label, value.generatedAt, settledAtMs]),
+                onLateAnswer    : (value, settledAtMs) => events.push(['late',  label, value.generatedAt, settledAtMs])
+            });
+
+        const [first, second] = await Promise.allSettled([makeBound('w1')(), makeBound('w2')()]);
+
+        expect(first.status).toBe('rejected');
+        expect(first.reason).toMatchObject({code: 'FLEET_AXIS_TIMEOUT'});
+        expect(second.status).toBe('rejected');
+        expect(second.reason).toMatchObject({code: 'FLEET_AXIS_TIMEOUT'});
+        expect(pending).toHaveLength(1);
+        expect(events).toEqual([]);
+
+        nowMs += 80;
+        pending.shift()(payload1);
+        await new Promise(resolve => setImmediate(resolve));
+
+        const lateEvents = events.filter(([kind]) => kind === 'late');
+        expect(lateEvents).toEqual([['late', 'w1', payload1.generatedAt, 1_700_000_000_080]]);
+        expect(events.findIndex(([kind]) => kind === 'write')).toBeLessThan(events.findIndex(([kind]) => kind === 'late'));
+
+        // A later independent cold timeout on the same shared reader still emits once.
+        events.length = 0;
+        nowMs += 300_000;
+        await expect(makeBound('w3')()).rejects.toMatchObject({code: 'FLEET_AXIS_TIMEOUT'});
+        expect(pending).toHaveLength(1);
+
+        nowMs += 80;
+        pending.shift()(payload2);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(events).toEqual([
+            ['write', 'w3', payload2.generatedAt, nowMs],
+            ['late',  'w3', payload2.generatedAt, nowMs]
+        ])
     })
 });
