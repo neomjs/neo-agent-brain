@@ -231,11 +231,11 @@ export async function ensureManagedCodexHome({instanceRoot, home, create = true}
  * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, wake command, CLI resolver, and abort signal.
  * @returns {Promise<void>}
  */
-export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, wakeCommand = null, signal}) {
+export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, expectedLauncherSha256 = null, wakeCommand = null, signal}) {
     if (!canConfigureCodexHelpers(agent)) return;
     const enrolled = await isCodexHelperPolicyEnrolled(agent.seatHome), checkWake = Boolean(launcherPath && wakeCommand);
     if (!enrolled && !checkWake) return;
-    if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath);
+    if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath, {expectedSha256: expectedLauncherSha256});
 
     const home = codexHomeFor(agent, instanceRoot), resolvedCwd = cwd ?? agent.seatHome, hookPath = path.join(home, 'hooks.json');
     const {configPath} = await ensureManagedCodexHome({instanceRoot, home});
@@ -284,6 +284,11 @@ export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveB
             if (!isTrustedHook(entry)) untrusted.push({spec, entry})
         }
         if (untrusted.length === 0) return;
+
+        if (!expectedLauncherSha256 || !/^[a-f0-9]{64}$/u.test(expectedLauncherSha256)) {
+            throw hookRefusal('CODEX_HOOK_LAUNCHER_IDENTITY_UNPROVEN', 'Package-owned Codex hook launcher digest is required before trusting Fleet hooks.')
+        }
+        await verifyCodexHookLauncherCustody(launcherPath, {expectedSha256: expectedLauncherSha256});
 
         for (const {entry} of untrusted) {
             if (typeof entry.key !== 'string' || !entry.key.startsWith(`${hookPath}:`) || !HASH_PATTERN.test(entry.currentHash)) {

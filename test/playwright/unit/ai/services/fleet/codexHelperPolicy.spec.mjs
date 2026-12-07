@@ -1,4 +1,5 @@
 import {test as base, expect}                                 from '@playwright/test';
+import {createHash}                                           from 'node:crypto';
 import fs                                                     from 'node:fs/promises';
 import os                                                     from 'node:os';
 import path                                                   from 'node:path';
@@ -577,10 +578,12 @@ test('requireCodexFleetHooks auto-trusts custody-verified Fleet launcher hooks o
     const helperHash   = 'sha256:' + 'b'.repeat(64);
     const foreignHash  = 'sha256:' + 'c'.repeat(64);
     const projectHash  = 'sha256:' + 'd'.repeat(64);
+    const launcherBody = '#!/usr/bin/python3 -IS\n# sealed package launcher v1\n';
+    const launcherSha  = createHash('sha256').update(launcherBody).digest('hex');
 
     try {
         await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
-        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.writeFile(launcherPath, launcherBody, {mode: 0o500});
         await fs.mkdir(codexHome, {recursive: true, mode: 0o700});
         await fs.mkdir(stateDir, {recursive: true, mode: 0o700});
         await fs.writeFile(manifestPath, '{}');
@@ -657,22 +660,78 @@ readline.createInterface({input: process.stdin}).on('line', line => {
 
         // 1. Seed stale trusted_hash + enabled:false (exact post-launcher-migration state) and verify Start auto-trusts both Fleet hooks.
         const hookPath = path.join(codexHome, 'hooks.json');
-        await fs.writeFile(path.join(codexHome, 'fake-state.json'), JSON.stringify({
+        // 1a. Changed launcher bytes with valid 0700/0500 custody fail closed and leave trust untouched.
+        const initialState = JSON.stringify({
             version: 1,
             local  : {},
             state  : {
                 [`${hookPath}:user_prompt_submit:0:0`]: {trusted_hash: 'sha256:' + '0'.repeat(64), enabled: false},
                 [`${hookPath}:pre_tool_use:0:0`]      : {trusted_hash: 'sha256:' + '1'.repeat(64), enabled: false}
             }
-        }));
+        });
+        await fs.writeFile(path.join(codexHome, 'fake-state.json'), initialState);
 
-        await requireCodexFleetHooks({
+        await expect(requireCodexFleetHooks({
+            agent                 : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot          : root,
+            cwd                   : seatHome,
+            launcherPath,
+            expectedLauncherSha256: 'f'.repeat(64),
+            wakeCommand,
+            resolveBinary         : () => binary
+        })).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN', isCodexHookRefusal: true});
+        expect(JSON.parse(await fs.readFile(path.join(codexHome, 'fake-state.json'), 'utf8')).state).toEqual(JSON.parse(initialState).state);
+
+        // 1b. Missing package-owned launcher digest refuses before writing trust, leaving state untouched.
+        await expect(requireCodexFleetHooks({
             agent        : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
             instanceRoot : root,
             cwd          : seatHome,
             launcherPath,
             wakeCommand,
             resolveBinary: () => binary
+        })).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_IDENTITY_UNPROVEN', isCodexHookRefusal: true});
+        expect(JSON.parse(await fs.readFile(path.join(codexHome, 'fake-state.json'), 'utf8')).state).toEqual(JSON.parse(initialState).state);
+
+        // 1c. Mid-Start byte replacement before config/batchWrite is caught by the pre-write recheck.
+        const swappedBody = '#!/usr/bin/python3 -IS\n# tampered bytes with identical 0500 custody\n';
+        const swapFlag    = path.join(root, 'swap-once');
+        await fs.writeFile(swapFlag, '1');
+        const swapBinary  = path.join(root, 'fake-codex-swap');
+        await fs.writeFile(swapBinary, (await fs.readFile(binary, 'utf8')).replace(
+            "else if (method === 'hooks/list') {",
+            `else if (method === 'hooks/list') {
+    if (fs.existsSync(${JSON.stringify(swapFlag)})) {
+      fs.unlinkSync(${JSON.stringify(swapFlag)});
+      fs.chmodSync(${JSON.stringify(launcherPath)}, 0o600);
+      fs.writeFileSync(${JSON.stringify(launcherPath)}, ${JSON.stringify(swappedBody)});
+      fs.chmodSync(${JSON.stringify(launcherPath)}, 0o500);
+    }`
+        ), {mode: 0o755});
+        await expect(requireCodexFleetHooks({
+            agent                 : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot          : root,
+            cwd                   : seatHome,
+            launcherPath,
+            expectedLauncherSha256: launcherSha,
+            wakeCommand,
+            resolveBinary         : () => swapBinary
+        })).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN', isCodexHookRefusal: true});
+        expect(JSON.parse(await fs.readFile(path.join(codexHome, 'fake-state.json'), 'utf8')).state).toEqual(JSON.parse(initialState).state);
+
+        // Restore exact package bytes and verify Start auto-trusts both Fleet hooks.
+        await fs.chmod(launcherPath, 0o600);
+        await fs.writeFile(launcherPath, launcherBody);
+        await fs.chmod(launcherPath, 0o500);
+
+        await requireCodexFleetHooks({
+            agent                 : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot          : root,
+            cwd                   : seatHome,
+            launcherPath,
+            expectedLauncherSha256: launcherSha,
+            wakeCommand,
+            resolveBinary         : () => binary
         });
 
         const persisted = JSON.parse(await fs.readFile(path.join(codexHome, 'fake-state.json'), 'utf8'));
@@ -683,12 +742,13 @@ readline.createInterface({input: process.stdin}).on('line', line => {
 
         // 2. Fails closed when a prepared wake hook is missing from Codex inventory.
         await expect(requireCodexFleetHooks({
-            agent        : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
-            instanceRoot : root,
-            cwd          : seatHome,
+            agent                 : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot          : root,
+            cwd                   : seatHome,
             launcherPath,
-            wakeCommand  : buildCodexWakeHookCommand({launcherPath, manifestPath, stateDir, agentId: 'other-seat'}),
-            resolveBinary: () => binary
+            expectedLauncherSha256: launcherSha,
+            wakeCommand           : buildCodexWakeHookCommand({launcherPath, manifestPath, stateDir, agentId: 'other-seat'}),
+            resolveBinary         : () => binary
         })).rejects.toMatchObject({code: CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, isCodexHookRefusal: true});
     } finally {
         await fs.chmod(hooksDir, 0o700).catch(() => {});
@@ -709,10 +769,12 @@ test('real native Codex CLI disposable home transitions untrusted and modified F
     const codexHome    = path.join(root, 'seat', 'harness', 'codex-desktop', 'codex-home');
     const manifestPath = path.join(root, 'routes.json');
     const stateDir     = path.join(root, 'state');
+    const launcherBody = '#!/usr/bin/python3 -IS\n# native sealed launcher\n';
+    const launcherSha  = createHash('sha256').update(launcherBody).digest('hex');
 
     try {
         await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
-        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n', {mode: 0o500});
+        await fs.writeFile(launcherPath, launcherBody, {mode: 0o500});
         await fs.mkdir(path.join(workspace, '.codex'), {recursive: true});
         await fs.mkdir(codexHome, {recursive: true, mode: 0o700});
         await fs.mkdir(stateDir, {recursive: true, mode: 0o700});
@@ -733,14 +795,19 @@ test('real native Codex CLI disposable home transitions untrusted and modified F
             }
         }));
 
-        const runStart = () => requireCodexFleetHooks({
-            agent        : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
-            instanceRoot : root,
-            cwd          : workspace,
+        const runStart = (expectedSha = launcherSha) => requireCodexFleetHooks({
+            agent                 : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
+            instanceRoot          : root,
+            cwd                   : workspace,
             launcherPath,
+            expectedLauncherSha256: expectedSha,
             wakeCommand,
-            resolveBinary: () => binary
+            resolveBinary         : () => binary
         });
+
+        // 0. Changed launcher bytes with valid 0700/0500 custody leave native Codex trust untouched.
+        await expect(runStart('e'.repeat(64))).rejects.toMatchObject({code: 'CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN', isCodexHookRefusal: true});
+        expect(await fs.readFile(path.join(codexHome, 'config.toml'), 'utf8')).not.toContain('trusted_hash');
 
         // 1. Fresh seat (untrusted) -> auto-trusted on Start.
         await runStart();
