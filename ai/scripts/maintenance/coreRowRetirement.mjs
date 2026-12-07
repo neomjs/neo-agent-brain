@@ -180,10 +180,11 @@ function validateProgress(progress, plan) {
  * @param {Function} options.revalidate Rebuilds current redundancy proof; returns its plan digest.
  * @param {Function} options.readProgress Reads persisted progress or null for a first invocation.
  * @param {Function} options.writeProgress Durably persists progress before resolving.
+ * @param {Function} [options.assertWriteFence] Rechecks the caller's writer fence at mutation and completion boundaries.
  * @returns {Promise<Object>} Counts and preservation receipt; never stored content.
  */
 export async function applyCoreRowRetirement({
-    collection, plan, confirmation, pageSize, revalidate, readProgress, writeProgress
+    collection, plan, confirmation, pageSize, revalidate, readProgress, writeProgress, assertWriteFence
 }) {
     assertPageSize(pageSize);
     plan = frozenSnapshot(plan);
@@ -253,6 +254,8 @@ export async function applyCoreRowRetirement({
             progress = {...progress, pending: batch, batches: progress.batches + 1};
             stage = 'persist-pending';
             await writeProgress(frozenSnapshot(progress));
+            stage = 'writer-fence';
+            await assertWriteFence?.();
             stage = 'delete';
             await collection.delete({ids: batch});
             stage = 'confirm-delete';
@@ -274,6 +277,8 @@ export async function applyCoreRowRetirement({
                 throw refuse('KB_CORE_RETIRE_REPLACEMENT_CHANGED');
             }
         }
+        stage = 'writer-fence';
+        await assertWriteFence?.();
         progress = {...progress, complete: true};
         await writeProgress(frozenSnapshot(progress));
         return {...receipt(), alreadyComplete, preservation: {count: after.length, digest: fingerprint(after)}};

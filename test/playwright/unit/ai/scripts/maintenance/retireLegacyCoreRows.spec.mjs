@@ -6,7 +6,7 @@ import os                                 from 'node:os';
 import path                               from 'node:path';
 import {randomUUID}                       from 'node:crypto';
 import {spawnSync}                        from 'node:child_process';
-import {runCoreRetirement, createCommand} from '../../../../../../ai/scripts/maintenance/retireLegacyCoreRows.mjs';
+import {runCoreRetirement, createCommand, withRetirementLeaseHeartbeat} from '../../../../../../ai/scripts/maintenance/retireLegacyCoreRows.mjs';
 import {fingerprint, metadataFingerprint} from '../../../../../../ai/scripts/maintenance/coreRowRetirementPlan.mjs';
 import {writeFileAtomic}                  from '../../../../../../ai/services/shared/atomicFileWrite.mjs';
 
@@ -108,6 +108,42 @@ test('apply reloads private bytes, journals durably and retries without repeatin
     expect(f.deletes).toBe(1);
 });
 
+test('a lost write fence preserves the pending batch and refuses the delete', async () => {
+    const f       = fixture();
+    const preview = await runCoreRetirement(f.options);
+    const apply   = {...f.options, apply: true, confirmation: preview.planDigest};
+    let checked   = false;
+    await expect(runCoreRetirement({...apply, assertWriteFence: async () => {
+        checked = true;
+        throw Object.assign(new Error('fence lost'), {code: 'KB_CORE_RETIRE_WRITER_DRAIN_UNACKNOWLEDGED'});
+    }})).rejects.toHaveProperty('code', 'KB_CORE_RETIRE_WRITER_DRAIN_UNACKNOWLEDGED');
+    expect(checked).toBe(true);
+    expect(f.deletes).toBe(0);
+    const progress = JSON.parse(await fs.readFile(f.options.planPath + '.progress.json', 'utf8'));
+    expect(progress).toMatchObject({pending: ['old-id'], complete: false});
+    let retryChecks = 0;
+    await expect(runCoreRetirement({...apply, assertWriteFence: async () => {retryChecks++;}}))
+        .resolves.toMatchObject({complete: true, retiredConfirmed: 1});
+    expect(retryChecks).toBe(2);
+    expect(f.deletes).toBe(1);
+});
+
+test('a write fence lost after deletion leaves a confirmed batch and an incomplete receipt', async () => {
+    const f       = fixture();
+    const preview = await runCoreRetirement(f.options);
+    const apply   = {...f.options, apply: true, confirmation: preview.planDigest};
+    let checked   = 0;
+    await expect(runCoreRetirement({...apply, assertWriteFence: async () => {
+        if (++checked > 1) throw Object.assign(new Error('fence lost'), {code: 'KB_CORE_RETIRE_WRITER_DRAIN_UNACKNOWLEDGED'});
+    }})).rejects.toMatchObject({code: 'KB_CORE_RETIRE_WRITER_DRAIN_UNACKNOWLEDGED', receipt: {complete: false, retiredConfirmed: 1}});
+    expect(f.deletes).toBe(1);
+    const progress = JSON.parse(await fs.readFile(f.options.planPath + '.progress.json', 'utf8'));
+    expect(progress).toMatchObject({confirmed: ['old-id'], pending: [], complete: false});
+    await expect(runCoreRetirement({...apply, assertWriteFence: async () => {}}))
+        .resolves.toMatchObject({complete: true, retiredConfirmed: 1});
+    expect(f.deletes).toBe(1);
+});
+
 test('planning cannot overwrite a plan or an orphaned journal', async () => {
     const a = fixture();
     await runCoreRetirement(a.options);
@@ -184,9 +220,103 @@ test('the command defaults to preview and requires an explicit plan path', () =>
     expect(options).toMatchObject({apply: false, confirm: '', pageSize: '2000', planFile: '/private/plan.json'});
 });
 
-test('the runtime entrypoint selects the configured Brain root without loading real services', async () => {
+/** @summary Drives lease deadlines and renewals without wall-clock delay. */
+function heartbeatFixture(acquired = true) {
+    const ttl = 60, ticks = [];
+    let now = 1000, renewals = 0;
+    const lease = {leaseId: 'owner', token: 'fixture-token', kbWriteExclusive: true, staleAfterMs: ttl,
+        expiresAt: new Date(now + ttl).toISOString()};
+    let current = lease;
+    return {
+        options: {
+            acquisition: {lease, acquired}, leasePath: '/private/fixture-lease',
+            clock: () => now,
+            async inspectLease() {return {active: now < Date.parse(current.expiresAt), lease: current};},
+            async renewLease({token}) {
+                expect(token).toBe(lease.token);
+                renewals++;
+                current = {...current, expiresAt: new Date(now + ttl).toISOString()};
+                return {renewed: true, lease: current};
+            },
+            sleep(interval, unused, {signal}) {
+                expect(interval).toBe(20);
+                const tick = Promise.withResolvers();
+                ticks.push(tick);
+                signal.addEventListener('abort', () => tick.reject(new DOMException('Stopped', 'AbortError')), {once: true});
+                return tick.promise;
+            }
+        },
+        advance(ms) {now += ms;},
+        tick() {ticks.shift().resolve();},
+        get renewals() {return renewals;},
+        replaceLease(overrides) {current = {...current, ...overrides};}
+    };
+}
+
+test('the owned lease is renewed while protected work waits beyond its first deadline', async () => {
+    const f = heartbeatFixture(), renewed = Promise.withResolvers();
+    const renewLease = f.options.renewLease;
+    const run = withRetirementLeaseHeartbeat({...f.options, async renewLease(input) {
+        const result = await renewLease(input);
+        renewed.resolve();
+        return result;
+    }}, async assertLease => {
+        await assertLease();
+        f.advance(20);
+        f.tick();
+        await renewed.promise;
+        // Yield until the heartbeat has accepted the new deadline, then cross only the old one.
+        await new Promise(resolve => setImmediate(resolve));
+        f.advance(45);
+        await assertLease();
+        return 'protected';
+    });
+    await expect(run).resolves.toBe('protected');
+    expect(f.renewals).toBe(1);
+});
+
+test('a late renewal with the same token cannot recover the writer fence', async () => {
+    const f = heartbeatFixture(), renewStarted = Promise.withResolvers(), renewMayFinish = Promise.withResolvers(),
+          renewable = f.options.renewLease;
+    let returned = false;
+    const run = withRetirementLeaseHeartbeat({...f.options, async renewLease(input) {
+        renewStarted.resolve();
+        await renewMayFinish.promise;
+        return renewable(input);
+    }}, async assertLease => {
+        await assertLease();
+        f.advance(20);
+        f.tick();
+        await renewStarted.promise;
+        f.advance(41);
+        returned = true;
+        renewMayFinish.resolve();
+        return 'work-settled';
+    });
+    await expect(run).rejects.toHaveProperty('code', 'KB_CORE_RETIRE_LEASE_LOST');
+    expect(returned).toBe(true);
+    expect(f.renewals).toBe(1);
+});
+
+test('an inherited fence observes renewal by its owner and refuses a successor token', async () => {
+    const f = heartbeatFixture(false);
+    await expect(withRetirementLeaseHeartbeat(f.options, async assertLease => {
+        await assertLease();
+        f.advance(15);
+        f.replaceLease({expiresAt: new Date(1100).toISOString()});
+        await assertLease();
+        f.advance(46);
+        await assertLease();
+        f.replaceLease({token: 'successor'});
+        await assertLease();
+    })).rejects.toHaveProperty('code', 'KB_CORE_RETIRE_LEASE_LOST');
+    expect(f.renewals).toBe(0);
+});
+
+test('the runtime entrypoint checks the selected KB write fence before reading retirement inputs', async () => {
     const cliUrl   = new URL('../../../../../../ai/scripts/maintenance/retireLegacyCoreRows.mjs', import.meta.url).href;
-    const planPath = path.join(directory, 'runtime-plan.json');
+    const defragUrl = new URL('../../../../../../ai/services/memory-core/helpers/defragHeal.mjs', import.meta.url).href;
+    const planPath  = path.join(directory, 'runtime-plan.json');
     const script   = `
         import assert from 'node:assert/strict';
         import {registerHooks} from 'node:module';
@@ -195,13 +325,32 @@ test('the runtime entrypoint selects the configured Brain root without loading r
         const dataPath = ${JSON.stringify(path.join(directory, 'selected-data.jsonl'))};
         const intercepted = [];
         globalThis.retirementRootProbe = null;
+        globalThis.retirementFenceEvents = [];
+        const closed = {gate: 'closed', leaseId: 'fixture-lease', inFlightWrites: 0};
+        const config = {
+            plane: {id: 'selected-plane', dataRoot: '/selected/data'},
+            orchestrator: {
+                dataDir: 'unused', heavyMaintenanceLease: {staleAfterMs: 60_000},
+                deploymentStateBridge: {directProbeUrls: ['http://mc-server:3000', 'http://kb-server:3000'],
+                    directProbeExpectedStatus: 'healthy', directProbeTimeoutMs: 500}
+            }
+        };
         const modules = new Map([
-            ['../../config.mjs', 'export default {orchestrator: {dataDir: "unused", heavyMaintenanceLease: {staleAfterMs: 1}}};'],
+            ['../../config.mjs', 'export default ' + JSON.stringify(config)],
             ['../../mcp/server/knowledge-base/config.mjs', 'export default ' + JSON.stringify({neoRootDir: selectedRoot, dataPath, collectionName: 'fixture', dummyEmbeddingFunction: null})],
-            ['../../services/knowledge-base/VectorService.mjs', 'export default {async ready() {}, resolveTenantStamp() {return {tenantId: "fixture", repoSlug: "neo"};}};'],
+            ['../../services/knowledge-base/VectorService.mjs', 'export default {async ready() {globalThis.retirementFenceEvents.push("ready");}, resolveTenantStamp() {return {tenantId: "fixture", repoSlug: "neo"};}};'],
             ['../../services/knowledge-base/ChromaManager.mjs', 'export default {client: {async getCollection() {return {id: "fixture"};}}};'],
             ['./coreRowRetirementInputs.mjs', 'export function prepareCoreRowRetirementInputs(options) {globalThis.retirementRootProbe = options; throw Object.assign(new Error("captured"), {code: "CAPTURED"});}'],
-            ['../../daemons/orchestrator/services/heavyMaintenanceLeasePrimitives.mjs', 'export function resolveHeavyMaintenanceLeasePath() {return "unused";} export async function withHeavyMaintenanceLease(callback) {return {status: "completed", result: await callback()};}']
+            ['../../daemons/orchestrator/services/heavyMaintenanceLeasePrimitives.mjs', [
+                'const lease = {leaseId: "fixture-lease", token: "fixture-token", kbWriteExclusive: true, staleAfterMs: 60_000, expiresAt: new Date(Date.now() + 60_000).toISOString()};',
+                'export function resolveHeavyMaintenanceLeasePath() {return "unused";}',
+                'export async function inspectHeavyMaintenanceLease() {return {active: true, lease};}',
+                'export async function renewHeavyMaintenanceLease() {throw Error("unexpected renewal");}',
+                'export async function withHeavyMaintenanceLease(callback, options) {globalThis.retirementFenceEvents.push(options.kbWriteExclusive); return {status: "completed", result: await callback({acquired: true, lease})};}'
+            ].join(' ')],
+            ['../diagnostics/mcpHealthcheck.mjs', 'export async function runHealthcheck(options) {globalThis.retirementFenceEvents.push(options); return {writeGate: globalThis.retirementWriteGate};}'],
+            ['../../services/memory-core/helpers/defragHeal.mjs', 'import {waitForKbWriteDrainAck as wait} from ' +
+                JSON.stringify(${JSON.stringify(defragUrl)}) + '; export const waitForKbWriteDrainAck = options => wait({...options, timeoutMs: 0});']
         ]);
         const hooks = registerHooks({resolve(specifier, context, nextResolve) {
             if (context.parentURL === cliUrl && modules.has(specifier)) {
@@ -212,8 +361,25 @@ test('the runtime entrypoint selects the configured Brain root without loading r
         }});
         try {
             const {runCli} = await import(cliUrl);
-            await assert.rejects(runCli([process.execPath, 'probe', '--plan-file', ${JSON.stringify(planPath)}]), {code: 'CAPTURED'});
+            const args = [process.execPath, 'probe', '--plan-file', ${JSON.stringify(planPath)}];
+            for (const gate of [null, {...closed, leaseId: 'other'}, {...closed, inFlightWrites: 1}, {...closed, gate: 'open'}]) {
+                globalThis.retirementWriteGate = gate;
+                globalThis.retirementFenceEvents.length = 0;
+                await assert.rejects(runCli(args), {code: 'KB_CORE_RETIRE_WRITER_DRAIN_UNACKNOWLEDGED'});
+                assert.equal(globalThis.retirementRootProbe, null);
+                assert.equal(globalThis.retirementFenceEvents.includes('ready'), false);
+            }
+            globalThis.retirementWriteGate = closed;
+            globalThis.retirementFenceEvents.length = 0;
+            await assert.rejects(runCli(args), {code: 'CAPTURED'});
             assert.deepEqual(new Set(intercepted), new Set(modules.keys()));
+            const [exclusive, health, ready] = globalThis.retirementFenceEvents;
+            assert.equal(exclusive, true);
+            assert.equal(ready, 'ready');
+            assert.equal(health.url, 'http://kb-server:3000');
+            assert.equal(health.expectedPlaneId, 'selected-plane');
+            assert.equal(health.expectedPlaneDataRoot, '/selected/data');
+            assert.equal(health.reportWriteGate, true);
             assert.equal(globalThis.retirementRootProbe.dataPath, dataPath);
             assert.equal(globalThis.retirementRootProbe.brainRoot, selectedRoot);
         } finally {hooks.deregister();}
