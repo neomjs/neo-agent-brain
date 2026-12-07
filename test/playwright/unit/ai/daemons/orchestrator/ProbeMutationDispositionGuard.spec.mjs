@@ -26,9 +26,9 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 27-module population is
+     * Keying on one spelling misses the other. Every module in this 28-module population is
      * accounted for here and partitioned into:
-     * - `probeSurface: true` (13 modules): modules carrying probe / canary / liveness / readiness
+     * - `probeSurface: true` (14 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
      * - `probeSurface: false` (14 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
@@ -168,6 +168,11 @@ const
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
             role             : 'Shared embedding health/readiness canary (`buildEmbeddingProbeBlock`).'
+        },
+        'services/shared/providerRoleResidency.mjs': {
+            probeSurface     : true,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Shared per-role (`chat`, `embedding`) provider residency observation probe (`observeProviderRoleResidency`).'
         }
     }),
 
@@ -491,6 +496,30 @@ const
             effects          : ['abort-in-flight', 'occupy-slot', 'advance-state'],
             armsDeadlineAbort: false,
             note             : 'Dispatches chat completion + embedding canary validation calls through `post()`.'
+        },
+        {
+            module           : 'services/shared/providerRoleResidency.mjs',
+            symbol           : 'probeOllamaHost',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: true,
+            note             : 'Issues read-only `GET /api/ps` with `AbortSignal.timeout(timeoutMs)`.'
+        },
+        {
+            module           : 'services/shared/providerRoleResidency.mjs',
+            symbol           : 'probeOpenAiCompatibleHost',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: true,
+            note             : 'Issues read-only `GET /api/v1/models`, `/api/v0/models`, and `/v1/models` with `AbortSignal.timeout(timeoutMs)`.'
+        },
+        {
+            module           : 'services/shared/providerRoleResidency.mjs',
+            symbol           : 'observeProviderRoleResidency',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: false,
+            note             : 'Coordinates deduplicated per-role residency probes through `probeOllamaHost` and `probeOpenAiCompatibleHost`.'
         }
     ]);
 
@@ -1192,7 +1221,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(27);
+        expect(liveModules.length).toBe(28);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

@@ -5751,6 +5751,8 @@ components:
                   type: string
                   nullable: true
                   example: null
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidencyRecord'
             summary:
               type: object
               description: "Active session-summary provider route."
@@ -5770,6 +5772,29 @@ components:
                   type: boolean
                   description: "True when the configured endpoint is localhost / loopback."
                   example: true
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidencyRecord'
+            chat:
+              type: object
+              description: "Active chat provider route (mirrors summary route with per-role residency observation)."
+              properties:
+                active:
+                  type: string
+                  example: "openAiCompatible"
+                host:
+                  type: string
+                  nullable: true
+                  example: "http://127.0.0.1:11434"
+                model:
+                  type: string
+                  nullable: true
+                  example: "google/gemma-4-26b-a4b"
+                local:
+                  type: boolean
+                  description: "True when the configured endpoint is localhost / loopback."
+                  example: true
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidencyRecord'
         identity:
           type: object
           description: |
@@ -5816,6 +5841,49 @@ components:
       # contractually required, and widening this list is a separate decision per field — this entry is
       # narrow on purpose rather than the start of a convention.
       required: [deployedRevision]
+
+    ProviderRoleResidencyRecord:
+      type: object
+      description: "Per-role provider residency observation emitted by the deployment-state bridge and folded onto Memory Core healthcheck provider routes."
+      properties:
+        role:
+          type: string
+          enum: [chat, embedding]
+        provider:
+          type: string
+          nullable: true
+        model:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [resident, transient, missing, mis-shaped, external, unknown]
+        contextLength:
+          type: integer
+          nullable: true
+        requiredContextLength:
+          type: integer
+          nullable: true
+        observedAt:
+          type: string
+          format: date-time
+          nullable: true
+        adapter:
+          type: string
+          nullable: true
+        pinned:
+          type: boolean
+          nullable: true
+        ttlMs:
+          type: integer
+          nullable: true
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        reason:
+          type: string
+          nullable: true
 
     DatabaseLifecycleResponse:
       type: object

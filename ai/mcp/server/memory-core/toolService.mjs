@@ -14,6 +14,7 @@ import HealthService, {
     noteHealthAdvisory,
     resolveComposedBackupBlock
 }                                                      from '../../../services/memory-core/HealthService.mjs';
+import {foldProviderRoleResidency}  from '../../../services/shared/providerRoleResidency.mjs';
 import MemoryService                from '../../../services/memory-core/MemoryService.mjs';
 import SessionService               from '../../../services/memory-core/SessionService.mjs';
 import SummaryService               from '../../../services/memory-core/SummaryService.mjs';
@@ -389,6 +390,7 @@ export function composeMemoryCoreHealthcheck({
     corpusProjectionFreshness = null,
     starvationNow = Date.now(),
     starvationStaleAfterMs = null,
+    residencyStaleAfterMs = null,
     deathChannelEnabled = null,
     identityPublication = null
 }) {
@@ -563,6 +565,30 @@ export function composeMemoryCoreHealthcheck({
         }
     }
 
+    try {
+        const residencyPayload = {
+            ...composed,
+            advisories: [...composed.advisories],
+            details   : [...composed.details]
+        };
+
+        foldProviderRoleResidency({
+            payload                     : residencyPayload,
+            inspection                  : deploymentInspection,
+            now                         : starvationNow,
+            staleAfterMs                : residencyStaleAfterMs ?? starvationStaleAfterMs ?? AiConfig.orchestrator.deploymentStateBridge.staleAfterMs,
+            noteAdvisory                : noteHealthAdvisory,
+            allFeaturesOperationalDetail: ALL_FEATURES_OPERATIONAL_DETAIL
+        });
+
+        composed = residencyPayload
+    } catch (error) {
+        composed.providerRoleResidency = {
+            state: 'fold-error',
+            error: error?.message ?? String(error)
+        }
+    }
+
     return composed
 }
 
@@ -640,7 +666,8 @@ export async function readMemoryCoreHealthcheck(args) {
         // The starvation receipt is bounded by its producer's cadence, not the bridge snapshot's:
         // the snapshot is rewritten every 30s, the receipt only on a watchdog run. The formula
         // couples this bound to that cadence so fresh bridge writes cannot make old receipts current.
-        starvationStaleAfterMs   : AiConfig.orchestrator.heavyMaintenanceLease.starvationReceiptStaleAfterMs,
+        starvationStaleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.starvationReceiptStaleAfterMs,
+        residencyStaleAfterMs : AiConfig.orchestrator.deploymentStateBridge.staleAfterMs,
         // Elected + parked vector-generation identities; a plane without an election reads missing.
         // Generation-cutover acceptance consumes this block.
         vectorGeneration         : await projectVectorGenerationHealth({

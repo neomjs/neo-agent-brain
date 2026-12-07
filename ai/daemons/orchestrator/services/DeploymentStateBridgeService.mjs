@@ -5,6 +5,7 @@ import Base         from 'neo.mjs/src/core/Base.mjs';
 import AiConfig     from '../../../config.mjs';
 import {
     fetchEmbeddingLaneSlots,
+    fetchLmsLoadedModels,
     fetchOpenAiCompatibleModelIds,
     getOpenAiCompatibleHost,
     PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION,
@@ -19,7 +20,8 @@ import {
     deriveMemoryPressure,
     foldMemoryPressureIntoStatus
 }                                          from './memoryPressureDisposition.mjs';
-import {readSecretCarrier}   from '../../../services/shared/secretCarrier.mjs';
+import {readSecretCarrier}                                        from '../../../services/shared/secretCarrier.mjs';
+import {observeProviderRoleResidency, resolveConfiguredRoleSpecs} from '../../../services/shared/providerRoleResidency.mjs';
 import {
     RUN_HEALTHCHECK_PROBE_DISPOSITION,
     runHealthcheck
@@ -223,6 +225,11 @@ export class DeploymentStateBridgeService extends Base {
          * @protected
          */
         providerResidencyProbe: null,
+        /**
+         * @member {Function|null} providerRoleResidencyProbe=null
+         * @protected
+         */
+        providerRoleResidencyProbe: null,
         /**
          * One-shot embedding-lane `/slots` reader: `async ({host, timeoutMs}) => payload`.
          * Injected so specs can drive every shape — undersized, non-uniform, unreachable — without a
@@ -436,36 +443,29 @@ export class DeploymentStateBridgeService extends Base {
             services.push(await this.collectServiceSnapshot({serviceKey}));
         }
 
-        const recoveryRuns      = await this.collectRecoveryRunSnapshot();
-        const selfHeal          = await this.collectSelfHealSnapshot();
-        const tenantRepoSync    = await this.collectTenantRepoSyncSnapshot({observedAt: generatedAt});
-        const bridgeDiagnostics = this.collectBridgeDiagnostics({services, observedAt: generatedAt});
-        // The backup retry phase is read HERE rather than inside the projection: instance state is
-        // legitimate at this call site, and `collectMaintenanceSnapshot` is contractually detached
-        // (a spec invokes it via `.call({})`), so it takes the task state as an argument instead.
-        const maintenance = await this.collectMaintenanceSnapshot({
-            backupTaskState: this.taskStateService?.getTaskState?.('backup') || null,
-            now            : generatedAt
-        });
-        // Same detached-collector contract: the starvation watchdog persists its verdict onto its
-        // own durable task-state envelope, and THIS projection is what makes that verdict consumed —
-        // `inspect_deployment` / `get_deployment_state_snapshot` serve the snapshot even while the
-        // plane is degraded, which is exactly when the receipt is wanted.
-        const heavyMaintenanceStarvation = this.collectHeavyMaintenanceStarvationSnapshot({
-            watchdogTaskState: this.taskStateService?.getTaskState?.('heavy-maintenance-starvation-watchdog') || null
-        });
-        const engineDisk = await this.collectEngineDiskSnapshot({observedAt: generatedAt});
-
         return createDeploymentStateSnapshot({
             generatedAt,
             services,
-            bridgeDiagnostics,
-            recoveryRuns,
-            selfHeal,
-            tenantRepoSync,
-            maintenance,
-            heavyMaintenanceStarvation,
-            engineDisk
+            bridgeDiagnostics: this.collectBridgeDiagnostics({services, observedAt: generatedAt}),
+            recoveryRuns     : await this.collectRecoveryRunSnapshot(),
+            selfHeal         : await this.collectSelfHealSnapshot(),
+            tenantRepoSync   : await this.collectTenantRepoSyncSnapshot({observedAt: generatedAt}),
+            // The backup retry phase is read HERE rather than inside the projection: instance state is
+            // legitimate at this call site, and `collectMaintenanceSnapshot` is contractually detached
+            // (a spec invokes it via `.call({})`), so it takes the task state as an argument instead.
+            maintenance               : await this.collectMaintenanceSnapshot({
+                backupTaskState: this.taskStateService?.getTaskState?.('backup') || null,
+                now            : generatedAt
+            }),
+            // Same detached-collector contract: the starvation watchdog persists its verdict onto its
+            // own durable task-state envelope, and THIS projection is what makes that verdict consumed —
+            // `inspect_deployment` / `get_deployment_state_snapshot` serve the snapshot even while the
+            // plane is degraded, which is exactly when the receipt is wanted.
+            heavyMaintenanceStarvation: this.collectHeavyMaintenanceStarvationSnapshot({
+                watchdogTaskState: this.taskStateService?.getTaskState?.('heavy-maintenance-starvation-watchdog') || null
+            }),
+            engineDisk           : await this.collectEngineDiskSnapshot({observedAt: generatedAt}),
+            providerRoleResidency: await this.collectProviderRoleResidency({observedAt: generatedAt})
         });
     }
 
@@ -1259,6 +1259,30 @@ export class DeploymentStateBridgeService extends Base {
             },
             hints: buildBridgeHints({reason, failureReasonCounts})
         };
+    }
+
+    /**
+     * @summary Collects per-role provider residency (`chat`, `embedding`) from the configured endpoints.
+     * @param {Object} [options]
+     * @param {Number} [options.observedAt=this.now()] Epoch ms.
+     * @returns {Promise<Object|null>}
+     */
+    async collectProviderRoleResidency({observedAt = this.now()} = {}) {
+        const
+            roles     = resolveConfiguredRoleSpecs(AiConfig),
+            timeoutMs = AiConfig.orchestrator.providerReadiness.timeoutMs,
+            probe     = this.providerRoleResidencyProbe || observeProviderRoleResidency;
+
+        try {
+            return await probe({
+                roles,
+                timeoutMs,
+                fetchLmsLoadedModelsFn: fetchLmsLoadedModels,
+                now                   : () => observedAt
+            })
+        } catch {
+            return null
+        }
     }
 
     /**
@@ -3729,63 +3753,23 @@ function summarizeTenantRepoState({
  * @returns {String}
  */
 function classifyTenantRepoSyncStatus({enabled, taskState, repoCount, schedulerDue, configStatus, errors}) {
-    if (errors.length > 0) {
-        return 'degraded';
-    }
+    if (errors.length > 0 || configStatus === 'degraded') return 'degraded';
+    if (enabled === false) return 'disabled';
+    if (taskState?.running) return 'running';
+    if (taskState && isLatestTaskOutcomeFailure(taskState)) return 'failed';
+    if (repoCount === 0) return 'no-configured-repos';
+    if (schedulerDue === false) return 'not-due';
 
-    if (configStatus === 'degraded') {
-        return 'degraded';
-    }
-
-    if (enabled === false) {
-        return 'disabled';
-    }
-
-    if (taskState?.running) {
-        return 'running';
-    }
-
-    if (taskState && isLatestTaskOutcomeFailure(taskState)) {
-        return 'failed';
-    }
-
-    if (repoCount === 0) {
-        return 'no-configured-repos';
-    }
-
-    if (schedulerDue === false) {
-        return 'not-due';
-    }
-
-    if (taskState?.lastSuccessAt) {
-        return 'completed';
-    }
-
-    return 'idle';
+    return taskState?.lastSuccessAt ? 'completed' : 'idle';
 }
 
 function classifyTenantRepoState({disabled, due, persistedRepoState, lastOutcome}) {
-    if (disabled) {
-        return 'disabled';
-    }
+    if (disabled) return 'disabled';
+    if (lastOutcome?.status) return lastOutcome.status;
+    if (!due) return 'not-due';
+    if ((persistedRepoState?.consecutiveFailures ?? 0) > 0) return 'degraded';
 
-    if (lastOutcome?.status) {
-        return lastOutcome.status;
-    }
-
-    if (!due) {
-        return 'not-due';
-    }
-
-    if ((persistedRepoState?.consecutiveFailures ?? 0) > 0) {
-        return 'degraded';
-    }
-
-    if (persistedRepoState?.lastIngestedRev) {
-        return 'active';
-    }
-
-    return 'due';
+    return persistedRepoState?.lastIngestedRev ? 'active' : 'due';
 }
 
 function findTenantRepoOutcome(completion, repo) {

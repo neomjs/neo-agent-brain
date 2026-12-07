@@ -3976,6 +3976,27 @@ test.describe('DeploymentStateBridgeService — a residency key the bridge never
         expect(model.providerResidencyEligible, 'the enumerated key still observes normally').toBe(true);
         expect(model.providerResidency, 'and a partial misconfiguration does not suppress it').not.toBeNull();
     });
+
+    test('#461 — collects providerRoleResidency independently of compose service-key overlap', async () => {
+        const expected = {
+            schemaVersion: 1,
+            recordType   : 'provider-role-residency',
+            observedAt   : new Date(OBSERVED_AT).toISOString(),
+            roles        : {
+                chat     : {role: 'chat', provider: 'openAiCompatible', model: 'chat-a', state: 'resident'},
+                embedding: {role: 'embedding', provider: 'openAiCompatible', model: 'embed-a', state: 'missing'}
+            }
+        };
+
+        const service = createService();
+        service.getServiceKeys             = () => ['chroma', 'kb-server'];
+        service.providerRoleResidencyProbe = async () => expected;
+
+        const snapshot = await service.collectSnapshot({generatedAt: OBSERVED_AT});
+
+        expect(snapshot.bridgeDiagnostics.bridgeConfig.unobservableResidencyKeys).toEqual(['local-model', 'model']);
+        expect(snapshot.providerRoleResidency).toEqual(expected);
+    });
 });
 
 test.describe('#17049 — heavy-maintenance starvation projection (the consumed surface)', () => {

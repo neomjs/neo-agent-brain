@@ -15,12 +15,13 @@ const CURRENT_SNAPSHOT_SECTIONS = [
     'tenantRepoSync',
     'maintenance',
     'heavyMaintenanceStarvation',
-    'engineDisk'
+    'engineDisk',
+    'providerRoleResidency'
 ];
 
 // Additive schema-compatible sections: produced when present, tolerated absent in older snapshots
 // (a snapshot predating the section's introduction stays valid, never degraded for its absence).
-const ADDITIVE_SNAPSHOT_SECTIONS = ['maintenance', 'heavyMaintenanceStarvation', 'engineDisk'];
+const ADDITIVE_SNAPSHOT_SECTIONS = ['maintenance', 'heavyMaintenanceStarvation', 'engineDisk', 'providerRoleResidency'];
 
 const CURRENT_PRODUCER_METADATA = Object.freeze({
     name         : 'orchestrator-deployment-state-bridge',
@@ -51,6 +52,8 @@ const CURRENT_PRODUCER_METADATA = Object.freeze({
  * `leaseOwner`, since the check-time holder is identical across every breach and cannot name any one
  * waiter's cause); additive/tolerated-absent, consumed by the Memory Core aggregate-health fold, which
  * degrades only on a FRESH `degraded` posture.
+ * @param {Object|null} [options.engineDisk=null] Bounded Docker engine disk snapshot.
+ * @param {Object|null} [options.providerRoleResidency=null] Bounded per-role (`chat`, `embedding`) provider residency observation.
  * @param {Object} [options.producer=CURRENT_PRODUCER_METADATA] Bounded snapshot producer metadata.
  * @returns {Object}
  */
@@ -65,6 +68,7 @@ export function createDeploymentStateSnapshot({
     maintenance = null,
     heavyMaintenanceStarvation = null,
     engineDisk = null,
+    providerRoleResidency = null,
     producer = CURRENT_PRODUCER_METADATA
 } = {}) {
     if (!Number.isFinite(generatedAt)) {
@@ -103,6 +107,10 @@ export function createDeploymentStateSnapshot({
 
     if (engineDisk !== null && engineDisk !== undefined) {
         snapshot.engineDisk = engineDisk
+    }
+
+    if (providerRoleResidency !== null && providerRoleResidency !== undefined) {
+        snapshot.providerRoleResidency = providerRoleResidency
     }
 
     return snapshot

@@ -149,10 +149,12 @@ deployment deliberately runs without Prometheus exposure.
 
 After the backend smoke passes, verify the Neo-facing surfaces:
 
-1. Run the Memory Core `healthcheck` and confirm `providers.summary` points at
-   `openAiCompatible`, the llama.cpp base URL, and the configured chat model.
+1. Run the Memory Core `healthcheck` and confirm `providers.summary` / `providers.chat` point at
+   `openAiCompatible`, the llama.cpp base URL, and the configured chat model, with
+   `providers.summary.residency` / `providers.chat.residency` confirming the role's residency state.
 2. Confirm `providers.embedding` points at `openAiCompatible`, the same base URL,
-   the configured embedding model, and the expected vector dimension.
+   the configured embedding model, the expected vector dimension, and
+   `providers.embedding.residency` confirming the embedding role's residency state.
 3. Start an orchestrator cycle only after provider-readiness warnings are gone.
 4. Run one summary-sized chat call and one KB/MC embedding call without changing
    any provider env vars between them.

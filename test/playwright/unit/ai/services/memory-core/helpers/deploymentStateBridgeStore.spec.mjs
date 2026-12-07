@@ -42,7 +42,7 @@ test.describe('deploymentStateBridgeStore', () => {
         const death = {at: '2024-03-09T16:00:01.000Z', exitCode: 137, oomKilled: true};
 
         expect(selectLastServiceDeath({
-            ok: true,
+            ok      : true,
             snapshot: {services: [{serviceKey: 'mc-server', deaths: [death]}]}
         }, 'mc-server')).toEqual({status: 'available', record: death, reason: null});
 
@@ -50,9 +50,9 @@ test.describe('deploymentStateBridgeStore', () => {
         // both returned `null`, so a caller could not tell a snapshot it had not read from a service
         // that had not died — which is the incident this channel exists to close, one layer up.
         expect(selectLastServiceDeath({
-            ok: false,
-            status: 'stale',
-            reason: 'snapshot-stale',
+            ok      : false,
+            status  : 'stale',
+            reason  : 'snapshot-stale',
             snapshot: {services: [{serviceKey: 'mc-server', deaths: [death]}]}
         }, 'mc-server')).toEqual({status: 'stale', record: null, reason: 'snapshot-stale'});
     });
@@ -311,5 +311,18 @@ test.describe('#17049 — heavyMaintenanceStarvation snapshot section', () => {
 
         expect(snapshot.producer.sections).toContain('heavyMaintenanceStarvation');
         expect(snapshot.producer.sections).toContain('maintenance');
+    });
+});
+
+test.describe('#461 — providerRoleResidency snapshot section', () => {
+    test('tolerated-absent: omitted when null/undefined, carried verbatim and registered in producer metadata', () => {
+        expect('providerRoleResidency' in createDeploymentStateSnapshot({})).toBe(false);
+        expect('providerRoleResidency' in createDeploymentStateSnapshot({providerRoleResidency: null})).toBe(false);
+
+        const block    = {schemaVersion: 1, recordType: 'provider-role-residency', observedAt: '2026-12-07T00:00:00.000Z', roles: {}};
+        const snapshot = createDeploymentStateSnapshot({providerRoleResidency: block});
+
+        expect(snapshot.providerRoleResidency).toEqual(block);
+        expect(snapshot.producer.sections).toContain('providerRoleResidency');
     });
 });

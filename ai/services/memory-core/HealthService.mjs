@@ -1,25 +1,22 @@
-import fs                       from 'fs/promises';
-import fsExtra                  from 'fs-extra';
-import path                     from 'path';
-import {fileURLToPath}          from 'url';
-import aiConfig                 from '../../mcp/server/memory-core/config.mjs';
-import Base                     from 'neo.mjs/src/core/Base.mjs';
-import {isBundleRestorable}     from './helpers/bundleIntegrity.mjs';
-import {readWakeDelivery}       from './wakeDeliveryReader.mjs';
-import {readDeployedRevision}   from '../shared/deployedRevision.mjs';
-import RuntimeFreshnessService  from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import ChromaManager            from './managers/ChromaManager.mjs';
-import StorageRouter            from './managers/StorageRouter.mjs';
-import ChromaLifecycleService   from './lifecycle/ChromaLifecycleService.mjs';
-import logger                   from '../../mcp/server/memory-core/logger.mjs';
-import {readGateState}          from '../../scripts/lifecycle/wakeSafetyGate.mjs';
-import {createBoundedRetryGate} from '../shared/boundedRetryGate.mjs';
-import {
-    buildEmbeddingProbeBlock,
-    createEmbeddingProbeTimeoutError
-}                               from '../shared/embeddingProbe.mjs';
-import RequestContextService   from '../../mcp/server/shared/services/RequestContextService.mjs';
-import WakeSubscriptionService from './WakeSubscriptionService.mjs';
+import fs                         from 'fs/promises';
+import fsExtra                    from 'fs-extra';
+import path                       from 'path';
+import {fileURLToPath}            from 'url';
+import aiConfig                   from '../../mcp/server/memory-core/config.mjs';
+import Base                       from 'neo.mjs/src/core/Base.mjs';
+import {isBundleRestorable}       from './helpers/bundleIntegrity.mjs';
+import {readWakeDelivery}         from './wakeDeliveryReader.mjs';
+import {readDeployedRevision}     from '../shared/deployedRevision.mjs';
+import RuntimeFreshnessService    from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
+import ChromaManager              from './managers/ChromaManager.mjs';
+import StorageRouter              from './managers/StorageRouter.mjs';
+import ChromaLifecycleService     from './lifecycle/ChromaLifecycleService.mjs';
+import logger                     from '../../mcp/server/memory-core/logger.mjs';
+import {readGateState}            from '../../scripts/lifecycle/wakeSafetyGate.mjs';
+import {createBoundedRetryGate}   from '../shared/boundedRetryGate.mjs';
+import {buildEmbeddingProbeBlock} from '../shared/embeddingProbe.mjs';
+import RequestContextService      from '../../mcp/server/shared/services/RequestContextService.mjs';
+import WakeSubscriptionService    from './WakeSubscriptionService.mjs';
 import {
     DELIVERABLE_HARNESS_TARGET,
     PULL_HARNESS_TARGET,
@@ -192,7 +189,8 @@ export function buildEmbeddingProviderBlock(cfg) {
  * @param {Number} timeoutMs Consumer-owned deadline in milliseconds.
  * @returns {Error}
  */
-export {createEmbeddingProbeTimeoutError};
+export {createEmbeddingProbeTimeoutError} from '../shared/embeddingProbe.mjs';
+export {foldProviderRoleResidency}        from '../shared/providerRoleResidency.mjs';
 
 /**
  * @summary Probes the active embedding write path used by Memory Core writes.
