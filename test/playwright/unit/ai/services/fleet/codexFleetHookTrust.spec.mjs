@@ -19,14 +19,23 @@ import {
     CODEX_HOOK_APPROVAL_REQUIRED_CODE,
     codexHookStartRefusalOf,
     parseApproveCodexFleetHooksRequest,
-    requireCodexFleetHooks
+    requireCodexFleetHooks,
+    WAKE_ADMISSION_LABEL
 } from '../../../../../../ai/services/fleet/codexFleetHookTrust.mjs';
-import {buildCodexWakeHookCommand} from '../../../../../../ai/services/fleet/codexHookLauncher.mjs';
-import {deriveAgentInstanceHome}   from '../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
-import {deriveCodexHome}           from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
-import {dispatchFleetRequest}      from '../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
-import {createFleetWireOffer}      from '../../../../../../src/fleet/contract/wire.mjs';
-import FleetControlBridge          from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import {
+    HELPER_GUARD_LABEL,
+    HELPER_GUARD_MATCHER
+} from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
+import {
+    buildCodexHelperGuardCommand,
+    buildCodexWakeHookCommand
+} from '../../../../../../ai/services/fleet/codexHookLauncher.mjs';
+import {materializeCodexWakeAdmission} from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
+import {deriveAgentInstanceHome}       from '../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
+import {deriveCodexHome}               from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
+import {dispatchFleetRequest}          from '../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {createFleetWireOffer}          from '../../../../../../src/fleet/contract/wire.mjs';
+import FleetControlBridge              from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
 
 const HASH_A = 'sha256:' + 'a'.repeat(64);
 const HASH_B = 'sha256:' + 'b'.repeat(64);
@@ -421,6 +430,52 @@ test('real native Codex CLI disposable home transitions untrusted and modified F
         await expect(requireCodexFleetHooks({
             agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand, resolveBinary: () => codexBinary
         })).resolves.toBeUndefined();
+
+        // Operator invariant: one-time first approval only — never re-prompt or lock out on updates.
+        // Simulate a Fleet/Brain generation update (new launcher bytes on disk + new G2 runtime paths).
+        const hooksFile       = path.join(codexHome, 'hooks.json');
+        const beforeStat      = await fs.stat(hooksFile, {bigint: true});
+        const beforeHooksJson = await fs.readFile(hooksFile, 'utf8');
+
+        await fs.chmod(launcherPath, 0o700);
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n# Fleet update generation 2\n', {mode: 0o500});
+        await fs.chmod(launcherPath, 0o500);
+
+        const g1Node   = path.join(root, 'brain', 'runtime', 'gen-1', 'Neo Harness');
+        const g1Module = path.join(root, 'brain', 'runtime', 'gen-1', 'ai/daemons/wake/codexWakeHook.mjs');
+        const g2Node   = path.join(root, 'brain', 'runtime', 'gen-2', 'Neo Harness');
+        const g2Module = path.join(root, 'brain', 'runtime', 'gen-2', 'ai/daemons/wake/codexWakeHook.mjs');
+
+        await materializeCodexWakeAdmission({
+            home         : codexHome,
+            workspaceRoot: workspace,
+            nodePath     : g2Node,
+            modulePath   : g2Module,
+            launcherPath,
+            manifestPath,
+            stateDir,
+            agentId      : agent.id,
+            previous     : {
+                home         : codexHome,
+                workspaceRoot: workspace,
+                family       : 'codex-desktop',
+                agentId      : agent.id,
+                manifestPath,
+                stateDir,
+                nodePath     : g1Node,
+                modulePath   : g1Module,
+                launcherPath
+            }
+        });
+
+        await expect(requireCodexFleetHooks({
+            agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand, resolveBinary: () => codexBinary
+        })).resolves.toBeUndefined();
+
+        const afterStat      = await fs.stat(hooksFile, {bigint: true});
+        const afterHooksJson = await fs.readFile(hooksFile, 'utf8');
+        expect(afterHooksJson).toBe(beforeHooksJson);
+        expect(afterStat.mtimeNs).toBe(beforeStat.mtimeNs);
     } finally {
         await fs.chmod(hooksDir, 0o700).catch(() => {});
         await fs.chmod(launcherPath, 0o600).catch(() => {});
@@ -497,6 +552,102 @@ test('approveManagedSeatCodexHooks enforces operator admission, launch authority
             ['helper-guard', true, 'trusted'],
             ['wake-admission', true, 'trusted']
         ]);
+    } finally {
+        await fs.chmod(hooksDir, 0o700).catch(() => {});
+        await fs.chmod(launcherPath, 0o600).catch(() => {});
+        await fs.rm(root, {recursive: true, force: true})
+    }
+});
+
+test('Fleet Codex hook declarations stay generation-free and hash-stable across Brain/FM updates', async () => {
+    // Regression guard for the one-time-approval invariant: mutating these static labels, matchers,
+    // or version-free launcher templates would flip Codex hooks.json trusted_hash on every seat update.
+    expect(HELPER_GUARD_LABEL).toBe('Require fresh Terra or Luna helpers');
+    expect(HELPER_GUARD_MATCHER).toBe('^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$');
+    expect(WAKE_ADMISSION_LABEL).toBe('Neo Codex wake admission');
+
+    const root         = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'codex-hook-stable-')));
+    const hooksDir     = path.join(root, 'brain', 'hooks');
+    const launcherPath = path.join(hooksDir, 'codex-hook-launcher');
+    const instanceRoot = path.join(root, 'instances');
+    const seatHome     = path.join(root, 'seat');
+    const workspace    = path.join(root, 'workspace');
+    const stateDir     = path.join(root, 'wake-state');
+    const manifestPath = path.join(root, 'routes.json');
+
+    try {
+        await fs.mkdir(hooksDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n# gen 1\n', {mode: 0o500});
+        await fs.mkdir(instanceRoot, {recursive: true, mode: 0o700});
+        await fs.mkdir(seatHome, {recursive: true, mode: 0o700});
+        await fs.mkdir(workspace, {recursive: true, mode: 0o700});
+        await fs.mkdir(stateDir, {recursive: true, mode: 0o700});
+        await fs.writeFile(manifestPath, '{}', {mode: 0o600});
+        await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
+
+        const agent         = {id: 'neo-gpt-euclid', seatHome, harnessType: 'codex-desktop'};
+        const codexHome     = deriveCodexHome({harnessType: agent.harnessType, instanceHome: deriveAgentInstanceHome({instanceRoot, agentId: agent.id, harnessType: agent.harnessType})});
+        const helperCommand = buildCodexHelperGuardCommand({launcherPath, codexHome});
+        const wakeCommand   = buildCodexWakeHookCommand({launcherPath, manifestPath, stateDir, agentId: agent.id});
+        await fs.mkdir(codexHome, {recursive: true, mode: 0o700});
+
+        // Neither command embeds runtime generation IDs, wake-artifacts digests, or app-bundle paths.
+        for (const cmd of [helperCommand, wakeCommand]) {
+            expect(cmd).toContain(launcherPath);
+            expect(cmd).not.toMatch(/\/runtime\/|wake-artifacts-v1|\.app\/|fresh-helpers\.py|codexWakeHook\.mjs/);
+        }
+
+        const g1Node   = path.join(root, 'brain', 'runtime', 'gen-1111', 'Neo Harness');
+        const g1Module = path.join(root, 'brain', 'runtime', 'gen-1111', 'ai/daemons/wake/codexWakeHook.mjs');
+        const g2Node   = path.join(root, 'brain', 'runtime', 'gen-2222', 'Neo Harness');
+        const g2Module = path.join(root, 'brain', 'runtime', 'gen-2222', 'ai/daemons/wake/codexWakeHook.mjs');
+
+        await materializeCodexWakeAdmission({
+            home: codexHome, workspaceRoot: workspace, nodePath: g1Node, modulePath: g1Module,
+            launcherPath, manifestPath, stateDir, agentId: agent.id
+        });
+
+        const {binary} = await writeFakeCodexBinary(root);
+        let refusal;
+        try {
+            await requireCodexFleetHooks({agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand, resolveBinary: () => binary});
+        } catch (error) { refusal = error }
+        expect(refusal?.code).toBe(CODEX_HOOK_APPROVAL_REQUIRED_CODE);
+
+        const approved = await approveCodexFleetHooks({
+            agent, instanceRoot, cwd: workspace, launcherPath, wakeBinding: {manifestPath, stateDir},
+            approvals    : refusal.codexHookApproval.hooks.map(({slot, currentHash}) => ({slot, currentHash})),
+            resolveBinary: () => binary
+        });
+        expect(approved.status).toBe('approved');
+
+        const hooksFile       = path.join(codexHome, 'hooks.json');
+        const beforeStat      = await fs.stat(hooksFile, {bigint: true});
+        const beforeHooksJson = await fs.readFile(hooksFile, 'utf8');
+
+        // Simulate Fleet update: launcher bytes updated + Brain runtime advances from gen-1111 to gen-2222.
+        await fs.chmod(launcherPath, 0o700);
+        await fs.writeFile(launcherPath, '#!/usr/bin/python3 -IS\n# gen 2 updated launcher\n', {mode: 0o500});
+        await fs.chmod(launcherPath, 0o500);
+
+        await materializeCodexWakeAdmission({
+            home: codexHome, workspaceRoot: workspace, nodePath: g2Node, modulePath: g2Module,
+            launcherPath, manifestPath, stateDir, agentId: agent.id,
+            previous: {
+                home   : codexHome, workspaceRoot: workspace, family: 'codex-desktop',
+                agentId: agent.id, manifestPath, stateDir, nodePath: g1Node, modulePath: g1Module, launcherPath
+            }
+        });
+
+        // Second Start after update MUST NOT rewrite hooks.json or trigger re-approval.
+        await expect(requireCodexFleetHooks({
+            agent, instanceRoot, cwd: workspace, launcherPath, wakeCommand, resolveBinary: () => binary
+        })).resolves.toBeUndefined();
+
+        const afterStat      = await fs.stat(hooksFile, {bigint: true});
+        const afterHooksJson = await fs.readFile(hooksFile, 'utf8');
+        expect(afterHooksJson).toBe(beforeHooksJson);
+        expect(afterStat.mtimeNs).toBe(beforeStat.mtimeNs);
     } finally {
         await fs.chmod(hooksDir, 0o700).catch(() => {});
         await fs.chmod(launcherPath, 0o600).catch(() => {});
