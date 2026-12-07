@@ -17,7 +17,7 @@
  * substrate (`NEO_TEST_SKIP_CI`) reach the developer's model host and remote servers through them.
  */
 
-const INHERITED = /^(?:NEO_(?!TEST_)(?:PLANE_ID$|\w*_(?:PATH|DIR|ROOT|BASE)$)|GIT_AUTHOR_|GIT_COMMITTER_)/;
+const INHERITED = /^(?:NEO_(?!TEST_)(?:PLANE_ID$|PLANE_STANDALONE$|SEAT_PLANE_TARGET$|\w*_(?:PATH|DIR|ROOT|BASE)$)|GIT_AUTHOR_|GIT_COMMITTER_)/;
 
 /**
  * @param {Object} [env=process.env] The environment to clean, in place.

@@ -9,6 +9,7 @@ import os                                         from 'os';
 import path                                       from 'path';
 import {fileURLToPath}                            from 'url';
 import {CHROMA_CLI_ENTRYPOINT, resolvePackageDir} from './chromaProcess.mjs';
+import {resolveFreePortSync}                      from './resolveFreePort.mjs';
 import {BRAIN_TIER, BRAIN_TIER_PACKAGES}          from '../../ai/scripts/diagnostics/denyCloudPlanePackages.loader.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -330,6 +331,10 @@ if (!brainPresent) {
         '[playwright.config.unit] Brain-tier set is absent or partial — skipping chroma-setup + ' +
         `unit-brain* projects. ${BRAIN_TIER_SETUP_GUIDANCE}`
     );
+}
+
+if (brainPresent && !process.env.TEST_WORKER_INDEX && !process.env.NEO_CHROMA_PORT_TEST) {
+    process.env.NEO_CHROMA_PORT_TEST = String(resolveFreePortSync());
 }
 
 if (!process.env.TEST_WORKER_INDEX) {

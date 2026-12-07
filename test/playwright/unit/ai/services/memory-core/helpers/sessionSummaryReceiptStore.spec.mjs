@@ -27,7 +27,8 @@ import {
     startChromaProcess,
     stopDetachedProcess
 } from '../../../../../chromaProcess.mjs';
-import {resolveFreePortSync} from '../../../../../resolveFreePort.mjs';
+import {resolveFreePortSync}           from '../../../../../resolveFreePort.mjs';
+import {registerRunOwnedChromaEndpoint} from '../../../../../runtimeStorageIsolationGuard.mjs';
 
 setup({
     neoConfig: {
@@ -812,6 +813,7 @@ test.describe('sessionSummaryReceiptStore (#16105, #16114, #16115)', () => {
         const embeddingFunction = createReceiptEmbeddingFunction();
         const receipt           = createReceipt('forced-stop');
         let   chromaPid         = null;
+        const disposeEndpoint   = registerRunOwnedChromaEndpoint({host, port});
 
         try {
             chromaPid = await startChromaProcess({
@@ -994,6 +996,7 @@ test.describe('sessionSummaryReceiptStore (#16105, #16114, #16115)', () => {
             expect(zeroSettled).toMatchObject({present: 1, replayed: 0});
             expect(replays).toBe(1);
         } finally {
+            disposeEndpoint();
             if (chromaPid) {
                 await stopDetachedProcess(chromaPid);
             }

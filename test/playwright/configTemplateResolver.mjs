@@ -121,11 +121,22 @@ function activateStorageScope() {
     let   boundaryRoot      = inheritedBoundary && process.env.NEO_TEST_STORAGE_ROOT;
 
     if (!boundaryRoot) {
-        boundaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-playwright-'));
+        const
+            hostTmpRoot = os.tmpdir(),
+            tmpBase     = process.platform !== 'win32' && fs.existsSync('/tmp') ? '/tmp' : hostTmpRoot,
+            runTmpDir   = fs.mkdtempSync(path.join(tmpBase, 'neo-pw-'));
+
+        process.env.NEO_TEST_HOST_TMP_ROOT = hostTmpRoot;
+        process.env.NEO_TEST_RUN_TMP_ROOT  = runTmpDir;
+        process.env.TMPDIR                 = runTmpDir;
+        process.env.TMP                    = runTmpDir;
+        process.env.TEMP                   = runTmpDir;
+
+        boundaryRoot = fs.mkdtempSync(path.join(runTmpDir, 'neo-playwright-'));
         process.env.NEO_TEST_STORAGE_ROOT = boundaryRoot;
 
         if (!globalThis[CLEANUP_SYMBOL]) {
-            process.once('exit', () => fs.rmSync(boundaryRoot, {force: true, recursive: true}));
+            process.once('exit', () => fs.rmSync(runTmpDir, {force: true, recursive: true}));
             Object.defineProperty(globalThis, CLEANUP_SYMBOL, {value: true});
         }
     }

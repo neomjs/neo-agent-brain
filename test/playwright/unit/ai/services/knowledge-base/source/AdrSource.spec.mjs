@@ -17,6 +17,7 @@ import {test, expect}           from '@playwright/test';
 import {execFile, execFileSync} from 'child_process';
 import Database                 from 'better-sqlite3';
 import fs                       from 'fs-extra';
+import os                       from 'node:os';
 import path                     from 'path';
 import {fileURLToPath}          from 'url';
 import {promisify}              from 'util';
@@ -124,7 +125,7 @@ test.describe('Neo.ai.services.knowledge-base.source.AdrSource', () => {
 
         originalRoot = aiConfig.neoRootDir;
 
-        const tmpDir = path.resolve(process.cwd(), 'tmp');
+        const tmpDir = os.tmpdir();
         fs.ensureDirSync(tmpDir);
         mockRoot = path.join(tmpDir, `adr-source-mock-${process.pid}-${Date.now()}`);
 

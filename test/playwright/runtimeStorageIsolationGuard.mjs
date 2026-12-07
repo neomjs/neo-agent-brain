@@ -2,20 +2,17 @@
  * @module test/playwright/runtimeStorageIsolationGuard
  * @summary Harness-level runtime storage isolation guard for unit tests (`better-sqlite3` & `chromadb`).
  *
- * Enforces runtime isolation across every unit spec regardless of whether it imports `setup.mjs` or
- * constructs `Database` / `ChromaClient` / `AdminClient` with literal, variable, computed, or
- * omitted arguments. Pure classifiers are exported for focused unit testing without disarming the
- * active suite hooks.
+ * Enforces strict run-owned runtime isolation across every unit spec regardless of whether it
+ * imports `setup.mjs` or constructs `Database` / `ChromaClient` / `AdminClient` with literal,
+ * variable, computed, or omitted arguments. Pure classifiers are exported for focused unit testing
+ * without disarming the active suite hooks.
  */
 import fs                      from 'node:fs';
 import Module, {registerHooks} from 'node:module';
-import os                      from 'node:os';
 import path                    from 'node:path';
 import process                 from 'node:process';
-import {fileURLToPath}         from 'node:url';
 
 const
-    ROOT_DIR                 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'),
     PRELOAD_OPTION           = `--import=${import.meta.url}`,
     ACTIVE_SYMBOL            = Symbol.for('neo.playwright.runtime-storage-isolation-guard.active'),
     STATE_SYMBOL             = Symbol.for('neo.playwright.runtime-storage-isolation-guard.state'),
@@ -35,6 +32,10 @@ function parsePort(value) {
     const num = Number(value);
     return Number.isInteger(num) && num > 0 && num <= 65535 ? num : null;
 }
+
+const normalizeHost     = host => String(host || 'localhost').trim().toLowerCase().replace(/^\[|\]$/g, '');
+const isLoopbackHost    = host => { const h = normalizeHost(host); return h === 'localhost' || h === '127.0.0.1' || h === '::1'; };
+const canonicalHost     = host => isLoopbackHost(host) ? '127.0.0.1' : normalizeHost(host);
 
 /**
  * @summary Normalizes a path by resolving symlinks via its nearest existing ancestor.
@@ -69,29 +70,30 @@ function inspectSqliteUri(uri) {
         if (parsed.searchParams.get('mode') === 'memory' || parsed.pathname === ':memory:' || parsed.pathname === '/:memory:') {
             return {isMemoryUri: true, filePath: null};
         }
-        return {isMemoryUri: false, filePath: fileURLToPath(parsed)};
+        return {isMemoryUri: false, filePath: fileURLToPathCompat(parsed)};
     } catch {
         return {isMemoryUri: false, filePath: uri.replace(/^file:(?:\/\/)?/, '').split(/[?#]/)[0]};
     }
 }
 
+function fileURLToPathCompat(url) {
+    let pathname = decodeURIComponent(url.pathname || '');
+    if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(pathname)) pathname = pathname.slice(1);
+    return pathname;
+}
+
 const allowSqlite = (reason, rawTarget = '') => ({allowed: true, reason, rawTarget, resolvedPath: null, allowedRoots: []});
 
 /**
- * @summary Pure classifier deciding whether a `better-sqlite3` target is disposable or isolated.
+ * @summary Pure classifier deciding whether a `better-sqlite3` target is in-memory or run-owned.
  * @param {*} filename Raw first argument passed to `Database(...)`.
  * @param {Object} [options]
- * @param {String} [options.tmpDir=os.tmpdir()] OS temp directory.
- * @param {String|null} [options.storageRoot=null] Harness `NEO_TEST_STORAGE_ROOT`.
- * @param {String} [options.repoTmpDir] Checkout-local `<repoRoot>/tmp` directory.
- * @param {String[]} [options.allowedRoots=[]] Additional explicit disposable roots.
+ * @param {String|null} [options.storageRoot=null] Active run's `NEO_TEST_STORAGE_ROOT`.
+ * @param {String[]} [options.allowedRoots=[]] Explicitly registered run-owned roots.
  * @param {Function} [options.realpathSync=fs.realpathSync] Symlink-resolution seam.
  * @returns {{allowed: Boolean, reason: String, rawTarget: String, resolvedPath: String|null, allowedRoots: String[]}}
  */
-export function classifySqliteTarget(filename, {
-    tmpDir = os.tmpdir(), storageRoot = null, repoTmpDir = path.join(ROOT_DIR, 'tmp'),
-    allowedRoots = [], realpathSync = fs.realpathSync
-} = {}) {
+export function classifySqliteTarget(filename, {storageRoot = null, allowedRoots = [], realpathSync = fs.realpathSync} = {}) {
     if (Buffer.isBuffer(filename)) return allowSqlite('buffer', '<Buffer>');
     if (filename === undefined || filename === null) return allowSqlite('anonymous');
     if (typeof filename === 'number' && Number.isInteger(filename) && filename >= 0) return allowSqlite('file-descriptor', `fd:${filename}`);
@@ -108,37 +110,39 @@ export function classifySqliteTarget(filename, {
 
     const
         resolvedPath    = resolveRealPath(pathInput, realpathSync),
-        normalizedRoots = [...new Set([tmpDir, storageRoot, repoTmpDir, ...(allowedRoots || [])].filter(Boolean).map(r => resolveRealPath(r, realpathSync)))],
-        allowed         = normalizedRoots.some(root => isPathWithinRoot(resolvedPath, root));
+        normalizedRoots = [...new Set([storageRoot, ...(allowedRoots || [])].filter(Boolean).map(r => resolveRealPath(r, realpathSync)))],
+        allowed         = normalizedRoots.length > 0 && normalizedRoots.some(root => isPathWithinRoot(resolvedPath, root));
 
-    return {allowed, reason: allowed ? 'disposable-root' : 'non-disposable-path', rawTarget, resolvedPath, allowedRoots: normalizedRoots};
+    return {allowed, reason: allowed ? 'run-owned-root' : 'non-run-owned-path', rawTarget, resolvedPath, allowedRoots: normalizedRoots};
 }
 
 /**
- * @summary Asserts that a `better-sqlite3` target resolves to an isolated/disposable target.
+ * @summary Asserts that a `better-sqlite3` target resolves to an in-memory or run-owned target.
  * @param {*} filename Raw first argument passed to `Database(...)`.
  * @param {Object} [options] Forwarded to {@link classifySqliteTarget}.
  * @returns {Object} Classification result when allowed.
- * @throws {Error} `UNIT_STORAGE_ISOLATION_GUARD:` when targeting a non-disposable SQLite path.
+ * @throws {Error} `UNIT_STORAGE_ISOLATION_GUARD:` when targeting a non-run-owned SQLite path.
  */
 export function assertSqliteTargetIsolated(filename, options = {}) {
     const result = classifySqliteTarget(filename, options);
     if (result.allowed) return result;
     throw new Error(
         `UNIT_STORAGE_ISOLATION_GUARD: refusing better-sqlite3 target "${result.rawTarget}" (resolved: "${result.resolvedPath}") ` +
-        `outside allowed disposable roots [${result.allowedRoots.join(', ')}]. Use ':memory:', os.tmpdir(), NEO_TEST_STORAGE_ROOT, or <repoRoot>/tmp.`
+        `outside run-owned roots [${result.allowedRoots.join(', ') || 'none'}]. ` +
+        'Use \':memory:\', a path inside NEO_TEST_STORAGE_ROOT, or registerRunOwnedSqliteRoot().'
     );
 }
 
 /**
- * @summary Pure classifier deciding whether a `ChromaClient` / `AdminClient` target is isolated.
+ * @summary Pure classifier deciding whether a `ChromaClient` / `AdminClient` target is run-owned.
  * @param {Object|undefined} options Constructor options passed to `ChromaClient` / `AdminClient`.
  * @param {Object} [config]
  * @param {Number|String|null} [config.testPort=null] Active run-scoped `NEO_CHROMA_PORT_TEST`.
  * @param {Number|String} [config.prodPort=8000] Production Chroma port to block.
+ * @param {Array<{host?: String, port: Number|String}>} [config.allowedEndpoints=[]] Registered run-owned endpoints.
  * @returns {{allowed: Boolean, reason: String, host: String, port: Number, ssl: Boolean, database: String, testPort: Number|null, prodPort: Number}}
  */
-export function classifyChromaTarget(options, {testPort = null, prodPort = DEFAULT_PROD_CHROMA_PORT} = {}) {
+export function classifyChromaTarget(options, {testPort = null, prodPort = DEFAULT_PROD_CHROMA_PORT, allowedEndpoints = []} = {}) {
     const
         resolvedTestPort = parsePort(testPort),
         resolvedProdPort = parsePort(prodPort) ?? DEFAULT_PROD_CHROMA_PORT,
@@ -157,40 +161,88 @@ export function classifyChromaTarget(options, {testPort = null, prodPort = DEFAU
     }
 
     const
-        isTestChroma = resolvedTestPort !== null && port === resolvedTestPort,
-        isProdChroma = !isTestChroma && port === resolvedProdPort,
-        reason       = isTestChroma ? 'run-scoped-test-chroma' : (isProdChroma ? 'production-chroma-port' : 'ephemeral-non-prod-port');
+        reqHost      = canonicalHost(host),
+        isTestChroma = isLoopbackHost(host) && resolvedTestPort !== null && port === resolvedTestPort,
+        isRegistered = !isTestChroma && port !== resolvedProdPort &&
+            (allowedEndpoints || []).some(ep => ep && parsePort(ep.port) === port && canonicalHost(ep.host || '127.0.0.1') === reqHost),
+        allowed      = isTestChroma || isRegistered,
+        reason       = isTestChroma
+            ? 'run-scoped-test-chroma'
+            : (port === resolvedProdPort ? 'production-chroma-port' : (isRegistered ? 'registered-run-mock' : 'unregistered-chroma-endpoint'));
 
-    return {allowed: !isProdChroma, reason, host, port, ssl, database, testPort: resolvedTestPort, prodPort: resolvedProdPort};
+    return {allowed, reason, host, port, ssl, database, testPort: resolvedTestPort, prodPort: resolvedProdPort};
 }
 
 /**
- * @summary Asserts that a `ChromaClient` / `AdminClient` target does not hit production Chroma.
+ * @summary Asserts that a `ChromaClient` / `AdminClient` target is run-owned.
  * @param {Object|undefined} options Constructor options passed to `ChromaClient` / `AdminClient`.
  * @param {Object} [config]
  * @param {String} [config.clientKind='ChromaClient'] Client constructor label for diagnostics.
  * @param {Number|String|null} [config.testPort=null] Active run-scoped `NEO_CHROMA_PORT_TEST`.
  * @param {Number|String} [config.prodPort=8000] Production Chroma port to block.
+ * @param {Array<{host?: String, port: Number|String}>} [config.allowedEndpoints=[]] Registered run-owned endpoints.
  * @returns {Object} Classification result when allowed.
- * @throws {Error} `UNIT_STORAGE_ISOLATION_GUARD:` when targeting the production Chroma port.
+ * @throws {Error} `UNIT_STORAGE_ISOLATION_GUARD:` when targeting production or an unregistered endpoint.
  */
-export function assertChromaTargetIsolated(options, {clientKind = 'ChromaClient', testPort = null, prodPort = DEFAULT_PROD_CHROMA_PORT} = {}) {
-    const result = classifyChromaTarget(options, {testPort, prodPort});
+export function assertChromaTargetIsolated(options, {clientKind = 'ChromaClient', testPort = null, prodPort = DEFAULT_PROD_CHROMA_PORT, allowedEndpoints = []} = {}) {
+    const result = classifyChromaTarget(options, {testPort, prodPort, allowedEndpoints});
     if (result.allowed) return result;
+    const detail = result.reason === 'production-chroma-port'
+        ? `production Chroma port ${result.prodPort}`
+        : `unregistered Chroma endpoint ${result.host}:${result.port}`;
     throw new Error(
-        `UNIT_STORAGE_ISOLATION_GUARD: refusing ${clientKind} targeting production Chroma port ${result.prodPort} ` +
+        `UNIT_STORAGE_ISOLATION_GUARD: refusing ${clientKind} targeting ${detail} ` +
         `(host=${result.host}, port=${result.port}, database=${result.database}, testChromaPort=${result.testPort ?? 'unset'}). ` +
-        'Target NEO_CHROMA_PORT_TEST or an isolated port.'
+        'Target NEO_CHROMA_PORT_TEST on loopback or registerRunOwnedChromaEndpoint().'
     );
 }
 
 function getMutableState() {
     if (!globalThis[STATE_SYMBOL]) {
         Object.defineProperty(globalThis, STATE_SYMBOL, {
-            value: {active: false, sqliteChecked: 0, chromaChecked: 0, sqliteBlocked: 0, chromaBlocked: 0, activatedAt: null, storageRoot: null, testChromaPort: null}
+            value: {
+                active: false, sqliteChecked: 0, chromaChecked: 0, sqliteBlocked: 0, chromaBlocked: 0,
+                activatedAt: null, storageRoot: null, testChromaPort: null,
+                registeredSqliteRoots: new Set(), registeredChromaEndpoints: new Set()
+            }
         });
     }
     return globalThis[STATE_SYMBOL];
+}
+
+/**
+ * @summary Registers an explicit run-owned SQLite root directory and returns an idempotent `dispose()` callback.
+ * @param {String} rootDir Disposable root directory created for the calling test.
+ * @returns {Function} Idempotent disposal callback removing this registration.
+ * @throws {TypeError} When `rootDir` is not a non-empty string.
+ */
+export function registerRunOwnedSqliteRoot(rootDir) {
+    if (!rootDir || typeof rootDir !== 'string') throw new TypeError('registerRunOwnedSqliteRoot: rootDir must be a non-empty string');
+    const state = getMutableState(), entry = {root: resolveRealPath(rootDir)};
+    state.registeredSqliteRoots.add(entry);
+    return () => { state.registeredSqliteRoots.delete(entry); };
+}
+
+/**
+ * @summary Registers an explicit run-owned Chroma endpoint (e.g. an in-process HTTP mock) and returns `dispose()`.
+ * @param {Object} options
+ * @param {String} [options.host='127.0.0.1'] Hostname for the mock endpoint.
+ * @param {Number|String} options.port Port number for the mock endpoint.
+ * @returns {Function} Idempotent disposal callback removing this registration.
+ * @throws {TypeError|Error} When `port` is invalid or targets `prodPort` without matching `testPort`.
+ */
+export function registerRunOwnedChromaEndpoint({host = '127.0.0.1', port} = {}) {
+    const
+        resolvedPort = parsePort(port),
+        prodPort     = parsePort(process.env.NEO_CHROMA_PORT_PROD) ?? DEFAULT_PROD_CHROMA_PORT,
+        testPort     = parsePort(process.env.NEO_CHROMA_PORT_TEST);
+    if (!resolvedPort) throw new TypeError('registerRunOwnedChromaEndpoint: port must be a valid TCP port (1-65535)');
+    if (resolvedPort === prodPort && resolvedPort !== testPort) {
+        throw new Error(`UNIT_STORAGE_ISOLATION_GUARD: refusing to register production Chroma port ${prodPort} as a run-owned endpoint.`);
+    }
+    const state = getMutableState(), entry = {host: canonicalHost(host), port: resolvedPort};
+    state.registeredChromaEndpoints.add(entry);
+    return () => { state.registeredChromaEndpoints.delete(entry); };
 }
 
 /**
@@ -198,8 +250,12 @@ function getMutableState() {
  * @returns {{active: Boolean, sqliteChecked: Number, chromaChecked: Number, sqliteBlocked: Number, chromaBlocked: Number, activatedAt: String|null, storageRoot: String|null, testChromaPort: Number|null}}
  */
 export function getRuntimeStorageIsolationStatus() {
-    const state = getMutableState();
-    return {...state, storageRoot: process.env.NEO_TEST_STORAGE_ROOT || state.storageRoot || null, testChromaPort: parsePort(process.env.NEO_CHROMA_PORT_TEST) ?? state.testChromaPort ?? null};
+    const {registeredSqliteRoots, registeredChromaEndpoints, ...rest} = getMutableState();
+    return {
+        ...rest,
+        storageRoot   : process.env.NEO_TEST_STORAGE_ROOT || rest.storageRoot || null,
+        testChromaPort: parsePort(process.env.NEO_CHROMA_PORT_TEST) ?? rest.testChromaPort ?? null
+    };
 }
 
 /**
@@ -211,7 +267,9 @@ export function formatStorageIsolationReachReport() {
     return [
         `[runtimeStorageIsolationGuard] active=${status.active} (storageRoot=${status.storageRoot || 'unset'}, testChromaPort=${status.testChromaPort ?? 'unset'})`,
         '  covered   : test/playwright/unit/** across all Playwright unit projects (unit, unit-brain*, chroma-setup/teardown)',
-        '  decides   : ESM + CJS (registerHooks + Module._load) better-sqlite3 Database(...) / new Database(...) (literal, variable, computed, URI) and chromadb new ChromaClient(...) / new AdminClient(...) (literal, variable, path-URL, omitted-arg options)',
+        '  decides   : ESM + CJS (registerHooks + Module._load) better-sqlite3 Database(...) / new Database(...) ' +
+        '(NEO_TEST_RUN_TMP_ROOT / NEO_TEST_STORAGE_ROOT with TMPDIR redirected per run, :memory:/memory-URI, or registerRunOwnedSqliteRoot; refuses host /tmp, NEO_TEST_HOST_TMP_ROOT, /var/folders, and <repoRoot>/tmp) ' +
+        'and chromadb new ChromaClient(...) / new AdminClient(...) (loopback NEO_CHROMA_PORT_TEST or registerRunOwnedChromaEndpoint; refuses prodPort and unregistered endpoints)',
         '  non-reach : spawned child processes that explicitly strip NODE_OPTIONS (e.g. hostBarrelRuntimeReach.spec.mjs) and non-Node external binaries'
     ].join('\n');
 }
@@ -230,7 +288,11 @@ function runInvocationGuard(checkedKey, blockedKey, checkFn) {
 
 const guardSqliteInvocation = filename => runInvocationGuard('sqliteChecked', 'sqliteBlocked', state => {
     state.storageRoot = process.env.NEO_TEST_STORAGE_ROOT || state.storageRoot || null;
-    assertSqliteTargetIsolated(filename, {storageRoot: state.storageRoot});
+    const runTmpRoot  = process.env.NEO_TEST_RUN_TMP_ROOT || null;
+    assertSqliteTargetIsolated(filename, {
+        storageRoot : state.storageRoot,
+        allowedRoots: [runTmpRoot, ...[...state.registeredSqliteRoots].map(e => e.root)].filter(Boolean)
+    });
 });
 
 const guardChromaInvocation = (options, clientKind) => runInvocationGuard('chromaChecked', 'chromaBlocked', state => {
@@ -238,7 +300,12 @@ const guardChromaInvocation = (options, clientKind) => runInvocationGuard('chrom
         testPort = parsePort(process.env.NEO_CHROMA_PORT_TEST),
         prodPort = parsePort(process.env.NEO_CHROMA_PORT_PROD) ?? DEFAULT_PROD_CHROMA_PORT;
     state.testChromaPort = testPort ?? state.testChromaPort;
-    assertChromaTargetIsolated(options, {clientKind, prodPort, testPort});
+    assertChromaTargetIsolated(options, {
+        clientKind,
+        prodPort,
+        testPort,
+        allowedEndpoints: [...state.registeredChromaEndpoints]
+    });
 });
 
 function memoizeProxy(target, buildProxy) {
@@ -315,9 +382,7 @@ function patchLoadedCjsModule(request, parent, isMain, loaded) {
         if (filename && Module._cache?.[filename]) Module._cache[filename].exports = wrapped;
         return wrapped;
     }
-    if (pkg === 'chroma' && (request === 'chromadb' || normalized.endsWith(CHROMA_CJS_SUFFIX))) {
-        return wrapChromaCjsExports(loaded);
-    }
+    if (pkg === 'chroma' && (request === 'chromadb' || normalized.endsWith(CHROMA_CJS_SUFFIX))) return wrapChromaCjsExports(loaded);
     return loaded;
 }
 

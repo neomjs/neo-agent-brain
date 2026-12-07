@@ -88,12 +88,13 @@ function signalTarget(pid, platform) {
  * @summary Fails closed unless a cleanup target is contained by the OS temp root and its basename
  * carries the unit-Chroma prefix.
  * @param {String} value
+ * @param {String} [tempRoot=os.tmpdir()]
  * @returns {String} The resolved safe path.
  */
-export function assertSafeTemporaryPath(value) {
+export function assertSafeTemporaryPath(value, tempRoot = os.tmpdir()) {
     const
         resolved = path.resolve(value),
-        relative = path.relative(path.resolve(os.tmpdir()), resolved);
+        relative = path.relative(path.resolve(tempRoot), resolved);
 
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative) ||
         !path.basename(resolved).startsWith(temporaryPrefix)) {
@@ -350,14 +351,15 @@ export async function stopDetachedProcess(pid, {
  * @param {String} options.dataDir
  * @param {String} options.logPath
  * @param {Boolean} options.ownsDataDir
+ * @param {String} [options.tempRoot=os.tmpdir()]
  * @returns {void}
  */
-export function cleanupChromaArtifacts({dataDir, logPath, ownsDataDir}) {
+export function cleanupChromaArtifacts({dataDir, logPath, ownsDataDir, tempRoot = os.tmpdir()}) {
     if (ownsDataDir) {
-        fs.rmSync(assertSafeTemporaryPath(dataDir), {force: true, recursive: true})
+        fs.rmSync(assertSafeTemporaryPath(dataDir, tempRoot), {force: true, recursive: true})
     }
 
     if (logPath) {
-        fs.rmSync(assertSafeTemporaryPath(logPath), {force: true})
+        fs.rmSync(assertSafeTemporaryPath(logPath, tempRoot), {force: true})
     }
 }

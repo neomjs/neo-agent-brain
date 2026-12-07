@@ -11,6 +11,7 @@ import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 import Database       from 'better-sqlite3';
 import fs             from 'fs-extra';
+import os             from 'node:os';
 import path           from 'path';
 import {canReadMessage} from '../../../../../../ai/services/memory-core/helpers/messageAdmission.mjs';
 import {
@@ -69,7 +70,7 @@ test.describe('rebuildMessageEdges maintenance script', () => {
     };
 
     test.beforeEach(async () => {
-        tmpRoot = path.resolve(process.cwd(), 'tmp', `rebuild-message-edges-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        tmpRoot = path.join(os.tmpdir(), `rebuild-message-edges-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
         dbPath  = path.join(tmpRoot, 'memory-core-graph.sqlite');
         await fs.ensureDir(tmpRoot);
     });

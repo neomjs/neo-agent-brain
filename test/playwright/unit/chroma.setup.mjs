@@ -1,4 +1,5 @@
 import {test as setup}                                  from '@playwright/test';
+import fs                                               from 'node:fs';
 import os                                               from 'node:os';
 import path                                             from 'node:path';
 import {fileURLToPath}                                  from 'node:url';
@@ -16,6 +17,25 @@ setup.setTimeout(130000);
 
 setup('start run-scoped Chroma for Brain unit tests', async () => {
     await reapUnitChromaOrphans({repoRoot});
+
+    const hostTmpRoot = process.env.NEO_TEST_HOST_TMP_ROOT;
+    if (hostTmpRoot && path.resolve(hostTmpRoot) !== path.resolve(os.tmpdir())) {
+        await reapUnitChromaOrphans({repoRoot, tempRoot: hostTmpRoot});
+    }
+
+    const runTmpRoot = process.env.NEO_TEST_RUN_TMP_ROOT;
+    if (runTmpRoot) {
+        const resolvedRunTmp = path.resolve(runTmpRoot);
+        let entries = [];
+        try { entries = fs.readdirSync(path.dirname(resolvedRunTmp), {withFileTypes: true}); } catch {}
+        for (const entry of entries) {
+            if (!entry.name.startsWith('neo-pw-') || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+            const siblingDir = path.join(path.dirname(resolvedRunTmp), entry.name);
+            if (path.resolve(siblingDir) !== resolvedRunTmp) {
+                await reapUnitChromaOrphans({repoRoot, tempRoot: siblingDir});
+            }
+        }
+    }
 
     const
         runId       = `${process.pid}-${Date.now()}`,

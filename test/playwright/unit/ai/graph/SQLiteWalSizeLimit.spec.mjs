@@ -17,6 +17,7 @@ import * as core                                  from 'neo.mjs/src/core/_export
 import SQLite, {isCompositeMessageSentAtIndexSql} from '../../../../../ai/graph/storage/SQLite.mjs';
 import BetterSqlite                               from 'better-sqlite3';
 import fs                                         from 'fs-extra';
+import os                                         from 'node:os';
 import path                                       from 'path';
 
 const WAL_LIMIT = 64 * 1024 * 1024;
@@ -27,7 +28,7 @@ const WAL_LIMIT = 64 * 1024 * 1024;
  * around 3.3 MB of live frames.
  */
 test.describe('Neo.ai.graph.storage.SQLite — WAL size limit', () => {
-    const tmpDir = path.resolve(process.cwd(), 'tmp'),
+    const tmpDir = os.tmpdir(),
           dbPath = path.join(tmpDir, `graph-wal-limit-test-${process.pid}.sqlite`),
           remove = () => ['', '-wal', '-shm'].forEach(suffix => fs.rmSync(dbPath + suffix, {force: true}));
 
@@ -79,7 +80,7 @@ test.describe('Neo.ai.graph.storage.SQLite — WAL size limit', () => {
 });
 
 test.describe('Neo.ai.graph.storage.SQLite — expression indexes and schema migration', () => {
-    const tmpDir = path.resolve(process.cwd(), 'tmp'),
+    const tmpDir = os.tmpdir(),
           dbPath = path.join(tmpDir, `graph-index-migration-test-${process.pid}.sqlite`),
           remove = () => ['', '-wal', '-shm'].forEach(suffix => fs.rmSync(dbPath + suffix, {force: true}));
 

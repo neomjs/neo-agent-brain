@@ -254,57 +254,64 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
         // 4. Legacy broadcast (SENT_TO AGENT:* with broadcastCohort: 'legacy-unknown' and zero DELIVERED_TO edges)
         const legacyId   = 'MESSAGE:parity-legacy-unknown-001',
               legacySent = '2099-01-01T00:00:00.000Z';
-        sqlite.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(legacyId, JSON.stringify({
-            id        : legacyId,
-            label     : 'MESSAGE',
-            properties: {subject: 'parity legacy broadcast', bodyText: 'legacy', priority: 'normal', sentAt: legacySent, readAt: null, archivedAt: null}
-        }));
-        sqlite.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)').run(
-            `${legacyId}:sb`, legacyId, PEER_B, 'SENT_BY', JSON.stringify({id: `${legacyId}:sb`, source: legacyId, target: PEER_B, type: 'SENT_BY', properties: {}})
-        );
-        sqlite.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)').run(
-            `${legacyId}:st`, legacyId, 'AGENT:*', 'SENT_TO', JSON.stringify({id: `${legacyId}:st`, source: legacyId, target: 'AGENT:*', type: 'SENT_TO', properties: {broadcastCohort: 'legacy-unknown'}})
-        );
 
-        // 5. Unrelated bystander direct message (must never leak into PEER_A's view)
-        await RequestContextService.run({agentIdentityNodeId: PEER_B}, () => MailboxService.addMessage({
-            to     : BYSTANDER,
-            subject: 'bystander private',
-            body   : 'hidden'
-        }));
+        try {
+            sqlite.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(legacyId, JSON.stringify({
+                id        : legacyId,
+                label     : 'MESSAGE',
+                properties: {subject: 'parity legacy broadcast', bodyText: 'legacy', priority: 'normal', sentAt: legacySent, readAt: null, archivedAt: null}
+            }));
+            sqlite.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)').run(
+                `${legacyId}:sb`, legacyId, PEER_B, 'SENT_BY', JSON.stringify({id: `${legacyId}:sb`, source: legacyId, target: PEER_B, type: 'SENT_BY', properties: {}})
+            );
+            sqlite.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)').run(
+                `${legacyId}:st`, legacyId, 'AGENT:*', 'SENT_TO', JSON.stringify({id: `${legacyId}:st`, source: legacyId, target: 'AGENT:*', type: 'SENT_TO', properties: {broadcastCohort: 'legacy-unknown'}})
+            );
 
-        const asPeerA = fn => RequestContextService.run({agentIdentityNodeId: PEER_A}, fn);
+            // 5. Unrelated bystander direct message (must never leak into PEER_A's view)
+            await RequestContextService.run({agentIdentityNodeId: PEER_B}, () => MailboxService.addMessage({
+                to     : BYSTANDER,
+                subject: 'bystander private',
+                body   : 'hidden'
+            }));
 
-        // Single-statement readSnapshot (`COUNT(*) OVER ()` => <= 4 SQLite statements when limit=4, zero vicinity loads on warm second call)
-        await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 10}));
-        const allObserved = await observeStorage(() => asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 2, offset: 0})));
+            const asPeerA = fn => RequestContextService.run({agentIdentityNodeId: PEER_A}, fn);
 
-        expect(allObserved.result.totalCount).toBe(4);
-        expect(allObserved.result.truncated).toBe(true);
-        expect(allObserved.result.nextOffset).toBe(2);
-        expect(allObserved.result.messages.map(m => m.messageId)).toEqual([legacyId, outboxReadMsg.messageId]);
+            // Single-statement readSnapshot (`COUNT(*) OVER ()` => <= 4 SQLite statements when limit=4, zero vicinity loads on warm second call)
+            await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 10}));
+            const allObserved = await observeStorage(() => asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 2, offset: 0})));
 
-        const page2 = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 2, offset: 2}));
-        expect(page2.totalCount).toBe(4);
-        expect(page2.truncated).toBe(false);
-        expect(page2.nextOffset).toBeNull();
-        expect(page2.messages.map(m => m.messageId)).toEqual([cohortMsg.messageId, directMsg.messageId]);
+            expect(allObserved.result.totalCount).toBe(4);
+            expect(allObserved.result.truncated).toBe(true);
+            expect(allObserved.result.nextOffset).toBe(2);
+            expect(allObserved.result.messages.map(m => m.messageId)).toEqual([legacyId, outboxReadMsg.messageId]);
 
-        // Out-of-range offset (> totalCount) still returns exact totalCount via fallback COUNT(*)
-        const pastEnd = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 10, offset: 50}));
-        expect(pastEnd.messages).toEqual([]);
-        expect(pastEnd.totalCount).toBe(4);
-        expect(pastEnd.truncated).toBe(false);
+            const page2 = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 2, offset: 2}));
+            expect(page2.totalCount).toBe(4);
+            expect(page2.truncated).toBe(false);
+            expect(page2.nextOffset).toBeNull();
+            expect(page2.messages.map(m => m.messageId)).toEqual([cohortMsg.messageId, directMsg.messageId]);
 
-        // status: 'unread' on listMessages applies to outbox too (`outboxReadMsg` excluded => 3 unread),
-        // whereas countMessages({box: 'outbox', status: 'unread'}) sets statusOnOutbox: false (`outboxReadMsg` included => 1)
-        const listUnread  = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'unread', limit: 10})),
-              countOutbox = await asPeerA(() => MailboxService.countMessages({box: 'outbox', status: 'unread'})),
-              countsProj  = await asPeerA(() => MailboxService.listMessages({box: 'inbox', status: 'unread', projection: 'counts'}));
+            // Out-of-range offset (> totalCount) still returns exact totalCount via fallback COUNT(*)
+            const pastEnd = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'all', limit: 10, offset: 50}));
+            expect(pastEnd.messages).toEqual([]);
+            expect(pastEnd.totalCount).toBe(4);
+            expect(pastEnd.truncated).toBe(false);
 
-        expect(listUnread.totalCount).toBe(3);
-        expect(listUnread.messages.map(m => m.messageId)).toEqual([legacyId, cohortMsg.messageId, directMsg.messageId]);
-        expect(countOutbox.count).toBe(1);
-        expect(countsProj.unreadCount).toBe(3);
+            // status: 'unread' on listMessages applies to outbox too (`outboxReadMsg` excluded => 3 unread),
+            // whereas countMessages({box: 'outbox', status: 'unread'}) sets statusOnOutbox: false (`outboxReadMsg` included => 1)
+            const listUnread  = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'unread', limit: 10})),
+                  countOutbox = await asPeerA(() => MailboxService.countMessages({box: 'outbox', status: 'unread'})),
+                  countsProj  = await asPeerA(() => MailboxService.listMessages({box: 'inbox', status: 'unread', projection: 'counts'}));
+
+            expect(listUnread.totalCount).toBe(3);
+            expect(listUnread.messages.map(m => m.messageId)).toEqual([legacyId, cohortMsg.messageId, directMsg.messageId]);
+            expect(countOutbox.count).toBe(1);
+            expect(countsProj.unreadCount).toBe(3);
+        } finally {
+            sqlite.prepare('DELETE FROM Edges WHERE source = ?').run(legacyId);
+            sqlite.prepare('DELETE FROM Nodes WHERE id = ?').run(legacyId);
+            GraphService.removeNodes([PEER_A, PEER_B, BYSTANDER]);
+        }
     });
 });

@@ -20,6 +20,7 @@ import Database       from '../../../../../ai/graph/Database.mjs';
 import SQLite         from '../../../../../ai/graph/storage/SQLite.mjs';
 import BetterSqlite   from 'better-sqlite3';
 import fs             from 'fs-extra';
+import os             from 'node:os';
 import path           from 'path';
 
 test.describe('Neo.ai.graph.Database', () => {
@@ -27,7 +28,7 @@ test.describe('Neo.ai.graph.Database', () => {
     let testRun = 0;
 
     // Build an isolated tmp path for the database file tests
-    const tmpDir = path.resolve(process.cwd(), 'tmp');
+    const tmpDir = os.tmpdir();
     if (!fs.existsSync(tmpDir)) {
         fs.mkdirSync(tmpDir, { recursive: true });
     }

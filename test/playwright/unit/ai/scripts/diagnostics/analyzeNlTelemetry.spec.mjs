@@ -17,13 +17,14 @@ import {test, expect}   from '@playwright/test';
 import Neo              from 'neo.mjs/src/Neo.mjs';
 import * as core        from 'neo.mjs/src/core/_export.mjs';
 import { execFileSync } from 'child_process';
+import os               from 'node:os';
 import path             from 'path';
 import fs               from 'fs';
 import Database         from 'better-sqlite3';
 
 test.describe('Neo.ai.scripts.analyzeNlTelemetry', () => {
-    const testDbPath    = path.resolve(process.cwd(), `tmp/memory-core-test-${process.pid}.sqlite`);
-    const testRlaifDir  = path.resolve(process.cwd(), `tmp/rlaif-test-${process.pid}`);
+    const testDbPath    = path.join(os.tmpdir(), `memory-core-test-${process.pid}.sqlite`);
+    const testRlaifDir  = path.join(os.tmpdir(), `rlaif-test-${process.pid}`);
     const testRlaifPath = path.join(testRlaifDir, 'trajectories.jsonl');
     const scriptPath    = path.resolve(process.cwd(), 'ai/scripts/diagnostics/analyzeNlTelemetry.mjs');
 

@@ -51,7 +51,7 @@ function identityState(identity, seams) {
 /** @summary Accepts only a direct, non-symlink generated Chroma directory under one temp root. */
 function isGeneratedDataDir(dataDir, tempRoot, {lstatSync = fs.lstatSync} = {}) {
     try {
-        const resolved = assertSafeTemporaryPath(dataDir), stat = lstatSync(resolved);
+        const resolved = assertSafeTemporaryPath(dataDir, tempRoot), stat = lstatSync(resolved);
         return path.dirname(resolved) === path.resolve(tempRoot) && stat.isDirectory() && !stat.isSymbolicLink()
     } catch {
         return false
@@ -59,9 +59,9 @@ function isGeneratedDataDir(dataDir, tempRoot, {lstatSync = fs.lstatSync} = {}) 
 }
 
 /** @summary Accepts only this generated data directory's exact sibling log path. */
-function isGeneratedLogPath(logPath, dataDir) {
+function isGeneratedLogPath(logPath, dataDir, tempRoot = os.tmpdir()) {
     try {
-        return assertSafeTemporaryPath(logPath) === `${path.resolve(dataDir)}.log`
+        return assertSafeTemporaryPath(logPath, tempRoot) === `${path.resolve(dataDir)}.log`
     } catch {
         return false
     }
@@ -97,7 +97,7 @@ export function recordUnitChromaOwnership({
     platform = process.platform, lstartOf = defaultLstartOf,
     realpathSync = fs.realpathSync, writeFileSync = fs.writeFileSync
 }) {
-    if (platform === 'win32' || ownsDataDir !== true || !isGeneratedDataDir(dataDir, os.tmpdir()) || !isGeneratedLogPath(logPath, dataDir) ||
+    if (platform === 'win32' || ownsDataDir !== true || !isGeneratedDataDir(dataDir, os.tmpdir()) || !isGeneratedLogPath(logPath, dataDir, os.tmpdir()) ||
         processState(runnerPid, {platform}) !== 'alive' || processState(chromaPid, {platform}) !== 'alive') {
         return false
     }
@@ -155,7 +155,7 @@ export async function reapUnitChromaOrphans({
 
         const receipt = readReceipt(path.join(dataDir, RECEIPT_NAME), {lstatSync, readFileSync});
         if (!receipt || receipt.repoRoot !== canonicalRepo || path.resolve(receipt.dataDir) !== path.resolve(dataDir) ||
-            !isGeneratedDataDir(receipt.dataDir, tempRoot, {lstatSync}) || !isGeneratedLogPath(receipt.logPath, receipt.dataDir)) {
+            !isGeneratedDataDir(receipt.dataDir, tempRoot, {lstatSync}) || !isGeneratedLogPath(receipt.logPath, receipt.dataDir, tempRoot)) {
             outcomes.push({dataDir, status: 'untrusted-receipt'});
             continue
         }
@@ -203,7 +203,7 @@ export async function reapUnitChromaOrphans({
                 continue
             }
 
-            cleanupArtifacts({dataDir: receipt.dataDir, logPath: receipt.logPath, ownsDataDir: true});
+            cleanupArtifacts({dataDir: receipt.dataDir, logPath: receipt.logPath, ownsDataDir: true, tempRoot});
             outcomes.push({dataDir, status: 'reaped'});
         } finally {
             try { closeSync(lock) } catch {}

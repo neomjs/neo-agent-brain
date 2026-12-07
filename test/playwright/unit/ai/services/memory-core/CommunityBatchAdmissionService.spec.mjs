@@ -17,6 +17,7 @@ import {test, expect}         from '@playwright/test';
 import Neo                    from 'neo.mjs/src/Neo.mjs';
 import * as core              from 'neo.mjs/src/core/_export.mjs';
 import fs                     from 'fs';
+import os                     from 'node:os';
 import path                   from 'path';
 import {BATCH_SCHEMA_VERSION} from '../../../../../../ai/services/memory-core/communityBatchContract.mjs';
 import {bindCommunityCoverage} from '../../../../../../ai/services/memory-core/communityCoverageContract.mjs';
@@ -126,7 +127,7 @@ test.describe('Neo.ai.services.memory-core.CommunityBatchAdmissionService', () =
             UNIT_TEST_MODE         : process.env.UNIT_TEST_MODE
         };
 
-        const tmpDir = path.resolve(process.cwd(), 'tmp');
+        const tmpDir = os.tmpdir();
         if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, {recursive: true});
 
         testDbPath = path.join(tmpDir, `mc-batch-admission-test-${process.pid}-${Date.now()}.sqlite`);
