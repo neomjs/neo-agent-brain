@@ -5,9 +5,11 @@ import os             from 'os';
 import path           from 'path';
 
 import {
+    BIND_MOUNT_CHECK_STATE,
     evaluateRedeployPreconditions as evaluateRawRedeployPreconditions,
     INITIALIZATION_MARKER_FILENAME,
     observePrimaryStoreVolume,
+    observeProjectBindMounts,
     PRIMARY_STORE_VOLUME_NAME,
     PRIMARY_VOLUME_STATE,
     readInitializationMarker,
@@ -279,9 +281,59 @@ test.describe('redeploy preflight — the truth table (#16055 AC2/AC3/AC4)', () 
             verdictCode             : 'BUNDLE_INCOMPLETE'
         }).decision);
 
+        decisions.add(evaluateRedeployPreconditions({
+            initializeRequested: false,
+            markerPresent      : true,
+            missingBindMounts  : [{
+                service      : 'ingress',
+                containerName: 'neo-local-agent-os-ingress-1',
+                source       : '/repo/deploy/cloud/Caddyfile.local-agent-os',
+                target       : '/etc/caddy/Caddyfile',
+                remediation  : 'docker compose up -d --no-deps --force-recreate ingress'
+            }],
+            verdictCode        : 'RESTORABLE'
+        }).decision);
+
         // All decisions reachable — otherwise the table has dead rows and the coverage above is
         // measuring less than it appears to.
         expect(decisions.size).toBe(Object.keys(REDEPLOY_PREFLIGHT_DECISION).length);
+    });
+
+    test('#2104 missing host bind-mount source refuses every PROCEED_* path without writing marker', () => {
+        const missingBindMounts = [{
+            service      : 'ingress',
+            containerName: 'neo-local-agent-os-ingress-1',
+            source       : '/repo/deploy/cloud/Caddyfile.local-agent-os',
+            target       : '/etc/caddy/Caddyfile',
+            remediation  : 'docker compose -p neo-local-agent-os up -d --no-deps --force-recreate ingress'
+        }];
+
+        for (const scenario of [
+            {initializeRequested: false, markerPresent: true, verdictCode: 'RESTORABLE'},
+            {initializeRequested: false, markerPresent: false, verdictCode: 'RESTORABLE'},
+            {initializeRequested: true, markerPresent: false, primaryVolumeState: PRIMARY_VOLUME_STATE.ABSENT, verdictCode: 'NO_BUNDLES'}
+        ]) {
+            const outcome = evaluateRedeployPreconditions({
+                ...scenario,
+                missingBindMounts
+            });
+
+            expect(outcome.proceed).toBe(false);
+            expect(outcome.writeMarker).toBe(false);
+            expect(outcome.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_MISSING_BIND_MOUNT_SOURCE);
+            expect(outcome.reason).toContain('ingress (neo-local-agent-os-ingress-1)');
+            expect(outcome.reason).toContain('/repo/deploy/cloud/Caddyfile.local-agent-os');
+            expect(outcome.reason).toContain('/etc/caddy/Caddyfile');
+            expect(outcome.reason).toContain('up -d --no-deps --force-recreate ingress')
+        }
+
+        // Prior-state / missing-bundle refusals stay intact when those already refuse.
+        expect(evaluateRedeployPreconditions({
+            initializeRequested: false,
+            markerPresent      : true,
+            missingBindMounts,
+            verdictCode        : 'NO_BUNDLES'
+        }).decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_NO_VERIFIED_BUNDLE)
     });
 });
 
@@ -543,5 +595,88 @@ test.describe('redeploy preflight — wiring and marker durability (#16055 AC2)'
         expect(source).toMatch(/NEO_DEPLOY_PROJECT_NAME must be explicitly declared/);
         // The contract permits metadata observation, but no container lifecycle mutation before the gate.
         expect(source).toMatch(/read-only Docker volume metadata query/);
+    });
+
+    test('#2104 runRedeployPreflight refuses on missing host bind path and proceeds cleanly when binds are healthy', async () => {
+        const backupRoot = path.join(workRoot, 'backups');
+        const probeFn    = async () => ({
+            bundleRoot              : path.join(backupRoot, 'backup-ok'),
+            code                    : 'RESTORABLE',
+            priorStateEvidence      : true,
+            recoverySourceAuthorized: true,
+            restorable              : true,
+            rowTotal                : 100
+        });
+
+        const refused = await runRedeployPreflight({
+            backupRoot,
+            composeProject  : 'neo-local-agent-os',
+            logger          : silent,
+            probeFn,
+            bindMountProbeFn: async () => ({
+                state           : BIND_MOUNT_CHECK_STATE.MISSING_HOST_PATHS,
+                reason          : 'missing-host-bind-paths',
+                containerCount  : 5,
+                checkedBindCount: 3,
+                missingHostPaths: [{
+                    service      : 'ingress',
+                    containerName: 'neo-local-agent-os-ingress-1',
+                    source       : '/repo/deploy/cloud/Caddyfile.local-agent-os',
+                    target       : '/etc/caddy/Caddyfile',
+                    readOnly     : true,
+                    remediation  : 'docker compose -p neo-local-agent-os up -d --no-deps --force-recreate ingress'
+                }]
+            })
+        });
+
+        expect(refused.proceed).toBe(false);
+        expect(refused.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_MISSING_BIND_MOUNT_SOURCE);
+        expect(refused.bindMountState).toBe(BIND_MOUNT_CHECK_STATE.MISSING_HOST_PATHS);
+        expect(refused.bindMountContainerCount).toBe(5);
+        expect(refused.bindMountCheckedCount).toBe(3);
+        expect(refused.missingBindMounts).toHaveLength(1);
+        expect(await readInitializationMarker({backupRoot})).toBe(false);
+
+        const clean = await runRedeployPreflight({
+            backupRoot,
+            composeProject  : 'neo-local-agent-os',
+            logger          : silent,
+            probeFn,
+            bindMountProbeFn: async () => ({
+                state           : BIND_MOUNT_CHECK_STATE.CLEAN,
+                reason          : 'all-host-bind-paths-present',
+                containerCount  : 5,
+                checkedBindCount: 3,
+                missingHostPaths: []
+            })
+        });
+
+        expect(clean.proceed).toBe(true);
+        expect(clean.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.PROCEED_MARKER_RECOVERED);
+        expect(clean.bindMountState).toBe(BIND_MOUNT_CHECK_STATE.CLEAN);
+        expect(clean.missingBindMounts).toEqual([]);
+        expect(await readInitializationMarker({backupRoot})).toBe(true);
+    });
+
+    test('#2104 re-exported observeProjectBindMounts runs zero mutating Docker verbs', async () => {
+        const calls  = [];
+        const result = await observeProjectBindMounts({
+            composeProject: 'neo-local-agent-os',
+            pathExistsFn  : () => true,
+            execFileFn    : async (command, args) => {
+                calls.push({command, args});
+                return args[0] === 'ps'
+                    ? {stdout: 'neo-local-agent-os-ingress-1\tingress'}
+                    : {stdout: JSON.stringify({Mounts: [], Labels: {}})}
+            }
+        });
+
+        expect(result.state).toBe(BIND_MOUNT_CHECK_STATE.CLEAN);
+
+        const argv = calls.flatMap(call => call.args);
+
+        for (const forbidden of ['up', 'down', 'rm', 'restart', 'stop', 'start', 'exec', 'create', 'run']) {
+            expect(argv).not.toContain(forbidden)
+        }
     })
 });

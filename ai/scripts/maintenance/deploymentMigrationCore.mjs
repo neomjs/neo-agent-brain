@@ -219,6 +219,26 @@ function normalizeFinding(finding) {
 }
 
 /**
+ * @summary Formats one bind-mount drift difference into a concise diagnostic phrase.
+ * @param {Object} difference
+ * @returns {String}
+ */
+function formatBindMountDifference(difference) {
+    switch (difference?.kind) {
+        case 'missing-in-live':
+            return `missing-in-live ${difference.target} (desired '${difference.desiredSource}'${difference.desiredReadOnly ? ':ro' : ''})`;
+        case 'extra-in-live':
+            return `extra-in-live ${difference.target} (live '${difference.liveSource}'${difference.liveReadOnly ? ':ro' : ''})`;
+        case 'source-mismatch':
+            return `source-mismatch ${difference.target} (live '${difference.liveSource}' != desired '${difference.desiredSource}')`;
+        case 'read-only-mismatch':
+            return `read-only-mismatch ${difference.target} (live readOnly=${difference.liveReadOnly} != desired readOnly=${difference.desiredReadOnly})`;
+        default:
+            return `${difference?.kind || 'drift'} ${difference?.target || ''}`.trim()
+    }
+}
+
+/**
  * @summary Builds the apply gate: blockers that refuse, unchecked items that must be reported rather
  * than passed over, and informational notes.
  *
@@ -249,11 +269,12 @@ function normalizeFinding(finding) {
  * @param {Object}   config.deployedRevisions    Service name → revision string, or `null` for unreadable.
  * @param {String|null} config.targetRevision    The resolved 40-hex target, or `null` when resolution failed.
  * @param {String[]} [config.uncheckedNotes]     Entrypoint-supplied items it could not evaluate.
- * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition}`
+ * @param {Object|null} [config.bindMountReport] Optional bind-mount source & Compose drift report.
+ * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition, bindMountReport}`
  */
 export function buildMigrationPlan({
     observedEnvByService, serviceScopes, census, desiredEnv = {}, composeIdentity, deployedRevisions,
-    targetRevision, uncheckedNotes = [], observationByService = null
+    targetRevision, uncheckedNotes = [], observationByService = null, bindMountReport = null
 }) {
     const blockers         = [],
           unchecked        = [...uncheckedNotes],
@@ -502,11 +523,36 @@ export function buildMigrationPlan({
         `declared config transition on '${service}': ${entries.map(({key, from}) => `${key} (${from} -> declared)`).join(', ')}`
     ));
 
+    for (const entry of bindMountReport?.missingHostPaths || []) {
+        blockers.push({
+            kind  : 'missing-bind-mount-source',
+            key   : `${entry.service}:${entry.target}`,
+            reason: `container '${entry.containerName}' bind-mounts missing host path '${entry.source}' -> '${entry.target}' (guaranteed restart/reboot failure). Remediation: ${entry.remediation}`
+        })
+    }
+
+    for (const entry of bindMountReport?.driftedServices || []) {
+        const summary = (entry.differences || []).map(formatBindMountDifference).join('; ');
+
+        if (entry.nonRecreated) {
+            blockers.push({
+                kind  : 'bind-mount-drift',
+                key   : entry.service,
+                reason: `non-recreated service '${entry.service}' (container '${entry.containerName}') live bind mounts diverge from rendered Compose profile (${summary}). Targeted recreate: ${entry.remediation}`
+            })
+        } else {
+            notes.push(
+                `bind-mount drift on '${entry.service}' (${entry.containerName}): ${summary} — apply will reconcile on recreate`
+            )
+        }
+    }
+
     return {
         clean        : blockers.length === 0,
         blockers,
         unchecked,
         notes,
+        bindMountReport: bindMountReport ?? null,
         revisionDelta: {from: singleRunning, to: targetRevision, alreadyTarget},
         configTransition,
         contractDelta: {

@@ -12,6 +12,10 @@ import AiConfig        from '../../config.mjs';
 import {verifyLatestBackupRestorable} from './restore.mjs';
 import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
 import {
+    BIND_MOUNT_CHECK_STATE,
+    observeProjectBindMounts
+} from './bindMountDrift.mjs';
+import {
     observePrimaryStoreVolume,
     PRIMARY_STORE_VOLUME_NAME,
     PRIMARY_VOLUME_STATE
@@ -56,7 +60,13 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 
-export {observePrimaryStoreVolume, PRIMARY_STORE_VOLUME_NAME, PRIMARY_VOLUME_STATE};
+export {
+    BIND_MOUNT_CHECK_STATE,
+    observePrimaryStoreVolume,
+    observeProjectBindMounts,
+    PRIMARY_STORE_VOLUME_NAME,
+    PRIMARY_VOLUME_STATE
+};
 
 /**
  * Marker filename. A dotfile beside the bundles: same surviving mount, invisible to bundle
@@ -78,9 +88,30 @@ export const REDEPLOY_PREFLIGHT_DECISION = Object.freeze({
     PROCEED_VERIFIED                 : 'PROCEED_VERIFIED',
     REFUSE_ALREADY_INITIALIZED       : 'REFUSE_ALREADY_INITIALIZED',
     REFUSE_INCOMPLETE_RECOVERY_SOURCE: 'REFUSE_INCOMPLETE_RECOVERY_SOURCE',
+    REFUSE_MISSING_BIND_MOUNT_SOURCE : 'REFUSE_MISSING_BIND_MOUNT_SOURCE',
     REFUSE_NO_VERIFIED_BUNDLE        : 'REFUSE_NO_VERIFIED_BUNDLE',
     REFUSE_PLANE_STATE_UNKNOWN       : 'REFUSE_PLANE_STATE_UNKNOWN'
 });
+
+/**
+ * @summary Builds a refusal verdict when any plane container bind-mounts a missing host path.
+ * @param {Array<Object>} missingBindMounts Missing host bind-mount entries.
+ * @returns {{decision: String, proceed: Boolean, writeMarker: Boolean, reason: String}}
+ */
+function buildMissingBindMountRefusal(missingBindMounts) {
+    const details = missingBindMounts.map(entry => {
+        const remediation = entry.remediation ? ` (remediation: ${entry.remediation})` : '';
+
+        return `${entry.service} (${entry.containerName}): missing host bind source '${entry.source}' -> '${entry.target}'${remediation}`
+    });
+
+    return {
+        decision   : REDEPLOY_PREFLIGHT_DECISION.REFUSE_MISSING_BIND_MOUNT_SOURCE,
+        proceed    : false,
+        writeMarker: false,
+        reason     : `Missing host bind-mount source path(s) detected — cannot safely recreate or restart affected containers: ${details.join('; ')}`
+    }
+}
 
 /**
  * @summary The truth table. PURE — no filesystem, no config, no probe.
@@ -96,6 +127,7 @@ export const REDEPLOY_PREFLIGHT_DECISION = Object.freeze({
  * @param {Boolean} options.priorStateEvidence Whether the bundle proves a plane existed.
  * @param {Boolean} options.recoverySourceAuthorized Whether the bundle is complete enough to restore.
  * @param {String[]|null} [options.emptySubsystems=null] Named empty recovery substrates, when measured.
+ * @param {Array<Object>} [options.missingBindMounts=[]] Missing host bind-mount sources on plane containers.
  * @param {String} options.verdictCode A `verifyLatestBackupRestorable` code.
  * @returns {{decision: String, proceed: Boolean, writeMarker: Boolean, reason: String}}
  */
@@ -106,13 +138,15 @@ export function evaluateRedeployPreconditions({
     priorStateEvidence,
     recoverySourceAuthorized,
     emptySubsystems = null,
+    missingBindMounts = [],
     verdictCode
 }) {
     // Authorization cannot coherently exist without prior state. A malformed caller presenting
     // that cross-product cell is refused on both paths: the claim blocks initialization, while the
     // missing corroborating fact prevents an ordinary deploy.
     const bundleProvesPriorState   = priorStateEvidence === true || recoverySourceAuthorized === true,
-          bundleAuthorizesRecovery = priorStateEvidence === true && recoverySourceAuthorized === true;
+          bundleAuthorizesRecovery = priorStateEvidence === true && recoverySourceAuthorized === true,
+          hasMissingBindMounts     = Array.isArray(missingBindMounts) && missingBindMounts.length > 0;
 
     if (initializeRequested) {
         const priorEvidence = [];
@@ -152,6 +186,10 @@ export function evaluateRedeployPreconditions({
 
         // Declared first deployment: no marker, no restorable bundle, and the independent Docker
         // plane observer positively measured that the primary-store volume does not exist.
+        if (hasMissingBindMounts) {
+            return buildMissingBindMountRefusal(missingBindMounts)
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_INITIALIZING,
             proceed    : true,
@@ -162,6 +200,10 @@ export function evaluateRedeployPreconditions({
 
     // Row 4 — the ordinary verified redeploy.
     if (markerPresent && bundleAuthorizesRecovery) {
+        if (hasMissingBindMounts) {
+            return buildMissingBindMountRefusal(missingBindMounts)
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_VERIFIED,
             proceed    : true,
@@ -174,6 +216,10 @@ export function evaluateRedeployPreconditions({
     // is the anomaly rather than the deployment. Recorded rather than refused, otherwise a host that
     // lost its marker independently of its bundles could never deploy again.
     if (bundleAuthorizesRecovery) {
+        if (hasMissingBindMounts) {
+            return buildMissingBindMountRefusal(missingBindMounts)
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_MARKER_RECOVERED,
             proceed    : true,
@@ -253,6 +299,7 @@ export async function writeInitializationMarker({backupRoot, decision, fsModule 
  * @param {Object} [options.logger=console] Log sink.
  * @param {Function} [options.probeFn=verifyLatestBackupRestorable] Probe seam.
  * @param {Function} [options.primaryVolumeProbeFn=observePrimaryStoreVolume] Docker observer seam.
+ * @param {Function} [options.bindMountProbeFn=observeProjectBindMounts] Bind-mount observer seam.
  * @param {Object} [options.fsModule=fs] Filesystem seam.
  * @returns {Promise<Object>}
  */
@@ -263,18 +310,29 @@ export async function runRedeployPreflight({
     logger               = console,
     probeFn              = verifyLatestBackupRestorable,
     primaryVolumeProbeFn = observePrimaryStoreVolume,
+    bindMountProbeFn     = observeProjectBindMounts,
     fsModule             = fs
 } = {}) {
-    const resolvedRoot  = backupRoot ?? AiConfig.backupPath,
-          markerPresent = await readInitializationMarker({backupRoot: resolvedRoot, fsModule}),
-          verdict       = await probeFn({backupRoot: resolvedRoot, logger}),
-          primaryVolume = initializeRequested
+    const resolvedRoot   = backupRoot ?? AiConfig.backupPath,
+          markerPresent  = await readInitializationMarker({backupRoot: resolvedRoot, fsModule}),
+          verdict        = await probeFn({backupRoot: resolvedRoot, logger}),
+          primaryVolume  = initializeRequested
               ? await primaryVolumeProbeFn({composeProject})
               : {reason: 'not-required-for-ordinary-redeploy', state: null},
-          outcome       = evaluateRedeployPreconditions({
+          bindMountCheck = composeProject
+              ? await bindMountProbeFn({composeProject})
+              : {
+                  state           : BIND_MOUNT_CHECK_STATE.SKIPPED,
+                  reason          : 'compose-project-unavailable',
+                  containerCount  : 0,
+                  checkedBindCount: 0,
+                  missingHostPaths: []
+              },
+          outcome        = evaluateRedeployPreconditions({
               emptySubsystems         : verdict.emptySubsystems ?? null,
               initializeRequested,
               markerPresent,
+              missingBindMounts       : bindMountCheck.missingHostPaths || [],
               primaryVolumeState      : primaryVolume.state,
               priorStateEvidence      : verdict.priorStateEvidence === true,
               recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
@@ -296,6 +354,11 @@ export async function runRedeployPreflight({
         primaryVolumeName      : primaryVolume.volumeName ?? null,
         primaryVolumeReason    : primaryVolume.reason,
         primaryVolumeState     : primaryVolume.state,
+        bindMountState         : bindMountCheck.state,
+        bindMountReason        : bindMountCheck.reason,
+        bindMountContainerCount: bindMountCheck.containerCount ?? 0,
+        bindMountCheckedCount  : bindMountCheck.checkedBindCount ?? 0,
+        missingBindMounts      : bindMountCheck.missingHostPaths || [],
         // The probe's own split facts travel with the decision so a deploy log records WHY, not just
         // whether. Vector rows plus the integrity census prove prior state; the integrity-derived
         // authorization is separate.
@@ -340,6 +403,13 @@ async function main() {
         console.log(`[preflight] bundle root: ${result.backupRoot} (marker ${result.markerPresent ? 'present' : 'absent'}, probe ${result.verdictCode}${result.rowTotal === null ? '' : `, ${result.rowTotal} rows`})`);
         if (result.primaryVolumeState !== null) {
             console.log(`[preflight] primary volume: ${result.primaryVolumeState} (${result.primaryVolumeReason}${result.primaryVolumeName === null ? '' : `, ${result.primaryVolumeName}`})`);
+        }
+        if (result.bindMountState !== BIND_MOUNT_CHECK_STATE.SKIPPED) {
+            console.log(`[preflight] bind mounts: ${result.bindMountState} (${result.bindMountReason}, ${result.bindMountContainerCount} container(s), ${result.bindMountCheckedCount} bind(s), ${result.missingBindMounts.length} missing)`);
+
+            for (const entry of result.missingBindMounts) {
+                console.log(`[preflight]   missing: ${entry.service} (${entry.containerName}) '${entry.source}' -> '${entry.target}' (remediation: ${entry.remediation})`);
+            }
         }
     }
 

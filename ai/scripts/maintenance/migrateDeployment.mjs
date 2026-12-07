@@ -8,6 +8,11 @@ import {fileURLToPath}    from 'url';
 import {load as loadYaml} from 'js-yaml';
 
 import {buildMigrationPlan, formatPlan, parseObservedEnv, resolveCensus} from './deploymentMigrationCore.mjs';
+import {
+    evaluateBindMountSources,
+    evaluateComposeBindMountDrift,
+    renderComposeBindMounts
+} from './bindMountDrift.mjs';
 import {isEntryModule}                                                   from '../../services/shared/isEntryModule.mjs';
 
 /**
@@ -256,10 +261,11 @@ async function discoverProject(services, declaredProject) {
  * @returns {Promise<Object>} `{composeIdentity, deployedRevisions, unchecked, observedEnvByService}`
  */
 async function inspectPlane(project, services, revisionServices = services) {
-    const deployedRevisions    = {},
-          unchecked            = [],
-          observedEnvByService = {},
-          observationByService = {};
+    const deployedRevisions       = {},
+          unchecked               = [],
+          observedEnvByService    = {},
+          observationByService    = {},
+          observedMountsByService = {};
 
     let composeIdentity = null;
 
@@ -280,13 +286,23 @@ async function inspectPlane(project, services, revisionServices = services) {
             continue
         }
 
-        const inspected = await run('docker', ['inspect', containerName, '--format', '{{json .Config}}']);
+        const inspected = await run('docker', [
+            'inspect', containerName,
+            '--format', '{"Config":{{json .Config}},"Mounts":{{json .Mounts}}}'
+        ]);
 
         let parsedConfig = null;
 
         if (inspected.ok) {
             try {
-                parsedConfig = JSON.parse(inspected.stdout)
+                const parsed = JSON.parse(inspected.stdout);
+
+                parsedConfig = parsed?.Config ?? null;
+                observedMountsByService[service] = {
+                    service,
+                    containerName,
+                    mounts: Array.isArray(parsed?.Mounts) ? parsed.Mounts : []
+                }
             } catch (error) {
                 unchecked.push(`service '${service}': container config was not parseable JSON — ${error.message}`)
             }
@@ -319,9 +335,10 @@ async function inspectPlane(project, services, revisionServices = services) {
 
                 if (configFiles.length) {
                     composeIdentity = {
-                        project   : labels['com.docker.compose.project'] || project,
+                        project        : labels['com.docker.compose.project'] || project,
                         configFiles,
-                        workingDir: labels['com.docker.compose.project.working_dir'] || null
+                        workingDir     : labels['com.docker.compose.project.working_dir'] || null,
+                        environmentFile: labels['com.docker.compose.project.environment_file'] || null
                     }
                 }
             }
@@ -343,7 +360,14 @@ async function inspectPlane(project, services, revisionServices = services) {
         }
     }
 
-    return {composeIdentity, deployedRevisions, unchecked, observedEnvByService, observationByService}
+    return {
+        composeIdentity,
+        deployedRevisions,
+        unchecked,
+        observedEnvByService,
+        observationByService,
+        observedMountsByService
+    }
 }
 
 /**
@@ -908,7 +932,14 @@ async function main() {
         console.log(`[migrate] config cohort (discovered): ${configServices.join(', ')}`)
     }
 
-    const [{composeIdentity, deployedRevisions, unchecked, observedEnvByService, observationByService}, {revision: targetRevision, error: targetError}] = await Promise.all([
+    const [{
+        composeIdentity,
+        deployedRevisions,
+        unchecked,
+        observedEnvByService,
+        observationByService,
+        observedMountsByService
+    }, {revision: targetRevision, error: targetError}] = await Promise.all([
         inspectPlane(project, configServices, options.services),
         resolveTargetRevision(options.repoUrl, options.target)
     ]);
@@ -944,16 +975,54 @@ async function main() {
     // scope itself, so this only needs to carry the reason an operator would otherwise have to guess at.
     scopeErrors.forEach(message => unchecked.push(`declared-scope resolution: ${message}`));
 
+    const observedContainers = Object.values(observedMountsByService),
+          {containerCount, checkedBindCount, missingHostPaths} = evaluateBindMountSources(
+              observedContainers,
+              {composeIdentity}
+          ),
+          rendered = await renderComposeBindMounts({composeIdentity, composeFiles});
+
+    let driftedServices = [];
+
+    if (rendered.ok) {
+        const driftResult = evaluateComposeBindMountDrift({
+            observedContainers,
+            renderedBindMountsByService: rendered.bindMountsByService,
+            recreatedServices          : options.services,
+            composeIdentity
+        });
+
+        driftedServices = driftResult.driftedServices;
+
+        if (!rendered.interpolated && driftResult.uninterpolatedSources.length > 0) {
+            driftResult.uninterpolatedSources.forEach(({service, target, desiredSource}) => {
+                unchecked.push(
+                    `bind-mount source for '${service}' (${target}): NOT evaluated — uninterpolated Compose expression '${desiredSource}'`
+                )
+            })
+        }
+    } else {
+        unchecked.push(`bind-mount drift: NOT evaluated — ${rendered.error}`)
+    }
+
     const plan = buildMigrationPlan({
         observedEnvByService,
         observationByService,
         serviceScopes,
         census,
-        desiredEnv    : options.desiredEnv,
+        desiredEnv     : options.desiredEnv,
         composeIdentity,
         deployedRevisions,
         targetRevision,
-        uncheckedNotes: unchecked
+        uncheckedNotes : unchecked,
+        bindMountReport: {
+            missingHostPaths,
+            driftedServices,
+            containerCount,
+            checkedBindCount,
+            renderedOk  : rendered.ok,
+            interpolated: rendered.interpolated
+        }
     });
 
     console.log('');

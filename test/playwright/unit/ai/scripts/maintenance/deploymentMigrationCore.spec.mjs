@@ -1001,3 +1001,65 @@ test.describe('resolveServiceScopes — per-service consumption attribution (#21
             .toEqual(['kb-server', 'mc-server', 'orchestrator'])
     });
 });
+
+test.describe('bind-mount missing source & Compose drift gates (#2104)', () => {
+    test('flags missing-bind-mount-source and non-recreated bind-mount-drift in plan and formatPlan', () => {
+        const plan = buildMigrationPlan(createPlanInput({
+            bindMountReport: {
+                containerCount  : 4,
+                checkedBindCount: 3,
+                renderedOk      : true,
+                interpolated    : true,
+                missingHostPaths: [{
+                    service      : 'ingress',
+                    containerName: 'neo-local-agent-os-ingress-1',
+                    source       : '/repo/deploy/cloud/Caddyfile.local-agent-os',
+                    target       : '/etc/caddy/Caddyfile',
+                    readOnly     : true,
+                    remediation  : 'docker compose -p neo-local-agent-os up -d --no-deps --force-recreate ingress'
+                }],
+                driftedServices: [
+                    {
+                        service      : 'ingress',
+                        containerName: 'neo-local-agent-os-ingress-1',
+                        nonRecreated : true,
+                        differences  : [
+                            {kind: 'missing-in-live', target: '/etc/caddy', desiredSource: '/repo/deploy/cloud/ingress-local', desiredReadOnly: true},
+                            {kind: 'extra-in-live', target: '/etc/caddy/Caddyfile', liveSource: '/repo/deploy/cloud/Caddyfile.local-agent-os', liveReadOnly: true}
+                        ],
+                        remediation  : 'docker compose -p neo-local-agent-os up -d --no-deps --force-recreate ingress'
+                    },
+                    {
+                        service      : 'mc-server',
+                        containerName: 'neo-local-agent-os-mc-server-1',
+                        nonRecreated : false,
+                        differences  : [
+                            {kind: 'read-only-mismatch', target: '/app/host-edge', liveReadOnly: false, desiredReadOnly: true}
+                        ],
+                        remediation  : 'docker compose -p neo-local-agent-os up -d --no-deps --force-recreate mc-server'
+                    }
+                ]
+            }
+        }));
+
+        expect(plan.clean).toBe(false);
+        expect(plan.blockers).toEqual([
+            expect.objectContaining({
+                kind: 'missing-bind-mount-source',
+                key : 'ingress:/etc/caddy/Caddyfile'
+            }),
+            expect.objectContaining({
+                kind: 'bind-mount-drift',
+                key : 'ingress'
+            })
+        ]);
+        expect(plan.notes.some(note => note.includes("bind-mount drift on 'mc-server'") && note.includes('reconcile on recreate'))).toBe(true);
+
+        const report = formatPlan(plan);
+
+        expect(report).toContain('verdict: REFUSED');
+        expect(report).toContain('missing-bind-mount-source: ingress:/etc/caddy/Caddyfile');
+        expect(report).toContain('bind-mount-drift: ingress');
+        expect(report).toContain('up -d --no-deps --force-recreate ingress')
+    });
+});
