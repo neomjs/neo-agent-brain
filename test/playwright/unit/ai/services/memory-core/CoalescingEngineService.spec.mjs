@@ -1428,4 +1428,123 @@ test.describe('CoalescingEngineService', () => {
         });
     });
 
+    test.describe('open-work wake supersession at flush (#2162)', () => {
+        const
+            SENT_AT = '2026-12-07T00:14:44.051Z',
+            NOW_MS  = Date.parse('2026-12-07T00:17:58.000Z'),
+            NEWER   = '2026-12-07T00:17:29.198Z';
+
+        test('configure rejects non-function resolveOpenWork', () => {
+            expect(() => CoalescingEngineService.configure({
+                coalesceWindowSeconds       : 30,
+                flushRefractorySeconds      : 120,
+                flushHardCapSeconds         : 300,
+                urgentCoalesceWindowMs      : 50,
+                urgentFlushRefractorySeconds: 5
+            }, {resolveOpenWork: 'bad'})).toThrow(/resolveOpenWork/)
+        });
+
+        test('all-superseded open-work queue clears without dispatch or arming refractory', async () => {
+            const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}});
+
+            CoalescingEngineService.configure({
+                coalesceWindowSeconds       : 30,
+                flushRefractorySeconds      : 120,
+                flushHardCapSeconds         : 300,
+                urgentCoalesceWindowMs      : 50,
+                urgentFlushRefractorySeconds: 5
+            }, {
+                nowFn          : () => NOW_MS,
+                resolveOpenWork: () => ({
+                    state     : 'ok',
+                    coverage  : 'complete',
+                    observedAt: NEWER,
+                    authored  : [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}}],
+                    reviewing : []
+                })
+            });
+
+            CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                messageId: 'MESSAGE:dead-repair-ci',
+                from     : '@system',
+                sentAt   : SENT_AT,
+                openWork : {repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'repair-ci'}
+            }, 901));
+
+            await CoalescingEngineService.flushAll();
+
+            expect(deliverCalls).toHaveLength(0);
+            expect(CoalescingEngineService.coalesceState.has(sub.id)).toBe(false);
+            expect(CoalescingEngineService.lastFlushAtBySub.has(sub.id)).toBe(false)
+        });
+
+        test('mixed queue suppresses only the superseded open-work wake and delivers the surviving peer DM', async () => {
+            const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}});
+
+            CoalescingEngineService.configure({
+                coalesceWindowSeconds       : 30,
+                flushRefractorySeconds      : 120,
+                flushHardCapSeconds         : 300,
+                urgentCoalesceWindowMs      : 50,
+                urgentFlushRefractorySeconds: 5
+            }, {
+                nowFn          : () => NOW_MS,
+                resolveOpenWork: () => ({
+                    state     : 'ok',
+                    coverage  : 'complete',
+                    observedAt: NEWER,
+                    authored  : [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}}],
+                    reviewing : []
+                })
+            });
+
+            CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                messageId: 'MESSAGE:dead-repair-ci',
+                from     : '@system',
+                subject  : 'dead repair-ci',
+                sentAt   : SENT_AT,
+                openWork : {repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'repair-ci'}
+            }, 902));
+            CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                messageId: 'MESSAGE:live-peer-dm',
+                from     : '@bob',
+                subject  : 'live peer note',
+                sentAt   : SENT_AT
+            }, 903));
+
+            await CoalescingEngineService.flushAll();
+
+            expect(deliverCalls).toHaveLength(1);
+            expect(deliverCalls[0].eventData.payload.totalEvents).toBe(1);
+            expect(deliverCalls[0].eventData.payload.sourceEventIds).toEqual(['MESSAGE:live-peer-dm'])
+        });
+
+        test('throwing resolveOpenWork fails open and delivers the queued open-work wake', async () => {
+            const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}});
+
+            CoalescingEngineService.configure({
+                coalesceWindowSeconds       : 30,
+                flushRefractorySeconds      : 120,
+                flushHardCapSeconds         : 300,
+                urgentCoalesceWindowMs      : 50,
+                urgentFlushRefractorySeconds: 5
+            }, {
+                nowFn          : () => NOW_MS,
+                resolveOpenWork: () => { throw new Error('boom') }
+            });
+
+            CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                messageId: 'MESSAGE:keep-on-throw',
+                from     : '@system',
+                sentAt   : SENT_AT,
+                openWork : {repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'repair-ci'}
+            }, 904));
+
+            await CoalescingEngineService.flushAll();
+
+            expect(deliverCalls).toHaveLength(1);
+            expect(deliverCalls[0].eventData.payload.sourceEventIds).toEqual(['MESSAGE:keep-on-throw'])
+        })
+    });
+
 });

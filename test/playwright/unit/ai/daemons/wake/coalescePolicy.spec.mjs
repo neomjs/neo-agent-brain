@@ -7,14 +7,19 @@ import {
     computeQueueFlushHoldMs,
     computeUrgentFlushDelayMs,
     computeUrgentFlushHoldMs,
+    groupWakeEventsByBucket,
     isMessageWakeFresh,
+    isOpenWorkWakeSuperseded,
     isPullDigestDue,
     isUrgentWakeEnvelope,
     isUrgentWakeEvent,
     MESSAGE_WAKE_MAX_AGE_MS,
+    parseOpenWorkWakeIdentity,
+    partitionSupersededOpenWorkWakes,
     POST_FLUSH_REFRACTORY_MS,
     resolveCoalesceWindowMs
 } from '../../../../../../ai/services/memory-core/wakeCoalescePolicy.mjs';
+import {match as matchWakeTrigger} from '../../../../../../ai/services/memory-core/heartbeatPulseEvaluator.mjs';
 
 /**
  * @summary The wake-coalescing policy, pinned at the pure seam.
@@ -410,6 +415,130 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
         test('nothing pending is never due, and a zero window is due at once', () => {
             expect(isPullDigestDue({...pull, queuedAt: [], now: T0})).toBe(false);
             expect(isPullDigestDue({...pull, windowMs: 0, queuedAt: [T0], now: T0})).toBe(true)
+        })
+    });
+
+    test.describe('open-work wake supersession (#2162)', () => {
+        const
+            SENT_AT = '2026-12-07T00:14:44.051Z',
+            NEWER   = '2026-12-07T00:17:29.198Z',
+            OLDER   = '2026-12-07T00:14:29.000Z',
+            makeMsg = ({from = '@system', repo = 'neomjs/neo-agent-brain', number = 2160, kind = 'repair-ci', producerRole = 'fleet-open-work', taskId} = {}) => ({
+                id        : 'MESSAGE:ow-1',
+                label     : 'MESSAGE',
+                properties: {
+                    from,
+                    to     : '@alice',
+                    subject: `[open-work:${kind}] ${repo}#${number}`,
+                    sentAt : SENT_AT,
+                    task   : {
+                        id          : taskId ?? `open-work:${JSON.stringify([repo, number, 'a'.repeat(40), '@alice', kind, '2026-12-07T00:14:00Z'])}`,
+                        state       : 'Submitted',
+                        producerRole,
+                        kind
+                    }
+                }
+            }),
+            makeEvt = ({repo = 'neomjs/neo-agent-brain', number = 2160, kind = 'repair-ci', sentAt = SENT_AT} = {}) => ({
+                eventType: 'wake/sent_to_me',
+                payload  : {messageId: `MESSAGE:${kind}`, from: '@system', sentAt, openWork: {repo, number, kind}}
+            }),
+            makeCopy = ({state = 'ok', coverage = 'complete', observedAt = NEWER, authored = [], reviewing = []} = {}) => ({
+                state, coverage, observedAt, authored, reviewing
+            });
+
+        test('parseOpenWorkWakeIdentity accepts verified @system fleet-open-work tasks and rejects spoofed or malformed nodes', () => {
+            const validNode = makeMsg();
+
+            expect(parseOpenWorkWakeIdentity(validNode)).toEqual({repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'repair-ci'});
+            expect(parseOpenWorkWakeIdentity(makeMsg({from: '@mallory'}))).toBeNull();
+            expect(parseOpenWorkWakeIdentity(makeMsg({producerRole: 'peer'}))).toBeNull();
+            expect(parseOpenWorkWakeIdentity(makeMsg({taskId: 'open-work:{not-json'}))).toBeNull();
+            expect(parseOpenWorkWakeIdentity(makeMsg({taskId: 'open-work:["neomjs/neo",1,"h","@a","review"]'}))).toBeNull();
+
+            const matched = matchWakeTrigger(
+                {trigger: 'SENT_TO_ME', agentIdentity: '@alice', filters: {}},
+                {entity: {type: 'SENT_TO', source: validNode.id, target: '@alice'}, getNode: () => validNode, hasDeliveryReceipts: () => false},
+                {entity_type: 'edges', entity_id: 'e1', log_id: 1}
+            );
+
+            expect(matched?.payload?.openWork).toEqual({repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'repair-ci'});
+
+            const peerNode    = {id: 'MESSAGE:peer-1', label: 'MESSAGE', properties: {from: '@bob', to: '@alice', subject: 'hi', sentAt: SENT_AT}};
+            const peerMatched = matchWakeTrigger(
+                {trigger: 'SENT_TO_ME', agentIdentity: '@alice', filters: {}},
+                {entity: {type: 'SENT_TO', source: peerNode.id, target: '@alice'}, getNode: () => peerNode, hasDeliveryReceipts: () => false},
+                {entity_type: 'edges', entity_id: 'e2', log_id: 2}
+            );
+
+            expect(peerMatched?.payload).not.toHaveProperty('openWork')
+        });
+
+        test('drops superseded own-PR author and requested-reviewer wakes when holder moved to a known role/kind', () => {
+            const pendingRow  = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}};
+            const operatorRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'operator', kind: 'merge'}};
+            const liveRepair  = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'author', kind: 'repair-ci'}};
+            const liveReview  = {repo: 'neomjs/neo', number: 23602, stale: false, holder: {role: 'reviewer', kind: 'review'}};
+            const movedReview = {repo: 'neomjs/neo', number: 23602, stale: false, holder: {role: 'author', kind: 'address-changes'}};
+
+            for (const kind of ['repair-ci', 'rebase', 'address-changes', 'route-review', 'await-prerequisite']) {
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [pendingRow]}))).toBe(true);
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [operatorRow]}))).toBe(true);
+            }
+
+            expect(isOpenWorkWakeSuperseded(makeEvt({kind: 'repair-ci'}), makeCopy({authored: [liveRepair]}))).toBe(false);
+
+            // Strictly author-owned kinds absent from a complete authored snapshot prove the PR merged or closed
+            for (const kind of ['address-changes', 'route-review', 'await-prerequisite']) {
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: []}))).toBe(true);
+            }
+
+            // Requested review superseded once holder moves off reviewer/review, preserved while still live
+            expect(isOpenWorkWakeSuperseded(makeEvt({repo: 'neomjs/neo', number: 23602, kind: 'review'}), makeCopy({reviewing: [movedReview]}))).toBe(true);
+            expect(isOpenWorkWakeSuperseded(makeEvt({repo: 'neomjs/neo', number: 23602, kind: 'review'}), makeCopy({reviewing: [liveReview]}))).toBe(false)
+        });
+
+        test('fails open on incomplete, stale, equal-or-older, unknown-holder, rotation-absent, and non-holder wakes', () => {
+            const pendingRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}};
+            const staleRow   = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: true,  holder: {role: 'none', kind: null}};
+            const unknownRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'unknown', kind: null}};
+
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({state: 'stale', authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({state: 'unavailable', authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({coverage: 'partial', authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({observedAt: OLDER, authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({observedAt: SENT_AT, authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [staleRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [unknownRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt({sentAt: 'not-a-date'}), makeCopy({authored: [pendingRow]}))).toBe(false);
+
+            // Absent dual/rotation-capable kinds MUST fail open to protect outside-contributor rotation wakes
+            for (const kind of ['repair-ci', 'rebase', 'review']) {
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [], reviewing: []}))).toBe(false);
+            }
+
+            // Transition, escalation, comment, and outside kinds are never dropped
+            for (const kind of ['post-merge', 'unblocked', 'closeout', 'triage-outside', 'approve-runs', 'respond-comment', 'external-issue-reply', 'unowned', 'holder-unreachable', 'holder-silent']) {
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [pendingRow], reviewing: [pendingRow]}))).toBe(false);
+            }
+        });
+
+        test('partitionSupersededOpenWorkWakes and groupWakeEventsByBucket preserve non-superseded events in order', () => {
+            const
+                dead   = makeEvt({kind: 'repair-ci'}),
+                peer   = {eventType: 'wake/sent_to_me', payload: {messageId: 'MESSAGE:peer', from: '@bob', sentAt: SENT_AT}},
+                task   = {eventType: 'wake/task_state_changed', payload: {taskId: 'TASK:1'}},
+                copy   = makeCopy({authored: [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}}]}),
+                result = partitionSupersededOpenWorkWakes([dead, peer, task], copy);
+
+            expect(result.suppressed).toEqual([dead]);
+            expect(result.eligible).toEqual([peer, task]);
+
+            const buckets = groupWakeEventsByBucket(result.eligible);
+
+            expect(buckets.pending).toBe(2);
+            expect(buckets.messages).toHaveLength(1);
+            expect(buckets.tasks).toHaveLength(1)
         })
     })
 });

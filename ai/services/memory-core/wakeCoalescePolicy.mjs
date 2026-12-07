@@ -78,7 +78,157 @@ export const WAKE_SETTLE_EVENT_TYPE = 'wake/settle';
  */
 export const SOURCE_EVENTS_HANDLED_REASON = 'source-events-already-handled';
 
-const SETTLEABLE_SOURCE_ID_REGEX = /^(?:MESSAGE|TASK):(?!\s*$)\S+$/;
+const
+    SETTLEABLE_SOURCE_ID_REGEX    = /^(?:MESSAGE|TASK):(?!\s*$)\S+$/,
+    OPEN_WORK_TASK_PREFIX         = 'open-work:',
+    OPEN_WORK_PRODUCER_ROLE       = 'fleet-open-work',
+    OPEN_WORK_SYSTEM_SENDER       = '@system',
+    STRICT_AUTHOR_OPEN_WORK_KINDS = new Set(['address-changes', 'route-review', 'await-prerequisite']),
+    DUAL_AUTHOR_OPEN_WORK_KINDS   = new Set(['repair-ci', 'rebase']);
+
+/**
+ * @summary Extracts verified `{repo, number, kind}` identity from a `@system` Fleet open-work
+ * wake MESSAGE node, or returns `null` for non-open-work or malformed nodes.
+ * @param {Object|null} messageNode Graph MESSAGE node.
+ * @returns {{repo: String, number: Number, kind: String}|null}
+ */
+export function parseOpenWorkWakeIdentity(messageNode) {
+    const
+        props = messageNode?.properties,
+        task  = props?.task;
+
+    if (props?.from !== OPEN_WORK_SYSTEM_SENDER ||
+        task?.producerRole !== OPEN_WORK_PRODUCER_ROLE ||
+        typeof task.id !== 'string' ||
+        !task.id.startsWith(OPEN_WORK_TASK_PREFIX)
+    ) {
+        return null
+    }
+
+    let tuple;
+
+    try {
+        tuple = JSON.parse(task.id.slice(OPEN_WORK_TASK_PREFIX.length))
+    } catch {
+        return null
+    }
+
+    if (!Array.isArray(tuple) || tuple.length < 5) return null;
+
+    const [repo, number, , , kind] = tuple;
+
+    if (typeof repo !== 'string' || repo.length === 0 ||
+        !Number.isInteger(number) || number < 1 ||
+        typeof kind !== 'string' || kind.length === 0 || kind !== task.kind
+    ) {
+        return null
+    }
+
+    return {repo, number, kind}
+}
+
+/**
+ * @summary Returns whether a queued open-work wake is provably superseded by a strictly newer,
+ * complete `openWorkCopyStore` snapshot. Fails open (`false`) on any uncertainty, partial/stale
+ * coverage, unknown row holder, rotation-capable absence, or non-holder action kind.
+ * @param {Object|null} event    Wake event envelope (`wake/sent_to_me`) or flat payload.
+ * @param {Object|null} openWork Result of `openWorkCopyStore#ownOpenWorkOf` for the recipient.
+ * @returns {Boolean} `true` only when the queued open-work action is provably superseded.
+ */
+export function isOpenWorkWakeSuperseded(event, openWork) {
+    if (!event || (event.eventType && event.eventType !== 'wake/sent_to_me')) return false;
+    if (openWork?.state !== 'ok' || openWork.coverage !== 'complete')        return false;
+
+    const
+        payload      = event.payload ?? event,
+        ref          = payload?.openWork,
+        sentAt       = payload?.sentAt,
+        sentAtMs     = typeof sentAt === 'string' ? Date.parse(sentAt) : NaN,
+        observedAtMs = typeof openWork.observedAt === 'string' ? Date.parse(openWork.observedAt) : NaN;
+
+    if (!ref || typeof ref.repo !== 'string' || !Number.isInteger(ref.number) || ref.number < 1 ||
+        typeof ref.kind !== 'string' || !Number.isFinite(sentAtMs) || !Number.isFinite(observedAtMs) ||
+        observedAtMs <= sentAtMs
+    ) {
+        return false
+    }
+
+    const isStrictAuthor = STRICT_AUTHOR_OPEN_WORK_KINDS.has(ref.kind);
+
+    if (isStrictAuthor || DUAL_AUTHOR_OPEN_WORK_KINDS.has(ref.kind)) {
+        if (!Array.isArray(openWork.authored)) return false;
+
+        const row = openWork.authored.find(item => item?.repo === ref.repo && item?.number === ref.number);
+
+        if (!row) return isStrictAuthor;
+        if (row.stale === true || typeof row.holder?.role !== 'string' || row.holder.role === 'unknown') return false;
+
+        return row.holder.role !== 'author' || row.holder.kind !== ref.kind
+    }
+
+    if (ref.kind === 'review') {
+        if (!Array.isArray(openWork.reviewing)) return false;
+
+        const row = openWork.reviewing.find(item => item?.repo === ref.repo && item?.number === ref.number);
+
+        if (!row || row.stale === true || typeof row.holder?.role !== 'string' || row.holder.role === 'unknown') {
+            return false
+        }
+
+        return row.holder.role !== 'reviewer' || row.holder.kind !== 'review'
+    }
+
+    return false
+}
+
+/**
+ * @summary Partitions wake events into surviving (`eligible`) and open-work-superseded
+ * (`suppressed`) lists, preserving arrival order. Shared across push flush and pull poll paths.
+ * @param {Object[]}    events   Queued or collected wake envelopes.
+ * @param {Object|null} openWork Result of `openWorkCopyStore#ownOpenWorkOf` for the recipient.
+ * @returns {{eligible: Object[], suppressed: Object[]}}
+ */
+export function partitionSupersededOpenWorkWakes(events, openWork) {
+    if (!Array.isArray(events) || events.length === 0 || openWork?.state !== 'ok' || openWork.coverage !== 'complete') {
+        return {eligible: Array.isArray(events) ? events : [], suppressed: []}
+    }
+
+    const eligible = [], suppressed = [];
+
+    for (const event of events) {
+        (isOpenWorkWakeSuperseded(event, openWork) ? suppressed : eligible).push(event)
+    }
+
+    return {eligible, suppressed}
+}
+
+/**
+ * @summary Groups wake event envelopes by trigger bucket for digest construction.
+ * @param {Object[]} events Surviving wake event envelopes.
+ * @returns {{messages: Object[], tasks: Object[], permissions: Object[], heartbeats: Object[], pending: Number}}
+ */
+export function groupWakeEventsByBucket(events) {
+    const
+        messages    = [],
+        tasks       = [],
+        permissions = [],
+        heartbeats  = [];
+
+    for (const {eventType, payload = {}} of events) {
+        if      (eventType === 'wake/sent_to_me')         messages.push({priority: 'normal', ...payload});
+        else if (eventType === 'wake/task_state_changed') tasks.push(payload);
+        else if (eventType === 'wake/permission_granted') permissions.push(payload);
+        else if (eventType === 'wake/heartbeat_pulse')    heartbeats.push(payload);
+    }
+
+    return {
+        messages,
+        tasks,
+        permissions,
+        heartbeats,
+        pending: messages.length + tasks.length + permissions.length + heartbeats.length
+    }
+}
 
 /**
  * @summary Returns whether a wake source identifier represents a settleable mailbox message or task.
