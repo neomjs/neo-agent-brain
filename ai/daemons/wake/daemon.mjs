@@ -634,6 +634,29 @@ function daemonHasDeliveryReceipts(messageId, edgesMap) {
 }
 
 /**
+ * @summary Builds the shared policy arguments for a subscription's arm-time and flush-time timing checks.
+ * @param {String} subId
+ * @param {Object} subscription
+ * @param {Object} state
+ * @returns {Object}
+ * @private
+ */
+function buildCoalescePolicyInput(subId, subscription, state) {
+    return {
+        now          : Date.now(),
+        windowMs     : resolveCoalesceWindowMs({
+            overrideSeconds: subscription.properties?.harnessTargetMetadata?.coalesceWindow,
+            defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds,
+            capMs          : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
+        }),
+        firstQueuedAt: state.firstQueuedAt,
+        lastFlushAt  : lastFlushAtBySub[subId] ?? 0,
+        refractoryMs : AiConfig.orchestrator.wakeDispatch.flushRefractorySeconds * 1000,
+        capMs        : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
+    };
+}
+
+/**
  * Queues an event for coalescing.
  * Applies tuple-based deduplication (type + identity-tuple) to prevent duplicate
  * wake event triggers within a single coalescing window.
@@ -693,28 +716,16 @@ function queueEvent(subscription, eventPayload, watermarkResetCeiling = 0, water
     // All three decisions are pure policy in ../../services/memory-core/wakeCoalescePolicy.mjs; the window default is the
     // AiConfig leaf (per-subscription override unchanged; 0 = explicit immediate dispatch,
     // exempt from refractory and cap by contract).
-    const windowMs = resolveCoalesceWindowMs({
-        overrideSeconds: subscription.properties?.harnessTargetMetadata?.coalesceWindow,
-        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds,
-        capMs          : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
-    });
+    const state       = coalesceState[subId],
+          policyInput = buildCoalescePolicyInput(subId, subscription, state);
 
-    if (windowMs === 0) {
+    if (policyInput.windowMs === 0) {
         flushSubscription(subId);
     } else {
-        const state = coalesceState[subId];
-
         clearTimeout(state.timer);
         state.timer = setTimeout(() => {
             flushSubscription(subId);
-        }, computeFlushDelayMs({
-            now          : Date.now(),
-            windowMs,
-            firstQueuedAt: state.firstQueuedAt,
-            lastFlushAt  : lastFlushAtBySub[subId] ?? 0,
-            refractoryMs : AiConfig.orchestrator.wakeDispatch.flushRefractorySeconds * 1000,
-            capMs        : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
-        }));
+        }, computeFlushDelayMs(policyInput));
     }
 }
 
@@ -820,19 +831,7 @@ async function flushSubscription(subId) {
     // seen a delivery that CONFIRMED after arming — canonically, events queued while the previous
     // digest was in flight. Re-armed to the boundary here (cap still beats refractory), those
     // events land as the NEXT properly-spaced digest instead of a back-to-back double prompt.
-    const flushWindowMs = resolveCoalesceWindowMs({
-        overrideSeconds: state.subscription.properties?.harnessTargetMetadata?.coalesceWindow,
-        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds,
-        capMs          : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
-    });
-    const holdMs = computeFlushHoldMs({
-        now          : Date.now(),
-        windowMs     : flushWindowMs,
-        firstQueuedAt: state.firstQueuedAt,
-        lastFlushAt  : lastFlushAtBySub[subId] ?? 0,
-        refractoryMs : AiConfig.orchestrator.wakeDispatch.flushRefractorySeconds * 1000,
-        capMs        : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
-    });
+    const holdMs = computeFlushHoldMs(buildCoalescePolicyInput(subId, state.subscription, state));
 
     if (holdMs > 0) {
         state.timer = setTimeout(() => flushSubscription(subId), holdMs);
