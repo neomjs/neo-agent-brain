@@ -658,6 +658,40 @@ test.describe('redeploy preflight — wiring and marker durability (#16055 AC2)'
         expect(await readInitializationMarker({backupRoot})).toBe(true);
     });
 
+    test('#2104 runRedeployPreflight skips bindMountProbeFn when bundle preconditions already refuse', async () => {
+        let bindMountCalls = 0;
+
+        const backupRoot = path.join(workRoot, 'backups');
+        const result     = await runRedeployPreflight({
+            backupRoot,
+            composeProject     : 'neo-agent-os',
+            initializeRequested: false,
+            logger             : silent,
+            probeFn            : async () => ({
+                code                    : 'NO_BUNDLES',
+                reason                  : 'none',
+                priorStateEvidence      : false,
+                recoverySourceAuthorized: false,
+                restorable              : false
+            }),
+            bindMountProbeFn   : async () => {
+                bindMountCalls++;
+                return {
+                    state           : BIND_MOUNT_CHECK_STATE.CLEAN,
+                    reason          : 'unexpected',
+                    containerCount  : 0,
+                    checkedBindCount: 0,
+                    missingHostPaths: []
+                }
+            }
+        });
+
+        expect(result.proceed).toBe(false);
+        expect(result.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_NO_VERIFIED_BUNDLE);
+        expect(result.bindMountState).toBe(BIND_MOUNT_CHECK_STATE.SKIPPED);
+        expect(bindMountCalls).toBe(0);
+    });
+
     test('#2104 re-exported observeProjectBindMounts runs zero mutating Docker verbs', async () => {
         const calls  = [];
         const result = await observeProjectBindMounts({

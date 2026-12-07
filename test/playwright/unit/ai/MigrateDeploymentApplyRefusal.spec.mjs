@@ -51,11 +51,14 @@ async function runApply({dirty, configFiles = '/x/docker-compose.yml,/x/docker-c
     const inspectJson = path.join(workDir, 'inspect.json');
 
     await fs.writeJson(inspectJson, {
-        Env   : declared.map(key => `${key}=fixture-value`),
-        Labels: {
-            'com.docker.compose.project'             : 'probe-project',
-            'com.docker.compose.project.config_files': configFiles
-        }
+        Config: {
+            Env   : declared.map(key => `${key}=fixture-value`),
+            Labels: {
+                'com.docker.compose.project'             : 'probe-project',
+                'com.docker.compose.project.config_files': configFiles
+            }
+        },
+        Mounts: []
     });
 
     const dockerStub = `#!/bin/bash

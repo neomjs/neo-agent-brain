@@ -313,31 +313,53 @@ export async function runRedeployPreflight({
     bindMountProbeFn     = observeProjectBindMounts,
     fsModule             = fs
 } = {}) {
-    const resolvedRoot   = backupRoot ?? AiConfig.backupPath,
-          markerPresent  = await readInitializationMarker({backupRoot: resolvedRoot, fsModule}),
-          verdict        = await probeFn({backupRoot: resolvedRoot, logger}),
-          primaryVolume  = initializeRequested
+    const resolvedRoot  = backupRoot ?? AiConfig.backupPath,
+          markerPresent = await readInitializationMarker({backupRoot: resolvedRoot, fsModule}),
+          verdict       = await probeFn({backupRoot: resolvedRoot, logger}),
+          primaryVolume = initializeRequested
               ? await primaryVolumeProbeFn({composeProject})
               : {reason: 'not-required-for-ordinary-redeploy', state: null},
-          bindMountCheck = composeProject
-              ? await bindMountProbeFn({composeProject})
-              : {
-                  state           : BIND_MOUNT_CHECK_STATE.SKIPPED,
-                  reason          : 'compose-project-unavailable',
-                  containerCount  : 0,
-                  checkedBindCount: 0,
-                  missingHostPaths: []
-              },
-          outcome        = evaluateRedeployPreconditions({
+          preBindOutcome = evaluateRedeployPreconditions({
               emptySubsystems         : verdict.emptySubsystems ?? null,
               initializeRequested,
               markerPresent,
-              missingBindMounts       : bindMountCheck.missingHostPaths || [],
+              missingBindMounts       : [],
               primaryVolumeState      : primaryVolume.state,
               priorStateEvidence      : verdict.priorStateEvidence === true,
               recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
               verdictCode             : verdict.code
-          });
+          }),
+          // Do not invoke Docker for bind-mount checks when bundle/prior-state preconditions already
+          // refuse: an ordinary redeploy without a verified bundle must fail BEFORE touching Docker.
+          bindMountCheck = !preBindOutcome.proceed
+              ? {
+                  state           : BIND_MOUNT_CHECK_STATE.SKIPPED,
+                  reason          : 'preconditions-refused-before-bind-mount-check',
+                  containerCount  : 0,
+                  checkedBindCount: 0,
+                  missingHostPaths: []
+              }
+              : (composeProject
+                  ? await bindMountProbeFn({composeProject})
+                  : {
+                      state           : BIND_MOUNT_CHECK_STATE.SKIPPED,
+                      reason          : 'compose-project-unavailable',
+                      containerCount  : 0,
+                      checkedBindCount: 0,
+                      missingHostPaths: []
+                  }),
+          outcome        = preBindOutcome.proceed
+              ? evaluateRedeployPreconditions({
+                  emptySubsystems         : verdict.emptySubsystems ?? null,
+                  initializeRequested,
+                  markerPresent,
+                  missingBindMounts       : bindMountCheck.missingHostPaths || [],
+                  primaryVolumeState      : primaryVolume.state,
+                  priorStateEvidence      : verdict.priorStateEvidence === true,
+                  recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
+                  verdictCode             : verdict.code
+              })
+              : preBindOutcome;
 
     if (outcome.proceed && outcome.writeMarker) {
         await writeInitializationMarker({backupRoot: resolvedRoot, decision: outcome.decision, fsModule});
