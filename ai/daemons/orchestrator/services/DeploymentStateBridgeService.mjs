@@ -5,7 +5,6 @@ import Base         from 'neo.mjs/src/core/Base.mjs';
 import AiConfig     from '../../../config.mjs';
 import {
     fetchEmbeddingLaneSlots,
-    fetchLmsLoadedModels,
     fetchOpenAiCompatibleModelIds,
     getOpenAiCompatibleHost,
     PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION,
@@ -1277,8 +1276,7 @@ export class DeploymentStateBridgeService extends Base {
             return await probe({
                 roles,
                 timeoutMs,
-                fetchLmsLoadedModelsFn: fetchLmsLoadedModels,
-                now                   : () => observedAt
+                now: () => observedAt
             })
         } catch {
             return null

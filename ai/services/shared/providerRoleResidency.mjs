@@ -18,17 +18,7 @@ import {readSecretCarrier} from './secretCarrier.mjs';
 
 const
     OLLAMA_PINNED_HORIZON_MS         = 10 * 365 * 86400 * 1000,
-    LM_STUDIO_HTTP_FALLBACK_STATUSES = new Set([404, 405, 501]),
-    LOOPBACK_HOSTNAMES               = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
-/**
- * @summary Returns whether a parsed URL hostname targets the local loopback interface.
- * @param {String} hostname Parsed URL hostname.
- * @returns {Boolean}
- */
-function isLoopbackHostname(hostname) {
-    return LOOPBACK_HOSTNAMES.has(String(hostname || '').toLowerCase())
-}
+    LM_STUDIO_HTTP_FALLBACK_STATUSES = new Set([404, 405, 501]);
 
 /**
  * @summary Closed vocabulary of per-role provider residency states.
@@ -217,78 +207,6 @@ function readExplicitTtlField(...sources) {
     }
 
     return {present: false, ttlMs: undefined}
-}
-
-/**
- * @summary Merges loopback `lms ps --json` TTL metadata onto HTTP-observed LM Studio rows only when
- *          the CLI inventory reconciles 1:1 with the configured endpoint's HTTP inventory.
- *
- * Keeps loaded membership (`id`, `modelKey`) and shape (`contextLength`) strictly bound to the
- * configured HTTP endpoint. Any disagreeing, partial, extra, or shape-conflicting CLI inventory is
- * discarded so a separate local LM Studio instance can never mark an HTTP-loaded model `missing` or
- * manufacture residency for an unloaded model.
- *
- * @param {Array<Object>} httpLoadedModels Authoritative loaded rows parsed from the endpoint's HTTP API.
- * @param {Array<Object>} cliRows Loaded rows returned by `lms ps --json`.
- * @returns {Array<Object>} HTTP rows, with CLI `ttlMs` attached only for 1:1 attributed instances.
- */
-function reconcileLoopbackLmsCliPinMetadata(httpLoadedModels, cliRows) {
-    if (!Array.isArray(httpLoadedModels) || httpLoadedModels.length === 0 ||
-        !Array.isArray(cliRows) || cliRows.length !== httpLoadedModels.length
-    ) {
-        return httpLoadedModels
-    }
-
-    const usedCliIndices = new Set();
-    const enriched       = [];
-
-    for (const httpRow of httpLoadedModels) {
-        const candidateIndices = [];
-
-        for (let i = 0; i < cliRows.length; i++) {
-            if (usedCliIndices.has(i)) {
-                continue
-            }
-
-            const cliRow = cliRows[i];
-
-            if (!cliRow || typeof cliRow !== 'object' || cliRow.id !== httpRow.id) {
-                continue
-            }
-
-            if (typeof httpRow.modelKey === 'string' && httpRow.modelKey &&
-                typeof cliRow.modelKey === 'string' && cliRow.modelKey &&
-                cliRow.modelKey !== httpRow.modelKey
-            ) {
-                continue
-            }
-
-            if (Number.isFinite(httpRow.contextLength) && Number.isFinite(cliRow.contextLength) &&
-                cliRow.contextLength !== httpRow.contextLength
-            ) {
-                continue
-            }
-
-            candidateIndices.push(i)
-        }
-
-        if (candidateIndices.length !== 1) {
-            return httpLoadedModels
-        }
-
-        const matchedIdx = candidateIndices[0];
-        usedCliIndices.add(matchedIdx);
-
-        const cliTtl = readExplicitTtlField(cliRows[matchedIdx]);
-
-        if (!Object.hasOwn(httpRow, 'ttlMs') && cliTtl.present) {
-            enriched.push({...httpRow, ttlMs: cliTtl.ttlMs})
-        } else {
-            enriched.push({...httpRow})
-        }
-    }
-
-    return usedCliIndices.size === cliRows.length ? enriched : httpLoadedModels
 }
 
 /**
@@ -787,15 +705,20 @@ async function probeOllamaHost({host, timeoutMs, fetchFn}) {
 /**
  * @summary Probes an OpenAI-compatible host once, separating LM Studio residency from external endpoints.
  * @probeDisposition intervention (abort-in-flight)
+ *
+ * Uses only the configured endpoint's HTTP responses (`/api/v1/models`, `/api/v0/models`, `/v1/models`)
+ * so loaded membership, context length, and pin metadata remain strictly endpoint-attributed. When LM
+ * Studio's HTTP payload omits `ttl_ms`, `pinned` stays `null` rather than inferring from an
+ * unattributable local `lms ps --json` CLI invocation.
+ *
  * @param {Object} options
  * @param {String} options.host OpenAI-compatible base URL.
  * @param {String|null} [options.apiKey=null] Optional bearer token.
  * @param {Number} options.timeoutMs Request deadline in ms.
  * @param {Function} options.fetchFn Fetch implementation.
- * @param {Function|null} [options.fetchLmsLoadedModelsFn=null] Optional local `lms ps` probe seam.
  * @returns {Promise<{kind: 'lm-studio', loadedModels: Array<Object>}|{kind: 'external'}|{kind: 'error', reason: String}>}
  */
-async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetchLmsLoadedModelsFn}) {
+async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn}) {
     let parsedUrl;
 
     try {
@@ -807,7 +730,6 @@ async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetc
     const
         baseOrigin  = parsedUrl.origin,
         isRootPath  = parsedUrl.pathname === '/' || parsedUrl.pathname === '',
-        isLoopback  = isLoopbackHostname(parsedUrl.hostname),
         trimmedHost = host.replace(/\/+$/, ''),
         headers     = apiKey ? {authorization: `Bearer ${apiKey}`} : undefined,
         requestInit = () => ({
@@ -815,27 +737,6 @@ async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetc
             ...(headers ? {headers} : {}),
             signal: AbortSignal.timeout(timeoutMs)
         });
-
-    // Enrich confirmed loopback LM Studio rows with `lms ps --json` TTL metadata only when the CLI
-    // inventory reconciles 1:1 with the configured endpoint's HTTP rows. Membership and shape stay
-    // bound to the configured HTTP endpoint so a disagreeing CLI never marks a model missing/resident.
-    const maybeEnrichLoopbackLms = async httpLoadedModels => {
-        if (!isLoopback || typeof fetchLmsLoadedModelsFn !== 'function' ||
-            !Array.isArray(httpLoadedModels) || httpLoadedModels.length === 0
-        ) {
-            return httpLoadedModels
-        }
-
-        try {
-            const cliRows = await fetchLmsLoadedModelsFn({host: baseOrigin, timeoutMs});
-
-            return reconcileLoopbackLmsCliPinMetadata(httpLoadedModels, cliRows)
-        } catch {
-            // Containerized or CLI-less hosts fall back cleanly to the HTTP rows already read.
-        }
-
-        return httpLoadedModels
-    };
 
     try {
         if (isRootPath) {
@@ -845,7 +746,7 @@ async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetc
                 const loadedModels = parseLmStudioV1Models(await v1Response.json());
 
                 if (loadedModels !== null) {
-                    return {kind: 'lm-studio', loadedModels: await maybeEnrichLoopbackLms(loadedModels)}
+                    return {kind: 'lm-studio', loadedModels}
                 }
             } else if (!LM_STUDIO_HTTP_FALLBACK_STATUSES.has(v1Response.status)) {
                 return {kind: 'error', reason: `LM Studio /api/v1/models returned HTTP ${v1Response.status}`}
@@ -857,7 +758,7 @@ async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetc
                 const loadedModels = parseLmStudioV0Models(await v0Response.json());
 
                 if (loadedModels !== null) {
-                    return {kind: 'lm-studio', loadedModels: await maybeEnrichLoopbackLms(loadedModels)}
+                    return {kind: 'lm-studio', loadedModels}
                 }
             } else if (!LM_STUDIO_HTTP_FALLBACK_STATUSES.has(v0Response.status)) {
                 return {kind: 'error', reason: `LM Studio /api/v0/models returned HTTP ${v0Response.status}`}
@@ -886,18 +787,16 @@ async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetc
  *
  * @param {Object} options
  * @param {{chat: Object, embedding: Object}} options.roles Resolved role specs from {@link resolveConfiguredRoleSpecs}.
- * @param {Number} options.timeoutMs HTTP / CLI probe timeout in milliseconds.
+ * @param {Number} options.timeoutMs HTTP probe timeout in milliseconds.
  * @param {Function} [options.fetchFn=fetch] Fetch implementation for deterministic tests.
- * @param {Function|null} [options.fetchLmsLoadedModelsFn=null] Optional `lms ps` probe seam.
  * @param {Function|Number|Date|String} [options.now=Date.now] Clock source or timestamp.
  * @returns {Promise<{schemaVersion: Number, recordType: String, observedAt: String, roles: {chat: Object, embedding: Object}}>}
  */
 export async function observeProviderRoleResidency({
     roles,
     timeoutMs,
-    fetchFn                = fetch,
-    fetchLmsLoadedModelsFn = null,
-    now                    = Date.now
+    fetchFn = fetch,
+    now     = Date.now
 }) {
     const
         {nowMs, observedAt} = resolveInstant(now),
@@ -1005,7 +904,7 @@ export async function observeProviderRoleResidency({
 
             const probe = await getCachedProbe(
                 `openAiCompatible::${host}`,
-                () => probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetchLmsLoadedModelsFn})
+                () => probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn})
             );
 
             if (probe.kind === 'lm-studio') {

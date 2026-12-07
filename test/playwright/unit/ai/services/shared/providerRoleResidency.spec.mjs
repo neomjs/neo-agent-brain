@@ -394,45 +394,36 @@ test.describe('providerRoleResidency (#461)', () => {
         expect(v1Result.roles.chat).toMatchObject({state: 'resident', pinned: null, ttlMs: null, contextLength: 131072});
         expect(v1Result.roles.embedding.state).toBe('missing');
 
-        // Loopback LM Studio enriched by `lms ps --json` reports verified pinned (ttlMs: null) vs transient (ttlMs > 0).
-        const enriched = await observeProviderRoleResidency({
+        // LM Studio HTTP payload with explicit ttl_ms reports verified pinned (ttl_ms: null) vs transient (ttl_ms > 0).
+        const explicitHttpTtl = await observeProviderRoleResidency({
             roles,
-            timeoutMs             : 2000,
-            now                   : () => NOW_MS,
-            fetchLmsLoadedModelsFn: async () => [
-                {id: 'google/gemma-4-26b-a4b', contextLength: 131072, ttlMs: null},
-                {id: 'text-embedding-qwen3-embedding-8b', contextLength: 32768, ttlMs: 300000}
-            ],
-            fetchFn: async () => makeResponse({
+            timeoutMs: 2000,
+            now      : () => NOW_MS,
+            fetchFn  : async () => makeResponse({
                 body: {
                     models: [
                         {
                             key             : 'google/gemma-4-26b-a4b',
-                            loaded_instances: [{id: 'google/gemma-4-26b-a4b', config: {context_length: 131072}}]
+                            loaded_instances: [{id: 'google/gemma-4-26b-a4b', config: {context_length: 131072}, ttl_ms: null}]
                         },
                         {
                             key             : 'text-embedding-qwen3-embedding-8b',
-                            loaded_instances: [{id: 'text-embedding-qwen3-embedding-8b', config: {context_length: 32768}}]
+                            loaded_instances: [{id: 'text-embedding-qwen3-embedding-8b', config: {context_length: 32768}, ttl_ms: 300000}]
                         }
                     ]
                 }
             })
         });
-        expect(enriched.roles.chat).toMatchObject({state: 'resident', pinned: true, ttlMs: null});
-        expect(enriched.roles.embedding).toMatchObject({state: 'transient', pinned: false, ttlMs: 300000});
+        expect(explicitHttpTtl.roles.chat).toMatchObject({state: 'resident', pinned: true, ttlMs: null});
+        expect(explicitHttpTtl.roles.embedding).toMatchObject({state: 'transient', pinned: false, ttlMs: 300000});
 
-        // Fallback from /api/v1/models 404 -> /api/v0/models 200 (also tests ENOENT from lms CLI)
+        // Fallback from /api/v1/models 404 -> /api/v0/models 200
         const v0Calls  = [];
         const v0Result = await observeProviderRoleResidency({
             roles,
-            timeoutMs             : 2000,
-            now                   : () => NOW_MS,
-            fetchLmsLoadedModelsFn: async () => {
-                const err = new Error('spawn lms ENOENT');
-                err.code = 'ENOENT';
-                throw err
-            },
-            fetchFn: async url => {
+            timeoutMs: 2000,
+            now      : () => NOW_MS,
+            fetchFn  : async url => {
                 v0Calls.push(url);
                 if (url.endsWith('/api/v1/models')) {
                     return makeResponse({ok: false, status: 404})
@@ -452,7 +443,7 @@ test.describe('providerRoleResidency (#461)', () => {
             'http://127.0.0.1:1234/api/v1/models',
             'http://127.0.0.1:1234/api/v0/models'
         ]);
-        expect(v0Result.roles.chat.state).toBe('resident');
+        expect(v0Result.roles.chat).toMatchObject({state: 'resident', pinned: null});
         expect(v0Result.roles.embedding.state).toBe('mis-shaped');
     });
 
@@ -480,7 +471,6 @@ test.describe('providerRoleResidency (#461)', () => {
         // 2. Pathed remote OpenAI-compatible host goes straight to `${host}/v1/models` (never sprays Bearer
         //    tokens to unrelated root `/api/v1/models` paths) and classifies as `external`, NEVER `resident`.
         const remoteCalls = [];
-        let   lmsCalled   = false;
         const remoteRoles = resolveConfiguredRoleSpecs({
             modelProvider    : 'openAiCompatible',
             embeddingProvider: 'gemini',
@@ -494,17 +484,15 @@ test.describe('providerRoleResidency (#461)', () => {
         });
 
         const remoteOk = await observeProviderRoleResidency({
-            roles                 : remoteRoles,
-            timeoutMs             : 2000,
-            now                   : () => NOW_MS,
-            fetchLmsLoadedModelsFn: async () => { lmsCalled = true; return [] },
-            fetchFn               : async (url, init) => {
+            roles    : remoteRoles,
+            timeoutMs: 2000,
+            now      : () => NOW_MS,
+            fetchFn  : async (url, init) => {
                 remoteCalls.push({url, auth: init?.headers?.authorization ?? null});
                 return makeResponse({body: {object: 'list', data: [{id: 'gemini-3.8-flash', object: 'model'}]}})
             }
         });
 
-        expect(lmsCalled).toBe(false);
         expect(remoteCalls).toEqual([
             {url: 'https://generativelanguage.googleapis.com/v1beta/openai/v1/models', auth: 'Bearer remote-test-token'}
         ]);
@@ -720,11 +708,11 @@ test.describe('providerRoleResidency (#461)', () => {
         }
     });
 
-    test('Cycle-1 RA-1: conflicting or unrelated loopback CLI inventory never alters HTTP endpoint membership or shape', async () => {
-        const makeRoles = model => ({
+    test('RA-1 endpoint attribution: two loopback LM Studio ports stay isolated and never borrow unattributed CLI pin metadata', async () => {
+        const makeRoles = (host, model, requiredContextLength = 8192) => ({
             chat: {
-                role: 'chat', provider: 'openAiCompatible', host: 'http://127.0.0.1:1234',
-                model, requiredContextLength: 32768, apiKey: null, apiKeyError: null
+                role: 'chat', provider: 'openAiCompatible', host,
+                model, requiredContextLength, apiKey: null, apiKeyError: null
             },
             embedding: {
                 role: 'embedding', provider: 'gemini', host: null,
@@ -732,7 +720,9 @@ test.describe('providerRoleResidency (#461)', () => {
             }
         });
 
-        const httpWithModelA = async url => {
+        // Two loopback LM Studio servers both list model-a at context 8192:
+        // port 1234 explicitly reports HTTP ttl_ms: null; port 2234 omits ttl_ms completely.
+        const twoPortFetch = async url => {
             if (url === 'http://127.0.0.1:1234/api/v1/models') {
                 return {
                     ok    : true,
@@ -740,7 +730,19 @@ test.describe('providerRoleResidency (#461)', () => {
                     json  : async () => ({
                         models: [{
                             key             : 'model-a',
-                            loaded_instances: [{id: 'model-a', config: {context_length: 32768}}]
+                            loaded_instances: [{id: 'model-a', config: {context_length: 8192}, ttl_ms: null}]
+                        }]
+                    })
+                }
+            }
+            if (url === 'http://127.0.0.1:2234/api/v1/models') {
+                return {
+                    ok    : true,
+                    status: 200,
+                    json  : async () => ({
+                        models: [{
+                            key             : 'model-a',
+                            loaded_instances: [{id: 'model-a', config: {context_length: 8192}}]
                         }]
                     })
                 }
@@ -748,61 +750,57 @@ test.describe('providerRoleResidency (#461)', () => {
             return {ok: false, status: 404, json: async () => ({})}
         };
 
-        // Disagreeing CLI returning only model-b must NOT mark HTTP-resident model-a missing
-        const conflictObs = await observeProviderRoleResidency({
-            roles                 : makeRoles('model-a'),
+        let unattributedCliCalled = false;
+        const unattributedCliSeam = async () => {
+            unattributedCliCalled = true;
+            return [{id: 'model-a', modelKey: 'model-a', contextLength: 8192, ttlMs: null}]
+        };
+
+        // Port 1234 supplied explicit HTTP ttl_ms: null => verified pinned: true
+        const port1234Obs = await observeProviderRoleResidency({
+            roles                 : makeRoles('http://127.0.0.1:1234', 'model-a'),
             timeoutMs             : 2000,
-            fetchFn               : httpWithModelA,
-            fetchLmsLoadedModelsFn: async () => [{id: 'model-b', modelKey: 'model-b', contextLength: 32768, ttlMs: null}],
+            fetchFn               : twoPortFetch,
+            fetchLmsLoadedModelsFn: unattributedCliSeam,
             now                   : () => NOW_MS
         });
-        expect(conflictObs.roles.chat).toMatchObject({
+        expect(port1234Obs.roles.chat).toMatchObject({
             state        : 'resident',
-            contextLength: 32768,
-            pinned       : null,
+            contextLength: 8192,
+            pinned       : true,
+            ttlMs        : null,
             adapter      : 'lm-studio'
         });
 
-        // Empty HTTP endpoint + non-empty CLI must NOT fabricate residency for model-b
+        // Port 2234 omitted HTTP ttl_ms => resident with pinned: null (never borrows pin state from port 1234 or CLI)
+        const port2234Obs = await observeProviderRoleResidency({
+            roles                 : makeRoles('http://127.0.0.1:2234', 'model-a'),
+            timeoutMs             : 2000,
+            fetchFn               : twoPortFetch,
+            fetchLmsLoadedModelsFn: unattributedCliSeam,
+            now                   : () => NOW_MS
+        });
+        expect(port2234Obs.roles.chat).toMatchObject({
+            state        : 'resident',
+            contextLength: 8192,
+            pinned       : null,
+            ttlMs        : null,
+            adapter      : 'lm-studio'
+        });
+        expect(unattributedCliCalled).toBe(false);
+
+        // Empty HTTP endpoint never fabricates residency from any external/CLI inventory
         const emptyHttpObs = await observeProviderRoleResidency({
-            roles    : makeRoles('model-b'),
+            roles    : makeRoles('http://127.0.0.1:2234', 'model-b'),
             timeoutMs: 2000,
-            fetchFn  : async url => url === 'http://127.0.0.1:1234/api/v1/models'
+            fetchFn  : async url => url === 'http://127.0.0.1:2234/api/v1/models'
                 ? {ok: true, status: 200, json: async () => ({models: []})}
                 : {ok: false, status: 404, json: async () => ({})},
-            fetchLmsLoadedModelsFn: async () => [{id: 'model-b', modelKey: 'model-b', contextLength: 32768, ttlMs: null}],
+            fetchLmsLoadedModelsFn: unattributedCliSeam,
             now                   : () => NOW_MS
         });
         expect(emptyHttpObs.roles.chat.state).toBe('missing');
-
-        // Shape-disagreeing CLI must NOT override HTTP contextLength or attribute pinned
-        const shapeConflictObs = await observeProviderRoleResidency({
-            roles                 : makeRoles('model-a'),
-            timeoutMs             : 2000,
-            fetchFn               : httpWithModelA,
-            fetchLmsLoadedModelsFn: async () => [{id: 'model-a', modelKey: 'model-a', contextLength: 4096, ttlMs: null}],
-            now                   : () => NOW_MS
-        });
-        expect(shapeConflictObs.roles.chat).toMatchObject({
-            state        : 'resident',
-            contextLength: 32768,
-            pinned       : null
-        });
-
-        // 1:1 matching CLI inventory attributes pin metadata while keeping HTTP shape
-        const matchedCliObs = await observeProviderRoleResidency({
-            roles                 : makeRoles('model-a'),
-            timeoutMs             : 2000,
-            fetchFn               : httpWithModelA,
-            fetchLmsLoadedModelsFn: async () => [{id: 'model-a', modelKey: 'model-a', contextLength: 32768, ttlMs: null}],
-            now                   : () => NOW_MS
-        });
-        expect(matchedCliObs.roles.chat).toMatchObject({
-            state        : 'resident',
-            contextLength: 32768,
-            pinned       : true,
-            ttlMs        : null
-        });
+        expect(unattributedCliCalled).toBe(false);
     });
 
     test('Cycle-1 RA-2: LM Studio HTTP null vs omitted vs malformed TTL and Ollama omitted/malformed expiry', () => {
