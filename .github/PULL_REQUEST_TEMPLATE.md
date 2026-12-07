@@ -13,6 +13,9 @@ Resolves #
 <!-- Rate achieved vs required Evidence Level L1-L4 (L1 static/docs, L2 unit/spec tests, L3 live probe, L4 operator handoff; see https://github.com/neomjs/neo-agent-brain/blob/dev/learn/agentos/process/evidence-ladder.md): -->
 Evidence: L<X> (<what you ran locally or in CI>) -> L<Y> required (<ticket ACs>).
 
+<!-- Accretion Defense (D#2177 Option E1): state net LOC (tests included) and the superseded layer replaced or removed, or `none — <why>`. -->
+Deletes: <net LOC incl. tests> — <layer replaced/removed, or none — why>
+
 ## AC Evidence
 | AC | Proof |
 |---|---|
