@@ -2764,7 +2764,7 @@ class VectorService extends Base {
         const failedBatches  = embedResult.failedBatches || [];
         const poisonedChunks = embedResult.poisonedChunks || [];
         const replacedIds    = embedResult.remaining === 0 && embedResult.yielded !== true
-            && failedBatches.length === 0 && poisonedChunks.length === 0
+            && failedBatches.length === 0 && poisonedChunks.length === 0 && !embedResult.skipped && knownPoisonEntries.length === 0
             ? idsToReplace
             : [];
 

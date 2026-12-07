@@ -561,6 +561,27 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             expect(store.has(oldStamped.id)).toBe(true);
             expect(store.has(legacyRowId)).toBe(true);
 
+            // Pass 1a-skip: if any replacement chunk is guardrail-skipped (remaining === 0, skipped > 0), prior PROFILE_ROW stays preserved.
+            const origEval = VectorService.evaluateEmbeddingInput;
+            VectorService.evaluateEmbeddingInput = () => ({skip: true, reason: 'guardrail-probe'});
+            try {
+                const skippedRun = await embedCoreCorpusProfiles({
+                    dataPath           : run1.dataPath,
+                    brainRoot          : directory,
+                    brainRevision      : BRAIN_REVISION,
+                    engineReaderFactory: readerAt(ENGINE_REVISION),
+                    brainReaderFactory : readerAt(BRAIN_REVISION),
+                    vectorService      : VectorService
+                });
+                expect(skippedRun.results[0].result.remaining).toBe(0);
+                expect(skippedRun.results[0].result.embedded).toBe(0);
+                expect(skippedRun.results[0].result.deleted).toBe(0);
+                expect(store.has(oldStamped.id)).toBe(true);
+                expect(store.has(legacyRowId)).toBe(true)
+            } finally {
+                VectorService.evaluateEmbeddingInput = origEval
+            }
+
             // Pass 1b: completed cutover embeds only the remaining 2 chunks, retires old PROFILE_ROW post-write, preserves un-stamped legacy row.
             const cutoverRun = await embedCoreCorpusProfiles({
                 dataPath           : run1.dataPath,
