@@ -355,6 +355,8 @@ export async function runCli(argv = process.argv) {
         owner           : 'kbLegacyCoreRetirement', reason: 'manual-cli',
         staleAfterMs    : AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs,
         kbWriteExclusive: true,
+        // A caller can bind its verified backup to the parent lease; a fresh lease cannot inherit that proof.
+        onInheritedTokenStale() {throw refuse('KB_CORE_RETIRE_LEASE_LOST');},
         metadata        : {script: 'ai/scripts/maintenance/retireLegacyCoreRows.mjs'}
     });
     if (!['completed', 'inherited'].includes(outcome.status)) throw refuse('KB_CORE_RETIRE_LEASE_UNAVAILABLE');

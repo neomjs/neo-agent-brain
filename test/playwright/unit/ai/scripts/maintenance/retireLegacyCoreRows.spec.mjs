@@ -360,7 +360,7 @@ test('the runtime entrypoint checks the selected KB write fence before reading r
                 'export function resolveHeavyMaintenanceLeasePath() {return "unused";}',
                 'export async function inspectHeavyMaintenanceLease() {return {active: true, lease};}',
                 'export async function renewHeavyMaintenanceLease() {throw Error("unexpected renewal");}',
-                'export async function withHeavyMaintenanceLease(callback, options) {globalThis.retirementFenceEvents.push(options.kbWriteExclusive); return {status: "completed", result: await callback({acquired: true, lease})};}'
+                'export async function withHeavyMaintenanceLease(callback, options) {globalThis.retirementFenceEvents.push(options.kbWriteExclusive); if (globalThis.retirementInheritedLeaseLost) options.onInheritedTokenStale?.(); return {status: "completed", result: await callback({acquired: true, lease})};}'
             ].join(' ')],
             ['../diagnostics/mcpHealthcheck.mjs', 'export async function runHealthcheck(options) {globalThis.retirementFenceEvents.push(options); return {writeGate: globalThis.retirementWriteGate};}'],
             ['../../services/memory-core/helpers/defragHeal.mjs', 'import {waitForKbWriteDrainAck as wait} from ' +
@@ -376,6 +376,12 @@ test('the runtime entrypoint checks the selected KB write fence before reading r
         try {
             const {runCli} = await import(cliUrl);
             const args = [process.execPath, 'probe', '--plan-file', ${JSON.stringify(planPath)}];
+            globalThis.retirementInheritedLeaseLost = true;
+            globalThis.retirementWriteGate = closed;
+            await assert.rejects(runCli(args), {code: 'KB_CORE_RETIRE_LEASE_LOST'});
+            assert.deepEqual(globalThis.retirementFenceEvents, [true]);
+            assert.equal(globalThis.retirementRootProbe, null);
+            globalThis.retirementInheritedLeaseLost = false;
             for (const gate of [null, {...closed, leaseId: 'other'}, {...closed, inFlightWrites: 1}, {...closed, gate: 'open'}]) {
                 globalThis.retirementWriteGate = gate;
                 globalThis.retirementFenceEvents.length = 0;
