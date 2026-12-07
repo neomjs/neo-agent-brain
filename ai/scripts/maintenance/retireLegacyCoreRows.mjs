@@ -1,6 +1,5 @@
 import fs                                                                      from 'node:fs/promises';
 import path                                                                    from 'node:path';
-import {setTimeout as delay}                                                   from 'node:timers/promises';
 import Neo                                                                     from 'neo.mjs/src/Neo.mjs';
 import * as core                                                               from 'neo.mjs/src/core/_export.mjs';
 import {Command}                                                               from 'commander';
@@ -200,11 +199,11 @@ export function createCommand() {
  * @returns {Promise<Object>}
  */
 export async function withRetirementLeaseHeartbeat({
-    acquisition, leasePath, inspectLease, renewLease, clock = Date.now, sleep = delay
+    acquisition, leasePath, inspectLease, renewLease, clock = Date.now, schedule = setTimeout, cancel = clearTimeout
 }, run) {
     const {lease} = acquisition, {token, leaseId, staleAfterMs} = lease ?? {};
-    const stop = new AbortController();
-    let   expiresAt = Date.parse(lease?.expiresAt), lost = false;
+    let expiresAt = Date.parse(lease?.expiresAt), lost = false, stopped = false, timer,
+        heartbeat = Promise.resolve();
 
     const matchingDeadline = candidate => candidate?.token === token && candidate.leaseId === leaseId
         && candidate.kbWriteExclusive === true ? Date.parse(candidate.expiresAt) : NaN;
@@ -228,33 +227,34 @@ export async function withRetirementLeaseHeartbeat({
         expiresAt = Math.max(expiresAt, deadline);
     };
     const interval = Math.max(1, Math.min(2_147_483_647, Math.floor(staleAfterMs / 3)));
-    const heartbeat = (async () => {
-        try {
-            while (!stop.signal.aborted) {
-                await sleep(interval, undefined, {signal: stop.signal});
-                if (stop.signal.aborted) return;
-                await assertLease();
-                if (stop.signal.aborted) return;
-                if (acquisition.acquired) {
-                    const previousDeadline = expiresAt,
-                          renewed = await renewLease({leasePath, token, staleAfterMs}),
-                          deadline = matchingDeadline(renewed.lease);
-                    if (!renewed.renewed || clock() >= previousDeadline || !Number.isFinite(deadline)
-                        || deadline <= previousDeadline || clock() >= deadline) {
-                        throw lose();
-                    }
-                    expiresAt = deadline;
-                }
-            }
-        } catch (error) {
-            if (!stop.signal.aborted || error.name !== 'AbortError') lost = true;
+    const maintainLease = async () => {
+        await assertLease();
+        if (stopped || !acquisition.acquired) return;
+        const previousDeadline = expiresAt,
+              renewed = await renewLease({leasePath, token, staleAfterMs}),
+              deadline = matchingDeadline(renewed.lease);
+        if (!renewed.renewed || clock() >= previousDeadline || !Number.isFinite(deadline)
+            || deadline <= previousDeadline || clock() >= deadline) {
+            throw lose();
         }
-    })();
+        expiresAt = deadline;
+    };
+    const scheduleHeartbeat = () => {
+        timer = schedule(() => {
+            if (stopped) return;
+            heartbeat = maintainLease().then(() => {
+                if (!stopped) scheduleHeartbeat();
+            }).catch(() => {lost = true;});
+        }, interval);
+        timer?.unref?.();
+    };
+    scheduleHeartbeat();
     let result;
     try {
         result = await run(assertLease);
     } finally {
-        stop.abort();
+        stopped = true;
+        cancel(timer);
         await heartbeat;
     }
     if (lost) throw lose();

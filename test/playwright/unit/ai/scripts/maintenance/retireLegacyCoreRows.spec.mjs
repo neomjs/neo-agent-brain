@@ -238,16 +238,18 @@ function heartbeatFixture(acquired = true) {
                 current = {...current, expiresAt: new Date(now + ttl).toISOString()};
                 return {renewed: true, lease: current};
             },
-            sleep(interval, unused, {signal}) {
+            schedule(callback, interval) {
                 expect(interval).toBe(20);
-                const tick = Promise.withResolvers();
-                ticks.push(tick);
-                signal.addEventListener('abort', () => tick.reject(new DOMException('Stopped', 'AbortError')), {once: true});
-                return tick.promise;
+                ticks.push(callback);
+                return callback;
+            },
+            cancel(callback) {
+                const index = ticks.indexOf(callback);
+                if (index >= 0) ticks.splice(index, 1);
             }
         },
         advance(ms) {now += ms;},
-        tick() {ticks.shift().resolve();},
+        tick() {ticks.shift()();},
         get renewals() {return renewals;},
         replaceLease(overrides) {current = {...current, ...overrides};}
     };
@@ -273,6 +275,18 @@ test('the owned lease is renewed while protected work waits beyond its first dea
     });
     await expect(run).resolves.toBe('protected');
     expect(f.renewals).toBe(1);
+});
+
+test('a callback queued before completion cannot renew a released lease', async () => {
+    const f = heartbeatFixture();
+    let queued;
+    await expect(withRetirementLeaseHeartbeat({...f.options, schedule(callback, interval) {
+        queued = callback;
+        return f.options.schedule(callback, interval);
+    }}, async () => 'settled')).resolves.toBe('settled');
+    queued();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(f.renewals).toBe(0);
 });
 
 test('a late renewal with the same token cannot recover the writer fence', async () => {
