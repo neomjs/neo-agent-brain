@@ -48,13 +48,15 @@ test.describe('ai/services/fleet/operatorPresenceRecord', () => {
 
         writeOperatorPresenceRecord(away, {filePath});
 
-        // the temp file's name taken by a directory: the write fails before the rename, whoever runs it
-        fs.mkdirSync(`${filePath}.${process.pid}.tmp`);
-        expect(writeOperatorPresenceRecord({mode: 'present', since: away.until, until: null}, {filePath})).toBe(false);
-        expect(JSON.parse(fs.readFileSync(filePath, 'utf8')).mode).toBe('away');
-
         // a parent that is a file is no directory to write into
         expect(writeOperatorPresenceRecord(away, {filePath: path.join(filePath, 'nested.json')})).toBe(false);
+        expect(JSON.parse(fs.readFileSync(filePath, 'utf8')).mode).toBe('away');
+
+        // a target taken by a directory fails rename even as root and cleans up its scratch file
+        const dirTarget = path.join(dir, 'as-dir.json');
+        fs.mkdirSync(dirTarget);
+        expect(writeOperatorPresenceRecord({mode: 'present', since: away.until, until: null}, {filePath: dirTarget})).toBe(false);
+        expect(fs.readdirSync(dir).filter(entry => entry.endsWith('.tmp'))).toEqual([]);
     });
 
     test('the record lives beneath the Fleet\'s data directory', () => {

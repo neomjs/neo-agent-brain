@@ -1,6 +1,6 @@
-import fs       from 'node:fs';
-import path     from 'node:path';
-import AiConfig from '../../config.mjs';
+import path                  from 'node:path';
+import AiConfig              from '../../config.mjs';
+import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
 
 /**
  * @module ai/services/fleet/operatorPresenceRecord
@@ -48,26 +48,16 @@ export function sameOperatorPresence(a, b) {
  * @returns {Boolean} true when written. A failure leaves the previous record in place and returns false.
  */
 export function writeOperatorPresenceRecord(presence, {filePath = operatorPresenceRecordPath(), now = Date.now()} = {}) {
-    const temp = `${filePath}.${process.pid}.tmp`;
-
     try {
-        fs.mkdirSync(path.dirname(filePath), {recursive: true});
-        fs.writeFileSync(temp, JSON.stringify({
+        writeFileAtomicSync(filePath, JSON.stringify({
             mode     : presence.mode,
             since    : presence.since ?? null,
             until    : presence.until ?? null,
             writtenAt: new Date(now).toISOString()
-        }));
-        fs.renameSync(temp, filePath);
+        }), {mode: 0o644});
 
         return true
     } catch {
-        try {
-            fs.rmSync(temp, {force: true})
-        } catch {
-            // An unreadable directory keeps the temp file too; the next write from this process replaces it.
-        }
-
         return false
     }
 }

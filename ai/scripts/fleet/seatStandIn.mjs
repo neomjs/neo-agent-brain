@@ -7,6 +7,7 @@ import {Client}                                      from '@modelcontextprotocol
 import {StdioClientTransport, getDefaultEnvironment} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {StreamableHTTPClientTransport}               from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {isEntryModule}                               from '../../services/shared/isEntryModule.mjs';
+import {writeFileAtomicSync}                         from '../../services/shared/atomicFileWrite.mjs';
 
 /**
  * @module ai/scripts/fleet/seatStandIn
@@ -198,8 +199,7 @@ export function appendRecord(instanceHome, record) {
     } catch {}
 
     records = [...records, record].slice(-RECORD_LIMIT);
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify({version: 1, records}, null, 2));
-    fs.renameSync(`${file}.tmp`, file)
+    writeFileAtomicSync(file, JSON.stringify({version: 1, records}, null, 2), {mode: 0o644})
 }
 
 /**

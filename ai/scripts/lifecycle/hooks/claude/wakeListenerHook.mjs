@@ -10,6 +10,7 @@ import {withOutboxLock}                                   from '../../../../daem
 import {readHookPayload}                                  from '../../../../mcp/server/memory-core/helpers/TurnPresenceHookWriter.mjs';
 import {readSeatConfig}                                   from '../seatConfig.mjs';
 import {isEntryModule}                                    from '../../../../services/shared/isEntryModule.mjs';
+import {writeFileAtomic}                                  from '../../../../services/shared/atomicFileWrite.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -245,10 +246,7 @@ async function readRecord(statePath, fs) {
 }
 
 async function writeRecord(statePath, record, fs) {
-    const temp = `${statePath}.${process.pid}.tmp`;
-
-    await fs.writeFile(temp, JSON.stringify(record, null, 2), 'utf8');
-    await fs.rename(temp, statePath)
+    await writeFileAtomic(statePath, JSON.stringify(record, null, 2), {fsModule: fs})
 }
 
 /**
