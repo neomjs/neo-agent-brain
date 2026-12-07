@@ -432,8 +432,8 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
                     subject: `[open-work:${kind}] ${repo}#${number}`,
                     sentAt : SENT_AT,
                     task   : {
-                        id          : taskId ?? `open-work:${JSON.stringify([repo, number, 'a'.repeat(40), '@alice', kind, '2026-12-07T00:14:00Z'])}`,
-                        state       : 'Submitted',
+                        id   : taskId ?? `open-work:${JSON.stringify([repo, number, 'a'.repeat(40), '@alice', kind, '2026-12-07T00:14:00Z'])}`,
+                        state: 'Submitted',
                         producerRole,
                         kind
                     }
@@ -443,8 +443,8 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
                 eventType: 'wake/sent_to_me',
                 payload  : {messageId: `MESSAGE:${kind}`, from: '@system', sentAt, openWork: {repo, number, kind}}
             }),
-            makeCopy = ({state = 'ok', coverage = 'complete', observedAt = NEWER, authored = [], reviewing = []} = {}) => ({
-                state, coverage, observedAt, authored, reviewing
+            makeCopy = ({state = 'ok', coverage = 'complete', observedAt = NEWER, unobserved = 0, authoredComplete = true, authored = [], reviewing = []} = {}) => ({
+                state, coverage, observedAt, unobserved, authoredComplete, authored, reviewing
             });
 
         test('parseOpenWorkWakeIdentity accepts verified @system fleet-open-work tasks and rejects spoofed or malformed nodes', () => {
@@ -475,11 +475,11 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
         });
 
         test('drops superseded own-PR author and requested-reviewer wakes when holder moved to a known role/kind', () => {
-            const pendingRow  = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}};
-            const operatorRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'operator', kind: 'merge'}};
-            const liveRepair  = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'author', kind: 'repair-ci'}};
-            const liveReview  = {repo: 'neomjs/neo', number: 23602, stale: false, holder: {role: 'reviewer', kind: 'review'}};
-            const movedReview = {repo: 'neomjs/neo', number: 23602, stale: false, holder: {role: 'author', kind: 'address-changes'}};
+            const pendingRow  = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'none', kind: null}};
+            const operatorRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'operator', kind: 'merge'}};
+            const liveRepair  = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'author', kind: 'repair-ci'}};
+            const liveReview  = {repo: 'neomjs/neo', number: 23602, stale: false, observedAt: NEWER, holder: {role: 'reviewer', kind: 'review'}};
+            const movedReview = {repo: 'neomjs/neo', number: 23602, stale: false, observedAt: NEWER, holder: {role: 'author', kind: 'address-changes'}};
 
             for (const kind of ['repair-ci', 'rebase', 'address-changes', 'route-review', 'await-prerequisite']) {
                 expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [pendingRow]}))).toBe(true);
@@ -498,19 +498,37 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
             expect(isOpenWorkWakeSuperseded(makeEvt({repo: 'neomjs/neo', number: 23602, kind: 'review'}), makeCopy({reviewing: [liveReview]}))).toBe(false)
         });
 
-        test('fails open on incomplete, stale, equal-or-older, unknown-holder, rotation-absent, and non-holder wakes', () => {
-            const pendingRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}};
-            const staleRow   = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: true,  holder: {role: 'none', kind: null}};
-            const unknownRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'unknown', kind: null}};
+        test('fails open on incomplete, stale, older-row, missing-row-clock, unobserved-aged, incomplete-search, unknown-holder, rotation-absent, and non-holder wakes', () => {
+            const pendingRow      = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'none', kind: null}};
+            const olderRow        = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: OLDER, holder: {role: 'none', kind: null}};
+            const equalRow        = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: SENT_AT, holder: {role: 'none', kind: null}};
+            const missingClockRow = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: null, holder: {role: 'none', kind: null}};
+            const staleRow        = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: true,  observedAt: NEWER, holder: {role: 'none', kind: null}};
+            const unknownRow      = {repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'unknown', kind: null}};
+            const olderReviewRow  = {repo: 'neomjs/neo', number: 23602, stale: false, observedAt: OLDER, holder: {role: 'author', kind: 'address-changes'}};
+            const unclockedReview = {repo: 'neomjs/neo', number: 23602, stale: false, observedAt: null,  holder: {role: 'author', kind: 'address-changes'}};
 
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({state: 'stale', authored: [pendingRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({state: 'unavailable', authored: [pendingRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({coverage: 'partial', authored: [pendingRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({observedAt: OLDER, authored: [pendingRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({observedAt: SENT_AT, authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [olderRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [equalRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [missingClockRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [staleRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt(), makeCopy({authored: [unknownRow]}))).toBe(false);
             expect(isOpenWorkWakeSuperseded(makeEvt({sentAt: 'not-a-date'}), makeCopy({authored: [pendingRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt({repo: 'neomjs/neo', number: 23602, kind: 'review'}), makeCopy({reviewing: [olderReviewRow]}))).toBe(false);
+            expect(isOpenWorkWakeSuperseded(makeEvt({repo: 'neomjs/neo', number: 23602, kind: 'review'}), makeCopy({reviewing: [unclockedReview]}))).toBe(false);
+
+            // Absent strict-author PRs fail open when projection aged rows out, search was incomplete, or legacy copy omitted proofs
+            for (const kind of ['address-changes', 'route-review', 'await-prerequisite']) {
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [], unobserved: 1}))).toBe(false);
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [], unobserved: null}))).toBe(false);
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [], authoredComplete: false}))).toBe(false);
+                expect(isOpenWorkWakeSuperseded(makeEvt({kind}), makeCopy({authored: [], authoredComplete: null}))).toBe(false);
+            }
 
             // Absent dual/rotation-capable kinds MUST fail open to protect outside-contributor rotation wakes
             for (const kind of ['repair-ci', 'rebase', 'review']) {
@@ -528,7 +546,7 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
                 dead   = makeEvt({kind: 'repair-ci'}),
                 peer   = {eventType: 'wake/sent_to_me', payload: {messageId: 'MESSAGE:peer', from: '@bob', sentAt: SENT_AT}},
                 task   = {eventType: 'wake/task_state_changed', payload: {taskId: 'TASK:1'}},
-                copy   = makeCopy({authored: [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}}]}),
+                copy   = makeCopy({authored: [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'none', kind: null}}]}),
                 result = partitionSupersededOpenWorkWakes([dead, peer, task], copy);
 
             expect(result.suppressed).toEqual([dead]);

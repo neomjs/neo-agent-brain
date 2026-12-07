@@ -7,13 +7,74 @@ import {projectOpenWork} from './fleetOpenWorkSource.mjs';
  */
 
 /**
- * @summary The row a digest names: the pull request, its CI and verdict, whether it is stale, and who holds it.
+ * @summary The row a digest names: the pull request, its CI and verdict, whether it is stale,
+ * when it was last observed, and who holds it.
  * @param {Object} row One projected row.
  * @returns {Object}
  * @private
  */
-function digestRowOf({repo, number, title, ci, verdict, stale, holder}) {
-    return {repo, number, title, ci, verdict, stale, holder: {role: holder?.role ?? null, kind: holder?.kind ?? null}}
+function digestRowOf({repo, number, title, ci, verdict, stale, observedAt = null, holder}) {
+    return {
+        repo,
+        number,
+        title,
+        ci,
+        verdict,
+        stale,
+        observedAt: typeof observedAt === 'string' && Number.isFinite(Date.parse(observedAt)) ? observedAt : null,
+        holder    : {role: holder?.role ?? null, kind: holder?.kind ?? null}
+    }
+}
+
+/**
+ * @summary Whether a pulse proved complete authored-PR observation for one seat, required before
+ * absence from `authored` can distinguish a closed PR from an incomplete seat search.
+ * @param {Object} state      The producer's state.
+ * @param {Object} projection Result of `projectOpenWork(state, {now})`.
+ * @param {String} seat       Canonical `@identity`.
+ * @returns {Boolean}
+ * @private
+ */
+function seatAuthoredComplete(state, projection, seat) {
+    if (projection.coverage !== 'complete') return false;
+    if (state.snapshot?.complete === false) return false;
+    if (state.seatReads?.[seat]?.credentialRefusal) return false;
+
+    const
+        snapshot      = state.snapshot,
+        missed        = Array.isArray(snapshot?.missed) ? snapshot.missed : [],
+        missedSeatIds = new Set(missed.filter(entry => typeof entry === 'string' && entry.startsWith('@')));
+
+    if (missedSeatIds.has(seat)) return false;
+
+    const searches = snapshot?.searches;
+
+    if (searches && typeof searches === 'object') {
+        const
+            norm             = value => typeof value === 'string' ? value.trim().toLowerCase() : '',
+            seatLogins       = (searches.seatLogins ?? []).map(norm).filter(Boolean),
+            authoredLogins   = new Set((searches.authoredLogins ?? []).map(norm).filter(Boolean)),
+            terminalMissed   = new Set((searches.terminalIncompleteLogins ?? []).map(norm).filter(Boolean)),
+            incompleteLogins = new Set(seatLogins.filter(login => !authoredLogins.has(login) || terminalMissed.has(login)));
+
+        if (incompleteLogins.size > 0) {
+            const knownLogins = new Set([
+                norm(seat.slice(1)),
+                ...Object.values(snapshot.rows ?? {})
+                    .filter(row => row?.owner?.seat === seat)
+                    .map(row => norm(row.owner?.login))
+                    .filter(Boolean)
+            ]);
+
+            const
+                provedComplete = [...knownLogins].some(login => authoredLogins.has(login) && !terminalMissed.has(login)),
+                provedMissed   = [...knownLogins].some(login => incompleteLogins.has(login));
+
+            if (!provedComplete || provedMissed) return false
+        }
+    }
+
+    return true
 }
 
 /**
@@ -33,9 +94,14 @@ export function openWorkPublicationOf(state, {now}) {
         observedAt: projection.observedAt,
         coverage  : projection.coverage,
         reason    : projection.reason,
+        unobserved: projection.unobserved,
         tracked   : Object.keys(projection.seats),
         seats     : Object.fromEntries(Object.entries(projection.seats).map(([seat, work]) =>
-            [seat, {authored: work.authored.map(digestRowOf), reviewing: work.reviewing.map(digestRowOf)}]))
+            [seat, {
+                authoredComplete: seatAuthoredComplete(state, projection, seat),
+                authored        : work.authored.map(digestRowOf),
+                reviewing       : work.reviewing.map(digestRowOf)
+            }]))
     }
 }
 

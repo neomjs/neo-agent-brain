@@ -2129,7 +2129,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
               const {subscriptionId} = insertDurableSubscription({trigger: 'SENT_TO_ME', harnessTarget: 'none'});
               const poll             = sinceLogId => RequestContextService.run({agentIdentityNodeId: '@alice'},
                   () => WakeSubscriptionService.pollDigest({subscriptionId, sinceLogId}));
-              const sendOpenWork     = (id, {repo = 'neomjs/neo-agent-brain', number = 2160, kind = 'repair-ci', sentAt}) => {
+              const sendOpenWork = (id, {repo = 'neomjs/neo-agent-brain', number = 2160, kind = 'repair-ci', sentAt}) => {
                   GraphService.upsertNode({
                       id, type: 'MESSAGE', name: id,
                       properties: {
@@ -2154,11 +2154,16 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
 
               // 1. All-superseded pull batch advances watermark with pending: 0 and stamps no lastDigestAt
               sendOpenWork('MESSAGE:ow-superseded-1', {sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
+              const observedRecent = new Date(Date.now() - 10 * 1000).toISOString();
               writeOpenWorkCopy('@operator', {
-                  observedAt: new Date(Date.now() - 10 * 1000).toISOString(),
+                  observedAt: observedRecent,
                   coverage  : 'complete',
+                  unobserved: 0,
                   tracked   : ['@alice'],
-                  seats     : {'@alice': {authored: [{repo: 'neomjs/neo-agent-brain', number: 2160, title: 'widen', ci: 'pending', verdict: null, holder: {role: 'none', kind: null}}]}}
+                  seats     : {'@alice': {
+                      authoredComplete: true,
+                      authored        : [{repo: 'neomjs/neo-agent-brain', number: 2160, title: 'widen', ci: 'pending', verdict: null, observedAt: observedRecent, holder: {role: 'none', kind: null}}]
+                  }}
               }, {isAgent: () => true});
 
               const dropped = await poll(baseline.watermark);
@@ -2171,7 +2176,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
               // 2. Mixed batch: old superseded open-work wake does NOT prematurely flush a fresh peer DM
               sendOpenWork('MESSAGE:ow-superseded-2', {sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
               GraphService.upsertNode({
-                  id: 'MESSAGE:ow-fresh-peer', type: 'MESSAGE', name: 'peer',
+                  id        : 'MESSAGE:ow-fresh-peer', type: 'MESSAGE', name: 'peer',
                   properties: {from: '@bob', to: '@alice', subject: 'fresh peer note', sentAt: new Date(Date.now() - 5 * 1000).toISOString()}
               });
               GraphService.linkNodes('MESSAGE:ow-fresh-peer', '@alice', 'SENT_TO', 1, {});
@@ -2183,11 +2188,16 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
               expect(held.watermark).toBe(dropped.watermark);
 
               // 3. Partial coverage fails open and delivers the queued open-work wake
+              const observedPartial = new Date(Date.now() - 5 * 1000).toISOString();
               writeOpenWorkCopy('@operator', {
-                  observedAt: new Date(Date.now() - 5 * 1000).toISOString(),
+                  observedAt: observedPartial,
                   coverage  : 'partial',
+                  unobserved: 0,
                   tracked   : ['@alice'],
-                  seats     : {'@alice': {authored: [{repo: 'neomjs/neo-agent-brain', number: 2160, title: 'widen', ci: 'pending', verdict: null, holder: {role: 'none', kind: null}}]}}
+                  seats     : {'@alice': {
+                      authoredComplete: false,
+                      authored        : [{repo: 'neomjs/neo-agent-brain', number: 2160, title: 'widen', ci: 'pending', verdict: null, observedAt: observedPartial, holder: {role: 'none', kind: null}}]
+                  }}
               }, {isAgent: () => true});
 
               const partialRes = await poll(dropped.watermark);
@@ -2200,8 +2210,9 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
               writeOpenWorkCopy('@operator', {
                   observedAt: new Date().toISOString(),
                   coverage  : 'complete',
+                  unobserved: 0,
                   tracked   : ['@alice'],
-                  seats     : {'@alice': {authored: [], reviewing: []}}
+                  seats     : {'@alice': {authoredComplete: true, authored: [], reviewing: []}}
               }, {isAgent: () => true});
 
               const keptRotation = await poll(partialRes.watermark);

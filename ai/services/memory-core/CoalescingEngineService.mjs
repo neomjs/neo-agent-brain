@@ -408,6 +408,7 @@ class CoalescingEngineService extends Base {
         if (!state) {
             state = {
                 queue               : [event],
+                queuedMeta          : new Map([[event, {queuedAt: now, canExtendOrdinary}]]),
                 timer               : null,
                 scheduledAt         : null,
                 subscription,
@@ -419,6 +420,10 @@ class CoalescingEngineService extends Base {
         } else {
             state.subscription = subscription;
             state.queue.push(event);
+            state.queuedMeta ??= new Map();
+            if (!state.queuedMeta.has(event)) {
+                state.queuedMeta.set(event, {queuedAt: now, canExtendOrdinary});
+            }
 
             if (isUrgent) {
                 state.firstUrgentQueuedAt ??= now;
@@ -745,7 +750,13 @@ class CoalescingEngineService extends Base {
             return;
         }
 
-        const hasSurvivingUrgent = surviving.some(evt => !unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now));
+        const
+            {
+                firstQueuedAt       : effectiveFirstQueuedAt,
+                lastOrdinaryQueuedAt: effectiveLastOrdinaryAt,
+                firstUrgentQueuedAt : effectiveFirstUrgentQueuedAt,
+                hasSurvivingUrgent
+            } = this._deriveSurvivingTiming(state, surviving, unopenableEvents, now, surviving.length < queue.length);
 
         if (!force) {
             const windowMs = this._resolveWindowMs(subscription);
@@ -755,32 +766,40 @@ class CoalescingEngineService extends Base {
                 holdMs = computeUrgentFlushHoldMs({
                     now,
                     windowMs,
-                    firstUrgentQueuedAt: state.firstUrgentQueuedAt ?? firstQueuedAt,
+                    firstUrgentQueuedAt: effectiveFirstUrgentQueuedAt ?? effectiveFirstQueuedAt,
                     lastUrgentFlushAt  : this.lastUrgentFlushAtBySub.get(subscriptionId) || 0,
                     urgentRefractoryMs : this.urgentRefractoryMs,
                     capMs              : this.hardCapMs
                 });
             } else {
-                state.firstUrgentQueuedAt = null;
-
                 const
-                    lastOrdinaryAt    = state.lastOrdinaryQueuedAt ?? firstQueuedAt,
-                    debounceRemaining = windowMs === 0 ? 0 : Math.max(0, (lastOrdinaryAt + windowMs) - now),
+                    debounceRemaining = windowMs === 0 ? 0 : Math.max(0, (effectiveLastOrdinaryAt + windowMs) - now),
                     refractoryHold    = computeFlushHoldMs({
                         now,
                         windowMs,
-                        firstQueuedAt,
-                        lastFlushAt : this.lastFlushAtBySub.get(subscriptionId) || 0,
-                        refractoryMs: this.refractoryMs,
-                        capMs       : this.hardCapMs
+                        firstQueuedAt: effectiveFirstQueuedAt,
+                        lastFlushAt  : this.lastFlushAtBySub.get(subscriptionId) || 0,
+                        refractoryMs : this.refractoryMs,
+                        capMs        : this.hardCapMs
                     }),
-                    capRemaining      = windowMs === 0 ? 0 : Math.max(0, (firstQueuedAt + this.hardCapMs) - now);
+                    capRemaining      = windowMs === 0 ? 0 : Math.max(0, (effectiveFirstQueuedAt + this.hardCapMs) - now);
 
                 holdMs = Math.min(Math.max(debounceRemaining, refractoryHold), capRemaining);
             }
 
             if (holdMs > 0) {
-                state.queue       = surviving;
+                state.queue                = surviving;
+                state.firstQueuedAt        = effectiveFirstQueuedAt;
+                state.lastOrdinaryQueuedAt = hasSurvivingUrgent ? null : effectiveLastOrdinaryAt;
+                state.firstUrgentQueuedAt  = effectiveFirstUrgentQueuedAt;
+
+                if (state.queuedMeta) {
+                    const survivingSet = new Set(surviving);
+                    for (const evt of state.queuedMeta.keys()) {
+                        if (!survivingSet.has(evt)) state.queuedMeta.delete(evt);
+                    }
+                }
+
                 state.scheduledAt = now + holdMs;
                 state.timer       = this.setTimerFn(() => {
                     void this._flushFromTimer(subscriptionId);
@@ -792,7 +811,7 @@ class CoalescingEngineService extends Base {
         this.coalesceState.delete(subscriptionId);
 
         const
-            digest          = this._buildDigestEnvelope(subscription, surviving, firstQueuedAt, {
+            digest          = this._buildDigestEnvelope(subscription, surviving, effectiveFirstQueuedAt, {
                 unopenableEvents,
                 now,
                 urgent: hasSurvivingUrgent
@@ -916,6 +935,58 @@ class CoalescingEngineService extends Base {
         return {
             events: events.filter(event => !suppressed.has(event)),
             unopenableEvents
+        }
+    }
+
+    /**
+     * @summary Derives effective queue timing anchors from the surviving event set after flush-time
+     * admission/suppression passes so a dropped leading event cannot force surviving events to flush
+     * on an expired deadline.
+     * @protected
+     * @param {Object}      state            Per-subscription coalescing state.
+     * @param {Object[]}    surviving        Surviving wake envelopes in arrival order.
+     * @param {Set<Object>} unopenableEvents Positively-missing MESSAGE events.
+     * @param {Number}      now              Current epoch ms.
+     * @param {Boolean}     pruned           Whether at least one queued event was dropped before delivery.
+     * @returns {{firstQueuedAt: Number, lastOrdinaryQueuedAt: Number, firstUrgentQueuedAt: Number|null, hasSurvivingUrgent: Boolean}}
+     */
+    _deriveSurvivingTiming(state, surviving, unopenableEvents, now, pruned) {
+        const hasSurvivingUrgent = surviving.some(evt => !unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now));
+
+        if (!pruned || !state.queuedMeta) {
+            return {
+                firstQueuedAt       : state.firstQueuedAt,
+                lastOrdinaryQueuedAt: state.lastOrdinaryQueuedAt ?? state.firstQueuedAt,
+                firstUrgentQueuedAt : hasSurvivingUrgent ? (state.firstUrgentQueuedAt ?? state.firstQueuedAt) : null,
+                hasSurvivingUrgent
+            }
+        }
+
+        let minQueuedAt   = Infinity,
+            maxOrdinaryAt = -Infinity,
+            minUrgentAt   = Infinity;
+
+        for (const evt of surviving) {
+            const
+                meta     = state.queuedMeta.get(evt),
+                queuedAt = meta?.queuedAt ?? state.firstQueuedAt;
+
+            if (queuedAt < minQueuedAt) minQueuedAt = queuedAt;
+
+            if (!unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now)) {
+                if (queuedAt < minUrgentAt) minUrgentAt = queuedAt;
+            } else if (meta?.canExtendOrdinary !== false && queuedAt > maxOrdinaryAt) {
+                maxOrdinaryAt = queuedAt;
+            }
+        }
+
+        const firstQueuedAt = Number.isFinite(minQueuedAt) ? minQueuedAt : state.firstQueuedAt;
+
+        return {
+            firstQueuedAt,
+            lastOrdinaryQueuedAt: Number.isFinite(maxOrdinaryAt) ? maxOrdinaryAt : firstQueuedAt,
+            firstUrgentQueuedAt : Number.isFinite(minUrgentAt) ? minUrgentAt : null,
+            hasSurvivingUrgent
         }
     }
 

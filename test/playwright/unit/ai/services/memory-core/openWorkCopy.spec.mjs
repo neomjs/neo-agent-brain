@@ -16,10 +16,10 @@ import {
 } from '../../../../../../ai/services/memory-core/openWorkCopyStore.mjs';
 
 const
-    root      = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
-    NOW       = Date.parse('2026-11-13T06:00:00.000Z'),
-    minutes   = count => new Date(NOW - count * 60_000).toISOString(),
-    pr        = (number, extra = {}) => ({repo: 'acme/app', number, title: `change ${number}`, ci: 'green', verdict: null, stale: false,
+    root    = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
+    NOW     = Date.parse('2026-11-13T06:00:00.000Z'),
+    minutes = count => new Date(NOW - count * 60_000).toISOString(),
+    pr      = (number, extra = {}) => ({repo: 'acme/app', number, title: `change ${number}`, ci: 'green', verdict: null, stale: false,
         holder: {role: 'author', kind: 'repair-ci'}, ...extra}),
     agents    = () => true,
     publish   = (publisher, args, isAgent = agents) => writeOpenWorkCopy(publisher, {coverage: 'complete', observedAt: minutes(1), ...args}, {isAgent, now: NOW}),
@@ -78,6 +78,8 @@ test.describe('openWorkCopyStore', () => {
         const refusals = [
             [{observedAt: 'yesterday'}, /observedAt/],
             [{coverage: 'unavailable'}, /coverage/],
+            [{unobserved: -1}, /unobserved/],
+            [{unobserved: 1.5}, /unobserved/],
             [{tracked: 'ada'}, /tracked/],
             [{tracked: ['ada']}, /@identities/],
             [{tracked: ['@ada'], seats: {'@grace': {}}}, /does not track/],
@@ -90,6 +92,31 @@ test.describe('openWorkCopyStore', () => {
         }
 
         expect(read('@ada', NOW + 6 * 60_000)).toMatchObject({state: 'stale', observedAt: minutes(1), authored: [{number: 7}]})
+    });
+
+    test('preserves unobserved, per-row observedAt, and per-seat authoredComplete, and normalizes legacy omissions to null', () => {
+        publish('@operator', {
+            unobserved: 2,
+            tracked   : ['@ada', '@legacy'],
+            seats     : {
+                '@ada'   : {authoredComplete: true, authored: [pr(7, {observedAt: minutes(2)})], reviewing: []},
+                '@legacy': {authored: [pr(8)], reviewing: []}
+            }
+        });
+
+        expect(read('@ada')).toMatchObject({
+            unobserved      : 2,
+            authoredComplete: true,
+            authored        : [{number: 7, observedAt: minutes(2)}]
+        });
+        expect(read('@legacy')).toMatchObject({
+            unobserved      : 2,
+            authoredComplete: null,
+            authored        : [{number: 8, observedAt: null}]
+        });
+
+        publish('@operator', {tracked: ['@legacy'], seats: {'@legacy': {authored: [pr(9)]}}});
+        expect(read('@legacy')).toMatchObject({unobserved: null, authoredComplete: null})
     });
 
     test('a caller-supplied key, target or path selects nothing: entries are keyed by the verified publisher (AC-2)', () => {

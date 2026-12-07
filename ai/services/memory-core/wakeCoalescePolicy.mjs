@@ -129,8 +129,10 @@ export function parseOpenWorkWakeIdentity(messageNode) {
 
 /**
  * @summary Returns whether a queued open-work wake is provably superseded by a strictly newer,
- * complete `openWorkCopyStore` snapshot. Fails open (`false`) on any uncertainty, partial/stale
- * coverage, unknown row holder, rotation-capable absence, or non-holder action kind.
+ * complete `openWorkCopyStore` snapshot. Fails open (`false`) when per-PR observation time cannot
+ * prove a newer read, when absence cannot be distinguished from projection aging (`unobserved`)
+ * or an incomplete seat search (`authoredComplete`), or on partial/stale coverage, unknown holder,
+ * rotation-capable absence, or non-holder action kind.
  * @param {Object|null} event    Wake event envelope (`wake/sent_to_me`) or flat payload.
  * @param {Object|null} openWork Result of `openWorkCopyStore#ownOpenWorkOf` for the recipient.
  * @returns {Boolean} `true` only when the queued open-work action is provably superseded.
@@ -153,6 +155,12 @@ export function isOpenWorkWakeSuperseded(event, openWork) {
         return false
     }
 
+    const isRowNewer = row => {
+        const rowObservedAtMs = typeof row?.observedAt === 'string' ? Date.parse(row.observedAt) : NaN;
+
+        return Number.isFinite(rowObservedAtMs) && rowObservedAtMs > sentAtMs
+    };
+
     const isStrictAuthor = STRICT_AUTHOR_OPEN_WORK_KINDS.has(ref.kind);
 
     if (isStrictAuthor || DUAL_AUTHOR_OPEN_WORK_KINDS.has(ref.kind)) {
@@ -160,8 +168,13 @@ export function isOpenWorkWakeSuperseded(event, openWork) {
 
         const row = openWork.authored.find(item => item?.repo === ref.repo && item?.number === ref.number);
 
-        if (!row) return isStrictAuthor;
-        if (row.stale === true || typeof row.holder?.role !== 'string' || row.holder.role === 'unknown') return false;
+        if (!row) {
+            return isStrictAuthor && openWork.unobserved === 0 && openWork.authoredComplete === true
+        }
+
+        if (!isRowNewer(row) || row.stale === true || typeof row.holder?.role !== 'string' || row.holder.role === 'unknown') {
+            return false
+        }
 
         return row.holder.role !== 'author' || row.holder.kind !== ref.kind
     }
@@ -171,7 +184,7 @@ export function isOpenWorkWakeSuperseded(event, openWork) {
 
         const row = openWork.reviewing.find(item => item?.repo === ref.repo && item?.number === ref.number);
 
-        if (!row || row.stale === true || typeof row.holder?.role !== 'string' || row.holder.role === 'unknown') {
+        if (!row || !isRowNewer(row) || row.stale === true || typeof row.holder?.role !== 'string' || row.holder.role === 'unknown') {
             return false
         }
 

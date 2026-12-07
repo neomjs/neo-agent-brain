@@ -941,48 +941,49 @@ test.describe('CoalescingEngineService', () => {
         expect(deliverCalls[0].eventData.payload.breakdown.sent_to_me.latest.messageId).toBe('M-EDGE');
     });
 
-    test.describe('Urgent A2A coalescing & refractory bypass (fake-clock controls)', () => {
-        function createFakeClock(initialMs = Date.parse('2026-11-15T09:00:00.000Z')) {
-            let now    = initialMs,
-                nextId = 1;
-            const timers = new Map();
+    function createFakeClock(initialMs = Date.parse('2026-11-15T09:00:00.000Z')) {
+        let now    = initialMs,
+            nextId = 1;
+        const timers = new Map();
 
-            return {
-                now        : () => now,
-                iso        : (offsetMs = 0) => new Date(now + offsetMs).toISOString(),
-                pendingSize: () => timers.size,
-                setTimer   : (fn, delayMs) => {
-                    const id = nextId++;
-                    timers.set(id, {id, dueAt: now + Math.max(0, delayMs), fn});
-                    return id
-                },
-                clearTimer : id => {
-                    timers.delete(id)
-                },
-                async advanceTo(targetMs) {
-                    while (true) {
-                        let earliest = null;
-                        for (const entry of timers.values()) {
-                            if (entry.dueAt <= targetMs && (!earliest || entry.dueAt < earliest.dueAt || (entry.dueAt === earliest.dueAt && entry.id < earliest.id))) {
-                                earliest = entry;
-                            }
+        return {
+            now        : () => now,
+            iso        : (offsetMs = 0) => new Date(now + offsetMs).toISOString(),
+            pendingSize: () => timers.size,
+            setTimer   : (fn, delayMs) => {
+                const id = nextId++;
+                timers.set(id, {id, dueAt: now + Math.max(0, delayMs), fn});
+                return id
+            },
+            clearTimer : id => {
+                timers.delete(id)
+            },
+            async advanceTo(targetMs) {
+                while (true) {
+                    let earliest = null;
+                    for (const entry of timers.values()) {
+                        if (entry.dueAt <= targetMs && (!earliest || entry.dueAt < earliest.dueAt || (entry.dueAt === earliest.dueAt && entry.id < earliest.id))) {
+                            earliest = entry;
                         }
-                        if (!earliest) break;
-                        timers.delete(earliest.id);
-                        now = earliest.dueAt;
-                        earliest.fn();
-                        await Promise.resolve();
-                        await Promise.resolve();
                     }
-                    now = Math.max(now, targetMs);
+                    if (!earliest) break;
+                    timers.delete(earliest.id);
+                    now = earliest.dueAt;
+                    earliest.fn();
                     await Promise.resolve();
                     await Promise.resolve();
-                },
-                async advanceBy(deltaMs) {
-                    await this.advanceTo(now + deltaMs);
                 }
+                now = Math.max(now, targetMs);
+                await Promise.resolve();
+                await Promise.resolve();
+            },
+            async advanceBy(deltaMs) {
+                await this.advanceTo(now + deltaMs);
             }
         }
+    }
+
+    test.describe('Urgent A2A coalescing & refractory bypass (fake-clock controls)', () => {
 
         test('a timer-fired flush runs as the host job wake-digest-flush (#1955)', async () => {
             const clock = createFakeClock(),
@@ -1456,11 +1457,13 @@ test.describe('CoalescingEngineService', () => {
             }, {
                 nowFn          : () => NOW_MS,
                 resolveOpenWork: () => ({
-                    state     : 'ok',
-                    coverage  : 'complete',
-                    observedAt: NEWER,
-                    authored  : [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}}],
-                    reviewing : []
+                    state           : 'ok',
+                    coverage        : 'complete',
+                    observedAt      : NEWER,
+                    unobserved      : 0,
+                    authoredComplete: true,
+                    authored        : [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'none', kind: null}}],
+                    reviewing       : []
                 })
             });
 
@@ -1490,11 +1493,13 @@ test.describe('CoalescingEngineService', () => {
             }, {
                 nowFn          : () => NOW_MS,
                 resolveOpenWork: () => ({
-                    state     : 'ok',
-                    coverage  : 'complete',
-                    observedAt: NEWER,
-                    authored  : [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, holder: {role: 'none', kind: null}}],
-                    reviewing : []
+                    state           : 'ok',
+                    coverage        : 'complete',
+                    observedAt      : NEWER,
+                    unobserved      : 0,
+                    authoredComplete: true,
+                    authored        : [{repo: 'neomjs/neo-agent-brain', number: 2160, stale: false, observedAt: NEWER, holder: {role: 'none', kind: null}}],
+                    reviewing       : []
                 })
             });
 
@@ -1517,6 +1522,82 @@ test.describe('CoalescingEngineService', () => {
             expect(deliverCalls).toHaveLength(1);
             expect(deliverCalls[0].eventData.payload.totalEvents).toBe(1);
             expect(deliverCalls[0].eventData.payload.sourceEventIds).toEqual(['MESSAGE:live-peer-dm'])
+        });
+
+        test('re-anchors push deadline from surviving events when a superseded leading open-work wake drops at normal timed flush (#2162)', async () => {
+            const clock = createFakeClock(NOW_MS);
+            const sub   = buildSubscription({
+                id                   : 'WAKE_SUB:reanchor-timed',
+                agentIdentity        : '@alice',
+                harnessTargetMetadata: {url: 'https://example.com/reanchor'}
+            });
+
+            CoalescingEngineService.configure({
+                coalesceWindowSeconds       : 30,
+                flushRefractorySeconds      : 120,
+                flushHardCapSeconds         : 30,
+                urgentCoalesceWindowMs      : 50,
+                urgentFlushRefractorySeconds: 5
+            }, {
+                nowFn          : clock.now,
+                setTimerFn     : clock.setTimer,
+                clearTimerFn   : clock.clearTimer,
+                resolveOpenWork: () => ({
+                    state           : 'ok',
+                    coverage        : 'complete',
+                    observedAt      : new Date(NOW_MS + 15_000).toISOString(),
+                    unobserved      : 0,
+                    authoredComplete: true,
+                    authored        : [{
+                        repo      : 'neomjs/neo-agent-brain',
+                        number    : 2160,
+                        stale     : false,
+                        observedAt: new Date(NOW_MS + 15_000).toISOString(),
+                        holder    : {role: 'reviewer', kind: 'review'}
+                    }],
+                    reviewing       : []
+                })
+            });
+
+            // t=0s: superseded author wake anchors initial 30s hard-cap deadline
+            CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                messageId: 'MESSAGE:dead-author-0s',
+                from     : '@system',
+                subject  : '[open-work:address-changes] neomjs/neo-agent-brain#2160',
+                sentAt   : clock.iso(),
+                openWork : {repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'address-changes'}
+            }, 910));
+
+            // t=29s: ordinary peer DM arrives 1s before the superseded wake's 30s cap
+            await clock.advanceBy(29_000);
+            const peerEnqueuedAt = clock.now();
+            CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                messageId: 'MESSAGE:peer-dm-29s',
+                from     : '@bob',
+                subject  : 'peer note at 29s',
+                sentAt   : clock.iso()
+            }, 911));
+
+            // t=30s: normal unforced flush drops the 0s wake and re-anchors the peer DM for its own 30s window
+            await clock.advanceBy(1_000);
+            expect(deliverCalls, '1s-old peer DM must NOT flush on the superseded wake\'s deadline').toHaveLength(0);
+            expect(CoalescingEngineService.coalesceState.get(sub.id)?.firstQueuedAt).toBe(peerEnqueuedAt);
+
+            // t=58.999s: still inside the peer DM's own 30s batching window
+            await clock.advanceBy(28_999);
+            expect(deliverCalls).toHaveLength(0);
+
+            // t=59s (29s + 30s): peer DM delivers cleanly with its own firstQueuedAt
+            await clock.advanceBy(1);
+            expect(deliverCalls).toHaveLength(1);
+            expect(deliverCalls[0].eventData.payload.totalEvents).toBe(1);
+            expect(deliverCalls[0].eventData.payload.sourceEventIds).toEqual(['MESSAGE:peer-dm-29s']);
+            expect(deliverCalls[0].eventData.payload.firstQueuedAt).toBe(new Date(peerEnqueuedAt).toISOString());
+            expect(CoalescingEngineService.coalesceState.has(sub.id)).toBe(false);
+
+            // Advancing further confirms exact-once delivery
+            await clock.advanceBy(60_000);
+            expect(deliverCalls).toHaveLength(1)
         });
 
         test('throwing resolveOpenWork fails open and delivers the queued open-work wake', async () => {
