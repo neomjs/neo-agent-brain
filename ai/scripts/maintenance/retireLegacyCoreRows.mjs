@@ -13,21 +13,20 @@ import {artifactExtractionIdentities, buildCoreRowRetirementPlan, fingerprint} f
  * @summary Manual, dry-run-first retirement of exact replacement-proven legacy core rows.
  *
  * A private plan contains old snapshots and a byte-bound correspondence. Applying it requires its
- * exact digest and the shared heavy-maintenance lease. Current artifact bytes, source revisions and
+ * exact digest and a KB-exclusive maintenance lease. Current artifact bytes, source revisions and
  * landed replacement metadata are rechecked before the executor dispatches any captured old ID.
  * No scheduler or embedding operation is enabled. Preserve a restorable pre-run backup separately:
  * a Chroma delete is irreversible, and an interrupted application retains its durable journal.
  *
- * Usage in the selected, configured Brain runtime:
+ * Usage in the selected plane's orchestrator runtime, which holds the writable maintenance lease:
  *   node ai/scripts/maintenance/retireLegacyCoreRows.mjs --plan-file /private/core-retirement.json
  *   node ai/scripts/maintenance/retireLegacyCoreRows.mjs --plan-file /private/core-retirement.json --apply --confirm <planDigest>
  *
  * The private plan holds full metadata snapshots and the exact ID preview; publish only the bounded
  * stdout receipt. A retry uses the same plan and adjacent progress journal. Runtime service loading
  * may initialize recorder telemetry after lease acquisition; dry run never embeds or mutates KB rows.
- * The shared lease serializes orchestrator maintenance, not every direct KB writer. Before applying,
- * require a verified admission block and drained writers for the whole window. Boundary checks can
- * detect a moving population or changed replacement, but Chroma provides no rollback or transaction.
+ * The selected KB must acknowledge the exclusive lease and drain its writers before any census.
+ * Recheck the acknowledgement at deletion and completion boundaries. Chroma provides no rollback or transaction.
  */
 
 const PLAN_SCHEMA = 'neo.legacy-core-retirement-file/v1';
@@ -118,11 +117,12 @@ function planReceipt(plan) {
  * @param {Number} [options.pageSize=DEFAULT_PAGE_SIZE]
  * @param {Object} [options.fsModule=fs]
  * @param {Function} [options.writeAtomic=writeFileAtomic]
+ * @param {Function} [options.assertWriteFence] Rechecks the caller's exclusive writer fence.
  * @returns {Promise<Object>} Bounded operational receipt.
  */
 export async function runCoreRetirement({
     collection, prepareInputs, planPath, apply = false, confirmation = '',
-    pageSize = DEFAULT_PAGE_SIZE, fsModule = fs, writeAtomic = writeFileAtomic
+    pageSize = DEFAULT_PAGE_SIZE, fsModule = fs, writeAtomic = writeFileAtomic, assertWriteFence
 }) {
     if (typeof planPath !== 'string' || !path.isAbsolute(planPath)) throw refuse('KB_CORE_RETIRE_PLAN_PATH_REQUIRED');
     if (!Number.isSafeInteger(pageSize) || pageSize < 1) throw refuse('KB_CORE_RETIRE_PAGE_SIZE_INVALID');
@@ -135,6 +135,7 @@ export async function runCoreRetirement({
         await assertAbsent(progressPath, fsModule);
         const inputs = await prepareInputs();
         const plan   = buildCoreRowRetirementPlan(inputs);
+        await assertWriteFence?.();
         await persist(planPath, {schemaVersion: PLAN_SCHEMA, plan, correspondence: inputs.correspondence});
         return {apply: false, ...planReceipt(plan)};
     }
@@ -143,7 +144,7 @@ export async function runCoreRetirement({
     if (confirmation !== plan.planDigest) throw refuse('KB_CORE_RETIRE_UNCONFIRMED');
     const correspondence = Object.freeze({...envelope.correspondence});
     const receipt        = await applyCoreRowRetirement({
-        collection, plan, confirmation, pageSize,
+        collection, plan, confirmation, pageSize, assertWriteFence,
         async revalidate(captured) {
             if (await readPrivateFile(planPath, fsModule) !== text) throw refuse('KB_CORE_RETIRE_FILE_CHANGED');
             const current = await prepareInputs();
@@ -189,7 +190,126 @@ export function createCommand() {
 }
 
 /**
- * @summary Resolves selected runtime configuration and executes under the shared maintenance lease.
+ * @summary Supervises continuity of one exclusive lease until the retirement callback has settled.
+ *
+ * Only an owning invocation renews. Inherited invocations observe their parent's lease. A late
+ * renewal cannot clear a lost window, even if its token still matches after the old deadline.
+ * @param {Object} options Lease acquisition, lease primitives and clock collaborators.
+ * @param {Function} run Runs the retirement with a fresh local ownership assertion.
+ * @returns {Promise<Object>}
+ */
+export async function withRetirementLeaseHeartbeat({
+    acquisition, leasePath, inspectLease, renewLease, clock = Date.now, schedule = setTimeout, cancel = clearTimeout
+}, run) {
+    const {lease} = acquisition, {token, leaseId, staleAfterMs} = lease ?? {};
+    let expiresAt = Date.parse(lease?.expiresAt), lost = false, stopped = false, timer,
+        heartbeat = Promise.resolve();
+
+    const matchingDeadline = candidate => candidate?.token === token && candidate.leaseId === leaseId
+        && candidate.kbWriteExclusive === true ? Date.parse(candidate.expiresAt) : NaN;
+    const lose = () => {
+        lost = true;
+        return refuse('KB_CORE_RETIRE_LEASE_LOST');
+    };
+    if (!token || !leaseId || !Number.isFinite(expiresAt) || !Number.isFinite(staleAfterMs)
+        || staleAfterMs <= 0 || !Number.isFinite(matchingDeadline(lease))) {
+        throw refuse('KB_CORE_RETIRE_WRITER_FENCE_UNBOUND');
+    }
+
+    const assertLease = async () => {
+        const previousDeadline = expiresAt;
+        if (lost || clock() >= previousDeadline) throw lose();
+        const current = await inspectLease({leasePath}).catch(() => null);
+        const deadline = matchingDeadline(current?.lease);
+        if (lost || !current?.active || !Number.isFinite(deadline) || clock() >= Math.min(deadline, previousDeadline)) {
+            throw lose();
+        }
+        expiresAt = Math.max(expiresAt, deadline);
+    };
+    const interval = Math.max(1, Math.min(2_147_483_647, Math.floor(staleAfterMs / 3)));
+    const maintainLease = async () => {
+        await assertLease();
+        if (stopped || !acquisition.acquired) return;
+        const previousDeadline = expiresAt,
+              renewed = await renewLease({leasePath, token, staleAfterMs}),
+              deadline = matchingDeadline(renewed.lease);
+        if (!renewed.renewed || clock() >= previousDeadline || !Number.isFinite(deadline)
+            || deadline <= previousDeadline || clock() >= deadline) {
+            throw lose();
+        }
+        expiresAt = deadline;
+    };
+    const scheduleHeartbeat = () => {
+        timer = schedule(() => {
+            if (stopped) return;
+            heartbeat = maintainLease().then(() => {
+                if (!stopped) scheduleHeartbeat();
+            }).catch(() => {lost = true;});
+        }, interval);
+        timer?.unref?.();
+    };
+    scheduleHeartbeat();
+    let result;
+    try {
+        result = await run(assertLease);
+    } finally {
+        stopped = true;
+        cancel(timer);
+        await heartbeat;
+    }
+    if (lost) throw lose();
+    return result;
+}
+
+/**
+ * @summary Waits for the selected KB to acknowledge the lease and returns a fresh boundary check.
+ * @param {Object} lease Acquired or inherited exclusive lease.
+ * @param {Object} bridgeConfig Resolved deployment bridge settings.
+ * @param {Object} plane Selected data plane from the runtime configuration.
+ * @param {Function} assertLease Checks continuous local lease ownership.
+ * @returns {Promise<Function>}
+ */
+async function requireKbWriterDrain(lease, bridgeConfig, plane, assertLease) {
+    const leaseId = lease.leaseId,
+          url     = bridgeConfig.directProbeUrls.find(candidate => {
+              try {
+                  return new URL(candidate).hostname === 'kb-server';
+              } catch {
+                  return false;
+              }
+          });
+
+    if (!url || !plane.id || !plane.dataRoot) {
+        throw refuse('KB_CORE_RETIRE_WRITER_FENCE_UNBOUND');
+    }
+
+    const bearerToken = bridgeConfig.bearerTokenFile ? (await fs.readFile(bridgeConfig.bearerTokenFile, 'utf8')).trim() : null;
+    const {runHealthcheck} = await import('../diagnostics/mcpHealthcheck.mjs');
+    const {waitForKbWriteDrainAck} = await import('../../services/memory-core/helpers/defragHeal.mjs');
+    const probeKbWriteGate = async () => (await runHealthcheck({
+        url, bearerToken,
+        identity             : 'neo-kb-core-retirement-drain',
+        clientName           : 'neo-kb-core-retirement-drain',
+        expectedStatus       : bridgeConfig.directProbeExpectedStatus,
+        timeoutMs            : bridgeConfig.directProbeTimeoutMs,
+        expectedPlaneId      : plane.id,
+        expectedPlaneDataRoot: plane.dataRoot,
+        reportWriteGate      : true
+    })).writeGate;
+
+    const assertAcknowledged = async timeoutMs => {
+        await assertLease();
+        const {acknowledged} = await waitForKbWriteDrainAck({leaseId, probeKbWriteGate, timeoutMs});
+        if (!acknowledged) throw refuse('KB_CORE_RETIRE_WRITER_DRAIN_UNACKNOWLEDGED');
+        await assertLease();
+    };
+
+    await assertAcknowledged();
+    return () => assertAcknowledged(0);
+}
+
+/**
+ * @summary Resolves selected runtime configuration and executes under the KB-exclusive maintenance lease.
  * @param {String[]} [argv=process.argv]
  * @returns {Promise<Object>}
  */
@@ -202,9 +322,13 @@ export async function runCli(argv = process.argv) {
         if (options.confirm !== saved.plan.planDigest) throw refuse('KB_CORE_RETIRE_UNCONFIRMED');
     }
     const {default: AiConfig} = await import('../../config.mjs');
-    const {resolveHeavyMaintenanceLeasePath, withHeavyMaintenanceLease} =
+    const {inspectHeavyMaintenanceLease, renewHeavyMaintenanceLease, resolveHeavyMaintenanceLeasePath, withHeavyMaintenanceLease} =
         await import('../../daemons/orchestrator/services/heavyMaintenanceLeasePrimitives.mjs');
-    const outcome = await withHeavyMaintenanceLease(async () => {
+    const leasePath = resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir});
+    const outcome = await withHeavyMaintenanceLease(acquisition => withRetirementLeaseHeartbeat({
+        acquisition, leasePath, inspectLease: inspectHeavyMaintenanceLease, renewLease: renewHeavyMaintenanceLease
+    }, async assertLease => {
+        const assertWriteFence = await requireKbWriterDrain(acquisition.lease, AiConfig.orchestrator.deploymentStateBridge, AiConfig.plane, assertLease);
         const {default: kbConfig}              = await import('../../mcp/server/knowledge-base/config.mjs');
         const {default: VectorService}         = await import('../../services/knowledge-base/VectorService.mjs');
         const {default: ChromaManager}         = await import('../../services/knowledge-base/ChromaManager.mjs');
@@ -217,7 +341,7 @@ export async function runCli(argv = process.argv) {
         const scope = VectorService.resolveTenantStamp();
         return runCoreRetirement({
             collection, planPath: options.planFile, apply: options.apply,
-            confirmation : options.confirm, pageSize,
+            confirmation : options.confirm, pageSize, assertWriteFence,
             prepareInputs: () => prepareCoreRowRetirementInputs({
                 collection, vectorService: VectorService,
                 scope        : {tenantId: scope.tenantId, repoSlug: scope.repoSlug},
@@ -226,11 +350,14 @@ export async function runCli(argv = process.argv) {
                 brainRevision: options.brainRevision, pageSize
             })
         });
-    }, {
-        leasePath   : resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir}),
-        owner       : 'kbLegacyCoreRetirement', reason: 'manual-cli',
-        staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs,
-        metadata    : {script: 'ai/scripts/maintenance/retireLegacyCoreRows.mjs'}
+    }), {
+        leasePath,
+        owner           : 'kbLegacyCoreRetirement', reason: 'manual-cli',
+        staleAfterMs    : AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs,
+        kbWriteExclusive: true,
+        // A caller can bind its verified backup to the parent lease; a fresh lease cannot inherit that proof.
+        onInheritedTokenStale() {throw refuse('KB_CORE_RETIRE_LEASE_LOST');},
+        metadata        : {script: 'ai/scripts/maintenance/retireLegacyCoreRows.mjs'}
     });
     if (!['completed', 'inherited'].includes(outcome.status)) throw refuse('KB_CORE_RETIRE_LEASE_UNAVAILABLE');
     console.log(JSON.stringify(outcome.result, null, 2));
