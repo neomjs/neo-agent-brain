@@ -171,26 +171,33 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
     }
 
     /**
-     * @summary Positively identified credential refusal — HTTP 401 or 403 from the plane's
-     * streamable-HTTP ingress or an SDK `UnauthorizedError`. Distinct from transport/connect
-     * unreachability so a refused PAT never masquerades as a downed plane in boot or read logs.
+     * @summary Classifies positively identified HTTP authentication vs access-policy refusals from
+     * the plane's streamable-HTTP ingress so a rejected bearer (`401` / `UnauthorizedError`) never
+     * masquerades as a downed plane and an ingress/policy `403` never prescribes replacing a PAT.
      * @param {*} error
-     * @returns {Boolean}
+     * @returns {{cause: String, reason: String}|null}
      * @private
      */
-    function isCredentialRefused(error) {
-        return error?.code === 401
-            || error?.code === 403
+    function classifyPlaneRefusal(error) {
+        if (error?.code === 401
             || error?.name === 'UnauthorizedError'
-            || /\bHTTP (?:401|403)\b/.test(error?.message ?? '')
+            || /\bHTTP 401\b/.test(error?.message ?? '')) {
+            return {cause: 'credential-refused', reason: 'credential refused'}
+        }
+
+        if (error?.code === 403 || /\bHTTP 403\b/.test(error?.message ?? '')) {
+            return {cause: 'access-refused', reason: 'access refused (HTTP 403)'}
+        }
+
+        return null
     }
 
     /**
      * @summary PROVE one candidate without storing it: SDK connect (initialize handshake included),
      * then the `list_permissions` identity oracle against the held expectation. Any failure tears the
-     * candidate down and reports a bounded refusal (`cause: 'credential-refused'` on HTTP 401/403,
-     * `cause: 'unreachable'` on transport failure); a subject other than the expected one is named as
-     * `resolvedIdentity`.
+     * candidate down and reports a bounded refusal (`cause: 'credential-refused'` on HTTP 401 /
+     * `UnauthorizedError`, `cause: 'access-refused'` on HTTP 403, `cause: 'unreachable'` on transport
+     * failure); a subject other than the expected one is named as `resolvedIdentity`.
      * @param {String} presented The bearer the candidate presents
      * @returns {Promise<Object>} `{ok: true, identity, candidate}` or a bounded `{ok: false, cause?, reason}`.
      * @private
@@ -203,8 +210,10 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         } catch (error) {
             await teardown(candidate);
 
-            return isCredentialRefused(error)
-                ? {ok: false, cause: 'credential-refused', reason: 'credential refused'}
+            const refusal = classifyPlaneRefusal(error);
+
+            return refusal
+                ? {ok: false, ...refusal}
                 : {ok: false, cause: 'unreachable', reason: `plane unreachable (${error?.name ?? 'connect failure'})`}
         }
 
@@ -215,8 +224,10 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         } catch (error) {
             await teardown(candidate);
 
-            return isCredentialRefused(error)
-                ? {ok: false, cause: 'credential-refused', reason: 'credential refused'}
+            const refusal = classifyPlaneRefusal(error);
+
+            return refusal
+                ? {ok: false, ...refusal}
                 : {ok: false, cause: 'unreachable', reason: `plane identity probe unreachable (${error?.name ?? 'call failure'})`}
         }
 
@@ -242,8 +253,11 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
                 plane = readMcpToolResultPayload(await candidate.client.callTool({name: 'healthcheck', arguments: {scope: 'plane'}}))?.plane;
             } catch (error) {
                 await teardown(candidate);
-                return isCredentialRefused(error)
-                    ? {ok: false, cause: 'credential-refused', reason: 'credential refused', blockerCode: PLANE_BINDING_UNAVAILABLE}
+
+                const refusal = classifyPlaneRefusal(error);
+
+                return refusal
+                    ? {ok: false, ...refusal, blockerCode: PLANE_BINDING_UNAVAILABLE}
                     : {ok: false, cause: 'unreachable', reason: 'plane target probe unreachable', blockerCode: PLANE_BINDING_UNAVAILABLE};
             }
             if (!plane || plane.id !== target.planeId || plane.dataRoot !== target.dataRoot) {
@@ -547,13 +561,16 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         },
 
         /**
-         * @summary Call one plane tool and return its parsed JSON payload. Throws like the
-         * in-process services so the adapters' degraded/denied mapping applies unchanged.
+         * @summary Call one plane tool and return its parsed JSON payload. Throws bounded diagnostics
+         * on both the initial dispatch and the single permitted post-404 replay so adapters'
+         * degraded/denied mapping applies unchanged.
          *
          * Recovery contract, three rules with teeth:
          * 1. **Replay only the proven session-invalid class** (the SDK's 404 on a stale
-         *    `mcp-session-id`), at most once per invocation. A timeout, network error, or 5xx is
-         *    AMBIGUOUS — the server may have committed the call — so it throws instead of
+         *    `mcp-session-id`), at most once per invocation. HTTP 401 (`credential refused`) and
+         *    HTTP 403 (`access refused (HTTP 403)`) throw their bounded refusal without replay on
+         *    both the initial dispatch and the post-reconnect replay. A timeout, network error, or
+         *    5xx is AMBIGUOUS — the server may have committed the call — so it throws instead of
          *    replaying: for `add_message` a replay would be a SECOND durable message, and the
          *    honest answer for reads is the adapters' degraded state, not a maybe-doubled read.
          * 2. **Acquisition is single-flight** ({@link acquireProven}): concurrent recovering
@@ -598,8 +615,9 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
                     await teardown(mine)
                 }
 
-                if (isCredentialRefused(error)) {
-                    throw new Error(`plane ${name} failed: credential refused`)
+                const refusal = classifyPlaneRefusal(error);
+                if (refusal) {
+                    throw new Error(`plane ${name} failed: ${refusal.reason}`)
                 }
 
                 if (!isSessionInvalid(error)) {
@@ -632,7 +650,23 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
                     throw new Error(`plane ${name} failed: client closed during recovery`)
                 }
 
-                result = await callProvenSession(fresh, name, args)
+                try {
+                    result = await callProvenSession(fresh, name, args)
+                } catch (replayError) {
+                    if (replayError?.code === MAILBOX_OBSERVER_UNAVAILABLE) throw replayError;
+
+                    if (session === fresh) {
+                        session = null;
+                        await teardown(fresh)
+                    }
+
+                    const replayRefusal = classifyPlaneRefusal(replayError);
+                    if (replayRefusal) {
+                        throw new Error(`plane ${name} failed: ${replayRefusal.reason}`)
+                    }
+
+                    throw new Error(`plane ${name} failed: ${replayError?.name ?? 'call failure'} on a freshly established session`)
+                }
             }
 
             return mapToolResult(name, result)

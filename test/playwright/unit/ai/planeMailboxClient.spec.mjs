@@ -637,6 +637,52 @@ test.describe('planeMailboxClient: session loss (one bounded recovery, identity 
         expect(failure?.message).toBe('plane list_messages failed: session lost and credential refused');
         expect(failure?.message).not.toContain('plane unreachable');
         expect(initializes).toBe(2)
+    });
+
+    test('session lost (404) followed by renewed proof then HTTP 401 on the replay throws bounded credential refused with exactly two dispatches', async () => {
+        let dispatches = 0;
+
+        const {client, plane} = await initializedClient({
+            toolResponder: () => (++dispatches === 1 ? {status: 404} : {status: 401})
+        });
+
+        const failure = await client.listMessages().then(() => null, error => error);
+
+        expect(failure?.message).toBe('plane list_messages failed: credential refused');
+        expect(failure?.message).not.toContain('plane unreachable');
+        expect(plane.calls.filter(call => call.toolName === 'list_messages')).toHaveLength(2);
+        expect(plane.calls.filter(call => call.rpcMethod === 'initialize')).toHaveLength(2);
+        expect(plane.calls.filter(call => call.toolName === 'list_permissions')).toHaveLength(2);
+        expect(plane.calls.filter(call => call.method === 'DELETE')).toHaveLength(2)
+    });
+
+    test('policy HTTP 403 classifies as access-refused on init, direct read, and post-reconnect replay rather than credential-refused', async () => {
+        const initClient = createPlaneMailboxClient({
+            baseUrl   : LOOPBACK_URL,
+            credential: 't',
+            fetchImpl : async () => planeResponse({status: 403, body: JSON.stringify({error: 'origin not admitted'})})
+        });
+
+        await expect(initClient.init({expectedIdentity: IDENTITY})).resolves.toEqual({
+            ok    : false,
+            cause : 'access-refused',
+            reason: 'access refused (HTTP 403)'
+        });
+
+        const {client: directClient, plane: directPlane} = await initializedClient({
+            toolResponder: () => ({status: 403})
+        });
+
+        await expect(directClient.listMessages()).rejects.toThrow('plane list_messages failed: access refused (HTTP 403)');
+        expect(directPlane.calls.filter(call => call.toolName === 'list_messages')).toHaveLength(1);
+
+        let   replayDispatches                           = 0;
+        const {client: replayClient, plane: replayPlane} = await initializedClient({
+            toolResponder: () => (++replayDispatches === 1 ? {status: 404} : {status: 403})
+        });
+
+        await expect(replayClient.listMessages()).rejects.toThrow('plane list_messages failed: access refused (HTTP 403)');
+        expect(replayPlane.calls.filter(call => call.toolName === 'list_messages')).toHaveLength(2)
     })
 });
 

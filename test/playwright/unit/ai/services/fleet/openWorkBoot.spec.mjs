@@ -181,18 +181,51 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         }
     });
 
-    test('plane-mode boot refusal formats advice from typed cause and omits config edits for refused PAT and down plane', () => {
+    test('plane-mode boot refusal formats advice from typed cause and credential source without misattributing 403 or configured bearers', () => {
         const planeBase = 'http://127.0.0.1:3102';
 
-        const credentialRefused = formatPlaneModeRefusedLine({
+        const storedPatRefused = formatPlaneModeRefusedLine({
             planeBase,
-            admission: {ok: false, cause: 'credential-refused', reason: 'credential refused'}
+            admission       : {ok: false, cause: 'credential-refused', reason: 'credential refused'},
+            credentialSource: 'stored-pat'
         });
-        expect(credentialRefused).toBe(
+        expect(storedPatRefused).toBe(
             `[fleet] plane mode refused (${planeBase}): credential refused — the plane refused the stored PAT; Connect a current one.`
         );
-        expect(credentialRefused).not.toContain('plane unreachable');
-        expect(credentialRefused).not.toContain('fix fleet.planeBase');
+        expect(storedPatRefused).not.toContain('plane unreachable');
+        expect(storedPatRefused).not.toContain('fix fleet.planeBase');
+
+        const configuredBearerRefused = formatPlaneModeRefusedLine({
+            planeBase,
+            admission       : {ok: false, cause: 'credential-refused', reason: 'credential refused'},
+            credentialSource: 'configured-bearer'
+        });
+        expect(configuredBearerRefused).toBe(
+            `[fleet] plane mode refused (${planeBase}): credential refused — the plane refused the configured bearer; supply a valid fleet.planeBearer / fleet.planeBearerFile.`
+        );
+        expect(configuredBearerRefused).not.toContain('stored PAT');
+        expect(configuredBearerRefused).not.toContain('Connect a current one');
+
+        const pipedBearerRefused = formatPlaneModeRefusedLine({
+            planeBase,
+            admission       : {ok: false, cause: 'credential-refused', reason: 'credential refused'},
+            credentialSource: 'piped-bearer'
+        });
+        expect(pipedBearerRefused).toBe(
+            `[fleet] plane mode refused (${planeBase}): credential refused — the plane refused the piped bearer; supply a valid credential.`
+        );
+        expect(pipedBearerRefused).not.toContain('stored PAT');
+
+        const policyForbidden = formatPlaneModeRefusedLine({
+            planeBase,
+            admission       : {ok: false, cause: 'access-refused', reason: 'access refused (HTTP 403)'},
+            credentialSource: 'stored-pat'
+        });
+        expect(policyForbidden).toBe(
+            `[fleet] plane mode refused (${planeBase}): access refused (HTTP 403) — the plane refused access (HTTP 403); check plane ingress/access policy or credential permissions.`
+        );
+        expect(policyForbidden).not.toContain('stored PAT');
+        expect(policyForbidden).not.toContain('plane unreachable');
 
         const unreachable = formatPlaneModeRefusedLine({
             planeBase,
@@ -211,7 +244,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             `[fleet] plane mode refused (${planeBase}): plane identity mismatch — fix fleet.planeBase / fleet.planeBearer, or empty the base for in-process mode.`
         );
 
-        expect(source).toContain('formatPlaneModeRefusedLine({planeBase, admission})');
+        expect(source).toContain('formatPlaneModeRefusedLine({planeBase, admission, credentialSource})');
     });
 
     test('under a 300 ms shutdownBudgetMs with a drain + handoff that would take longer, cleanShutdown passes remaining deadlineMs and logs Fleet continuity refused: deadline at survivor-validation (#1081)', async () => {

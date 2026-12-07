@@ -351,4 +351,15 @@ test.describe('the fleet server takes its plane bearer from the launcher\'s pipe
         expect(fleet.answers).toEqual([]);
         expect(plane.requests.some(request => request.tool === 'list_permissions' && request.bearer === BOOT)).toBe(true)
     });
+
+    test('with the fd unset, a configured bearer refused with HTTP 401 advises replacing the configured bearer rather than a stored PAT', async () => {
+        const fleet = startFleet(await fleetEnv({NEO_FLEET_PLANE_CREDENTIAL_FD: '', NEO_FLEET_PLANE_BEARER: UNKNOWN}));
+
+        await expect.poll(() => fleet.child.exitCode, {timeout: 60_000}).toBe(1);
+        expect(fleet.answers).toEqual([]);
+        expect(fleet.log()).toContain('credential refused — the plane refused the configured bearer; supply a valid fleet.planeBearer / fleet.planeBearerFile.');
+        expect(fleet.log()).not.toContain('stored PAT');
+        expect(fleet.log()).not.toContain('plane unreachable');
+        expect(fleet.log()).not.toContain(UNKNOWN)
+    });
 });

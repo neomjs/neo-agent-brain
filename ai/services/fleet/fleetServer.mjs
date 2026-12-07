@@ -51,11 +51,12 @@ import {
     inspectFleetWireResponse
 } from '../../../src/fleet/contract/wire.mjs';
 
+export const FORGE_PAT_BEARER_CLASSES = Object.freeze(['github-pat', 'gitlab-pat']);
+
 const
-    REPO_ROOT                = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
-    STARTED_AT               = new Date().toISOString(),
-    FORGE_PAT_BEARER_CLASSES = Object.freeze(['github-pat', 'gitlab-pat']),
-    SAFE_AUTH_INFO_FIELDS    = Object.freeze([
+    REPO_ROOT             = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
+    STARTED_AT            = new Date().toISOString(),
+    SAFE_AUTH_INFO_FIELDS = Object.freeze([
         'userId',
         'username',
         'source',

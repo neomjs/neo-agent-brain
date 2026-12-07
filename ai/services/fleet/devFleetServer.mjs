@@ -69,7 +69,8 @@ import {startFleetBridgeServer}                                        from './f
 import {createFleetWakeFanout}                                         from './fleetWakeFanout.mjs';
 import {probeExistingFleetServer, resolveFleetBearer, resolveFleetViewer,
         resolveFleetViewerClaim}                                          from './fleetLaunchContract.mjs';
-import {assertFleetPlaneAdmissionBearerClass,
+import {FORGE_PAT_BEARER_CLASSES,
+        assertFleetPlaneAdmissionBearerClass,
         assertFleetPlaneBearerClass,
         assertFleetViewerMcAuthorizationClass,
         declaresFleetPlaneBearer}                                         from './fleetServer.mjs';
@@ -138,23 +139,33 @@ export function formatFleetBootPhaseLine(phase, elapsedMs, detail = '') {
 }
 
 /**
- * @summary Formats the plane-mode boot refusal line from the typed admission cause so refused PATs
- * and temporarily downed planes emit accurate operator guidance instead of config-edit advice.
+ * @summary Formats the plane-mode boot refusal line from the typed admission cause and credential
+ * source so stored-PAT 401s, configured/piped-bearer 401s, policy 403s, and temporarily downed
+ * planes emit accurate operator guidance without prescribing wrong remedies.
  * @param {Object} options
  * @param {String} options.planeBase Configured plane base URL.
  * @param {Object} options.admission Failed admission result from `planeMailboxClient.init()`.
+ * @param {'stored-pat'|'piped-bearer'|'configured-bearer'} [options.credentialSource='configured-bearer']
+ *     Source of the boot bearer presented to the plane.
  * @returns {String}
  */
-export function formatPlaneModeRefusedLine({planeBase, admission}) {
+export function formatPlaneModeRefusedLine({planeBase, admission, credentialSource = 'configured-bearer'}) {
     const reason = admission?.reason || 'unknown refusal',
           cause  = admission?.cause
               || (reason.startsWith('credential refused') ? 'credential-refused'
-                  : reason.startsWith('plane unreachable') ? 'unreachable' : null),
+                  : reason.startsWith('access refused') ? 'access-refused'
+                      : reason.startsWith('plane unreachable') ? 'unreachable' : null),
           advice = cause === 'credential-refused'
-              ? 'the plane refused the stored PAT; Connect a current one.'
-              : cause === 'unreachable'
-                  ? 'plane not answering; waiting for it.'
-                  : 'fix fleet.planeBase / fleet.planeBearer, or empty the base for in-process mode.';
+              ? (credentialSource === 'stored-pat'
+                  ? 'the plane refused the stored PAT; Connect a current one.'
+                  : credentialSource === 'piped-bearer'
+                      ? 'the plane refused the piped bearer; supply a valid credential.'
+                      : 'the plane refused the configured bearer; supply a valid fleet.planeBearer / fleet.planeBearerFile.')
+              : cause === 'access-refused'
+                  ? 'the plane refused access (HTTP 403); check plane ingress/access policy or credential permissions.'
+                  : cause === 'unreachable'
+                      ? 'plane not answering; waiting for it.'
+                      : 'fix fleet.planeBase / fleet.planeBearer, or empty the base for in-process mode.';
 
     return `[fleet] plane mode refused (${planeBase}): ${reason} — ${advice}`
 }
@@ -506,7 +517,11 @@ async function boot() {
         await credentialChannel?.answer(planeCredentialAnswer(admission, viewer.agentIdentityNodeId));
 
         if (!admission.ok) {
-            console.error(formatPlaneModeRefusedLine({planeBase, admission}));
+            const credentialSource = credentialChannel
+                ? (FORGE_PAT_BEARER_CLASSES.includes(planeCredential?.bearerClass) ? 'stored-pat' : 'piped-bearer')
+                : 'configured-bearer';
+
+            console.error(formatPlaneModeRefusedLine({planeBase, admission, credentialSource}));
             process.exit(1)
         }
 
