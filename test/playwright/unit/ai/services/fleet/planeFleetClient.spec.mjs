@@ -214,7 +214,7 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
 
     test('the family relay distinguishes an HTTP credential denial from a plane outage', async () => {
         const seatId = 'seat-one', incarnation = 'inc-active-1', target = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'};
-        const query = {seatId, incarnation, target};
+        const query  = {seatId, incarnation, target};
         const params = {
             seatId, target, selection: {incarnation, admissionRevision: 1, membershipRevision: 2},
             retryToken: 'attempt-1', family: 'gpt', newFamily: false, model: 'gpt-6', unattestedReason: null
@@ -237,15 +237,15 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
             for (const {kind, method, payload} of acts) {
                 const answer = await relayManualFamilyAct(kind, payload, () => incarnation, request => client[method](request));
                 expect(answer, `${method} HTTP ${status}`).toEqual({
-                    code   : status === 503 ? 'manual-family-publication-unavailable' : 'fleet-credential-refused',
-                    status : status === 503 ? 'unavailable' : 'refused',
+                    code  : status === 503 ? 'manual-family-publication-unavailable' : 'fleet-credential-refused',
+                    status: status === 503 ? 'unavailable' : 'refused',
                     kind, seatId, digest: null, operationId: null, receipt: null
                 });
             }
         }
 
         const broken = createPlaneFleetClient({
-            baseUrl: BASE, credential: CREDENTIAL,
+            baseUrl  : BASE, credential: CREDENTIAL,
             fetchImpl: async () => { throw new Error('Untrusted transport text including 403'); }
         });
         expect(await broken.readSeatFamilyDetail(query)).toMatchObject({code: 'family-detail-unavailable'});
@@ -265,8 +265,8 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
         const denied = plane({ownerResolution: {state: 'unregistered', reason: 'verified fixture without operator authority'}});
         const client = createPlaneFleetClient({baseUrl: BASE, credential: CREDENTIAL, fetchImpl: denied.fetchImpl});
         const params = {
-            seatId: 'seat-one', target: {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
-            selection: {incarnation: 'inc-active-1', admissionRevision: 0, membershipRevision: 1},
+            seatId    : 'seat-one', target: {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
+            selection : {incarnation: 'inc-active-1', admissionRevision: 0, membershipRevision: 1},
             retryToken: 'attempt-1', family: 'gpt', newFamily: false, model: 'gpt-6', unattestedReason: null
         };
 
@@ -388,5 +388,124 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
             reason: expect.stringContaining('HTTP 404'),
             status: 'rejected'
         });
+    });
+
+    test('probe() reads GET <base>/fleet/probe with armed bearer, sanitizes identity/fleetDataDir, and fails closed without leaking credentials (#2156)', async () => {
+        const seen           = [];
+        const admittedClient = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async (url, init) => {
+                seen.push({url, method: init.method, authorization: init.headers.Authorization, hasSignal: Boolean(init.signal)});
+                return {
+                    ok    : true,
+                    status: 200,
+                    json  : async () => ({
+                        ok    : true,
+                        result: {
+                            identity: {
+                                authProvider   : 'github',
+                                providerBaseUrl: 'https://api.github.com',
+                                ownerPrincipal : 'owner:conn-1:1001',
+                                unexpectedExtra: 'strip-me'
+                            },
+                            fleetDataDir: '/app/.neo-ai-data/fleet',
+                            pid         : 99,
+                            startedAt   : '2026-12-06T20:00:00.000Z'
+                        }
+                    })
+                }
+            }
+        });
+
+        expect(await admittedClient.probe()).toEqual({
+            ok      : true,
+            identity: {
+                authProvider   : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                ownerPrincipal : 'owner:conn-1:1001'
+            },
+            fleetDataDir: '/app/.neo-ai-data/fleet'
+        });
+        expect(seen).toEqual([{
+            url          : 'http://127.0.0.1:3102/fleet/probe',
+            method       : 'GET',
+            authorization: `Bearer ${CREDENTIAL}`,
+            hasSignal    : true
+        }]);
+
+        const unresolvedClient = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async () => ({
+                ok    : true,
+                status: 200,
+                json  : async () => ({
+                    ok    : true,
+                    result: {
+                        identity: {
+                            authProvider   : 'github',
+                            providerBaseUrl: 'https://api.github.com',
+                            ownerResolution: {state: 'uninitialized', reason: 'register-forge not run'}
+                        },
+                        fleetDataDir: '/app/.neo-ai-data/fleet'
+                    }
+                })
+            })
+        });
+
+        expect(await unresolvedClient.probe()).toEqual({
+            ok      : true,
+            identity: {
+                authProvider   : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                ownerResolution: {state: 'uninitialized', reason: 'register-forge not run'}
+            },
+            fleetDataDir: '/app/.neo-ai-data/fleet'
+        });
+
+        let   calledWhenEmpty = false;
+        const unarmed         = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: '',
+            fetchImpl : async () => { calledWhenEmpty = true; return {ok: true, status: 200, json: async () => ({})} }
+        });
+        expect(await unarmed.probe()).toEqual({ok: false, reason: 'fleet-credential-unavailable'});
+        expect(calledWhenEmpty).toBe(false);
+
+        const leaking = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async () => ({
+                ok    : true,
+                status: 200,
+                json  : async () => ({
+                    ok    : true,
+                    result: {
+                        identity: {
+                            authProvider   : 'github',
+                            ownerResolution: {state: 'refused', reason: `echoed ${CREDENTIAL}`}
+                        }
+                    }
+                })
+            })
+        });
+        expect(await leaking.probe()).toEqual({ok: false, reason: 'fleet: secret-bearing probe response rejected'});
+
+        const unauthorized = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async () => ({ok: false, status: 401, json: async () => ({ok: false, error: CREDENTIAL})})
+        });
+        const unauthAnswer = await unauthorized.probe();
+        expect(unauthAnswer).toEqual({ok: false, reason: 'fleet: unauthorized'});
+        expect(JSON.stringify(unauthAnswer)).not.toContain(CREDENTIAL);
+
+        const unreachable = createPlaneFleetClient({
+            baseUrl   : BASE,
+            credential: CREDENTIAL,
+            fetchImpl : async () => { throw new TypeError('fetch failed') }
+        });
+        expect(await unreachable.probe()).toEqual({ok: false, reason: expect.stringContaining('did not answer')});
     });
 });
