@@ -11,6 +11,7 @@ import { collapseDuplicateShapeCRoutes, getActiveHarnessPresence, getNodesData, 
 import { MESSAGE_WAKE_MAX_AGE_MS }                                                             from '../../../../../../ai/services/memory-core/wakeCoalescePolicy.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE }                                                         from '../../../../../../ai/graph/storage/constants.mjs';
 import { withOutboxLock }                                                                      from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import { readProcessStartTime }                                                                from '../../../../../../ai/services/shared/processStartTime.mjs';
 
 /**
  * @summary Stubs `ps` for subprocess daemon tests so instance-resolution branches do not depend
@@ -143,7 +144,7 @@ if (process.argv.includes('lstart=')) {
  * @returns {String}
  */
 function liveLstart() {
-    return spawnSync('ps', ['-p', String(process.pid), '-o', 'lstart=']).stdout.toString().trim()
+    return readProcessStartTime(process.pid)
 }
 
 function insertWakeSubscription(db, {

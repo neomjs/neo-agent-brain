@@ -18,7 +18,8 @@ import {
     getDefaultInstanceTarget,
     resolveGuiInstancePid
 } from './instanceResolver.mjs';
-import {withOutboxLock}      from './outboxLock.mjs';
+import {withOutboxLock}       from './outboxLock.mjs';
+import {readProcessStartTime} from '../../services/shared/processStartTime.mjs';
 import {
     ROTATION_ABORTED,
     ROTATION_ACTIVATION_LOST,
@@ -1443,20 +1444,6 @@ function isProcessAlive(pid) {
         return true;
     } catch (error) {
         return error.code === 'EPERM';
-    }
-}
-
-/**
- * @summary Reads the operating-system process start stamp used as a PID-reuse fence.
- * @param {Number} pid
- * @returns {String|null}
- * @private
- */
-function readProcessStartTime(pid) {
-    try {
-        return spawnSync('ps', ['-p', String(pid), '-o', 'lstart=']).stdout?.toString().trim() || null;
-    } catch {
-        return null;
     }
 }
 

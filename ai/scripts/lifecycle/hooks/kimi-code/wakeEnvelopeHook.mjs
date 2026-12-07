@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import fs          from 'node:fs';
-import os          from 'node:os';
-import path        from 'node:path';
-import {spawnSync} from 'node:child_process';
+import fs   from 'node:fs';
+import os   from 'node:os';
+import path from 'node:path';
 
 import {normalizeAgentIdentityNodeId} from '../../../../graph/normalizeAgentIdentityNodeId.mjs';
 import {isEntryModule}                from '../../../../services/shared/isEntryModule.mjs';
+import {readProcessStartTime}         from '../../../../services/shared/processStartTime.mjs';
 
 /**
  * @summary Normalizes a provisioned seat identity to the canonical `@handle` form the wake
@@ -78,21 +78,6 @@ function readAgentIdentity() {
     try {
         const match = fs.readFileSync(path.join(CHECKOUT_ROOT, '.env'), 'utf8').match(/^NEO_AGENT_IDENTITY=(.+)$/m);
         return match ? normalizeAgentIdentity(match[1]) : null
-    } catch {
-        return null
-    }
-}
-
-/**
- * @summary Reads the parent process's start time via `ps lstart` — the reuse-safe half of the
- * owner-process epoch: a dead pid whose number was reassigned fails the start-time comparison.
- * @param {Number} pid
- * @returns {String|null}
- */
-function readProcessStartTime(pid) {
-    try {
-        const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart=']).stdout?.toString().trim();
-        return out || null
     } catch {
         return null
     }

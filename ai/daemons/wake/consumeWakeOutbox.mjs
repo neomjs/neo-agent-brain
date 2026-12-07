@@ -35,8 +35,9 @@ import os          from 'node:os';
 import path        from 'node:path';
 import {spawnSync} from 'node:child_process';
 
-import {withOutboxLock} from './outboxLock.mjs';
-import {isEntryModule}  from '../../services/shared/isEntryModule.mjs';
+import {withOutboxLock}       from './outboxLock.mjs';
+import {isEntryModule}        from '../../services/shared/isEntryModule.mjs';
+import {readProcessStartTime} from '../../services/shared/processStartTime.mjs';
 
 /**
  * @summary Reads + validates the current seat owner from the wake envelope — all three
@@ -71,20 +72,6 @@ async function readOwnerAuthority(envelopePath) {
         sessionId    : envelope.sessionId,
         processEpoch : envelope.pid,
         pidStartedAt : envelope.pidStartedAt
-    }
-}
-
-/**
- * @summary Default `ps lstart` lookup — a process's recorded start time on this host.
- * @param {Number} pid
- * @returns {String|null}
- */
-function defaultLstartOf(pid) {
-    try {
-        const out = spawnSync('ps', ['-p', String(pid), '-o', 'lstart=']).stdout?.toString().trim();
-        return out || null
-    } catch {
-        return null
     }
 }
 
@@ -125,7 +112,7 @@ export async function consumeWakeOutbox({
     deadPath     = `${outboxPath}.dead.jsonl`,
     pid          = process.ppid,
     isAlive      = pidToCheck => { try { process.kill(pidToCheck, 0); return true } catch (error) { return error.code === 'EPERM' } },
-    lstartOf     = defaultLstartOf,
+    lstartOf     = readProcessStartTime,
     ppidOf       = defaultPpidOf,
     logger       = console
 } = {}) {

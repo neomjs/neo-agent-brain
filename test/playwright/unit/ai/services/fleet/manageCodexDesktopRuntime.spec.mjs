@@ -347,16 +347,23 @@ test.describe('manageCodexDesktopRuntime', () => {
     });
 
     test('host inspector combines pgrep argv with lsof loaded-executable identity', () => {
+        let psEnv = null;
         const
             profile      = '/srv/fleet/Peer With Spaces/electron-profile',
             helper       = '/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/browser_crashpad_handler',
-            execFileImpl = (command, args) => command === 'pgrep'
-                ? `31 ${helper} --database=${profile}/Crashpad --annotation=prod=Codex\n`
-                : command === 'ps'
-                    ? 'Sun Jul 12 04:00:00 2026\n'
-                    : `p${args[2]}\nftxt\nn${helper}\nftxt\nn/usr/lib/dyld\n`,
+            execFileImpl = (command, args, opts) => {
+                if (command === 'pgrep') {
+                    return `31 ${helper} --database=${profile}/Crashpad --annotation=prod=Codex\n`;
+                }
+                if (command === 'ps') {
+                    psEnv = opts?.env ?? null;
+                    return 'Sun Jul 12 04:00:00 2026\n';
+                }
+                return `p${args[2]}\nftxt\nn${helper}\nftxt\nn/usr/lib/dyld\n`;
+            },
             result = inspectCodexDesktopCrashpadProcesses({electronProfile: profile, crashpadExecutable: helper, execFileImpl});
 
+        expect(psEnv).toMatchObject({LC_ALL: 'C', TZ: 'UTC'});
         expect(result.owned.map(row => row.pid)).toEqual([31]);
         expect(result.ambiguous).toEqual([]);
     });
