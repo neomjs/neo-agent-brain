@@ -304,7 +304,8 @@ async function boot() {
         bridgeDispatch      = createBridgeTopicDispatch({
             emitTopic          : topic => emitFleetTopic(topic),
             invalidateQuestions: () => FleetControlBridge.invalidateQuestionsCache()
-        });
+        }),
+        readPlaneAdmission  = () => FleetControlBridge.planeFleet?.probe() ?? null;
 
     /**
      * @summary The teeth a configured bearer meets, applied to a piped one, at boot and at every rotation.
@@ -534,7 +535,7 @@ async function boot() {
         const launchAdmission = lifecycle.getLaunchAdmission();
         launchAdmission.readAdmittedBinding = async reference => {
             const client = FleetControlBridge.planeFleet;
-            const local = lifecycle.readStartBindingIdentity(reference.seatId);
+            const local  = lifecycle.readStartBindingIdentity(reference.seatId);
             if (local.planeIncarnation !== reference.incarnation) throw new Error('The local seat registration changed.');
             lifecycle.assertStartBindingCurrent(reference.seatId, {local, reference});
             const observation = await client.readAdmittedBinding(reference);
@@ -919,6 +920,7 @@ async function boot() {
             // the pair, refused at transport startup if it aliases the process bearer. Empty is
             // the honest not-armed default.
             mcAuthorization: assertFleetViewerMcAuthorizationClass({planeCredential}) || null,
+            readPlaneAdmission,
             runInContext   : (context, fn) => RequestContextService.run(context, fn)
         });
 

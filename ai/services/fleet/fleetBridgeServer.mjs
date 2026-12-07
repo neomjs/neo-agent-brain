@@ -67,23 +67,27 @@ import {isLocalBearerToken}      from '../../mcp/server/shared/helpers/localBear
  *     audiences. `null`/empty is the honest not-armed state.
  * @param {Object|null} [opts.eventFanout=null] Optional `{registerStream, dispose}` SSE fan-out
  *     serving `GET /fleet/events` behind the ingress guard and disposed on `drainFleetRequests`.
+ * @param {Function|null} [opts.readPlaneAdmission=null] Optional `() => Promise<{ok, identity, fleetDataDir}|null>`
+ *     hook forwarding the attached plane's admission identity (`ownerPrincipal` or `ownerResolution`)
+ *     and `fleetDataDir` onto `GET /fleet/probe` without altering the local `200 OK` launch receipt on absence or failure.
  * @returns {Promise<http.Server>} resolves once the server is listening.
  * @throws {TypeError} When the bearer, viewer binding, or context runner is missing/invalid — the
  *     fail-closed startup contract of the ingress trust boundary.
  */
 export function startFleetBridgeServer({
-    port              = 8083,
-    host              = '127.0.0.1',
-    dispatch          = dispatchFleetRequest,
-    maxBodyBytes      = 1024 * 1024,
-    bearerToken       = null,
-    viewerContext     = null,
-    runInContext      = null,
-    allowedOrigins    = ['http://localhost:8080', 'http://127.0.0.1:8080'],
-    extraAllowedHosts = [],
-    bearerHandshake   = false,
-    mcAuthorization   = null,
-    eventFanout       = null
+    port               = 8083,
+    host               = '127.0.0.1',
+    dispatch           = dispatchFleetRequest,
+    maxBodyBytes       = 1024 * 1024,
+    bearerToken        = null,
+    viewerContext      = null,
+    runInContext       = null,
+    allowedOrigins     = ['http://localhost:8080', 'http://127.0.0.1:8080'],
+    extraAllowedHosts  = [],
+    bearerHandshake    = false,
+    mcAuthorization    = null,
+    eventFanout        = null,
+    readPlaneAdmission = null
 } = {}) {
     if (!isLocalBearerToken(bearerToken)) {
         throw new TypeError('[fleet] startup refused: a canonical 32-byte unpadded-base64url bearerToken is required (fail-closed ingress)')
@@ -91,6 +95,10 @@ export function startFleetBridgeServer({
 
     if (eventFanout !== null && (typeof eventFanout?.registerStream !== 'function' || typeof eventFanout?.dispose !== 'function')) {
         throw new TypeError('[fleet] startup refused: eventFanout must be null or expose registerStream + dispose')
+    }
+
+    if (readPlaneAdmission !== null && typeof readPlaneAdmission !== 'function') {
+        throw new TypeError('[fleet] startup refused: readPlaneAdmission must be null or a function')
     }
 
     if (mcAuthorization !== null && (typeof mcAuthorization !== 'string' || !mcAuthorization.trim())) {
@@ -202,15 +210,55 @@ export function startFleetBridgeServer({
         // The boot/probe contract: an authenticated relauncher proves "same token, same viewer"
         // before reusing this process. Carries identity facts only — never the bearer itself.
         if (req.method === 'GET' && pathname === '/fleet/probe') {
-            return respond(res, 200, {
-                ok    : true,
-                result: {
-                    agentIdentityNodeId: viewerContext.agentIdentityNodeId,
-                    userId             : viewerContext.userId,
-                    pid                : process.pid,
-                    startedAt
+            const baseResult = {
+                agentIdentityNodeId: viewerContext.agentIdentityNodeId,
+                userId             : viewerContext.userId,
+                pid                : process.pid,
+                startedAt
+            };
+
+            if (!readPlaneAdmission) {
+                return respond(res, 200, {ok: true, result: baseResult}, decision.corsOrigin)
+            }
+
+            const protectedSecrets = [bearerToken, mcAuthorization]
+                .filter(secret => typeof secret === 'string' && secret.trim().length > 0)
+                .flatMap(secret => [secret, secret.trim()]);
+
+            const work = Promise.resolve().then(() => readPlaneAdmission()).then(plane => {
+                const identity = plane?.ok === true && plane.identity && typeof plane.identity === 'object' && !Array.isArray(plane.identity)
+                    && ((typeof plane.identity.ownerPrincipal === 'string' && plane.identity.ownerPrincipal.trim().length > 0)
+                        || (plane.identity.ownerResolution && typeof plane.identity.ownerResolution === 'object' && !Array.isArray(plane.identity.ownerResolution)))
+                    ? plane.identity
+                    : null;
+                const fleetDataDir = identity && typeof plane.fleetDataDir === 'string' && plane.fleetDataDir.trim().length > 0
+                    ? plane.fleetDataDir.trim()
+                    : null;
+                const extra = identity ? {identity, ...(fleetDataDir ? {fleetDataDir} : {})} : null;
+
+                let safeExtra = null;
+                if (extra) {
+                    try {
+                        const serialized = JSON.stringify(extra);
+                        if (!protectedSecrets.some(secret => serialized.includes(secret))) {
+                            safeExtra = extra
+                        }
+                    } catch {
+                        // Unserializable upstream probe payload falls back to local launch receipt.
+                    }
                 }
-            }, decision.corsOrigin)
+
+                if (!res.writableEnded && !res.destroyed) {
+                    respond(res, 200, {ok: true, result: {...baseResult, ...(safeExtra ?? {})}}, decision.corsOrigin)
+                }
+            }, () => {
+                if (!res.writableEnded && !res.destroyed) {
+                    respond(res, 200, {ok: true, result: baseResult}, decision.corsOrigin)
+                }
+            }).finally(() => pending.delete(work));
+
+            pending.add(work);
+            return
         }
 
         if (req.method === 'GET' && pathname === '/fleet/events' && eventFanout) {

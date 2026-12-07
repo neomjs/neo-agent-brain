@@ -63,6 +63,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             assertFleetViewerMcAuthorizationClass: () => null,
             eventFanout                          : {publishTopic() {}, dispose() {}},
             bridgeDispatch                       : async () => ({}),
+            readPlaneAdmission                   : () => null,
             recordOpenWorkPulse                  : () => {},
             emitFleetTopic                       : topic => topics.push(topic),
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
@@ -348,6 +349,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                   assertFleetViewerMcAuthorizationClass: () => null,
                   eventFanout                          : {publishTopic() {}, dispose() {}},
                   bridgeDispatch                       : async () => ({}),
+                  readPlaneAdmission                   : () => null,
                   recordOpenWorkPulse                  : () => {},
                   emitFleetTopic                       : topic => topics.push(topic),
                   formatFleetBootPhaseLine,
@@ -473,5 +475,9 @@ test.describe('Fleet open-work boot custody (#761)', () => {
 
         expect(emitted).toEqual(['roster', 'questions', 'activity']);
         expect(invalidations).toBe(1);
+
+        // 3. devFleetServer forwards the armed planeFleet probe through startFleetBridgeServer.readPlaneAdmission.
+        expect(source).toMatch(/readPlaneAdmission\s*=\s*\(\)\s*=>\s*FleetControlBridge\.planeFleet\?\.probe\(\)\s*\?\?\s*null;/);
+        expect(source).toMatch(/startFleetBridgeServer\(\{[\s\S]*?\breadPlaneAdmission,/);
     });
 });

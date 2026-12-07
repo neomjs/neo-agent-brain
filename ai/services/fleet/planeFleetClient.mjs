@@ -10,7 +10,7 @@ import {
     validateAdmittedBindingProjection,
     validateSeatFamilyDetail
 } from './familyAdmittedBindingContract.mjs';
-import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
+import {parseManagedRemovalRequest}                               from './familyLifecycleIntent.mjs';
 import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
@@ -21,6 +21,53 @@ import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWir
 const UNREACHABLE = 'fleet: the plane did not answer';
 /** @summary Maximum wait for a bounded binding read or lifecycle response. */
 const FLEET_REQUEST_TIMEOUT_MS = 5000;
+/** @summary Short ceiling for upstream `/fleet/probe` so host relaunch/cockpit probes never hang. */
+const FLEET_PROBE_TIMEOUT_MS = 2000;
+/** @summary Non-secret identity scalar fields forwarded from plane `/fleet/probe`. */
+const SAFE_PROBE_IDENTITY_FIELDS = Object.freeze([
+    'userId',
+    'username',
+    'source',
+    'authProvider',
+    'authSource',
+    'providerBaseUrl',
+    'providerUserId',
+    'providerUsername',
+    'providerDisplayName'
+]);
+
+/** @summary Extracts only known non-secret plane admission identity fields from `/fleet/probe`. */
+function sanitizePlaneProbeIdentity(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+    const identity = {};
+
+    for (const field of SAFE_PROBE_IDENTITY_FIELDS) {
+        const value = raw[field];
+
+        if (value !== undefined && value !== null && ['string', 'number', 'boolean'].includes(typeof value)) {
+            identity[field] = value
+        }
+    }
+
+    if (typeof raw.ownerPrincipal === 'string' && raw.ownerPrincipal.trim().length > 0) {
+        identity.ownerPrincipal = raw.ownerPrincipal.trim();
+        return identity
+    }
+
+    const resolution = raw.ownerResolution;
+
+    if (resolution && typeof resolution === 'object' && !Array.isArray(resolution) &&
+        typeof resolution.state === 'string' && resolution.state.trim().length > 0) {
+        identity.ownerResolution = {
+            state : resolution.state.trim(),
+            reason: typeof resolution.reason === 'string' ? resolution.reason : ''
+        };
+        return identity
+    }
+
+    return null
+}
 
 /** @summary Identifies HTTP auth refusal independently of the response body. */
 const isHttpAuthRefusal = status => status === 401 || status === 403;
@@ -133,6 +180,64 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
 
     return {
         /**
+         * @summary Queries the attached plane's `GET <baseUrl>/fleet/probe` with the armed fleet-surface
+         * credential under a short timeout, returning strictly sanitized admission identity (`ownerPrincipal`
+         * or `ownerResolution`) and `fleetDataDir` without ever echoing credential material.
+         * @param {Object} [options={}]
+         * @param {Number} [options.timeoutMs=2000] Positive timeout ceiling in milliseconds.
+         * @returns {Promise<{ok: true, identity: Object, fleetDataDir?: String}|{ok: false, reason: String}>}
+         */
+        async probe({timeoutMs = FLEET_PROBE_TIMEOUT_MS} = {}) {
+            if (!credential) return {ok: false, reason: 'fleet-credential-unavailable'};
+
+            const boundMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : FLEET_PROBE_TIMEOUT_MS;
+
+            try {
+                const response = await fetchImpl(`${endpoint}/probe`, {
+                    method : 'GET',
+                    headers: {Authorization: `Bearer ${credential}`},
+                    signal : AbortSignal.timeout(boundMs)
+                });
+                const httpStatus = typeof response?.status === 'number' ? response.status : null;
+                const failedHttp = response?.ok === false || (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300));
+
+                if (failedHttp) {
+                    return {
+                        ok    : false,
+                        reason: isHttpAuthRefusal(httpStatus)
+                            ? 'fleet: unauthorized'
+                            : httpStatus !== null ? `fleet: HTTP ${httpStatus}` : 'fleet: HTTP error'
+                    }
+                }
+
+                const body     = await response.json();
+                const result   = body?.ok === true && body.result && typeof body.result === 'object' ? body.result : null;
+                const identity = sanitizePlaneProbeIdentity(result?.identity);
+
+                if (!identity) return {ok: false, reason: 'fleet: malformed probe response'};
+
+                const fleetDataDir = typeof result.fleetDataDir === 'string' && result.fleetDataDir.trim()
+                    ? result.fleetDataDir.trim()
+                    : null;
+                const payload = {
+                    ok: true,
+                    identity,
+                    ...(fleetDataDir ? {fleetDataDir} : {})
+                };
+                const protectedValues = [...new Set([credential, credential.trim()].filter(Boolean))];
+                const serialized      = JSON.stringify(payload);
+
+                if (protectedValues.some(secret => serialized.includes(secret))) {
+                    return {ok: false, reason: 'fleet: secret-bearing probe response rejected'}
+                }
+
+                return payload
+            } catch {
+                return {ok: false, reason: UNREACHABLE}
+            }
+        },
+
+        /**
          * @summary Submits a selected confirmation with independently admitted plane authority.
          * @param {Object} params Closed manual family confirmation.
          * @returns {Promise<Object>}
@@ -185,8 +290,8 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
             if (!parsed || !credential) return {state: 'refused', code: 'removal-publication-unavailable'};
             const {seatId, incarnation, removalId} = parsed.removal;
             try {
-                const result = await timedBridge().fleetManagedRemoval(parsed);
-                const target = normalizeExpectedPlaneTarget(result?.target);
+                const result        = await timedBridge().fleetManagedRemoval(parsed);
+                const target        = normalizeExpectedPlaneTarget(result?.target);
                 const matchesTarget = target && (!parsed.target ||
                     (target.planeId === parsed.target.planeId && target.dataRoot === parsed.target.dataRoot));
                 if (matchesTarget && result.seatId === seatId && result.incarnation === incarnation && result.removalId === removalId &&

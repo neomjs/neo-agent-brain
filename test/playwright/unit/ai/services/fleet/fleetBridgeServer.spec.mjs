@@ -484,8 +484,8 @@ test.describe('fleetBridgeServer — the authenticated Fleet ingress', () => {
         const badOrigin = await rawRequest({method: 'GET', path: '/fleet/events', headers: {Authorization: `Bearer ${bearer}`, Origin: 'http://evil.example'}});
         expect(badOrigin.status).toBe(403);
 
-        const chunks   = [];
-        let   sseEnded = false;
+        const chunks     = [];
+        let   sseEnded   = false;
         const sseHeaders = await new Promise((resolve, reject) => {
             const req = http.request(`${url}/fleet/events`, {
                 method : 'GET',
@@ -540,5 +540,88 @@ test.describe('fleetBridgeServer — the authenticated Fleet ingress', () => {
         await new Promise(resolve => setTimeout(resolve, 20));
         expect(sseEnded).toBe(true);
         server = null
+    });
+
+    test('GET /fleet/probe forwards attached plane admission identity/fleetDataDir while preserving 200 OK launch receipt on absence or failure (#2156)', async () => {
+        expect(() => startFleetBridgeServer({
+            port              : 0,
+            bearerToken       : generateLocalBearerToken(),
+            viewerContext     : viewer,
+            runInContext      : (c, fn) => fn(),
+            readPlaneAdmission: 'not-a-fn'
+        })).toThrow(/readPlaneAdmission/);
+
+        let planeAnswer = null;
+        await startServer({
+            mcAuthorization   : 'distinct-viewer-mc-mint',
+            readPlaneAdmission: async () => {
+                if (planeAnswer instanceof Error) throw planeAnswer;
+                return planeAnswer
+            }
+        });
+
+        // 1. Admitted plane identity forwarded alongside local launch receipt.
+        planeAnswer = {
+            ok      : true,
+            identity: {
+                authProvider   : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                ownerPrincipal : 'owner:conn-1:1001'
+            },
+            fleetDataDir: '/app/.neo-ai-data/fleet'
+        };
+        const admitted = await rawRequest({method: 'GET', path: '/fleet/probe', headers: {Authorization: `Bearer ${bearer}`}});
+        expect(admitted.status).toBe(200);
+        expect(JSON.parse(admitted.body)).toEqual({
+            ok    : true,
+            result: {
+                agentIdentityNodeId: viewer.agentIdentityNodeId,
+                userId             : viewer.userId,
+                pid                : process.pid,
+                startedAt          : expect.any(String),
+                identity           : planeAnswer.identity,
+                fleetDataDir       : '/app/.neo-ai-data/fleet'
+            }
+        });
+
+        // 2. Unresolved plane identity forwarded with exact ownerResolution reason and fleetDataDir.
+        planeAnswer = {
+            ok      : true,
+            identity: {
+                authProvider   : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                ownerResolution: {state: 'uninitialized', reason: 'register-forge required'}
+            },
+            fleetDataDir: '/app/.neo-ai-data/fleet'
+        };
+        const unresolved = await rawRequest({method: 'GET', path: '/fleet/probe', headers: {Authorization: `Bearer ${bearer}`}});
+        expect(unresolved.status).toBe(200);
+        expect(JSON.parse(unresolved.body).result).toMatchObject({
+            agentIdentityNodeId: viewer.agentIdentityNodeId,
+            identity           : planeAnswer.identity,
+            fleetDataDir       : '/app/.neo-ai-data/fleet'
+        });
+
+        // 3. Throwing, failing, absent, or secret-bearing upstream answers still return 200 OK local receipt without identity.
+        for (const bad of [
+            null,
+            {ok: false, reason: 'plane unreachable'},
+            new Error('ECONNREFUSED'),
+            {ok: true, identity: {ownerPrincipal: `leaked-${bearer}`}},
+            {ok: true, identity: {ownerResolution: {state: 'refused', reason: 'distinct-viewer-mc-mint'}}}
+        ]) {
+            planeAnswer = bad;
+            const res  = await rawRequest({method: 'GET', path: '/fleet/probe', headers: {Authorization: `Bearer ${bearer}`}});
+            const body = JSON.parse(res.body);
+            expect(res.status).toBe(200);
+            expect(res.body).not.toContain(bearer);
+            expect(res.body).not.toContain('distinct-viewer-mc-mint');
+            expect(body.result).toEqual({
+                agentIdentityNodeId: viewer.agentIdentityNodeId,
+                userId             : viewer.userId,
+                pid                : process.pid,
+                startedAt          : expect.any(String)
+            })
+        }
     })
 });
