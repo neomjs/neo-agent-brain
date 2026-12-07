@@ -398,34 +398,109 @@ test.describe('a failed turn neither loses its wake nor leaves the seat deaf', (
         expect(sleeps).toEqual([Math.min(MAX_BACKOFF_MS, POLL_INTERVAL_MS * 2 ** 3)])
     });
 
-    test('sustained rate_limit failures ramp past 120s up to 30m while overloaded stays capped at 120s (#2164)', async () => {
+    test('sustained rate_limit failures ramp past 120s up to 30m while mixed histories and overloaded stay capped at 120s (#2164)', async () => {
         expect(failureBackoffMs(1, {error: 'rate_limit'})).toBe(POLL_INTERVAL_MS);
         expect(failureBackoffMs(4, {error: 'rate_limit'})).toBe(120_000);
         expect(failureBackoffMs(5, {error: 'rate_limit'})).toBe(240_000);
         expect(failureBackoffMs(8, {error: 'rate_limit'})).toBe(RATE_LIMIT_MAX_BACKOFF_MS);
         expect(failureBackoffMs(20, {error: 'rate_limit'})).toBe(RATE_LIMIT_MAX_BACKOFF_MS);
+        expect(failureBackoffMs(8, {error: 'rate_limit', rateLimitCount: 1})).toBe(MAX_BACKOFF_MS);
+        expect(failureBackoffMs(11, {error: 'rate_limit', rateLimitCount: 4})).toBe(MAX_BACKOFF_MS);
+        expect(failureBackoffMs(12, {error: 'rate_limit', rateLimitCount: 5})).toBe(240_000);
         expect(failureBackoffMs(8, {error: 'overloaded'})).toBe(MAX_BACKOFF_MS);
         expect(failureBackoffMs(8)).toBe(MAX_BACKOFF_MS);
 
-        writeState({...delivered, failure: {error: 'rate_limit', count: 7}});
+        writeState({...delivered, failure: {error: 'rate_limit', count: 7, rateLimitCount: 7}});
         const rateLimited = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
 
         expect(rateLimited.sleeps).toEqual([RATE_LIMIT_MAX_BACKOFF_MS]);
-        expect(readState().failure).toEqual({error: 'rate_limit', count: 8});
+        expect(readState().failure).toEqual({error: 'rate_limit', count: 8, rateLimitCount: 8});
 
+        // A first rate_limit after seven unrelated overloaded failures stays capped at MAX_BACKOFF_MS (120s)
         writeState({...delivered, failure: {error: 'overloaded', count: 7}});
+        const firstAfterOverloaded = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
+
+        expect(firstAfterOverloaded.sleeps).toEqual([MAX_BACKOFF_MS]);
+        expect(readState().failure).toEqual({error: 'rate_limit', count: 8, rateLimitCount: 1});
+
+        // Non-quota failures stay capped at 120s and break a prior rate_limit streak
+        writeState({...delivered, failure: {error: 'rate_limit', count: 7, rateLimitCount: 7}});
         const overloaded = await listen({event: 'StopFailure', error: 'overloaded', answers: [{pending: 1, digest: 'D', watermark: 11}]});
 
         expect(overloaded.sleeps).toEqual([MAX_BACKOFF_MS]);
+        expect(readState().failure).toEqual({error: 'overloaded', count: 8});
 
-        // Recovery via Stop clears failure count so the next brief rate_limit starts at POLL_INTERVAL_MS again
-        writeState({...delivered, failure: {error: 'rate_limit', count: 8}});
-        await listen({answers: [{pending: 0, watermark: 11}], onSleep: (count, table) => table.delete(OLDER.pid)});
+        const nextRateLimit = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
+
+        expect(nextRateLimit.sleeps).toEqual([MAX_BACKOFF_MS]);
+        expect(readState().failure).toEqual({error: 'rate_limit', count: 9, rateLimitCount: 1})
+    });
+
+    test('same-session Stop supersedes a pending 30m quota sleep, restores normal polling with preserved watermark, and resets the next brief failure (#2164)', async () => {
+        const
+            SLEEPER   = {pid: 910, ppid: OLDER.pid, startedAt: 'Fri Oct 2 12:30:00 2026', command: 'node wakeListenerHook.mjs'},
+            RECOVERED = {pid: 911, ppid: OLDER.pid, startedAt: 'Fri Oct 2 12:31:00 2026', command: 'node wakeListenerHook.mjs'},
+            NEXT_FAIL = {pid: 912, ppid: OLDER.pid, startedAt: 'Fri Oct 2 12:32:00 2026', command: 'node wakeListenerHook.mjs'},
+            table     = new Map([[OLDER.pid, OLDER], [SLEEPER.pid, SLEEPER], [RECOVERED.pid, RECOVERED], [NEXT_FAIL.pid, NEXT_FAIL]]);
+
+        writeState({...delivered, failure: {error: 'rate_limit', count: 7, rateLimitCount: 7}});
+
+        let releaseSleep, enteredSleep;
+        const sleeping     = new Promise(resolve => {enteredSleep = resolve}),
+              sleepGate    = new Promise(resolve => {releaseSleep = resolve}),
+              quotaSleeper = listen({
+                  procs  : table,
+                  event  : 'StopFailure',
+                  error  : 'rate_limit',
+                  pid    : SLEEPER.pid,
+                  answers: [{pending: 1, digest: 'STALE', watermark: 99}],
+                  onSleep: () => {
+                      enteredSleep();
+                      return sleepGate
+                  }
+              });
+
+        await sleeping;
+        expect(readState()).toMatchObject({watermark: 10, listener: {pid: SLEEPER.pid}, failure: {error: 'rate_limit', count: 8, rateLimitCount: 8}});
+
+        // While the 30m quota sleeper is still pending, the same session succeeds on a prompt and reaches Stop.
+        const promptClaim = await listen({procs: table, event: 'UserPromptSubmit', pid: RECOVERED.pid});
+        expect(promptClaim.outcome).toEqual({exit: 0, reason: 'already-owner'});
+
+        const recovered = await listen({
+            procs  : table,
+            event  : 'Stop',
+            pid    : RECOVERED.pid,
+            answers: [{pending: 1, digest: 'RECOVERED_WAKE', watermark: 11}]
+        });
+
+        expect(recovered.outcome).toEqual({exit: 2, digest: 'RECOVERED_WAKE'});
+        expect(recovered.sleeps).toEqual([]);
+        expect(recovered.polls).toEqual([10]);
+        expect(readState()).toMatchObject({watermark: 11, listener: null, delivered: {sessionId: 'session-older', from: 10}});
         expect(readState().failure).toBeUndefined();
 
-        writeState(delivered);
-        const briefBurst = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
-        expect(briefBurst.sleeps).toEqual([POLL_INTERVAL_MS])
+        // Releasing the superseded 30m sleeper exits cleanly with zero polls and no watermark mutation.
+        releaseSleep();
+        const oldResult = await quotaSleeper;
+        expect(oldResult.outcome).toEqual({exit: 0, reason: 'superseded'});
+        expect(oldResult.sleeps).toEqual([RATE_LIMIT_MAX_BACKOFF_MS]);
+        expect(oldResult.polls).toEqual([]);
+        expect(readState()).toMatchObject({watermark: 11, listener: null, delivered: {sessionId: 'session-older', from: 10}});
+
+        // Using the exact state produced by Stop (no fixture rewrite), a subsequent brief rate_limit starts at 15s again.
+        const briefBurst = await listen({
+            procs  : table,
+            event  : 'StopFailure',
+            error  : 'rate_limit',
+            pid    : NEXT_FAIL.pid,
+            answers: [{pending: 1, digest: 'RETRY_WAKE', watermark: 11}]
+        });
+
+        expect(briefBurst.outcome).toEqual({exit: 2, digest: 'RETRY_WAKE'});
+        expect(briefBurst.sleeps).toEqual([POLL_INTERVAL_MS]);
+        expect(briefBurst.polls).toEqual([10]);
+        expect(readState().failure).toEqual({error: 'rate_limit', count: 1, rateLimitCount: 1})
     });
 
     test('an auth failure re-arms nothing and keeps the lost events for the next turn that reaches Stop', async () => {

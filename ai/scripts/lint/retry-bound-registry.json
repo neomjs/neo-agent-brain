@@ -60,12 +60,19 @@
             "witness": "`10 ** decimals` is decimal-place rounding: the exponent is a formatting precision argument, not an attempt counter. No loop encloses it.",
             "note": "Classified because every growth expression is gated, not because it was suspected."
         },
-        "ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs#failureBackoffMs:22ab7bcd": {
+        "ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs#failureBackoffMs:daa83019": {
             "kind": "retry-growth",
             "lifetime": "persisted",
             "boundCarrier": "max-delay",
-            "witness": "`Math.min(ceiling, ...)` in the same expression (`rateLimitMaxBackoffMs` = 30m for `rate_limit`, `maxBackoffMs` = 2m otherwise); test/playwright/unit/ai/scripts/lifecycle/hooks/wakeListenerHook.spec.mjs",
-            "note": "The failure count lives in the seat's listener record across turns until one reaches Stop, so the error-scoped cap is what bounds each re-arm's wait."
+            "witness": "`Math.min(rateLimitMaxBackoffMs, pollIntervalMs * 2 ** Math.max(0, streak - 1))` bounds consecutive `rate_limit` failures at 30m; test/playwright/unit/ai/scripts/lifecycle/hooks/wakeListenerHook.spec.mjs",
+            "note": "Only consecutive `rate_limit` turns (`rateLimitCount`) ramp past `maxBackoffMs` up to `rateLimitMaxBackoffMs`, and same-session Stop recovery clears the failure state and supersedes any pending sleeper."
+        },
+        "ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs#failureBackoffMs:e7c73acd": {
+            "kind": "retry-growth",
+            "lifetime": "persisted",
+            "boundCarrier": "max-delay",
+            "witness": "`Math.min(maxBackoffMs, pollIntervalMs * 2 ** Math.max(0, count - 1))` bounds total consecutive failures (and first `rate_limit` after unrelated failures) at 2m; test/playwright/unit/ai/scripts/lifecycle/hooks/wakeListenerHook.spec.mjs",
+            "note": "General persisted failure count remains capped at `maxBackoffMs` (120s) until a turn reaches Stop."
         },
         "ai/scripts/setup/revisionConfigDiff.mjs#evaluateStatic:fbde6d8c": {
             "kind": "not-a-retry",
