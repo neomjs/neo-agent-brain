@@ -564,7 +564,6 @@ async function boot() {
             if (client !== FleetControlBridge.planeFleet) throw new Error('Fleet credential changed during the binding observation.');
             return observation;
         };
-        launchAdmission.requireAdmittedBinding = true;
 
         FleetManager.wakeStateOptions = {
             // The proven client returns PARSED payloads (its mapToolResult owns envelope handling)
