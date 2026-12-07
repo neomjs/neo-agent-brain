@@ -44,10 +44,20 @@ import {
 import {enrollNativeWake, readNativeWakeOptIn}           from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {prepareFleetNativeWake, resolveCodexWakeRuntime} from './prepareFleetNativeWake.mjs';
 import {matchesCodexWakeRouteConfig}                     from './codexHookLauncher.mjs';
-import {approveManagedSeatCodexHooks}                    from './codexFleetHookTrust.mjs';
+import {approveManagedSeatCodexHooks}                    from './codexHelperPolicy.mjs';
 import {proveRegisteredAntigravityProject}               from './antigravityProjectRegistry.mjs';
 
 export {REPLACE_SEAT_CREDENTIAL_SCOPES};
+
+/** @summary Verifies a seat's private `.neo-fleet-project-binding.json` receipt against its active workspace and Antigravity registry. */
+async function proveAntigravityNativeWakeProject({lifecycle, agentId, live, record}) {
+    const receiptFile = path.join(live.instanceHome, '.neo-fleet-project-binding.json'), stat = await fs.lstat(receiptFile);
+    if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077)) throw new Error('native wake project receipt is not private');
+    const receipt = JSON.parse(await fs.readFile(receiptFile, 'utf8')), hostHome = lifecycle.snapshotAmbientProcessEnvironment().HOME;
+    if (receipt.version !== 1 || receipt.projectName !== agentId || receipt.projectRoot !== record.cwd || !path.isAbsolute(hostHome || '')) throw new Error('native wake project receipt mismatches the active workspace');
+    await proveRegisteredAntigravityProject({profileDirectory: live.instanceHome, projectId: receipt.projectId, projectName: agentId, projectRoot: record.cwd, registryDirectory: path.join(hostHome, '.gemini/config/projects')});
+    return {receipt, hostHome}
+}
 
 /** @summary Re-proves the running launch, generation and workspace before a native wake effect. */
 function nativeWakeLaunch(lifecycle, agentId, status, family, generations = null) {
@@ -715,13 +725,7 @@ class FleetManager extends Base {
                         const {live, record} = nativeWakeLaunch(lifecycle, agentId, status, family);
                         let configDir, antigravityReceipt = null, antigravityAppDataDir = null;
                         if (family === 'antigravity') {
-                            const receiptFile = path.join(live.instanceHome, '.neo-fleet-project-binding.json'), stat = await fs.lstat(receiptFile);
-                            if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077)) throw new Error('unproven project');
-                            const receipt  = JSON.parse(await fs.readFile(receiptFile, 'utf8')),
-                                  hostHome = lifecycle.snapshotAmbientProcessEnvironment().HOME;
-                            if (receipt.version !== 1 || receipt.projectName !== agentId || receipt.projectRoot !== record.cwd || !path.isAbsolute(hostHome || '')) throw new Error('unproven project');
-                            await proveRegisteredAntigravityProject({profileDirectory:live.instanceHome, projectId:receipt.projectId,
-                                projectName:agentId, projectRoot:record.cwd, registryDirectory:path.join(hostHome,'.gemini/config/projects')});
+                            const {receipt, hostHome} = await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record});
                             configDir             = path.join(hostHome, '.gemini/config');
                             antigravityReceipt    = receipt;
                             antigravityAppDataDir = path.join(hostHome, '.gemini/antigravity')
@@ -871,16 +875,7 @@ class FleetManager extends Base {
                         this.#codexWakeRoutes.set(record, {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath ?? null, runtime:live.runtimeGeneration, unchanged});
                     }
                     if (agent.harnessType === 'antigravity') {
-                        const receiptFile = path.join(live.instanceHome, '.neo-fleet-project-binding.json'),
-                              stat        = await fs.lstat(receiptFile);
-                        if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077)) throw new Error('native wake project receipt is not private');
-                        const receipt = JSON.parse(await fs.readFile(receiptFile, 'utf8')),
-                              home    = lifecycle.snapshotAmbientProcessEnvironment().HOME;
-                        if (receipt.version !== 1 || receipt.projectName !== agentId || receipt.projectRoot !== record.cwd || !path.isAbsolute(home || '')) {
-                            throw new Error('native wake project receipt mismatches the active workspace');
-                        }
-                        await proveRegisteredAntigravityProject({profileDirectory: live.instanceHome, projectId: receipt.projectId,
-                            projectName: agentId, projectRoot: record.cwd, registryDirectory: path.join(home, '.gemini/config/projects')});
+                        const {receipt} = await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record});
                         if (nativeLaunchId) {
                             await bindAntigravityLaunchGeneration({
                                 stateDir    : optIn.stateDir,

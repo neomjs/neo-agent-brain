@@ -2,8 +2,7 @@ import {REMOTE_MCP_CREDENTIAL_ENV_VAR}     from './mcpServers.mjs';
 import {ensureAgentRepo, ensureAgentRepos, fastForwardAgentRepo}
     from './ensureAgentRepo.mjs';
 import {installSeatDependencies}  from './installAgentRepoDependencies.mjs';
-import {canConfigureCodexHelpers} from './codexHelperPolicy.mjs';
-import {requireCodexFleetHooks}   from './codexFleetHookTrust.mjs';
+import {canConfigureCodexHelpers, requireCodexFleetHooks} from './codexHelperPolicy.mjs';
 import {LAUNCH_ADMISSION_REASONS} from '../../../src/fleet/contract/launchAdmission.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, servedPlaneBinding, tenantProvesSeat}
     from './launchCredentialOwners.mjs';
@@ -24,7 +23,7 @@ import {bindAntigravityProject}                                                 
 import {probeAntigravityRuntime, verifyAntigravityProfileListener}                       from './probeAntigravityRuntime.mjs';
 import {excludeManagedWorkspaceFiles}                                                    from './excludeManagedWorkspaceFiles.mjs';
 import {readCodexWakeArtifact}                                                           from './readCodexWakeArtifact.mjs';
-import {buildCodexWakeHookCommand, probeCodexHookLauncher, resolveCodexHookLauncherPath} from './codexHookLauncher.mjs';
+import {buildCodexWakeHookCommand, resolveInstalledCodexHookLauncher} from './codexHookLauncher.mjs';
 import {assertRuntimeGenerationReferences, RUNTIME_REFERENCE_START_WAIT_MS,
         waitForRuntimeGenerationReferences}                                    from './runtimeGenerationLease.mjs';
 import path            from 'node:path';
@@ -92,14 +91,6 @@ function validAntigravityStartContext(context) {
     }
 
     return context
-}
-
-/** @summary Resolves and custody-verifies the host Codex hook launcher when materialized beside an installed runtime. */
-async function resolveInstalledCodexHookLauncher(installedRuntime) {
-    const generationDirectory = installedRuntime?.generation?.directory;
-    if (!generationDirectory) return null;
-    const probed = await probeCodexHookLauncher(resolveCodexHookLauncherPath({generationDirectory}));
-    return probed.present ? probed.path : null
 }
 
 /**
