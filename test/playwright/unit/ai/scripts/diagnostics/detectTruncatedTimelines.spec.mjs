@@ -165,6 +165,24 @@ test.describe('detectTruncatedTimelines — analyzeFile relative to issuesDir (#
             expect(hint).toContain('NEO_MCP_GITHUB_CONTENT_ROOT naming the corpus that owns it');
         }
     });
+
+    test('recoveryHint quotes a content root with spaces and an apostrophe for the shell', () => {
+        const
+            root   = fs.mkdtempSync(path.join(os.tmpdir(), "O'Brien Corpus ")),
+            config = {owner: 'neomjs', repo: 'neo', issueSync: {contentRoot: root}};
+
+        try {
+            const
+                hint   = recoveryHint({numbers: [7], issuesDir: path.join(root, 'neo', 'issues'), config}),
+                quoted = hint.match(/NEO_MCP_GITHUB_CONTENT_ROOT=('(?:[^']|'\\'')*')/)[1];
+
+            // `-n` parses the whole command without running it; the printf round-trip proves the value.
+            execFileSync('/bin/sh', ['-n', '-c', hint]);
+            expect(execFileSync('/bin/sh', ['-c', `printf %s ${quoted}`], {encoding: 'utf8'})).toBe(root);
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
 });
 
 test.describe('detectTruncatedTimelines — CLI against disposable fixtures (#1999)', () => {

@@ -174,8 +174,9 @@ export function recoveryHint({numbers, issuesDir, config = githubWorkflowConfig}
         refetch       = `--corpus-only --refetch-issues=${numbers.join(',')}`;
 
     if (contentRoot && path.resolve(issuesDir) === path.resolve(contentRoot, repo, 'issues')) {
-        return `NEO_MCP_GITHUB_OWNER=${owner} NEO_MCP_GITHUB_REPO=${repo} NEO_MCP_GITHUB_CONTENT_ROOT='${contentRoot}' ` +
-            `npm run ai:sync-github-workflow -- ${refetch}`;
+        // POSIX single-quoting: a valid absolute root may contain spaces and apostrophes.
+        return `NEO_MCP_GITHUB_OWNER=${owner} NEO_MCP_GITHUB_REPO=${repo} ` +
+            `NEO_MCP_GITHUB_CONTENT_ROOT='${contentRoot.replaceAll("'", "'\\''")}' npm run ai:sync-github-workflow -- ${refetch}`;
     }
 
     return `${issuesDir} is not the declared corpus's <contentRoot>/<repo>/issues, so no command is printed: run ` +
