@@ -1,5 +1,6 @@
 import {test, expect} from '@playwright/test';
 import crypto         from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import Database       from 'better-sqlite3';
 import fs             from 'node:fs/promises';
 import os             from 'node:os';
@@ -504,6 +505,42 @@ test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
             ...overrides
         }))
     };
+
+
+    test('binds a real process across different hook and verifier timezones', async () => {
+        const writerZone = 'America/Los_Angeles', readerZone = 'Europe/Berlin',
+              markerPath = path.join(stateDir, 'codex-hook-presence', `${threadId}.json`),
+              verifier   = new URL('../../../../../../ai/daemons/wake/codexSessionWake.mjs', import.meta.url);
+
+        const processStart = TZ => execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], {
+            encoding: 'utf8', timeout: 1000, env: {LC_ALL: 'C', TZ}
+        }).trim();
+        const utcStart = processStart('UTC');
+        expect(processStart(writerZone)).not.toBe(utcStart);
+        expect(processStart(readerZone)).not.toBe(utcStart);
+
+        execFileSync(process.execPath, [modulePath, '--state-dir', stateDir, '--agent-id', '@euclid'], {
+            env: {...process.env, CODEX_HOME: home, TZ: writerZone},
+            input: JSON.stringify({prompt: 'fixture', hook_event_name: 'UserPromptSubmit', session_id: threadId, turn_id: 'fixture-turn'}),
+            timeout: 10000
+        });
+
+        const marker = JSON.parse(await fs.readFile(markerPath, 'utf8'));
+        expect(marker.ancestors).toContainEqual({pid: process.pid, startedAt: utcStart});
+
+        const verify = () => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+            import {verifyCodexWakeAdmission} from ${JSON.stringify(verifier.href)};
+            const [options, inventory] = JSON.parse(process.argv[1]);
+            console.log(JSON.stringify(await verifyCodexWakeAdmission({...options, readInventory: async () => inventory})));
+        `, JSON.stringify([baseCheck(), {data: [{cwd: root, errors: [], hooks: [baseHook()]}]}])], {
+            encoding: 'utf8', timeout: 10000, env: {...process.env, TZ: readerZone}
+        }));
+        expect(verify()).toEqual({verified: true, hookHash: baseHook().currentHash});
+
+        marker.ancestors.find(ancestor => ancestor.pid === process.pid).startedAt = 'Mon Jan  1 00:00:00 2001';
+        await fs.writeFile(markerPath, JSON.stringify(marker));
+        expect(verify()).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'})
+    });
 
     test('classifies all 6 closed refusal reasons without leaking vendor errors or host paths, even before any presence marker exists', async () => {
         expect(CODEX_HOOK_ADMISSION_REASONS).toEqual([
