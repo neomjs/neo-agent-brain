@@ -28,10 +28,18 @@ export const LISTENER_STATE_RELATIVE = 'Library/Application Support/Neo/AgentOS/
 export const POLL_INTERVAL_MS = 15000;
 
 /**
- * Ceiling for the doubling back-off after a failed connect or poll.
+ * Ceiling for the doubling back-off after a failed connect, poll, or non-quota transient failure.
  * @type {Number}
  */
 export const MAX_BACKOFF_MS = 120000;
+
+/**
+ * Ceiling for the doubling back-off after consecutive `rate_limit` `StopFailure` turns (30 min).
+ * Brief burst limits still recover at `15 s → 120 s`; sustained 5-hour or weekly quota exhaustion
+ * ramps to 30 min so a rate-limited seat neither storms the API every 2 min nor stays deaf after reset.
+ * @type {Number}
+ */
+export const RATE_LIMIT_MAX_BACKOFF_MS = 30 * 60 * 1000;
 
 /**
  * The event Claude Code runs instead of `Stop` when a turn ends on an API error. Its payload's `error`
@@ -64,16 +72,32 @@ const SHELLS = new Set(['bash', 'dash', 'env', 'fish', 'ksh', 'sh', 'zsh']);
 
 /**
  * @summary The wait before a re-armed listener's first poll after `count` failed turns in a row: one poll
- * interval, doubling per failure, up to the back-off ceiling. Each rewake costs a model call, so a seat
- * that keeps failing spends them slower and slower.
+ * interval, doubling per failure, up to `maxBackoffMs`. Only consecutive `rate_limit` turns (`rateLimitCount`,
+ * defaulting to `count` when omitted) ramp past `maxBackoffMs` up to `rateLimitMaxBackoffMs`, so a first
+ * `rate_limit` after unrelated failures cannot inherit a 30-minute quota delay.
  * @param {Number} count
  * @param {Object} [options]
+ * @param {String} [options.error] The `StopFailure` error class.
+ * @param {Number} [options.rateLimitCount] Consecutive `rate_limit` failures in the current series.
  * @param {Number} [options.pollIntervalMs=POLL_INTERVAL_MS]
  * @param {Number} [options.maxBackoffMs=MAX_BACKOFF_MS]
+ * @param {Number} [options.rateLimitMaxBackoffMs=RATE_LIMIT_MAX_BACKOFF_MS]
  * @returns {Number}
  */
-export function failureBackoffMs(count, {pollIntervalMs = POLL_INTERVAL_MS, maxBackoffMs = MAX_BACKOFF_MS} = {}) {
-    return Math.min(maxBackoffMs, pollIntervalMs * 2 ** Math.max(0, count - 1))
+export function failureBackoffMs(count, {
+    error,
+    rateLimitCount,
+    pollIntervalMs        = POLL_INTERVAL_MS,
+    maxBackoffMs          = MAX_BACKOFF_MS,
+    rateLimitMaxBackoffMs = RATE_LIMIT_MAX_BACKOFF_MS
+} = {}) {
+    const general = Math.min(maxBackoffMs, pollIntervalMs * 2 ** Math.max(0, count - 1));
+
+    if (error !== 'rate_limit') return general;
+
+    const streak = rateLimitCount ?? count;
+
+    return Math.max(general, Math.min(rateLimitMaxBackoffMs, pollIntervalMs * 2 ** Math.max(0, streak - 1)))
 }
 
 /**
@@ -82,9 +106,10 @@ export function failureBackoffMs(count, {pollIntervalMs = POLL_INTERVAL_MS, maxB
  * A wake moves the watermark past its events before the woken turn runs, so it records the session it
  * went to and the cursor it delivered from (`delivered`). That session's `Stop` commits the delivery. Its
  * `StopFailure` rolls the watermark back, so the next listener delivers the same events once more. The
- * owner's failed turns are counted until one of its turns reaches `Stop`, and the count paces its next
- * re-arm. A session that lost the seat settles only the delivery it received: its turns say nothing about
- * the owner's.
+ * owner's failed turns are counted until one of its turns reaches `Stop`, and consecutive `rate_limit`
+ * turns are tracked separately (`rateLimitCount`) so mixed failure histories stay bounded at the normal
+ * ceiling until a sustained quota series accumulates. A session that lost the seat settles only the
+ * delivery it received: its turns say nothing about the owner's.
  * @param {Object} options
  * @param {String} [options.error] The `StopFailure` payload's `error`; absent when the turn reached `Stop`.
  * @param {Boolean} options.owns Whether the session whose turn ended owns the seat after this hook run.
@@ -102,9 +127,18 @@ export function settleTurn({error, owns, record, sessionId}) {
         }
     }
 
+    const prior = record?.failure,
+          count = (prior?.count ?? 0) + 1,
+          // A legacy record without `rateLimitCount` only proves its last failure was `rate_limit`,
+          // not that earlier failures in `count` were too, so seed its consecutive streak at 1.
+          priorStreak    = prior?.error === 'rate_limit'
+              ? (Number.isInteger(prior.rateLimitCount) && prior.rateLimitCount > 0 ? prior.rateLimitCount : 1)
+              : 0,
+          rateLimitCount = error === 'rate_limit' ? priorStreak + 1 : undefined;
+
     return {
         ...(mine ? {watermark: record.delivered.from, delivered: undefined} : {}),
-        ...(owns ? {failure: {error, count: (record?.failure?.count ?? 0) + 1}} : {})
+        ...(owns ? {failure: {error, count, ...(rateLimitCount !== undefined ? {rateLimitCount} : {})}} : {})
     }
 }
 
@@ -191,6 +225,10 @@ export function decideClaim({event, record, me, live}) {
     }
 
     if (owned) {
+        // A successful Stop after a failed turn supersedes a pending backoff sleeper so normal
+        // polling resumes immediately without waiting out a prior failure delay.
+        if (event !== FAILURE_EVENT && record?.failure) return 'listen';
+
         return live.listener ? 'already-listening' : 'listen'
     }
 
@@ -248,22 +286,24 @@ async function writeRecord(statePath, record, fs) {
  * @param {Number} [options.pid=process.pid] This listener.
  * @param {Number} [options.pollIntervalMs=POLL_INTERVAL_MS]
  * @param {Number} [options.maxBackoffMs=MAX_BACKOFF_MS]
+ * @param {Number} [options.rateLimitMaxBackoffMs=RATE_LIMIT_MAX_BACKOFF_MS]
  * @returns {Promise<Object>} `{exit: 2, digest}` or `{exit: 0, reason}`.
  */
 export async function runListener({
     payload,
-    homeDir        = os.homedir(),
+    homeDir               = os.homedir(),
     config,
-    connect        = connectSeatPlane,
-    resolveRoute   = resolvePullRoute,
-    findSession    = findSessionProcess,
-    read           = readProcess,
-    lock           = withOutboxLock,
-    fs             = fsPromises,
-    sleep          = ms => new Promise(resolve => setTimeout(resolve, ms)),
-    pid            = process.pid,
-    pollIntervalMs = POLL_INTERVAL_MS,
-    maxBackoffMs   = MAX_BACKOFF_MS
+    connect               = connectSeatPlane,
+    resolveRoute          = resolvePullRoute,
+    findSession           = findSessionProcess,
+    read                  = readProcess,
+    lock                  = withOutboxLock,
+    fs                    = fsPromises,
+    sleep                 = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    pid                   = process.pid,
+    pollIntervalMs        = POLL_INTERVAL_MS,
+    maxBackoffMs          = MAX_BACKOFF_MS,
+    rateLimitMaxBackoffMs = RATE_LIMIT_MAX_BACKOFF_MS
 } = {}) {
     const sessionId = payload?.session_id,
           event     = payload?.hook_event_name,
@@ -285,11 +325,13 @@ export async function runListener({
           listener  = {pid, startedAt: (await read(pid))?.startedAt},
           source    = String(seat.planeBase).trim().replace(/\/+$/, ''),
           statePath = path.join(homeDir, LISTENER_STATE_RELATIVE, `${toBareIdentity(seat.identity)}.json`),
-          mine      = record => record?.owner?.sessionId === sessionId && record.listener?.pid === pid;
+          mine      = record => record?.owner?.sessionId === sessionId &&
+              record.listener?.pid === pid &&
+              record.listener?.startedAt === listener.startedAt;
 
     await fs.mkdir(path.dirname(statePath), {recursive: true});
 
-    const {claim: decision, failures} = await lock(statePath, async () => {
+    const {claim: decision, failures, rateLimitCount} = await lock(statePath, async () => {
         const record  = await readRecord(statePath, fs),
               live    = {owner: await isLive(record?.owner?.session, read), listener: await isLive(record?.listener, read)},
               claim   = decideClaim({event, record, me, live}),
@@ -313,7 +355,11 @@ export async function runListener({
             await writeRecord(statePath, {...record, ...settled}, fs)
         }
 
-        return {claim: owns && held ? 'held' : claim, failures: settled.failure?.count ?? 0}
+        return {
+            claim         : owns && held ? 'held' : claim,
+            failures      : settled.failure?.count ?? 0,
+            rateLimitCount: settled.failure?.rateLimitCount ?? 0
+        }
     });
 
     if (decision === 'claim')  return {exit: 0, reason: 'claimed'};
@@ -322,7 +368,7 @@ export async function runListener({
 
     let backoff = 0, client = null, subscriptionId = null;
 
-    if (failures > 0) await sleep(failureBackoffMs(failures, {pollIntervalMs, maxBackoffMs}));
+    if (failures > 0) await sleep(failureBackoffMs(failures, {error, rateLimitCount, pollIntervalMs, maxBackoffMs, rateLimitMaxBackoffMs}));
 
     try {
         for (;;) {
