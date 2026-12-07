@@ -4,7 +4,7 @@ import os                                                     from 'node:os';
 import path                                                   from 'node:path';
 import {spawnSync}                                            from 'node:child_process';
 import Database                                               from 'better-sqlite3';
-import {reconcileCodexHelperPolicy, requireCodexHelperPolicy} from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
+import {CODEX_HOOK_APPROVAL_REQUIRED_CODE, reconcileCodexHelperPolicy, requireCodexFleetHooks} from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
 import {
     RUNTIME_GENERATION_PAYLOAD,
     RUNTIME_GENERATION_RECORD,
@@ -344,7 +344,7 @@ test('unregistered, other-harness and custom-launch seats do not invoke Codex', 
         const seatHome = path.join(root, 'seat');
         await fs.mkdir(seatHome);
         let   resolutions = 0;
-        const run         = agent => requireCodexHelperPolicy({agent: {id: 'seat', seatHome, ...agent}, instanceRoot: root,
+        const run         = agent => requireCodexFleetHooks({agent: {id: 'seat', seatHome, ...agent}, instanceRoot: root,
             resolveBinary: () => { resolutions++; throw new Error('unexpected binary resolution') }});
         await run({harnessType: 'codex'});
         await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
@@ -389,12 +389,14 @@ readline.createInterface({input: process.stdin}).on('line', line => {
 `, {mode: 0o755});
         let failure;
         try {
-            await requireCodexHelperPolicy({agent: {id: 'seat', seatHome, harnessType: 'codex'},
+            await requireCodexFleetHooks({agent: {id: 'seat', seatHome, harnessType: 'codex'},
                 instanceRoot: root, cwd: seatHome, resolveBinary: () => binary});
         } catch (error) { failure = error }
-        expect(failure?.code, failure?.message).toBe('FLEET_CODEX_HELPER_TRUST_REQUIRED');
-        expect(failure?.fingerprint).toBe('new-fingerprint');
-        expect(failure?.message).toContain('/hooks');
+        expect(failure?.code, failure?.message).toBe(CODEX_HOOK_APPROVAL_REQUIRED_CODE);
+        expect(failure?.codexHookApproval).toMatchObject({
+            canApproveInApp: false,
+            hooks          : [{slot: 'helper-guard', currentHash: 'new-fingerprint', enabled: false, trustStatus: 'untrusted'}]
+        });
     } finally { await fs.rm(root, {recursive: true, force: true}) }
 });
 
@@ -443,7 +445,7 @@ test('version-free launcher migrates legacy inline -c declarations cleanly, keep
         await fs.mkdir(seatHome);
         await fs.writeFile(path.join(seatHome, '.neo-codex-helper-policy.json'), JSON.stringify({policy: 'fresh-terra-luna'}));
         let spawns = 0;
-        await expect(requireCodexHelperPolicy({
+        await expect(requireCodexFleetHooks({
             agent        : {id: 'seat', seatHome, harnessType: 'codex-desktop'},
             instanceRoot : root, cwd: seatHome, launcherPath,
             resolveBinary: () => { spawns++; return '/bin/false' }

@@ -37,7 +37,7 @@ import {isIdentityPublicationIdentifier}                      from '../shared/id
 import {parseManagedRemovalRequest}                           from './familyLifecycleIntent.mjs';
 import {relayManualFamilyAct, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}                                from '../../../src/fleet/contract/cockpit.mjs';
-import {codexHookStartRefusalOf}                              from './codexFleetHookTrust.mjs';
+import {codexHookStartRefusalOf}                              from './codexHelperPolicy.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -126,10 +126,6 @@ export function invalidateFleetQuestionsCache() {
     questionsCacheEpoch++
 }
 
-function shouldInvalidateQuestions(value) {
-    return Boolean(value) && value.status !== 'not-wired' && value.status !== 'rejected'
-}
-
 /**
  * @summary Settles a promise-or-value and invalidates the retained `questions` cache once an accepted write completes.
  * @param {Promise<*>|*} outcome
@@ -137,18 +133,12 @@ function shouldInvalidateQuestions(value) {
  * @private
  */
 function invalidateQuestionsAfter(outcome) {
-    if (typeof outcome?.then === 'function') {
-        return outcome.then(value => {
-            if (shouldInvalidateQuestions(value)) questionsCacheEpoch++;
-            return value
-        })
-    }
+    const bump = value => {
+        if (value && value.status !== 'not-wired' && value.status !== 'rejected') questionsCacheEpoch++;
+        return value
+    };
 
-    if (shouldInvalidateQuestions(outcome)) {
-        questionsCacheEpoch++
-    }
-
-    return outcome
+    return typeof outcome?.then === 'function' ? outcome.then(bump) : bump(outcome)
 }
 
 /**
@@ -377,7 +367,7 @@ function mailboxObserverListArgs(params, observer) {
  * spells out. Nothing else of the error crosses.
  * @type {String[]}
  */
-const START_REFUSAL_FIELDS = Object.freeze(['code', 'step', 'source', 'destination', 'cause', 'surface', 'credentialRefusal', 'codexHookApproval']);
+const START_REFUSAL_FIELDS = Object.freeze(['code', 'step', 'source', 'destination', 'cause', 'surface', 'credentialRefusal']);
 
 /**
  * The workspace preparation error's codes, the only part of it the wire carries. Its producer stays

@@ -20,13 +20,13 @@ import {readCodexWakeArtifact}                                                  
 import {CODEX_WAKE_ARTIFACT_DECLARATION, CODEX_WAKE_WIRE}                                          from './codexWakeArtifact.mjs';
 import {
     CODEX_HOOK_LAUNCHER_NAME,
+    isCanonicalPath,
     probeCodexHookLauncher,
     resolveCodexHookLauncherPath,
     verifyCodexHookLauncherCustody
 } from './codexHookLauncher.mjs';
 
 const wakeModule = name => fileURLToPath(new URL(`../../daemons/wake/${name}.mjs`, import.meta.url));
-const absolute   = value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && value !== path.parse(value).root;
 
 /** @summary Verifies a sealed generation's `codexWakeHook.mjs` and wire protocol without executing it. */
 async function verifySealedCodexWakeFiles(runtimeRoot, compatibilityError) {
@@ -145,9 +145,9 @@ function matchesReceipt(record, expected, family) {
     const expectedModule = family === 'antigravity' ? 'antigravityWakeSidecar.mjs' : 'codexWakeHook.mjs';
     return Object.keys(record).sort().join('\0') === keys.join('\0') &&
         Object.entries(expected).every(([key, value]) => record[key] === value) &&
-        absolute(record.nodePath) && absolute(record.modulePath) && path.basename(record.modulePath) === expectedModule &&
-        (!hasLauncher || (absolute(record.launcherPath) && path.basename(record.launcherPath) === CODEX_HOOK_LAUNCHER_NAME)) &&
-        (family !== 'antigravity' || absolute(record.hookPath) &&
+        isCanonicalPath(record.nodePath) && isCanonicalPath(record.modulePath) && path.basename(record.modulePath) === expectedModule &&
+        (!hasLauncher || (isCanonicalPath(record.launcherPath) && path.basename(record.launcherPath) === CODEX_HOOK_LAUNCHER_NAME)) &&
+        (family !== 'antigravity' || isCanonicalPath(record.hookPath) &&
             record.hookPath === path.join(path.dirname(record.modulePath), 'antigravityWakeHook.mjs'))
 }
 
@@ -215,12 +215,12 @@ export async function prepareFleetNativeWake({agent, instanceHome, workspaceRoot
     const completed = [];
     if (!agent || !/^[a-z0-9][a-z0-9._-]{0,99}$/.test(agent.id || '') ||
         !['codex-desktop', 'antigravity'].includes(agent.harnessType) ||
-        ![instanceHome, workspaceRoot, manifestPath, stateDir, nodePath].every(absolute) ||
-        (hookModulePath && !absolute(hookModulePath)) ||
-        (launcherPath && (agent.harnessType !== 'codex-desktop' || !absolute(launcherPath) || path.basename(launcherPath) !== CODEX_HOOK_LAUNCHER_NAME))) {
+        ![instanceHome, workspaceRoot, manifestPath, stateDir, nodePath].every(isCanonicalPath) ||
+        (hookModulePath && !isCanonicalPath(hookModulePath)) ||
+        (launcherPath && (agent.harnessType !== 'codex-desktop' || !isCanonicalPath(launcherPath) || path.basename(launcherPath) !== CODEX_HOOK_LAUNCHER_NAME))) {
         return {state: 'refused', reason: 'invalid-input', completed}
     }
-    if (agent.harnessType === 'antigravity' && (!allowSharedConfig || !absolute(configDir))) {
+    if (agent.harnessType === 'antigravity' && (!allowSharedConfig || !isCanonicalPath(configDir))) {
         return {state: 'refused', reason: 'shared-config-not-authorized', completed}
     }
     try {

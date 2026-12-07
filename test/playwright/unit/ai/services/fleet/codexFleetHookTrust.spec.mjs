@@ -20,13 +20,11 @@ import {
     CODEX_HOOK_INVENTORY_UNVERIFIED_CODE,
     codexHookStartRefusalOf,
     collectPendingCodexFleetHooks,
+    HELPER_GUARD_LABEL,
+    HELPER_GUARD_MATCHER,
     parseApproveCodexFleetHooksRequest,
     requireCodexFleetHooks,
     WAKE_ADMISSION_LABEL
-} from '../../../../../../ai/services/fleet/codexFleetHookTrust.mjs';
-import {
-    HELPER_GUARD_LABEL,
-    HELPER_GUARD_MATCHER
 } from '../../../../../../ai/services/fleet/codexHelperPolicy.mjs';
 import {
     buildCodexHelperGuardCommand,
@@ -190,18 +188,7 @@ test('codexHookStartRefusalOf projects structured path-free refusals and ignores
     });
     expect(JSON.stringify(projected)).not.toContain('/Users/secret');
     expect(JSON.stringify(projected)).not.toContain('/secret/hooks.json');
-
-    const legacy = codexHookStartRefusalOf(Object.assign(new Error('legacy'), {
-        code       : 'FLEET_CODEX_HELPER_TRUST_REQUIRED',
-        enabled    : false,
-        trustStatus: 'untrusted',
-        fingerprint: 'legacy-hash'
-    }));
-    expect(legacy).toMatchObject({
-        status           : 'rejected',
-        code             : CODEX_HOOK_APPROVAL_REQUIRED_CODE,
-        codexHookApproval: {canApproveInApp: false, hooks: [{slot: 'helper-guard', currentHash: 'legacy-hash', enabled: false}]}
-    });
+    expect(codexHookStartRefusalOf(Object.assign(new Error('unrelated'), {code: 'UNKNOWN_CODE'}))).toBeNull();
 });
 
 test('requireCodexFleetHooks and approveCodexFleetHooks complete new, modified, and disabled dual-hook flows and fail closed on tampering', async () => {

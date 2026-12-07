@@ -13,11 +13,11 @@ import {createHash}                    from 'node:crypto';
 import {promisify}                     from 'node:util';
 import {codexThreadStartMs}            from './primaryWakeSelection.mjs';
 import {CODEX_HOOK_ADMISSION_REASONS}  from './primaryWakeSpool.mjs';
-import {updateCodexHooksFile}          from '../../services/fleet/codexHooksFile.mjs';
 import {
     buildCodexWakeHookCommand,
     isMigratableLegacyCodexWakeCommand,
     shellQuote,
+    updateCodexHooksFile,
     verifyCodexHookLauncherCustody
 } from '../../services/fleet/codexHookLauncher.mjs';
 
