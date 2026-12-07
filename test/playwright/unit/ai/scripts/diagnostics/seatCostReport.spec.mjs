@@ -12,8 +12,10 @@ import {
     buildSeat,
     classifyProviderFamily,
     collectAntigravityRecords,
+    collectClaudeRecords,
     isColdPrefill,
     parseAntigravityTranscript,
+    parseClaudeTranscript,
     parseKimiWire,
     parseOpencodeRows,
     readAntigravityConversationModel,
@@ -25,6 +27,7 @@ import {
     syntheticOpencodeRows,
     syntheticWireContent,
     writeSyntheticAntigravityFixture,
+    writeSyntheticClaudeFixture,
     writeSyntheticFixtures
 } from './fixtures/seatCost/syntheticFixtures.mjs';
 
@@ -65,19 +68,22 @@ const
  */
 let fixtureDir         = null;
 let antigravityFixture = null;
+let claudeFixture      = null;
 
 test.describe('seatCostReport — harness ledger aggregation', () => {
     test.beforeAll(() => {
         fixtureDir         = fs.mkdtempSync(path.join(os.tmpdir(), 'seatcost-fixtures-'));
         writeSyntheticFixtures(fixtureDir);
         antigravityFixture = writeSyntheticAntigravityFixture(fixtureDir);
+        claudeFixture      = writeSyntheticClaudeFixture(fixtureDir);
     });
 
     test.afterAll(() => {
         if (fixtureDir) {
             fs.rmSync(fixtureDir, {recursive: true, force: true});
             fixtureDir         = null;
-            antigravityFixture = null
+            antigravityFixture = null;
+            claudeFixture      = null
         }
     });
 
@@ -154,8 +160,8 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         const seat   = buildSeat('iris', 'kimi-code', parseKimiWire(wireFixture));
         const report = renderReport([seat]);
 
-        expect(report).toContain('Ledger coverage: readers exist for antigravity, kimi-code, opencode');
-        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): claude-code, claude-desktop, codex.');
+        expect(report).toContain('Ledger coverage: readers exist for antigravity, claude-code, kimi-code, opencode');
+        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): claude-desktop, codex.');
     });
 
     test('the LEDGER_READERS roster is a conscious-update pin — a wrong value goes red', () => {
@@ -163,12 +169,11 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         // the renderer iterates let a flipped `true` pass silently (confirmed 14/14 green
         // at the pre-pin head). The roster is pinned BY DESIGN (the identityRoots spec
         // precedent): wiring a reader without updating this pin fails here — never silently.
-        // When the flip is a CLAUDE harness gaining a reader: `WARM_WINDOWS.claude` rests on
-        // a single-harness read (Claude Code, 2026-08-09) — measure the new harness's own
-        // window before it inherits the family value. That reading, not a pin edit, is the fix.
+        // `claude-code` now has a verified 1h warm-window reading (Ada 2026-08-09, Grace
+        // 2026-12-06); `claude-desktop` remains reader-less and unmeasured.
         expect(LEDGER_READERS).toEqual({
             'antigravity'   : true,
-            'claude-code'   : false,
+            'claude-code'   : true,
             'claude-desktop': false,
             'codex'         : false,
             'kimi-code'     : true,
@@ -342,12 +347,97 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         });
     });
 
-    test('seatCostReport.mjs introduces zero os.homedir() .gemini/antigravity derivations (ADR-0019 §3 B5)', () => {
+    test('seatCostReport.mjs introduces zero os.homedir() antigravity or claude derivations (ADR-0019 §3 B5)', () => {
         const source      = fs.readFileSync(scriptPath, 'utf8');
         const homedirUses = source.split('\n').filter(line => line.includes('os.homedir()'));
 
         expect(source).not.toContain('.gemini/antigravity');
+        expect(source).not.toMatch(/['"`][^'"`]*\.claude\b/);
         expect(homedirUses).toHaveLength(2); // strictly the pre-existing kimi-code + opencode defaults
+    });
+
+    test('claude transcript parser dedupes streaming message.id/uuid chunks and enforces assistant/non-synthetic boundary (#2167)', () => {
+        const content = [
+            'not-json',
+            JSON.stringify({type: 'user', uuid: 'u1', timestamp: '2026-12-06T10:00:00Z', message: {role: 'user', model: 'claude-opus-5-5', usage: {input_tokens: 999, output_tokens: 99}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u2a', timestamp: '2026-12-06T10:00:01Z', message: {id: 'msg_1', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: {ephemeral_1h_input_tokens: 120_000}, output_tokens: 10}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u2b', timestamp: '2026-12-06T10:00:02Z', message: {id: 'msg_1', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: {ephemeral_1h_input_tokens: 120_000}, output_tokens: 300}}}),
+            // Fallback uuid dedupe when message.id is absent + cacheWrite derived from 5m+1h when aggregate field omitted
+            JSON.stringify({type: 'assistant', uuid: 'u-no-msgid', timestamp: '2026-12-06T10:05:00Z', message: {role: 'assistant', model: 'claude-fable-5-2', usage: {input_tokens: 20, cache_read_input_tokens: 120_000, cache_creation: {ephemeral_5m_input_tokens: 1_500}, output_tokens: 50}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u-no-msgid', timestamp: '2026-12-06T10:05:01Z', message: {role: 'assistant', model: 'claude-fable-5-2', usage: {input_tokens: 20, cache_read_input_tokens: 120_000, cache_creation: {ephemeral_5m_input_tokens: 1_500}, output_tokens: 200}}}),
+            // Excluded replies
+            JSON.stringify({type: 'assistant', uuid: 'u-syn', timestamp: '2026-12-06T10:06:00Z', message: {id: 'msg_syn', role: 'assistant', model: '<synthetic>', usage: {input_tokens: 500, output_tokens: 50}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u-err', isApiErrorMessage: true, timestamp: '2026-12-06T10:07:00Z', message: {id: 'msg_err', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 500, output_tokens: 50}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u-side', isSidechain: true, timestamp: '2026-12-06T10:08:00Z', message: {id: 'msg_side', role: 'assistant', model: 'claude-sonnet-4-6', usage: {input_tokens: 500, output_tokens: 50}}})
+        ].join('\n');
+
+        const records = parseClaudeTranscript(content);
+
+        expect(records).toHaveLength(2);
+        expect(records[0]).toMatchObject({freshInput: 100, cacheRead: 0, cacheWrite: 120_000, cacheWrite1h: 120_000, cacheWrite5m: 0, output: 300, coldPrefills: 1, family: 'claude'});
+        expect(records[1]).toMatchObject({freshInput: 20, cacheRead: 120_000, cacheWrite: 1_500, cacheWrite1h: 0, cacheWrite5m: 1_500, output: 200, coldPrefills: 0, family: 'claude'})
+    });
+
+    test('claude collector excludes subagents/, dedupes resumed transcripts, counts >1h gaps, and runs standalone via CLI (#2167)', () => {
+        const {rootDir, sessionAId} = claudeFixture;
+        const records               = collectClaudeRecords(rootDir);
+        const seat                  = buildSeat('grace', 'claude-code', records);
+
+        expect(seat.family).toBe('claude');
+        expect(seat.days.get('2026-12-06')).toMatchObject({
+            calls         : 4,
+            freshInput    : 500,
+            cacheRead     : 370_000,
+            cacheWrite    : 380_000,
+            cacheWrite1h  : 370_000,
+            cacheWrite5m  : 10_000,
+            coldPrefills  : 2,
+            gapsOverWindow: 1,
+            output        : 1_900
+        });
+
+        const sampleUuid = '095892f3-027f-47aa-8092-a13ae31f72ca';
+        const mdOutput   = execFileSync('node', [
+            scriptPath,
+            '--claude-seat', `grace=${rootDir}`,
+            '--claude-seat', `${sampleUuid}=${rootDir}`
+        ], {encoding: 'utf8'});
+
+        expect(mdOutput).toContain('## Claude Code');
+        expect(mdOutput).toContain('| 2026-12-06 | grace | 4 | 500 | 370,000 | 380,000 (370,000/10,000) | 2 | 1 | 1,900 |');
+        expect(mdOutput).toContain('| 2026-12-06 | <redacted-uuid> | 4 | 500 | 370,000 | 380,000 (370,000/10,000) | 2 | 1 | 1,900 |');
+        expect(mdOutput).not.toContain(sampleUuid);
+        expect(mdOutput).not.toContain(sessionAId);
+        expect(mdOutput).not.toContain(rootDir);
+
+        const jsonOutput = JSON.parse(execFileSync('node', [
+            scriptPath,
+            '--claude-root', rootDir,
+            '--json'
+        ], {encoding: 'utf8'}));
+
+        expect(jsonOutput.claude).toMatchObject({
+            family : 'claude',
+            harness: 'claude-code',
+            days   : {
+                '2026-12-06': {
+                    calls         : 4,
+                    freshInput    : 500,
+                    cacheRead     : 370_000,
+                    cacheWrite    : 380_000,
+                    cacheWrite1h  : 370_000,
+                    cacheWrite5m  : 10_000,
+                    coldPrefills  : 2,
+                    gapsOverWindow: 1,
+                    output        : 1_900
+                }
+            }
+        });
+
+        const failed = spawnSync('node', [scriptPath, '--claude-root', `/Users/alice/missing-${sampleUuid}`], {encoding: 'utf8'});
+        expect(failed.status).toBe(1);
+        expect(failed.stderr).not.toContain(sampleUuid);
+        expect(failed.stderr).not.toContain('/Users/alice')
     });
 
     test('output and CLI errors redact session UUIDs, file:// URIs, and local filesystem paths', () => {

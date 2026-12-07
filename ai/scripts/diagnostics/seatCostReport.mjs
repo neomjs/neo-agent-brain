@@ -14,12 +14,17 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *
  * @summary Per-seat session-cost reporter for the swarm's harness seats.
  *
- * Aggregates the three harness-local token ledgers into one per-seat, per-day table:
+ * Aggregates the four harness-local token ledgers into one per-seat, per-day table:
  *   - antigravity: explicit `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`
  *     (`PLANNER_RESPONSE` + `CHECKPOINT` steps), `<root>/conversation_summaries.db`
  *     (`(root + child)` recursive lineage + optional workspace filter), and optional
  *     `<root>/conversations/<id>.db` (`gen_metadata` model ID), opened `{readonly: true,
  *     fileMustExist: true}` with no home-directory fallback.
+ *   - claude-code: explicit session transcript directory (`*.jsonl`, skipping `subagents/`),
+ *     assistant `message.usage` lines (`input_tokens`, `cache_read_input_tokens`,
+ *     `cache_creation_input_tokens` + `1h`/`5m` breakdown, `output_tokens`), excluding
+ *     `isSidechain`, `isApiErrorMessage`, and `<synthetic>` replies, deduplicated by
+ *     `message.id` (falling back to `uuid`) with no home-directory fallback.
  *   - kimi-code: `~/.kimi-code/sessions/<wd>/<session>/agents/main/wire.jsonl` `usage.record`
  *     lines (`inputOther` / `inputCacheRead` / `inputCacheCreation` / `output`, plus `model`
  *     for provider-family classification). Consecutive records that are identical on every
@@ -75,10 +80,9 @@ const UNIX_MULTI_PATTERN = /(^|[\s"'`(=:|,])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]
  * Encoding the 5min overage branch instead would INVERT the safeguard: kimi's failure mode is
  * idling past the cliff into a full re-bill, while a claude seat judged cold at 6 minutes gets
  * sunset ~12× too early and PAYS the 60–150k fresh-boot cost to dodge a re-bill that was not
- * coming. Per-harness qualifier: the read is first-party for that one Claude Code configuration;
- * Claude Desktop stays unmeasured until its own reading lands — and no claude ledger reader
- * exists yet ({@link LEDGER_READERS}), so no claude seat renders until one does, at which moment
- * the per-harness reading is required. GPT and Gemini: unmeasured — the column renders `unmeasured`,
+ * coming. Per-harness qualifier: the read is first-party for Claude Code (reconfirmed
+ * 2026-12-06); Claude Desktop stays unmeasured and reader-less ({@link LEDGER_READERS}) until its
+ * own reading lands. GPT and Gemini: unmeasured — the column renders `unmeasured`,
  * never an invented number. Kimi (both harnesses, K3): measured TTL-cliff onset — hit ratio holds
  * ≥92% through ~20min gaps and degrades to ~0% past 1h (2026-08-08 cross-harness measurement).
  * @type {Object<String,Number|null>}
@@ -101,7 +105,7 @@ export const WARM_WINDOWS = {
  */
 export const LEDGER_READERS = {
     'antigravity'   : true,
-    'claude-code'   : false,
+    'claude-code'   : true,
     'claude-desktop': false,
     'codex'         : false,
     'kimi-code'     : true,
@@ -124,6 +128,8 @@ const blankBucket = () => ({
     freshInput  : 0,
     cacheRead   : 0,
     cacheWrite  : 0,
+    cacheWrite1h: 0,
+    cacheWrite5m: 0,
     output      : 0,
     coldPrefills: 0,
     compactions : 0
@@ -521,6 +527,151 @@ export function collectAntigravityRecords(rootDir, {workspaceFilter = null} = {}
 }
 
 /**
+ * @summary Parses Claude Code session JSONL content into deduplicated assistant usage records.
+ *
+ * Enforces the assistant-usage boundary at the parser: rejects non-assistant records (`user`,
+ * `system`, `progress`), `isSidechain: true`, `isApiErrorMessage: true`, and `model: '<synthetic>'`.
+ * Deduplicates multi-chunk streaming lines sharing `message.id` (falling back to `uuid`), retaining
+ * the most complete token snapshot per API call. Accepts an optional shared `{seen, records}` pair
+ * so directory collection deduplicates resumed transcripts across files.
+ *
+ * @param {String} content
+ * @param {Object} [options]
+ * @param {Map<String, {index:Number, row:Object}>} [options.seen]
+ * @param {Array<Object>} [options.records]
+ * @returns {Array<{time:Number, freshInput:Number, cacheRead:Number, cacheWrite:Number, cacheWrite1h:Number, cacheWrite5m:Number, output:Number, coldPrefills:Number, model:String, family:(String|null)}>}
+ */
+export function parseClaudeTranscript(content, {seen = new Map(), records = []} = {}) {
+    for (const line of String(content || '').split('\n')) {
+        if (!line.includes('"usage"')) continue;
+
+        try {
+            const rec = JSON.parse(line);
+
+            if (rec.isSidechain === true || rec.isApiErrorMessage === true) continue;
+
+            const isAssistant = rec.type === 'assistant' || (rec.type == null && rec.message?.role === 'assistant');
+
+            if (!isAssistant) continue;
+            if (rec.message?.role && rec.message.role !== 'assistant') continue;
+
+            const model = typeof rec.message?.model === 'string' ? rec.message.model : '';
+
+            if (model === '<synthetic>') continue;
+
+            const time = Date.parse(rec.timestamp);
+
+            if (!Number.isFinite(time)) continue;
+
+            const u = rec.message?.usage;
+
+            if (!u || typeof u !== 'object') continue;
+
+            const hasTokens = typeof u.input_tokens === 'number'
+                || typeof u.cache_read_input_tokens === 'number'
+                || typeof u.cache_creation_input_tokens === 'number'
+                || typeof u.output_tokens === 'number'
+                || typeof u.cache_creation?.ephemeral_5m_input_tokens === 'number'
+                || typeof u.cache_creation?.ephemeral_1h_input_tokens === 'number';
+
+            if (!hasTokens) continue;
+
+            const freshInput   = u.input_tokens || 0;
+            const cacheRead    = u.cache_read_input_tokens || 0;
+            const cacheWrite5m = u.cache_creation?.ephemeral_5m_input_tokens || 0;
+            const cacheWrite1h = u.cache_creation?.ephemeral_1h_input_tokens || 0;
+            const cacheWrite   = typeof u.cache_creation_input_tokens === 'number'
+                ? u.cache_creation_input_tokens
+                : cacheWrite5m + cacheWrite1h;
+            const output = u.output_tokens || 0;
+
+            const row = {
+                time,
+                freshInput,
+                cacheRead,
+                cacheWrite,
+                cacheWrite1h,
+                cacheWrite5m,
+                output,
+                coldPrefills: isColdPrefill(freshInput + cacheWrite, cacheRead) ? 1 : 0,
+                model,
+                family      : classifyProviderFamily({model})
+            };
+
+            const msgId = typeof rec.message?.id === 'string' && rec.message.id.trim() ? `msg:${rec.message.id.trim()}` : null;
+            const uuid  = typeof rec.uuid === 'string' && rec.uuid.trim() ? `uuid:${rec.uuid.trim()}` : null;
+            const key   = msgId || uuid;
+
+            if (!key) {
+                records.push(row);
+                continue;
+            }
+
+            const existing = seen.get(key);
+
+            if (!existing) {
+                seen.set(key, {index: records.length, row});
+                records.push(row);
+                continue;
+            }
+
+            const prev           = existing.row;
+            const rowTotal       = row.freshInput + row.cacheRead + row.cacheWrite + row.output;
+            const prevTotal      = prev.freshInput + prev.cacheRead + prev.cacheWrite + prev.output;
+            const isMoreComplete = row.output > prev.output
+                || (row.output === prev.output && rowTotal > prevTotal)
+                || (row.output === prev.output && rowTotal === prevTotal && row.time > prev.time);
+
+            if (isMoreComplete) {
+                records[existing.index] = row;
+                existing.row            = row;
+            }
+        } catch {}
+    }
+
+    return records
+}
+
+/**
+ * @summary Recursively collects deduplicated root Claude Code JSONL usage records from an explicit
+ * directory, skipping `subagents/` subdirectories and symlinks.
+ * @param {String} rootDir
+ * @returns {Array<Object>}
+ */
+export function collectClaudeRecords(rootDir) {
+    const stat = fs.statSync(rootDir);
+
+    if (!stat.isDirectory()) {
+        throw new Error(`claude root is not a directory: ${redactSensitiveTokens(rootDir)}`);
+    }
+
+    const seen    = new Map();
+    const records = [];
+
+    const walk = dir => {
+        const entries = fs.readdirSync(dir, {withFileTypes: true})
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+        for (const entry of entries) {
+            if (entry.isSymbolicLink()) continue;
+
+            const fullPath = path.join(dir, entry.name);
+
+            if (entry.isDirectory()) {
+                if (entry.name === 'subagents') continue;
+                walk(fullPath);
+            } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+                parseClaudeTranscript(fs.readFileSync(fullPath, 'utf8'), {seen, records});
+            }
+        }
+    };
+
+    walk(rootDir);
+
+    return records
+}
+
+/**
  * Buckets records per UTC day and computes inter-call gap incidence against the seat's
  * warm window: each idle period longer than the window contributes exactly one over-window
  * gap (the call that pays cold rates after it).
@@ -543,6 +694,8 @@ export function bucketByDay(records, warmWindowMs) {
         b.freshInput   += r.freshInput;
         b.cacheRead    += r.cacheRead;
         b.cacheWrite   += r.cacheWrite;
+        b.cacheWrite1h += r.cacheWrite1h || 0;
+        b.cacheWrite5m += r.cacheWrite5m || 0;
         b.output       += r.output;
         b.coldPrefills += r.coldPrefills || 0;
         b.compactions  += r.compactions  || 0;
@@ -632,6 +785,31 @@ export function renderReport(seats, {ablation = false} = {}) {
         }
     }
 
+    const claudeSeats = seats.filter(s => s.harness === 'claude-code' && s.days.size > 0);
+
+    if (claudeSeats.length > 0) {
+        lines.push(
+            '',
+            '## Claude Code',
+            '',
+            '| date | seat | calls | fresh input | cache read | cache write (1h/5m) | cold rewrites (>50K) | gaps>1h | output |',
+            '|------|------|-------|-------------|------------|---------------------|----------------------|---------|--------|'
+        );
+
+        for (const day of days) {
+            for (const seat of claudeSeats) {
+                const b = seat.days.get(day);
+
+                if (!b) continue;
+
+                const seatLabel = redactSensitiveTokens(seat.seat);
+                const warm      = WARM_WINDOWS[seat.family] == null ? 'unmeasured' : String(b.gapsOverWindow);
+
+                lines.push(`| ${day} | ${seatLabel} | ${fmt(b.calls)} | ${fmt(b.freshInput)} | ${fmt(b.cacheRead)} | ${fmt(b.cacheWrite)} (${fmt(b.cacheWrite1h)}/${fmt(b.cacheWrite5m)}) | ${fmt(b.coldPrefills)} | ${warm} | ${fmt(b.output)} |`);
+            }
+        }
+    }
+
     if (ablation) {
         const ablationDays = days.filter(d => d >= ABLATION.cappedFrom && seats.some(s => s.days.get(d)));
 
@@ -654,12 +832,14 @@ export function renderReport(seats, {ablation = false} = {}) {
 const USAGE = `Usage: node ai/scripts/diagnostics/seatCostReport.mjs [flags]
 
 Per-seat per-day session-cost table from the harness-local token ledgers
-(antigravity transcript.jsonl + conversation_summaries.db; kimi-code wire.jsonl;
-opencode message token rows, assistant-only).
+(antigravity transcript.jsonl + conversation_summaries.db; claude-code session
+JSONL transcripts; kimi-code wire.jsonl; opencode message token rows, assistant-only).
 
 Ledger flags:
   --antigravity-root <dir>              explicit Antigravity appDataDir (no homedir default)
   --antigravity-seat <seat>=<dir>[#flt] repeatable named Antigravity seat + optional workspace filter
+  --claude-root <dir>                   explicit Claude Code projects/transcripts directory (no homedir default)
+  --claude-seat <seat>=<dir>            repeatable named Claude Code seat + explicit transcripts directory
   --kimi-root <dir>                     kimi-code sessions root (default ~/.kimi-code/sessions);
                                         collects agents/main/wire.jsonl per session
   --opencode-db <path>                  opencode sqlite store (default ~/.local/share/opencode/opencode.db);
@@ -708,10 +888,28 @@ function parseAntigravitySeatSpec(spec) {
     return {seat, rootDir, workspaceFilter}
 }
 
+function parseClaudeSeatSpec(spec) {
+    const eqIndex = spec.indexOf('=');
+
+    if (eqIndex <= 0 || eqIndex === spec.length - 1) {
+        throw new Error(`invalid --claude-seat spec (expected <seat>=<dir>): ${redactSensitiveTokens(spec)}`);
+    }
+
+    const seat    = spec.slice(0, eqIndex).trim();
+    const rootDir = spec.slice(eqIndex + 1).trim();
+
+    if (!seat || !rootDir) {
+        throw new Error(`invalid --claude-seat spec: ${redactSensitiveTokens(spec)}`);
+    }
+
+    return {seat, rootDir}
+}
+
 function parseArgs(argv) {
     const options = {
         ablation        : false,
         antigravitySeats: [],
+        claudeSeats     : [],
         from            : null,
         help            : false,
         json            : false,
@@ -732,6 +930,8 @@ function parseArgs(argv) {
         else if (arg === '--fixtures')               options.fixtures = requireArgValue(argv, ++i, arg);
         else if (arg === '--antigravity-root')       options.antigravitySeats.push({seat: 'antigravity', rootDir: requireArgValue(argv, ++i, arg), workspaceFilter: null});
         else if (arg === '--antigravity-seat')       options.antigravitySeats.push(parseAntigravitySeatSpec(requireArgValue(argv, ++i, arg)));
+        else if (arg === '--claude-root')            options.claudeSeats.push({seat: 'claude', rootDir: requireArgValue(argv, ++i, arg)});
+        else if (arg === '--claude-seat')            options.claudeSeats.push(parseClaudeSeatSpec(requireArgValue(argv, ++i, arg)));
         else throw new Error(`unknown argument: ${redactSensitiveTokens(arg)}`);
     }
 
@@ -792,6 +992,7 @@ function main() {
 
         const seats               = [];
         const hasAntigravityFlags = options.antigravitySeats.length > 0;
+        const hasClaudeFlags      = options.claudeSeats.length > 0;
         const hasKimiOrOcFlags    = Boolean(options.kimiRoot || options.opencodeDb || options.opencodeRows);
 
         if (options.fixtures) {
@@ -802,7 +1003,7 @@ function main() {
                 buildSeat('iris',   'kimi-code', parseKimiWire(wireContent)),
                 buildSeat('phoebe', 'opencode',  parseOpencodeRows(rows))
             );
-        } else if (!hasAntigravityFlags || hasKimiOrOcFlags) {
+        } else if ((!hasAntigravityFlags && !hasClaudeFlags) || hasKimiOrOcFlags) {
             const kimiRoot = options.kimiRoot || path.join(os.homedir(), '.kimi-code/sessions');
             const ocRows   = options.opencodeRows
                 ? JSON.parse(fs.readFileSync(options.opencodeRows, 'utf8'))
@@ -819,6 +1020,14 @@ function main() {
                 spec.seat,
                 'antigravity',
                 collectAntigravityRecords(spec.rootDir, {workspaceFilter: spec.workspaceFilter})
+            ));
+        }
+
+        for (const spec of options.claudeSeats) {
+            seats.push(buildSeat(
+                spec.seat,
+                'claude-code',
+                collectClaudeRecords(spec.rootDir)
             ));
         }
 
@@ -841,7 +1050,7 @@ function main() {
         }
     } catch (error) {
         console.error(`Error: ${redactSensitiveTokens(error.message)}`);
-        console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
+        console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--claude-root <dir>] [--claude-seat <seat>=<dir>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
         console.error('  defaults read the live harness ledgers; --fixtures <dir> reads fixture files (kimi-wire.jsonl + opencode-rows.json)');
         process.exit(1);
     }
