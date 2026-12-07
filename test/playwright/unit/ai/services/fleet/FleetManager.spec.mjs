@@ -16,6 +16,7 @@ setup({
 import {test, expect}                                                                                                                                    from '@playwright/test';
 import Neo                                                                                                                                               from 'neo.mjs/src/Neo.mjs';
 import * as core                                                                                                                                         from 'neo.mjs/src/core/_export.mjs';
+import AiConfig                                                                                                                                          from '../../../../../../ai/config.template.mjs';
 import FleetControlBridge                                                                                                                                from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
 import FleetLifecycleService                                                                                                                             from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
 import FleetManager                                                                                                                                      from '../../../../../../ai/services/fleet/FleetManager.mjs';
@@ -1589,17 +1590,17 @@ test.describe('FleetManager native wake canary', () => {
             const runtime = {...runtimeGenerationPin(await readRuntimeGenerationRecord({directory: sealed.directory})), pin: 'held'};
             const hookMod = path.join(sealed.runtimeRoot, 'ai/daemons/wake/codexWakeHook.mjs');
             const agent   = {
-                id: 'fixture', harnessType: 'codex-desktop', launchOwner: 'fleet',
+                id      : 'fixture', harnessType: 'codex-desktop', launchOwner: 'fleet',
                 seatHome: path.join(root, 'fixture'), metadata: {repo: {repoSlug: 'org/repo'}}
             };
-            const status  = {
+            const status = {
                 id: 'fixture', running: true, state: 'running', pid: 42, startedAt: 'birth',
                 instanceHome, launchCommand: '/app/bin', harnessGeneration: {generationId: 'g'},
                 runtimeGeneration: runtime
             };
-            const start   = {id: 'verified-original'};
-            const record  = {cwd: workspace, pidStartedAt: 'birth', runtimeStart: start};
-            const routes  = [];
+            const start  = {id: 'verified-original'};
+            const record = {cwd: workspace, pidStartedAt: 'birth', runtimeStart: start};
+            const routes = [];
 
             expect((await prepareFleetNativeWake({
                 agent, instanceHome, workspaceRoot: workspace, manifestPath, stateDir,
@@ -3446,6 +3447,137 @@ test.describe('Neo.ai.services.fleet.FleetManager — the roster\'s plane axes a
 
         expect(swapped.capability).toMatchObject({state: 'degraded', reason: 'presence read still pending after 50 ms'});
         expect(swapped.states[0]).toMatchObject({presence: 'unknown', participation: null, participationRead: {state: 'unread'}});
+    });
+
+    test('late presence recovery after timeout emits onLatePresence once and in-bound follow-up emits zero events (#2155)', async () => {
+        const
+            clock        = {ms: Date.parse('2026-11-11T02:00:00.000Z'), now: () => clock.ms},
+            pending      = [],
+            lateEvents   = [],
+            callTool     = () => new Promise(resolve => pending.push(resolve)),
+            readPresence = createPlaneWhoIsOnlineReader({callTool});
+
+        FleetManager.lifecycleService = {
+            getRegistry: () => ({
+                listAgents: () => [{id: 'alice', githubUsername: 'alice'}]
+            })
+        };
+
+        FleetManager.presenceStateOptions = {
+            readPresence,
+            onLatePresence: (payload, settledAtMs) => {
+                expect(FleetManager.retainedPresenceSnapshot?.payload).toBe(payload);
+                lateEvents.push({generatedAt: payload.generatedAt, settledAtMs})
+            }
+        };
+
+        // 1. Poll 1 times out degraded; late settle refreshes retention and fires onLatePresence once.
+        const poll1 = await FleetManager.fleetPresenceStatus({timeoutMs: 50, now: clock.now});
+        expect(poll1.capability.state).toBe('degraded');
+        expect(lateEvents).toEqual([]);
+
+        clock.ms += 80;
+        pending.shift()(lateReport);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(lateEvents).toEqual([{generatedAt: lateReport.generatedAt, settledAtMs: clock.ms}]);
+
+        // 2. Cockpit re-fetches on SSE invalidation and answers inside timeout -> zero loop emission.
+        const fastPoll = FleetManager.fleetPresenceStatus({timeoutMs: 50, now: clock.now});
+        await Promise.resolve();
+        pending.shift()(lateReport);
+        const poll2 = await fastPoll;
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(poll2.capability.state).toBe('wired');
+        expect(lateEvents).toHaveLength(1);
+
+        // 3. Even if Poll 3 times out again while retention is fresh, serving retained suppresses a storm.
+        clock.ms += 5000;
+        const poll3 = await FleetManager.fleetPresenceStatus({timeoutMs: 50, now: clock.now});
+        expect(poll3.capability.state).toBe('wired');
+        clock.ms += 80;
+        pending.shift()(lateReport);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(lateEvents).toHaveLength(1);
+    });
+
+    test('late malformed payload or swapped reader does not emit onLatePresence (#2155)', async () => {
+        const
+            clock      = {ms: Date.parse('2026-11-11T02:00:00.000Z'), now: () => clock.ms},
+            lateEvents = [];
+        let resolveFirst, resolveSecond;
+
+        FleetManager.presenceStateOptions = {
+            readPresence  : () => new Promise(resolve => { resolveFirst = resolve }),
+            onLatePresence: () => lateEvents.push('first')
+        };
+
+        await FleetManager.fleetPresenceStatus({timeoutMs: 50, now: clock.now});
+        resolveFirst({agents: null});
+        await new Promise(resolve => setImmediate(resolve));
+        expect(lateEvents).toEqual([]);
+
+        FleetManager.presenceStateOptions = {
+            readPresence  : () => new Promise(resolve => { resolveSecond = resolve }),
+            onLatePresence: () => lateEvents.push('second')
+        };
+        await FleetManager.fleetPresenceStatus({timeoutMs: 50, now: clock.now});
+
+        // Swap reader before the in-flight call settles.
+        FleetManager.presenceStateOptions = {readPresence: never, onLatePresence: () => lateEvents.push('swapped')};
+        resolveSecond(lateReport);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(lateEvents).toEqual([]);
+        expect(FleetManager.retainedPresenceSnapshot).toBeNull();
+    });
+
+    test('concurrent timed-out cold presence reads sharing one upstream call write retention before emitting onLatePresence once', async () => {
+        const
+            clock        = {ms: Date.parse('2026-11-11T02:00:00.000Z'), now: () => clock.ms},
+            pending      = [],
+            lateEvents   = [],
+            readPresence = createPlaneWhoIsOnlineReader({
+                callTool: () => new Promise(resolve => pending.push(resolve))
+            });
+
+        FleetManager.lifecycleService = {
+            getRegistry: () => ({
+                listAgents: () => [{id: 'alice', githubUsername: 'alice'}]
+            })
+        };
+
+        FleetManager.presenceStateOptions = {
+            readPresence,
+            onLatePresence: (payload, settledAtMs) => {
+                expect(FleetManager.retainedPresenceSnapshot?.payload).toBe(payload);
+                expect(FleetManager.retainedPresenceSnapshot?.settledAtMs).toBe(settledAtMs);
+                lateEvents.push({generatedAt: payload.generatedAt, settledAtMs})
+            }
+        };
+
+        const [first, second] = await Promise.all([
+            FleetManager.fleetPresenceStatus({timeoutMs: 40, now: clock.now}),
+            FleetManager.fleetPresenceStatus({timeoutMs: 40, now: clock.now})
+        ]);
+
+        expect(first.capability.state).toBe('degraded');
+        expect(second.capability.state).toBe('degraded');
+        expect(pending).toHaveLength(1);
+        expect(lateEvents).toEqual([]);
+
+        clock.ms += 80;
+        pending.shift()(lateReport);
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(FleetManager.retainedPresenceSnapshot?.payload).toBe(lateReport);
+        expect(lateEvents).toEqual([{generatedAt: lateReport.generatedAt, settledAtMs: clock.ms}]);
+    });
+
+    test('rosterAxisTimeoutMs remains bounded at 4000 ms (#2155)', () => {
+        expect(AiConfig.fleet.rosterAxisTimeoutMs).toBe(4000);
     });
 });
 

@@ -11,10 +11,10 @@ import {DEPENDENCY_RECEIPT, readDependencyReceipt}                              
 import {inspectAgentRepo}                                                            from './inspectAgentRepo.mjs';
 import {inspectRepoRemoval, removeAgentRepo}                                         from './removeAgentRepo.mjs';
 import {inspectFleetRepos}                                                           from './inspectFleetRepos.mjs';
-import {sameSubject, validateAdmittedBindingProjection}                             from './familyAdmittedBindingContract.mjs';
-import {normalizeExpectedPlaneTarget}                                              from './mcpWireParsing.mjs';
-import {relayRemovalOperationId, resolveSeatBindingIncarnation}                     from './familyLifecycleIntent.mjs';
-import {isIdentityPublicationIdentifier}                                           from '../shared/identityPublicationOperation.mjs';
+import {sameSubject, validateAdmittedBindingProjection}                              from './familyAdmittedBindingContract.mjs';
+import {normalizeExpectedPlaneTarget}                                                from './mcpWireParsing.mjs';
+import {relayRemovalOperationId, resolveSeatBindingIncarnation}                      from './familyLifecycleIntent.mjs';
+import {isIdentityPublicationIdentifier}                                             from '../shared/identityPublicationOperation.mjs';
 import {launchRefusalOf}                                                             from '../../../src/fleet/contract/launchAuthority.mjs';
 import {readFleetPresenceSnapshot}                                                   from './fleetPresenceStateAdapter.mjs';
 import {readFleetThrottleStateSnapshot}                                              from './fleetThrottleStateAdapter.mjs';
@@ -387,10 +387,11 @@ class FleetManager extends Base {
     throttleStateOptions = null
     /**
      * Presence observation options for {@link fleetPresenceStatus} — `{readPresence,
-     * presenceIdentityFor}` per the `fleetPresenceStateAdapter` contract. `null` ⇒ every row is
-     * honestly `unknown` under a degraded capability: the composing entrypoint injects the
-     * identity-proven plane `who_is_online` reader in plane mode and the in-process Memory Core's
-     * projection in host mode. Plain field, mirroring the sibling seams.
+     * presenceIdentityFor, onLatePresence}` per the `fleetPresenceStateAdapter` contract. `null` ⇒
+     * every row is honestly `unknown` under a degraded capability: the composing entrypoint injects
+     * the identity-proven plane `who_is_online` reader in plane mode and the in-process Memory Core's
+     * projection in host mode, plus optional `onLatePresence(payload, settledAtMs)` for push recovery.
+     * Plain field, mirroring the sibling seams.
      * @member {Object|null} presenceStateOptions=null
      */
     presenceStateOptions = null
@@ -1176,9 +1177,11 @@ class FleetManager extends Base {
      * from "the fleet is dark"; a band is never invented. The roster reads this view, so its reader,
      * a plane call in plane mode, is bounded: a read still out at `timeoutMs` serves the active reader's
      * latest settled observation while it is younger than `AiConfig.fleet.rosterRetainedMaxAgeMs`
-     * (the cockpit reads the roster once a minute, so a late answer has to outlive the gap to the next
-     * read; preserving `payload.generatedAt`), and past that horizon leaves every seat `unknown` and its
-     * participation unread, naming the wait.
+     * (preserving `payload.generatedAt`), and past that horizon leaves every seat `unknown` and its
+     * participation unread, naming the wait. When a timed-out read without an unexpired retained
+     * snapshot later settles with a valid payload for the active reader, retention refreshes first and
+     * optional `onLatePresence(payload, settledAtMs)` fires so SSE push consumers recover immediately
+     * instead of waiting out the safety sweep.
      * @param {Object} [options={}]
      * @param {Number} [options.timeoutMs=AiConfig.fleet.rosterAxisTimeoutMs]
      * @param {Function} [options.now] Clock seam returning epoch ms or an ISO/Date instant.
@@ -1187,10 +1190,7 @@ class FleetManager extends Base {
      * capability envelope, and the operator's mode the same report carried.
      */
     fleetPresenceStatus({timeoutMs = AiConfig.fleet.rosterAxisTimeoutMs, now} = {}) {
-        const {
-            readPresence,
-            ...adapterOptions
-        } = this.presenceStateOptions || {};
+        const {onLatePresence, readPresence, ...adapterOptions} = this.presenceStateOptions || {};
 
         if (!readPresence) {
             this.retainedPresenceSnapshot = null;
@@ -1205,7 +1205,9 @@ class FleetManager extends Base {
             this.retainedPresenceSnapshot = null
         }
 
-        const clock = typeof now === 'function' ? now : Date.now;
+        const
+            clock    = typeof now === 'function' ? now : Date.now,
+            isActive = payload => Array.isArray(payload?.agents) && this.presenceStateOptions?.readPresence === readPresence;
 
         return readFleetPresenceSnapshot({
             agents      : this.getLifecycleService().getRegistry().listAgents(),
@@ -1213,11 +1215,10 @@ class FleetManager extends Base {
             readPresence: boundRosterRead(readPresence, 'presence', timeoutMs, {
                 maxRetainedAgeMs: AiConfig.fleet.rosterRetainedMaxAgeMs,
                 now             : clock,
-                readRetained    : () => this.retainedPresenceSnapshot?.reader === readPresence
-                    ? this.retainedPresenceSnapshot
-                    : null,
+                onLateAnswer    : (payload, settledAtMs) => isActive(payload) && onLatePresence?.(payload, settledAtMs),
+                readRetained    : () => this.retainedPresenceSnapshot?.reader === readPresence ? this.retainedPresenceSnapshot : null,
                 writeRetained   : (payload, settledAtMs) => {
-                    if (Array.isArray(payload?.agents) && this.presenceStateOptions?.readPresence === readPresence) {
+                    if (isActive(payload)) {
                         this.retainedPresenceSnapshot = {reader: readPresence, payload, settledAtMs}
                     }
                 }
@@ -1332,16 +1333,16 @@ class FleetManager extends Base {
         if (planeFleet) {
             const agent = registry.getDefinition(agentId);
             if (!agent) return {success: false, id: agentId, state: 'refused', code: 'removal-seat-missing'};
-            const expectedIncarnation = resolveSeatBindingIncarnation(agentId, agent);
+            const expectedIncarnation      = resolveSeatBindingIncarnation(agentId, agent);
             const expectedPlaneIncarnation = agent.planeBindingIncarnation;
             if (!isIdentityPublicationIdentifier(expectedPlaneIncarnation)) {
                 return {success: false, id: agentId, state: 'refused', code: 'removal-registration-unproved'};
             }
 
-            const prior = registry.getPendingRemovals().find(row => row.seatId === agentId && row.incarnation === expectedIncarnation);
+            const prior     = registry.getPendingRemovals().find(row => row.seatId === agentId && row.incarnation === expectedIncarnation);
             const removalId = prior?.removalId ?? relayRemovalOperationId(agentId, expectedPlaneIncarnation);
-            const removal = {seatId: agentId, incarnation: expectedPlaneIncarnation, removalId};
-            const prepared = await planeFleet.managedRemoval({phase: 'prepare', target: lifecycle.readStartBindingTarget?.(agentId) ?? null, removal});
+            const removal   = {seatId: agentId, incarnation: expectedPlaneIncarnation, removalId};
+            const prepared  = await planeFleet.managedRemoval({phase: 'prepare', target: lifecycle.readStartBindingTarget?.(agentId) ?? null, removal});
             if (prepared.state !== 'pending' && prepared.state !== 'retired') {
                 return {success: false, id: agentId, state: 'refused', code: prepared.code};
             }
@@ -1706,9 +1707,9 @@ class FleetManager extends Base {
         if (captured?.state !== 'available' || !captured.subject) return refuse('registration-subject-unavailable');
 
         const {authProvider, providerBaseUrl, providerUserId} = captured.subject;
-        const providerSubject = {authProvider, providerBaseUrl, providerUserId};
-        const query = {seatId: id, target, providerSubject, ...(expectedIncarnation ? {incarnation: expectedIncarnation} : {})};
-        const projection = validateAdmittedBindingProjection(await planeFleet.readAdmittedBinding(query), query);
+        const providerSubject                                 = {authProvider, providerBaseUrl, providerUserId};
+        const query                                           = {seatId: id, target, providerSubject, ...(expectedIncarnation ? {incarnation: expectedIncarnation} : {})};
+        const projection                                      = validateAdmittedBindingProjection(await planeFleet.readAdmittedBinding(query), query);
         if (projection.status !== 'admitted') return refuse('admitted-binding-' + projection.status);
 
         const current = registry.getDefinition(id);

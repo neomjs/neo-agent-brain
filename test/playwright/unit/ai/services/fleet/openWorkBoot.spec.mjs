@@ -3,11 +3,13 @@ import fs             from 'node:fs';
 import path           from 'node:path';
 import {
     createBridgeTopicDispatch,
+    createPresenceStateOptions,
     didOpenWorkPulseMutate,
     FLEET_BOOT_PHASES,
     formatFleetBootPhaseLine,
     topicsForFleetMethod
 } from '../../../../../../ai/services/fleet/devFleetServer.mjs';
+import {createFleetWakeFanout} from '../../../../../../ai/services/fleet/fleetWakeFanout.mjs';
 
 const source = fs.readFileSync(new URL('../../../../../../ai/services/fleet/devFleetServer.mjs', import.meta.url), 'utf8');
 
@@ -479,5 +481,40 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         // 3. devFleetServer forwards the armed planeFleet probe through startFleetBridgeServer.readPlaneAdmission.
         expect(source).toMatch(/readPlaneAdmission\s*=\s*\(\)\s*=>\s*FleetControlBridge\.planeFleet\?\.probe\(\)\s*\?\?\s*null;/);
         expect(source).toMatch(/startFleetBridgeServer\(\{[\s\S]*?\breadPlaneAdmission,/);
+
+        // 4. createPresenceStateOptions wires late presence recovery to a 'roster' fleet-topic frame on SSE streams.
+        expect(source).toContain('FleetManager.presenceStateOptions = createPresenceStateOptions({readPresence, emitTopic: emitFleetTopic});');
+
+        const
+            fanout = createFleetWakeFanout({logger: {info() {}, warn() {}, error() {}}, heartbeatMs: 0}),
+            chunks = [],
+            res    = {
+                writableLength: 0,
+                writeHead() {},
+                write(chunk) { chunks.push(chunk) },
+                on() {},
+                end() {},
+                destroy() {}
+            };
+
+        fanout.registerStream('@viewer', res);
+
+        const presenceOptions = createPresenceStateOptions({
+            readPresence: async () => ({agents: []}),
+            emitTopic   : (topic, observedAt) => fanout.publishTopic('@viewer', {topic, observedAt})
+        });
+
+        presenceOptions.onLatePresence({generatedAt: '2026-12-06T23:55:00.000Z', agents: []}, 1_796_598_900_000);
+        presenceOptions.onLatePresence({agents: []}, Date.parse('2026-12-06T23:56:00.000Z'));
+
+        const frames = chunks
+            .filter(chunk => chunk.startsWith('event: fleet-topic\n'))
+            .map(chunk => JSON.parse(chunk.split('\ndata: ')[1].trim()));
+
+        expect(frames).toEqual([
+            {topic: 'roster', revision: 1, observedAt: '2026-12-06T23:55:00.000Z', changed: true},
+            {topic: 'roster', revision: 2, observedAt: '2026-12-06T23:56:00.000Z', changed: true}
+        ]);
+        fanout.dispose();
     });
 });
