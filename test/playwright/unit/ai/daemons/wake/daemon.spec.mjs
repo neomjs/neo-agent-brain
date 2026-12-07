@@ -5360,4 +5360,76 @@ test.describe('Wake Daemon', () => {
         expect(survivingLines.length).toBe(1);
         expect(survivingLines[0]).toContain('Wake Landing Mid-Consume');
     });
+
+    test('fresh high-priority wake on a legacy bridge-daemon route bypasses the 600s ordinary refractory while ordinary follow-ups stay held (#2158)', async () => {
+        const
+            urgentSubId   = 'sub_' + crypto.randomUUID(),
+            ordinarySubId = 'sub_' + crypto.randomUUID(),
+            zeroSubId     = 'sub_' + crypto.randomUUID(),
+            urgentAgent   = '@test-agent-urgent-bypass',
+            ordinaryAgent = '@test-agent-ordinary-hold',
+            zeroAgent     = '@test-agent-zero-immediate';
+
+        for (const [subId, agentId, coalesceWindow] of [
+            [urgentSubId,   urgentAgent,   1],
+            [ordinarySubId, ordinaryAgent, 1],
+            [zeroSubId,     zeroAgent,     0]
+        ]) {
+            insertWakeSubscription(db, {
+                subId,
+                agentId,
+                harnessTargetMetadata: {adapter: 'test', coalesceWindow}
+            });
+        }
+
+        let logBuffer = '';
+
+        daemonProcess = spawn('node', ['ai/daemons/wake/daemon.mjs'], {
+            stdio: 'pipe',
+            env  : {
+                ...process.env,
+                NEO_MEMORY_DB_PATH               : DB_PATH,
+                NEO_AI_DAEMON_DIR                : DAEMON_DIR,
+                NEO_WAKE_FLUSH_REFRACTORY_SECONDS: '600',
+                NEO_WAKE_FLUSH_HARD_CAP_SECONDS  : '600'
+            }
+        });
+        daemonProcess.stdout.on('data', chunk => { logBuffer += chunk.toString(); });
+        daemonProcess.stderr.on('data', chunk => { logBuffer += chunk.toString(); });
+
+        await waitForDaemonReady(daemonProcess);
+
+        // 1. Arm the 600s ordinary refractory on both non-zero routes via confirmed ordinary deliveries,
+        //    and establish baseline delivery on the explicit-zero route.
+        insertMessageWake(db, {agentId: urgentAgent,   priority: 'normal', subject: 'Initial Ordinary Urgent Route'});
+        insertMessageWake(db, {agentId: ordinaryAgent, priority: 'normal', subject: 'Initial Ordinary Hold Route'});
+        insertMessageWake(db, {agentId: zeroAgent,     priority: 'normal', subject: 'Initial Zero Route'});
+
+        const readLog = () => fs.existsSync(path.join(DAEMON_DIR, 'wake-daemon.log'))
+            ? fs.readFileSync(path.join(DAEMON_DIR, 'wake-daemon.log'), 'utf8')
+            : logBuffer;
+
+        await expect.poll(readLog, {timeout: 10000}).toContain('Initial Ordinary Urgent Route');
+        await expect.poll(readLog, {timeout: 10000}).toContain('Initial Ordinary Hold Route');
+        await expect.poll(readLog, {timeout: 10000}).toContain('Initial Zero Route');
+
+        // 2. Immediately after confirmed ordinary deliveries (inside the 600s ordinary refractory):
+        //    - fresh high-priority wake MUST deliver via the urgent path (<5s, never 600s);
+        //    - follow-up ordinary wake on the 1s route MUST remain held by the 600s refractory;
+        //    - follow-up ordinary wake on the explicit-zero route MUST still dispatch immediately.
+        insertMessageWake(db, {agentId: urgentAgent,   priority: 'high',   subject: 'Urgent Bypass During 600s Hold'});
+        insertMessageWake(db, {agentId: ordinaryAgent, priority: 'normal', subject: 'Ordinary Held Inside 600s Hold'});
+        insertMessageWake(db, {agentId: zeroAgent,     priority: 'normal', subject: 'Zero Immediate Followup'});
+
+        await expect.poll(readLog, {timeout: 5000}).toContain('Urgent Bypass During 600s Hold');
+        await expect.poll(readLog, {timeout: 5000}).toContain('Zero Immediate Followup');
+
+        await new Promise(resolve => setTimeout(resolve, 2500));
+
+        const finalLog = readLog();
+        expect(finalLog).toContain('[WAKE][priority:high]');
+        expect(finalLog).toContain('Urgent Bypass During 600s Hold');
+        expect(finalLog).toContain('Zero Immediate Followup');
+        expect(finalLog).not.toContain('Ordinary Held Inside 600s Hold');
+    });
 });

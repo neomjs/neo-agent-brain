@@ -885,7 +885,10 @@ hard cap from §6.4.1.1.
   an isolated wake after `> 10 min` of quiet (e.g. standalone CI-done
   `route-review`) still delivers in 2.5 min; fresh `priority: 'high'` messages
   keep the independent urgent path (`50 ms` micro-window, `5 s` urgent
-  refractory); and `POST_FLUSH_REFRACTORY_MS <= COALESCE_HARD_CAP_MS` preserves
+  refractory) uniformly across push (`CoalescingEngineService`), pull
+  (`WakeSubscriptionService`), and legacy `bridge-daemon` (`daemon.mjs`) routes
+  so an active ordinary `600 s` refractory never delays urgent delivery; and
+  `POST_FLUSH_REFRACTORY_MS <= COALESCE_HARD_CAP_MS` preserves
   cap-beats-refractory for events queued before `lastFlushAt`.
 - **Revalidation trigger:** 7 days after live plane deploy, measure live Opus
   wakes/event and CI-done latency from transcripts; revert defaults to `120 / 300`

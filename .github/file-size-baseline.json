@@ -5,7 +5,7 @@
     "ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs": 2150,
     "ai/daemons/orchestrator/services/RecoveryActuatorService.mjs": 1407,
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 2220,
-    "ai/daemons/wake/daemon.mjs": 1050,
+    "ai/daemons/wake/daemon.mjs": 1052,
     "ai/daemons/wake/receiver.mjs": 1149,
     "ai/scripts/benchmark/provider-lane-election.mjs": 2055,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1841,
