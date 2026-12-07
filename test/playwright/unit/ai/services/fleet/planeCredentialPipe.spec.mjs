@@ -43,8 +43,8 @@ async function startPlane(identities) {
         req.on('data', chunk => body += chunk);
         req.on('end', () => {
             const
-                bearer = (req.headers.authorization ?? '').replace(/^Bearer /, ''),
-                rpc    = body ? JSON.parse(body) : null,
+                bearer     = (req.headers.authorization ?? '').replace(/^Bearer /, ''),
+                rpc        = body ? JSON.parse(body) : null,
                 {pathname} = new URL(req.url, 'http://plane');
 
             requests.push({method: req.method, pathname, bearer, session: req.headers['mcp-session-id'] ?? null, rpc: rpc?.method ?? null, tool: rpc?.params?.name ?? null});
@@ -285,7 +285,7 @@ test.describe('the fleet server takes its plane bearer from the launcher\'s pipe
 
         const [unknown, stranger, aliased, malformed] = [await answer(fleet, 3), await answer(fleet, 4), await answer(fleet, 5), await answer(fleet, 6)];
 
-        expect(unknown).toEqual({state: 'refused', reason: expect.stringMatching(/^plane unreachable/)});
+        expect(unknown).toEqual({state: 'refused', reason: 'credential refused'});
         expect(stranger).toEqual({state: 'refused', reason: 'plane identity mismatch', resolvedIdentity: '@neo-pipe-stranger', expectedIdentity: VIEWER});
         expect(aliased).toEqual({state: 'refused', reason: expect.stringMatching(/^\[FleetServer\] the piped plane bearer resolves to the deployment's bootstrap\/healthcheck admission token/)});
         expect(malformed).toEqual({state: 'refused', reason: 'malformed credential frame: not JSON'});
@@ -306,7 +306,14 @@ test.describe('the fleet server takes its plane bearer from the launcher\'s pipe
 
     const twoHomes = 'fleet.planeCredentialFd and fleet.planeBearer / fleet.planeBearerFile both name the plane bearer; with the pipe set, it is the only home';
 
-    for (const {name, env = () => ({}), frame = {bearer: BOOT, bearerClass: 'github-pat'}, refusal} of [
+    for (const {name, env = () => ({}), frame = {bearer: BOOT, bearerClass: 'github-pat'}, refusal, expectLog, forbidLog = []} of [
+        {
+            name     : 'a bearer the plane refuses with HTTP 401',
+            frame    : {bearer: UNKNOWN, bearerClass: 'github-pat'},
+            refusal  : {reason: 'credential refused'},
+            expectLog: 'the plane refused the stored PAT; Connect a current one.',
+            forbidLog: ['plane unreachable', 'fix fleet.planeBase']
+        },
         {name: 'a bearer for another account', frame: {bearer: STRANGER, bearerClass: 'github-pat'}, refusal: {reason: 'plane identity mismatch', resolvedIdentity: '@neo-pipe-stranger', expectedIdentity: VIEWER}},
         {name: 'a configured bearer beside the pipe', env: () => ({NEO_FLEET_PLANE_BEARER: SUCCESSOR}), refusal: {reason: twoHomes}},
         {name: 'a configured bearer file that does not exist', env: () => ({NEO_FLEET_PLANE_BEARER_FILE: path.join(root, 'absent-bearer')}), refusal: {reason: twoHomes}},
@@ -325,6 +332,11 @@ test.describe('the fleet server takes its plane bearer from the launcher\'s pipe
             await expect.poll(() => fleet.child.exitCode).toBe(1);
             expect(fleet.answers).toHaveLength(1);
             expect(fleet.log()).not.toContain('[fleet] boot phase transport');
+            expectLog && expect(fleet.log()).toContain(expectLog);
+
+            for (const text of forbidLog) {
+                expect(fleet.log()).not.toContain(text)
+            }
 
             for (const bearer of BEARERS) {
                 expect(fleet.log()).not.toContain(bearer)

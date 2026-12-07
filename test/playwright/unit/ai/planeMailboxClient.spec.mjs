@@ -139,7 +139,7 @@ function scriptedPlane({identityBySession = [IDENTITY], toolResponder = null, to
 
         if (body?.method === 'tools/list') {
             const sessionOrdinal = Math.max(0, sessions - 1),
-                listed = toolListResponder
+                listed           = toolListResponder
                     ? await toolListResponder({cursor: call.toolCursor, call, sessionOrdinal})
                     : {tools: toolsBySession?.[Math.min(sessionOrdinal, toolsBySession.length - 1)] ?? [
                         {name: 'list_messages', inputSchema: {type: 'object', properties: {limit: {type: 'integer'}}}},
@@ -255,7 +255,7 @@ test.describe('planeMailboxClient: init (SDK handshake + single-viewer proof)', 
         expect(plane.calls.some(call => call.method === 'DELETE')).toBe(true)
     });
 
-    test('unreachable plane yields a bounded transport reason', async () => {
+    test('unreachable plane yields a bounded transport reason with cause unreachable', async () => {
         const client = createPlaneMailboxClient({
             baseUrl  : LOOPBACK_URL,
             fetchImpl: async () => { throw Object.assign(new Error('boom'), {name: 'TypeError'}) }
@@ -264,7 +264,14 @@ test.describe('planeMailboxClient: init (SDK handshake + single-viewer proof)', 
         const admission = await client.init({expectedIdentity: IDENTITY});
 
         expect(admission.ok).toBe(false);
+        expect(admission.cause).toBe('unreachable');
         expect(admission.reason).toMatch(/^plane unreachable \(/)
+    });
+
+    test('refused credential (HTTP 401) yields credential-refused cause and reason, never plane unreachable', async () => {
+        const {admission} = await initializedClient({refuseBearers: ['token-1']});
+
+        expect(admission).toEqual({ok: false, cause: 'credential-refused', reason: 'credential refused'})
     });
 
     test('non-canonical expectedIdentity is refused before any request leaves', async () => {
@@ -337,10 +344,10 @@ test.describe('planeMailboxClient: tool calls (error shape mirrors the in-proces
     });
 
     test('a 404 recovery rechecks observer scope on the replacement session before replay', async () => {
-        let first = true;
+        let   first           = true;
         const {client, plane} = await initializedClient({
             toolsBySession: [mailboxTools(['all']), mailboxTools(['own'])],
-            toolResponder: ({name}) => {
+            toolResponder : ({name}) => {
                 if (name === 'list_messages' && first) {
                     first = false;
                     return {status: 404}
@@ -591,6 +598,45 @@ test.describe('planeMailboxClient: session loss (one bounded recovery, identity 
             .rejects.toThrow(/^plane list_messages failed: session lost and plane unreachable/);
 
         expect(initializes).toBe(2)
+    });
+
+    test('direct HTTP 401 on a fleet read throws credential refused without replay', async () => {
+        const {client, plane} = await initializedClient({
+            toolResponder: () => ({status: 401})
+        });
+
+        const failure = await client.listMessages().then(() => null, error => error);
+
+        expect(failure?.message).toBe('plane list_messages failed: credential refused');
+        expect(failure?.message).not.toContain('plane unreachable');
+        expect(plane.calls.filter(call => call.toolName === 'list_messages')).toHaveLength(1)
+    });
+
+    test('session lost (404) followed by HTTP 401 on reconnect throws session lost and credential refused', async () => {
+        const plane = scriptedPlane({toolResponder: () => ({status: 404})});
+
+        let initializes = 0;
+
+        const fetchImpl = async (url, init = {}) => {
+            const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+
+            if (body?.method === 'initialize' && ++initializes > 1) {
+                return planeResponse({status: 401, body: 'unauthorized'})
+            }
+
+            return plane.fetchImpl(url, init)
+        };
+
+        const client    = createPlaneMailboxClient({baseUrl: LOOPBACK_URL, credential: 't', fetchImpl}),
+              admission = await client.init({expectedIdentity: IDENTITY});
+
+        expect(admission.ok).toBe(true);
+
+        const failure = await client.listMessages().then(() => null, error => error);
+
+        expect(failure?.message).toBe('plane list_messages failed: session lost and credential refused');
+        expect(failure?.message).not.toContain('plane unreachable');
+        expect(initializes).toBe(2)
     })
 });
 
@@ -798,8 +844,7 @@ test.describe('planeMailboxClient: rotate (a successor bearer without a new init
         const {client, plane} = await initializedClient({refuseBearers: ['token-revoked']});
         const outcome         = await client.rotate({credential: 'token-revoked'});
 
-        expect(outcome.ok).toBe(false);
-        expect(outcome.reason).toMatch(/^plane unreachable \(/);
+        expect(outcome).toEqual({ok: false, cause: 'credential-refused', reason: 'credential refused'});
 
         await client.listMessages();
 

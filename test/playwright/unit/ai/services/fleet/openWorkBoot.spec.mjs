@@ -7,6 +7,7 @@ import {
     didOpenWorkPulseMutate,
     FLEET_BOOT_PHASES,
     formatFleetBootPhaseLine,
+    formatPlaneModeRefusedLine,
     topicsForFleetMethod
 } from '../../../../../../ai/services/fleet/devFleetServer.mjs';
 import {createFleetWakeFanout} from '../../../../../../ai/services/fleet/fleetWakeFanout.mjs';
@@ -178,6 +179,39 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         for (const phase of FLEET_BOOT_PHASES) {
             expect(source).toContain(`formatFleetBootPhaseLine('${phase}',`);
         }
+    });
+
+    test('plane-mode boot refusal formats advice from typed cause and omits config edits for refused PAT and down plane', () => {
+        const planeBase = 'http://127.0.0.1:3102';
+
+        const credentialRefused = formatPlaneModeRefusedLine({
+            planeBase,
+            admission: {ok: false, cause: 'credential-refused', reason: 'credential refused'}
+        });
+        expect(credentialRefused).toBe(
+            `[fleet] plane mode refused (${planeBase}): credential refused — the plane refused the stored PAT; Connect a current one.`
+        );
+        expect(credentialRefused).not.toContain('plane unreachable');
+        expect(credentialRefused).not.toContain('fix fleet.planeBase');
+
+        const unreachable = formatPlaneModeRefusedLine({
+            planeBase,
+            admission: {ok: false, cause: 'unreachable', reason: 'plane unreachable (TypeError)'}
+        });
+        expect(unreachable).toBe(
+            `[fleet] plane mode refused (${planeBase}): plane unreachable (TypeError) — plane not answering; waiting for it.`
+        );
+        expect(unreachable).not.toContain('fix fleet.planeBase');
+
+        const configMismatch = formatPlaneModeRefusedLine({
+            planeBase,
+            admission: {ok: false, reason: 'plane identity mismatch'}
+        });
+        expect(configMismatch).toBe(
+            `[fleet] plane mode refused (${planeBase}): plane identity mismatch — fix fleet.planeBase / fleet.planeBearer, or empty the base for in-process mode.`
+        );
+
+        expect(source).toContain('formatPlaneModeRefusedLine({planeBase, admission})');
     });
 
     test('under a 300 ms shutdownBudgetMs with a drain + handoff that would take longer, cleanShutdown passes remaining deadlineMs and logs Fleet continuity refused: deadline at survivor-validation (#1081)', async () => {

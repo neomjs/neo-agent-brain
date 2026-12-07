@@ -110,7 +110,7 @@ import {wireFleetSessionMemoriesSource}                                  from '.
 import {wireFleetWakeRoutesSource}                                       from './wireFleetWakeRoutesSource.mjs';
 import {wireOperatorComposeWriter}                                       from './wireOperatorComposeWriter.mjs';
 import {bindCurrentRuntime}                                              from './runtimeGeneration.mjs';
-import {createHash}                                                    from 'node:crypto';
+import {createHash}                                                      from 'node:crypto';
 import net                                                               from 'node:net';
 import path                                                              from 'node:path';
 import {fileURLToPath}                                                   from 'node:url';
@@ -135,6 +135,28 @@ export const FLEET_BOOT_PHASES = Object.freeze([
 export function formatFleetBootPhaseLine(phase, elapsedMs, detail = '') {
     const ms = Math.max(0, Math.round(Number(elapsedMs) || 0));
     return `[fleet] boot phase ${phase}: ${ms} ms${detail ? ` (${detail})` : ''}`;
+}
+
+/**
+ * @summary Formats the plane-mode boot refusal line from the typed admission cause so refused PATs
+ * and temporarily downed planes emit accurate operator guidance instead of config-edit advice.
+ * @param {Object} options
+ * @param {String} options.planeBase Configured plane base URL.
+ * @param {Object} options.admission Failed admission result from `planeMailboxClient.init()`.
+ * @returns {String}
+ */
+export function formatPlaneModeRefusedLine({planeBase, admission}) {
+    const reason = admission?.reason || 'unknown refusal',
+          cause  = admission?.cause
+              || (reason.startsWith('credential refused') ? 'credential-refused'
+                  : reason.startsWith('plane unreachable') ? 'unreachable' : null),
+          advice = cause === 'credential-refused'
+              ? 'the plane refused the stored PAT; Connect a current one.'
+              : cause === 'unreachable'
+                  ? 'plane not answering; waiting for it.'
+                  : 'fix fleet.planeBase / fleet.planeBearer, or empty the base for in-process mode.';
+
+    return `[fleet] plane mode refused (${planeBase}): ${reason} — ${advice}`
 }
 
 const ROSTER_MUTATION_METHODS = new Set([
@@ -484,7 +506,7 @@ async function boot() {
         await credentialChannel?.answer(planeCredentialAnswer(admission, viewer.agentIdentityNodeId));
 
         if (!admission.ok) {
-            console.error(`[fleet] plane mode refused (${planeBase}): ${admission.reason} — fix fleet.planeBase / fleet.planeBearer, or empty the base for in-process mode.`);
+            console.error(formatPlaneModeRefusedLine({planeBase, admission}));
             process.exit(1)
         }
 

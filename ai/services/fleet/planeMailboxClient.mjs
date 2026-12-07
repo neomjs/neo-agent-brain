@@ -171,12 +171,28 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
     }
 
     /**
+     * @summary Positively identified credential refusal — HTTP 401 or 403 from the plane's
+     * streamable-HTTP ingress or an SDK `UnauthorizedError`. Distinct from transport/connect
+     * unreachability so a refused PAT never masquerades as a downed plane in boot or read logs.
+     * @param {*} error
+     * @returns {Boolean}
+     * @private
+     */
+    function isCredentialRefused(error) {
+        return error?.code === 401
+            || error?.code === 403
+            || error?.name === 'UnauthorizedError'
+            || /\bHTTP (?:401|403)\b/.test(error?.message ?? '')
+    }
+
+    /**
      * @summary PROVE one candidate without storing it: SDK connect (initialize handshake included),
      * then the `list_permissions` identity oracle against the held expectation. Any failure tears the
-     * candidate down and reports a bounded refusal; a subject other than the expected one is named as
+     * candidate down and reports a bounded refusal (`cause: 'credential-refused'` on HTTP 401/403,
+     * `cause: 'unreachable'` on transport failure); a subject other than the expected one is named as
      * `resolvedIdentity`.
      * @param {String} presented The bearer the candidate presents
-     * @returns {Promise<Object>} `{ok: true, identity, candidate}` or a bounded `{ok: false, reason}`.
+     * @returns {Promise<Object>} `{ok: true, identity, candidate}` or a bounded `{ok: false, cause?, reason}`.
      * @private
      */
     async function proveCandidate(presented) {
@@ -187,7 +203,9 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         } catch (error) {
             await teardown(candidate);
 
-            return {ok: false, reason: `plane unreachable (${error?.name ?? 'connect failure'})`}
+            return isCredentialRefused(error)
+                ? {ok: false, cause: 'credential-refused', reason: 'credential refused'}
+                : {ok: false, cause: 'unreachable', reason: `plane unreachable (${error?.name ?? 'connect failure'})`}
         }
 
         let result;
@@ -197,7 +215,9 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         } catch (error) {
             await teardown(candidate);
 
-            return {ok: false, reason: `plane identity probe unreachable (${error?.name ?? 'call failure'})`}
+            return isCredentialRefused(error)
+                ? {ok: false, cause: 'credential-refused', reason: 'credential refused'}
+                : {ok: false, cause: 'unreachable', reason: `plane identity probe unreachable (${error?.name ?? 'call failure'})`}
         }
 
         const identity = normalizeAgentIdentity(readMcpToolResultPayload(result)?.identity);
@@ -220,9 +240,11 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
             let plane;
             try {
                 plane = readMcpToolResultPayload(await candidate.client.callTool({name: 'healthcheck', arguments: {scope: 'plane'}}))?.plane;
-            } catch {
+            } catch (error) {
                 await teardown(candidate);
-                return {ok: false, reason: 'plane target probe unreachable', blockerCode: PLANE_BINDING_UNAVAILABLE};
+                return isCredentialRefused(error)
+                    ? {ok: false, cause: 'credential-refused', reason: 'credential refused', blockerCode: PLANE_BINDING_UNAVAILABLE}
+                    : {ok: false, cause: 'unreachable', reason: 'plane target probe unreachable', blockerCode: PLANE_BINDING_UNAVAILABLE};
             }
             if (!plane || plane.id !== target.planeId || plane.dataRoot !== target.dataRoot) {
                 await teardown(candidate);
@@ -574,6 +596,10 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
                 if (session === mine) {
                     session = null;
                     await teardown(mine)
+                }
+
+                if (isCredentialRefused(error)) {
+                    throw new Error(`plane ${name} failed: credential refused`)
                 }
 
                 if (!isSessionInvalid(error)) {
