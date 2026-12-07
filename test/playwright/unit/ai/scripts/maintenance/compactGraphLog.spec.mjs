@@ -12,6 +12,7 @@ import * as core      from 'neo.mjs/src/core/_export.mjs';
 import {spawnSync}    from 'node:child_process';
 import Database       from 'better-sqlite3';
 import fs             from 'fs-extra';
+import os             from 'node:os';
 import path           from 'path';
 
 import {
@@ -60,7 +61,7 @@ test.describe('compactGraphLog maintenance guard', () => {
     }
 
     test.beforeEach(async () => {
-        tmpRoot         = path.resolve(process.cwd(), 'tmp', `compact-graphlog-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        tmpRoot         = path.join(os.tmpdir(), `compact-graphlog-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
         dbPath          = path.join(tmpRoot, 'memory-core-graph.sqlite');
         bridgeStateFile = path.join(tmpRoot, 'wake-daemon', 'lastSyncId');
         wakeStateFile   = path.join(tmpRoot, 'wake-daemon', 'wakeSubscriptionLiveCursor');

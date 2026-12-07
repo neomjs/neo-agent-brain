@@ -19,6 +19,7 @@ import {CallToolRequestSchema} from '@modelcontextprotocol/sdk/types.js';
 import Neo                     from 'neo.mjs/src/Neo.mjs';
 import * as core               from 'neo.mjs/src/core/_export.mjs';
 import fs                      from 'fs';
+import os                      from 'node:os';
 import path                    from 'path';
 import * as yaml               from 'js-yaml';
 import {
@@ -60,7 +61,7 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
             UNIT_TEST_MODE                       : process.env.UNIT_TEST_MODE
         };
 
-        const tmpDir = path.resolve(process.cwd(), 'tmp');
+        const tmpDir = os.tmpdir();
         if (!fs.existsSync(tmpDir)) {
             fs.mkdirSync(tmpDir, {recursive: true});
         }

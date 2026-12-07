@@ -19,6 +19,7 @@ import * as core      from 'neo.mjs/src/core/_export.mjs';
 import                                    'neo.mjs/src/manager/Instance.mjs';
 import SQLite                        from '../../../../../../ai/graph/storage/SQLite.mjs';
 import fs                            from 'fs-extra';
+import os                            from 'node:os';
 import path                          from 'path';
 import Ajv                           from 'ajv';
 import * as yaml                     from 'js-yaml';
@@ -56,7 +57,7 @@ test.describe('GraphService.readSceneGraph — the whole graph one viewer may se
     test.beforeAll(async () => {
         GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
         await GraphService.ready();
-        dbPath       = path.resolve(process.cwd(), 'tmp', `graph-scene-${globalThis.crypto.randomUUID()}.sqlite`);
+        dbPath       = path.join(os.tmpdir(), `graph-scene-${globalThis.crypto.randomUUID()}.sqlite`);
         storage      = Neo.create(SQLite, {dbPath});
 
         // Neo.create already runs initAsync: a second call races it, and the loser's service import lands
@@ -160,7 +161,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             GraphService                  = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
             {default: FleetControlBridge} = await import('../../../../../../ai/services/fleet/FleetControlBridge.mjs'),
             originalDb                    = GraphService.db,
-            dbPath                        = path.resolve(process.cwd(), 'tmp', `graph-actors-${globalThis.crypto.randomUUID()}.sqlite`),
+            dbPath                        = path.join(os.tmpdir(), `graph-actors-${globalThis.crypto.randomUUID()}.sqlite`),
             storage                       = Neo.create(SQLite, {dbPath});
 
         try {
@@ -218,7 +219,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
         const
             GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
             originalDb   = GraphService.db,
-            dbPath       = path.resolve(process.cwd(), 'tmp', `graph-geometry-${globalThis.crypto.randomUUID()}.sqlite`),
+            dbPath       = path.join(os.tmpdir(), `graph-geometry-${globalThis.crypto.randomUUID()}.sqlite`),
             storage      = Neo.create(SQLite, {dbPath});
 
         try {
@@ -270,7 +271,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
         const
             GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
             originalDb   = GraphService.db,
-            dbPath       = path.resolve(process.cwd(), 'tmp', `graph-state-${globalThis.crypto.randomUUID()}.sqlite`),
+            dbPath       = path.join(os.tmpdir(), `graph-state-${globalThis.crypto.randomUUID()}.sqlite`),
             storage      = Neo.create(SQLite, {dbPath});
 
         try {
@@ -314,7 +315,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
         const
             GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
             originalDb   = GraphService.db,
-            dbPath       = path.resolve(process.cwd(), 'tmp', `graph-scene-pages-${globalThis.crypto.randomUUID()}.sqlite`),
+            dbPath       = path.join(os.tmpdir(), `graph-scene-pages-${globalThis.crypto.randomUUID()}.sqlite`),
             storage      = Neo.create(SQLite, {dbPath}),
             count        = 12000,
             id           = index => `n-${String(index).padStart(5, '0')}`;
@@ -356,7 +357,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
             CoreDatabase = (await import('../../../../../../ai/graph/Database.mjs')).default,
             originalDb   = GraphService.db,
-            dbPath       = path.resolve(process.cwd(), 'tmp', `graph-anchor-state-${globalThis.crypto.randomUUID()}.sqlite`),
+            dbPath       = path.join(os.tmpdir(), `graph-anchor-state-${globalThis.crypto.randomUUID()}.sqlite`),
             storage      = Neo.create(SQLite, {dbPath}),
             db           = Neo.create(CoreDatabase, {id: `graph-anchor-state-${globalThis.crypto.randomUUID()}`, storage}),
             assertedAt   = new Date().toISOString();
@@ -426,7 +427,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             SemanticGraphExtractor = (await import('../../../../../../ai/services/graph/SemanticGraphExtractor.mjs')).default,
             CoreDatabase           = (await import('../../../../../../ai/graph/Database.mjs')).default,
             originalDb             = GraphService.db,
-            dbPath                 = path.resolve(process.cwd(), 'tmp', `graph-anchor-window-${globalThis.crypto.randomUUID()}.sqlite`),
+            dbPath                 = path.join(os.tmpdir(), `graph-anchor-window-${globalThis.crypto.randomUUID()}.sqlite`),
             storage                = Neo.create(SQLite, {dbPath}),
             db                     = Neo.create(CoreDatabase, {id: `graph-anchor-window-${globalThis.crypto.randomUUID()}`, storage}),
             windowMs               = aiConfig.strategicAnchorWindowMs,

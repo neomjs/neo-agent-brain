@@ -11,6 +11,8 @@ test.describe('test/playwright/isolateUnitEnvironment', () => {
         const env = {
             NEO_PLANE_DATA_ROOT       : '/live/plane',
             NEO_PLANE_ID              : 'live-plane',
+            NEO_PLANE_STANDALONE      : 'false',
+            NEO_SEAT_PLANE_TARGET     : '["live-plane","/live/plane"]',
             NEO_CHROMA_DATA_DIR       : '/live/plane/chroma/unified',
             NEO_HEARTBEAT_ALIVE_PATH  : '/live/plane/heartbeat.alive',
             NEO_SEAT_PLANE_BASE       : '/live',
@@ -28,7 +30,8 @@ test.describe('test/playwright/isolateUnitEnvironment', () => {
 
         expect(isolateUnitEnvironment(env).sort()).toEqual([
             'GIT_AUTHOR_NAME', 'GIT_COMMITTER_EMAIL', 'NEO_CHROMA_DATA_DIR', 'NEO_HEARTBEAT_ALIVE_PATH',
-            'NEO_MCP_REMOTE_TOKEN_DIR', 'NEO_PLANE_DATA_ROOT', 'NEO_PLANE_ID', 'NEO_SEAT_PLANE_BASE'
+            'NEO_MCP_REMOTE_TOKEN_DIR', 'NEO_PLANE_DATA_ROOT', 'NEO_PLANE_ID', 'NEO_PLANE_STANDALONE',
+            'NEO_SEAT_PLANE_BASE', 'NEO_SEAT_PLANE_TARGET'
         ]);
         expect(env).toEqual({
             NEO_TEST_SKIP_CI          : 'true',

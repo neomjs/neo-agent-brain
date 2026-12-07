@@ -7,6 +7,7 @@ import Neo                            from 'neo.mjs/src/Neo.mjs';
 import * as core                      from 'neo.mjs/src/core/_export.mjs';
 import CommunityReconciliationService from '../../../../../../../ai/daemons/orchestrator/services/CommunityReconciliationService.mjs';
 import fs                             from 'node:fs';
+import os                             from 'node:os';
 import path                           from 'node:path';
 import {spawnSync}                    from 'node:child_process';
 import RequestContextService          from '../../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
@@ -28,7 +29,7 @@ test.describe('CommunityReconciliationService', () => {
         await AdmissionService.ready(); await RegistryService.ready();
         oldAdmissionDb = AdmissionService.db; oldRegistryDb = RegistryService.db;
         oldPolicy = AdmissionService.attentionPolicy; oldSubject = RegistryService.localSubjectId;
-        dbPath = path.join(process.cwd(), 'tmp', `community-coordinator-${process.pid}-${Date.now()}.sqlite`);
+        dbPath = path.join(os.tmpdir(), `community-coordinator-${process.pid}-${Date.now()}.sqlite`);
         fs.mkdirSync(path.dirname(dbPath), {recursive: true});
         admissionDb = new Database(dbPath); registryDb = new Database(dbPath);
         RegistryService.set({db: registryDb, localSubjectId: 'tenant-real'});

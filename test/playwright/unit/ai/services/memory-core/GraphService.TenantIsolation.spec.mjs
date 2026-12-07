@@ -20,6 +20,7 @@ import * as core      from 'neo.mjs/src/core/_export.mjs';
 import Database       from '../../../../../../ai/graph/Database.mjs';
 import SQLite         from '../../../../../../ai/graph/storage/SQLite.mjs';
 import fs             from 'fs-extra';
+import os             from 'node:os';
 import path           from 'path';
 
 /**
@@ -298,9 +299,8 @@ test.describe('GraphService — RLS read-side return boundary (#10011)', () => {
 
     test('getInboundStructuralSupport lazy-loads the same SQLite vicinity once per requester scope', async () => {
         const
-            dbPath = path.resolve(
-                process.cwd(),
-                'tmp',
+            dbPath = path.join(
+                os.tmpdir(),
                 `graph-inbound-support-tenant-cache-${globalThis.crypto.randomUUID()}.sqlite`
             ),
             storage = Neo.create(SQLite, {dbPath});
