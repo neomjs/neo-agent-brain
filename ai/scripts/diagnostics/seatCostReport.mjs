@@ -65,10 +65,11 @@ const NEEDLE_WEEK_TOKENS               = 30_000_000;
 const COLD_PREFILL_MIN_FRESH_TOKENS    = 50_000;
 const COLD_PREFILL_MAX_CACHE_HIT_RATIO = 0.1;
 
-const UUID_PATTERN       = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const FILE_URI_PATTERN   = /\bfile:\/\/[^\s"'`|)\]]+/gi;
-const WIN_PATH_PATTERN   = /\b[A-Za-z]:\\[^\s"'`|)\]]+/g;
-const UNIX_ROOT_PATTERN  = /(^|[\s"'`(=:|,])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root)(?:\/[^\s"'`|)\]:,]+)+/g;
+const UUID_PATTERN        = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const FILE_URI_PATTERN    = /\bfile:\/\/[^\s"'`|)\]]+/gi;
+const QUOTED_PATH_PATTERN = /(['"`])(?:\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root)\/[^'"`\n]+|[A-Za-z]:\\[^'"`\n]+)\1/g;
+const WIN_PATH_PATTERN    = /\b[A-Za-z]:\\[^\s"'`|)\]]+/g;
+const UNIX_ROOT_PATTERN   = /(^|[\s"'`(=:|,])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root)(?:\/[^\s"'`|)\]:,]+)+/g;
 const UNIX_MULTI_PATTERN = /(^|[\s"'`(=:|,])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g;
 
 /**
@@ -143,10 +144,24 @@ const blankBucket = () => ({
 export function redactSensitiveTokens(text) {
     return String(text ?? '')
         .replace(FILE_URI_PATTERN, '<redacted-path>')
+        .replace(QUOTED_PATH_PATTERN, '$1<redacted-path>$1')
         .replace(UUID_PATTERN, '<redacted-uuid>')
         .replace(WIN_PATH_PATTERN, '<redacted-path>')
         .replace(UNIX_ROOT_PATTERN, '$1<redacted-path>')
         .replace(UNIX_MULTI_PATTERN, '$1<redacted-path>')
+}
+
+/**
+ * @summary Parses an optional token counter: absent (`undefined`/`null`) resolves to `0`; any
+ * present value must be a finite non-negative number, returning `null` when malformed.
+ * @param {*} value
+ * @returns {Number|null}
+ * @private
+ */
+function parseTokenCount(value) {
+    if (value === undefined || value === null) return 0;
+
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
 
 /**
@@ -565,25 +580,38 @@ export function parseClaudeTranscript(content, {seen = new Map(), records = []} 
 
             const u = rec.message?.usage;
 
-            if (!u || typeof u !== 'object') continue;
+            if (!u || typeof u !== 'object' || Array.isArray(u)) continue;
 
-            const hasTokens = typeof u.input_tokens === 'number'
-                || typeof u.cache_read_input_tokens === 'number'
-                || typeof u.cache_creation_input_tokens === 'number'
-                || typeof u.output_tokens === 'number'
-                || typeof u.cache_creation?.ephemeral_5m_input_tokens === 'number'
-                || typeof u.cache_creation?.ephemeral_1h_input_tokens === 'number';
+            const cc = u.cache_creation;
 
-            if (!hasTokens) continue;
+            if (cc !== undefined && cc !== null && (typeof cc !== 'object' || Array.isArray(cc))) continue;
 
-            const freshInput   = u.input_tokens || 0;
-            const cacheRead    = u.cache_read_input_tokens || 0;
-            const cacheWrite5m = u.cache_creation?.ephemeral_5m_input_tokens || 0;
-            const cacheWrite1h = u.cache_creation?.ephemeral_1h_input_tokens || 0;
-            const cacheWrite   = typeof u.cache_creation_input_tokens === 'number'
-                ? u.cache_creation_input_tokens
+            const hasPresentCounter = [
+                u.input_tokens,
+                u.cache_read_input_tokens,
+                u.cache_creation_input_tokens,
+                u.output_tokens,
+                cc?.ephemeral_5m_input_tokens,
+                cc?.ephemeral_1h_input_tokens
+            ].some(v => v !== undefined && v !== null);
+
+            if (!hasPresentCounter) continue;
+
+            const freshInput    = parseTokenCount(u.input_tokens);
+            const cacheRead     = parseTokenCount(u.cache_read_input_tokens);
+            const cacheWrite5m  = parseTokenCount(cc?.ephemeral_5m_input_tokens);
+            const cacheWrite1h  = parseTokenCount(cc?.ephemeral_1h_input_tokens);
+            const cacheWriteRaw = parseTokenCount(u.cache_creation_input_tokens);
+            const output        = parseTokenCount(u.output_tokens);
+
+            if (freshInput === null || cacheRead === null || cacheWrite5m === null
+                || cacheWrite1h === null || cacheWriteRaw === null || output === null) {
+                continue;
+            }
+
+            const cacheWrite = u.cache_creation_input_tokens !== undefined && u.cache_creation_input_tokens !== null
+                ? cacheWriteRaw
                 : cacheWrite5m + cacheWrite1h;
-            const output = u.output_tokens || 0;
 
             const row = {
                 time,
@@ -634,23 +662,38 @@ export function parseClaudeTranscript(content, {seen = new Map(), records = []} 
 
 /**
  * @summary Recursively collects deduplicated root Claude Code JSONL usage records from an explicit
- * directory, skipping `subagents/` subdirectories and symlinks.
+ * directory, skipping `subagents/` subdirectories and symlinks. Throws sanitized flag/code errors
+ * without echoing raw filesystem paths.
  * @param {String} rootDir
+ * @param {Object} [options]
+ * @param {String} [options.flag='--claude-root']
  * @returns {Array<Object>}
  */
-export function collectClaudeRecords(rootDir) {
-    const stat = fs.statSync(rootDir);
+export function collectClaudeRecords(rootDir, {flag = '--claude-root'} = {}) {
+    let stat;
+
+    try {
+        stat = fs.statSync(rootDir);
+    } catch (error) {
+        throw new Error(`cannot read ${flag} directory (${error?.code || 'ERR_FS'})`);
+    }
 
     if (!stat.isDirectory()) {
-        throw new Error(`claude root is not a directory: ${redactSensitiveTokens(rootDir)}`);
+        throw new Error(`${flag} path is not a directory`);
     }
 
     const seen    = new Map();
     const records = [];
 
     const walk = dir => {
-        const entries = fs.readdirSync(dir, {withFileTypes: true})
-            .sort((a, b) => a.name.localeCompare(b.name));
+        let entries;
+
+        try {
+            entries = fs.readdirSync(dir, {withFileTypes: true})
+                .sort((a, b) => a.name.localeCompare(b.name));
+        } catch (error) {
+            throw new Error(`cannot read ${flag} directory (${error?.code || 'ERR_FS'})`);
+        }
 
         for (const entry of entries) {
             if (entry.isSymbolicLink()) continue;
@@ -661,7 +704,15 @@ export function collectClaudeRecords(rootDir) {
                 if (entry.name === 'subagents') continue;
                 walk(fullPath);
             } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-                parseClaudeTranscript(fs.readFileSync(fullPath, 'utf8'), {seen, records});
+                let content;
+
+                try {
+                    content = fs.readFileSync(fullPath, 'utf8');
+                } catch (error) {
+                    throw new Error(`cannot read ${flag} transcript (${error?.code || 'ERR_FS'})`);
+                }
+
+                parseClaudeTranscript(content, {seen, records});
             }
         }
     };
@@ -892,17 +943,17 @@ function parseClaudeSeatSpec(spec) {
     const eqIndex = spec.indexOf('=');
 
     if (eqIndex <= 0 || eqIndex === spec.length - 1) {
-        throw new Error(`invalid --claude-seat spec (expected <seat>=<dir>): ${redactSensitiveTokens(spec)}`);
+        throw new Error('invalid --claude-seat spec (expected <seat>=<dir>)');
     }
 
     const seat    = spec.slice(0, eqIndex).trim();
     const rootDir = spec.slice(eqIndex + 1).trim();
 
     if (!seat || !rootDir) {
-        throw new Error(`invalid --claude-seat spec: ${redactSensitiveTokens(spec)}`);
+        throw new Error('invalid --claude-seat spec (expected <seat>=<dir>)');
     }
 
-    return {seat, rootDir}
+    return {seat, rootDir, flag: '--claude-seat'}
 }
 
 function parseArgs(argv) {
@@ -930,7 +981,7 @@ function parseArgs(argv) {
         else if (arg === '--fixtures')               options.fixtures = requireArgValue(argv, ++i, arg);
         else if (arg === '--antigravity-root')       options.antigravitySeats.push({seat: 'antigravity', rootDir: requireArgValue(argv, ++i, arg), workspaceFilter: null});
         else if (arg === '--antigravity-seat')       options.antigravitySeats.push(parseAntigravitySeatSpec(requireArgValue(argv, ++i, arg)));
-        else if (arg === '--claude-root')            options.claudeSeats.push({seat: 'claude', rootDir: requireArgValue(argv, ++i, arg)});
+        else if (arg === '--claude-root')            options.claudeSeats.push({seat: 'claude', rootDir: requireArgValue(argv, ++i, arg), flag: '--claude-root'});
         else if (arg === '--claude-seat')            options.claudeSeats.push(parseClaudeSeatSpec(requireArgValue(argv, ++i, arg)));
         else throw new Error(`unknown argument: ${redactSensitiveTokens(arg)}`);
     }
@@ -1027,7 +1078,7 @@ function main() {
             seats.push(buildSeat(
                 spec.seat,
                 'claude-code',
-                collectClaudeRecords(spec.rootDir)
+                collectClaudeRecords(spec.rootDir, {flag: spec.flag})
             ));
         }
 
@@ -1049,7 +1100,10 @@ function main() {
             process.stdout.write(renderReport(seats, {ablation: options.ablation}));
         }
     } catch (error) {
-        console.error(`Error: ${redactSensitiveTokens(error.message)}`);
+        const safeMessage = error?.path || error?.syscall
+            ? `filesystem error (${error.code || 'ERR_FS'}${error.syscall ? `, ${error.syscall}` : ''})`
+            : redactSensitiveTokens(error?.message);
+        console.error(`Error: ${safeMessage}`);
         console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--claude-root <dir>] [--claude-seat <seat>=<dir>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
         console.error('  defaults read the live harness ledgers; --fixtures <dir> reads fixture files (kimi-wire.jsonl + opencode-rows.json)');
         process.exit(1);

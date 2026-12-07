@@ -436,8 +436,106 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
 
         const failed = spawnSync('node', [scriptPath, '--claude-root', `/Users/alice/missing-${sampleUuid}`], {encoding: 'utf8'});
         expect(failed.status).toBe(1);
+        expect(failed.stderr).toContain('--claude-root');
+        expect(failed.stderr).toContain('ENOENT');
         expect(failed.stderr).not.toContain(sampleUuid);
         expect(failed.stderr).not.toContain('/Users/alice')
+    });
+
+    test('claude parser rejects malformed non-numeric or negative counters before dedupe and aggregation (#2167)', () => {
+        const content = [
+            // Valid snapshot for msg_mix_1
+            JSON.stringify({type: 'assistant', uuid: 'u-m1-ok', timestamp: '2026-12-06T12:00:00Z', message: {id: 'msg_mix_1', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 100, cache_read_input_tokens: 5_000, cache_creation_input_tokens: 1_000, cache_creation: {ephemeral_5m_input_tokens: 1_000, ephemeral_1h_input_tokens: 0}, output_tokens: 450}}}),
+            // Malformed duplicate sharing msg_mix_1 with string output_tokens must NOT overwrite valid snapshot or coerce strings
+            JSON.stringify({type: 'assistant', uuid: 'u-m1-bad-str', timestamp: '2026-12-06T12:00:01Z', message: {id: 'msg_mix_1', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 100, output_tokens: '99999'}}}),
+            // Malformed standalone rows: string cache_creation component, negative counter, non-finite counter, non-object cache_creation
+            JSON.stringify({type: 'assistant', uuid: 'u-m2-bad-cc', timestamp: '2026-12-06T12:01:00Z', message: {id: 'msg_mix_2', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 10, cache_creation: {ephemeral_1h_input_tokens: '5000'}, output_tokens: 20}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u-m3-neg', timestamp: '2026-12-06T12:02:00Z', message: {id: 'msg_mix_3', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 10, cache_read_input_tokens: -5, output_tokens: 20}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u-m4-cc-arr', timestamp: '2026-12-06T12:03:00Z', message: {id: 'msg_mix_4', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 10, cache_creation: [], output_tokens: 20}}}),
+            JSON.stringify({type: 'assistant', uuid: 'u-m5-bad-agg', timestamp: '2026-12-06T12:04:00Z', message: {id: 'msg_mix_5', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 10, cache_creation_input_tokens: '200', output_tokens: 20}}}),
+            // Second valid row
+            JSON.stringify({type: 'assistant', uuid: 'u-m6-ok', timestamp: '2026-12-06T12:05:00Z', message: {id: 'msg_mix_6', role: 'assistant', model: 'claude-opus-5-5', usage: {input_tokens: 50, cache_read_input_tokens: 5_000, output_tokens: 150}}})
+        ].join('\n');
+
+        const records = parseClaudeTranscript(content);
+        const seat    = buildSeat('grace', 'claude-code', records);
+        const day     = seat.days.get('2026-12-06');
+
+        expect(records).toHaveLength(2);
+        expect(day).toMatchObject({
+            calls       : 2,
+            freshInput  : 150,
+            cacheRead   : 10_000,
+            cacheWrite  : 1_000,
+            cacheWrite5m: 1_000,
+            cacheWrite1h: 0,
+            output      : 600
+        });
+        expect(typeof day.output).toBe('number');
+        expect(typeof day.cacheWrite).toBe('number');
+        expect(typeof day.cacheWrite1h).toBe('number')
+    });
+
+    test('claude CLI stdout and error stderr stay safe when explicit paths contain spaces (#2167)', () => {
+        const spacedDir  = path.join(fixtureDir, 'My Claude Projects', 'Secret Folder');
+        const spacedFile = path.join(spacedDir, 'session with spaces.jsonl');
+        const sampleUuid = '095892f3-027f-47aa-8092-a13ae31f72ca';
+
+        fs.mkdirSync(spacedDir, {recursive: true});
+        fs.writeFileSync(spacedFile, `${JSON.stringify({
+            type     : 'assistant',
+            uuid     : 'u-space-1',
+            timestamp: '2026-12-06T14:00:00.000Z',
+            message  : {
+                id   : 'msg_space_001',
+                role : 'assistant',
+                model: 'claude-opus-5-5',
+                usage: {input_tokens: 40, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 500, cache_creation: {ephemeral_5m_input_tokens: 500}, output_tokens: 120}
+            }
+        })}\n`);
+
+        const mdOut   = execFileSync('node', [scriptPath, '--claude-seat', `grace=${spacedDir}`], {encoding: 'utf8'});
+        const jsonOut = execFileSync('node', [scriptPath, '--claude-root', spacedDir, '--json'], {encoding: 'utf8'});
+
+        for (const out of [mdOut, jsonOut]) {
+            expect(out).not.toContain('My Claude Projects');
+            expect(out).not.toContain('Secret Folder');
+            expect(out).not.toContain(spacedDir);
+        }
+
+        expect(mdOut).toContain('| 2026-12-06 | grace | 1 | 40 | 20,000 | 500 (0/500) | 0 | 0 | 120 |');
+        expect(JSON.parse(jsonOut).claude.days['2026-12-06']).toMatchObject({calls: 1, freshInput: 40, cacheRead: 20_000, cacheWrite: 500, output: 120});
+
+        // Redactor also scrubs quoted filesystem paths with spaces
+        expect(redactSensitiveTokens(`ENOENT: stat '/Users/alice/My Claude Projects/Secret Folder/${sampleUuid}'`))
+            .toBe(`ENOENT: stat '<redacted-path>'`);
+
+        // Missing path with spaces reports flag + code only, never any path segment
+        const missing = spawnSync('node', [scriptPath, '--claude-root', `/Users/alice/My Claude Projects/Secret Folder/missing-${sampleUuid}`], {encoding: 'utf8'});
+        expect(missing.status).toBe(1);
+        expect(missing.stderr).toContain('--claude-root');
+        expect(missing.stderr).toContain('ENOENT');
+        expect(missing.stderr).not.toContain('My Claude Projects');
+        expect(missing.stderr).not.toContain('Secret Folder');
+        expect(missing.stderr).not.toContain(sampleUuid);
+        expect(missing.stderr).not.toContain('/Users/alice');
+
+        // File instead of directory with spaces reports flag only, never the path
+        const notDir = spawnSync('node', [scriptPath, '--claude-seat', `grace=${spacedFile}`], {encoding: 'utf8'});
+        expect(notDir.status).toBe(1);
+        expect(notDir.stderr).toContain('--claude-seat');
+        expect(notDir.stderr).toContain('not a directory');
+        expect(notDir.stderr).not.toContain('My Claude Projects');
+        expect(notDir.stderr).not.toContain('Secret Folder');
+        expect(notDir.stderr).not.toContain('session with spaces');
+
+        // Malformed --claude-seat spec containing a path with spaces never echoes the raw spec
+        const badSpec = spawnSync('node', [scriptPath, '--claude-seat', '/Users/alice/My Claude Projects/Secret Folder'], {encoding: 'utf8'});
+        expect(badSpec.status).toBe(1);
+        expect(badSpec.stderr).toContain('--claude-seat');
+        expect(badSpec.stderr).not.toContain('My Claude Projects');
+        expect(badSpec.stderr).not.toContain('Secret Folder');
+        expect(badSpec.stderr).not.toContain('/Users/alice')
     });
 
     test('output and CLI errors redact session UUIDs, file:// URIs, and local filesystem paths', () => {
