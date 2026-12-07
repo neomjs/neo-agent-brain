@@ -13,6 +13,7 @@ import {
     MAX_BACKOFF_MS,
     POLL_INTERVAL_MS,
     RATE_LIMIT_MAX_BACKOFF_MS,
+    readProcess,
     runListener
 } from '../../../../../../../ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 
@@ -610,5 +611,19 @@ test.describe('findSessionProcess', () => {
 
     test('names no session when the ancestry ends in shells or a gone process', async () => {
         expect(await findSessionProcess({ppid: 10, read: async () => null})).toBe(null)
+    });
+
+    test('readProcess pins LC_ALL=C and TZ=UTC on ps lstart queries', async () => {
+        let capturedEnv = null;
+
+        const row = await readProcess(process.pid, {
+            exec: async (_bin, _args, opts) => {
+                capturedEnv = opts?.env;
+                return {stdout: '1 Mon Dec  7 22:00:00 2026 node test\n'}
+            }
+        });
+
+        expect(capturedEnv).toMatchObject({LC_ALL: 'C', TZ: 'UTC'});
+        expect(row).toEqual({pid: process.pid, ppid: 1, startedAt: 'Mon Dec 7 22:00:00 2026', command: 'node test'})
     })
 });

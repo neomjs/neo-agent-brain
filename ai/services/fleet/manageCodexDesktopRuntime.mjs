@@ -7,6 +7,7 @@ import {
     physicalRealpath,
     scanBundleMarkers
 } from './inspectAppBundle.mjs';
+import {utcPsEnv} from '../shared/processStartTime.mjs';
 
 const
     SPARKLE_ENV_MARKER = 'CODEX_SPARKLE_ENABLED',
@@ -226,7 +227,7 @@ export function inspectCodexDesktopCrashpadProcesses({electronProfile, crashpadE
             }
 
             try {
-                processToken = String(execFileImpl('ps', ['-p', String(pid), '-o', 'lstart='], {encoding: 'utf8'})).trim() || null;
+                processToken = String(execFileImpl('ps', ['-p', String(pid), '-o', 'lstart='], {encoding: 'utf8', env: utcPsEnv()})).trim() || null;
             } catch {
                 // Same fail-closed classification as executable inspection: a profile match without
                 // a stable birth token is ambiguous and never signal authority.

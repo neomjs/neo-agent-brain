@@ -3,8 +3,9 @@ import fs             from 'fs-extra';
 import os             from 'os';
 import path           from 'path';
 
-import {consumeWakeOutbox} from '../../../../../../ai/daemons/wake/consumeWakeOutbox.mjs';
-import {withOutboxLock}    from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {consumeWakeOutbox}    from '../../../../../../ai/daemons/wake/consumeWakeOutbox.mjs';
+import {withOutboxLock}       from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {readProcessStartTime} from '../../../../../../ai/services/shared/processStartTime.mjs';
 
 /**
  * @summary Pins the kimi-pull-bridge seat-side consume contract: three-leg owner validation
@@ -321,5 +322,41 @@ test.describe('ai/daemons/wake/consumeWakeOutbox (#15665)', () => {
 
         expect(result.consumed).toBe(0);
         expect(result.remaining).toBe(0)
+    });
+
+    test('default lstart reader matches a UTC-stamped envelope across TZ=UTC and TZ=Europe/Berlin', async () => {
+        const prevTz = process.env.TZ;
+
+        try {
+            process.env.TZ = 'UTC';
+            const utcStart = readProcessStartTime(process.pid);
+
+            process.env.TZ = 'Europe/Berlin';
+            expect(readProcessStartTime(process.pid)).toBe(utcStart);
+
+            const root         = createRoot(),
+                  envelopePath = path.join(root, 'wake-envelope.json');
+
+            fs.writeJsonSync(envelopePath, {
+                sessionId    : 'ses_tz',
+                cwd          : '/seat/checkout',
+                pid          : process.pid,
+                pidStartedAt : utcStart,
+                agentIdentity: OWNER_IDENTITY,
+                updatedAt    : '2026-12-07T22:00:00.000Z'
+            });
+
+            const result = await consumeWakeOutbox({
+                outboxPath: path.join(root, 'absent.jsonl'),
+                envelopePath,
+                pid       : process.pid,
+                logger    : {log() {}}
+            });
+
+            expect(result.consumed).toBe(0)
+        } finally {
+            if (prevTz === undefined) delete process.env.TZ;
+            else process.env.TZ = prevTz
+        }
     })
 });

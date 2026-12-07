@@ -11,6 +11,7 @@ import {readHookPayload}                                  from '../../../../mcp/
 import {readSeatConfig}                                   from '../seatConfig.mjs';
 import {isEntryModule}                                    from '../../../../services/shared/isEntryModule.mjs';
 import {writeFileAtomic}                                  from '../../../../services/shared/atomicFileWrite.mjs';
+import {utcPsEnv}                                         from '../../../../services/shared/processStartTime.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -154,7 +155,7 @@ export function settleTurn({error, owns, record, sessionId}) {
  */
 export async function readProcess(pid, {exec = execFileAsync} = {}) {
     try {
-        const {stdout} = await exec('ps', ['-o', 'ppid=,lstart=,command=', '-p', String(pid)], {env: {...process.env, LC_ALL: 'C'}}),
+        const {stdout} = await exec('ps', ['-o', 'ppid=,lstart=,command=', '-p', String(pid)], {env: utcPsEnv()}),
               match    = stdout.trim().match(/^(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/);
 
         return match ? {pid, ppid: Number(match[1]), startedAt: match[2].replace(/\s+/g, ' '), command: match[3]} : null
