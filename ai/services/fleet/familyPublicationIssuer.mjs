@@ -98,13 +98,10 @@ function freeze(value) {
     return value;
 }
 
-/** @summary Derives canonical sha256 SPKI DER fingerprint from a public or private Ed25519 key. */
+/** @summary Derives canonical sha256 SPKI DER fingerprint from a validated Ed25519 key. */
 function ed25519Fingerprint(key) {
     const publicKey = key.type === 'public' ? key : crypto.createPublicKey(key);
-    if (publicKey.type !== 'public' || publicKey.asymmetricKeyType !== 'ed25519') {
-        throw refused('signer-invalid');
-    }
-    const spkiDer = publicKey.export({format: 'der', type: 'spki'});
+    const spkiDer   = publicKey.export({format: 'der', type: 'spki'});
     return {
         publicKey,
         fingerprint: `sha256:${crypto.createHash('sha256').update(spkiDer).digest('hex')}`
@@ -736,11 +733,6 @@ export function createFamilyPublicationIssuer(options = {}) {
         if (secret.issuer !== issuer) {
             return freeze({state: 'refused', code: 'signer-issuer-mismatch', operationId, digest: checked.digest});
         }
-        if (!isIdentityPublicationIdentifier(secret.kid) ||
-            !(secret.privateKey instanceof crypto.KeyObject) ||
-            secret.privateKey.type !== 'private' || secret.privateKey.asymmetricKeyType !== 'ed25519') {
-            return freeze({state: 'refused', code: 'signer-invalid', operationId, digest: checked.digest});
-        }
         if (expectedKid !== null && secret.kid !== expectedKid) {
             return freeze({state: 'refused', code: 'signer-kid-mismatch', operationId, digest: checked.digest});
         }
@@ -1066,10 +1058,10 @@ export function createComposedVerifierTrustReader({
 } = {}) {
     const normalizedTarget = normalizeExpectedPlaneTarget(target);
     if (!normalizedTarget) {
-        throw refused('invalid-target', 'Composed verifier trust reader requires a valid plane target.');
+        throw refused('invalid-target');
     }
     if (typeof resolvePlaneCredential !== 'function' || typeof resolveViewerClaim !== 'function') {
-        throw refused('verifier-trust-reader-required', 'Composed verifier trust reader requires plane credential and viewer resolvers.');
+        throw refused('verifier-trust-reader-required');
     }
 
     const

@@ -128,24 +128,6 @@ export function describeUncertainty(reader, reason = '') {
 }
 
 /**
- * @summary Every sentence the vocabulary can produce, `<fact>` expanded over every reader — the set an
- * arm checks a produced `cause` or `nextStep` against (the ticket's AC-4).
- * @returns {String[]}
- */
-export function vocabularySentences() {
-    const sentences = new Set();
-
-    for (const entry of Object.values(UNCERTAINTY_VOCABULARY)) {
-        for (const fact of Object.values(READER_FACTS)) {
-            sentences.add(entry.cause.replace('<fact>', fact));
-            sentences.add(entry.nextStep.replace('<fact>', fact))
-        }
-    }
-
-    return [...sentences]
-}
-
-/**
  * @summary Probe the machine for the recipe's placement step.
  * @param {Object}   [options]
  * @param {Object}   [options.target={kind: 'local'}] Which machine this JSON describes; echoed back.
