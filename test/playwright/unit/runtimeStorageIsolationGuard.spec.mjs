@@ -141,6 +141,23 @@ test.describe('test/playwright/runtimeStorageIsolationGuard — pure classifiers
             allowedEndpoints: [{host: '127.0.0.1', port: 54321}]
         })).toMatchObject({allowed: true, reason: 'registered-run-mock', port: 54321});
 
+        // Production exclusion must win when testPort or allowedEndpoints conflict with prodPort.
+        expect(classifyChromaTarget({host: '127.0.0.1', port: 18180}, {
+            testPort        : 18180,
+            prodPort        : 18180,
+            allowedEndpoints: [{host: '127.0.0.1', port: 18180}]
+        })).toMatchObject({allowed: false, reason: 'production-chroma-port', port: 18180});
+        expect(classifyChromaTarget({host: 'localhost', port: 8000}, {
+            testPort: 8000,
+            prodPort: 8000
+        })).toMatchObject({allowed: false, reason: 'production-chroma-port', port: 8000});
+
+        expect(() => assertChromaTargetIsolated({host: '127.0.0.1', port: 18180}, {
+            clientKind: 'ChromaClient',
+            testPort  : 18180,
+            prodPort  : 18180
+        })).toThrow(/UNIT_STORAGE_ISOLATION_GUARD:.*production Chroma port 18180/);
+
         expect(() => assertChromaTargetIsolated(undefined, {clientKind: 'ChromaClient', testPort: 18180}))
             .toThrow(/UNIT_STORAGE_ISOLATION_GUARD:.*ChromaClient.*8000/);
         expect(() => assertChromaTargetIsolated({host: '127.0.0.1', port: 54321}, {clientKind: 'ChromaClient', testPort: 18180}))
@@ -267,6 +284,14 @@ test.describe('test/playwright/runtimeStorageIsolationGuard — live worker enfo
             expect(() => new esmChroma.ChromaClient({host: '127.0.0.1', port: 54321})).toThrow(/UNIT_STORAGE_ISOLATION_GUARD:/);
             expect(() => new esmChroma.ChromaClient({host: 'remote-chroma.example', port: 9000})).toThrow(/UNIT_STORAGE_ISOLATION_GUARD:/);
             expect(() => registerRunOwnedChromaEndpoint({host: '127.0.0.1', port: activeProdPort})).toThrow(/UNIT_STORAGE_ISOLATION_GUARD:/);
+
+            // Production port registration stays refused even if NEO_CHROMA_PORT_TEST collides with prodPort.
+            process.env.NEO_CHROMA_PORT_TEST = String(activeProdPort);
+            try {
+                expect(() => registerRunOwnedChromaEndpoint({host: '127.0.0.1', port: activeProdPort})).toThrow(/UNIT_STORAGE_ISOLATION_GUARD:/);
+            } finally {
+                process.env.NEO_CHROMA_PORT_TEST = String(activePort);
+            }
 
             const allowedTestClient = new esmChroma.ChromaClient({host: '127.0.0.1', port: activePort, database: 'default_database'});
             expect(allowedTestClient instanceof esmChroma.ChromaClient).toBe(true);

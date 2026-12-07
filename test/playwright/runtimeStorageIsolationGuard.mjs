@@ -162,13 +162,14 @@ export function classifyChromaTarget(options, {testPort = null, prodPort = DEFAU
 
     const
         reqHost      = canonicalHost(host),
-        isTestChroma = isLoopbackHost(host) && resolvedTestPort !== null && port === resolvedTestPort,
-        isRegistered = !isTestChroma && port !== resolvedProdPort &&
+        isProdPort   = port === resolvedProdPort,
+        isTestChroma = !isProdPort && isLoopbackHost(host) && resolvedTestPort !== null && port === resolvedTestPort,
+        isRegistered = !isProdPort && !isTestChroma &&
             (allowedEndpoints || []).some(ep => ep && parsePort(ep.port) === port && canonicalHost(ep.host || '127.0.0.1') === reqHost),
         allowed      = isTestChroma || isRegistered,
-        reason       = isTestChroma
-            ? 'run-scoped-test-chroma'
-            : (port === resolvedProdPort ? 'production-chroma-port' : (isRegistered ? 'registered-run-mock' : 'unregistered-chroma-endpoint'));
+        reason       = isProdPort
+            ? 'production-chroma-port'
+            : (isTestChroma ? 'run-scoped-test-chroma' : (isRegistered ? 'registered-run-mock' : 'unregistered-chroma-endpoint'));
 
     return {allowed, reason, host, port, ssl, database, testPort: resolvedTestPort, prodPort: resolvedProdPort};
 }
@@ -229,15 +230,14 @@ export function registerRunOwnedSqliteRoot(rootDir) {
  * @param {String} [options.host='127.0.0.1'] Hostname for the mock endpoint.
  * @param {Number|String} options.port Port number for the mock endpoint.
  * @returns {Function} Idempotent disposal callback removing this registration.
- * @throws {TypeError|Error} When `port` is invalid or targets `prodPort` without matching `testPort`.
+ * @throws {TypeError|Error} When `port` is invalid or targets `prodPort`.
  */
 export function registerRunOwnedChromaEndpoint({host = '127.0.0.1', port} = {}) {
     const
         resolvedPort = parsePort(port),
-        prodPort     = parsePort(process.env.NEO_CHROMA_PORT_PROD) ?? DEFAULT_PROD_CHROMA_PORT,
-        testPort     = parsePort(process.env.NEO_CHROMA_PORT_TEST);
+        prodPort     = parsePort(process.env.NEO_CHROMA_PORT_PROD) ?? DEFAULT_PROD_CHROMA_PORT;
     if (!resolvedPort) throw new TypeError('registerRunOwnedChromaEndpoint: port must be a valid TCP port (1-65535)');
-    if (resolvedPort === prodPort && resolvedPort !== testPort) {
+    if (resolvedPort === prodPort) {
         throw new Error(`UNIT_STORAGE_ISOLATION_GUARD: refusing to register production Chroma port ${prodPort} as a run-owned endpoint.`);
     }
     const state = getMutableState(), entry = {host: canonicalHost(host), port: resolvedPort};
