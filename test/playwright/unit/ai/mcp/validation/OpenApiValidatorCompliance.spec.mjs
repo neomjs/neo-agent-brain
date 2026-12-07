@@ -610,7 +610,7 @@ test.describe('OpenApiValidator: strict-client JSON-Schema compliance', () => {
 
         expect(coalesceWindow.type).toBe('integer');
         expect(coalesceWindow.minimum).toBe(0);
-        expect(coalesceWindow.maximum).toBe(300);
+        expect(coalesceWindow.maximum).toBe(600);
     });
 
     /**

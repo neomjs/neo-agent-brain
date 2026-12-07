@@ -43,20 +43,18 @@
 /**
  * Hard ceiling (ms) on digest latency: a queue flushes no later than this after its first queued
  * event, regardless of rolling extensions or the refractory. Also the clamp ceiling for
- * per-subscription window overrides — the long-standing "Max 5 minutes" design ceiling, now named.
+ * per-subscription window overrides (10-minute design ceiling).
  * @type {Number}
  */
-export const COALESCE_HARD_CAP_MS = 300000;
+export const COALESCE_HARD_CAP_MS = 600000;
 
 /**
  * Quiet period (ms) after a DELIVERED digest during which a new flush is held to the refractory
- * boundary. Kills the wake-per-message cadence at just-outside-window event spacing; sized at the
- * window's order of magnitude so back-to-back wakes for one seat stay minutes apart. A mechanism
- * parameter (module constant, like `flushDeferPolicy`'s), not an operator knob — the operator
- * tunes the window leaf.
+ * boundary. Bundles 2–10 min follow-up arrivals into one digest while keeping isolated wakes
+ * after quiet at `coalesceWindowSeconds` (150 s).
  * @type {Number}
  */
-export const POST_FLUSH_REFRACTORY_MS = 120000;
+export const POST_FLUSH_REFRACTORY_MS = 600000;
 
 /**
  * Maximum age (ms) at which a canonical mailbox MESSAGE may still create a live wake. Older
@@ -287,15 +285,19 @@ export function computeFlushHoldMs({now, windowMs, firstQueuedAt, lastFlushAt = 
 }
 
 /**
- * @summary Returns whether a raw wake event qualifies as a fresh high-priority `wake/sent_to_me` signal for urgent scheduling.
- * @param {Object} event Wake event envelope.
+ * @summary Returns whether a raw wake event qualifies as a fresh high-priority message signal for
+ * urgent scheduling. Supports both Memory Core envelopes (`eventType: 'wake/sent_to_me'`) and
+ * standalone daemon flat message records (`type: 'message'`).
+ * @param {Object} event Wake event envelope or daemon flat message event.
  * @param {Number} [now=Date.now()] Current epoch ms (compared against canonical mailbox `sentAt`).
  * @returns {Boolean}
  */
 export function isUrgentWakeEvent(event, now = Date.now()) {
-    if (event?.eventType !== 'wake/sent_to_me') return false;
-
-    const payload = event.payload;
+    const payload = event?.eventType === 'wake/sent_to_me'
+        ? event.payload
+        : event?.type === 'message'
+            ? event
+            : null;
 
     if (!payload || payload.priority !== 'high') {
         return false
@@ -388,6 +390,74 @@ export function computeUrgentFlushHoldMs({
         capRemaining        = Math.max(0, (firstUrgentQueuedAt + capMs) - now);
 
     return Math.min(refractoryRemaining, capRemaining)
+}
+
+/**
+ * @summary Builds the pure arm-time/flush-time timing bag for a queued subscription from its
+ * queue state and `wakeDispatch` leaves (destructured by name to remain proxy-safe).
+ * @param {Object}      opts
+ * @param {Number}      opts.now
+ * @param {Object[]}    opts.queue
+ * @param {Number}      opts.firstQueuedAt
+ * @param {Number|null} [opts.firstUrgentQueuedAt=null]
+ * @param {Number}      [opts.lastFlushAt=0]
+ * @param {Number}      [opts.lastUrgentFlushAt=0]
+ * @param {Number|null} [opts.overrideSeconds]
+ * @param {Object}      opts.wakeDispatch
+ * @returns {Object}
+ */
+export function buildQueueCoalescePolicyInput({
+    now,
+    queue               = [],
+    firstQueuedAt,
+    firstUrgentQueuedAt = null,
+    lastFlushAt         = 0,
+    lastUrgentFlushAt   = 0,
+    overrideSeconds,
+    wakeDispatch
+}) {
+    const {
+        coalesceWindowSeconds,
+        flushRefractorySeconds,
+        flushHardCapSeconds,
+        urgentCoalesceWindowMs,
+        urgentFlushRefractorySeconds
+    } = wakeDispatch;
+    const capMs = flushHardCapSeconds * 1000;
+
+    return {
+        now,
+        urgent             : queue.some(event => isUrgentWakeEvent(event, now)),
+        windowMs           : resolveCoalesceWindowMs({overrideSeconds, defaultSeconds: coalesceWindowSeconds, capMs}),
+        firstQueuedAt,
+        firstUrgentQueuedAt: firstUrgentQueuedAt ?? firstQueuedAt,
+        lastFlushAt,
+        lastUrgentFlushAt,
+        refractoryMs       : flushRefractorySeconds * 1000,
+        urgentWindowMs     : urgentCoalesceWindowMs,
+        urgentRefractoryMs : urgentFlushRefractorySeconds * 1000,
+        capMs
+    }
+}
+
+/**
+ * @summary Resolves arm-time flush delay for a queue that may hold fresh urgent events.
+ * @param {Object}  opts Policy inputs shared across ordinary and urgent flush scheduling.
+ * @param {Boolean} opts.urgent Whether the queue holds at least one fresh urgent message event.
+ * @returns {Number} Timer delay in ms.
+ */
+export function computeQueueFlushDelayMs(opts) {
+    return opts.urgent ? computeUrgentFlushDelayMs(opts) : computeFlushDelayMs(opts)
+}
+
+/**
+ * @summary Resolves flush-time hold remaining for a queue that may hold fresh urgent events.
+ * @param {Object}  opts Policy inputs shared across ordinary and urgent flush holds.
+ * @param {Boolean} opts.urgent Whether the queue holds at least one fresh urgent message event.
+ * @returns {Number} Remaining hold in ms (`0` = flush now).
+ */
+export function computeQueueFlushHoldMs(opts) {
+    return opts.urgent ? computeUrgentFlushHoldMs(opts) : computeFlushHoldMs(opts)
 }
 
 /**

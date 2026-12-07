@@ -65,10 +65,11 @@ import {
     TASK_STATE_CHANGED_ENTITY_TYPE
 } from '../../services/memory-core/heartbeatPulseEvaluator.mjs';
 import {
-    computeFlushDelayMs,
-    computeFlushHoldMs,
-    partitionMessageWakesByFreshness,
-    resolveCoalesceWindowMs
+    buildQueueCoalescePolicyInput,
+    computeQueueFlushDelayMs,
+    computeQueueFlushHoldMs,
+    isUrgentWakeEvent,
+    partitionMessageWakesByFreshness
 } from '../../services/memory-core/wakeCoalescePolicy.mjs';
 import {
     HEAVY_DELTA_SETTLE_MS,
@@ -434,7 +435,8 @@ const coalesceState = {};
 // (see ../../services/memory-core/wakeCoalescePolicy.mjs). Armed exclusively on a 'delivered' adapter outcome (direct or
 // retry) — a skip or failure never holds the next digest at distance. Runtime-only by design:
 // the refractory is an anti-chatter guard, so a daemon restart resetting it is harmless.
-const lastFlushAtBySub = {};
+const lastFlushAtBySub       = {};
+const lastUrgentFlushAtBySub = {};
 
 // Subscriptions with an adapter attempt currently unresolved (direct flush or retry) — the
 // atomic delivery owner: while a sub is in flight, a firing flush timer defers and its queue
@@ -634,6 +636,39 @@ function daemonHasDeliveryReceipts(messageId, edgesMap) {
 }
 
 /**
+ * @summary Stamps the ordinary refractory clock and, when fresh high-priority mail rode the digest, the urgent refractory clock.
+ * @param {String}   subId
+ * @param {Object[]} messages Surviving messages delivered or handed off.
+ * @private
+ */
+function recordFlushTimestamp(subId, messages) {
+    const now = Date.now();
+    lastFlushAtBySub[subId] = now;
+    if (getHighestWakePriority(messages) === 'high') lastUrgentFlushAtBySub[subId] = now;
+}
+
+/**
+ * @summary Builds the shared policy arguments for a subscription's arm-time and flush-time timing checks.
+ * @param {String} subId
+ * @param {Object} subscription
+ * @param {Object} state
+ * @returns {Object}
+ * @private
+ */
+function buildCoalescePolicyInput(subId, subscription, state) {
+    return buildQueueCoalescePolicyInput({
+        now                : Date.now(),
+        queue              : state.queue,
+        firstQueuedAt      : state.firstQueuedAt,
+        firstUrgentQueuedAt: state.firstUrgentQueuedAt,
+        lastFlushAt        : lastFlushAtBySub[subId] ?? 0,
+        lastUrgentFlushAt  : lastUrgentFlushAtBySub[subId] ?? 0,
+        overrideSeconds    : subscription.properties?.harnessTargetMetadata?.coalesceWindow,
+        wakeDispatch       : AiConfig.orchestrator.wakeDispatch
+    });
+}
+
+/**
  * Queues an event for coalescing.
  * Applies tuple-based deduplication (type + identity-tuple) to prevent duplicate
  * wake event triggers within a single coalescing window.
@@ -654,14 +689,8 @@ function queueEvent(subscription, eventPayload, watermarkResetCeiling = 0, water
             watermarkResetCeiling
         };
     } else {
-        coalesceState[subId].watermarkGraphTip = Math.min(
-            coalesceState[subId].watermarkGraphTip ?? watermarkGraphTip,
-            watermarkGraphTip
-        );
-        coalesceState[subId].watermarkResetCeiling = Math.min(
-            coalesceState[subId].watermarkResetCeiling ?? watermarkResetCeiling,
-            watermarkResetCeiling
-        );
+        coalesceState[subId].watermarkGraphTip     = Math.min(coalesceState[subId].watermarkGraphTip ?? watermarkGraphTip, watermarkGraphTip);
+        coalesceState[subId].watermarkResetCeiling = Math.min(coalesceState[subId].watermarkResetCeiling ?? watermarkResetCeiling, watermarkResetCeiling);
     }
 
     // Deduplicate within the coalescing window. Task identity is the durable source event id;
@@ -683,6 +712,9 @@ function queueEvent(subscription, eventPayload, watermarkResetCeiling = 0, water
 
     if (!isDuplicate) {
         coalesceState[subId].queue.push(eventPayload);
+        if (coalesceState[subId].firstUrgentQueuedAt == null && isUrgentWakeEvent(eventPayload)) {
+            coalesceState[subId].firstUrgentQueuedAt = Date.now();
+        }
     }
 
     // ROLLING re-arm on EVERY queued event (not only the first): a trailing arrival extends the
@@ -693,27 +725,16 @@ function queueEvent(subscription, eventPayload, watermarkResetCeiling = 0, water
     // All three decisions are pure policy in ../../services/memory-core/wakeCoalescePolicy.mjs; the window default is the
     // AiConfig leaf (per-subscription override unchanged; 0 = explicit immediate dispatch,
     // exempt from refractory and cap by contract).
-    const windowMs = resolveCoalesceWindowMs({
-        overrideSeconds: subscription.properties?.harnessTargetMetadata?.coalesceWindow,
-        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds
-    });
+    const state       = coalesceState[subId],
+          policyInput = buildCoalescePolicyInput(subId, subscription, state);
 
-    if (windowMs === 0) {
+    if (policyInput.windowMs === 0) {
         flushSubscription(subId);
     } else {
-        const state = coalesceState[subId];
-
         clearTimeout(state.timer);
         state.timer = setTimeout(() => {
             flushSubscription(subId);
-        }, computeFlushDelayMs({
-            now          : Date.now(),
-            windowMs,
-            firstQueuedAt: state.firstQueuedAt,
-            lastFlushAt  : lastFlushAtBySub[subId] ?? 0,
-            refractoryMs : AiConfig.orchestrator.wakeDispatch.flushRefractorySeconds * 1000,
-            capMs        : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
-        }));
+        }, computeQueueFlushDelayMs(policyInput));
     }
 }
 
@@ -819,18 +840,7 @@ async function flushSubscription(subId) {
     // seen a delivery that CONFIRMED after arming — canonically, events queued while the previous
     // digest was in flight. Re-armed to the boundary here (cap still beats refractory), those
     // events land as the NEXT properly-spaced digest instead of a back-to-back double prompt.
-    const flushWindowMs = resolveCoalesceWindowMs({
-        overrideSeconds: state.subscription.properties?.harnessTargetMetadata?.coalesceWindow,
-        defaultSeconds : AiConfig.orchestrator.wakeDispatch.coalesceWindowSeconds
-    });
-    const holdMs = computeFlushHoldMs({
-        now          : Date.now(),
-        windowMs     : flushWindowMs,
-        firstQueuedAt: state.firstQueuedAt,
-        lastFlushAt  : lastFlushAtBySub[subId] ?? 0,
-        refractoryMs : AiConfig.orchestrator.wakeDispatch.flushRefractorySeconds * 1000,
-        capMs        : AiConfig.orchestrator.wakeDispatch.flushHardCapSeconds * 1000
-    });
+    const holdMs = computeQueueFlushHoldMs(buildCoalescePolicyInput(subId, state.subscription, state));
 
     if (holdMs > 0) {
         state.timer = setTimeout(() => flushSubscription(subId), holdMs);
@@ -962,7 +972,7 @@ async function flushSubscription(subId) {
         } else if (deliveryOutcome === 'delivered') {
             clearTerminalDeliveryFailure(subId);
             lastDeliveryFailureClassBySub.delete(subId);
-            lastFlushAtBySub[subId] = Date.now();
+            recordFlushTimestamp(subId, messages);
             writeLog('INFO',
                 `[Wake Dispatch] ${identity || subId}: outcome=delivered priority=${getHighestWakePriority(messages)} ` +
                 `messages=${messages.length} tasks=${tasks.length} permissions=${permissions.length} heartbeats=${heartbeats.length}`
@@ -975,7 +985,7 @@ async function flushSubscription(subId) {
             // here: an immediate re-offer is what produced the observed 8-second duplicates. The
             // events survive below and re-enter a later flush only while they are still unread, so
             // an orphan that did land self-heals into silence once the seat reads it.
-            lastFlushAtBySub[subId] = Date.now();
+            recordFlushTimestamp(subId, messages);
         }
     }
 
@@ -1579,7 +1589,7 @@ async function attemptDeliveryRetries() {
             // on the SAME dispatch surface as the direct path. Events merged during the await
             // stay pending as a fresh cycle (new events, new attempt budget); an unchanged entry
             // retires.
-            lastFlushAtBySub[subId] = Date.now();
+            recordFlushTimestamp(subId, liveMessages);
             clearTerminalDeliveryFailure(subId);
             lastDeliveryFailureClassBySub.delete(subId);
             writeLog('INFO',
@@ -1607,7 +1617,7 @@ async function attemptDeliveryRetries() {
                 permissions: [...snapshot.permissions, ...entry.events.permissions],
                 heartbeats : [...snapshot.heartbeats,  ...entry.events.heartbeats]
             };
-            lastFlushAtBySub[subId] = Date.now();
+            recordFlushTimestamp(subId, liveMessages);
             entry.nextAttemptAt     = now + pollIntervalMs * (entry.attempts + 2);
             writeLog('WARN',
                 `[Wake Daemon] Retry for ${subId} returned UNKNOWN (un-abortable transport timed out); ` +
