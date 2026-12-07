@@ -51,7 +51,9 @@ export async function writePrimaryWakePresence(payload, {home, stateDir, agentId
           moduleHash = hash(await fs.readFile(fileURLToPath(import.meta.url))), chain = [];
     let pid = process.ppid;
     for (let i = 0; i < 12 && pid > 1; i++) {
-        const output = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'ppid=', '-o', 'lstart='], {encoding: 'utf8', timeout: 1000}).trim();
+        const output = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'ppid=', '-o', 'lstart='], {
+            encoding: 'utf8', timeout: 1000, env: {LC_ALL: 'C', TZ: 'UTC'}
+        }).trim();
         const match  = /^(\d+)\s+(.+)$/.exec(output);
         if (!match) break;
         chain.push({pid, startedAt: match[2]}); pid = Number(match[1])

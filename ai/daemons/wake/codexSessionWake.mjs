@@ -27,7 +27,9 @@ const run        = promisify(execFile), UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
       MAX_HEADER = 1024 * 1024, MAX_TAIL = 4 * 1024 * 1024;
 const HOOK_STATUS = 'Neo Codex wake admission';
 
-const readPidStart = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {encoding: 'utf8', timeout: 1000}).trim();
+const readPidStart = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8', timeout: 1000, env: {LC_ALL: 'C', TZ: 'UTC'}
+}).trim();
 
 function wakeHookCommand({launcherPath, nodePath, modulePath, manifestPath, stateDir, agentId}) {
     if (launcherPath) {
