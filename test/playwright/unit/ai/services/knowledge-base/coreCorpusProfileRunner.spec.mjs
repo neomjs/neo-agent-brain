@@ -16,9 +16,9 @@ import {
     materializeCoreCorpusProfiles,
     readCoreCorpusManifest
 } from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfileRunner.mjs';
-import {createRepositoryRevisionReader}       from '../../../../../../ai/services/knowledge-base/helpers/repositoryRevisionReader.mjs';
-import {createExtractorCatalogue}             from '../../../../../../ai/services/knowledge-base/source/ExtractorCatalogue.mjs';
-import {compileExtractionProfile,runExtractionProfile}             from '../../../../../../ai/services/knowledge-base/helpers/extractionProfileRunner.mjs';
+import {createRepositoryRevisionReader}                                   from '../../../../../../ai/services/knowledge-base/helpers/repositoryRevisionReader.mjs';
+import {createExtractorCatalogue}                                         from '../../../../../../ai/services/knowledge-base/source/ExtractorCatalogue.mjs';
+import {compileExtractionProfile,runExtractionProfile}                    from '../../../../../../ai/services/knowledge-base/helpers/extractionProfileRunner.mjs';
 import {assertNoCoreCorpusAcquisitionOverlap,createCoreCorpusProfilePlan} from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfilePlan.mjs';
 
 import {createThemeHookManifestExtractor, loadInstalledThemeHookCompiler} from '../../../../../../ai/services/knowledge-base/source/ThemeHookManifestSource.mjs';
@@ -199,12 +199,12 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             expect(entries.map(([name]) => name)).toEqual(['src/button/Base.css', 'theme-base/button/Base.css']);
             return {
                 schemaVersion: 1,
-                components: {
+                components   : {
                     'button/Base.css': [{
-                        name: '--neo-button-primary-background-color-hover',
-                        roles: ['--neo-color-background-accent-hover'],
+                        name      : '--neo-button-primary-background-color-hover',
+                        roles     : ['--neo-color-background-accent-hover'],
                         declaredIn: ['theme-base/button/Base.css'],
-                        readers: [{line: 1, property: 'background', selector: '.neo-button:hover'}]
+                        readers   : [{line: 1, property: 'background', selector: '.neo-button:hover'}]
                     }]
                 }
             }
@@ -212,15 +212,15 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
         const chunks = [];
         const result = await runExtractionProfile({
             catalogue,
-            profile: {profileSchemaVersion: 1, routes: [route], fallback: {action: 'exclude'}},
+            profile         : {profileSchemaVersion: 1, routes: [route], fallback: {action: 'exclude'}},
             repositoryReader: reader,
-            writeStream: {write(line) {chunks.push(JSON.parse(line));}},
-            createHashFn: () => 'hash'
+            writeStream     : {write(line) {chunks.push(JSON.parse(line));}},
+            createHashFn    : () => 'hash'
         });
 
         expect(result.count).toBe(1);
         expect(chunks[0]).toMatchObject({
-            name: '--neo-button-primary-background-color-hover',
+            name      : '--neo-button-primary-background-color-hover',
             sourcePath: 'resources/css/src/button/Base.css',
             line_start: 1
         });
@@ -252,5 +252,118 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             .rejects.toMatchObject({code: 'KB_PROVIDER_REFUSED'});
         await expect(embedCoreCorpusProfiles({...options, viaMcp: true}))
             .resolves.toMatchObject({code: 'KB_PROVIDER_REFUSED', repoSlug: 'neo'});
+    });
+
+    test('adding a new route re-embeds only that route while keeping 0 untouched chunk hashes invalidated (#2186)', async () => {
+        const makeExtractor = (extractorId, version, emittedName) => ({
+            extractorId,
+            version,
+            deltaSafe        : true,
+            requiresHierarchy: false,
+            normalizeOptions : options => options || {},
+            extract          : async ({context, writeStream}) => {
+                const yieldedSourcePaths = [];
+                for (const assignment of context.territory.assignments) {
+                    const sourcePath = assignment.entry.sourcePath;
+                    const text       = await context.repositoryReader.readText(sourcePath);
+                    writeStream.write(JSON.stringify({
+                        type   : extractorId === 'TestSource' ? 'test' : 'src',
+                        kind   : 'fixture',
+                        name   : `${emittedName}:${sourcePath}`,
+                        content: text,
+                        source : sourcePath
+                    }) + '\n');
+                    yieldedSourcePaths.push(sourcePath)
+                }
+                return {count: yieldedSourcePaths.length, yieldedSourcePaths, skippedSourcePaths: []}
+            }
+        });
+
+        const files = new Map([
+            ['src/Base.mjs', 'export default class Base {}'],
+            ['test/playwright/Base.spec.mjs', 'test("base", () => {});'],
+            ['resources/css/theme-base/Base.css', '--neo-token: red;']
+        ]);
+        const makeReader = repoSlug => createRepositoryRevisionReader({
+            gitMirror: {
+                async listRevisionEntries() {
+                    return [...files.keys()].map(sourcePath => ({sourcePath, mode: '100644', type: 'blob', oid: 'f'.repeat(40)}))
+                },
+                async readRevisionBlob({sourcePath}) { return Buffer.from(files.get(sourcePath)) },
+                async prefetchRevisionBlobs() { return {status: 'local'} }
+            },
+            mirrorRoot: directory,
+            tenantId  : 'neo-shared',
+            repoSlug,
+            revision  : repoSlug === 'neo' ? ENGINE_REVISION : BRAIN_REVISION
+        });
+
+        const hashChunk = (chunk, ctx = {}) => createHash('sha256').update(JSON.stringify({
+            tenantId          : ctx.tenantId,
+            repoSlug          : ctx.repoSlug,
+            extractionIdentity: ctx.extractionIdentity,
+            type              : chunk.type,
+            name              : chunk.name,
+            content           : chunk.content
+        })).digest('hex');
+
+        async function runMaterialization({includeThemeHooks, testSourceVersion = '2.0.0'}) {
+            const extractors = [
+                makeExtractor('ApiSource', '1.0.0', 'api'),
+                makeExtractor('TestSource', testSourceVersion, 'test'),
+                ...(includeThemeHooks ? [makeExtractor('ThemeHookManifestSource', '1.0.0', 'theme')] : [])
+            ];
+            const catalogue = createExtractorCatalogue(extractors);
+            const profile   = {
+                profileSchemaVersion: 1,
+                routes              : [
+                    {extractorId: 'ApiSource',  territory: {roots: ['src'], include: ['**/*.mjs']}},
+                    {extractorId: 'TestSource', territory: {roots: ['test/playwright'], include: ['**/*.mjs']}},
+                    ...(includeThemeHooks
+                        ? [{extractorId: 'ThemeHookManifestSource', territory: {roots: ['resources/css'], include: ['**/*.css']}}]
+                        : [])
+                ],
+                fallback: {action: 'exclude'}
+            };
+            const prepared = [];
+            for (const repoSlug of ['neo', 'neo-agent-brain']) {
+                const reader   = makeReader(repoSlug);
+                const compiled = await compileExtractionProfile({profile, catalogue, repositoryReader: reader});
+                prepared.push({repoSlug, reader, compiled, extractionIdentity: includeThemeHooks ? 'd'.repeat(64) : IDENTITY})
+            }
+            const subDir   = await fs.mkdtemp(path.join(directory, 'run-'));
+            const dataPath = path.join(subDir, 'core.jsonl');
+            const manifest = await materializeCoreCorpusProfiles({dataPath, prepared, tenantId: 'neo-shared', createHashFn: hashChunk});
+            const neoArt   = manifest.artifacts.find(item => item.repoSlug === 'neo');
+            const rows     = (await fs.readFile(neoArt.path, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+            return {manifest, rows}
+        }
+
+        const before     = await runMaterialization({includeThemeHooks: false});
+        const withTheme  = await runMaterialization({includeThemeHooks: true});
+        const bumpedTest = await runMaterialization({includeThemeHooks: true, testSourceVersion: '3.0.0'});
+
+        const byKey     = rows => new Map(rows.map(row => [`${row.extractorId}:${row.sourcePath}`, row]));
+        const beforeMap = byKey(before.rows), themeMap = byKey(withTheme.rows), bumpedMap = byKey(bumpedTest.rows);
+
+        // Adding ThemeHookManifestSource leaves every untouched route's extractionIdentity and hash identical (0 re-embeds).
+        expect(themeMap.get('ApiSource:src/Base.mjs').hash).toBe(beforeMap.get('ApiSource:src/Base.mjs').hash);
+        expect(themeMap.get('ApiSource:src/Base.mjs').extractionIdentity).toBe(beforeMap.get('ApiSource:src/Base.mjs').extractionIdentity);
+        expect(themeMap.get('TestSource:test/playwright/Base.spec.mjs').hash).toBe(beforeMap.get('TestSource:test/playwright/Base.spec.mjs').hash);
+        expect(themeMap.has('ThemeHookManifestSource:resources/css/theme-base/Base.css')).toBe(true);
+
+        const changedWhenRouteAdded = [...themeMap.entries()].filter(([key, row]) => beforeMap.get(key)?.hash !== row.hash).map(([key]) => key);
+        expect(changedWhenRouteAdded).toEqual(['ThemeHookManifestSource:resources/css/theme-base/Base.css']);
+
+        // Manifest artifacts publish sorted per-route identities for downstream retirement/verification.
+        const beforeIds = before.manifest.artifacts.find(item => item.repoSlug === 'neo').routeExtractionIdentities;
+        const themeIds  = withTheme.manifest.artifacts.find(item => item.repoSlug === 'neo').routeExtractionIdentities;
+        expect(beforeIds).toHaveLength(2);
+        expect(themeIds).toHaveLength(3);
+        expect(beforeIds.every(id => themeIds.includes(id))).toBe(true);
+
+        // Bumping TestSource version invalidates ONLY TestSource chunks, leaving ApiSource and ThemeHookManifestSource untouched.
+        const changedWhenTestBumped = [...bumpedMap.entries()].filter(([key, row]) => themeMap.get(key)?.hash !== row.hash).map(([key]) => key);
+        expect(changedWhenTestBumped).toEqual(['TestSource:test/playwright/Base.spec.mjs']);
     });
 });

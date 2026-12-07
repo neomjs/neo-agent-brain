@@ -504,7 +504,8 @@ export async function runExtractionProfile({
             ? writeStream.forRoute(Object.freeze({
                 extractorId: descriptor.extractorId,
                 version    : descriptor.version,
-                options    : group.route.options || {}
+                options    : group.route.options || {},
+                route      : group.route
             }))
             : writeStream;
 

@@ -4,10 +4,10 @@ import {
     coreCorpusManifestPath,
     readCoreCorpusManifest
 } from '../../services/knowledge-base/helpers/coreCorpusProfileRunner.mjs';
-import {normalizeRevisionSourcePath}                               from '../../services/knowledge-base/helpers/repositoryRevisionReader.mjs';
-import {buildChunkRowMetadata}                                     from '../../services/knowledge-base/helpers/chunkRowMetadata.mjs';
-import {coreRowProtectionReason, fingerprint, metadataFingerprint} from './coreRowRetirementPlan.mjs';
-import {readCollectionIds, readRetirementRows}                     from './coreRowRetirement.mjs';
+import {normalizeRevisionSourcePath}                                                             from '../../services/knowledge-base/helpers/repositoryRevisionReader.mjs';
+import {buildChunkRowMetadata}                                                                   from '../../services/knowledge-base/helpers/chunkRowMetadata.mjs';
+import {artifactExtractionIdentities, coreRowProtectionReason, fingerprint, metadataFingerprint} from './coreRowRetirementPlan.mjs';
+import {readCollectionIds, readRetirementRows}                                                   from './coreRowRetirement.mjs';
 
 /**
  * @module ai/scripts/maintenance/coreRowRetirementInputs
@@ -85,7 +85,7 @@ function targetFor(artifact, chunk, old) {
     }
     return {
         repoSlug          : artifact.repoSlug, revision: artifact.revision, artifactSha256: artifact.sha256,
-        extractionIdentity: artifact.extractionIdentity, source: chunk.source, sourcePath: chunk.sourcePath,
+        extractionIdentity: chunk.extractionIdentity, source: chunk.source, sourcePath: chunk.sourcePath,
         type              : chunk.type, name: chunk.name, kind: chunk.kind ?? null, conversions
     };
 }
@@ -141,8 +141,9 @@ export async function prepareCoreRowRetirementInputs({
         const parsed = text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
         requireValue(parsed.length === artifact.count, 'KB_CORE_RETIRE_ARTIFACT_COUNT_CHANGED');
         artifacts.push({path: artifact.path, text});
+        const allowedIdentities = artifactExtractionIdentities(artifact);
         for (const chunk of parsed) {
-            requireValue(chunk.extractionIdentity === artifact.extractionIdentity && typeof chunk.source === 'string'
+            requireValue(allowedIdentities.has(chunk.extractionIdentity) && typeof chunk.source === 'string'
                 && typeof chunk.name === 'string' && typeof chunk.type === 'string', 'KB_CORE_RETIRE_PROFILE_CHUNK_INVALID');
             const sourcePath = normalizeRevisionSourcePath(chunk.sourcePath);
             const item       = {artifact, chunk};

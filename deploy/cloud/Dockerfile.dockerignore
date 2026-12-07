@@ -26,8 +26,12 @@ resources/images
 resources/fonts
 resources/examples
 
-# The integration harness mounts its narrow KB fixture path explicitly (#12024).
-test
+# Keep test/playwright for shared-core TestSource parity with source-git builds; skip runner outputs.
+test/*
+!test/playwright
+!test/playwright/**
+test/playwright/test-results
+test/playwright/playwright-report
 
 # Build / test artifacts: rebuilt in-container.
 node_modules

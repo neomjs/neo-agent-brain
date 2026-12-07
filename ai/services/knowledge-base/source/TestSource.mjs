@@ -8,8 +8,9 @@ import aiConfig   from '../../../mcp/server/knowledge-base/config.mjs';
  * @summary Extracts knowledge chunks from the Playwright test suite.
  *
  * This source provider recursively scans the `test/playwright` directory for `.spec.mjs` files.
- * It delegates the parsing logic to `TestParser`, which decomposes the test files into
- * granular chunks (headers and individual test cases) with line number metadata.
+ * It delegates parsing to `TestParser`, which emits file- and `test.describe`-level test outlines
+ * (imports, suite headings, test titles, and line ranges) so `query_documents(type: 'test')`
+ * locates specs without exploding vector counts with per-test-case bodies.
  *
  * This ensures that the Knowledge Base contains a detailed map of the project's automated
  * testing capabilities, enabling agents to find relevant test cases for regression testing

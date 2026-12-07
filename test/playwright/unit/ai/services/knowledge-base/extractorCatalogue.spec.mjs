@@ -118,7 +118,7 @@ test.describe('immutable extractor catalogue (#261)', () => {
             requiresHierarchy: false
         }, {
             extractorId      : 'TestSource',
-            version          : '1.0.0',
+            version          : '2.0.0',
             deltaSafe        : true,
             requiresHierarchy: false
         }]);

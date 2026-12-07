@@ -340,3 +340,44 @@ test('many captured versions of one fact prepare the same landed replacement onl
     expect(plan.retirementIds).toHaveLength(41);
     expect(preparations).toBe(1);
 });
+
+test('per-route routeExtractionIdentities certify matching chunks and reject undeclared chunk identities (#2186)', () => {
+    const f            = fixture();
+    const routeId      = '9'.repeat(64);
+    const otherRouteId = '8'.repeat(64);
+    const updatedChunk = {...f.chunks[0], extractionIdentity: routeId};
+    const updatedText  = `${JSON.stringify(updatedChunk)}\n`;
+    const neoArtifact  = {
+        ...f.artifacts[0],
+        extractionIdentity       : 'a'.repeat(64),
+        routeExtractionIdentities: [otherRouteId, routeId],
+        sha256                   : fingerprint(updatedText)
+    };
+    const manifestText = JSON.stringify({schemaVersion: 'neo.shared-core-corpus-profiles/v1', artifacts: [neoArtifact, f.artifacts[1]]});
+    f.args.manifest     = {text: manifestText, sha256: fingerprint(manifestText)};
+    f.args.artifacts[0] = {path: neoArtifact.path, text: updatedText};
+    f.args.census       = [
+        f.legacy,
+        ...f.args.deriveStoredRows(updatedChunk, {tenantId: SCOPE.tenantId, repoSlug: 'neo'})
+            .map(row => ({...row, metadata: {...row.metadata, inheritanceChain: '[]'}})),
+        ...f.args.deriveStoredRows(f.chunks[1], {tenantId: SCOPE.tenantId, repoSlug: 'neo-agent-brain'})
+            .map(row => ({...row, metadata: {...row.metadata, inheritanceChain: '[]'}}))
+    ];
+    f.setEntries([{
+        ...f.entry,
+        targets: [{...f.entry.targets[0], artifactSha256: neoArtifact.sha256, extractionIdentity: routeId}]
+    }]);
+
+    const plan = f.plan();
+    expect(plan.executable).toBe(true);
+    expect(plan.retirementIds).toEqual([f.legacy.id]);
+
+    // Undeclared chunk identity still refuses even when routeExtractionIdentities is present.
+    const rogueChunk = {...updatedChunk, extractionIdentity: '7'.repeat(64)};
+    const rogueText  = `${JSON.stringify(rogueChunk)}\n`;
+    const rogueArt   = {...neoArtifact, sha256: fingerprint(rogueText)};
+    const rogueMan   = JSON.stringify({schemaVersion: 'neo.shared-core-corpus-profiles/v1', artifacts: [rogueArt, f.artifacts[1]]});
+    f.args.manifest  = {text: rogueMan, sha256: fingerprint(rogueMan)};
+    f.args.artifacts[0] = {path: rogueArt.path, text: rogueText};
+    expect(() => f.plan()).toThrow('Artifact chunk identity mismatch');
+});

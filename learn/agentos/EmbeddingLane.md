@@ -336,6 +336,23 @@ committed.
   the input format does not change any chunk id. Re-ingestion therefore re-embeds
   nothing. `parserVersion` **is** a hash input, which makes it the only mechanism
   that re-mints ids today, and nothing schedules it.
+- **Core-corpus chunk identity is route-scoped, and `TestSource` v2.0.0 indexes
+  bounded test outlines (`2026-12-07` contract / deploy note).** Shared-core
+  chunk hashing (`coreCorpusProfileRunner.mjs` via single-route
+  `createExtractionProfileIdentity`) binds each chunk's `extractionIdentity` to
+  its own route (`territory`, `options`, extractor `version`, and
+  `hierarchyIdentity` only when `requiresHierarchy` is true) rather than the
+  whole-repo profile, and records `routeExtractionIdentities` on each manifest
+  artifact (accepted by `coreRowRetirement*`), so adding one extractor (e.g.
+  `ThemeHookManifestSource`) re-embeds only that route (`0` untouched routes
+  re-embedded). `TestSource` v2.0.0 (`TestParser`) emits bounded file- and
+  `test.describe`-level outlines (imports, post-import JSDoc, suite headings,
+  test titles, and `[Lstart-Lend]` ranges) instead of per-test-case bodies,
+  preserving multi-tenant `query_documents(type: 'test')` while cutting core
+  test vectors ~8×; both `deploy/cloud/Dockerfile` `source-git` and
+  `source-local` (`Dockerfile.dockerignore`) now preserve `test/playwright/`
+  identically. Retiring the pre-existing August-6 legacy `neo` core rows remains
+  on `#1507` / `#419` (never mixed with routine additive sync).
 - **"Nothing is dispatched into a provider that just timed out" is a real
   guarantee, and it hangs by one thread — a caller hook that cannot throw.** The
   two local providers have different admission machinery (native Ollama: a capped
