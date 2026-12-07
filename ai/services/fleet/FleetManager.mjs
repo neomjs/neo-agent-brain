@@ -44,6 +44,7 @@ import {
 import {enrollNativeWake, readNativeWakeOptIn}           from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {prepareFleetNativeWake, resolveCodexWakeRuntime} from './prepareFleetNativeWake.mjs';
 import {matchesCodexWakeRouteConfig}                     from './codexHookLauncher.mjs';
+import {approveManagedSeatCodexHooks}                    from './codexFleetHookTrust.mjs';
 import {proveRegisteredAntigravityProject}               from './antigravityProjectRegistry.mjs';
 
 export {REPLACE_SEAT_CREDENTIAL_SCOPES};
@@ -695,6 +696,7 @@ class FleetManager extends Base {
                         dependencySkipSignal    : lifecycle.dependencySkipSignal(agentId, startSignal),
                         admissionMark,
                         prepareNativeWake,
+                        wakeBinding             : managed && declared && family === 'codex-desktop' ? {manifestPath, stateDir} : null,
                         startSignal,
                         agentId
                     });
@@ -1273,6 +1275,14 @@ class FleetManager extends Base {
                 {code: 'runtime-target-changed'});
         }
     }
+
+    /**
+     * @summary Applies explicit operator-admitted approval for Fleet's custody-verified Codex hooks.
+     * @param {Object} request `{agentId, approvals: [{slot, currentHash}]}`.
+     * @param {Object|null} [admission=null] Server-stamped operator admission.
+     * @returns {Promise<Object>} `{status: 'approved', agentId, hooks}` or `{status: 'rejected', code, reason}`.
+     */
+    approveCodexFleetHooks(request, admission = null) { return approveManagedSeatCodexHooks({manager: this, request, admission}) }
 
     /**
      * @summary Throws when the registry, or the participation the seat's identity node records, says this

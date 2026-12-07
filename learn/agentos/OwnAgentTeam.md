@@ -165,9 +165,9 @@ On a managed macOS Codex seat, the operator can restrict helpers to Luna or Terr
 {"policy":"fresh-terra-luna"}
 ```
 
-Choose **Start** in Fleet. Fleet writes the helper guard alongside its wake hook in the seat's `hooks.json`. A seat with the older inline guard in `config.toml` migrates on its next Start. Codex ties approval to the source file, so the moved guard needs one new approval even when its fingerprint matches.
+Choose **Start** in Fleet. Fleet writes the helper guard alongside its wake hook in the seat's `hooks.json` using the permanently stable, version-free `<userData>/brain/hooks/codex-hook-launcher` (`ADR 0034 §2.5`). A seat with the older inline guard or legacy `wake-artifacts-v1` command migrates on its next Start.
 
-On installation, migration or a change to the executable definition, Start reports the fingerprint that needs review. Open the selected CLI's `/hooks` in that same `CODEX_HOME`, review and trust **Require fresh Terra or Luna helpers**, then retry Start. Future Starts verify the native trust state. An already-running chat can retain its earlier settings until the seat reloads.
+On installation or migration, Start refuses fail-closed (`FLEET_CODEX_HOOK_APPROVAL_REQUIRED`) and Fleet Manager shows the pending Fleet-owned hook labels and `sha256` fingerprints directly in the cockpit (on the seat card and in Detail › Runtime). Click **Approve hooks & Start** in Fleet Manager to record your explicit one-time trust decision through Codex's native `app-server` and immediately launch the seat — no terminal commands are required. Because both hooks target the version-free host launcher, future Fleet, Brain, Electron, and helper-model updates keep that approval intact without re-prompting. An already-running chat retains its earlier settings until the seat reloads.
 
 Fleet keeps an existing supported Luna or Terra helper default and otherwise selects Luna. It updates its own marked paragraph in the seat instructions on subsequent starts. For each launch, explicitly select either family and set `fork_turns: "none"`. Give the helper the facts, file paths or symbols it needs in a brief. The guard rejects inherited history, unpinned bulk launches and resuming an unverified helper. A fresh helper still receives its ordinary system and workspace instructions.
 
