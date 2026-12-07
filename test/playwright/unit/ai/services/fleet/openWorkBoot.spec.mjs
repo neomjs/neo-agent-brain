@@ -517,4 +517,126 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         ]);
         fanout.dispose();
     });
+
+    test('didOpenWorkPulseMutate detects non-transition projection mutations and stays silent on observedAt-only steady pulses (#2178)', () => {
+        const makeRow = (overrides = {}) => ({
+            key            : 'neomjs/neo-agent-brain#2174',
+            repo           : 'neomjs/neo-agent-brain',
+            number         : 2174,
+            head           : '528b685f339959bbe9e81f56db36dae0f5d64a2e',
+            ci             : 'green',
+            verdict        : 'APPROVED',
+            mergeable      : 'UNKNOWN',
+            mergeState     : 'CLEAN',
+            draft          : false,
+            partial        : false,
+            title          : 'feat(fleet): hook approval',
+            requested      : [],
+            reviews        : [{reviewer: '@neo-gpt-euclid', state: 'APPROVED', onHead: true}],
+            opinions       : [{reviewer: '@neo-gpt-euclid', state: 'APPROVED', onHead: true, at: '2026-12-07T04:41:06Z'}],
+            blockedTargets : [],
+            targetsComplete: true,
+            observedAt     : '2026-12-07T04:45:18.573Z',
+            ...overrides
+        });
+        const makeState = ({observedAt, rows, seatReads = {}, transitions = []}) => ({
+            observedAt,
+            coverage: 'complete',
+            reason  : null,
+            detail  : null,
+            snapshot: {rows},
+            seatReads,
+            transitions
+        });
+
+        const s1 = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:45:18.573Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174'      : makeRow(),
+                'neomjs/neo-agent-institution#1164': makeRow({key: 'neomjs/neo-agent-institution#1164', repo: 'neomjs/neo-agent-institution', number: 1164, mergeable: 'MERGEABLE'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:45:18.573Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), null);
+        expect(s1.changed).toBe(true);
+
+        // 1. Steady-state pulse: only observedAt stamps and key insertion order change -> must NOT emit.
+        const sIdle = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:46:00.000Z',
+            rows      : {
+                'neomjs/neo-agent-institution#1164': makeRow({key: 'neomjs/neo-agent-institution#1164', repo: 'neomjs/neo-agent-institution', number: 1164, mergeable: 'MERGEABLE', observedAt: '2026-12-07T04:46:00.000Z'}),
+                'neomjs/neo-agent-brain#2174'      : makeRow({observedAt: '2026-12-07T04:46:00.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:46:00.000Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), s1.next);
+        expect(sIdle.changed).toBe(false);
+
+        // 2. Mergeability recovery (UNKNOWN -> MERGEABLE) with zero transitions -> MUST emit.
+        const sMergeable = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:46:18.574Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174'      : makeRow({mergeable: 'MERGEABLE', observedAt: '2026-12-07T04:46:18.574Z'}),
+                'neomjs/neo-agent-institution#1164': makeRow({key: 'neomjs/neo-agent-institution#1164', repo: 'neomjs/neo-agent-institution', number: 1164, mergeable: 'MERGEABLE', observedAt: '2026-12-07T04:46:18.574Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:46:18.574Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), sIdle.next);
+        expect(sMergeable.changed).toBe(true);
+
+        // 3. Other non-transition projection mutations: blockedTargets, targetsComplete, draft, mergeState, row vanish, seatReads refusal & token expiry.
+        const sBlocked = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:47:18.000Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174'      : makeRow({mergeable: 'MERGEABLE', blockedTargets: ['neomjs/neo-agent-brain#2170'], observedAt: '2026-12-07T04:47:18.000Z'}),
+                'neomjs/neo-agent-institution#1164': makeRow({key: 'neomjs/neo-agent-institution#1164', repo: 'neomjs/neo-agent-institution', number: 1164, mergeable: 'MERGEABLE', observedAt: '2026-12-07T04:47:18.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:47:18.000Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), sMergeable.next);
+        expect(sBlocked.changed).toBe(true);
+
+        const sTargets = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:47:48.000Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174'      : makeRow({mergeable: 'MERGEABLE', blockedTargets: ['neomjs/neo-agent-brain#2170'], targetsComplete: false, observedAt: '2026-12-07T04:47:48.000Z'}),
+                'neomjs/neo-agent-institution#1164': makeRow({key: 'neomjs/neo-agent-institution#1164', repo: 'neomjs/neo-agent-institution', number: 1164, mergeable: 'MERGEABLE', observedAt: '2026-12-07T04:47:48.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:47:48.000Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), sBlocked.next);
+        expect(sTargets.changed).toBe(true);
+
+        const sDraftAndMergeState = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:48:18.000Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174'      : makeRow({mergeable: 'MERGEABLE', blockedTargets: ['neomjs/neo-agent-brain#2170'], targetsComplete: false, draft: true, mergeState: 'BLOCKED', observedAt: '2026-12-07T04:48:18.000Z'}),
+                'neomjs/neo-agent-institution#1164': makeRow({key: 'neomjs/neo-agent-institution#1164', repo: 'neomjs/neo-agent-institution', number: 1164, mergeable: 'MERGEABLE', observedAt: '2026-12-07T04:48:18.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:48:18.000Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), sTargets.next);
+        expect(sDraftAndMergeState.changed).toBe(true);
+
+        const sVanished = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:49:18.000Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174': makeRow({mergeable: 'MERGEABLE', blockedTargets: ['neomjs/neo-agent-brain#2170'], targetsComplete: false, draft: true, mergeState: 'BLOCKED', observedAt: '2026-12-07T04:49:18.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:49:18.000Z', credentialRefusal: null, tokenExpiresAt: null}}
+        }), sDraftAndMergeState.next);
+        expect(sVanished.changed).toBe(true);
+
+        const sSeatRefusal = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:50:18.000Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174': makeRow({mergeable: 'MERGEABLE', blockedTargets: ['neomjs/neo-agent-brain#2170'], targetsComplete: false, draft: true, mergeState: 'BLOCKED', observedAt: '2026-12-07T04:50:18.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:50:18.000Z', credentialRefusal: {surface: 'forge', cause: 'expired', verdict: 'refused', status: 401, reason: 'Bad credentials'}, tokenExpiresAt: null}}
+        }), sVanished.next);
+        expect(sSeatRefusal.changed).toBe(true);
+
+        const sTokenExpiry = didOpenWorkPulseMutate(makeState({
+            observedAt: '2026-12-07T04:51:18.000Z',
+            rows      : {
+                'neomjs/neo-agent-brain#2174': makeRow({mergeable: 'MERGEABLE', blockedTargets: ['neomjs/neo-agent-brain#2170'], targetsComplete: false, draft: true, mergeState: 'BLOCKED', observedAt: '2026-12-07T04:51:18.000Z'})
+            },
+            seatReads : {'@neo-gemini-maryam': {observedAt: '2026-12-07T04:51:18.000Z', credentialRefusal: {surface: 'forge', cause: 'expired', verdict: 'refused', status: 401, reason: 'Bad credentials'}, tokenExpiresAt: '2026-12-31T00:00:00Z'}}
+        }), sSeatRefusal.next);
+        expect(sTokenExpiry.changed).toBe(true);
+    });
 });

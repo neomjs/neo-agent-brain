@@ -110,6 +110,7 @@ import {wireFleetSessionMemoriesSource}                                  from '.
 import {wireFleetWakeRoutesSource}                                       from './wireFleetWakeRoutesSource.mjs';
 import {wireOperatorComposeWriter}                                       from './wireOperatorComposeWriter.mjs';
 import {bindCurrentRuntime}                                              from './runtimeGeneration.mjs';
+import {createHash}                                                    from 'node:crypto';
 import net                                                               from 'node:net';
 import path                                                              from 'node:path';
 import {fileURLToPath}                                                   from 'node:url';
@@ -160,17 +161,34 @@ export function topicsForFleetMethod(method) {
     return []
 }
 
+const
+    stripObservedAt = (key, value) => key === 'observedAt' ? undefined : value,
+    orderedEntries  = map => map && typeof map === 'object' && !Array.isArray(map)
+        ? Object.keys(map).sort().map(key => [key, map[key]])
+        : map ?? null;
+
 /**
- * @summary Evaluates whether an open-work producer pulse produced new transitions or changed coverage/snapshot availability.
+ * @summary Evaluates whether an open-work producer pulse produced new transitions, coverage/reason changes,
+ * or any projection-visible mutation in `snapshot.rows` or `seatReads` (ignoring volatile `observedAt` stamps).
  * @param {Object|null} state
  * @param {Object|null} [previous=null]
- * @returns {{changed: Boolean, next: {coverage: String|null, reason: String|null, hasSnapshot: Boolean}}}
+ * @returns {{changed: Boolean, next: {coverage: String|null, reason: String|null, hasSnapshot: Boolean, signature: String|null}}}
  */
 export function didOpenWorkPulseMutate(state, previous = null) {
     const next = {
         coverage   : state?.coverage ?? null,
         reason     : state?.reason   ?? null,
-        hasSnapshot: Boolean(state?.snapshot)
+        hasSnapshot: Boolean(state?.snapshot),
+        signature  : state && typeof state === 'object'
+            ? createHash('sha256').update(JSON.stringify({
+                coverage   : state.coverage ?? null,
+                reason     : state.reason   ?? null,
+                detail     : state.detail   ?? null,
+                hasSnapshot: Boolean(state.snapshot),
+                rows       : orderedEntries(state.snapshot?.rows),
+                seatReads  : orderedEntries(state.seatReads)
+            }, stripObservedAt)).digest('hex')
+            : null
     };
 
     if (!state || typeof state !== 'object') {
@@ -187,7 +205,8 @@ export function didOpenWorkPulseMutate(state, previous = null) {
 
     const changed = next.coverage !== previous.coverage ||
         next.reason !== previous.reason ||
-        next.hasSnapshot !== previous.hasSnapshot;
+        next.hasSnapshot !== previous.hasSnapshot ||
+        next.signature !== previous.signature;
 
     return {changed, next}
 }
