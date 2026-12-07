@@ -134,6 +134,14 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
         expect(source).not.toMatch(/createPlaneFleetClient\(\{[^}]*assertFleetPlaneBearerClass/)
     });
 
+    test('ratchet: the dev fleet entry wires admitted-binding reads without unconditionally refusing pre-migration seat launches', () => {
+        const source = fs.readFileSync(path.join(repoRoot, 'ai/services/fleet/devFleetServer.mjs'), 'utf8');
+
+        expect(source).toMatch(/lifecycle\.readStartBindingTarget\s*=/);
+        expect(source).toMatch(/launchAdmission\.readAdmittedBinding\s*=/);
+        expect(source).not.toMatch(/launchAdmission\.requireAdmittedBinding\s*=\s*true\b/)
+    });
+
     test('readAdmittedBinding authenticates with the fleet-surface credential, validates exact target/seat/incarnation/subject, and refuses forged, mismatched, unauthorized, or missing-credential calls', async () => {
         const
             target          = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
