@@ -8,9 +8,9 @@ import aiConfig   from '../../../mcp/server/knowledge-base/config.mjs';
  * @summary Extracts knowledge chunks from the Playwright test suite.
  *
  * This source provider recursively scans the `test/playwright` directory for `.spec.mjs` files.
- * It delegates parsing to `TestParser`, which emits file- and `test.describe`-level test outlines
- * (imports, suite headings, test titles, and line ranges) so `query_documents(type: 'test')`
- * locates specs without exploding vector counts with per-test-case bodies.
+ * It delegates parsing to `TestParser`, which emits bounded file-level test outlines (imports,
+ * JSDoc, suite headings, test titles, and line ranges — plus bounded helper outlines for non-test
+ * modules) so `query_documents(type: 'test')` locates specs fairly without exploding vector counts.
  *
  * This ensures that the Knowledge Base contains a detailed map of the project's automated
  * testing capabilities, enabling agents to find relevant test cases for regression testing
@@ -101,13 +101,7 @@ class TestSource extends Base {
             const chunks = TestParser.parse(content, sourcePath);
 
             if (!chunks.length) {
-                chunks.push({
-                    type  : 'test',
-                    kind  : 'test-spec',
-                    name  : sourcePath,
-                    content,
-                    source: sourcePath
-                });
+                chunks.push(TestParser.createFallbackChunk(content, sourcePath));
             }
 
             for (const chunk of chunks) {
@@ -167,18 +161,19 @@ class TestSource extends Base {
                         }
                     }
 
-                    // Special handling for Playwright test files to split them into granular chunks
+                    // Special handling for Playwright test files to split them into bounded outline chunks
                     if (type === 'test' && ext === '.mjs') {
                         const testChunks = TestParser.parse(content, relativeEntryPath);
-                        if (testChunks.length > 0) {
-                            testChunks.forEach(chunk => {
-                                chunk.hash = createHashFn(chunk);
-                                writeStream.write(JSON.stringify(chunk) + '\n');
-                                count++;
-                            });
-                            continue; // Skip default processing
-                        }
-                        // If parsing returned no chunks (e.g. no tests found), fall through to default
+                        const emitted    = testChunks.length > 0
+                            ? testChunks
+                            : [TestParser.createFallbackChunk(content, relativeEntryPath)];
+
+                        emitted.forEach(chunk => {
+                            chunk.hash = createHashFn(chunk);
+                            writeStream.write(JSON.stringify(chunk) + '\n');
+                            count++;
+                        });
+                        continue; // Skip default processing
                     }
 
                     // Determine kind based on extension or content

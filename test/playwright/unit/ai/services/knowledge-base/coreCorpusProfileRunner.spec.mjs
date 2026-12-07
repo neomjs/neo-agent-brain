@@ -22,6 +22,8 @@ import {compileExtractionProfile,runExtractionProfile}                    from '
 import {assertNoCoreCorpusAcquisitionOverlap,createCoreCorpusProfilePlan} from '../../../../../../ai/services/knowledge-base/helpers/coreCorpusProfilePlan.mjs';
 
 import {createThemeHookManifestExtractor, loadInstalledThemeHookCompiler} from '../../../../../../ai/services/knowledge-base/source/ThemeHookManifestSource.mjs';
+import {createExtractionProfileIdentity}                                  from '../../../../../../ai/services/knowledge-base/helpers/extractionProfileContract.mjs';
+import {coreRowProtectionReason}                                          from '../../../../../../ai/scripts/maintenance/coreRowRetirementPlan.mjs';
 
 const ENGINE_REVISION = 'a'.repeat(40),
       BRAIN_REVISION  = 'b'.repeat(40),
@@ -110,6 +112,7 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             {tenantId: 'neo-shared', repoSlug: 'neo-agent-brain'}
         ]);
         expect(calls.every(call => call.opts.deleteStale === false)).toBe(true);
+        expect(calls.every(call => call.opts.replaceSourceRevisions === true)).toBe(true);
         await expect(embedCoreCorpusProfiles({...options, staleStrategy: 'shadow-swap'}))
             .rejects.toMatchObject({code: 'KB_CORE_CORPUS_STALE_DELETION_DEFERRED'});
         expect(calls).toHaveLength(2);
@@ -279,8 +282,10 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             }
         });
 
+        // Include 52 files (> batchSize 50) so Pass 1a exercises a genuine multi-batch yield without mutating aiConfig.
         const files = new Map([
             ['src/Base.mjs', 'export default class Base {}'],
+            ...Array.from({length: 50}, (_, idx) => [`src/Extra${String(idx).padStart(2, '0')}.mjs`, `export const v = ${idx};`]),
             ['test/playwright/Base.spec.mjs', 'test("base", () => {});'],
             ['resources/css/theme-base/Base.css', '--neo-token: red;']
         ]);
@@ -365,5 +370,229 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
         // Bumping TestSource version invalidates ONLY TestSource chunks, leaving ApiSource and ThemeHookManifestSource untouched.
         const changedWhenTestBumped = [...bumpedMap.entries()].filter(([key, row]) => themeMap.get(key)?.hash !== row.hash).map(([key]) => key);
         expect(changedWhenTestBumped).toEqual(['TestSource:test/playwright/Base.spec.mjs']);
+    });
+
+    test('whole-profile to route-scoped cutover preserves rows on yield, retires superseded PROFILE_ROW post-write, keeps #419 legacy rows, and reaches 0-churn steady state (#2186)', async () => {
+        const
+            DatabaseService      = (await import('../../../../../../ai/services/knowledge-base/DatabaseService.mjs')).default,
+            VectorService        = (await import('../../../../../../ai/services/knowledge-base/VectorService.mjs')).default,
+            ChromaManager        = (await import('../../../../../../ai/services/knowledge-base/ChromaManager.mjs')).default,
+            TextEmbeddingService = (await import('../../../../../../ai/services/memory-core/TextEmbeddingService.mjs')).default,
+            origGetCollection    = ChromaManager.getKnowledgeBaseCollection,
+            origEmbedTexts       = TextEmbeddingService.embedTexts;
+
+        // Minimal exact in-memory Chroma collection supporting where ($and/$eq/$in), ids, limit/offset, upsert, delete, count.
+        const store        = new Map();
+        const matchesWhere = (meta, where) => {
+            if (!where) return true;
+            if (where.$and) return where.$and.every(clause => matchesWhere(meta, clause));
+            if (where.$or)  return where.$or.some(clause => matchesWhere(meta, clause));
+            return Object.entries(where).every(([field, cond]) => {
+                if (cond && typeof cond === 'object' && '$eq' in cond) return meta?.[field] === cond.$eq;
+                if (cond && typeof cond === 'object' && '$in' in cond) return cond.$in.includes(meta?.[field]);
+                return meta?.[field] === cond
+            })
+        };
+        const memoryCollection = {
+            name: 'cutover-fixture-collection',
+            async count() { return store.size },
+            async get({where, ids, include = [], limit = 2000, offset = 0} = {}) {
+                let rows = ids
+                    ? ids.filter(id => store.has(id)).map(id => [id, store.get(id)])
+                    : [...store.entries()].filter(([, meta]) => matchesWhere(meta, where));
+                rows = rows.slice(offset, offset + limit);
+                return {
+                    ids      : rows.map(([id]) => id),
+                    metadatas: include.includes('metadatas') ? rows.map(([, meta]) => ({...meta})) : undefined
+                }
+            },
+            async upsert({ids, metadatas}) {
+                ids.forEach((id, idx) => store.set(id, {...metadatas[idx]}))
+            },
+            async delete({ids}) {
+                ids.forEach(id => store.delete(id))
+            }
+        };
+
+        const makeExtractor = (extractorId, version, type) => ({
+            extractorId,
+            version,
+            deltaSafe        : true,
+            requiresHierarchy: false,
+            normalizeOptions : options => options || {},
+            extract          : async ({context, writeStream}) => {
+                const yieldedSourcePaths = [];
+                for (const assignment of context.territory.assignments) {
+                    const sourcePath = assignment.entry.sourcePath;
+                    const text       = await context.repositoryReader.readText(sourcePath);
+                    writeStream.write(JSON.stringify({
+                        type,
+                        kind   : 'class',
+                        name   : `${extractorId}:${sourcePath}`,
+                        content: text,
+                        source : sourcePath
+                    }) + '\n');
+                    yieldedSourcePaths.push(sourcePath)
+                }
+                return {count: yieldedSourcePaths.length, yieldedSourcePaths, skippedSourcePaths: []}
+            }
+        });
+
+        // Include 52 files (> batchSize 50) so Pass 1a exercises a genuine multi-batch yield without mutating aiConfig.
+        const files = new Map([
+            ['src/Base.mjs', 'export default class Base {}'],
+            ...Array.from({length: 50}, (_, idx) => [`src/Extra${String(idx).padStart(2, '0')}.mjs`, `export const v = ${idx};`]),
+            ['test/playwright/Base.spec.mjs', 'test("base", () => {});'],
+            ['resources/css/theme-base/Base.css', '--neo-token: red;']
+        ]);
+        const makeReader = repoSlug => createRepositoryRevisionReader({
+            gitMirror: {
+                async listRevisionEntries() {
+                    return [...files.keys()].map(sourcePath => ({sourcePath, mode: '100644', type: 'blob', oid: 'f'.repeat(40)}))
+                },
+                async readRevisionBlob({sourcePath}) { return Buffer.from(files.get(sourcePath)) },
+                async prefetchRevisionBlobs() { return {status: 'local'} }
+            },
+            mirrorRoot: directory,
+            tenantId  : 'neo-shared',
+            repoSlug,
+            revision  : repoSlug === 'neo' ? ENGINE_REVISION : BRAIN_REVISION
+        });
+
+        const buildProfile = includeThemeHooks => ({
+            catalogue: createExtractorCatalogue([
+                makeExtractor('ApiSource', '1.0.0', 'src'),
+                makeExtractor('TestSource', '2.0.0', 'test'),
+                ...(includeThemeHooks ? [makeExtractor('ThemeHookManifestSource', '1.0.0', 'theme-hook')] : [])
+            ]),
+            profile: {
+                profileSchemaVersion: 1,
+                routes              : [
+                    {extractorId: 'ApiSource',  territory: {roots: ['src'], include: ['**/*.mjs']}},
+                    {extractorId: 'TestSource', territory: {roots: ['test/playwright'], include: ['**/*.mjs']}},
+                    ...(includeThemeHooks
+                        ? [{extractorId: 'ThemeHookManifestSource', territory: {roots: ['resources/css'], include: ['**/*.css']}}]
+                        : [])
+                ],
+                fallback: {action: 'exclude'}
+            }
+        });
+
+        // Seed pre-cutover whole-profile stamped row (production hash + ID) AND an un-stamped legacy row for unchanged src/Base.mjs.
+        const initial         = buildProfile(false);
+        const wholeProfileId  = createExtractionProfileIdentity({profile: initial.profile, catalogue: initial.catalogue});
+        const neoStamp        = VectorService.resolveTenantStamp({tenantId: 'neo-shared', repoSlug: 'neo'});
+        const oldProfileChunk = {
+            type              : 'src',
+            kind              : 'class',
+            name              : 'ApiSource:src/Base.mjs',
+            content           : files.get('src/Base.mjs'),
+            source            : 'node_modules/neo.mjs/src/Base.mjs',
+            sourcePath        : 'src/Base.mjs',
+            rootKind          : 'neo-workspace',
+            extractorId       : 'ApiSource',
+            extractorVersion  : '1.0.0',
+            extractionIdentity: wholeProfileId
+        };
+        oldProfileChunk.hash   = DatabaseService.createContentHash(oldProfileChunk, {
+            tenantId: 'neo-shared', repoSlug: 'neo', extractionIdentity: wholeProfileId
+        });
+        const oldStamped  = VectorService.applyTenantStamp(oldProfileChunk, neoStamp);
+        const legacyRowId = 'legacy-aug6-neo-base-row';
+        const legacyMeta  = {
+            tenantId  : 'neo-shared',
+            repoSlug  : 'neo',
+            type      : 'src',
+            kind      : 'class',
+            name      : 'ApiSource:src/Base.mjs',
+            content   : files.get('src/Base.mjs'),
+            source    : 'src/Base.mjs',
+            sourcePath: 'src/Base.mjs'
+        };
+
+        store.set(oldStamped.id, oldStamped);
+        store.set(legacyRowId, legacyMeta);
+
+        // Core-row retirement protects stamped profile rows (`PROFILE_ROW`) while leaving un-stamped legacy rows eligible (`null`).
+        expect(coreRowProtectionReason(oldStamped, {tenantId: 'neo-shared', repoSlug: 'neo'})).toBe('PROFILE_ROW');
+        expect(coreRowProtectionReason(legacyMeta, {tenantId: 'neo-shared', repoSlug: 'neo'})).toBeNull();
+
+        ChromaManager.getKnowledgeBaseCollection = async () => memoryCollection;
+        TextEmbeddingService.embedTexts          = async texts => texts.map(() => [1, 0, 0, 0]);
+
+        try {
+            const materialize = async includeThemeHooks => {
+                const {catalogue, profile} = buildProfile(includeThemeHooks);
+                const repoIdentity         = createExtractionProfileIdentity({profile, catalogue});
+                const prepared             = [];
+                for (const repoSlug of ['neo', 'neo-agent-brain']) {
+                    const reader   = makeReader(repoSlug);
+                    const compiled = await compileExtractionProfile({profile, catalogue, repositoryReader: reader});
+                    prepared.push({repoSlug, reader, compiled, extractionIdentity: repoIdentity})
+                }
+                const subDir   = await fs.mkdtemp(path.join(directory, 'cutover-'));
+                const dataPath = path.join(subDir, 'core.jsonl');
+                const manifest = await materializeCoreCorpusProfiles({
+                    dataPath,
+                    prepared,
+                    tenantId    : 'neo-shared',
+                    createHashFn: (chunk, ctx) => DatabaseService.createContentHash(chunk, ctx)
+                });
+                return {dataPath, manifest}
+            };
+
+            const run1    = await materialize(false);
+            const neoRows = (await fs.readFile(run1.manifest.artifacts[0].path, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+            const newBase = VectorService.applyTenantStamp(neoRows.find(r => r.sourcePath === 'src/Base.mjs'), neoStamp);
+            // Cutover changes the production ID once (whole-profile -> route-scoped).
+            expect(newBase.id).not.toBe(oldStamped.id);
+
+            // Pass 1a: a yielded cutover preserves BOTH old whole-profile PROFILE_ROW and un-stamped legacy row.
+            const yieldedRun = await embedCoreCorpusProfiles({
+                dataPath           : run1.dataPath,
+                brainRoot          : directory,
+                brainRevision      : BRAIN_REVISION,
+                engineReaderFactory: readerAt(ENGINE_REVISION),
+                brainReaderFactory : readerAt(BRAIN_REVISION),
+                vectorService      : VectorService,
+                shouldYield        : () => true
+            });
+            expect(yieldedRun.yielded).toBe(true);
+            expect(store.has(oldStamped.id)).toBe(true);
+            expect(store.has(legacyRowId)).toBe(true);
+
+            // Pass 1b: completed cutover embeds only the remaining 2 chunks, retires old PROFILE_ROW post-write, preserves un-stamped legacy row.
+            const cutoverRun = await embedCoreCorpusProfiles({
+                dataPath           : run1.dataPath,
+                brainRoot          : directory,
+                brainRevision      : BRAIN_REVISION,
+                engineReaderFactory: readerAt(ENGINE_REVISION),
+                brainReaderFactory : readerAt(BRAIN_REVISION),
+                vectorService      : VectorService
+            });
+            expect(cutoverRun.results[0].result.embedded).toBe(2);
+            expect(cutoverRun.results[0].result.deleted).toBe(1);
+            expect(store.has(newBase.id)).toBe(true);
+            expect(store.has(oldStamped.id)).toBe(false);
+            expect(store.has(legacyRowId)).toBe(true);
+
+            // Pass 2 (steady state): adding ThemeHookManifestSource embeds ONLY the new route (0 untouched re-embeds, 0 deletes).
+            const run2      = await materialize(true);
+            const steadyRun = await embedCoreCorpusProfiles({
+                dataPath           : run2.dataPath,
+                brainRoot          : directory,
+                brainRevision      : BRAIN_REVISION,
+                engineReaderFactory: readerAt(ENGINE_REVISION),
+                brainReaderFactory : readerAt(BRAIN_REVISION),
+                vectorService      : VectorService
+            });
+            expect(steadyRun.results[0].result.embedded).toBe(1);
+            expect(steadyRun.results[0].result.deleted).toBe(0);
+            expect(store.has(newBase.id)).toBe(true);
+            expect(store.has(legacyRowId)).toBe(true)
+        } finally {
+            ChromaManager.getKnowledgeBaseCollection = origGetCollection;
+            TextEmbeddingService.embedTexts          = origEmbedTexts
+        }
     });
 });

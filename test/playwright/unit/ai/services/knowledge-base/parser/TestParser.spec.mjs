@@ -16,7 +16,7 @@ test.describe('TestParser — bounded file and describe-level test outlines (#21
         TestParser = (await import('../../../../../../../ai/services/knowledge-base/parser/TestParser.mjs')).default;
     });
 
-    test('emits one test-suite outline per top-level describe preserving imports, nested titles, and line ranges', () => {
+    test('emits one bounded file-level test-spec outline preserving imports, multiple suites, nested titles, and line ranges', () => {
         const fixture = `/**
  * @summary Verifies Grid scrolling behavior.
  */
@@ -39,31 +39,24 @@ test.describe('Grid Selection', () => {
 `;
         const chunks = TestParser.parse(fixture, 'test/playwright/unit/grid/Virtualization.spec.mjs');
 
-        expect(chunks).toHaveLength(2);
+        expect(chunks).toHaveLength(1);
         expect(chunks[0]).toMatchObject({
             type      : 'test',
-            kind      : 'test-suite',
-            name      : 'test/playwright/unit/grid/Virtualization.spec.mjs - Grid Virtualization',
+            kind      : 'test-spec',
+            name      : 'test/playwright/unit/grid/Virtualization.spec.mjs',
             source    : 'test/playwright/unit/grid/Virtualization.spec.mjs',
             line_start: 7,
-            line_end  : 15
+            line_end  : 19
         });
         expect(chunks[0].content).toContain("import GridContainer  from '../../../src/grid/Container.mjs';");
         expect(chunks[0].content).toContain('describe: Grid Virtualization [L7-L15]');
         expect(chunks[0].content).toContain('- test: preserves anchor on resize [L8-L10]');
         expect(chunks[0].content).toContain('describe: Nested Scroll [L12-L14]');
         expect(chunks[0].content).toContain('- test: restores scrollTop after mutation [L13-L13]');
+        expect(chunks[0].content).toContain('describe: Grid Selection [L17-L19]');
+        expect(chunks[0].content).toContain('- test: selects range with shift-click [L18-L18]');
         // Never embeds full test body implementation details
         expect(chunks[0].content).not.toContain('expect(GridContainer).toBeTruthy()');
-
-        expect(chunks[1]).toMatchObject({
-            type      : 'test',
-            kind      : 'test-suite',
-            name      : 'test/playwright/unit/grid/Virtualization.spec.mjs - Grid Selection',
-            line_start: 17,
-            line_end  : 19
-        });
-        expect(chunks[1].content).toContain('- test: selects range with shift-click [L18-L18]');
     });
 
     test('emits a single test-spec outline chunk for standalone top-level tests', () => {
@@ -88,7 +81,7 @@ test('removeNode delta updates', () => {});
         expect(chunks[0].content).toContain('- test: removeNode delta updates [L5-L5]');
     });
 
-    test('bounds oversized 250-test suites into compact outline parts without exploding into 250 chunks', () => {
+    test('bounds oversized 250-test suites into strictly one compact outline chunk preserving suite headings', () => {
         const lines = [
             "import {test} from '@playwright/test';",
             "import MailboxService from '../../../../../../ai/services/memory-core/MailboxService.mjs';",
@@ -98,21 +91,22 @@ test('removeNode delta updates', () => {});
             lines.push(`    test('case ${i}: handles unread projection and task transition boundary condition', () => { const body = ${i}; });`);
         }
         lines.push('});');
+        lines.push("test.describe('MailboxService tail suite', () => { test('tail case', () => {}); });");
 
         const chunks = TestParser.parse(lines.join('\n'), 'test/playwright/unit/ai/services/memory-core/MailboxService.spec.mjs');
 
-        // Old parser emitted 251 chunks; bounded outline emits <= 6 compact parts all <= 5500 chars.
-        expect(chunks.length).toBeGreaterThanOrEqual(2);
-        expect(chunks.length).toBeLessThanOrEqual(6);
-        for (const chunk of chunks) {
-            expect(chunk.type).toBe('test');
-            expect(chunk.kind).toBe('test-suite');
-            expect(chunk.content.length).toBeLessThanOrEqual(5500);
-            expect(chunk.content).toContain('MailboxService.mjs');
-        }
+        // Old parser emitted 251+ chunks; single bounded outline prevents QueryService multi-chunk inflation.
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0].type).toBe('test');
+        expect(chunks[0].kind).toBe('test-spec');
+        expect(chunks[0].content.length).toBeLessThanOrEqual(5500);
+        expect(chunks[0].content).toContain('MailboxService.mjs');
+        expect(chunks[0].content).toContain('describe: MailboxService huge suite');
+        expect(chunks[0].content).toContain('describe: MailboxService tail suite');
+        expect(chunks[0].content).toContain('more entries');
     });
 
-    test('preserves post-import JSDoc, ignores test.describe.configure, and disambiguates duplicate suite titles (#2186)', () => {
+    test('preserves post-import JSDoc, ignores test.describe.configure, and keeps duplicate suite titles collision-free in one file outline (#2186)', () => {
         const fixture = `import {test, expect} from '@playwright/test';
 import DialogBase     from '../../../src/dialog/Base.mjs';
 
@@ -131,13 +125,64 @@ test.describe('Dialog lifecycle', () => {
 `;
         const chunks = TestParser.parse(fixture, 'test/playwright/e2e/dialog/MoveResize.spec.mjs');
 
-        expect(chunks).toHaveLength(2);
-        expect(chunks.map(c => c.name)).toEqual([
-            'test/playwright/e2e/dialog/MoveResize.spec.mjs - Dialog lifecycle (#1)',
-            'test/playwright/e2e/dialog/MoveResize.spec.mjs - Dialog lifecycle (#2)'
-        ]);
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0].name).toBe('test/playwright/e2e/dialog/MoveResize.spec.mjs');
         expect(chunks[0].content).toContain('@summary Verifies draggable and resizable dialog header toolbar behavior.');
+        expect(chunks[0].content).toContain('- test: drags by header');
+        expect(chunks[0].content).toContain('- test: resizes from south-east handle');
         expect(chunks[0].content).not.toContain('configure');
+    });
+
+    test('enforces <= 5500-char bound on individually oversized static titles and TestSource helper fallbacks (#2186)', async () => {
+        const TestSource = (await import('../../../../../../../ai/services/knowledge-base/source/TestSource.mjs')).default;
+        const hugeTitle  = 'long-title-segment-'.repeat(500);
+        const hugeSpec   = `import {test} from '@playwright/test';\ntest.describe('${hugeTitle}', () => {\n    test('${hugeTitle}', () => {});\n});\n`;
+        const specChunks = TestParser.parse(hugeSpec, 'test/playwright/unit/OversizedTitle.spec.mjs');
+
+        expect(specChunks).toHaveLength(1);
+        expect(specChunks[0].content.length).toBeLessThanOrEqual(5500);
+
+        // Helper module with zero test() calls: TestSource emits a bounded outline preserving JSDoc + exports, never raw 15 KB text.
+        const helperBody = [
+            '/** @summary Shared Playwright helper fixtures for grid scroll testing. */',
+            "import path from 'node:path';",
+            'export function createScrollFixture() {',
+            `    return '${'x'.repeat(15000)}';`,
+            '}',
+            'export class ScrollHarness {}'
+        ].join('\n');
+        const emitted = [];
+        await TestSource.extractFromRepository({
+            context: {
+                territory: {
+                    assignments: [{
+                        entry       : {sourcePath: 'test/playwright/helpers/scrollFixture.mjs'},
+                        relativePath: 'helpers/scrollFixture.mjs'
+                    }]
+                },
+                repositoryReader: {
+                    async readText() { return helperBody }
+                }
+            },
+            writeStream : {write(line) { emitted.push(JSON.parse(line)) }},
+            createHashFn: () => 'fixture-hash'
+        });
+
+        expect(emitted).toHaveLength(1);
+        expect(emitted[0]).toMatchObject({
+            type  : 'test',
+            kind  : 'test-spec',
+            name  : 'test/playwright/helpers/scrollFixture.mjs',
+            source: 'test/playwright/helpers/scrollFixture.mjs'
+        });
+        expect(emitted[0].content.length).toBeLessThanOrEqual(5500);
+        expect(emitted[0].content).toContain('@summary Shared Playwright helper fixtures for grid scroll testing.');
+        expect(emitted[0].content).toContain('export function createScrollFixture');
+        expect(emitted[0].content).toContain('export class ScrollHarness');
+
+        // Malformed oversized fallback is also strictly bounded <= 5500 chars.
+        const malformed = TestParser.createFallbackChunk('{{{ ' + 'y'.repeat(12000), 'test/playwright/broken.mjs');
+        expect(malformed.content.length).toBeLessThanOrEqual(5500);
     });
 
     test('returns empty array for helper modules with no tests and for malformed syntax', () => {

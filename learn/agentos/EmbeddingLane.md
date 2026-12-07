@@ -343,16 +343,22 @@ committed.
   its own route (`territory`, `options`, extractor `version`, and
   `hierarchyIdentity` only when `requiresHierarchy` is true) rather than the
   whole-repo profile, and records `routeExtractionIdentities` on each manifest
-  artifact (accepted by `coreRowRetirement*`), so adding one extractor (e.g.
+  artifact (accepted by `coreRowRetirement*`). **First cutover vs steady state:**
+  migrating an existing whole-profile corpus to route-scoped identities mints
+  new IDs once; `embedCoreCorpusProfiles` passes `deleteStale: false` plus
+  `replaceSourceRevisions: true` so prior whole-profile `PROFILE_ROW`s (which
+  `#419` protects because they carry `extractionIdentity`) remain preserved on
+  any yielded/failed pass and are deleted post-write only after all replacements
+  land, while un-stamped August-6 legacy `neo` rows stay untouched for
+  `#1507`/`#419`. Thereafter, adding one extractor (e.g.
   `ThemeHookManifestSource`) re-embeds only that route (`0` untouched routes
-  re-embedded). `TestSource` v2.0.0 (`TestParser`) emits bounded file- and
-  `test.describe`-level outlines (imports, post-import JSDoc, suite headings,
-  test titles, and `[Lstart-Lend]` ranges) instead of per-test-case bodies,
-  preserving multi-tenant `query_documents(type: 'test')` while cutting core
-  test vectors ~8×; both `deploy/cloud/Dockerfile` `source-git` and
-  `source-local` (`Dockerfile.dockerignore`) now preserve `test/playwright/`
-  identically. Retiring the pre-existing August-6 legacy `neo` core rows remains
-  on `#1507` / `#419` (never mixed with routine additive sync).
+  re-embedded). `TestSource` v2.0.0 (`TestParser`) emits strictly one bounded
+  (`<= 5500` char) file-level outline per test file — including bounded helper
+  fallbacks (`createFallbackChunk`) — preserving multi-tenant
+  `query_documents(type: 'test')` without multi-chunk score inflation while
+  cutting core test vectors ~11×; both `deploy/cloud/Dockerfile` `source-git`
+  and `source-local` (`Dockerfile.dockerignore`) preserve `test/playwright/`
+  identically.
 - **"Nothing is dispatched into a provider that just timed out" is a real
   guarantee, and it hangs by one thread — a caller hook that cannot throw.** The
   two local providers have different admission machinery (native Ollama: a capped

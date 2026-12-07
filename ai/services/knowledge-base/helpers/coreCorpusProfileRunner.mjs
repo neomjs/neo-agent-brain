@@ -365,10 +365,13 @@ export async function assertCurrentCoreCorpusRevisions({
 }
 
 /**
- * @summary Embeds two separately stamped core repositories without retiring legacy rows.
+ * @summary Embeds two separately stamped core repositories, replacing prior profile rows post-write without retiring legacy rows.
  *
- * Routine stale deletion requires separate migration of legacy conversation and source-code rows.
- * An explicit staleStrategy fails here so VectorService always receives `deleteStale: false`.
+ * Routine stale deletion (`deleteStale: true`) requires separate migration of legacy conversation and
+ * un-stamped core rows, so `deleteStale` stays `false` and explicit `staleStrategy` fails.
+ * Passing `replaceSourceRevisions: true` enables post-write retirement of superseded 64-hex
+ * `extractionIdentity` rows (`PROFILE_ROW`s from whole-profile cutover or route version bumps) only
+ * after all replacement chunks land, leaving un-stamped legacy rows untouched for separate retirement.
  *
  * @param {Object} options
  * @param {String} options.dataPath Resolved absolute Knowledge Base data path.
@@ -414,8 +417,9 @@ export async function embedCoreCorpusProfiles({
 
     for (const artifact of manifest.artifacts) {
         const result = await vectorService.embed(artifact.path, {
-            tenantContext: {tenantId: artifact.tenantId, repoSlug: artifact.repoSlug},
-            deleteStale  : false,
+            tenantContext         : {tenantId: artifact.tenantId, repoSlug: artifact.repoSlug},
+            deleteStale           : false,
+            replaceSourceRevisions: true,
             viaMcp,
             shouldYield
         });
