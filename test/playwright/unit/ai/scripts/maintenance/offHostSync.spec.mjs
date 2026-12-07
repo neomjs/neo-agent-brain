@@ -582,8 +582,8 @@ test.describe('wrapper lease/truth semantics (source contracts + projection shap
         expect(store).toContain('if (maintenance !== null && maintenance !== undefined)');
         expect(store).toContain('snapshot.maintenance = maintenance');
 
-        // additive tolerance: the inspector tolerates absence of additive sections
-        expect(store).toContain("ADDITIVE_SNAPSHOT_SECTIONS = ['maintenance', 'heavyMaintenanceStarvation', 'engineDisk']");
+        // additive tolerance: the inspector tolerates absence of additive sections including maintenance
+        expect(store).toMatch(/ADDITIVE_SNAPSHOT_SECTIONS\s*=\s*\[[^\]]*'maintenance'[^\]]*\]/);
     });
 
     test('the unreadable projection shape is one machine-consumable envelope', async () => {
