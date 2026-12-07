@@ -1,6 +1,7 @@
 // First, so nothing the starting shell carries reaches what the resolver binds next
 import './isolateUnitEnvironment.mjs';
 import './configTemplateResolver.mjs';
+import {formatStorageIsolationReachReport} from './runtimeStorageIsolationGuard.mjs';
 
 import {defineConfig}                             from '@playwright/test';
 import {existsSync, rmSync}                       from 'node:fs';
@@ -329,6 +330,10 @@ if (!brainPresent) {
         '[playwright.config.unit] Brain-tier set is absent or partial — skipping chroma-setup + ' +
         `unit-brain* projects. ${BRAIN_TIER_SETUP_GUIDANCE}`
     );
+}
+
+if (!process.env.TEST_WORKER_INDEX) {
+    console.info(formatStorageIsolationReachReport());
 }
 
 export default defineConfig({
