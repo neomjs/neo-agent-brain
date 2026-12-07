@@ -18,8 +18,7 @@
  *     `TIMELINE_CAP` entries. Non-comment events past the cap may also be missing
  *     and would require a GraphQL probe to confirm.
  *
- * The JSON output of this script is the input to the recovery step, which calls
- * `GH_SyncService.refetchIssuesByNumber(numbers[])` once the pagination fix lands.
+ * Recover the reported issues with `npm run ai:sync-github-workflow -- --corpus-only --refetch-issues=<n,…>`.
  *
  * Usage:
  *   node ai/scripts/diagnostics/detectTruncatedTimelines.mjs           # human report
@@ -201,7 +200,7 @@ async function main() {
     if (affected.length === 0) {
         console.log('\nNo truncation detected.');
     } else {
-        console.log(`\nRun with --json to capture the affected-set for downstream recovery via refetchIssuesByNumber().`);
+        console.log(`\nRecover them: npm run ai:sync-github-workflow -- --corpus-only --refetch-issues=${affected.map(r => r.issueNumber).join(',')}`);
     }
 }
 

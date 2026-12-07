@@ -339,8 +339,7 @@ class PullRequestSyncer extends Base {
      * the active `pulls/` directory. The sibling of `IssueSyncer.reconcileClosedIssueLocations` that was
      * missing: `SyncService` ran the issue reconcile every sync but had no pull equivalent, so
      * closed/merged PRs accumulated in active `resources/content/pulls/` — the marooning this reconciles.
-     * `migrateArchiveBuckets`' own JSDoc named it — "pulls … are a sibling follow-up on their own
-     * syncers." Run every sync, it both archives the existing backlog and keeps pulls archived going
+     * Run every sync, it both archives the existing backlog and keeps pulls archived going
      * forward; it mirrors the issue reconcile's relocate-only, archive-only, never-fetch contract.
      *
      * It scans the active **corpus** (the `pr-*.md` files on disk), NOT the sync metadata: the delta-sync
