@@ -3,16 +3,13 @@ import {constants}               from 'node:fs';
 import path                      from 'node:path';
 import {isDeepStrictEqual}       from 'node:util';
 import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
-import {deriveAgentRepoPath}     from './deriveAgentRepoPath.mjs';
 import {deriveCodexHome}         from './deriveHarnessLaunchSpec.mjs';
 import {withCodexAppServer}      from './codexAppServer.mjs';
 import {
     CODEX_HOOK_LAUNCHER_NAME,
     buildCodexHelperGuardCommand,
-    buildCodexWakeHookCommand,
     hookRefusal,
     isCanonicalPath,
-    resolveInstalledCodexHookLauncher,
     shellQuote,
     updateCodexHooksFile,
     verifyCodexHookLauncherCustody
@@ -20,38 +17,33 @@ import {
 
 /**
  * @module ai/services/fleet/codexHelperPolicy
- * @summary Fleet-owned Codex hook policy reconciliation, pre-Start trust gate (`requireCodexFleetHooks`),
- * and operator-admitted in-app approval (`approveCodexFleetHooks` / `approveManagedSeatCodexHooks`) for
- * both `PreToolUse` helper-guard and `UserPromptSubmit` wake-admission user hooks.
+ * @summary Fleet-owned Codex hook policy reconciliation and pre-Start trust verification
+ * (`requireCodexFleetHooks`) for both `PreToolUse` helper-guard and `UserPromptSubmit`
+ * wake-admission user hooks. When the host's custody-verified (`0700`/`0500` non-symlink)
+ * `codex-hook-launcher` is present, Start reconciles and natively trusts only Fleet's exact
+ * launcher hooks in `<codex-home>/hooks.json` via Codex's `app-server`, leaving project
+ * `.codex/hooks.json` and non-Fleet user hooks untouched.
  */
 
 export const HELPER_GUARD_LABEL                   = 'Require fresh Terra or Luna helpers';
 export const HELPER_GUARD_MATCHER                 = '^(Agent|((multi_agent_v[12]|collaboration|functions)[_./]*)?(spawn_agent|spawn_agents_on_csv|followup_task|resume_agent|send_input))$';
 export const WAKE_ADMISSION_LABEL                 = 'Neo Codex wake admission';
-export const CODEX_HOOK_APPROVAL_REQUIRED_CODE    = 'FLEET_CODEX_HOOK_APPROVAL_REQUIRED';
 export const CODEX_HOOK_INVENTORY_UNVERIFIED_CODE = 'FLEET_CODEX_HOOK_INVENTORY_UNVERIFIED';
-export const CODEX_FLEET_HOOK_SLOTS               = Object.freeze({helperGuard: 'helper-guard', wakeAdmission: 'wake-admission'});
 export const CODEX_HOOK_TRUSTED_STATUSES          = Object.freeze(['trusted', 'managed']);
 
 const
-    marker           = '.neo-codex-helper-policy.json',
-    policy           = 'fresh-terra-luna',
+    marker          = '.neo-codex-helper-policy.json',
+    policy          = 'fresh-terra-luna',
     // Keep the array literal below as the first helperModels assignment; the host launcher extracts it from this file.
-    helperModels     = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
-    modelSlot        = "set()  # Filled from Fleet's allowed helper models before hashing.",
-    begin            = '<!-- Fleet Codex helper policy begin -->',
-    end              = '<!-- Fleet Codex helper policy end -->',
-    instructions     = 'Choose an explicit Terra or Luna model for each helper and set fork_turns="none". Give it a short, self-contained brief with useful file paths or symbols. Keep the parent transcript out of the brief.',
-    unmarked         = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
-    earlierUnmarked  = unmarked.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
-    source           = new URL('../../scripts/lifecycle/hooks/codex/fresh-helpers.py', import.meta.url),
-    AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}$/,
-    HASH_PATTERN     = /^sha256:[a-f0-9]{64}$/,
-    VALID_SLOTS      = new Set(Object.values(CODEX_FLEET_HOOK_SLOTS)),
-    SLOT_META        = Object.freeze({
-        [CODEX_FLEET_HOOK_SLOTS.helperGuard]  : Object.freeze({eventName: 'preToolUse',       label: HELPER_GUARD_LABEL}),
-        [CODEX_FLEET_HOOK_SLOTS.wakeAdmission]: Object.freeze({eventName: 'userPromptSubmit', label: WAKE_ADMISSION_LABEL})
-    });
+    helperModels    = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+    modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
+    begin           = '<!-- Fleet Codex helper policy begin -->',
+    end             = '<!-- Fleet Codex helper policy end -->',
+    instructions    = 'Choose an explicit Terra or Luna model for each helper and set fork_turns="none". Give it a short, self-contained brief with useful file paths or symbols. Keep the parent transcript out of the brief.',
+    unmarked        = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
+    earlierUnmarked = unmarked.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
+    source          = new URL('../../scripts/lifecycle/hooks/codex/fresh-helpers.py', import.meta.url),
+    HASH_PATTERN    = /^sha256:[a-f0-9]{64}$/;
 
 const codexHomeFor = (agent, instanceRoot) => deriveCodexHome({
     harnessType : agent.harnessType,
@@ -135,92 +127,6 @@ function findExactUserHook(hooks, {hookPath, eventName, command, matcher = null,
         throw new Error('Codex returned an ambiguous or incomplete Fleet hook entry')
     }
     return matches[0]
-}
-
-/** @summary Formats a concise human-readable refusal reason without leaking local paths. */
-export function formatCodexHookRefusalReason(hooks) {
-    if (!Array.isArray(hooks) || hooks.length === 0) return 'Fleet Codex hooks need approval before Start.';
-    return hooks.length === 1
-        ? `Fleet Codex hook “${hooks[0].label}” needs approval before Start.`
-        : `${hooks.length} Fleet Codex hooks need approval before Start.`
-}
-
-/** @summary Sanitizes one pending hook descriptor so no local filesystem paths cross the wire. */
-function sanitizePendingHook(entry) {
-    if (!entry || typeof entry !== 'object' || !VALID_SLOTS.has(entry.slot) ||
-        typeof entry.currentHash !== 'string' || !entry.currentHash) return null;
-    const {eventName, label} = SLOT_META[entry.slot];
-    return {
-        slot       : entry.slot,
-        eventName,
-        label,
-        trustStatus: typeof entry.trustStatus === 'string' ? entry.trustStatus : 'untrusted',
-        enabled    : Boolean(entry.enabled),
-        currentHash: entry.currentHash
-    }
-}
-
-/** @summary Projects a Fleet Codex hook trust error into the canonical wire Start refusal envelope. */
-export function codexHookStartRefusalOf(error) {
-    if (error?.code === CODEX_HOOK_INVENTORY_UNVERIFIED_CODE) {
-        return {
-            status: 'rejected',
-            code  : CODEX_HOOK_INVENTORY_UNVERIFIED_CODE,
-            reason: 'Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.'
-        }
-    }
-    if (error?.code !== CODEX_HOOK_APPROVAL_REQUIRED_CODE) return null;
-    const hooks = (Array.isArray(error.codexHookApproval?.hooks) ? error.codexHookApproval.hooks : [])
-        .map(sanitizePendingHook).filter(Boolean);
-    return {
-        status           : 'rejected',
-        code             : CODEX_HOOK_APPROVAL_REQUIRED_CODE,
-        reason           : formatCodexHookRefusalReason(hooks),
-        codexHookApproval: {
-            canApproveInApp: Boolean(error.codexHookApproval?.canApproveInApp && hooks.length > 0 && hooks.every(h => HASH_PATTERN.test(h.currentHash))),
-            hooks
-        }
-    }
-}
-
-/** @summary Parses and strictly validates the wire payload for `approveCodexFleetHooks`. */
-export function parseApproveCodexFleetHooksRequest(params) {
-    if (!params || typeof params !== 'object' || Array.isArray(params) ||
-        Object.keys(params).sort().join(',') !== 'agentId,approvals') return null;
-    const {agentId, approvals} = params;
-    if (typeof agentId !== 'string' || !AGENT_ID_PATTERN.test(agentId) ||
-        !Array.isArray(approvals) || approvals.length === 0 || approvals.length > VALID_SLOTS.size) return null;
-
-    const seen = new Set(), normalized = [];
-    for (const item of approvals) {
-        if (!item || typeof item !== 'object' || Array.isArray(item) ||
-            Object.keys(item).sort().join(',') !== 'currentHash,slot' ||
-            !VALID_SLOTS.has(item.slot) || seen.has(item.slot) ||
-            typeof item.currentHash !== 'string' || !HASH_PATTERN.test(item.currentHash)) return null;
-        seen.add(item.slot);
-        normalized.push({slot: item.slot, currentHash: item.currentHash})
-    }
-    return {agentId, approvals: normalized}
-}
-
-/** @summary Collects sanitized pending Fleet-owned Codex hooks from a live `hooks/list` report. */
-export function collectPendingCodexFleetHooks({report, hookPath, helperCommand = null, helperMatcher = null, wakeCommand = null}) {
-    if (!report || report.errors?.length) throw new Error('Codex could not verify the installed Fleet hook declarations');
-    const pendingHooks = [], found = {helper: null, wake: null};
-    const specs = [
-        helperCommand && {key: 'helper', slot: CODEX_FLEET_HOOK_SLOTS.helperGuard, eventName: 'preToolUse', command: helperCommand, matcher: helperMatcher, missing: () => new Error('Codex could not verify the installed helper declaration')},
-        wakeCommand   && {key: 'wake',   slot: CODEX_FLEET_HOOK_SLOTS.wakeAdmission, eventName: 'userPromptSubmit', command: wakeCommand, matcher: null, missing: () => hookRefusal(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, 'Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.')}
-    ].filter(Boolean);
-
-    for (const spec of specs) {
-        const entry = findExactUserHook(report.hooks, {hookPath, eventName: spec.eventName, command: spec.command, matcher: spec.matcher});
-        if (!entry) throw spec.missing();
-        found[spec.key] = entry;
-        if (!isTrustedHook(entry)) {
-            pendingHooks.push(sanitizePendingHook({slot: spec.slot, trustStatus: entry.trustStatus, enabled: entry.enabled, currentHash: entry.currentHash}))
-        }
-    }
-    return {pendingHooks, helper: found.helper, wake: found.wake}
 }
 
 /**
@@ -318,7 +224,13 @@ export async function ensureManagedCodexHome({instanceRoot, home, create = true}
     return {configPath}
 }
 
-/** @summary Reconciles enrolled helper-guard hooks and requires explicit operator trust for all Fleet Codex hooks before Start. */
+/**
+ * @summary Reconciles Fleet-owned Codex hooks before Start and automatically records native Codex trust
+ * strictly for custody-verified (`0700`/`0500`) `codex-hook-launcher` entries in `<codex-home>/hooks.json`.
+ * Project `.codex/hooks.json` hooks and non-Fleet user hooks are never touched.
+ * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, wake command, CLI resolver, and abort signal.
+ * @returns {Promise<void>}
+ */
 export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, wakeCommand = null, signal}) {
     if (!canConfigureCodexHelpers(agent)) return;
     const enrolled = await isCodexHelperPolicyEnrolled(agent.seatHome), checkWake = Boolean(launcherPath && wakeCommand);
@@ -326,146 +238,80 @@ export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveB
     if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath);
 
     const home = codexHomeFor(agent, instanceRoot), resolvedCwd = cwd ?? agent.seatHome, hookPath = path.join(home, 'hooks.json');
-    await ensureManagedCodexHome({instanceRoot, home});
+    const {configPath} = await ensureManagedCodexHome({instanceRoot, home});
     signal?.throwIfAborted();
 
-    const {pendingHooks} = await withCodexAppServer({binary: resolveBinary(), home, cwd: resolvedCwd, signal}, async request => {
+    await withCodexAppServer({binary: resolveBinary(), home, cwd: resolvedCwd, signal}, async request => {
         let helperCommand = null;
         if (enrolled) {
             const reconciled = await reconcileCodexHelperPolicy({home, cwd: resolvedCwd, request, launcherPath});
             if (!launcherPath) {
-                return {
-                    pendingHooks: isTrustedHook(reconciled) ? [] : [sanitizePendingHook({
-                        slot: CODEX_FLEET_HOOK_SLOTS.helperGuard, trustStatus: reconciled.trustStatus,
-                        enabled: reconciled.enabled, currentHash: reconciled.fingerprint
-                    })].filter(Boolean)
+                if (!isTrustedHook(reconciled)) {
+                    throw hookRefusal(
+                        'FLEET_CODEX_HELPER_TRUST_REQUIRED',
+                        `Codex helper policy requires native review: in this seat’s /hooks, enable and trust “${HELPER_GUARD_LABEL}” (${reconciled.fingerprint}), then retry Start.`
+                    )
                 }
+                return
             }
             helperCommand = buildCodexHelperGuardCommand({launcherPath, codexHome: home})
         }
-        return collectPendingCodexFleetHooks({
-            report       : await readHooksReport(request, resolvedCwd),
-            hookPath,
-            helperCommand,
-            helperMatcher: helperCommand ? HELPER_GUARD_MATCHER : null,
-            wakeCommand  : checkWake ? wakeCommand : null
-        })
-    });
 
-    if (pendingHooks.length > 0) {
-        throw Object.assign(new Error(formatCodexHookRefusalReason(pendingHooks)), {
-            code             : CODEX_HOOK_APPROVAL_REQUIRED_CODE,
-            codexHookApproval: {canApproveInApp: Boolean(launcherPath && pendingHooks.every(h => HASH_PATTERN.test(h.currentHash))), hooks: pendingHooks}
-        })
-    }
-}
-
-/** @summary Applies explicit operator hook approvals via Codex `app-server` strictly for custody-verified Fleet user hooks. */
-export async function approveCodexFleetHooks({agent, instanceRoot, cwd, resolveBinary, launcherPath, wakeBinding = null, approvals, signal}) {
-    if (!canConfigureCodexHelpers(agent)) throw hookRefusal('codex-hook-seat-unsupported', 'This seat does not use Fleet-managed Codex hooks.');
-    if (!launcherPath) throw hookRefusal('codex-hook-launcher-unavailable', 'Version-free host Codex hook launcher is unavailable.');
-    await verifyCodexHookLauncherCustody(launcherPath);
-
-    const parsed = parseApproveCodexFleetHooksRequest({agentId: agent.id, approvals});
-    if (!parsed) throw hookRefusal('codex-hook-approval-invalid', 'Invalid Codex hook approval payload.');
-
-    const home = codexHomeFor(agent, instanceRoot), resolvedCwd = cwd ?? agent.seatHome, hookPath = path.join(home, 'hooks.json');
-    const {configPath} = await ensureManagedCodexHome({instanceRoot, home, create: false});
-
-    const targets = [];
-    for (const item of parsed.approvals) {
-        if (item.slot === CODEX_FLEET_HOOK_SLOTS.helperGuard) {
-            if (!await isCodexHelperPolicyEnrolled(agent.seatHome)) throw hookRefusal('codex-hook-not-enrolled', 'Codex helper policy is not enrolled for this seat.');
-            targets.push({...item, eventName: 'preToolUse', command: buildCodexHelperGuardCommand({launcherPath, codexHome: home})})
-        } else {
-            if (!wakeBinding || !isCanonicalPath(wakeBinding.manifestPath) || !isCanonicalPath(wakeBinding.stateDir)) {
-                throw hookRefusal('codex-hook-wake-unavailable', 'Codex wake hook binding is unavailable for this seat.')
-            }
-            targets.push({...item, eventName: 'userPromptSubmit', command: buildCodexWakeHookCommand({launcherPath, manifestPath: wakeBinding.manifestPath, stateDir: wakeBinding.stateDir, agentId: agent.id})})
+        const report = await readHooksReport(request, resolvedCwd);
+        if (!report || report.errors?.length) {
+            throw hookRefusal(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, 'Codex could not verify the installed Fleet hook declarations.')
         }
-    }
 
-    signal?.throwIfAborted();
-    const verified = await withCodexAppServer({binary: resolveBinary(), home, cwd: resolvedCwd, signal}, async request => {
-        const before = await readHooksReport(request, resolvedCwd);
-        if (!before || before.errors?.length) throw hookRefusal('codex-hook-inventory-unavailable', 'Codex could not list hooks for this seat.');
+        const specs = [
+            helperCommand && {
+                eventName: 'preToolUse',
+                command  : helperCommand,
+                matcher  : HELPER_GUARD_MATCHER,
+                missing  : () => hookRefusal(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, 'Codex could not verify the installed Fleet helper hook.')
+            },
+            checkWake && {
+                eventName: 'userPromptSubmit',
+                command  : wakeCommand,
+                matcher  : null,
+                missing  : () => hookRefusal(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, 'Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.')
+            }
+        ].filter(Boolean);
+
+        const untrusted = [];
+        for (const spec of specs) {
+            const entry = findExactUserHook(report.hooks, {hookPath, eventName: spec.eventName, command: spec.command, matcher: spec.matcher});
+            if (!entry) throw spec.missing();
+            if (!isTrustedHook(entry)) untrusted.push({spec, entry})
+        }
+        if (untrusted.length === 0) return;
+
+        for (const {entry} of untrusted) {
+            if (typeof entry.key !== 'string' || !entry.key.startsWith(`${hookPath}:`) || !HASH_PATTERN.test(entry.currentHash)) {
+                throw hookRefusal('CODEX_HOOK_TRUST_FAILED', 'Codex returned an unexpected Fleet hook key or hash.')
+            }
+        }
+
         const layer = (await request('config/read', {includeLayers: true, cwd: resolvedCwd})).layers?.find(e => e.name?.file === configPath);
-        if (!layer?.version) throw hookRefusal('codex-hook-config-unavailable', 'Missing Codex user configuration layer.');
+        if (!layer?.version) throw hookRefusal('CODEX_HOOK_TRUST_FAILED', 'Missing Codex user configuration layer.');
 
-        const edits = targets.flatMap(t => {
-            const match = findExactUserHook(before.hooks, {hookPath, eventName: t.eventName, command: t.command});
-            if (!match || typeof match.key !== 'string' || !match.key.startsWith(`${hookPath}:`)) {
-                throw hookRefusal('codex-hook-not-found', `Fleet Codex hook '${t.slot}' was not found in this seat’s hooks.json.`)
-            }
-            if (match.currentHash !== t.currentHash) {
-                throw hookRefusal('codex-hook-hash-mismatch', `Fleet Codex hook '${t.slot}' changed before approval; retry Start to review the current fingerprint.`)
-            }
-            const base = `hooks.state.${JSON.stringify(match.key)}`;
+        const edits = untrusted.flatMap(({entry}) => {
+            const base = `hooks.state.${JSON.stringify(entry.key)}`;
             return [
-                {keyPath: `${base}.trusted_hash`, value: match.currentHash, mergeStrategy: 'replace'},
+                {keyPath: `${base}.trusted_hash`, value: entry.currentHash, mergeStrategy: 'replace'},
                 {keyPath: `${base}.enabled`,      value: true,              mergeStrategy: 'replace'}
             ]
         });
-
         await request('config/batchWrite', {edits, expectedVersion: layer.version, filePath: configPath, reloadUserConfig: true});
+
         const after = await readHooksReport(request, resolvedCwd);
-        if (!after || after.errors?.length) throw hookRefusal('codex-hook-verify-failed', 'Codex could not verify hooks after approval.');
-
-        return targets.map(t => {
-            const match = findExactUserHook(after.hooks, {hookPath, eventName: t.eventName, command: t.command});
-            if (!isTrustedHook(match) || match.currentHash !== t.currentHash) {
-                throw hookRefusal('codex-hook-verify-failed', `Codex did not confirm trust for '${t.slot}'.`)
+        if (!after || after.errors?.length) {
+            throw hookRefusal('CODEX_HOOK_TRUST_FAILED', 'Codex could not verify Fleet hooks after trusting them.')
+        }
+        for (const {spec, entry} of untrusted) {
+            const verified = findExactUserHook(after.hooks, {hookPath, eventName: spec.eventName, command: spec.command, matcher: spec.matcher});
+            if (!isTrustedHook(verified) || verified.currentHash !== entry.currentHash) {
+                throw hookRefusal('CODEX_HOOK_TRUST_FAILED', 'Codex did not confirm trust for the Fleet hook.')
             }
-            return sanitizePendingHook({slot: t.slot, trustStatus: match.trustStatus, enabled: match.enabled, currentHash: match.currentHash})
-        })
-    });
-
-    return {status: 'approved', agentId: agent.id, hooks: verified}
-}
-
-/** @summary Manager-side orchestrator for operator-admitted `approveCodexFleetHooks` requests. */
-export async function approveManagedSeatCodexHooks({manager, request, admission}) {
-    if (!admission?.ownerPrincipal) return {status: 'rejected', code: 'codex-hook-operator-required', reason: 'Operator admission is required to approve Fleet Codex hooks.'};
-    const parsed = parseApproveCodexFleetHooksRequest(request);
-    if (!parsed) return {status: 'rejected', code: 'codex-hook-approval-invalid', reason: 'The Codex hook approval request is invalid.'};
-
-    const {agentId, approvals} = parsed, lifecycle = manager.getLifecycleService(), registry = lifecycle.getRegistry();
-    const agent = registry.getDefinition?.(agentId) ?? registry.getAgent(agentId);
-    if (!agent) return {status: 'rejected', code: 'codex-hook-seat-unknown', reason: `Unknown agent '${agentId}'.`};
-    if (!canConfigureCodexHelpers(agent)) return {status: 'rejected', code: 'codex-hook-seat-unsupported', reason: 'This seat does not use Fleet-managed Codex hooks.'};
-
-    return manager.withSeatHome(agentId, async () => {
-        try {
-            manager.assertStartPermitted('approveCodexFleetHooks', agentId, await manager.seatParticipation(agentId))
-        } catch (error) {
-            return {status: 'rejected', code: 'codex-hook-start-refused', reason: error.message.replace(/^(?:FleetManager\.)?approveCodexFleetHooks:\s*/, '')}
-        }
-        if (lifecycle.isRunning?.(agentId) === true) {
-            return {status: 'rejected', code: 'codex-hook-seat-running', reason: 'Stop the seat before approving Fleet Codex hooks.'}
-        }
-
-        const wakeOpts    = manager.wakeStateOptions || {};
-        const wakeBinding = isCanonicalPath(wakeOpts.wakeReceiverManifestPath) && isCanonicalPath(wakeOpts.wakeReceiverStateDir)
-            ? {manifestPath: wakeOpts.wakeReceiverManifestPath, stateDir: wakeOpts.wakeReceiverStateDir} : null;
-        let cwd = agent.seatHome;
-        if (agent.metadata?.repo?.repoSlug && isCanonicalPath(manager.getManagedRoot?.())) {
-            const candidate = deriveAgentRepoPath({managedRoot: manager.getManagedRoot(), agentId: agent.id, repoSlug: agent.metadata.repo.repoSlug});
-            try { if ((await fs.lstat(candidate)).isDirectory()) cwd = candidate } catch {}
-        }
-
-        try {
-            const launcherPath = manager.codexHookLauncherPath ?? await resolveInstalledCodexHookLauncher(lifecycle.installedRuntime);
-            return await approveCodexFleetHooks({
-                agent, instanceRoot: lifecycle.getInstanceRoot(), cwd, launcherPath, wakeBinding, approvals,
-                resolveBinary: () => {
-                    const generation = lifecycle.selectedHarnessGeneration?.(agent.harnessType);
-                    return generation ? lifecycle.harnessGenerationLaunch(agent.harnessType, generation).binaryPath
-                        : lifecycle.getHarnessBinaryPath('codex')
-                }
-            })
-        } catch (error) {
-            if (error?.isCodexHookRefusal) return {status: 'rejected', code: error.code, reason: error.message};
-            throw error
         }
     })
 }

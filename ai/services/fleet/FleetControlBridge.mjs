@@ -37,7 +37,6 @@ import {isIdentityPublicationIdentifier}                      from '../shared/id
 import {parseManagedRemovalRequest}                           from './familyLifecycleIntent.mjs';
 import {relayManualFamilyAct, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}                                from '../../../src/fleet/contract/cockpit.mjs';
-import {codexHookStartRefusalOf}                              from './codexHelperPolicy.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -459,8 +458,7 @@ async function startOutcome(start) {
 
         const bindingRefusal = admittedBindingRefusalReason(error?.code) ?? null;
         if (bindingRefusal) return {status: 'rejected', code: error.code, reason: bindingRefusal};
-        const hookRefusal = codexHookStartRefusalOf(error);
-        if (hookRefusal) return hookRefusal;
+        if (error?.isCodexHookRefusal) return {status: 'rejected', code: error.code, reason: error.message};
 
         const rejection = rejectionOf(error, START_REFUSAL_CALLERS);
 
@@ -1250,14 +1248,6 @@ class FleetControlBridge extends Base {
         const {agentId, expectedRuntimeGeneration} = request;
         return startOutcome(() => this.getManager().restartAgent(agentId, {expectedRuntimeGeneration}));
     }
-
-    /**
-     * @summary Applies explicit operator approval for Fleet's custody-verified Codex hooks before Start.
-     * @param {Object} request `{agentId, approvals: [{slot, currentHash}]}`.
-     * @param {Object|null} [admission=null] Server-stamped operator provenance.
-     * @returns {Promise<Object>} `{status: 'approved', agentId, hooks}` or `{status: 'rejected', code, reason}`.
-     */
-    approveCodexFleetHooks(request, admission = null) { return this.getManager().approveCodexFleetHooks(request, admission) }
 
     /**
      * @summary Remove an agent from the fleet — stop its process, then deregister its definition +
