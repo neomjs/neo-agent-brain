@@ -10,6 +10,7 @@ import {createExtractionProfileIdentity}                                     fro
 import {compileExtractionProfile, runExtractionProfile}                      from './extractionProfileRunner.mjs';
 import {createBrainImageRevisionReader, createInstalledEngineRevisionReader} from './imageRevisionReader.mjs';
 import {CORE_CORPUS_REPO_SLUGS, createCoreCorpusProfilePlan}                 from './coreCorpusProfilePlan.mjs';
+import {writeFileAtomic}                                                     from '../../shared/atomicFileWrite.mjs';
 
 export const CORE_CORPUS_MANIFEST_SCHEMA = 'neo.shared-core-corpus-profiles/v1';
 
@@ -259,12 +260,8 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
             schemaVersion: CORE_CORPUS_MANIFEST_SCHEMA,
             artifacts
         };
-        const stagedManifest = `${manifestPath}.${randomUUID()}.tmp`;
 
-        temporaryPaths.push(stagedManifest);
-        await fs.writeFile(stagedManifest, JSON.stringify(manifest, null, 2) + '\n', {flag: 'wx'});
-        await fs.rename(stagedManifest, manifestPath);
-        temporaryPaths.pop();
+        await writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n', {mode: 0o644});
 
         return {
             ...manifest,

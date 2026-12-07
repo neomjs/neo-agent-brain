@@ -4,8 +4,9 @@
  * and single-flight X OAuth 2.0 `offline.access` refresh-token rotation with atomic `0o600` persistence.
  */
 
-import fsPromises from 'node:fs/promises';
-import path       from 'node:path';
+import fsPromises        from 'node:fs/promises';
+import path              from 'node:path';
+import {writeFileAtomic} from '../shared/atomicFileWrite.mjs';
 
 /**
  * Closed v1 outbound publishing channels.
@@ -127,34 +128,6 @@ export function scrubSecrets(value, secrets = []) {
     return value;
 }
 
-let atomicWriteCounter = 0;
-
-/**
- * @summary Writes `payload` as formatted JSON to `filePath` via a PID/timestamp/sequence-scoped
- * temporary sibling and atomic rename with `0o600` owner-only permissions.
- * @param {Object} fsModule
- * @param {String} filePath
- * @param {*}      payload
- * @param {Number} nowMs
- * @returns {Promise<void>}
- */
-async function writeAtomic0600(fsModule, filePath, payload, nowMs) {
-    const dir     = path.dirname(filePath),
-          seq     = ++atomicWriteCounter,
-          tmpPath = `${filePath}.${process.pid}.${nowMs}.${seq}.tmp`,
-          body    = JSON.stringify(payload, null, 2);
-
-    await fsModule.mkdir(dir, {recursive: true});
-    await fsModule.writeFile(tmpPath, body, {encoding: 'utf8', mode: 0o600});
-    if (typeof fsModule.chmod === 'function') {
-        await fsModule.chmod(tmpPath, 0o600);
-    }
-    await fsModule.rename(tmpPath, filePath);
-    if (typeof fsModule.chmod === 'function') {
-        await fsModule.chmod(filePath, 0o600);
-    }
-}
-
 /**
  * @summary Creates a Fleet custody credential reader over `<userData>/brain/fleet` (or an injected
  * credentials map/directory). Tokens are read by `{channel, account}`, checked for presence,
@@ -248,7 +221,7 @@ export function createFleetCustodyStore({
         }
     }
 
-    async function persistRotatedRecord(channel, account, loaded, rotatedRecord, nowMs) {
+    async function persistRotatedRecord(channel, account, loaded, rotatedRecord) {
         if (credentials && typeof credentials === 'object') {
             if (loaded.sourceKind === 'memory-composite') {
                 credentials[loaded.key] = rotatedRecord;
@@ -281,13 +254,13 @@ export function createFleetCustodyStore({
                 }
 
                 if (!latestBundle) {
-                    await writeAtomic0600(fsModule, perAccount, rotatedRecord, nowMs);
+                    await writeFileAtomic(perAccount, JSON.stringify(rotatedRecord, null, 2), {fsModule, mode: 0o600});
                     return;
                 }
 
                 if (loaded.sourceKind === 'bundle-composite') {
                     const nextBundle = {...latestBundle, [loaded.key]: rotatedRecord};
-                    await writeAtomic0600(fsModule, bundlePath, nextBundle, nowMs);
+                    await writeFileAtomic(bundlePath, JSON.stringify(nextBundle, null, 2), {fsModule, mode: 0o600});
                     return;
                 }
 
@@ -299,11 +272,11 @@ export function createFleetCustodyStore({
                         [account]: rotatedRecord
                     }
                 };
-                await writeAtomic0600(fsModule, bundlePath, nextBundle, nowMs);
+                await writeFileAtomic(bundlePath, JSON.stringify(nextBundle, null, 2), {fsModule, mode: 0o600});
                 return;
             }
 
-            await writeAtomic0600(fsModule, loaded.filePath || perAccount, rotatedRecord, nowMs);
+            await writeFileAtomic(loaded.filePath || perAccount, JSON.stringify(rotatedRecord, null, 2), {fsModule, mode: 0o600});
         });
     }
 
@@ -876,7 +849,7 @@ export function createPublishSwitchStore({
             }
 
             if (filePath) {
-                await writeAtomic0600(fsModule, filePath, nextStoreMap, nowMs);
+                await writeFileAtomic(filePath, JSON.stringify(nextStoreMap, null, 2), {fsModule, mode: 0o600});
             }
 
             return {

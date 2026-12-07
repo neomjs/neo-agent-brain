@@ -23,7 +23,8 @@ import {
 import {
     observeUnqueuedProviderActivity
 } from '../shared/providerActivityLedger.mjs';
-import {readSecretCarrier} from '../shared/secretCarrier.mjs';
+import {readSecretCarrier}   from '../shared/secretCarrier.mjs';
+import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
 
 let openAiCompatibleEmbeddingServingProbeQueue = Promise.resolve(),
     lmsResidencyMutationQueue                  = Promise.resolve(),
@@ -1646,11 +1647,7 @@ export function createLmsReplacementFailureStore({
             return;
         }
 
-        fs.mkdirSync(path.dirname(statePath), {recursive: true});
-        const tmpPath = `${statePath}.${process.pid}.${now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-
-        fs.writeFileSync(tmpPath, JSON.stringify({schemaVersion: 1, roles}, null, 2), 'utf8');
-        fs.renameSync(tmpPath, statePath);
+        writeFileAtomicSync(statePath, JSON.stringify({schemaVersion: 1, roles}, null, 2), {mode: 0o644});
     };
 
     const normalizeEntry = (roleKey, raw) => {

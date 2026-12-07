@@ -11,6 +11,7 @@ import {
 import {
     formatGoldenPathCapturedAt
 } from './goldenPathTimestamp.mjs';
+import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -1329,13 +1330,7 @@ export function writeFocusV1Projection({projectionPath, projection} = {}) {
         throw new Error(`writeFocusV1Projection requires a ${FOCUS_V1_PROJECTION_SCHEMA} payload`);
     }
 
-    const resolvedPath = path.resolve(projectionPath);
-    const parentDir    = path.dirname(resolvedPath);
-    const tmpPath      = `${resolvedPath}.${process.pid}.${Date.now()}.tmp`;
-
-    fs.mkdirSync(parentDir, {recursive: true});
-    fs.writeFileSync(tmpPath, `${JSON.stringify(projection, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmpPath, resolvedPath);
+    const resolvedPath = writeFileAtomicSync(projectionPath, `${JSON.stringify(projection, null, 2)}\n`, {mode: 0o644});
 
     return {
         projectionPath: resolvedPath,
