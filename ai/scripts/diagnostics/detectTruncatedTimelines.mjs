@@ -18,8 +18,8 @@
  *     `TIMELINE_CAP` entries. Non-comment events past the cap may also be missing
  *     and would require a GraphQL probe to confirm.
  *
- * The JSON output of this script is the input to the recovery step, which calls
- * `GH_SyncService.refetchIssuesByNumber(numbers[])` once the pagination fix lands.
+ * Recovery refetches the reported issues with `ai:sync-github-workflow --refetch-issues`; `recoveryHint`
+ * prints that command only for the declared corpus the scan read.
  *
  * Usage:
  *   node ai/scripts/diagnostics/detectTruncatedTimelines.mjs           # human report
@@ -155,6 +155,35 @@ export function analyzeFile(filePath, raw, baseDir) {
     };
 }
 
+/**
+ * @summary Builds the recovery instruction for the affected issues.
+ *
+ * `ai:sync-github-workflow` refetches only into a declared corpus. The command is printed only when the
+ * scan read that corpus's own `<contentRoot>/<repo>/issues`; any other directory gets the inputs instead,
+ * so a printed command never targets a corpus other than the one scanned.
+ * @param {Object}   options
+ * @param {Number[]} options.numbers   The affected issue numbers.
+ * @param {String}   options.issuesDir The scanned directory.
+ * @param {Object}   [options.config=githubWorkflowConfig] Supplies `owner`, `repo` and `issueSync.contentRoot`.
+ * @returns {String}
+ */
+export function recoveryHint({numbers, issuesDir, config = githubWorkflowConfig}) {
+    const
+        {owner, repo} = config,
+        contentRoot   = config.issueSync.contentRoot,
+        refetch       = `--corpus-only --refetch-issues=${numbers.join(',')}`;
+
+    if (contentRoot && path.resolve(issuesDir) === path.resolve(contentRoot, repo, 'issues')) {
+        // POSIX single-quoting: a valid absolute root may contain spaces and apostrophes.
+        return `NEO_MCP_GITHUB_OWNER=${owner} NEO_MCP_GITHUB_REPO=${repo} ` +
+            `NEO_MCP_GITHUB_CONTENT_ROOT='${contentRoot.replaceAll("'", "'\\''")}' npm run ai:sync-github-workflow -- ${refetch}`;
+    }
+
+    return `${issuesDir} is not the declared corpus's <contentRoot>/<repo>/issues, so no command is printed: run ` +
+        `ai:sync-github-workflow ${refetch} with NEO_MCP_GITHUB_OWNER, NEO_MCP_GITHUB_REPO and ` +
+        `NEO_MCP_GITHUB_CONTENT_ROOT naming the corpus that owns it.`;
+}
+
 async function main() {
     const jsonMode  = process.argv.includes('--json');
     const issuesDir = resolveIssuesDir();
@@ -201,7 +230,7 @@ async function main() {
     if (affected.length === 0) {
         console.log('\nNo truncation detected.');
     } else {
-        console.log(`\nRun with --json to capture the affected-set for downstream recovery via refetchIssuesByNumber().`);
+        console.log(`\nRecover them:\n  ${recoveryHint({numbers: affected.map(r => r.issueNumber), issuesDir})}`);
     }
 }
 

@@ -1,10 +1,10 @@
-import {test, expect}                  from '@playwright/test';
-import {execFileSync}                  from 'node:child_process';
-import fs                              from 'node:fs';
-import os                              from 'node:os';
-import path                            from 'node:path';
-import {fileURLToPath}                 from 'node:url';
-import {analyzeFile, resolveIssuesDir} from '../../../../../../ai/scripts/diagnostics/detectTruncatedTimelines.mjs';
+import {test, expect}                                from '@playwright/test';
+import {execFileSync}                                from 'node:child_process';
+import fs                                            from 'node:fs';
+import os                                            from 'node:os';
+import path                                          from 'node:path';
+import {fileURLToPath}                               from 'node:url';
+import {analyzeFile, recoveryHint, resolveIssuesDir} from '../../../../../../ai/scripts/diagnostics/detectTruncatedTimelines.mjs';
 
 const __dirname  = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot   = path.resolve(__dirname, '../../../../../../');
@@ -147,6 +147,42 @@ test.describe('detectTruncatedTimelines — analyzeFile relative to issuesDir (#
             /detectTruncatedTimelines:.*--issues-dir/
         );
     });
+
+    test('recoveryHint prints a runnable command only for the declared corpus it scanned', () => {
+        const config = {owner: 'neomjs', repo: 'neo', issueSync: {contentRoot: '/corpus'}};
+
+        expect(recoveryHint({numbers: [7, 9], issuesDir: '/corpus/neo/issues', config})).toBe(
+            "NEO_MCP_GITHUB_OWNER=neomjs NEO_MCP_GITHUB_REPO=neo NEO_MCP_GITHUB_CONTENT_ROOT='/corpus' " +
+            'npm run ai:sync-github-workflow -- --corpus-only --refetch-issues=7,9'
+        );
+
+        // A foreign directory, or no declared corpus at all, gets the inputs, never a command.
+        for (const [issuesDir, contentRoot] of [['/elsewhere/issues', '/corpus'], ['/corpus/neo/issues', '']]) {
+            const hint = recoveryHint({numbers: [7, 9], issuesDir, config: {...config, issueSync: {contentRoot}}});
+
+            expect(hint).not.toContain('npm run');
+            expect(hint).toContain('--refetch-issues=7,9');
+            expect(hint).toContain('NEO_MCP_GITHUB_CONTENT_ROOT naming the corpus that owns it');
+        }
+    });
+
+    test('recoveryHint quotes a content root with spaces and an apostrophe for the shell', () => {
+        const
+            root   = fs.mkdtempSync(path.join(os.tmpdir(), "O'Brien Corpus ")),
+            config = {owner: 'neomjs', repo: 'neo', issueSync: {contentRoot: root}};
+
+        try {
+            const
+                hint   = recoveryHint({numbers: [7], issuesDir: path.join(root, 'neo', 'issues'), config}),
+                quoted = hint.match(/NEO_MCP_GITHUB_CONTENT_ROOT=('(?:[^']|'\\'')*')/)[1];
+
+            // `-n` parses the whole command without running it; the printf round-trip proves the value.
+            execFileSync('/bin/sh', ['-n', '-c', hint]);
+            expect(execFileSync('/bin/sh', ['-c', `printf %s ${quoted}`], {encoding: 'utf8'})).toBe(root);
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
 });
 
 test.describe('detectTruncatedTimelines — CLI against disposable fixtures (#1999)', () => {
@@ -207,6 +243,7 @@ test.describe('detectTruncatedTimelines — CLI against disposable fixtures (#19
         expect(human.stdout).toContain(`Scanned 3 active issues under ${fixtureDir}/`);
         expect(human.stdout).toContain('#2');
         expect(human.stdout).toContain('#3');
+        expect(human.stdout).toContain(`${fixtureDir} is not the declared corpus's`);
         expect(human.stdout + human.stderr).not.toMatch(/projectRoot|ReferenceError/);
 
         const json = runCli(fixtureDir, ['--json']);

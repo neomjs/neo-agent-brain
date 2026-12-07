@@ -202,14 +202,17 @@ test.describe('host-plane import reach — a store handle must be unreachable by
     }
 
     test('every module that adopts the host barrel stays store-free', () => {
-        // A PREDICATE over the population, not a census of today's five migrants. A hardcoded list
+        // A PREDICATE over the population, not a census of today's adopters. A hardcoded list
         // guards the files someone remembered and silently exempts the next adopter — which is the
         // file most likely to carry the defect. Declaring the host barrel is the membership test, so
         // a module joins this guard by the same act that makes it a host entrypoint.
         const
             aiDir       = path.join(repoRoot, 'ai'),
             cloudBarrel = path.join(repoRoot, 'ai/services.mjs'),
+            adoptsHost  = file => /from\s+'[^']*services\.host\.mjs'/.test(fs.readFileSync(file, 'utf8')),
             adopters    = [];
+
+        let scanned = 0;
 
         /**
          * @summary Collects `.mjs` files that statically import the host barrel.
@@ -228,15 +231,18 @@ test.describe('host-plane import reach — a store handle must be unreachable by
                     // the host barrel in order to re-export it, so it satisfies the membership test
                     // while legitimately reaching cloud packages — it IS the cloud root. Cloud
                     // importing host is the permitted direction; the guard exists for the reverse.
-                    /from\s+'[^']*services\.host\.mjs'/.test(fs.readFileSync(full, 'utf8'))
-                        && adopters.push(full)
+                    scanned++;
+                    adoptsHost(full) && adopters.push(full)
                 }
             }
         }
 
         collectAdopters(aiDir);
 
-        expect(adopters.length, 'the guard must have a population to guard').toBeGreaterThan(0);
+        // The population may be empty, so prove the instrument instead: the walk visits the tree, and
+        // the membership test recognizes the one real import the exclusion skips.
+        expect(scanned, 'the walk must visit the ai/ tree').toBeGreaterThan(0);
+        expect(adoptsHost(cloudBarrel), 'the membership test must match a real host-barrel import').toBe(true);
 
         const offenders = adopters
             .map(file => ({

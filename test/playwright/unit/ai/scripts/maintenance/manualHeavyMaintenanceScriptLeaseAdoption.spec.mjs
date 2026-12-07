@@ -40,18 +40,17 @@ test.describe('Manual heavy-maintenance script lease adoption', () => {
     // A census, not an exemption: review-required means the holder still needs a measured
     // checkpoint or bound. The corpus lock is intentionally not the deployment-wide lease.
     const LEASE_IMPORT_DISPOSITIONS = {
-        'lifecycle/backfill-memory-summaries.mjs'     : 'checkpoint-fixture',
-        'maintenance/ingestTenant.mjs'                : 'checkpoint-fixture',
-        'maintenance/syncGithubWorkflow.mjs'          : 'corpus-local',
-        'maintenance/syncKnowledgeBase.mjs'           : 'checkpoint-fixture',
-        'maintenance/syncTenantRepos.mjs'             : 'checkpoint-fixture',
-        'migrations/repairStaleEmbeddings.mjs'        : 'checkpoint-fixture',
-        'maintenance/backup.mjs'                      : 'review-required',
-        'maintenance/defragChromaDB.mjs'              : 'review-required',
-        'maintenance/projectCoreCorpus.mjs'           : 'review-required',
-        'maintenance/retireLegacyConversationRows.mjs': 'review-required',
-        'maintenance/retireLegacyCoreRows.mjs'        : 'review-required',
-        'runners/runSandman.mjs'                      : 'review-required'
+        'lifecycle/backfill-memory-summaries.mjs': 'checkpoint-fixture',
+        'maintenance/ingestTenant.mjs'           : 'checkpoint-fixture',
+        'maintenance/syncGithubWorkflow.mjs'     : 'corpus-local',
+        'maintenance/syncKnowledgeBase.mjs'      : 'checkpoint-fixture',
+        'maintenance/syncTenantRepos.mjs'        : 'checkpoint-fixture',
+        'migrations/repairStaleEmbeddings.mjs'   : 'checkpoint-fixture',
+        'maintenance/backup.mjs'                 : 'review-required',
+        'maintenance/defragChromaDB.mjs'         : 'review-required',
+        'maintenance/projectCoreCorpus.mjs'      : 'review-required',
+        'maintenance/retireLegacyCoreRows.mjs'   : 'review-required',
+        'runners/runSandman.mjs'                 : 'review-required'
     };
 
     const visit = (node, callback) => {
