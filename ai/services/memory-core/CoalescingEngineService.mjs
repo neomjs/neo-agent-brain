@@ -10,6 +10,7 @@ import {
     isMessageWakeFresh,
     isUrgentWakeEvent,
     partitionMessageWakesByFreshness,
+    partitionSupersededOpenWorkWakes,
     resolveCoalesceWindowMs
 } from './wakeCoalescePolicy.mjs';
 
@@ -146,6 +147,14 @@ class CoalescingEngineService extends Base {
     resolveDeliveryHold = null
 
     /**
+     * @member {Function|null} resolveOpenWork=null
+     * @protected
+     * @summary Entrypoint-injected `(recipient, {now}) => openWorkSnapshot` reader for flush-time
+     * open-work wake supersession. Fail-safe: null, incomplete/stale snapshots, or throws keep all wakes.
+     */
+    resolveOpenWork = null
+
+    /**
      * @member {Function|null} trackJob=null
      * @protected
      * @summary Entrypoint-injected `(name, fn) => Promise` that runs a timer-fired flush as the job
@@ -276,17 +285,18 @@ class CoalescingEngineService extends Base {
      * @param {Object}          [collaborators]                          Wiring, not configuration.
      * @param {Function|null}   [collaborators.resolveDeliveryReadState] `(messageId, recipient) => {readAt?}`
      * @param {Function|null}   [collaborators.resolveDeliveryHold]      `(recipient) => Boolean`
+     * @param {Function|null}   [collaborators.resolveOpenWork]          `(recipient, {now}) => Object`
      * @param {Function|null}   [collaborators.nowFn]                    `() => Number`
      * @param {Function|null}   [collaborators.setTimerFn]               `(fn, delayMs) => TimerId`
      * @param {Function|null}   [collaborators.clearTimerFn]             `(timerId) => void`
      * @param {Function|null}   [collaborators.trackJob]                 `(name, fn) => Promise`
      */
     configure({coalesceWindowSeconds, flushRefractorySeconds, flushHardCapSeconds, urgentCoalesceWindowMs, urgentFlushRefractorySeconds} = {},
-        {resolveDeliveryReadState = null, resolveDeliveryHold = null, nowFn = null, setTimerFn = null, clearTimerFn = null, trackJob = null} = {}
+        {resolveDeliveryReadState = null, resolveDeliveryHold = null, resolveOpenWork = null, nowFn = null, setTimerFn = null, clearTimerFn = null, trackJob = null} = {}
     ) {
         const values = {coalesceWindowSeconds, flushRefractorySeconds, flushHardCapSeconds, urgentCoalesceWindowMs, urgentFlushRefractorySeconds};
 
-        for (const [name, collaborator] of Object.entries({resolveDeliveryReadState, resolveDeliveryHold, nowFn, setTimerFn, clearTimerFn, trackJob})) {
+        for (const [name, collaborator] of Object.entries({resolveDeliveryReadState, resolveDeliveryHold, resolveOpenWork, nowFn, setTimerFn, clearTimerFn, trackJob})) {
             if (collaborator !== null && typeof collaborator !== 'function') {
                 throw new Error(`CoalescingEngineService.configure requires '${name}' to be a function or null`);
             }
@@ -308,6 +318,7 @@ class CoalescingEngineService extends Base {
         this.urgentRefractoryMs       = urgentFlushRefractorySeconds * 1000;
         this.resolveDeliveryReadState = resolveDeliveryReadState;
         this.resolveDeliveryHold      = resolveDeliveryHold;
+        this.resolveOpenWork          = resolveOpenWork;
         this.nowFn                    = nowFn || (() => Date.now());
         this.setTimerFn               = setTimerFn || ((fn, ms) => setTimeout(fn, ms));
         this.clearTimerFn             = clearTimerFn || (timer => clearTimeout(timer));
@@ -397,6 +408,7 @@ class CoalescingEngineService extends Base {
         if (!state) {
             state = {
                 queue               : [event],
+                queuedMeta          : new Map([[event, {queuedAt: now, canExtendOrdinary}]]),
                 timer               : null,
                 scheduledAt         : null,
                 subscription,
@@ -408,6 +420,10 @@ class CoalescingEngineService extends Base {
         } else {
             state.subscription = subscription;
             state.queue.push(event);
+            state.queuedMeta ??= new Map();
+            if (!state.queuedMeta.has(event)) {
+                state.queuedMeta.set(event, {queuedAt: now, canExtendOrdinary});
+            }
 
             if (isUrgent) {
                 state.firstUrgentQueuedAt ??= now;
@@ -718,16 +734,29 @@ class CoalescingEngineService extends Base {
         // derived `totalEvents`, source ids, digest identity, and the tail `logId` from the original
         // queue — producing a turn-priced `[WAKE] … 1 events` header with zero detail when a message
         // was read inside the coalescing window.
-        const {events: surviving, unopenableEvents} = this._reconcileMessageWakeReadState(subscription, ageAdmitted);
+        const {events: readSurviving, unopenableEvents} = this._reconcileMessageWakeReadState(subscription, ageAdmitted);
 
-        if (surviving.length === 0) {
+        if (readSurviving.length === 0) {
             // A committed read is user authority, not a delivery failure. Consume the queue without
             // dispatch/retry/refractory; the durable mailbox state is already the receipt.
             this.coalesceState.delete(subscriptionId);
             return;
         }
 
-        const hasSurvivingUrgent = surviving.some(evt => !unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now));
+        const surviving = this._reconcileSupersededOpenWorkWakes(subscription, readSurviving, now);
+
+        if (surviving.length === 0) {
+            this.coalesceState.delete(subscriptionId);
+            return;
+        }
+
+        const
+            {
+                firstQueuedAt       : effectiveFirstQueuedAt,
+                lastOrdinaryQueuedAt: effectiveLastOrdinaryAt,
+                firstUrgentQueuedAt : effectiveFirstUrgentQueuedAt,
+                hasSurvivingUrgent
+            } = this._deriveSurvivingTiming(state, surviving, unopenableEvents, now, surviving.length < queue.length);
 
         if (!force) {
             const windowMs = this._resolveWindowMs(subscription);
@@ -737,32 +766,40 @@ class CoalescingEngineService extends Base {
                 holdMs = computeUrgentFlushHoldMs({
                     now,
                     windowMs,
-                    firstUrgentQueuedAt: state.firstUrgentQueuedAt ?? firstQueuedAt,
+                    firstUrgentQueuedAt: effectiveFirstUrgentQueuedAt ?? effectiveFirstQueuedAt,
                     lastUrgentFlushAt  : this.lastUrgentFlushAtBySub.get(subscriptionId) || 0,
                     urgentRefractoryMs : this.urgentRefractoryMs,
                     capMs              : this.hardCapMs
                 });
             } else {
-                state.firstUrgentQueuedAt = null;
-
                 const
-                    lastOrdinaryAt    = state.lastOrdinaryQueuedAt ?? firstQueuedAt,
-                    debounceRemaining = windowMs === 0 ? 0 : Math.max(0, (lastOrdinaryAt + windowMs) - now),
+                    debounceRemaining = windowMs === 0 ? 0 : Math.max(0, (effectiveLastOrdinaryAt + windowMs) - now),
                     refractoryHold    = computeFlushHoldMs({
                         now,
                         windowMs,
-                        firstQueuedAt,
-                        lastFlushAt : this.lastFlushAtBySub.get(subscriptionId) || 0,
-                        refractoryMs: this.refractoryMs,
-                        capMs       : this.hardCapMs
+                        firstQueuedAt: effectiveFirstQueuedAt,
+                        lastFlushAt  : this.lastFlushAtBySub.get(subscriptionId) || 0,
+                        refractoryMs : this.refractoryMs,
+                        capMs        : this.hardCapMs
                     }),
-                    capRemaining      = windowMs === 0 ? 0 : Math.max(0, (firstQueuedAt + this.hardCapMs) - now);
+                    capRemaining      = windowMs === 0 ? 0 : Math.max(0, (effectiveFirstQueuedAt + this.hardCapMs) - now);
 
                 holdMs = Math.min(Math.max(debounceRemaining, refractoryHold), capRemaining);
             }
 
             if (holdMs > 0) {
-                state.queue       = surviving;
+                state.queue                = surviving;
+                state.firstQueuedAt        = effectiveFirstQueuedAt;
+                state.lastOrdinaryQueuedAt = hasSurvivingUrgent ? null : effectiveLastOrdinaryAt;
+                state.firstUrgentQueuedAt  = effectiveFirstUrgentQueuedAt;
+
+                if (state.queuedMeta) {
+                    const survivingSet = new Set(surviving);
+                    for (const evt of state.queuedMeta.keys()) {
+                        if (!survivingSet.has(evt)) state.queuedMeta.delete(evt);
+                    }
+                }
+
                 state.scheduledAt = now + holdMs;
                 state.timer       = this.setTimerFn(() => {
                     void this._flushFromTimer(subscriptionId);
@@ -774,7 +811,7 @@ class CoalescingEngineService extends Base {
         this.coalesceState.delete(subscriptionId);
 
         const
-            digest          = this._buildDigestEnvelope(subscription, surviving, firstQueuedAt, {
+            digest          = this._buildDigestEnvelope(subscription, surviving, effectiveFirstQueuedAt, {
                 unopenableEvents,
                 now,
                 urgent: hasSurvivingUrgent
@@ -899,6 +936,90 @@ class CoalescingEngineService extends Base {
             events: events.filter(event => !suppressed.has(event)),
             unopenableEvents
         }
+    }
+
+    /**
+     * @summary Derives effective queue timing anchors from the surviving event set after flush-time
+     * admission/suppression passes so a dropped leading event cannot force surviving events to flush
+     * on an expired deadline.
+     * @protected
+     * @param {Object}      state            Per-subscription coalescing state.
+     * @param {Object[]}    surviving        Surviving wake envelopes in arrival order.
+     * @param {Set<Object>} unopenableEvents Positively-missing MESSAGE events.
+     * @param {Number}      now              Current epoch ms.
+     * @param {Boolean}     pruned           Whether at least one queued event was dropped before delivery.
+     * @returns {{firstQueuedAt: Number, lastOrdinaryQueuedAt: Number, firstUrgentQueuedAt: Number|null, hasSurvivingUrgent: Boolean}}
+     */
+    _deriveSurvivingTiming(state, surviving, unopenableEvents, now, pruned) {
+        const hasSurvivingUrgent = surviving.some(evt => !unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now));
+
+        if (!pruned || !state.queuedMeta) {
+            return {
+                firstQueuedAt       : state.firstQueuedAt,
+                lastOrdinaryQueuedAt: state.lastOrdinaryQueuedAt ?? state.firstQueuedAt,
+                firstUrgentQueuedAt : hasSurvivingUrgent ? (state.firstUrgentQueuedAt ?? state.firstQueuedAt) : null,
+                hasSurvivingUrgent
+            }
+        }
+
+        let minQueuedAt   = Infinity,
+            maxOrdinaryAt = -Infinity,
+            minUrgentAt   = Infinity;
+
+        for (const evt of surviving) {
+            const
+                meta     = state.queuedMeta.get(evt),
+                queuedAt = meta?.queuedAt ?? state.firstQueuedAt;
+
+            if (queuedAt < minQueuedAt) minQueuedAt = queuedAt;
+
+            if (!unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now)) {
+                if (queuedAt < minUrgentAt) minUrgentAt = queuedAt;
+            } else if (meta?.canExtendOrdinary !== false && queuedAt > maxOrdinaryAt) {
+                maxOrdinaryAt = queuedAt;
+            }
+        }
+
+        const firstQueuedAt = Number.isFinite(minQueuedAt) ? minQueuedAt : state.firstQueuedAt;
+
+        return {
+            firstQueuedAt,
+            lastOrdinaryQueuedAt: Number.isFinite(maxOrdinaryAt) ? maxOrdinaryAt : firstQueuedAt,
+            firstUrgentQueuedAt : Number.isFinite(minUrgentAt) ? minUrgentAt : null,
+            hasSurvivingUrgent
+        }
+    }
+
+    /**
+     * @summary Drops queued open-work wakes provably superseded by a strictly newer, complete
+     * `openWorkCopyStore` snapshot. Fail-safe on missing reader, partial/stale snapshot, or throw.
+     * @protected
+     * @param {Object}   subscription Owning cached subscription.
+     * @param {Object[]} events       Surviving wake envelopes after age and read-state passes.
+     * @param {Number}   [now=this.nowFn()] Current epoch ms.
+     * @returns {Object[]} Surviving envelopes in arrival order.
+     */
+    _reconcileSupersededOpenWorkWakes(subscription, events, now = this.nowFn()) {
+        if (!this.resolveOpenWork || !subscription.agentIdentity) return events;
+        if (!events.some(event => event?.eventType === 'wake/sent_to_me' && event.payload?.openWork)) return events;
+
+        let openWork = null;
+
+        try {
+            openWork = this.resolveOpenWork(subscription.agentIdentity, {now})
+        } catch (error) {
+            logger.warn?.(`[CoalescingEngine] open-work lookup failed for ${subscription.agentIdentity}; keeping queued wakes: ${error.message}`);
+            return events
+        }
+
+        const {eligible, suppressed} = partitionSupersededOpenWorkWakes(events, openWork);
+
+        if (suppressed.length === 0) return events;
+
+        logger.info(`[CoalescingEngine] Suppressed ${suppressed.length} superseded open-work wake event(s) for ` +
+            `${subscription.agentIdentity || subscription.id} at flush.`);
+
+        return eligible
     }
 
     /**

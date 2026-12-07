@@ -2120,6 +2120,117 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
           expect(WakeSubscriptionService.isPullRouteDue({}, sent('normal', at(60 * 60 * 1000)))).toBe(true)
       });
 
+      test('poll-digest drops superseded open-work wakes before pending/isPullRouteDue and fails open on stale or rotation work (#2162)', async () => {
+          const {resetOpenWorkCopy, writeOpenWorkCopy} = await import('../../../../../../ai/services/memory-core/openWorkCopyStore.mjs');
+
+          resetOpenWorkCopy();
+
+          try {
+              const {subscriptionId} = insertDurableSubscription({trigger: 'SENT_TO_ME', harnessTarget: 'none'});
+              const poll             = sinceLogId => RequestContextService.run({agentIdentityNodeId: '@alice'},
+                  () => WakeSubscriptionService.pollDigest({subscriptionId, sinceLogId}));
+              const sendOpenWork = (id, {repo = 'neomjs/neo-agent-brain', number = 2160, kind = 'repair-ci', sentAt}) => {
+                  GraphService.upsertNode({
+                      id, type: 'MESSAGE', name: id,
+                      properties: {
+                          from   : '@system',
+                          to     : '@alice',
+                          subject: `[open-work:${kind}] ${repo}#${number}`,
+                          sentAt,
+                          task   : {
+                              id          : `open-work:${JSON.stringify([repo, number, 'a'.repeat(40), '@alice', kind, '2026-12-07T00:14:00Z'])}`,
+                              state       : 'Submitted',
+                              producerRole: 'fleet-open-work',
+                              kind
+                          }
+                      }
+                  });
+                  GraphService.linkNodes(id, '@alice', 'SENT_TO', 1, {});
+              };
+
+              GraphService.upsertNode({id: '@alice', type: 'AGENT', name: 'Alice', properties: {}});
+
+              const baseline = await poll();
+
+              // 1. All-superseded pull batch advances watermark with pending: 0 and stamps no lastDigestAt
+              sendOpenWork('MESSAGE:ow-superseded-1', {sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
+              const observedRecent = new Date(Date.now() - 10 * 1000).toISOString();
+              writeOpenWorkCopy('@operator', {
+                  observedAt: observedRecent,
+                  coverage  : 'complete',
+                  unobserved: 0,
+                  tracked   : ['@alice'],
+                  seats     : {'@alice': {
+                      authoredComplete: true,
+                      authored        : [{repo: 'neomjs/neo-agent-brain', number: 2160, title: 'widen', ci: 'pending', verdict: null, observedAt: observedRecent, holder: {role: 'none', kind: null}}]
+                  }}
+              }, {isAgent: () => true});
+
+              const dropped = await poll(baseline.watermark);
+
+              expect(dropped.pending).toBe(0);
+              expect(dropped.digest).toBeUndefined();
+              expect(dropped.watermark).toBeGreaterThan(baseline.watermark);
+              expect(GraphService.db.nodes.get(subscriptionId).properties.lastDigestAt).toBeUndefined();
+
+              // 2. Mixed batch: old superseded open-work wake does NOT prematurely flush a fresh peer DM
+              sendOpenWork('MESSAGE:ow-superseded-2', {sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
+              GraphService.upsertNode({
+                  id        : 'MESSAGE:ow-fresh-peer', type: 'MESSAGE', name: 'peer',
+                  properties: {from: '@bob', to: '@alice', subject: 'fresh peer note', sentAt: new Date(Date.now() - 5 * 1000).toISOString()}
+              });
+              GraphService.linkNodes('MESSAGE:ow-fresh-peer', '@alice', 'SENT_TO', 1, {});
+
+              const held = await poll(dropped.watermark);
+
+              expect(held.pending).toBe(0);
+              expect(held.reason).toContain('held by the coalescing window');
+              expect(held.watermark).toBe(dropped.watermark);
+
+              // 3. Partial coverage fails open and delivers the queued open-work wake
+              const observedPartial = new Date(Date.now() - 5 * 1000).toISOString();
+              writeOpenWorkCopy('@operator', {
+                  observedAt: observedPartial,
+                  coverage  : 'partial',
+                  unobserved: 0,
+                  tracked   : ['@alice'],
+                  seats     : {'@alice': {
+                      authoredComplete: false,
+                      authored        : [{repo: 'neomjs/neo-agent-brain', number: 2160, title: 'widen', ci: 'pending', verdict: null, observedAt: observedPartial, holder: {role: 'none', kind: null}}]
+                  }}
+              }, {isAgent: () => true});
+
+              const partialRes = await poll(dropped.watermark);
+
+              expect(partialRes.pending).toBe(2);
+              expect(partialRes.digest).toContain('2 message events');
+
+              // 4. Absent outside-rotation repair-ci and post-merge are NEVER dropped even under complete coverage
+              sendOpenWork('MESSAGE:ow-outside-rot', {repo: 'neomjs/neo', number: 99999, kind: 'repair-ci', sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
+              writeOpenWorkCopy('@operator', {
+                  observedAt: new Date().toISOString(),
+                  coverage  : 'complete',
+                  unobserved: 0,
+                  tracked   : ['@alice'],
+                  seats     : {'@alice': {authoredComplete: true, authored: [], reviewing: []}}
+              }, {isAgent: () => true});
+
+              const keptRotation = await poll(partialRes.watermark);
+
+              expect(keptRotation.pending).toBe(1);
+              expect(keptRotation.digest).toContain('[open-work:repair-ci] neomjs/neo#99999');
+
+              sendOpenWork('MESSAGE:ow-post-merge', {repo: 'neomjs/neo-agent-brain', number: 2160, kind: 'post-merge', sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
+
+              const keptPostMerge = await poll(keptRotation.watermark);
+
+              expect(keptPostMerge.pending).toBe(1);
+              expect(keptPostMerge.digest).toContain('[open-work:post-merge] neomjs/neo-agent-brain#2160')
+          } finally {
+              resetOpenWorkCopy()
+          }
+      });
+
       test('a watermark-less poll surfaces an unread receipt-backed broadcast, and not a read one', async () => {
           const {subscriptionId} = insertDurableSubscription({
               trigger      : 'SENT_TO_ME',

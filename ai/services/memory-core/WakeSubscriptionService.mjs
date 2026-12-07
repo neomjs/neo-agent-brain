@@ -40,7 +40,7 @@ import {
     unobservedComposedAxes
 } from './hostAxesStore.mjs';
 import {
-    WAKE_SETTLE_EVENT_TYPE, isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent, resolveCoalesceWindowMs
+    WAKE_SETTLE_EVENT_TYPE, groupWakeEventsByBucket, isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent, partitionSupersededOpenWorkWakes, resolveCoalesceWindowMs
 } from './wakeCoalescePolicy.mjs';
 import {
     activeWakeSubscriptionStatusSql,
@@ -2253,20 +2253,13 @@ class WakeSubscriptionService extends Base {
         // The first call establishes the watermark at head, and every later watermarked poll carries
         // the transitions. The message half — the half that HAS read state — is exactly the half that
         // can be answered from state, which is why this is the right seam to split on.
-        const {events, lastLogId} = sinceLogId
-            ? this._collectSubscriptionEvents(subscription, sinceLogId)
-            : {events: this._collectCurrentUnreadEvents(subscription), lastLogId: this._getSnapshotHead()};
-
-        const messages = [], tasks = [], permissions = [], heartbeats = [];
-
-        for (const {eventType, payload = {}} of events) {
-            if      (eventType === 'wake/sent_to_me')         messages.push({priority: 'normal', ...payload});
-            else if (eventType === 'wake/task_state_changed') tasks.push(payload);
-            else if (eventType === 'wake/permission_granted') permissions.push(payload);
-            else if (eventType === 'wake/heartbeat_pulse')    heartbeats.push(payload);
-        }
-
-        const pending = messages.length + tasks.length + permissions.length + heartbeats.length;
+        const
+            {events: rawEvents, lastLogId} = sinceLogId
+                ? this._collectSubscriptionEvents(subscription, sinceLogId)
+                : {events: this._collectCurrentUnreadEvents(subscription), lastLogId: this._getSnapshotHead()},
+            openWork                                            = ownOpenWorkOf(caller),
+            {eligible: events}                                  = partitionSupersededOpenWorkWakes(rawEvents, openWork),
+            {messages, tasks, permissions, heartbeats, pending} = groupWakeEventsByBucket(events);
 
         if (pending === 0) {
             return {
@@ -2313,7 +2306,7 @@ class WakeSubscriptionService extends Base {
         return {
             subscriptionId,
             pending,
-            digest        : buildWakeDigest(caller, {messages, tasks, permissions, heartbeats}, {openWork: ownOpenWorkOf(caller)}),
+            digest        : buildWakeDigest(caller, {messages, tasks, permissions, heartbeats}, {openWork}),
             digestPriority: messages.length > 0 ? getHighestWakePriority(messages) : 'normal',
             eventsReplayed: events.length,
             watermark     : lastLogId

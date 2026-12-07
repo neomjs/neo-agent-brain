@@ -42,26 +42,27 @@ function text(value, max = MAX_TEXT) {
 /**
  * @summary The part of a projection row a digest names, or null when the row has no repository and number.
  * @param {Object} row One row of a seat's `authored` or `reviewing` list.
- * @returns {Object|null} `{repo, number, title, ci, verdict, stale, holder: {role, kind}}`.
+ * @returns {Object|null} `{repo, number, title, ci, verdict, stale, observedAt, holder: {role, kind}}`.
  * @private
  */
 function rowOf(row) {
     if (!REPO.test(row?.repo ?? '') || !Number.isInteger(row.number) || row.number < 1) return null;
 
     return {
-        repo   : row.repo,
-        number : row.number,
-        title  : text(row.title),
-        ci     : text(row.ci, 20),
-        verdict: text(row.verdict, 40),
-        stale  : row.stale === true,
-        holder : {role: text(row.holder?.role, 20), kind: text(row.holder?.kind, 40)}
+        repo      : row.repo,
+        number    : row.number,
+        title     : text(row.title),
+        ci        : text(row.ci, 20),
+        verdict   : text(row.verdict, 40),
+        stale     : row.stale === true,
+        observedAt: typeof row.observedAt === 'string' && Number.isFinite(Date.parse(row.observedAt)) ? row.observedAt : null,
+        holder    : {role: text(row.holder?.role, 20), kind: text(row.holder?.kind, 40)}
     }
 }
 
 /**
- * @summary One seat's lists, or the reason they are refused.
- * @param {Object} work `{authored, reviewing}`.
+ * @summary One seat's lists and authored-search completeness, or the reason they are refused.
+ * @param {Object} work `{authored, reviewing, authoredComplete?}`.
  * @returns {{work?: Object, error?: String}}
  * @private
  */
@@ -76,7 +77,12 @@ function workOf(work) {
         if (lists[name].includes(null)) return {error: `${name} holds a row without a repository and number`}
     }
 
-    return {work: lists}
+    return {
+        work: {
+            ...lists,
+            authoredComplete: typeof work?.authoredComplete === 'boolean' ? work.authoredComplete : null
+        }
+    }
 }
 
 /**
@@ -88,20 +94,23 @@ function workOf(work) {
  * @param {String}      args.observedAt The producer's last pulse, an ISO time.
  * @param {String}      args.coverage   `complete`, `partial` or `stale`.
  * @param {String|null} [args.reason]   The producer's reason for a partial or stale pulse.
+ * @param {Number|null} [args.unobserved] Count of retained rows omitted by projection aging, or null when unstated.
  * @param {String[]}    args.tracked    Every seat the publication covers; one without rows reads empty.
- * @param {Object}      [args.seats]    `{[seat]: {authored, reviewing}}` for tracked seats.
+ * @param {Object}      [args.seats]    `{[seat]: {authored, reviewing, authoredComplete?}}` for tracked seats.
  * @param {Object}   options
  * @param {Function} options.isAgent `seat → Boolean`: whether the plane knows the seat as an agent identity.
  * @param {Number}   [options.now=Date.now()]
  * @returns {{publishedAt: String, tracked: Number, refused: Array<{seat: String, reason: String}>}}
  */
-export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = null, tracked, seats = {}} = {}, {isAgent, now = Date.now()}) {
+export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = null, unobserved, tracked, seats = {}} = {}, {isAgent, now = Date.now()}) {
     const refuse = message => {
         throw new Error(`Refused open-work copy: ${message}.`)
     };
 
     Number.isFinite(Date.parse(observedAt))                       || refuse('observedAt must be an ISO time');
     COVERAGES.has(coverage)                                       || refuse(`coverage must be one of ${[...COVERAGES].join(', ')}`);
+    unobserved === undefined || unobserved === null || (Number.isInteger(unobserved) && unobserved >= 0)
+                                                                  || refuse('unobserved must be a non-negative integer');
     Array.isArray(tracked) && tracked.length <= MAX_SEATS         || refuse(`tracked must list at most ${MAX_SEATS} seats`);
     tracked.every(seat => SEAT_ID.test(seat))                     || refuse('tracked must list @identities');
     seats && typeof seats === 'object' && !Array.isArray(seats)   || refuse('seats must map seats to their open work');
@@ -120,7 +129,14 @@ export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = nul
 
     const publishedAt = new Date(now).toISOString();
 
-    publications.set(publisher, {coverage, entries, observedAt, publishedAt, reason: text(reason)});
+    publications.set(publisher, {
+        coverage,
+        entries,
+        observedAt,
+        publishedAt,
+        reason    : text(reason),
+        unobserved: Number.isInteger(unobserved) ? unobserved : null
+    });
 
     return {publishedAt, tracked: entries.size, refused}
 }
@@ -168,6 +184,7 @@ export function ownOpenWorkOf(identity, {now = Date.now()} = {}) {
         publishedAt: publication.publishedAt,
         coverage   : publication.coverage,
         reason     : publication.reason,
+        unobserved : publication.unobserved,
         ...structuredClone(work)
     }
 }

@@ -41,6 +41,7 @@ import {TRUST_TIERS}                    from '../../../graph/trustTiers.mjs';
 import {normalizeAgentIdentityNodeId}   from '../../../graph/normalizeAgentIdentityNodeId.mjs';
 import ConfigBase, {PLANE_MEMBER_PATHS} from './configBase.mjs';
 import {readBackgroundDeliveryState}    from '../../../services/memory-core/MailboxService.mjs';
+import {ownOpenWorkOf}                  from '../../../services/memory-core/openWorkCopyStore.mjs';
 import {
     SUBJECT_KEY,
     isSubjectSelectionActive,
@@ -378,6 +379,7 @@ class Server extends BaseServer {
         CoalescingEngineService.configure(wakeDispatch, {
             resolveDeliveryReadState: readBackgroundDeliveryState,
             resolveDeliveryHold     : identity => WakeSubscriptionService.holdsWakesForRotation(identity),
+            resolveOpenWork         : (identity, opts) => ownOpenWorkOf(identity, opts),
             trackJob                : this.getBackgroundJobTracker()
         });
         WebhookDeliveryService.configure(wakeDispatch);

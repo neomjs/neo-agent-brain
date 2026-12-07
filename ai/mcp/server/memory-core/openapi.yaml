@@ -3890,6 +3890,11 @@ paths:
                   type: string
                   nullable: true
                   description: The producer's reason for a partial or stale pulse.
+                unobserved:
+                  type: integer
+                  minimum: 0
+                  nullable: true
+                  description: "Count of retained rows omitted from `seats` because their own observation aged past the unavailable bound."
                 tracked:
                   type: array
                   maxItems: 100
@@ -3898,7 +3903,7 @@ paths:
                   description: "Every `@identity` the publication covers. A tracked seat without rows reads as no open work, an untracked one as `untracked`."
                 seats:
                   type: object
-                  description: "`{[@identity]: {authored, reviewing}}` for tracked seats: rows `{repo, number, title, ci, verdict, stale, holder: {role, kind}}`, at most 100 per list."
+                  description: "`{[@identity]: {authored, reviewing, authoredComplete?}}` for tracked seats: rows `{repo, number, title, ci, verdict, stale, observedAt?, holder: {role, kind}}`, at most 100 per list."
       responses:
         '200':
           description: "`{publishedAt, tracked, refused}`: the entries written, and each refused identity with its reason."
@@ -3933,7 +3938,7 @@ paths:
               properties: {}
       responses:
         '200':
-          description: "`{state, observedAt, publishedAt, coverage, reason, authored, reviewing}`, or `{state, observedAt, reason}` when unavailable or untracked."
+          description: "`{state, observedAt, publishedAt, coverage, reason, unobserved, authoredComplete, authored, reviewing}`, or `{state, observedAt, reason}` when unavailable or untracked."
           content:
             application/json:
               schema:

@@ -26,6 +26,7 @@ import {
     TASK_STATE_CHANGED_ENTITY_TYPE,
     TASK_STATE_CHANGED_SCHEMA_VERSION
 } from './taskAssignmentContract.mjs';
+import {parseOpenWorkWakeIdentity} from './wakeCoalescePolicy.mjs';
 
 export {TASK_STATE_CHANGED_ENTITY_TYPE, TASK_STATE_CHANGED_SCHEMA_VERSION} from './taskAssignmentContract.mjs';
 
@@ -178,17 +179,25 @@ function isMessageWakeEligible(messageNode) {
  * @returns {Object}
  */
 function buildSentToMeInner(messageNode) {
-    const props = messageNode.properties || {};
-    return {
-        messageId     : messageNode.id,
-        from          : props.from,
-        subject       : (props.subject || '').slice(0, 200),
-        priority      : props.priority || 'normal',
-        sentAt        : props.sentAt,
-        taggedConcepts: props.taggedConcepts || [],
-        isReplyTo     : props.inReplyTo || null,
-        isBroadcast   : props.to === 'AGENT:*'
-    };
+    const
+        props    = messageNode.properties || {},
+        openWork = parseOpenWorkWakeIdentity(messageNode),
+        payload  = {
+            messageId     : messageNode.id,
+            from          : props.from,
+            subject       : (props.subject || '').slice(0, 200),
+            priority      : props.priority || 'normal',
+            sentAt        : props.sentAt,
+            taggedConcepts: props.taggedConcepts || [],
+            isReplyTo     : props.inReplyTo || null,
+            isBroadcast   : props.to === 'AGENT:*'
+        };
+
+    if (openWork) {
+        payload.openWork = openWork
+    }
+
+    return payload
 }
 
 /**
