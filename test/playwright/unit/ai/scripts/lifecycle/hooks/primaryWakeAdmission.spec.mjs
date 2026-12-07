@@ -47,7 +47,9 @@ test('verification requires trusted exact hook and same-process epoch marker', a
         const installed  = await materializeCodexWakeAdmission(options);
         const hash       = bytes => createHash('sha256').update(bytes).digest('hex');
         await fs.mkdir(path.join(stateDir, 'codex-hook-presence'), {recursive: true});
-        const startedAt = execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], {encoding: 'utf8'}).trim();
+        const startedAt = execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], {
+            encoding: 'utf8', env: {LC_ALL: 'C', TZ: 'UTC'}
+        }).trim();
         await fs.writeFile(path.join(stateDir, 'codex-hook-presence', `${threadId}.json`), JSON.stringify({sessionId: threadId, turnId: threadId,
             agentId  : '@seat', configHash: hash(await fs.readFile(installed.sourcePath)), moduleHash: hash(await fs.readFile(modulePath)),
             ancestors: [{pid: process.pid, startedAt}], observedAt: Date.now()}));
