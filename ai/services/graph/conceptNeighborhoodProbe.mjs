@@ -2,11 +2,10 @@ import {normalizeConceptKey} from './conceptSpineCanonicalization.mjs';
 
 /**
  * @module ai/services/graph/conceptNeighborhoodProbe
- * @summary Read-only concept-neighborhood reachability probe with provenance/tier output (#14474; ticket-ref-ok: owning-leaf anchor).
+ * @summary Read-only concept-neighborhood reachability probe with provenance/tier output.
  *
- * Owner contract: supply the Golden Path v2 measurement floor (epic #14472; ticket-ref-ok: parent-epic anchor) with the read-side
- * evidence that decides OQ5 (wrap-vs-replace) and feeds the OQ1 anchoring disposition — by reading
- * RAW edge rows, never the `getNeighbors` projection. The projection drops every edge property
+ * Supplies the Golden Path v2 measurement floor with read-side axis presence evidence by reading
+ * RAW edge rows rather than the `getNeighbors` projection. The projection drops every edge property
  * except `weight` (and applies RLS), so axis presence is unmeasurable through it; this probe parses
  * the stored `data` JSON per edge and distinguishes `absent-in-storage` from `absent-in-projection`.
  *
@@ -16,16 +15,16 @@ import {normalizeConceptKey} from './conceptSpineCanonicalization.mjs';
  * labels (`CONCEPT`, `FILE`, `CLASS`, `ISSUE`, `PR`, `DISCUSSION`, `ADR`) render by id. The probe
  * performs ZERO graph writes; the spec asserts it.
  *
- * Churn discipline: every raw read carries its own `readAt` ISO timestamp — two probes minutes
- * apart have disagreed on live edge state before (#14422 OQ4; ticket-ref-ok: graduation-record authority); unstamped rows are unciteable.
+ * Churn discipline: every raw read carries its own `readAt` ISO timestamp because live edge state
+ * can shift between probes minutes apart; unstamped rows are unciteable.
  */
 
 const PRIVATE_NODE_LABELS = Object.freeze(['MEMORY', 'SESSION', 'MESSAGE', 'SUMMARY']);
 
 /**
- * The four-axis annotation contract from the #14422 OQ6 graduation (ticket-ref-ok: graduation-record authority), expressed as the edge/node
- * property keys each axis may materialize under today. Presence detection only — the probe never
- * interprets values, and an empty candidate hit-set is itself the finding (`absent-in-storage`).
+ * Four-axis annotation contract expressed as the edge/node property keys each axis may materialize
+ * under today. Presence detection only — the probe never interprets values, and an empty candidate
+ * hit-set is itself the finding (`absent-in-storage`).
  */
 export const CONTRACT_AXES = Object.freeze({
     authority           : Object.freeze(['trustTier', 'authorTrust', 'userId']),
@@ -244,7 +243,7 @@ export function applyPrivacyContract(hops = []) {
  * @param {Object} options
  * @param {Object} options.graphService Bound GraphService instance.
  * @param {String} options.conceptId Any member id of the suspected cluster.
- * @param {Number} [options.scanLimit=5000] CONCEPT rows scanned (full-spine scans belong to #14502; ticket-ref-ok: sibling-leaf boundary).
+ * @param {Number} [options.scanLimit=5000] Maximum CONCEPT rows scanned (bounded for probe latency; full-spine scans live in the spine canonicalization pass).
  * @returns {Object} `{clusterKey, members: String[], readAt}`
  */
 export function findAliasCluster({graphService, conceptId, scanLimit = 5000}) {

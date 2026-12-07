@@ -29,7 +29,7 @@ import {
 
 /**
  * Hermetic GraphService fake exposing exactly the seams the probe consumes.
- * Any write-path access fails the test — the probe's zero-write contract (#14474 AC; ticket-ref-ok: owning-leaf anchor).
+ * Any write-path access fails the test, enforcing the probe's zero-write contract.
  */
 function createGraphServiceFixture({edges = [], nodes = [], failOnWrite = null} = {}) {
     const nodeMap = new Map(nodes.map(n => [n.id, n]));

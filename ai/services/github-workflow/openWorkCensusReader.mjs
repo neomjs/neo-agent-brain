@@ -62,7 +62,7 @@ export function makeOpenWorkCensusReader({query, config} = {}) {
     const fetchIssuesPage = async ({cursor = null, limit} = {}) => {
         // The census never filters by assignee, so it reads through the no-filter query: a
         // `filterBy: {assignee: null}` connection is served from GitHub's stale filtered-read
-        // path (#15603; ticket-ref-ok: measured-quirk evidence ledger), which would silently age the "current-state" census this reader exists for.
+        // path, which would silently age the current-state census this reader exists for.
         const data = await query(FETCH_ISSUES_LIST_NO_FILTER, {
             owner,
             repo,

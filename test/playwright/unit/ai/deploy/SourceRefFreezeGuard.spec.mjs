@@ -15,11 +15,9 @@ import process        from 'node:process';
  * packages whatever the channel pointed at the FIRST time the layer was built, and the build log still
  * prints the fetch command, because that is what Docker prints for a cached layer.
  *
- * Not hypothetical (ticket-ref-ok: D#16304 is the incident RECORD this spec encodes, not a tracking
- * ref — it holds the measured SHA pair below and stays true after the Discussion closes): a
- * `docker compose up -d --build --wait` against this stack was a full cache hit and moved the running
- * plane BACKWARDS (`cf5f366344` -> `c2304ea118`) while `redeployPreflight`, `--wait` health, and exit
- * code zero all reported success.
+ * Not hypothetical: an unpinned `docker compose up -d --build --wait` hit a cached source layer and
+ * moved the running plane BACKWARDS (`cf5f366344` -> `c2304ea118`) while `redeployPreflight`,
+ * `--wait` health, and exit code zero all reported success.
  *
  * ## Why this is a unit spec, and what it therefore does NOT establish
  *

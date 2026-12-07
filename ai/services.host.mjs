@@ -90,10 +90,8 @@ import NeuralLink_Config                from './mcp/server/neural-link/config.mj
 // inherited it. This file is now the single owning site: `ai/services.mjs` imports this module, so
 // the cloud root inherits the same policy without repeating the write.
 //
-// **This is preserved debt, not architecture.** ADR 0019 B4 (ticket-ref-ok: the ADR is the authority
-// that makes this a KNOWN violation rather than an oversight; without the citation "debt" is
-// unsupported) forbids runtime writes to the reactive
-// config SSOT, and this is one. It survives because deleting it changes behaviour: `configBase.mjs`
+// **This is preserved debt, not architecture.** The reactive AiConfig SSOT contract forbids
+// runtime writes to config state, and this is one. It survives because deleting it changes behaviour: `configBase.mjs`
 // defaults `autoConnect` to `true`, `ConnectionService.initAsync()` is the sole automatic caller and
 // gates on that value, and `mcp-server.mjs` — the canonical Neural Link host entrypoint — relies on
 // it. `Server.boot()` awaits `ConnectionService.ready()` and never calls `ensureBridgeAndConnect()`

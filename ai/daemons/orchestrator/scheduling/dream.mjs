@@ -155,10 +155,8 @@ export function getDueTask({state, now, dreamIntervalMs, dreamOverflowThreshold,
         };
     }
 
-    // Starvation-breaker (ticket-ref-ok: #14708 owning-leaf anchor): neither the periodic cadence nor the
-    // cooldown-gated / contention-yielding catch-up has fired, but an undigested backlog is stuck while REM
-    // is stale — the exact stall the consolidation-liveness watchdog alarms on. A bounded max-deferral guard,
-    // NOT a cooldown removal — two guards keep it honest:
+    // Starvation-breaker: when neither periodic cadence nor cooldown-gated catch-up has fired while an
+    // undigested backlog is stuck and REM is stale, force one bounded cycle. Two guards keep it honest:
     //   - staleOrNeverSucceeded: a long-stale success OR lastSuccessAt===null. The null case is the S4
     //     scenario itself — a restart that nulls task state must NOT lock the breaker out of its own
     //     motivating condition (post-restart starvation), so no-success-yet + backlog counts as starved.
