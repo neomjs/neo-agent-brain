@@ -423,6 +423,16 @@ test.describe('a failed turn neither loses its wake nor leaves the seat deaf', (
         expect(firstAfterOverloaded.sleeps).toEqual([MAX_BACKOFF_MS]);
         expect(readState().failure).toEqual({error: 'rate_limit', count: 8, rateLimitCount: 1});
 
+        // A persisted legacy record lacking rateLimitCount (e.g. 6 overloaded + 1 rate_limit from base)
+        // stays capped at MAX_BACKOFF_MS (120s) until consecutive rate_limit turns build a real streak
+        writeState({...delivered, failure: {error: 'rate_limit', count: 7}});
+        for (const [expectedSleep, expectedStreak] of [[MAX_BACKOFF_MS, 2], [MAX_BACKOFF_MS, 3], [MAX_BACKOFF_MS, 4], [240_000, 5]]) {
+            const turn = await listen({event: 'StopFailure', error: 'rate_limit', answers: [{pending: 1, digest: 'D', watermark: 11}]});
+
+            expect(turn.sleeps).toEqual([expectedSleep]);
+            expect(readState().failure).toEqual({error: 'rate_limit', count: 6 + expectedStreak, rateLimitCount: expectedStreak})
+        }
+
         // Non-quota failures stay capped at 120s and break a prior rate_limit streak
         writeState({...delivered, failure: {error: 'rate_limit', count: 7, rateLimitCount: 7}});
         const overloaded = await listen({event: 'StopFailure', error: 'overloaded', answers: [{pending: 1, digest: 'D', watermark: 11}]});

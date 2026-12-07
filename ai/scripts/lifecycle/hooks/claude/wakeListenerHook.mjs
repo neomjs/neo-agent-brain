@@ -127,11 +127,14 @@ export function settleTurn({error, owns, record, sessionId}) {
         }
     }
 
-    const prior          = record?.failure,
-          count          = (prior?.count ?? 0) + 1,
-          rateLimitCount = error === 'rate_limit'
-              ? (prior?.error === 'rate_limit' ? (prior.rateLimitCount ?? prior.count ?? 0) : 0) + 1
-              : undefined;
+    const prior = record?.failure,
+          count = (prior?.count ?? 0) + 1,
+          // A legacy record without `rateLimitCount` only proves its last failure was `rate_limit`,
+          // not that earlier failures in `count` were too, so seed its consecutive streak at 1.
+          priorStreak    = prior?.error === 'rate_limit'
+              ? (Number.isInteger(prior.rateLimitCount) && prior.rateLimitCount > 0 ? prior.rateLimitCount : 1)
+              : 0,
+          rateLimitCount = error === 'rate_limit' ? priorStreak + 1 : undefined;
 
     return {
         ...(mine ? {watermark: record.delivered.from, delivered: undefined} : {}),
