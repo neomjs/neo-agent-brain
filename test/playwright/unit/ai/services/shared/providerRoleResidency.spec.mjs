@@ -405,10 +405,16 @@ test.describe('providerRoleResidency (#461)', () => {
             ],
             fetchFn: async () => makeResponse({
                 body: {
-                    models: [{
-                        key             : 'google/gemma-4-26b-a4b',
-                        loaded_instances: [{id: 'google/gemma-4-26b-a4b', config: {context_length: 131072}}]
-                    }]
+                    models: [
+                        {
+                            key             : 'google/gemma-4-26b-a4b',
+                            loaded_instances: [{id: 'google/gemma-4-26b-a4b', config: {context_length: 131072}}]
+                        },
+                        {
+                            key             : 'text-embedding-qwen3-embedding-8b',
+                            loaded_instances: [{id: 'text-embedding-qwen3-embedding-8b', config: {context_length: 32768}}]
+                        }
+                    ]
                 }
             })
         });
@@ -712,5 +718,271 @@ test.describe('providerRoleResidency (#461)', () => {
             expect(payload.posture).toBe('clear');
             expect(payload.advisories).toEqual([]);
         }
+    });
+
+    test('Cycle-1 RA-1: conflicting or unrelated loopback CLI inventory never alters HTTP endpoint membership or shape', async () => {
+        const makeRoles = model => ({
+            chat: {
+                role: 'chat', provider: 'openAiCompatible', host: 'http://127.0.0.1:1234',
+                model, requiredContextLength: 32768, apiKey: null, apiKeyError: null
+            },
+            embedding: {
+                role: 'embedding', provider: 'gemini', host: null,
+                model: 'gemini-embedding-001', requiredContextLength: null, apiKey: null, apiKeyError: null
+            }
+        });
+
+        const httpWithModelA = async url => {
+            if (url === 'http://127.0.0.1:1234/api/v1/models') {
+                return {
+                    ok    : true,
+                    status: 200,
+                    json  : async () => ({
+                        models: [{
+                            key             : 'model-a',
+                            loaded_instances: [{id: 'model-a', config: {context_length: 32768}}]
+                        }]
+                    })
+                }
+            }
+            return {ok: false, status: 404, json: async () => ({})}
+        };
+
+        // Disagreeing CLI returning only model-b must NOT mark HTTP-resident model-a missing
+        const conflictObs = await observeProviderRoleResidency({
+            roles                 : makeRoles('model-a'),
+            timeoutMs             : 2000,
+            fetchFn               : httpWithModelA,
+            fetchLmsLoadedModelsFn: async () => [{id: 'model-b', modelKey: 'model-b', contextLength: 32768, ttlMs: null}],
+            now                   : () => NOW_MS
+        });
+        expect(conflictObs.roles.chat).toMatchObject({
+            state        : 'resident',
+            contextLength: 32768,
+            pinned       : null,
+            adapter      : 'lm-studio'
+        });
+
+        // Empty HTTP endpoint + non-empty CLI must NOT fabricate residency for model-b
+        const emptyHttpObs = await observeProviderRoleResidency({
+            roles    : makeRoles('model-b'),
+            timeoutMs: 2000,
+            fetchFn  : async url => url === 'http://127.0.0.1:1234/api/v1/models'
+                ? {ok: true, status: 200, json: async () => ({models: []})}
+                : {ok: false, status: 404, json: async () => ({})},
+            fetchLmsLoadedModelsFn: async () => [{id: 'model-b', modelKey: 'model-b', contextLength: 32768, ttlMs: null}],
+            now                   : () => NOW_MS
+        });
+        expect(emptyHttpObs.roles.chat.state).toBe('missing');
+
+        // Shape-disagreeing CLI must NOT override HTTP contextLength or attribute pinned
+        const shapeConflictObs = await observeProviderRoleResidency({
+            roles                 : makeRoles('model-a'),
+            timeoutMs             : 2000,
+            fetchFn               : httpWithModelA,
+            fetchLmsLoadedModelsFn: async () => [{id: 'model-a', modelKey: 'model-a', contextLength: 4096, ttlMs: null}],
+            now                   : () => NOW_MS
+        });
+        expect(shapeConflictObs.roles.chat).toMatchObject({
+            state        : 'resident',
+            contextLength: 32768,
+            pinned       : null
+        });
+
+        // 1:1 matching CLI inventory attributes pin metadata while keeping HTTP shape
+        const matchedCliObs = await observeProviderRoleResidency({
+            roles                 : makeRoles('model-a'),
+            timeoutMs             : 2000,
+            fetchFn               : httpWithModelA,
+            fetchLmsLoadedModelsFn: async () => [{id: 'model-a', modelKey: 'model-a', contextLength: 32768, ttlMs: null}],
+            now                   : () => NOW_MS
+        });
+        expect(matchedCliObs.roles.chat).toMatchObject({
+            state        : 'resident',
+            contextLength: 32768,
+            pinned       : true,
+            ttlMs        : null
+        });
+    });
+
+    test('Cycle-1 RA-2: LM Studio HTTP null vs omitted vs malformed TTL and Ollama omitted/malformed expiry', () => {
+        // LM Studio v1 HTTP -> classifier: explicit null => pinned: true; omitted / malformed / negative => pinned: null
+        const v1Null = parseLmStudioV1Models({
+            models: [{key: 'm1', loaded_instances: [{id: 'm1', config: {context_length: 32768}, ttl_ms: null}]}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v1Null, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: true, ttlMs: null});
+
+        const v1Omitted = parseLmStudioV1Models({
+            models: [{key: 'm1', loaded_instances: [{id: 'm1', config: {context_length: 32768}}]}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v1Omitted, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: null, ttlMs: null});
+
+        const v1Malformed = parseLmStudioV1Models({
+            models: [{key: 'm1', loaded_instances: [{id: 'm1', config: {context_length: 32768}, ttl_ms: 'bad'}]}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v1Malformed, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: null, ttlMs: null});
+
+        const v1Negative = parseLmStudioV1Models({
+            models: [{key: 'm1', loaded_instances: [{id: 'm1', config: {context_length: 32768}, ttl_ms: -5}]}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v1Negative, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: null, ttlMs: null});
+
+        // LM Studio v0 HTTP -> classifier: explicit null => pinned: true; omitted / malformed => pinned: null
+        const v0Null = parseLmStudioV0Models({
+            data: [{id: 'm1', state: 'loaded', loaded_context_length: 32768, ttl_ms: null}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v0Null, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: true, ttlMs: null});
+
+        const v0Omitted = parseLmStudioV0Models({
+            data: [{id: 'm1', state: 'loaded', loaded_context_length: 32768}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v0Omitted, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: null, ttlMs: null});
+
+        const v0Malformed = parseLmStudioV0Models({
+            data: [{id: 'm1', state: 'loaded', loaded_context_length: 32768, ttl_ms: 'forever'}]
+        });
+        expect(classifyLmStudioRoleResidency({
+            role: 'chat', model: 'm1', loadedModels: v0Malformed, requiredContextLength: 32768, observedAt: NOW_ISO
+        })).toMatchObject({state: 'resident', pinned: null, ttlMs: null});
+
+        // Ollama /api/ps -> classifier: omitted or unparsable expires_at MUST NOT claim pinned: true
+        const ollamaOmitted = parseOllamaPsModels({
+            models: [{name: 'qwen3:8b', context_length: 32768}]
+        });
+        expect(classifyOllamaRoleResidency({
+            role: 'chat', model: 'qwen3:8b', runningModels: ollamaOmitted, requiredContextLength: 32768, observedAt: NOW_ISO, nowMs: NOW_MS
+        })).toMatchObject({state: 'resident', pinned: null, expiresAt: null});
+
+        const ollamaMalformed = parseOllamaPsModels({
+            models: [{name: 'qwen3:8b', context_length: 32768, expires_at: 'not-a-timestamp'}]
+        });
+        expect(classifyOllamaRoleResidency({
+            role: 'chat', model: 'qwen3:8b', runningModels: ollamaMalformed, requiredContextLength: 32768, observedAt: NOW_ISO, nowMs: NOW_MS
+        })).toMatchObject({state: 'resident', pinned: null, expiresAt: 'not-a-timestamp'});
+
+        // Recognized Ollama pin sentinel still yields pinned: true
+        const ollamaPinned = parseOllamaPsModels({
+            models: [{name: 'qwen3:8b', context_length: 32768, expires_at: '0001-01-01T00:00:00Z'}]
+        });
+        expect(classifyOllamaRoleResidency({
+            role: 'chat', model: 'qwen3:8b', runningModels: ollamaPinned, requiredContextLength: 32768, observedAt: NOW_ISO, nowMs: NOW_MS
+        })).toMatchObject({state: 'resident', pinned: true});
+    });
+
+    test('Cycle-1 RA-3: foldProviderRoleResidency matches live provider/model before labeling or degrading health', () => {
+        const freshMissingOllamaSnapshot = {
+            ok      : true,
+            status  : 'available',
+            snapshot: {
+                providerRoleResidency: {
+                    schemaVersion: 1,
+                    recordType   : 'provider-role-residency',
+                    observedAt   : NOW_ISO,
+                    roles        : {
+                        chat: {
+                            role: 'chat', provider: 'ollama', model: 'old-model',
+                            state: 'missing', contextLength: null, requiredContextLength: 32768,
+                            observedAt: NOW_ISO, adapter: 'ollama', pinned: null, ttlMs: null, expiresAt: null,
+                            reason: "chat model 'old-model' is not running in Ollama"
+                        },
+                        embedding: {
+                            role: 'embedding', provider: 'openAiCompatible', model: 'embed-active',
+                            state: 'resident', contextLength: 32768, requiredContextLength: 32768,
+                            observedAt: NOW_ISO, adapter: 'lm-studio', pinned: true, ttlMs: null, expiresAt: null,
+                            reason: null
+                        }
+                    }
+                }
+            }
+        };
+
+        // 1. Live provider changed from ollama/old-model -> gemini/new-model within freshness window -> unknown, healthy
+        const providerChangedPayload = {
+            status   : 'healthy',
+            details  : ['All features are operational'],
+            posture  : 'clear',
+            advisories: [],
+            providers: {
+                summary  : {active: 'gemini', host: null, model: 'new-model', local: false},
+                embedding: {active: 'openAiCompatible', host: 'http://127.0.0.1:1234', model: 'embed-active', dimensions: 4096}
+            }
+        };
+
+        const providerChangedObs = foldProviderRoleResidency({
+            payload     : providerChangedPayload,
+            inspection  : freshMissingOllamaSnapshot,
+            now         : NOW_MS,
+            staleAfterMs: 120000
+        });
+        expect(providerChangedObs.roles).toEqual({chat: 'unknown', embedding: 'resident'});
+        expect(providerChangedPayload.providers.summary.residency).toMatchObject({
+            provider: 'gemini',
+            model   : 'new-model',
+            state   : 'unknown',
+            reason  : 'provider-role-residency-provider-mismatch'
+        });
+        expect(providerChangedPayload.status).toBe('healthy');
+        expect(providerChangedPayload.advisories).toEqual([]);
+
+        // 2. Same provider (ollama), live model changed from old-model -> new-model -> unknown, healthy
+        const modelChangedPayload = {
+            status   : 'healthy',
+            details  : ['All features are operational'],
+            posture  : 'clear',
+            advisories: [],
+            providers: {
+                summary  : {active: 'ollama', host: 'http://127.0.0.1:11434', model: 'new-model', local: true},
+                embedding: {active: 'openAiCompatible', host: 'http://127.0.0.1:1234', model: 'embed-active', dimensions: 4096}
+            }
+        };
+
+        const modelChangedObs = foldProviderRoleResidency({
+            payload     : modelChangedPayload,
+            inspection  : freshMissingOllamaSnapshot,
+            now         : NOW_MS,
+            staleAfterMs: 120000
+        });
+        expect(modelChangedObs.roles).toEqual({chat: 'unknown', embedding: 'resident'});
+        expect(modelChangedPayload.providers.summary.residency).toMatchObject({
+            provider: 'ollama',
+            model   : 'new-model',
+            state   : 'unknown',
+            reason  : 'provider-role-residency-model-mismatch'
+        });
+        expect(modelChangedPayload.status).toBe('healthy');
+
+        // 3. Matching live provider + model with missing record still degrades health
+        const matchingMissingPayload = {
+            status   : 'healthy',
+            details  : ['All features are operational'],
+            posture  : 'clear',
+            advisories: [],
+            providers: {
+                summary  : {active: 'ollama', host: 'http://127.0.0.1:11434', model: 'old-model', local: true},
+                embedding: {active: 'openAiCompatible', host: 'http://127.0.0.1:1234', model: 'embed-active', dimensions: 4096}
+            }
+        };
+
+        const matchingMissingObs = foldProviderRoleResidency({
+            payload     : matchingMissingPayload,
+            inspection  : freshMissingOllamaSnapshot,
+            now         : NOW_MS,
+            staleAfterMs: 120000
+        });
+        expect(matchingMissingObs.roles).toEqual({chat: 'missing', embedding: 'resident'});
+        expect(matchingMissingPayload.status).toBe('degraded');
+        expect(matchingMissingPayload.details.join('\n')).toContain('old-model');
     });
 });

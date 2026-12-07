@@ -184,6 +184,114 @@ export function resolveConfiguredRoleSpecs(cfg) {
 }
 
 /**
+ * @summary Reads an explicit LM Studio TTL field (`ttl_ms` / `ttlMs`) without collapsing `null` to `undefined`.
+ *
+ * Explicit `null` means pinned (no idle TTL), a finite non-negative number is the TTL in ms (`0` = pinned,
+ * `> 0` = transient), and omitted or malformed values (strings, booleans, `NaN`, negative numbers,
+ * `undefined`) return `{present: false}` so callers never fabricate `pinned: true`.
+ *
+ * @param {...Object} sources Candidate objects checked in precedence order.
+ * @returns {{present: Boolean, ttlMs: Number|null|undefined}}
+ */
+function readExplicitTtlField(...sources) {
+    for (const source of sources) {
+        if (!source || typeof source !== 'object') {
+            continue
+        }
+
+        for (const key of ['ttl_ms', 'ttlMs']) {
+            if (Object.hasOwn(source, key)) {
+                const value = source[key];
+
+                if (value === null) {
+                    return {present: true, ttlMs: null}
+                }
+
+                if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+                    return {present: true, ttlMs: value}
+                }
+
+                return {present: false, ttlMs: undefined}
+            }
+        }
+    }
+
+    return {present: false, ttlMs: undefined}
+}
+
+/**
+ * @summary Merges loopback `lms ps --json` TTL metadata onto HTTP-observed LM Studio rows only when
+ *          the CLI inventory reconciles 1:1 with the configured endpoint's HTTP inventory.
+ *
+ * Keeps loaded membership (`id`, `modelKey`) and shape (`contextLength`) strictly bound to the
+ * configured HTTP endpoint. Any disagreeing, partial, extra, or shape-conflicting CLI inventory is
+ * discarded so a separate local LM Studio instance can never mark an HTTP-loaded model `missing` or
+ * manufacture residency for an unloaded model.
+ *
+ * @param {Array<Object>} httpLoadedModels Authoritative loaded rows parsed from the endpoint's HTTP API.
+ * @param {Array<Object>} cliRows Loaded rows returned by `lms ps --json`.
+ * @returns {Array<Object>} HTTP rows, with CLI `ttlMs` attached only for 1:1 attributed instances.
+ */
+function reconcileLoopbackLmsCliPinMetadata(httpLoadedModels, cliRows) {
+    if (!Array.isArray(httpLoadedModels) || httpLoadedModels.length === 0 ||
+        !Array.isArray(cliRows) || cliRows.length !== httpLoadedModels.length
+    ) {
+        return httpLoadedModels
+    }
+
+    const usedCliIndices = new Set();
+    const enriched       = [];
+
+    for (const httpRow of httpLoadedModels) {
+        const candidateIndices = [];
+
+        for (let i = 0; i < cliRows.length; i++) {
+            if (usedCliIndices.has(i)) {
+                continue
+            }
+
+            const cliRow = cliRows[i];
+
+            if (!cliRow || typeof cliRow !== 'object' || cliRow.id !== httpRow.id) {
+                continue
+            }
+
+            if (typeof httpRow.modelKey === 'string' && httpRow.modelKey &&
+                typeof cliRow.modelKey === 'string' && cliRow.modelKey &&
+                cliRow.modelKey !== httpRow.modelKey
+            ) {
+                continue
+            }
+
+            if (Number.isFinite(httpRow.contextLength) && Number.isFinite(cliRow.contextLength) &&
+                cliRow.contextLength !== httpRow.contextLength
+            ) {
+                continue
+            }
+
+            candidateIndices.push(i)
+        }
+
+        if (candidateIndices.length !== 1) {
+            return httpLoadedModels
+        }
+
+        const matchedIdx = candidateIndices[0];
+        usedCliIndices.add(matchedIdx);
+
+        const cliTtl = readExplicitTtlField(cliRows[matchedIdx]);
+
+        if (!Object.hasOwn(httpRow, 'ttlMs') && cliTtl.present) {
+            enriched.push({...httpRow, ttlMs: cliTtl.ttlMs})
+        } else {
+            enriched.push({...httpRow})
+        }
+    }
+
+    return usedCliIndices.size === cliRows.length ? enriched : httpLoadedModels
+}
+
+/**
  * @summary Parses an LM Studio `/api/v1/models` payload into normalized loaded-instance rows.
  * @param {Object} payload Parsed JSON response from `/api/v1/models`.
  * @returns {Array<{id: String, modelKey: String|null, contextLength: Number|null, ttlMs: Number|null}>|null}
@@ -227,13 +335,11 @@ export function parseLmStudioV1Models(payload) {
                 contextLength = Number.isFinite(config.context_length)
                     ? config.context_length
                     : (Number.isFinite(config.contextLength) ? config.contextLength : null),
-                hasTtl        = Object.hasOwn(instance, 'ttl_ms') || Object.hasOwn(instance, 'ttlMs') ||
-                    Object.hasOwn(entry, 'ttl_ms') || Object.hasOwn(entry, 'ttlMs'),
-                rawTtl        = instance.ttl_ms ?? instance.ttlMs ?? entry.ttl_ms ?? entry.ttlMs,
+                ttlField      = readExplicitTtlField(instance, entry),
                 row           = {id, modelKey, contextLength};
 
-            if (hasTtl) {
-                row.ttlMs = Number.isFinite(rawTtl) ? rawTtl : (rawTtl === null ? null : undefined)
+            if (ttlField.present) {
+                row.ttlMs = ttlField.ttlMs
             }
 
             loaded.push(row)
@@ -276,12 +382,11 @@ export function parseLmStudioV0Models(payload) {
             contextLength = Number.isFinite(row.loaded_context_length)
                 ? row.loaded_context_length
                 : (Number.isFinite(row.context_length) ? row.context_length : null),
-            hasTtl        = Object.hasOwn(row, 'ttl_ms') || Object.hasOwn(row, 'ttlMs'),
-            rawTtl        = row.ttl_ms ?? row.ttlMs,
+            ttlField      = readExplicitTtlField(row),
             entry         = {id: row.id, contextLength};
 
-        if (hasTtl) {
-            entry.ttlMs = Number.isFinite(rawTtl) ? rawTtl : (rawTtl === null ? null : undefined)
+        if (ttlField.present) {
+            entry.ttlMs = ttlField.ttlMs
         }
 
         loaded.push(entry)
@@ -402,7 +507,9 @@ export function classifyLmStudioRoleResidency({
         match              = matches[0],
         contextLength      = Number.isFinite(match.contextLength) ? match.contextLength : null,
         hasExplicitNullTtl = Object.hasOwn(match, 'ttlMs') && match.ttlMs === null,
-        ttlMs              = Number.isFinite(match.ttlMs) ? match.ttlMs : null,
+        ttlMs              = typeof match.ttlMs === 'number' && Number.isFinite(match.ttlMs) && match.ttlMs >= 0
+            ? match.ttlMs
+            : null,
         pinned             = ttlMs !== null && ttlMs > 0
             ? false
             : ((hasExplicitNullTtl || ttlMs === 0) ? true : null);
@@ -597,7 +704,7 @@ export function classifyOllamaRoleResidency({
         requiredContextLength: normalizedRequired,
         observedAt,
         adapter              : 'ollama',
-        pinned               : true,
+        pinned               : isPinnedSentinel ? true : null,
         expiresAt
     })
 }
@@ -709,20 +816,20 @@ async function probeOpenAiCompatibleHost({host, apiKey, timeoutMs, fetchFn, fetc
             signal: AbortSignal.timeout(timeoutMs)
         });
 
-    // Enrich confirmed loopback LM Studio rows with `lms ps --json` TTL metadata when available so
-    // pinned (`ttlMs: null`) vs transient (`ttlMs > 0`) residency is preserved without ever letting
-    // local `lms` output bleed onto remote or non-LM-Studio endpoints.
+    // Enrich confirmed loopback LM Studio rows with `lms ps --json` TTL metadata only when the CLI
+    // inventory reconciles 1:1 with the configured endpoint's HTTP rows. Membership and shape stay
+    // bound to the configured HTTP endpoint so a disagreeing CLI never marks a model missing/resident.
     const maybeEnrichLoopbackLms = async httpLoadedModels => {
-        if (!isLoopback || typeof fetchLmsLoadedModelsFn !== 'function') {
+        if (!isLoopback || typeof fetchLmsLoadedModelsFn !== 'function' ||
+            !Array.isArray(httpLoadedModels) || httpLoadedModels.length === 0
+        ) {
             return httpLoadedModels
         }
 
         try {
-            const cliRows = await fetchLmsLoadedModelsFn({timeoutMs});
+            const cliRows = await fetchLmsLoadedModelsFn({host: baseOrigin, timeoutMs});
 
-            if (Array.isArray(cliRows) && cliRows.length > 0) {
-                return cliRows
-            }
+            return reconcileLoopbackLmsCliPinMetadata(httpLoadedModels, cliRows)
         } catch {
             // Containerized or CLI-less hosts fall back cleanly to the HTTP rows already read.
         }
@@ -969,7 +1076,7 @@ export async function observeProviderRoleResidency({
 function buildFallbackUnknownRecord({role, providerBlock, reason}) {
     return buildResidencyRecord({
         role,
-        provider: providerBlock?.active ?? null,
+        provider: providerBlock?.active ?? providerBlock?.provider ?? null,
         model   : providerBlock?.model ?? null,
         state   : 'unknown',
         reason
@@ -1033,6 +1140,30 @@ export function foldProviderRoleResidency({
 
         if (!Number.isFinite(observedAtMs) || (staleAfterMs > 0 && now - observedAtMs > staleAfterMs)) {
             return buildFallbackUnknownRecord({role, providerBlock, reason: 'provider-role-residency-stale'})
+        }
+
+        const
+            liveProvider = typeof providerBlock?.active === 'string' && providerBlock.active.trim()
+                ? providerBlock.active.trim()
+                : (typeof providerBlock?.provider === 'string' && providerBlock.provider.trim()
+                    ? providerBlock.provider.trim()
+                    : null),
+            liveModel    = typeof providerBlock?.model === 'string' && providerBlock.model.trim()
+                ? providerBlock.model.trim()
+                : null,
+            snapProvider = typeof rawRecord.provider === 'string' && rawRecord.provider.trim()
+                ? rawRecord.provider.trim()
+                : null,
+            snapModel    = typeof rawRecord.model === 'string' && rawRecord.model.trim()
+                ? rawRecord.model.trim()
+                : null;
+
+        if (liveProvider && snapProvider !== liveProvider) {
+            return buildFallbackUnknownRecord({role, providerBlock, reason: 'provider-role-residency-provider-mismatch'})
+        }
+
+        if (liveModel && snapModel !== liveModel) {
+            return buildFallbackUnknownRecord({role, providerBlock, reason: 'provider-role-residency-model-mismatch'})
         }
 
         return {
