@@ -13,16 +13,26 @@ setup({
     }
 });
 
-import {test, expect}           from '@playwright/test';
-import fs                       from 'node:fs';
-import path                     from 'node:path';
-import {fileURLToPath}          from 'node:url';
-import Neo                      from 'neo.mjs/src/Neo.mjs';
-import * as core                from 'neo.mjs/src/core/_export.mjs';
-import {createPlaneFleetClient} from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
-import {dispatchFleetS1Request} from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
-import {relayManualFamilyAct}   from '../../../../../../ai/services/fleet/familyManualAct.mjs';
-import {familyMembershipKey}    from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {test, expect}                from '@playwright/test';
+import {execFileSync}                from 'node:child_process';
+import fs                            from 'node:fs';
+import os                            from 'node:os';
+import path                          from 'node:path';
+import {fileURLToPath}               from 'node:url';
+import Neo                           from 'neo.mjs/src/Neo.mjs';
+import * as core                     from 'neo.mjs/src/core/_export.mjs';
+import {createPlaneFleetClient}      from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
+import {dispatchFleetS1Request}      from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import {relayManualFamilyAct}        from '../../../../../../ai/services/fleet/familyManualAct.mjs';
+import FleetLifecycleService         from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import McpLaunchAdmissionService     from '../../../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
+import {createManagedAgentWorkspacePlan} from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
+import {
+    materializeCodexWakeAdmission,
+    verifyCodexWakeAdmission
+} from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
+import {writePrimaryWakePresence}    from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
+import {familyMembershipKey}         from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
 
@@ -140,6 +150,130 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
         expect(source).toMatch(/lifecycle\.readStartBindingTarget\s*=/);
         expect(source).toMatch(/launchAdmission\.readAdmittedBinding\s*=/);
         expect(source).not.toMatch(/launchAdmission\.requireAdmittedBinding\s*=\s*true\b/)
+    });
+
+    // Two-Phase Cutover Invariant: no fail-closed Start/Wake refusal may default true in devFleetServer.mjs
+    // until both historical host backfill and Fleet Manager operator UI are merged and live-verified.
+    test('pre-migration host seat boots through default launch admission and verifies non-UTC Codex wake timestamps', async () => {
+        const
+            legacySeat = {
+                id                     : 'legacy-gpt-seat',
+                githubUsername         : 'legacy-gpt-seat',
+                harnessType            : 'codex-desktop',
+                launchOwner            : 'fleet',
+                bindingIncarnation     : null,
+                planeBindingIncarnation: null,
+                mcpServers             : {'memory-core': false, 'knowledge-base': false, 'neural-link': true, 'github-workflow': false, 'gitlab-workflow': false}
+            },
+            target   = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
+            subject  = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '2191'},
+            registry = {
+                getDefinition                : id => id === legacySeat.id ? legacySeat : null,
+                captureSeatPublicationSubject: async () => ({state: 'available', subject})
+            },
+            issuer    = Object.assign(Object.create(McpLaunchAdmissionService), {
+                generations: new Map(), grants: new Map(), revocations: new Map(), unattributed: []
+            }),
+            lifecycle = Object.assign(Object.create(FleetLifecycleService), {
+                getLaunchAdmission    : () => issuer,
+                getRegistry           : () => registry,
+                readStartBindingTarget: () => target
+            }),
+            plan = createManagedAgentWorkspacePlan({
+                agent    : {id: legacySeat.id, harnessType: legacySeat.harnessType},
+                mcpMatrix: legacySeat.mcpServers
+            }).mcpServers.map(row => ({
+                ...row,
+                command   : process.execPath,
+                sourceRoot: repoRoot,
+                args      : [path.join(repoRoot, row.entrypoint), ...(row.key === 'neural-link' ? ['--cwd', repoRoot] : [])],
+                runtimeEnv: [...row.runtimeEnv, 'NEO_PLANE_DATA_ROOT']
+            })),
+            tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'premigration-seat-smoke-')));
+
+        try {
+            // Default launch admission allows frozen pre-migration host seats without an admitted plane binding.
+            expect(issuer.requireAdmittedBinding).toBe(false);
+            expect(await lifecycle.verifyStartBinding(legacySeat.id)).toBeNull();
+
+            const reservation = await issuer.reserve({agent: legacySeat, registry, admittedBinding: null, servers: ['neural-link']});
+            const active      = await issuer.activate({
+                generation: reservation.generation,
+                agentId   : legacySeat.id,
+                plan,
+                env       : {
+                    NEO_FLEET_BRIDGE_TOKEN: 'bridge-fixture-token',
+                    NEO_AGENT_IDENTITY    : legacySeat.githubUsername,
+                    NEO_PLANE_DATA_ROOT   : '/plane',
+                    HOME                  : tempRoot
+                },
+                probe: () => 'live'
+            });
+            expect(active.state).toBe('active');
+            expect(active.servers).toEqual([{key: 'neural-link', state: 'active', reason: null}]);
+
+            // Falsifier: flipping requireAdmittedBinding = true immediately refuses the exact same pre-migration seat.
+            issuer.requireAdmittedBinding = true;
+            await expect(lifecycle.verifyStartBinding(legacySeat.id)).rejects.toMatchObject({code: 'admitted-binding-missing'});
+            await expect(issuer.reserve({agent: legacySeat, registry, admittedBinding: null, servers: ['neural-link']}))
+                .rejects.toMatchObject({code: 'admitted-binding-missing'});
+
+            // Non-UTC Codex wake-receipt verification against real /bin/ps (no readProcessStart mock).
+            const
+                home       = path.join(tempRoot, 'codex-home'),
+                stateDir   = path.join(tempRoot, 'wake-state'),
+                manifest   = path.join(tempRoot, 'routes.json'),
+                modulePath = path.join(repoRoot, 'ai/daemons/wake/codexWakeHook.mjs'),
+                threadId   = '11111111-2222-4333-8444-555555555555',
+                runtimePid = process.ppid,
+                readLstart = tz => execFileSync('/bin/ps', ['-p', String(runtimePid), '-o', 'lstart='], {
+                    encoding: 'utf8', timeout: 1000, env: {LC_ALL: 'C', TZ: tz}
+                }).trim(),
+                utcStart    = readLstart('UTC'),
+                berlinStart = readLstart('Europe/Berlin');
+
+            expect(berlinStart).not.toBe(utcStart);
+            fs.mkdirSync(home, {recursive: true, mode: 0o700});
+            fs.mkdirSync(stateDir, {recursive: true, mode: 0o700});
+            fs.writeFileSync(manifest, '{}', {mode: 0o600});
+
+            const materialized = await materializeCodexWakeAdmission({
+                home, workspaceRoot: repoRoot, nodePath: process.execPath, modulePath,
+                manifestPath: manifest, stateDir, agentId: legacySeat.id
+            });
+            await writePrimaryWakePresence(
+                {session_id: threadId, turn_id: 'turn-1', hook_event_name: 'UserPromptSubmit'},
+                {home, stateDir, agentId: legacySeat.id}
+            );
+
+            const
+                markerPath = path.join(stateDir, 'codex-hook-presence', `${threadId}.json`),
+                marker     = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+            expect(marker.ancestors).toContainEqual({pid: runtimePid, startedAt: utcStart});
+
+            const verify = () => verifyCodexWakeAdmission({
+                home, workspaceRoot: repoRoot, binary: process.execPath, threadId, stateDir,
+                agentId: legacySeat.id, nodePath: process.execPath, modulePath, manifestPath: manifest, runtimePid,
+                readInventory: async () => ({data: [{cwd: repoRoot, errors: [], hooks: [{
+                    sourcePath : materialized.sourcePath,
+                    eventName  : 'userPromptSubmit',
+                    command    : materialized.command,
+                    enabled    : true,
+                    trustStatus: 'trusted',
+                    currentHash: 'sha256:premigration-smoke'
+                }]}]})
+            });
+
+            expect(await verify()).toEqual({verified: true, hookHash: 'sha256:premigration-smoke'});
+
+            // Falsifier: UTC-vs-local (Europe/Berlin) process start mismatch fails closed.
+            marker.ancestors.find(item => item.pid === runtimePid).startedAt = berlinStart;
+            fs.writeFileSync(markerPath, JSON.stringify(marker));
+            expect(await verify()).toEqual({verified: false, reason: 'codex-hook-awaiting-presence'})
+        } finally {
+            if (issuer.httpServer) await new Promise(resolve => issuer.httpServer.close(resolve));
+            fs.rmSync(tempRoot, {recursive: true, force: true})
+        }
     });
 
     test('readAdmittedBinding authenticates with the fleet-surface credential, validates exact target/seat/incarnation/subject, and refuses forged, mismatched, unauthorized, or missing-credential calls', async () => {
