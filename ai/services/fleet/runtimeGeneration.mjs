@@ -137,7 +137,8 @@ export function runtimeGenerationDescriptor(directory, record) {
         executable   : binding(payload, record.executableRelativePath),
         payloadDigest: record.payloadDigest,
         createdAt    : record.createdAt,
-        compatibility: Object.freeze({...record.compatibility})
+        compatibility: Object.freeze({...record.compatibility}),
+        ...(record.codexHookLauncherSha256 ? {codexHookLauncherSha256: record.codexHookLauncherSha256} : {})
     })
 }
 
@@ -180,7 +181,8 @@ async function readSealedRecord(directory, platform, arch) {
     const record = await readJson(path.join(directory, RECORD));
     if (record.version !== 1 || !Array.isArray(record.identity) || record.identity.length !== 4 ||
         record.id !== path.basename(directory) || record.id !== hash(JSON.stringify(record.identity)) ||
-        !/^[a-f0-9]{64}$/u.test(record.payloadDigest ?? '') || typeof record.createdAt !== 'string') {
+        !/^[a-f0-9]{64}$/u.test(record.payloadDigest ?? '') || typeof record.createdAt !== 'string' ||
+        (record.codexHookLauncherSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(record.codexHookLauncherSha256))) {
         throw refusal('runtime-record-invalid', 'generation identity or manifest header is inconsistent')
     }
     if (record.compatibility?.platform !== platform || record.compatibility?.arch !== arch ||
@@ -243,7 +245,7 @@ export async function readRuntimeGenerationRecord({directory, platform = process
  * @param {Object} options Explicit identity, inventory, relative bindings and capture time.
  * @returns {Object} A generation record; the host publishes it only after a successful compatibility probe.
  */
-export function createRuntimeGenerationRecord({identity, payload, runtimeRelativePath, executableRelativePath, createdAt, compatibility}) {
+export function createRuntimeGenerationRecord({identity, payload, runtimeRelativePath, executableRelativePath, createdAt, compatibility, codexHookLauncherSha256 = null}) {
     const record = {
         version      : 1, id: identity.id, identity: [...identity.identity],
         payloadDigest: payload.digest, entries: payload.entries,
@@ -252,6 +254,12 @@ export function createRuntimeGenerationRecord({identity, payload, runtimeRelativ
     if (compatibility) record.compatibility = Object.fromEntries(
         ['platform', 'arch', 'electronVersion', 'nodeVersion', 'moduleAbi', 'launchProtocol'].map(key => [key, compatibility[key]])
     );
+    if (codexHookLauncherSha256 !== null && codexHookLauncherSha256 !== undefined) {
+        if (typeof codexHookLauncherSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(codexHookLauncherSha256)) {
+            throw refusal('runtime-record-invalid', 'generation codex hook launcher digest must be a 64-hex sha256')
+        }
+        record.codexHookLauncherSha256 = codexHookLauncherSha256
+    }
     return record
 }
 
@@ -259,14 +267,16 @@ export function createRuntimeGenerationRecord({identity, payload, runtimeRelativ
  * @summary Completes the manifest with the host's observed compatibility fields, using the same format owner.
  * @param {Object} record Manifest created before the compatibility probe.
  * @param {Object} compatibility The host's completed executable/native-module observation.
+ * @param {Object} [extras] Optional package-owned metadata sealed alongside compatibility (e.g. `{codexHookLauncherSha256}`).
  * @returns {Object}
  */
-export function completeRuntimeGenerationRecord(record, compatibility) {
+export function completeRuntimeGenerationRecord(record, compatibility, extras = {}) {
     return createRuntimeGenerationRecord({
-        identity           : {id: record.id, identity: record.identity},
-        payload            : {digest: record.payloadDigest, entries: record.entries},
-        runtimeRelativePath: record.runtimeRelativePath, executableRelativePath: record.executableRelativePath,
-        createdAt          : record.createdAt, compatibility
+        identity               : {id: record.id, identity: record.identity},
+        payload                : {digest: record.payloadDigest, entries: record.entries},
+        runtimeRelativePath    : record.runtimeRelativePath, executableRelativePath: record.executableRelativePath,
+        createdAt              : record.createdAt, compatibility,
+        codexHookLauncherSha256: extras?.codexHookLauncherSha256 ?? record.codexHookLauncherSha256 ?? null
     })
 }
 

@@ -128,9 +128,10 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
     checkAdmission(readParticipation ? await readParticipation() : null);
     if (canConfigureCodexHelpers(agent)) {
         try {
-            const launcherPath = await resolveInstalledCodexHookLauncher(lifecycleService.installedRuntime);
+            const launcherPath           = await resolveInstalledCodexHookLauncher(lifecycleService.installedRuntime);
+            const expectedLauncherSha256 = lifecycleService.installedRuntime?.generation?.codexHookLauncherSha256 ?? null;
             await requireCodexFleetHooks({
-                agent, instanceRoot, cwd:startOptions?.cwd, launcherPath, wakeCommand, signal:startOptions?.startSignal,
+                agent, instanceRoot, cwd:startOptions?.cwd, launcherPath, expectedLauncherSha256, wakeCommand, signal:startOptions?.startSignal,
                 resolveBinary: () => {
                     if (startOptions?.remoteMcpCapability?.binaryPath) return startOptions.remoteMcpCapability.binaryPath;
                     const generation = lifecycleService.selectedHarnessGeneration(agent.harnessType);

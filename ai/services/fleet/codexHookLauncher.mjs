@@ -1,3 +1,4 @@
+import {createHash}      from 'node:crypto';
 import fsSync            from 'node:fs';
 import path              from 'node:path';
 import {withOutboxLock}  from '../../daemons/wake/outboxLock.mjs';
@@ -13,6 +14,7 @@ import {writeFileAtomic} from '../shared/atomicFileWrite.mjs';
 
 const fs               = fsSync.promises;
 const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+const SHA256_PATTERN   = /^[a-f0-9]{64}$/u;
 const LEGACY_PAIR_RE   = /^'((?:[^']|'\\'')+)' '((?:[^']|'\\'')+)'$/;
 const LEGACY_HOOK_RE   = /(?:\/wake-artifacts-v1\/[a-f0-9]{64}\/Contents\/Resources\/organism|\/[a-f0-9]{64}\/host\.runtime(?:\/[^/\0]+)*)\/ai\/daemons\/wake\/codexWakeHook\.mjs$/;
 
@@ -66,7 +68,8 @@ export function resolveCodexHookLauncherPath({hooksDir, brainRoot, runtimeDirect
 export async function resolveInstalledCodexHookLauncher(installedRuntime) {
     const generationDirectory = installedRuntime?.generation?.directory;
     if (!generationDirectory) return null;
-    const probed = await probeCodexHookLauncher(resolveCodexHookLauncherPath({generationDirectory}));
+    const expectedSha256 = installedRuntime?.generation?.codexHookLauncherSha256 ?? null;
+    const probed         = await probeCodexHookLauncher(resolveCodexHookLauncherPath({generationDirectory}), {expectedSha256});
     return probed.present ? probed.path : null
 }
 
@@ -89,14 +92,20 @@ export function buildCodexHelperGuardCommand({launcherPath, codexHome}) {
 }
 
 /**
- * @summary Proves fail-closed owner-only, non-symlink, non-writable custody of the host launcher and its parent directory.
+ * @summary Proves fail-closed owner-only, non-symlink, non-writable custody (and optional package SHA-256 identity)
+ * of the host launcher and its parent directory on the same open descriptor without TOCTOU drift.
  * @param {String} launcherPath Canonical absolute path to `codex-hook-launcher`.
- * @returns {Promise<{path: String, stamp: String}>} Verified path and kernel identity stamp.
+ * @param {Object} [options]
+ * @param {String|null} [options.expectedSha256=null] Sealed package-owned 64-hex SHA-256 digest of the launcher bytes.
+ * @returns {Promise<{path: String, stamp: String, sha256: String}>} Verified path, kernel identity stamp, and SHA-256 digest.
  */
-export async function verifyCodexHookLauncherCustody(launcherPath) {
+export async function verifyCodexHookLauncherCustody(launcherPath, {expectedSha256 = null} = {}) {
     const fail = (detail, cause) => hookRefusal('CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN', detail, cause);
     if (!isCanonicalPath(launcherPath) || path.basename(launcherPath) !== CODEX_HOOK_LAUNCHER_NAME) {
         throw fail('launcher path must be canonical and named codex-hook-launcher')
+    }
+    if (expectedSha256 !== null && (typeof expectedSha256 !== 'string' || !SHA256_PATTERN.test(expectedSha256))) {
+        throw fail('expected launcher sha256 digest is invalid')
     }
     const uid = process.getuid(), dir = path.dirname(launcherPath);
 
@@ -121,11 +130,17 @@ export async function verifyCodexHookLauncherCustody(launcherPath) {
         }
         if (await fs.realpath(launcherPath) !== launcherPath) throw fail('launcher path resolves through a symlink');
 
+        const bytes  = await handle.readFile();
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+
         const named = await fs.lstat(launcherPath, {bigint: true});
         if (named.isSymbolicLink() || ['dev', 'ino', 'uid', 'mode', 'size', 'mtimeNs', 'ctimeNs'].some(k => named[k] !== before[k])) {
             throw fail('launcher changed during custody verification')
         }
-        return {path: launcherPath, stamp: [before.dev, before.ino, before.ctimeNs, before.mtimeNs, before.mode, before.size].join(':')}
+        if (expectedSha256 !== null && sha256 !== expectedSha256) {
+            throw fail('launcher executable bytes do not match the sealed package identity')
+        }
+        return {path: launcherPath, stamp: [before.dev, before.ino, before.ctimeNs, before.mtimeNs, before.mode, before.size].join(':'), sha256}
     } finally {
         await handle.close()
     }
@@ -134,9 +149,11 @@ export async function verifyCodexHookLauncherCustody(launcherPath) {
 /**
  * @summary Distinguishes an unmaterialized pre-launcher host from any present, partial, or tampered launcher state.
  * @param {String} launcherPath Canonical absolute candidate path to `codex-hook-launcher`.
- * @returns {Promise<{present: false}|{present: true, path: String, stamp: String}>}
+ * @param {Object} [options]
+ * @param {String|null} [options.expectedSha256=null] Optional sealed package-owned SHA-256 digest to enforce.
+ * @returns {Promise<{present: false}|{present: true, path: String, stamp: String, sha256: String}>}
  */
-export async function probeCodexHookLauncher(launcherPath) {
+export async function probeCodexHookLauncher(launcherPath, {expectedSha256 = null} = {}) {
     if (!isCanonicalPath(launcherPath) || path.basename(launcherPath) !== CODEX_HOOK_LAUNCHER_NAME) {
         throw hookRefusal('CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN', 'launcher path must be canonical and named codex-hook-launcher')
     }
@@ -146,7 +163,7 @@ export async function probeCodexHookLauncher(launcherPath) {
         if (error.code === 'ENOENT') return {present: false};
         throw hookRefusal('CODEX_HOOK_LAUNCHER_CUSTODY_UNPROVEN', 'launcher hooks directory cannot be inspected', error)
     }
-    return {present: true, ...(await verifyCodexHookLauncherCustody(launcherPath))}
+    return {present: true, ...(await verifyCodexHookLauncherCustody(launcherPath, {expectedSha256}))}
 }
 
 /** @summary Matches only a Fleet-formatted legacy `wake-artifacts-v1` or generation-bound wake command targeting this seat. */
