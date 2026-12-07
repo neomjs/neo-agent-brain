@@ -3,9 +3,9 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
 
 /**
  * @module ai/services/graph/convergenceSnapshotSchema
- * @summary Convergence-weighted Golden Path — canonical-id snapshot node schema + firewalled render-target (#14633; ticket-ref-ok: owning-leaf anchor).
+ * @summary Convergence-weighted Golden Path — canonical-id snapshot node schema + firewalled render-target (#14633 [not-ticket-ref: owning-leaf anchor]).
  *
- * Foundation leaf of epic #14581 (ticket-ref-ok: parent-epic anchor). A convergence snapshot annotates a
+ * Foundation leaf of epic #14581 [not-ticket-ref: parent-epic anchor]. A convergence snapshot annotates a
  * goal→sub-goal lattice node with how invariant it is across imagined futures ("structure not events" —
  * the sub-goals worth doing regardless of which future wins). This module defines ONLY the node schema
  * plus the two firewall-critical resolutions; the compute (Leaf 2) and the human render-ledger
@@ -21,7 +21,7 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
  * extractionProvenance / lifecycle) from the concept-graph measurement floor — the four axes stay
  * SEPARATE, never flattened to a composite score.
  *
- * ADR-0024 disposition (native-edge-graph-model; ticket-ref-ok: leaf-AC decay anchor; registered in ADR-0024 §2.2):
+ * ADR-0024 [not-ticket-ref: decision-record authority] disposition (native-edge-graph-model; registered in §2.2):
  * the `CONVERGENCE_SNAPSHOT` node class is ADDITIVE, FAIL-OPEN, re-derivable, and render-only / human-facing —
  * a read over the goal→sub-goal lattice, NOT durable authority. It is therefore **node-side non-protected
  * (DECAYING)**: a snapshot stale past its `remeasureAt` is discarded and recomputed, never trusted.
@@ -35,7 +35,7 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
 export const CONVERGENCE_SNAPSHOT_NODE_TYPE = 'CONVERGENCE_SNAPSHOT';
 
 /**
- * Stub reference to the shared `EVOLUTION_GOAL` schema (#14565 / PR #14626, unmerged; ticket-ref-ok: cross-lane dependency anchor).
+ * Stub reference to the shared `EVOLUTION_GOAL` schema (#14565 [not-ticket-ref: cross-lane dependency anchor] / PR #14626 [not-ticket-ref: cross-lane dependency anchor], unmerged).
  * The snapshot only needs the goal-id contract, which the epic fixes; reconcile `resolved` + a real
  * import when the sibling chain merges.
  */

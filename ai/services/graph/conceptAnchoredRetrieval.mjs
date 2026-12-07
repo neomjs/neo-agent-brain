@@ -2,7 +2,7 @@ import {conceptClusterKey, walkConceptNeighborhood} from './conceptNeighborhoodP
 
 /**
  * @module ai/services/graph/conceptAnchoredRetrieval
- * @summary Concept-anchored retrieval enrichment — the GP-v2 consumer-1 wrap (#14504; ticket-ref-ok: owning-leaf anchor).
+ * @summary Concept-anchored retrieval enrichment — the GP-v2 consumer-1 wrap (#14504 [not-ticket-ref: owning-leaf anchor]).
  *
  * Owner contract: WRAP, never replace — the flat embedding path stays byte-identical when the
  * `conceptWalk` flag is absent; this module only ADDS walk-derived candidates that have re-entered
@@ -19,8 +19,8 @@ import {conceptClusterKey, walkConceptNeighborhood} from './conceptNeighborhoodP
  */
 
 /**
- * The retrieval-event schema consumed by the measurement substrate (#14506 slice 2; ticket-ref-ok: sibling-leaf feed).
- * Transport is logger-emission for now — the durable feed is the measurement leaf's decision (#14506; ticket-ref-ok: sibling-leaf boundary); minting a data file
+ * The retrieval-event schema consumed by the measurement substrate (#14506 [not-ticket-ref: sibling-leaf feed] slice 2).
+ * Transport is logger-emission for now — the durable feed is the measurement leaf's decision (#14506 [not-ticket-ref: sibling-leaf boundary]); minting a data file
  * here would repeat the data-home class without its convergence. Schema is the contract.
  */
 export const RETRIEVAL_EVENT_SCHEMA = Object.freeze({

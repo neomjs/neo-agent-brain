@@ -28,7 +28,7 @@ const
  *   2. no frozen policy object survives in the consumer — asserted structurally, which is the honest
  *      instrument for "this value is no longer hardcoded".
  *
- * **`AiConfig` is never imported or mutated here** (ADR-0019 §4/B4). Every assertion reads source // ticket-ref-ok: the ADR clause IS the rule this arm enforces; without the citation the constraint reads as a style preference
+ * **`AiConfig` is never imported or mutated here** (ADR-0019 [not-ticket-ref: decision-record authority] §4/B4). Every assertion reads source
  * text. Two reasons, and the second is the honest one:
  *   - proving env-binding by SETTING an env var and re-resolving would mean mutating the shared
  *     singleton, which B4 forbids outright — and the binding is a static property of the leaf
@@ -80,7 +80,7 @@ test.describe('knowledge-base embedding-probe policy is deployment-tunable', () 
     });
 
     test('every consumer reads the policy at the USE SITE, not through a hoisted alias', () => {
-        // ADR-0019 B2, and it is load-bearing rather than stylistic: Memory Core's sibling docblock // ticket-ref-ok: names the clause the assertion mechanizes
+        // ADR-0019 [not-ticket-ref: decision-record authority] B2 is load-bearing rather than stylistic: Memory Core's sibling docblock
         // requires these numerics to RE-RESOLVE at arm time. A hoisted `const` would bind once at
         // module load, so a deployment change would need a process restart to take effect - which is
         // most of the defect this ticket closes, arriving by a different door.

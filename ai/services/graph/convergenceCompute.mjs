@@ -2,7 +2,7 @@ import {buildConvergenceSnapshotNode} from './convergenceSnapshotSchema.mjs';
 
 /**
  * @module ai/services/graph/convergenceCompute
- * @summary Convergence-weighted Golden Path — compute (ticket-ref-ok: #14634 owning-leaf anchor; Leaf 2 of #14581).
+ * @summary Convergence-weighted Golden Path — compute (#14634 [not-ticket-ref: owning-leaf anchor]; Leaf 2 of #14581 [not-ticket-ref: parent-epic anchor]).
  *
  * Weights each goal→sub-goal lattice node by how many of N imagined futures it lies on ("the narrow way
  * through the choke-points every trajectory crosses"), on the canonical-id snapshots the Leaf 1 schema

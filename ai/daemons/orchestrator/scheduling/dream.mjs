@@ -155,7 +155,7 @@ export function getDueTask({state, now, dreamIntervalMs, dreamOverflowThreshold,
         };
     }
 
-    // Starvation-breaker (ticket-ref-ok: #14708 owning-leaf anchor): neither the periodic cadence nor the
+    // Starvation-breaker (#14708 [not-ticket-ref: owning-leaf anchor]): neither the periodic cadence nor the
     // cooldown-gated / contention-yielding catch-up has fired, but an undigested backlog is stuck while REM
     // is stale — the exact stall the consolidation-liveness watchdog alarms on. A bounded max-deferral guard,
     // NOT a cooldown removal — two guards keep it honest:

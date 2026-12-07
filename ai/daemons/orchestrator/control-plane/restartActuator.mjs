@@ -1,6 +1,6 @@
 /**
  * @module ai/daemons/orchestrator/control-plane/restartActuator
- * @summary The daemon-core lifecycle-write restart-actuator endpoint (ticket-ref-ok: #14760 owning-leaf anchor, #14477 parent-epic).
+ * @summary The daemon-core lifecycle-write restart-actuator endpoint (#14760 [not-ticket-ref: owning-leaf anchor], #14477 [not-ticket-ref: parent-epic anchor]).
  *
  * The lifecycle-write half of the R3 boundary. Its **placement is its authority**: living under `control-plane/`
  * (lifecycle-write) rather than `diagnostics/` (read-observe) IS the structural R3 seam — one folder per

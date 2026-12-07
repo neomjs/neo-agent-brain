@@ -2,8 +2,7 @@ import {slugifyIdPart, validateBusinessProperties} from './businessSchema.mjs';
 
 /**
  * @summary Central schema definition for the Direction layer of the Native Edge Graph, mechanizing
- * the accepted direction contract (ADR 0033 — ticket-ref-ok: the Accepted decision record is this
- * module's source of authority; the pointer is load-bearing, not archaeology).
+ * the accepted direction contract (ADR 0033 [not-ticket-ref: decision-record authority]).
  *
  * This module is the authoritative family registry for the `EVOLUTION_GOAL` node label and the
  * `ATTRIBUTED_TO` edge type — the layer that makes evolution DIRECTION a first-class computed

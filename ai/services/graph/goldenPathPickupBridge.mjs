@@ -1,6 +1,6 @@
 /**
  * @module ai/services/graph/goldenPathPickupBridge
- * @summary GP pickup bridge — frontier-empty declared-intent fallback + parent-inherited structural weight (#14659; ticket-ref-ok: owning-leaf anchor).
+ * @summary GP pickup bridge — frontier-empty declared-intent fallback + parent-inherited structural weight (#14659 [not-ticket-ref: owning-leaf anchor]).
  *
  * Bridges the autonomous-pickup blindness that appears when the REM-starved frontier is empty AND
  * newly-filed tickets carry ~0 structural weight (cold-start) — the exact failure where the Computed
@@ -8,7 +8,7 @@
  * FAIL-OPEN branches, both designed to DISSOLVE once the sibling EVOLUTION_GOAL direction chain is live
  * (the removal trigger: the direction anchors make declared intent a first-class ranking axis).
  *
- * Fail-open discipline (inherited hard AC; ticket-ref-ok: #13751 fail-open-AC anchor): neither branch can
+ * Fail-open discipline (inherited hard AC, #13751 [not-ticket-ref: fail-open-AC anchor]): neither branch can
  * zero or gate the base route. The fallback activates ONLY when the frontier anchor is empty OR the
  * routed-node count is zero; parent-inheritance only LIFTS a cold-start item, never lowers a scored one.
  */
