@@ -225,11 +225,8 @@ export function isTerminalSyncFailure({sourceErrorCode, accessConfirmed} = {}) {
  * a repo pointed at a new `branchRef` no longer matches and resumes on the next sweep with no
  * intervention, while the same ref stays suppressed regardless of elapsed time.
  *
- * An earlier revision of this change persisted nothing at all and re-derived the verdict each sweep.
- * That reasoning had the right goal — no clearing path to strand on — and the wrong mechanism:
- * re-deriving requires performing the clone/fetch/envelope work first, which is precisely the retry
- * being eliminated. ticket-ref-ok: #238 round 1 is where that was caught; naming it stops the
- * no-state form being restored as a simplification.
+ * Persisting the stop fingerprint is required: re-deriving the verdict on each sweep would execute
+ * the clone/fetch/envelope work first, reintroducing the exact repeated retries this guard eliminates.
  *
  * @param {Object} options
  * @param {String} options.ref The configured ref that failed to resolve (`branchRef || 'HEAD'`).

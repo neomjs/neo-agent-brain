@@ -3,13 +3,12 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
 
 /**
  * @module ai/services/graph/convergenceSnapshotSchema
- * @summary Convergence-weighted Golden Path — canonical-id snapshot node schema + firewalled render-target (#14633; ticket-ref-ok: owning-leaf anchor).
+ * @summary Convergence-weighted Golden Path — canonical-id snapshot node schema and firewalled render-target.
  *
- * Foundation leaf of epic #14581 (ticket-ref-ok: parent-epic anchor). A convergence snapshot annotates a
+ * Defines the `CONVERGENCE_SNAPSHOT` node schema and firewall-critical resolutions used by
+ * convergence compute and render-ledger consumers. A convergence snapshot annotates a
  * goal→sub-goal lattice node with how invariant it is across imagined futures ("structure not events" —
- * the sub-goals worth doing regardless of which future wins). This module defines ONLY the node schema
- * plus the two firewall-critical resolutions; the compute (Leaf 2) and the human render-ledger
- * (Leaf 3) build on it.
+ * the sub-goals worth doing regardless of which future wins).
  *
  * Two hazards are closed at the schema layer:
  *   - **OQ1 node-identity drift:** every snapshot keys on a CANONICAL concept id (via the shipped
@@ -21,11 +20,10 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
  * extractionProvenance / lifecycle) from the concept-graph measurement floor — the four axes stay
  * SEPARATE, never flattened to a composite score.
  *
- * ADR-0024 disposition (native-edge-graph-model; ticket-ref-ok: leaf-AC decay anchor; registered in ADR-0024 §2.2):
- * the `CONVERGENCE_SNAPSHOT` node class is ADDITIVE, FAIL-OPEN, re-derivable, and render-only / human-facing —
- * a read over the goal→sub-goal lattice, NOT durable authority. It is therefore **node-side non-protected
- * (DECAYING)**: a snapshot stale past its `remeasureAt` is discarded and recomputed, never trusted.
- * (`PROTECTED_EDGE_TYPES` governs EDGE facts, not node-class membership — the two are orthogonal.)
+ * Graph retention contract: `CONVERGENCE_SNAPSHOT` nodes are additive, fail-open, re-derivable,
+ * and human-facing — a read over the goal→sub-goal lattice, not durable authority. They are
+ * **node-side non-protected (DECAYING)**: a snapshot stale past its `remeasureAt` is discarded and
+ * recomputed rather than trusted (`PROTECTED_EDGE_TYPES` governs edge facts, not node-class membership).
  *
  * EVOLUTION_GOAL binding: the shared `EVOLUTION_GOAL` schema (from the sibling direction chain) is
  * unmerged at this leaf's authoring, so the snapshot references it through `EVOLUTION_GOAL_SCHEMA_REF`
@@ -35,9 +33,8 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
 export const CONVERGENCE_SNAPSHOT_NODE_TYPE = 'CONVERGENCE_SNAPSHOT';
 
 /**
- * Stub reference to the shared `EVOLUTION_GOAL` schema (#14565 / PR #14626, unmerged; ticket-ref-ok: cross-lane dependency anchor).
- * The snapshot only needs the goal-id contract, which the epic fixes; reconcile `resolved` + a real
- * import when the sibling chain merges.
+ * Stub reference to the shared `EVOLUTION_GOAL` direction schema.
+ * Snapshots only require the canonical goal-id contract until bound to the direct schema export.
  */
 export const EVOLUTION_GOAL_SCHEMA_REF = Object.freeze({
     ref     : 'EVOLUTION_GOAL',

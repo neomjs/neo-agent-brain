@@ -39,8 +39,7 @@ const
 
 /**
  * @summary The declared launcher census: every artifact that starts the orchestrator daemon as a
- * long-lived process. Declaration is intent, never a derivable property (ticket-ref-ok: ADR 0019
- * §10.5 is the Accepted rule that membership is declared, not derived) — so the list is declared
+ * long-lived process. Launcher membership is declared intent, never derived — so the list is declared
  * here and asserted SET-EQUAL to a repo scan below rather than pinned to a count. A pinned
  * count would guard the wrong direction: the operation that actually happens is "add a launcher,
  * forget the role", and a count check passes green forever through exactly that.
@@ -174,7 +173,7 @@ test.describe('#16229 — the host-edge entrypoint delivers the POSTURE, not the
         // `orchestrator.dataDir` default and every host-edge lane at its config default — which is
         // precisely the "role, not posture" gap the first attempt left open.
         expect(posture.NEO_ORCHESTRATOR_LMS_ENABLED).toBe('true');
-        // #481: the host edge is the one process that can own the loopback Neural Link bridge every
+        // The host edge is the one process that can own the loopback Neural Link bridge every
         // seat's MCP server and the cockpit dial — a seat cannot spawn it, and the container's
         // bridge is unreachable from the host.
         expect(posture.NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED).toBe('true');

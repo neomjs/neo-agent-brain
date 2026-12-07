@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * @summary Runs the #14474 concept-neighborhood read probe against the live graph store (read-only; ticket-ref-ok: owning-leaf anchor).
+ * @summary Runs the read-only concept-neighborhood reachability probe against the live graph store.
  *
  * Usage:
  *   node ai/scripts/diagnostics/conceptNeighborhoodProbe.mjs [--out learn/agentos/measurements/concept-neighborhood-probe-YYYY-MM-DD.md]

@@ -2,7 +2,7 @@ import {conceptClusterKey, walkConceptNeighborhood} from './conceptNeighborhoodP
 
 /**
  * @module ai/services/graph/conceptAnchoredRetrieval
- * @summary Concept-anchored retrieval enrichment — the GP-v2 consumer-1 wrap (#14504; ticket-ref-ok: owning-leaf anchor).
+ * @summary Concept-anchored retrieval enrichment wrapper over the flat embedding path.
  *
  * Owner contract: WRAP, never replace — the flat embedding path stays byte-identical when the
  * `conceptWalk` flag is absent; this module only ADDS walk-derived candidates that have re-entered
@@ -15,13 +15,12 @@ import {conceptClusterKey, walkConceptNeighborhood} from './conceptNeighborhoodP
  * cluster key — the case / separator / format variants of one concept (`CONCEPT:GoldenPath` /
  * `CONCEPT:Golden_Path` / `golden-path`). A form that normalizes to a DIFFERENT key (e.g.
  * `Golden Path Synthesis` → `golden-path-synthesis`) is correctly its own cluster; unifying true
- * `aliasOf` synonyms via the canonical concept-spine map is a follow-up (the ticket's alias RA).
+ * `aliasOf` synonyms via the canonical concept-spine map belongs to the spine layer.
  */
 
 /**
- * The retrieval-event schema consumed by the measurement substrate (#14506 slice 2; ticket-ref-ok: sibling-leaf feed).
- * Transport is logger-emission for now — the durable feed is the measurement leaf's decision (#14506; ticket-ref-ok: sibling-leaf boundary); minting a data file
- * here would repeat the data-home class without its convergence. Schema is the contract.
+ * Retrieval-event schema emitted for downstream retrieval measurement.
+ * Transport stays logger-based here so this module never mints an unowned data file; the schema is the contract.
  */
 export const RETRIEVAL_EVENT_SCHEMA = Object.freeze({
     event           : 'concept-walk-retrieval',

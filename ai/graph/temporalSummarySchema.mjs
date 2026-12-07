@@ -2,8 +2,7 @@ import {slugifyIdPart} from './businessSchema.mjs';
 
 /**
  * @summary Central schema definition for the temporal-pyramid summarization substrate
- * (ADR 0028 — ticket-ref-ok: the Accepted decision record is this module's source of authority;
- * the pointer is load-bearing, not archaeology — referred to below as "the pyramid contract").
+ * ("the pyramid contract").
  *
  * This module is the authoritative registry for the `temporal-summary` collection's metadata
  * contract and the `SUMMARY_*` node-label family — the storage vocabulary the durable aggregation

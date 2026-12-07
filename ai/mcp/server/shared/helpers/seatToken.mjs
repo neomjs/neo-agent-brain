@@ -12,10 +12,8 @@ import {
  * window-identity spine contract: minted for one exact consumer, bound on first use,
  * generation-invalidated on regeneration, stale outcomes reported honestly.
  *
- * The registry is the mint-side artifact: the seat-config generator (a host CLI — a
- * non-entrypoint that must not import Neo singletons, which is why every function here is
- * pure with injectable paths and no Neo import; ticket-ref-ok: ADR 0019 C1 defines that
- * non-entrypoint constraint) writes ONE registry per plane; the server's auth verifier reads it. A registry
+ * The registry is the mint-side artifact: the seat-config generator (a host CLI that must stay
+ * pure with injectable paths and no Neo singleton imports) writes ONE registry per plane; the server's auth verifier reads it. A registry
  * carries `planeId` and `generation` at the top level, so regenerating seat configs rewrites
  * the row set wholesale — generation invalidation by construction, never by mutation. One
  * previous generation's hashes are retained so a stale token rejects as `stale-generation`

@@ -3,7 +3,7 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
 
 /**
  * @module ai/services/graph/convergenceRenderLedger
- * @summary Convergence-weighted Golden Path — human-facing render-ledger (ticket-ref-ok: #14636 owning-leaf anchor; Leaf 3 of #14581).
+ * @summary Convergence-weighted Golden Path — human-facing render-ledger.
  *
  * The human-facing terminus of the convergence firewall chain: schema (Leaf 1) mints canonical-id snapshot
  * nodes, compute (Leaf 2) weights them over N imagined futures, and this leaf projects that output into a
@@ -22,9 +22,8 @@ import {CONTRACT_AXES}       from './conceptNeighborhoodProbe.mjs';
  *   - The four contract axes (authority / fidelity / extractionProvenance / lifecycle) render SEPARATELY —
  *     never flattened to a composite score, matching the schema contract.
  *
- * ADR disposition (ticket-ref-ok: governance anchor, render-only / no-new-authority): aligned-with ADR-0023, depends-on ADR-0024 (the Leaf 1 `CONVERGENCE_SNAPSHOT` node class it renders).
- * Introduces NO new decision authority — render-only, additive, fail-open: a malformed input degrades to an
- * empty ledger, never an exception into a caller.
+ * Governance boundary: render-only, additive, and fail-open over `CONVERGENCE_SNAPSHOT` nodes —
+ * introduces no new decision authority, and malformed input degrades to an empty ledger rather than throwing.
  */
 
 /**
