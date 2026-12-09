@@ -1,10 +1,10 @@
-import os                                  from 'os';
-import path                                from 'path';
-import ConfigProvider, {leaf}              from '../../../ConfigProvider.mjs';
-import {fileURLToPath}                     from 'url';
-import {resolvePlaneDataRoot}                 from '../../../planeConfig.mjs';
-import {decodeIdentityPublicationBootJson}    from '../../../services/memory-core/helpers/identityPublicationBoot.mjs';
-import {createStreamableHttpTransportParser}  from '../shared/helpers/transportValidation.mjs';
+import os                                    from 'os';
+import path                                  from 'path';
+import ConfigProvider, {leaf}                from '../../../ConfigProvider.mjs';
+import {fileURLToPath}                       from 'url';
+import {resolvePlaneDataRoot}                from '../../../planeConfig.mjs';
+import {decodeIdentityPublicationBootJson}   from '../../../services/memory-core/helpers/identityPublicationBoot.mjs';
+import {createStreamableHttpTransportParser} from '../shared/helpers/transportValidation.mjs';
 
 /** @summary Parses atomic canonical public boot data without echoing malformed input or resolving it twice. */
 function parseIdentityPublicationBootEnv(envVarName, {env = process.env} = {}) {
@@ -1045,12 +1045,7 @@ class ConfigBase extends ConfigProvider {
                 minUnclaimedEligibleCount: leaf(null,  'NEO_COMMUNITY_STEWARD_MIN_UNCLAIMED_ELIGIBLE_COUNT', 'number'),
                 wakeAmplificationCap     : leaf(null,  'NEO_COMMUNITY_STEWARD_WAKE_AMPLIFICATION_CAP',       'number'),
                 maxWakePayloadBytes      : leaf(null,  'NEO_COMMUNITY_STEWARD_MAX_WAKE_PAYLOAD_BYTES',       'number')
-            },
-            /**
-             * Target file path for the lazy backfill queue of unresolved provenance edges.
-             * @type {string}
-             */
-            lazyEdgesQueuePath: leaf(path.resolve(planeDataRoot, 'memory-core/lazy-edges.jsonl'), 'NEO_LAZY_EDGES_QUEUE_PATH', 'string', {planeMember: true})
+            }
         },
         /**
          * Reactive computed config values (`Neo.state.Provider` formulas — recompute when a dependency changes).
@@ -1108,8 +1103,7 @@ export const PLANE_MEMBER_PATHS = Object.freeze([
     'hookProjectionRoot',
     'handoffFilePathProd',
     'goldenPathRouteAttributionLedgerDirProd',
-    'logPath',
-    'lazyEdgesQueuePath'
+    'logPath'
 ]);
 
 export default Neo.setupClass(ConfigBase);

@@ -92,7 +92,6 @@ x-plane-env: &plane-env
   NEO_HANDOFF_FILE_PATH: /app/.neo-ai-data-parity/handoff/sandman_handoff.md
   NEO_GOLDEN_PATH_ROUTE_ATTRIBUTION_LEDGER_DIR: /app/.neo-ai-data-parity/orchestrator-daemon/route-attribution
   NEO_MEMORY_LOG_PATH: /app/.neo-ai-data-parity/logs
-  NEO_LAZY_EDGES_QUEUE_PATH: /app/.neo-ai-data-parity/memory-core/lazy-edges.jsonl
   # Knowledge-base member (ai/mcp/server/knowledge-base/configBase.mjs PLANE_MEMBER_PATHS)
   NEO_KB_EMBEDDING_RESUME_STATE_DIR: /app/.neo-ai-data-parity/kb-sync
   NEO_KB_LOG_PATH: /app/.neo-ai-data-parity/logs

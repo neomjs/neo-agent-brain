@@ -19,6 +19,7 @@ import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 import                       'neo.mjs/src/manager/Instance.mjs';
 import fs                    from 'fs';
+import os                    from 'node:os';
 import path                  from 'path';
 import {TestLifecycleHelper} from '../../services/memory-core/util.mjs';
 import {
@@ -45,7 +46,6 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
         GRAPH_CHUNK_LIMIT_TOKENS         : 'NEO_LOCAL_MODELS_CHAT_GRAPH_CHUNK_LIMIT_TOKENS',
         GRAPH_OUTPUT_LIMIT_TOKENS        : 'NEO_LOCAL_MODELS_CHAT_GRAPH_OUTPUT_LIMIT_TOKENS',
         GRAPH_PROVIDER                   : 'NEO_GRAPH_PROVIDER',
-        LAZY_EDGES_QUEUE_PATH            : 'NEO_LAZY_EDGES_QUEUE_PATH',
         MEMORY_DB_PATH_TEST              : 'NEO_MEMORY_DB_PATH_TEST',
         MODEL_PROVIDER                   : 'NEO_MODEL_PROVIDER',
         OLLAMA_MODEL                     : 'NEO_OLLAMA_MODEL',
@@ -54,7 +54,6 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
     };
 
     const memoryCoreEnvNames = new Set([
-        ENV.LAZY_EDGES_QUEUE_PATH,
         ENV.MEMORY_DB_PATH_TEST,
         ENV.UNIT_TEST_MODE
     ]);
@@ -73,22 +72,20 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
         rootAiConfig = (await import('../../../../../../ai/config.template.mjs')).default;
         aiConfig = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
 
-        const tmpDir = path.resolve(process.cwd(), 'tmp');
+        const tmpDir = os.tmpdir();
         if (!fs.existsSync(tmpDir)) {
             fs.mkdirSync(tmpDir, {recursive: true});
         }
         testDbPath = path.join(tmpDir, testDbName);
         suiteOverrides = {
-            [ENV.MEMORY_DB_PATH_TEST]  : aiConfig.storagePaths.graphTest,
-            [ENV.LAZY_EDGES_QUEUE_PATH]: aiConfig.lazyEdgesQueuePath,
-            [ENV.UNIT_TEST_MODE]       : aiConfig.storagePaths.useTestDatabase,
-            [ENV.MODEL_PROVIDER]       : aiConfig.modelProvider
+            [ENV.MEMORY_DB_PATH_TEST]: aiConfig.storagePaths.graphTest,
+            [ENV.UNIT_TEST_MODE]     : aiConfig.storagePaths.useTestDatabase,
+            [ENV.MODEL_PROVIDER]     : aiConfig.modelProvider
         };
 
         setConfigOverrides({
-            [ENV.MEMORY_DB_PATH_TEST]  : testDbPath,
-            [ENV.LAZY_EDGES_QUEUE_PATH]: path.join(tmpDir, `lazy-edges-${process.pid}-${Date.now()}.jsonl`),
-            [ENV.UNIT_TEST_MODE]       : true
+            [ENV.MEMORY_DB_PATH_TEST]: testDbPath,
+            [ENV.UNIT_TEST_MODE]     : true
         });
 
         // Graph services dispatch through buildGraphProvider using the configured
@@ -335,7 +332,7 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
         expect(GraphService.db.nodes.get(node.id).properties.confidence, 'retirement does not backfill historical values').toBe(0.25)
     });
 
-    test('Sub 9 hypothesis 12: provenance Memory/Session edges are lazy-queued, not silently culled (#12617, #10172)', async () => {
+    test('unresolved provenance Memory/Session edges are culled directly instead of queueing (#2235)', async () => {
         const baseGenerate = OpenAiCompatible.prototype.generate;
 
         try {
@@ -387,37 +384,17 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
                 document: "Mock episodic history for provenance"
             };
 
-            const lazyQueueFile = aiConfig.lazyEdgesQueuePath;
-            if (fs.existsSync(lazyQueueFile)) {
-                fs.unlinkSync(lazyQueueFile);
-            }
-
             const result = await SemanticGraphExtractor.executeTriVectorExtraction(session);
 
             expect(result).not.toBeNull();
             expect(result.session_artifact.graph.edges.length).toBe(3);
 
-            // Check if the lazy queue file was created and contains canonical endpoints.
-            expect(fs.existsSync(lazyQueueFile)).toBe(true);
-            const queueContent = fs.readFileSync(lazyQueueFile, 'utf8');
-            expect(queueContent).toContain('"relationship":"MENTIONED_IN"');
-            expect(queueContent).toContain('"target":"memory:non-existent-memory"');
-            expect(queueContent).toContain('"relationship":"DISCUSSED_IN"');
-            expect(queueContent).toContain('"target":"session:non-existent-session"');
-            expect(queueContent).not.toContain('"target":"MEMORY:non-existent-memory"');
-            expect(queueContent).not.toContain('"target":"SESSION:non-existent-session"');
-
-            // Check if RELATES_TO edge was added to the GraphService (since frontier exists)
+            // Valid RELATES_TO edge targeting existing `frontier` node still commits.
             const edges = GraphService.db.edges.items;
             expect(edges.some(e => e.type === 'RELATES_TO' && e.source === 'test-concept')).toBe(true);
 
-            // MENTIONED_IN shouldn't be in the DB directly because it targets a non-existent node
-            expect(edges.some(e => e.type === 'MENTIONED_IN')).toBe(false);
-
-            // Cleanup
-            if (fs.existsSync(lazyQueueFile)) {
-                fs.unlinkSync(lazyQueueFile);
-            }
+            // Unresolved provenance edges are culled directly rather than queued or linked.
+            expect(edges.some(e => e.type === 'MENTIONED_IN' || e.type === 'DISCUSSED_IN')).toBe(false);
         } finally {
             OpenAiCompatible.prototype.generate = baseGenerate;
         }
