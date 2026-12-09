@@ -351,6 +351,19 @@ test.describe('resolveSummaryVisibilityUserId — graph-backed trust & backgroun
             sourceUserIds        : [undefined, null, '', '   ']
         })).toBeUndefined();
     });
+
+    test('normalizes padded and @-prefixed active userId and falls through on blank whitespace input', () => {
+        expect(resolveSummaryVisibilityUserId({userId: '   '})).toBeUndefined();
+        expect(resolveSummaryVisibilityUserId({userId: ' @ '})).toBeUndefined();
+        expect(resolveSummaryVisibilityUserId({userId: ''})).toBeUndefined();
+        expect(resolveSummaryVisibilityUserId({userId: ' tenant-solo '})).toBe('tenant-solo');
+        expect(resolveSummaryVisibilityUserId({userId: ' @tenant-solo '})).toBe('tenant-solo');
+        expect(resolveSummaryVisibilityUserId({userId: '@tenant-solo'})).toBe('tenant-solo');
+        expect(resolveSummaryVisibilityUserId({
+            userId       : '   ',
+            sourceUserIds: ['tenant-solo', ' @tenant-solo ']
+        })).toBe('tenant-solo');
+    });
 });
 
 test.describe('RequestContextService.unboundIdentityError (#13488)', () => {

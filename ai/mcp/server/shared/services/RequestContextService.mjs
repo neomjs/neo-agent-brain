@@ -171,8 +171,8 @@ export function resolveSummaryVisibilityUserId({
         return SHARED_USER_ID;
     }
 
-    const activeUserId = normalizeUserId(userId);
-    if (typeof activeUserId === 'string' ? activeUserId.trim() : activeUserId) {
+    const activeUserId = normalizeUserId(typeof userId === 'string' ? userId.trim() : userId);
+    if (activeUserId) {
         return activeUserId;
     }
 
@@ -188,7 +188,7 @@ export function resolveSummaryVisibilityUserId({
         }
     }
 
-    return activeUserId;
+    return undefined;
 }
 
 /**

@@ -355,4 +355,36 @@ test.describe('Neo.ai.services.memory-core.SessionService — summary userId res
         expect(captured.metadatas[0].userId).toBeUndefined();
         expect(GraphService.db.nodes.get(`summary_${sessionId}`)?.properties?.userId).toBeUndefined();
     });
+
+    test('omits summaryMetadata.userId for blank active userId and trims padded @-prefixed active userId', async () => {
+        captured = null;
+        const blankSessionId = 'sess-blank-active-userid';
+
+        SessionService.memoryCollection = {get: async () => ({
+            ids      : ['m-blank-1'],
+            documents: ['turn under blank active userId'],
+            metadatas: [{timestamp: 1, agentIdentity: '@external-solo', model: 'claude'}]
+        })};
+
+        const blankRes = await RequestContextService.run(
+            {userId: '   '},
+            async () => SessionService.summarizeSession(blankSessionId)
+        );
+
+        expect(blankRes).not.toBeNull();
+        expect(Object.hasOwn(captured.metadatas[0], 'userId')).toBe(false);
+        expect(captured.metadatas[0].userId).toBeUndefined();
+
+        captured = null;
+        const paddedSessionId = 'sess-padded-active-userid';
+
+        const paddedRes = await RequestContextService.run(
+            {userId: ' @tenant-solo '},
+            async () => SessionService.summarizeSession(paddedSessionId)
+        );
+
+        expect(paddedRes).not.toBeNull();
+        expect(captured.metadatas[0].userId).toBe('tenant-solo');
+        expect(GraphService.db.nodes.get(`summary_${paddedSessionId}`)?.properties?.userId).toBe('tenant-solo');
+    });
 });
