@@ -1748,6 +1748,44 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(await read(envFile), 'a re-entry rewrites nothing of the operator\'s').toBe(operatorBytes)
     });
 
+    test('OpenCode and Kimi point --env-file at the seat-folder .env and upgrade legacy repo-root .env configs', async () => {
+        for (const harnessType of ['opencode', 'opencode-desktop', 'kimi-code']) {
+            const
+                agentId = `seat-env-${harnessType}`,
+                opts    = options(makeAgent(harnessType, {id: agentId})),
+                envFile = path.join(instanceRoot, agentId, '.env'),
+                repoEnv = path.join(opts.targetRepoRoot, '.env'),
+                cfgPath = harnessType === 'kimi-code'
+                    ? path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json')
+                    : path.join(opts.targetRepoRoot, 'opencode.jsonc');
+
+            const first = await prepareManagedAgentWorkspace(opts);
+
+            expect((await fs.stat(envFile)).isFile(), `${harnessType} seat .env exists`).toBe(true);
+            const firstText = await read(cfgPath);
+            expect(firstText, `${harnessType} points --env-file at seat folder`).toContain(`--env-file=${envFile}`);
+            expect(firstText, `${harnessType} does not point at nonexistent repo .env`).not.toContain(`--env-file=${repoEnv}`);
+
+            // Simulate a pre-fix seat whose config still carries the legacy repo-root .env path (with no receipt).
+            await fs.writeFile(cfgPath, firstText.replaceAll(`--env-file=${envFile}`, `--env-file=${repoEnv}`), 'utf8');
+            await fs.rm(path.join(first.instanceHome, '.neo-fleet-mcp-project.json'), {force: true});
+
+            if (harnessType === 'kimi-code') {
+                const tomlPath = path.join(first.instanceHome, 'config.toml');
+                const tomlText = await read(tomlPath);
+                expect(tomlText).toContain(`--env-file="${envFile}"`);
+                await fs.writeFile(tomlPath, tomlText.replaceAll(`--env-file="${envFile}"`, `--env-file="${repoEnv}"`), 'utf8');
+            }
+
+            const upgraded = await prepareManagedAgentWorkspace(opts);
+            expect(upgraded.artifacts.find(a => a.path === cfgPath)?.status, `${harnessType} upgrades cleanly`).toBe('UPDATED');
+            expect(await read(cfgPath)).toContain(`--env-file=${envFile}`);
+            if (harnessType === 'kimi-code') {
+                expect(await read(path.join(first.instanceHome, 'config.toml'))).toContain(`--env-file="${envFile}"`);
+            }
+        }
+    });
+
     test('a linked .env in the seat folder refuses preparation, and is neither followed nor replaced', async () => {
         const
             envFile = path.join(instanceRoot, 'agent-a', '.env'),

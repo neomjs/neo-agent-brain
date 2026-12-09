@@ -33,12 +33,14 @@ import {
     LAUNCHER_ENTRYPOINT,
     MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS as MCP_SERVER_DESCRIPTORS,
     createManagedAgentWorkspacePlan,
-    launchRowEnvNames
+    createRemoteServerMap,
+    launchRowEnvNames,
+    selectEnabledSeatServers
 } from './managedAgentWorkspacePlan.mjs';
 import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, isLaunchIdentity}                                            from './mcpLaunchAdmission.mjs';
 import {OPENCODE_SEAT_SERVERS, WAKE_ENVELOPE_PLANT_FILE_NAME, generateOpenCodeSeatConfig, isUnmodifiedGeneration} from './generateOpenCodeSeatConfig.mjs';
 import {SEAT_INSTRUCTION_STATES, projectSeatInstructions}                                                         from './projectSeatInstructions.mjs';
-import {ensureSeatEnvFile}                                                                                        from './seatEnvFile.mjs';
+import {ensureSeatEnvFile, seatEnvFilePath}                                                                       from './seatEnvFile.mjs';
 import {
     isAntigravityMemoryLoader,
     renderAboutThisLayerMd,
@@ -2192,64 +2194,66 @@ async function readOptionalText(filePath, fileSystem) {
 }
 
 /**
- * Birth a Kimi Code seat's full artifact set from `generateKimiSeatConfig` — the generator owns
- * content, this composer owns convergence policy. The curated MCP matrix narrows the canonical
- * server set (a disabled catalog server is never wired); the memory-layer files are CREATE-ONLY
- * (story-sovereignty: after first boot they are bearer-authored, and re-provisioning must never
- * clobber or even flag them); the config/hook surfaces converge on their Fleet-owned projections.
+ * @summary Render current, legacy-transport, runtime-legacy, prior-env-placement, and rehomed file sets
+ * shared by Kimi and OpenCode seat preparation.
  * @private
  */
-/**
- * @summary Filter a fixed seat-server catalog by the enabled entries in a workspace plan.
- * @private
- */
-function selectSeatServers(catalog, plan, harnessType) {
-    const enabledKeys = new Set(plan.filter(server => server.enabled).map(server => server.key)),
-          servers     = catalog.filter(server => enabledKeys.has(server.name.slice(NEO_MCP_NAME_PREFIX.length)));
-
-    if (servers.length === 0) throw unsupported(`harness '${harnessType}' has no enabled MCP servers to wire`);
-    return servers
-}
-
-async function prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem}) {
-    const servers = selectSeatServers(KIMI_SEAT_SERVERS, plan, agent.harnessType);
+function renderSeatConfigSets({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, catalog, generate, extraOptions}) {
+    const servers = selectEnabledSeatServers(catalog, plan, NEO_MCP_NAME_PREFIX);
+    if (servers.length === 0) throw unsupported(`harness '${agent.harnessType}' has no enabled MCP servers to wire`);
 
     const
         remoteServers = createRemoteServerMap(plan),
+        environment   = plan[0].environment,
         optionsAt     = placement => ({
             agentosRuntimeRoot,
             targetRepoRoot: placement.targetRepoRoot,
-            seatEnvFile   : path.join(placement.targetRepoRoot, '.env'),
-            kimiHome      : placement.instanceHome,
+            seatEnvFile   : seatEnvFilePath(path.join(placement.instanceRoot, placement.agentId ?? agent.id)),
             memoryDir     : deriveAgentMemoryDir({instanceRoot: placement.instanceRoot, agentId: placement.agentId ?? agent.id}),
             nodeBinary    : plan[0].command,
-            servers
+            servers,
+            ...extraOptions(placement)
         }),
-        options     = optionsAt({targetRepoRoot, instanceHome, instanceRoot}),
-        environment = plan[0].environment,
-        {files} = generateKimiSeatConfig({...options, environment, remoteServers}),
-        {files: legacyFiles} = generateKimiSeatConfig({...options, environment}),
-        runtimeLegacyFiles = environment && generateKimiSeatConfig({...options, remoteServers}).files,
-        runtimeLegacyStdioFiles = environment && generateKimiSeatConfig(options).files,
-        previousFiles = previous && rehomeFiles(generateKimiSeatConfig({...optionsAt(previous), environment, remoteServers}).files, previous, {targetRepoRoot, instanceHome});
+        options       = optionsAt({targetRepoRoot, instanceHome, instanceRoot}),
+        legacyEnv     = {...options, seatEnvFile: path.join(targetRepoRoot, '.env')},
+        env           = environment ? {environment} : {},
+        noEnv         = environment ? {environment: {}} : {};
 
-    return convergeSeatConfigFiles({files, legacyFiles, runtimeLegacyFiles, runtimeLegacyStdioFiles, previousFiles, repoPath: targetRepoRoot, instanceHome, memoryDir: options.memoryDir, fileSystem, policies: [
-        {
-            match           : /config\.toml$/,
-            ownedProjection : kimiConfigTomlOwnedProjection,
-            relocatableLines: kimiConfigTomlOwnedLines,
-            ownedLabel      : 'default_permission_mode,default_model,[[permission.rules]],[[hooks]]'
-        },
-        {
-            match           : /\.kimi-code\/mcp\.json$/,
-            ownedProjection : claudeJsonOwnedProjection,
-            relocatableLines: source => linesStartingWithin(source, jsonPropertyRanges(source, ['mcpServers'], key => key.startsWith(NEO_MCP_NAME_PREFIX))),
-            ownedLabel      : 'mcpServers."neo-mjs-*"',
-            transport       : {adapter: 'kimi-code', containerName: 'mcpServers'}
-        },
-        {match: /hooks\/identityAnchorHook\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated identity-anchor hook'}
-        // Everything else (the four memory-layer files) is create-only bearer substrate.
-    ]});
+    return {
+        options,
+        files                  : generate({...options, ...env, remoteServers}).files,
+        legacyFiles            : generate({...options, ...env}).files,
+        runtimeLegacyFiles     : environment && generate({...options, ...noEnv, remoteServers}).files,
+        runtimeLegacyStdioFiles: environment && generate({...options, ...noEnv}).files,
+        placementLegacyFiles   : [
+            generate({...legacyEnv, ...env, remoteServers}).files,
+            generate({...legacyEnv, ...env}).files,
+            ...(environment ? [generate({...legacyEnv, ...noEnv, remoteServers}).files] : [])
+        ],
+        previousFiles          : previous && rehomeFiles(
+            generate({...optionsAt(previous), ...env, remoteServers}).files,
+            previous,
+            {targetRepoRoot, instanceHome}
+        )
+    }
+}
+
+async function prepareKimiArtifacts(params) {
+    const sets = renderSeatConfigSets({
+        ...params,
+        catalog     : KIMI_SEAT_SERVERS,
+        generate    : generateKimiSeatConfig,
+        extraOptions: placement => ({kimiHome: placement.instanceHome})
+    });
+
+    return convergeSeatConfigFiles({
+        ...sets, repoPath: params.targetRepoRoot, instanceHome: params.instanceHome, memoryDir: sets.options.memoryDir, fileSystem: params.fileSystem,
+        policies: [
+            {match: /config\.toml$/, ownedProjection: kimiConfigTomlOwnedProjection, relocatableLines: kimiConfigTomlOwnedLines, ownedLabel: 'default_permission_mode,default_model,[[permission.rules]],[[hooks]]'},
+            {match: /\.kimi-code\/mcp\.json$/, ownedProjection: claudeJsonOwnedProjection, relocatableLines: source => linesStartingWithin(source, jsonPropertyRanges(source, ['mcpServers'], key => key.startsWith(NEO_MCP_NAME_PREFIX))), ownedLabel: 'mcpServers."neo-mjs-*"', transport: {adapter: 'kimi-code', containerName: 'mcpServers'}},
+            {match: /hooks\/identityAnchorHook\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated identity-anchor hook'}
+        ]
+    });
 }
 
 /**
@@ -2259,59 +2263,33 @@ async function prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instan
  * Fleet-owned; divergence fails closed per the generated-artifact posture).
  * @private
  */
-async function prepareOpenCodeArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem}) {
-    const servers = selectSeatServers(OPENCODE_SEAT_SERVERS, plan, agent.harnessType);
-
+async function prepareOpenCodeArtifacts(params) {
+    const sets = renderSeatConfigSets({
+        ...params,
+        catalog     : OPENCODE_SEAT_SERVERS,
+        generate    : generateOpenCodeSeatConfig,
+        extraOptions: placement => ({
+            seatHome     : placement.instanceHome,
+            wakeHookPath : path.join(placement.instanceHome, 'write-wake-envelope.mjs'),
+            // `deriveHarnessLaunchSpec` points `XDG_CONFIG_HOME` at `instanceHome`, so the plant lands
+            // where the seat's first OpenCode process loads plugins before the boot hook runs.
+            wakePlantPath: path.join(placement.instanceHome, 'opencode', 'plugins', WAKE_ENVELOPE_PLANT_FILE_NAME)
+        })
+    });
     const
-        remoteServers = createRemoteServerMap(plan),
-        optionsAt     = placement => ({
-            agentosRuntimeRoot,
-            targetRepoRoot: placement.targetRepoRoot,
-            seatEnvFile   : path.join(placement.targetRepoRoot, '.env'),
-            memoryDir     : deriveAgentMemoryDir({instanceRoot: placement.instanceRoot, agentId: placement.agentId ?? agent.id}),
-            nodeBinary    : plan[0].command,
-            environment   : plan[0].environment,
-            seatHome      : placement.instanceHome,
-            wakeHookPath  : path.join(placement.instanceHome, 'write-wake-envelope.mjs'),
-            // The seat's OWN OpenCode plugins dir, resolved here rather than inside the boot hook:
-            // `deriveHarnessLaunchSpec` points `XDG_CONFIG_HOME` at this same `instanceHome`, so the plant
-            // lands where that seat's first OpenCode process looks for it — before the hook ever runs.
-            // The hook runs after the server is listening, so a plant IT installed could only be loaded by
-            // a later process, and `hookEnv` does not carry `XDG_CONFIG_HOME` at all.
-            wakePlantPath : path.join(placement.instanceHome, 'opencode', 'plugins', WAKE_ENVELOPE_PLANT_FILE_NAME),
-            servers
-        }),
-        options       = optionsAt({targetRepoRoot, instanceHome, instanceRoot}),
-        {files}       = generateOpenCodeSeatConfig({...options, remoteServers}),
-        {files: legacyFiles} = generateOpenCodeSeatConfig(options),
-        runtimeLegacyFiles = plan[0].environment && generateOpenCodeSeatConfig({...options, environment: {}, remoteServers}).files,
-        runtimeLegacyStdioFiles = plan[0].environment && generateOpenCodeSeatConfig({...options, environment: {}}).files,
-        previousFiles = previous && rehomeFiles(generateOpenCodeSeatConfig({...optionsAt(previous), remoteServers}).files, previous, {targetRepoRoot, instanceHome});
-
-    // The plant is WITHHELD from the generic text-artifact pass rather than given a policy row, because
-    // `convergeTextArtifact` cannot replace and the plant has to be replaceable: the file already on a
-    // provisioned seat is an earlier GENERATION, not a hand edit, and only the generation marker can
-    // tell those apart. Its own convergence owns the file, and the rule is scoped to it alone.
-    const
-        plantFile  = files.find(file => file.path === options.wakePlantPath),
-        rest       = files.filter(file => file.path !== options.wakePlantPath),
-        legacyRest = legacyFiles.filter(file => file.path !== options.wakePlantPath);
+        plantFile  = sets.files.find(file => file.path === sets.options.wakePlantPath),
+        rest       = sets.files.filter(file => file.path !== sets.options.wakePlantPath),
+        legacyRest = sets.legacyFiles.filter(file => file.path !== sets.options.wakePlantPath);
 
     return [
         ...await convergeSeatConfigFiles({
-            files   : rest, legacyFiles: legacyRest, runtimeLegacyFiles, runtimeLegacyStdioFiles, previousFiles, repoPath: targetRepoRoot, instanceHome, memoryDir: options.memoryDir, fileSystem,
+            ...sets, files: rest, legacyFiles: legacyRest, repoPath: params.targetRepoRoot, instanceHome: params.instanceHome, memoryDir: sets.options.memoryDir, fileSystem: params.fileSystem,
             policies: [
-                {
-                    match           : /opencode\.jsonc$/,
-                    ownedProjection : opencodeJsoncOwnedProjection,
-                    relocatableLines: opencodeJsoncRelocatableLines,
-                    ownedLabel      : 'mcp."neo-mjs-*",instructions',
-                    transport       : {adapter: 'opencode', containerName: 'mcp'}
-                },
+                {match: /opencode\.jsonc$/, ownedProjection: opencodeJsoncOwnedProjection, relocatableLines: opencodeJsoncRelocatableLines, ownedLabel: 'mcp."neo-mjs-*",instructions', transport: {adapter: 'opencode', containerName: 'mcp'}},
                 {match: /write-wake-envelope\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated wake-envelope boot hook'}
             ]
         }),
-        ...await convergeWakeEnvelopePlant({plantFile, instanceHome, fileSystem})
+        ...await convergeWakeEnvelopePlant({plantFile, instanceHome: params.instanceHome, fileSystem: params.fileSystem})
     ];
 }
 
@@ -2387,30 +2365,41 @@ async function convergeWakeEnvelopePlant({plantFile, instanceHome, fileSystem}) 
  * A relocated seat's `previousFiles` (the generator's rendering at its previous home) move first.
  * @private
  */
-async function convergeSeatConfigFiles({files, legacyFiles, runtimeLegacyFiles, runtimeLegacyStdioFiles, previousFiles, repoPath, instanceHome, memoryDir, fileSystem, policies}) {
+async function convergeSeatConfigFiles({files, legacyFiles, runtimeLegacyFiles, runtimeLegacyStdioFiles, placementLegacyFiles, previousFiles, repoPath, instanceHome, memoryDir, fileSystem, policies}) {
     const artifacts = [];
 
     for (const file of files) {
-        const policy = policies.find(entry => entry.match.test(file.path));
+        const
+            policy            = policies.find(entry => entry.match.test(file.path)),
+            legacyFile        = legacyFiles?.find(entry => entry.path === file.path),
+            previousFile      = policy && previousFiles?.find(entry => entry.path === file.path),
+            placementContents = (placementLegacyFiles || []).map(list => list.find(entry => entry.path === file.path)?.content).filter(Boolean),
+            common            = {
+                filePath       : file.path,
+                desiredContent : file.content,
+                ownedProjection: policy ? policy.ownedProjection : createOnlyOwnedProjection,
+                ownedLabel     : policy ? policy.ownedLabel      : 'create-only bearer memory layer',
+                trustedRoot    : file.path.startsWith(memoryDir + path.sep) ? memoryDir
+                    : file.path.startsWith(repoPath + path.sep) ? repoPath : instanceHome,
+                fileSystem
+            };
+        let moved = Boolean(previousFile && await relocateGeneratedText({...common, previousContent: previousFile.content, relocatableLines: policy.relocatableLines}));
 
-        const legacyFile   = legacyFiles?.find(entry => entry.path === file.path);
-        const previousFile = policy && previousFiles?.find(entry => entry.path === file.path);
-        const common       = {
-            filePath       : file.path,
-            desiredContent : file.content,
-            ownedProjection: policy ? policy.ownedProjection : createOnlyOwnedProjection,
-            ownedLabel     : policy ? policy.ownedLabel      : 'create-only bearer memory layer',
-            trustedRoot    : file.path.startsWith(memoryDir + path.sep) ? memoryDir
-                : file.path.startsWith(repoPath + path.sep) ? repoPath : instanceHome,
-            fileSystem
-        };
-        const moved     = previousFile && await relocateGeneratedText({...common, previousContent: previousFile.content, relocatableLines: policy.relocatableLines});
+        if (!moved && policy && !policy.transport) {
+            for (const previousContent of placementContents) {
+                if (await relocateGeneratedText({...common, previousContent, relocatableLines: policy.relocatableLines})) {
+                    moved = true;
+                    break
+                }
+            }
+        }
         const converged = policy?.transport
             ? await convergeTransportArtifact({
                 ...common,
                 legacyContent            : legacyFile.content,
                 runtimeLegacyContent     : runtimeLegacyFiles?.find(entry => entry.path === file.path)?.content,
                 runtimeLegacyStdioContent: runtimeLegacyStdioFiles?.find(entry => entry.path === file.path)?.content,
+                placementLegacyContent   : placementContents,
                 mergeTransport           : (existing, desired, names) => mergeJsonTransport(
                     existing,
                     desired,
@@ -3223,15 +3212,6 @@ function localizePlan(plan) {
 }
 
 /** @private */
-function createRemoteServerMap(plan) {
-    return Object.fromEntries(plan
-        .filter(server => server.target === 'tenant')
-        .map(server => [server.name, {
-            url             : server.url,
-            credentialEnvVar: server.credentialEnvVar
-        }]));
-}
-
 /**
  * @summary Converge the seat's project MCP file by its recorded owned-projection receipt (`PROJECT_MCP_RECEIPT_FILE`),
  * consulting the enumerated fallback candidates whenever the receipt does not vouch for the on-disk projection

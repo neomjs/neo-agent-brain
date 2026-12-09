@@ -502,4 +502,30 @@ function freezeRecursively(value) {
     return Object.freeze(value)
 }
 
+/**
+ * @summary Build the remote-server map `{[name]: {url, credentialEnvVar}}` for tenant-targeted rows in a workspace plan.
+ * @param {Object[]} plan Resolved MCP server plan rows.
+ * @returns {Object}
+ */
+export function createRemoteServerMap(plan) {
+    return Object.fromEntries(plan
+        .filter(server => server.target === 'tenant')
+        .map(server => [server.name, {
+            url             : server.url,
+            credentialEnvVar: server.credentialEnvVar
+        }]))
+}
+
+/**
+ * @summary Filter a fixed seat-server catalog by the enabled entries in a workspace plan.
+ * @param {Object[]} catalog Fixed harness server catalog (`KIMI_SEAT_SERVERS` / `OPENCODE_SEAT_SERVERS`).
+ * @param {Object[]} plan    Resolved MCP server plan rows.
+ * @param {String}   prefix  Managed server name prefix (`neo-mjs-`).
+ * @returns {Object[]}
+ */
+export function selectEnabledSeatServers(catalog, plan, prefix) {
+    const enabledKeys = new Set(plan.filter(server => server.enabled).map(server => server.key));
+    return catalog.filter(server => enabledKeys.has(server.name.slice(prefix.length)))
+}
+
 export default createManagedAgentWorkspacePlan;
