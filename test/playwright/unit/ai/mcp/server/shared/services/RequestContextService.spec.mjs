@@ -24,6 +24,7 @@ import RequestContextService, {
     normalizeUserId,
     resolveSummaryVisibilityUserId
 } from '../../../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
+import {TRUST_TIERS} from '../../../../../../../../ai/graph/trustTiers.mjs';
 
 test.describe('Neo.ai.mcp.server.shared.services.RequestContextService (#10000)', () => {
     test('get/getUserId/getUsername return undefined when no context is active', () => {
@@ -253,6 +254,101 @@ test.describe('Module-scope exports: SHARED_USER_ID + normalizeUserId (#10556, #
         expect(resolveSummaryVisibilityUserId({
             userId             : undefined,
             participatingAgents: ''
+        })).toBeUndefined();
+    });
+});
+
+test.describe('resolveSummaryVisibilityUserId — graph-backed trust & background fallback (#2240)', () => {
+    const trustedIdentities = new Map([
+        ['@tobiu',               TRUST_TIERS.OWNER],
+        ['@neo-gemini-maryam',   TRUST_TIERS.PEER_TRUSTED],
+        ['@neo-gpt-sophie',      TRUST_TIERS.PEER_TRUSTED],
+        ['@neo-gpt-emmy',        TRUST_TIERS.PEER_TRUSTED],
+        ['@neo-fable-clio',      TRUST_TIERS.PEER_TRUSTED],
+        ['@neo-fable-mnemosyne', TRUST_TIERS.PEER_TRUSTED],
+        ['@neo-preview',         TRUST_TIERS.INTERNAL_AUTHORED],
+        ['@external-user',       TRUST_TIERS.EXTERNAL],
+        ['@unclassified-user',   TRUST_TIERS.UNCLASSIFIED]
+    ]);
+
+    test('promotes graph-trusted peers outside legacy 5-seat roster via participatingAgents or sourceAgentIdentities', () => {
+        for (const identity of [
+            '@tobiu',
+            '@neo-gemini-maryam',
+            '@neo-gpt-sophie',
+            '@neo-gpt-emmy',
+            '@neo-fable-clio',
+            '@neo-fable-mnemosyne',
+            '@neo-preview'
+        ]) {
+            // Empty participatingAgents, populated sourceAgentIdentities (real background REM shape).
+            expect(resolveSummaryVisibilityUserId({
+                userId               : undefined,
+                participatingAgents  : '',
+                sourceAgentIdentities: [identity],
+                trustedIdentities
+            }), `expected ${identity} via sourceAgentIdentities to resolve to shared`).toBe(SHARED_USER_ID);
+        }
+
+        // Wrapped participatingAgents spelling without sourceAgentIdentities.
+        expect(resolveSummaryVisibilityUserId({
+            userId             : undefined,
+            participatingAgents: 'Neo-Gemini-Maryam (Antigravity)',
+            trustedIdentities
+        })).toBe(SHARED_USER_ID);
+    });
+
+    test('refuses to auto-promote external or unclassified identities to shared', () => {
+        expect(resolveSummaryVisibilityUserId({
+            userId               : '@external-user',
+            participatingAgents  : '@external-user',
+            sourceAgentIdentities: ['@external-user'],
+            trustedIdentities
+        })).toBe('external-user');
+
+        expect(resolveSummaryVisibilityUserId({
+            userId               : '@unclassified-user',
+            participatingAgents  : '@unclassified-user',
+            sourceAgentIdentities: ['@unclassified-user'],
+            trustedIdentities
+        })).toBe('unclassified-user');
+
+        // When a plane supplies its own graph trust map marking a legacy handle as external,
+        // graph authority wins over the fallback 5-seat list.
+        const customPlaneTrust = new Map([['@neo-opus-ada', TRUST_TIERS.EXTERNAL]]);
+        expect(resolveSummaryVisibilityUserId({
+            userId               : '@tenant-custom',
+            participatingAgents  : '@neo-opus-ada',
+            sourceAgentIdentities: ['@neo-opus-ada'],
+            trustedIdentities    : customPlaneTrust
+        })).toBe('tenant-custom');
+    });
+
+    test('preserves unanimous single-tenant sourceUserIds in background mode and fails closed on mixed/empty', () => {
+        expect(resolveSummaryVisibilityUserId({
+            userId               : undefined,
+            participatingAgents  : '',
+            sourceAgentIdentities: ['@external-user'],
+            trustedIdentities,
+            sourceUserIds        : ['tenant-solo', '@tenant-solo', ' tenant-solo ']
+        })).toBe('tenant-solo');
+
+        // Mixed tenants must fail closed (undefined), never escalate to shared.
+        expect(resolveSummaryVisibilityUserId({
+            userId               : undefined,
+            participatingAgents  : '',
+            sourceAgentIdentities: ['@external-user'],
+            trustedIdentities,
+            sourceUserIds        : ['tenant-a', 'tenant-b']
+        })).toBeUndefined();
+
+        // Empty/blank sourceUserIds fail closed (undefined).
+        expect(resolveSummaryVisibilityUserId({
+            userId               : undefined,
+            participatingAgents  : '',
+            sourceAgentIdentities: ['@unclassified-user'],
+            trustedIdentities,
+            sourceUserIds        : [undefined, null, '', '   ']
         })).toBeUndefined();
     });
 });

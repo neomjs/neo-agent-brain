@@ -1,6 +1,8 @@
 import { AsyncLocalStorage }          from 'async_hooks';
 import Base                           from 'neo.mjs/src/core/Base.mjs';
+import {lookupIdentityTrustTier}      from '../../../../graph/agentIdentityTrust.mjs';
 import {normalizeAgentIdentityNodeId} from '../../../../graph/normalizeAgentIdentityNodeId.mjs';
+import {TRUST_TIERS}                  from '../../../../graph/trustTiers.mjs';
 
 /**
  * @summary Sentinel `userId` value tagging records that belong to the shared baseline —
@@ -106,25 +108,87 @@ export function hasCoreSwarmParticipant(participatingAgents) {
 }
 
 /**
+ * @summary Trust tiers whose participants qualify a derived session summary for `SHARED_USER_ID`
+ * visibility across the plane. Explicitly excludes `external` and `unclassified`.
+ * @member {Set<String>}
+ */
+export const SHARED_SUMMARY_TRUST_TIERS = new Set([
+    TRUST_TIERS.SYSTEM,
+    TRUST_TIERS.REPO_TRUSTED,
+    TRUST_TIERS.OWNER,
+    TRUST_TIERS.SELF,
+    TRUST_TIERS.PEER_TRUSTED,
+    TRUST_TIERS.INTERNAL_AUTHORED
+]);
+
+/**
  * @summary Resolves the Chroma `userId` tag for session-summary writes.
  *
- * Raw memories remain owned by the active tenant. Session summaries are different: they are
- * compressed cross-turn navigation artifacts. If a summary involves any named core swarm
- * maintainer, tagging it to the single summarizing harness hides the artifact from the other
- * peers after tenant-aware reads. Core-swarm summaries therefore use the shared sentinel;
- * all other summaries retain the active request userId.
+ * Raw memories remain owned by the active tenant. Session summaries are compressed cross-turn
+ * navigation artifacts: if a summary involves any graph-trusted non-external identity (checked
+ * across both `participatingAgents` and `sourceAgentIdentities` via `trustedIdentities`, falling
+ * back to `hasCoreSwarmParticipant` only when no graph trust map is supplied/seeded), it uses
+ * `SHARED_USER_ID` so every named peer can read it under tenant-aware queries. Otherwise it keeps
+ * the active request `userId`, or — during background summarization where `userId` is undefined —
+ * preserves an unambiguous single-tenant `userId` from `sourceUserIds` (failing closed to
+ * `undefined` when `sourceUserIds` is empty or mixes multiple tenants).
  *
- * @param {Object} input
- * @param {String|null|undefined} input.userId Active request userId.
- * @param {String|String[]|null|undefined} input.participatingAgents Summary participant metadata.
- * @returns {String|undefined} `shared`, a normalized userId, or undefined for single-tenant fallthrough.
+ * @param {Object} [input={}]
+ * @param {String|null|undefined} [input.userId] Active request userId.
+ * @param {String|String[]|null|undefined} [input.participatingAgents] Summary participant metadata.
+ * @param {String|String[]|null|undefined} [input.sourceAgentIdentities] Canonical source `agentIdentity` list from session turns.
+ * @param {Map<String, String>|null|undefined} [input.trustedIdentities] Graph-backed identity → trust tier map (`readGraphIdentityTrustById`).
+ * @param {Array<String|null|undefined>|null|undefined} [input.sourceUserIds] Source turn `metadata.userId` values for background single-tenant preservation.
+ * @returns {String|undefined} `shared`, a normalized userId, or undefined on fail-closed / single-tenant fallthrough.
  */
-export function resolveSummaryVisibilityUserId({userId, participatingAgents} = {}) {
-    if (hasCoreSwarmParticipant(participatingAgents)) {
+export function resolveSummaryVisibilityUserId({
+    userId,
+    participatingAgents,
+    sourceAgentIdentities,
+    trustedIdentities,
+    sourceUserIds
+} = {}) {
+    const rawSourceIdentities = Array.isArray(sourceAgentIdentities)
+        ? sourceAgentIdentities
+        : (sourceAgentIdentities == null ? [] : String(sourceAgentIdentities).split(','));
+    const parsedCandidates = [
+        ...parseAgentList(participatingAgents),
+        ...parseAgentList(sourceAgentIdentities)
+    ];
+
+    if (trustedIdentities instanceof Map && trustedIdentities.size > 0) {
+        const trustCandidates = new Set([
+            ...rawSourceIdentities.map(value => typeof value === 'string' ? value.trim() : '').filter(Boolean),
+            ...parsedCandidates
+        ]);
+
+        for (const candidate of trustCandidates) {
+            if (SHARED_SUMMARY_TRUST_TIERS.has(lookupIdentityTrustTier(trustedIdentities, candidate))) {
+                return SHARED_USER_ID;
+            }
+        }
+    } else if (hasCoreSwarmParticipant(parsedCandidates)) {
         return SHARED_USER_ID;
     }
 
-    return normalizeUserId(userId);
+    const activeUserId = normalizeUserId(userId);
+    if (typeof activeUserId === 'string' ? activeUserId.trim() : activeUserId) {
+        return activeUserId;
+    }
+
+    if (Array.isArray(sourceUserIds)) {
+        const distinct = new Set(
+            sourceUserIds
+                .map(id => typeof id === 'string' ? normalizeUserId(id.trim()) : normalizeUserId(id))
+                .filter(Boolean)
+        );
+
+        if (distinct.size === 1) {
+            return [...distinct][0];
+        }
+    }
+
+    return activeUserId;
 }
 
 /**
