@@ -714,6 +714,12 @@ class ConfigBase extends ConfigProvider {
                      */
                     openCode: leaf('opencode', 'NEO_FLEET_OPENCODE_BIN', 'string'),
                     /**
+                     * The OpenCode Desktop packaged MAIN binary — directly spawnable and supervised.
+                     * Runs its own embedded sidecar under the seat's XDG/user-data-dir isolation.
+                     * @type {string}
+                     */
+                    openCodeDesktop: leaf('/Applications/OpenCode.app/Contents/MacOS/OpenCode', 'NEO_FLEET_OPENCODE_DESKTOP_BIN', 'string'),
+                    /**
                      * The codex harness binary. The default is the ChatGPT app's packaged CLI
                      * entrypoint, which updates with its app; production fleets pin this
                      * leaf, and the lifecycle status's `binaryVersion` surfaces what actually ran.

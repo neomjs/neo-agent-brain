@@ -3845,7 +3845,7 @@ paths:
                         description: Fleet registry seat identifier.
                       harnessType:
                         type: string
-                        enum: [codex, codex-desktop, claude-code, claude-desktop, opencode, kimi-code, antigravity, native-neo]
+                        enum: [codex, codex-desktop, claude-code, claude-desktop, opencode, opencode-desktop, kimi-code, antigravity, native-neo]
                         description: Registered canonical HARNESS_TYPES key.
       responses:
         '200':

@@ -45,7 +45,7 @@ import {FLEET_COCKPIT_SOURCES}                                from '../../../src
  * @type {String[]}
  */
 const START_REFUSAL_CALLERS = Object.freeze([
-    'FleetManager.startAgent', 'FleetManager.restartAgent', 'startAgentProvisioned', 'FleetLifecycleService.start'
+    'FleetManager.startAgent', 'FleetManager.restartAgent', 'startAgentProvisioned', 'FleetLifecycleService.start', 'FleetLifecycleService.assertRemoteMcpCapability'
 ]);
 
 /**

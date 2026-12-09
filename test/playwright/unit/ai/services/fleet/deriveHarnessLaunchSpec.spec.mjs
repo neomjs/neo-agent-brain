@@ -1,7 +1,7 @@
 import {test, expect}                                                          from '@playwright/test';
 import * as harnessTypeContract                                                from '../../../../../../src/fleet/contract/harnessTypes.mjs';
 import {HARNESS_TYPES, resolveHarnessSeatSettings}                             from '../../../../../../src/fleet/contract/harnessTypes.mjs';
-import {LAUNCHABLE_HARNESS_TYPES, deriveHarnessLaunchSpec, getHarnessAuthMode} from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
+import {LAUNCHABLE_HARNESS_TYPES, deriveHarnessLaunchSpec, deriveHarnessWakeAddress, getHarnessAuthMode} from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
 
 // Pure function — imported directly (no fs / spawn / env / Neo runtime), so the suite has no
 // host-runtime side effects and each case is fully isolated. Mirrors deriveAgentRepoPath.spec.
@@ -203,7 +203,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
     });
 
     test('LAUNCHABLE_HARNESS_TYPES is the frozen alphabetical template subset AND every entry is a registered harness type', () => {
-        expect(LAUNCHABLE_HARNESS_TYPES).toEqual(['antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode']);
+        expect(LAUNCHABLE_HARNESS_TYPES).toEqual(['antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode', 'opencode-desktop']);
         expect(Object.isFrozen(LAUNCHABLE_HARNESS_TYPES)).toBe(true);
 
         // The lockstep invariant the module also guards at import: launch vocabulary ⊆ the shared
@@ -226,6 +226,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(getHarnessAuthMode('claude-desktop')).toBe('in-app');
         expect(getHarnessAuthMode('antigravity')).toBe('in-app');
         expect(getHarnessAuthMode('opencode')).toBe('env-key');
+        expect(getHarnessAuthMode('opencode-desktop')).toBe('env-key');
         expect(getHarnessAuthMode('kimi-code')).toBe('env-key');
         expect(getHarnessAuthMode('native-neo')).toBeNull();
         expect(getHarnessAuthMode(undefined)).toBeNull();
@@ -261,6 +262,29 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         spec.args.push('--extra');
         expect(other.args).toEqual(['serve', '--hostname', '127.0.0.1', '--port', '0']);
         expect(spec.env).not.toBe(other.env);
+    });
+
+    test('opencode-desktop: native desktop app with isolated electron-profile and unified XDG home', () => {
+        const spec = deriveHarnessLaunchSpec({
+            harnessType : 'opencode-desktop',
+            instanceHome: '/srv/instances/p/ocd',
+            binaryPath  : '/Applications/OpenCode.app/Contents/MacOS/OpenCode'
+        });
+
+        expect(spec).toEqual({
+            command         : '/Applications/OpenCode.app/Contents/MacOS/OpenCode',
+            args            : ['--user-data-dir=/srv/instances/p/ocd/electron-profile'],
+            env             : {
+                XDG_CONFIG_HOME: '/srv/instances/p/ocd',
+                XDG_DATA_HOME  : '/srv/instances/p/ocd',
+                XDG_CACHE_HOME : '/srv/instances/p/ocd/cache'
+            },
+            versionProbeArgs: null
+        });
+        expect(deriveHarnessWakeAddress({harnessType: 'opencode-desktop', instanceHome: '/srv/instances/p/ocd'})).toEqual({
+            addressType    : 'userDataDir',
+            instanceAddress: '/srv/instances/p/ocd/electron-profile'
+        });
     });
 
     test('kimi-code: the resident web-server template with the single-var KIMI_CODE_HOME isolation (#15612)', () => {

@@ -885,6 +885,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
                     "agent 'alice' has no GitHub PAT stored; store one before starting it."],
                 ['restartAgent', 'alice', new Error("FleetLifecycleService.start: harness binary 'claude' not found or not executable for agent 'alice'."),
                     "harness binary 'claude' not found or not executable for agent 'alice'."],
+                ['startAgent',   'alice', new Error("FleetLifecycleService.assertRemoteMcpCapability: harness binary 'opencode' is unavailable for agent 'alice'."),
+                    "harness binary 'opencode' is unavailable for agent 'alice'."],
                 // the workspace failure answers its code: its message can carry a local path
                 ['startAgent',   'alice', new ManagedWorkspacePreparationError('prepareManagedAgentWorkspace: ENOENT /Applications/Neo Harness.app/.codex/config.template.toml'),
                     "the seat's workspace could not be prepared (FLEET_WORKSPACE_PREPARATION_FAILED); the Fleet log names the artifact."]

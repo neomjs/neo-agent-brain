@@ -33,7 +33,7 @@ export const MEMORY_IMPORT_NONE = 'none';
  */
 export const MEMORY_IMPORT_RECEIPT = '.neo-fleet-seat-memory-import.json';
 
-const MEMORY_FAMILIES = new Set(['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode']);
+const MEMORY_FAMILIES = new Set(['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode', 'opencode-desktop']);
 
 /**
  * @summary Derives a bound seat's native Codex notes from its current host placement, never a caller path.
