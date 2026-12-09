@@ -232,6 +232,18 @@ test.describe('ai/scripts/lifecycle/stopHookDecision — shared no-hold decision
         expect(decideDeferenceStopHookAction('Your call.', {operatorInLoop: true, enforcing: true})).toBe(null);
     });
 
+    test('live dialogue blocks a closing execution handback and allows an operator decision (#2225)', () => {
+        const options = {operatorInLoop: true, enforcing: true},
+              plan    = 'Concrete sequence:\n1. Engine Short #1\n2. Stage Short #1\n\n';
+
+        expect(decideDeferenceStopHookAction(plan +
+            'Want me to start producing Engine Short #1 right now, or Stage Short #1 first?', options))
+            .toMatchObject({action: 'block', phrase: 'want me to'});
+        expect(decideDeferenceStopHookAction('Would you like me to draft the script?', options))
+            .toMatchObject({action: 'block', phrase: 'would you like me to'});
+        expect(decideDeferenceStopHookAction(plan + 'Want me to merge the PR?', options)).toBeNull();
+    });
+
     test('decideDeferenceStopHookAction: a wrap-up ask that gates the agent\'s own pick blocks in dialogue (#78)', () => {
         const ask      = 'Fix #20599 now so it ships in 13.4?',
               decision = decideDeferenceStopHookAction("Both PRs are open and green. I'd fix #20599 before the cut.", {
