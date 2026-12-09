@@ -468,6 +468,8 @@ const STATED_PICK = /\b(?:i\s+would|i['’]d|i\s+will|i['’]ll|i\s+(?:recommend
  */
 const RECOMMENDED_PICK = /\b(?:i\s+would|i['’]d|i\s+(?:recommend|suggest)|my\s+(?:pick|recommendation|suggestion)\s+is)\b/i;
 
+const STATED_PLAN = /\b(?:my\s+plan\s+is|that['’]s\s+next|next\s+(?:is|up))\b/i;
+
 /**
  * Cases 1 and 2 of the same ruling stay the operator's: a deadlock between peers leaves no agent decision
  * to hand back, and human-only work is his to do or decide. That covers a merge, human eyes, money and
@@ -497,7 +499,7 @@ const AGENT_STEP_ASK = /^\s*(?:(?:should|shall)\s+i|(?:do\s+you\s+)?want\s+me\s+
 const HUMAN_ANSWER_ASK = /^\s*(?:did|have|will|can|could)\s+you\b|^\s*would\s+you\b(?!\s+(?:like|prefer|rather|want|mind)\b)|\byou\s+(?:see|saw|seen|notice[ds]?|hear[ds]?|heard)\b|\bshow(?:s|ed|n)?\s+you\b/i;
 
 // A color choice is a matter of taste. Merely naming a color in a coding task is common.
-const COLOR_CHOICE = /\b(?:your\s+call\s+on|choose|pick)\s+(?:an?\s+|the\s+)?(?:exact\s+)?colou?r(?=\s*(?:[?.!,]|$)|\s+(?:for|of)\b)/i;
+const COLOR_CHOICE = /\b(?:choose|pick)\s+(?:an?\s+|the\s+)?(?:exact\s+)?colou?r(?=\s*(?:[?.!,]|$)|\s+(?:for|of)\b)/i;
 const PERMISSION_TO_ACT = /^\s*(?:(?:do\s+you\s+)?want|would\s+you\s+like)\s+me\s+to\s+\w/i;
 
 /**
@@ -518,7 +520,7 @@ function hasOrderedPlan(paragraph) {
  * @summary Applies the operator-dialogue carve before phrase matching.
  *
  * On an autonomous turn every registry phrase counts. In live dialogue a stated pick arms a later
- * phrase in its paragraph. A closing paragraph can also hand back an earlier pick or numbered plan,
+ * phrase in its paragraph. A closing paragraph can also hand back an earlier recommendation or plan,
  * or directly ask permission to take the agent's next step. Human decisions and peer deadlocks stay
  * with the operator.
  * @param {String} text Assistant final-turn text.
@@ -554,7 +556,7 @@ export function detectDeferencePhrase(text = '', {
             if (phrase) return phrase;
         }
 
-        priorPick ||= Boolean(pick) || hasOrderedPlan(paragraph);
+        priorPick ||= RECOMMENDED_PICK.test(paragraph) || STATED_PLAN.test(paragraph) || hasOrderedPlan(paragraph);
         previousOperatorOwned = false;
     }
 
