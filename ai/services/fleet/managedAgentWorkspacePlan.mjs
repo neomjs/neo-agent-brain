@@ -90,7 +90,7 @@ export const MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS = Object.freeze({
  * @type {ReadonlyArray<String>}
  * @private
  */
-const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code', 'opencode']);
+const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code', 'opencode', 'opencode-desktop']);
 
 {
     const catalogKeys = new Set(MCP_SERVERS.map(entry => entry.key));

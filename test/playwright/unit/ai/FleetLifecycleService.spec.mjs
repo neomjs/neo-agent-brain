@@ -978,9 +978,29 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — curated launch + 
         await expect.poll(() => FleetLifecycleService.status('open-real').wakeRoute?.state, {timeout: 10000}).not.toBe('starting');
         expect(FleetLifecycleService.status('open-real').wakeRoute).toMatchObject({state: 'ready', reason: null, sessionId: 'ses_real'});
         expect(envs).toHaveLength(1);
+        expect(envs[0].ELECTRON_RUN_AS_NODE).toBeUndefined();
         expect(JSON.parse(fs.readFileSync(envelopePath, 'utf8')).agentIdentity).toBe('@open-real');
 
         spawn.calls[0].child.emit('exit', 0, 'SIGTERM');
+        await expect.poll(() => FleetLifecycleService.status('open-real').state).toBe('stopped');
+
+        // Packaged Electron hosts run process.execPath as Electron, so hookEnv must pass ELECTRON_RUN_AS_NODE=1.
+        const electronDesc = Object.getOwnPropertyDescriptor(process.versions, 'electron');
+        Object.defineProperty(process.versions, 'electron', {value: '35.0.0', configurable: true});
+
+        try {
+            FleetLifecycleService.start('open-real', {cwd});
+            spawn.calls[1].child.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:45680\n'));
+
+            await expect.poll(() => FleetLifecycleService.status('open-real').wakeRoute?.state, {timeout: 10000}).not.toBe('starting');
+            expect(envs).toHaveLength(2);
+            expect(envs[1].ELECTRON_RUN_AS_NODE).toBe('1');
+        } finally {
+            if (electronDesc) Object.defineProperty(process.versions, 'electron', electronDesc);
+            else delete process.versions.electron;
+        }
+
+        spawn.calls[1].child.emit('exit', 0, 'SIGTERM');
         await expect.poll(() => FleetLifecycleService.status('open-real').state).toBe('stopped');
 
         FleetLifecycleService.processes.clear();
@@ -2237,19 +2257,21 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
             codex           : process.execPath,
             'codex-desktop' : process.execPath,
             'claude-code'   : process.execPath,
-            'claude-desktop': process.execPath,
-            'kimi-code'     : process.execPath,
-            opencode        : process.execPath
+            'claude-desktop'  : process.execPath,
+            'kimi-code'       : process.execPath,
+            opencode          : process.execPath,
+            'opencode-desktop': process.execPath
         };
 
         const
             outputs       = new Map([
-                ['codex',         'Usage: mcp add --url <URL> --bearer-token-env-var <ENV>'],
-                ['codex-desktop', 'Usage: mcp add --url <URL> --bearer-token-env-var <ENV>'],
-                ['claude-desktop', null],
-                ['claude-code',   'Usage: mcp add --transport http --header Header'],
-                ['kimi-code',     'kimi 0.29.1'],
-                ['opencode',      'opencode 1.18.5']
+                ['codex',            'Usage: mcp add --url <URL> --bearer-token-env-var <ENV>'],
+                ['codex-desktop',    'Usage: mcp add --url <URL> --bearer-token-env-var <ENV>'],
+                ['claude-desktop',   null],
+                ['claude-code',      'Usage: mcp add --transport http --header Header'],
+                ['kimi-code',        'kimi 0.29.1'],
+                ['opencode',         'opencode 2.4.5'],
+                ['opencode-desktop', null]
             ]),
             calls   = [];
 
@@ -2586,7 +2608,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
             {harnessType: 'codex',       output: '--url only'},
             {harnessType: 'claude-code', output: '--transport only'},
             {harnessType: 'kimi-code',   output: 'kimi 0.29.0'},
-            {harnessType: 'opencode',    output: 'opencode 1.18.6'}
+            {harnessType: 'opencode',    output: 'opencode 1.18.4'}
         ];
 
         for (const {harnessType, output} of rejects) {

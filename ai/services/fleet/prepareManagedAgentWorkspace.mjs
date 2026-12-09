@@ -831,6 +831,7 @@ async function prepareHarnessArtifacts({
         case 'kimi-code':
             return {artifacts: await prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem})};
         case 'opencode':
+        case 'opencode-desktop':
             return {artifacts: await prepareOpenCodeArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem})};
         case 'claude-code':
             return {artifacts: await prepareClaudeJsonArtifact({
@@ -1009,7 +1010,7 @@ async function retireSeatInstructions({filePath, receiptPath, trustedRoot, fileS
  * @private
  */
 async function convergeSeatMemory({agent, targetRepoRoot, instanceRoot, previous, fileSystem}) {
-    if (agent.harnessType === 'kimi-code' || agent.harnessType === 'opencode') {
+    if (agent.harnessType === 'kimi-code' || agent.harnessType === 'opencode' || agent.harnessType === 'opencode-desktop') {
         const legacyDir = path.join(deriveAgentInstanceHome({instanceRoot, agentId: agent.id, harnessType: agent.harnessType}), 'memory');
 
         await assertNoSymlinkSegments({rootPath: instanceRoot, targetPath: legacyDir, fileSystem, label: 'legacy seat memory'});
@@ -2198,14 +2199,20 @@ async function readOptionalText(filePath, fileSystem) {
  * clobber or even flag them); the config/hook surfaces converge on their Fleet-owned projections.
  * @private
  */
-async function prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem}) {
-    const
-        enabledKeys = new Set(plan.filter(server => server.enabled).map(server => server.key)),
-        servers     = KIMI_SEAT_SERVERS.filter(server => enabledKeys.has(server.name.slice(NEO_MCP_NAME_PREFIX.length)));
+/**
+ * @summary Filter a fixed seat-server catalog by the enabled entries in a workspace plan.
+ * @private
+ */
+function selectSeatServers(catalog, plan, harnessType) {
+    const enabledKeys = new Set(plan.filter(server => server.enabled).map(server => server.key)),
+          servers     = catalog.filter(server => enabledKeys.has(server.name.slice(NEO_MCP_NAME_PREFIX.length)));
 
-    if (servers.length === 0) {
-        throw unsupported("harness 'kimi-code' has no enabled MCP servers to wire");
-    }
+    if (servers.length === 0) throw unsupported(`harness '${harnessType}' has no enabled MCP servers to wire`);
+    return servers
+}
+
+async function prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem}) {
+    const servers = selectSeatServers(KIMI_SEAT_SERVERS, plan, agent.harnessType);
 
     const
         remoteServers = createRemoteServerMap(plan),
@@ -2253,13 +2260,7 @@ async function prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instan
  * @private
  */
 async function prepareOpenCodeArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem}) {
-    const
-        enabledKeys = new Set(plan.filter(server => server.enabled).map(server => server.key)),
-        servers     = OPENCODE_SEAT_SERVERS.filter(server => enabledKeys.has(server.name.slice(NEO_MCP_NAME_PREFIX.length)));
-
-    if (servers.length === 0) {
-        throw unsupported("harness 'opencode' has no enabled MCP servers to wire");
-    }
+    const servers = selectSeatServers(OPENCODE_SEAT_SERVERS, plan, agent.harnessType);
 
     const
         remoteServers = createRemoteServerMap(plan),

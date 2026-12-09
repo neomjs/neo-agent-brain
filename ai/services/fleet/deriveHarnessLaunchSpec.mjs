@@ -76,6 +76,13 @@ const HARNESS_LAUNCH_CONTRACTS = {
         modeArgs        : ['serve', '--hostname', '127.0.0.1', '--port', '0'],
         versionProbeArgs: ['--version']
     },
+    // Native Electron desktop app: embeds its own OpenCode sidecar honoring XDG_CONFIG_HOME /
+    // XDG_DATA_HOME while isolating Chromium's single-instance lock under <instanceHome>/electron-profile.
+    'opencode-desktop': {
+        authMode        : 'env-key',
+        homeArgFlag     : '--user-data-dir',
+        versionProbeArgs: null
+    },
     // v0.28+: `kimi web` is the resident server mode (`kimi server` is hard-deprecated). Isolation
     // is the single KIMI_CODE_HOME var — config AND state unify beneath it. Probe record in the fn JSDoc.
     'kimi-code': {
@@ -340,6 +347,21 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
         };
     }
 
+    if (harnessType === 'opencode-desktop') {
+        const electronProfile = guiProfileDir(harnessType, instanceHome);
+
+        return {
+            command         : binaryPath,
+            args            : [`${contract.homeArgFlag}=${electronProfile}`],
+            env             : {
+                XDG_CONFIG_HOME: instanceHome,
+                XDG_DATA_HOME  : instanceHome,
+                XDG_CACHE_HOME : path.join(instanceHome, 'cache')
+            },
+            versionProbeArgs: null
+        };
+    }
+
     if (harnessType === 'opencode') {
         return {
             command: binaryPath,
@@ -385,15 +407,18 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
 
 /**
  * @summary The `--user-data-dir` a Fleet-launched GUI family runs with: `<instanceHome>/electron-profile`
- * for `codex-desktop`, the instance home itself for `claude-desktop`. The launch argv and the wake
- * route both read it from here, and so does recovery when a seat's helpers still need their cleanup, so the
- * profile the receiver matches and the profile the window was started with are one value by construction.
+ * for `codex-desktop` and `opencode-desktop`, the instance home itself for `claude-desktop` and
+ * `antigravity`. The launch argv and the wake route both read it from here, and so does recovery when
+ * a seat's helpers still need their cleanup, so the profile the receiver matches and the profile the
+ * window was started with are one value by construction.
  * @param {String} harnessType
  * @param {String} instanceHome
  * @returns {String}
  */
 export function guiProfileDir(harnessType, instanceHome) {
-    return harnessType === 'codex-desktop' ? path.join(instanceHome, 'electron-profile') : instanceHome
+    return harnessType === 'codex-desktop' || harnessType === 'opencode-desktop'
+        ? path.join(instanceHome, 'electron-profile')
+        : instanceHome
 }
 
 /**
@@ -422,10 +447,51 @@ export function deriveCodexHome({harnessType, instanceHome} = {}) {
  *     Fleet does not launch as a GUI window, or a home that is not absolute.
  */
 export function deriveHarnessWakeAddress({harnessType, instanceHome} = {}) {
-    if (!['antigravity', 'claude-desktop', 'codex-desktop'].includes(harnessType)) return null;
+    if (!['antigravity', 'claude-desktop', 'codex-desktop', 'opencode-desktop'].includes(harnessType)) return null;
     if (typeof instanceHome !== 'string' || !path.isAbsolute(instanceHome)) return null;
 
     return {addressType: 'userDataDir', instanceAddress: guiProfileDir(harnessType, instanceHome)}
+}
+
+/**
+ * @summary True when CLI version output contains a semver triple `>= min` (`[major, minor, patch]`).
+ * @param {String}   output Raw `--version` stdout/stderr.
+ * @param {Number[]} min    Minimum `[major, minor, patch]` triple.
+ * @returns {Boolean}
+ * @private
+ */
+function hasMinSemver(output, min) {
+    const match = /(?:^|\s)v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]+)?(?:\s|$)/.exec(String(output ?? ''));
+    if (!match) return false;
+
+    const parts = [Number(match[1]), Number(match[2]), Number(match[3])];
+
+    for (let i = 0; i < 3; i++) {
+        if (parts[i] !== min[i]) return parts[i] > min[i]
+    }
+    return true
+}
+
+/**
+ * @summary Remote-MCP CLI capability probe contract per harness family (`args` + output `accepts`
+ * predicate), or `null` for families that expose no remote MCP artifact grammar.
+ * @param {String} harnessType
+ * @returns {{args: String[], accepts: Function}|null}
+ */
+export function resolveRemoteMcpCapabilityProbe(harnessType) {
+    if (harnessType === 'codex' || harnessType === 'codex-desktop') {
+        return {args: ['mcp', 'add', '--help'], accepts: output => output.includes('--url') && output.includes('--bearer-token-env-var')}
+    }
+    if (harnessType === 'claude-code') {
+        return {args: ['mcp', 'add', '--help'], accepts: output => output.includes('--transport') && output.includes('--header')}
+    }
+    if (harnessType === 'kimi-code') {
+        return {args: ['--version'], accepts: output => /(?:^|\s)0\.29\.1(?:\s|$)/.test(output)}
+    }
+    if (harnessType === 'opencode') {
+        return {args: ['--version'], accepts: output => hasMinSemver(output, [1, 18, 5])}
+    }
+    return null
 }
 
 /**

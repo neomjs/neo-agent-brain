@@ -17,7 +17,7 @@ import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}             
 import {deriveAgentInstanceHome}                                                          from './deriveAgentInstanceHome.mjs';
 import {toBareIdentity}                                                                   from '../../daemons/wake/armSeatWakeRoute.mjs';
 import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                                           from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
-import {deriveCodexHome, deriveHarnessLaunchSpec, guiProfileDir}                          from './deriveHarnessLaunchSpec.mjs';
+import {deriveCodexHome, deriveHarnessLaunchSpec, guiProfileDir, resolveRemoteMcpCapabilityProbe} from './deriveHarnessLaunchSpec.mjs';
 import {readCodexSeatSettings}                                                            from './codexConfigToml.mjs';
 import {deriveNodeRuntimeEnv, NODE_RUNTIME_ENV}                                           from './deriveNodeRuntimeEnv.mjs';
 import FleetRegistryService                                                               from './FleetRegistryService.mjs';
@@ -154,13 +154,14 @@ function isLaunchedRow(transport, planRow, identity) {
 // The AiConfig `fleet.harnessBinaries` leaf key per harness family. An unknown family has no
 // entry — `resolveLaunch` fails loud instead of guessing a command for it.
 const HARNESS_BINARY_LEAF_KEYS = {
-    'antigravity'   : 'antigravity',
-    'claude-code'   : 'claudeCode',
-    'claude-desktop': 'claudeDesktop',
-    'codex'         : 'codex',
-    'codex-desktop' : 'codexDesktop',
-    'kimi-code'     : 'kimiCode',
-    'opencode'      : 'openCode'
+    'antigravity'     : 'antigravity',
+    'claude-code'     : 'claudeCode',
+    'claude-desktop'  : 'claudeDesktop',
+    'codex'           : 'codex',
+    'codex-desktop'   : 'codexDesktop',
+    'kimi-code'       : 'kimiCode',
+    'opencode'        : 'openCode',
+    'opencode-desktop': 'openCodeDesktop'
 };
 
 // The harness-generation store calls the lifecycle makes; `harnessGenerationStore` replaces them in specs.
@@ -3657,6 +3658,9 @@ class FleetLifecycleService extends Base {
             for (const key of AMBIENT_ENV_ALLOWLIST) {
                 if (env[key] !== undefined) hookEnv[key] = env[key];
             }
+            if (process.versions?.electron) {
+                hookEnv.ELECTRON_RUN_AS_NODE = '1';
+            }
             hookEnv[AGENT_IDENTITY_ENV_VAR]  = env[AGENT_IDENTITY_ENV_VAR];
             hookEnv.OPENCODE_SERVER_USERNAME = env.OPENCODE_SERVER_USERNAME;
             hookEnv.OPENCODE_SERVER_PASSWORD = env.OPENCODE_SERVER_PASSWORD;
@@ -3691,7 +3695,8 @@ class FleetLifecycleService extends Base {
             route.sessionId = session.id;
             route.projectId = session.projectID;
             record.failureReason = null;
-        } catch {
+        } catch (error) {
+            console.warn(`[FleetLifecycleService] OpenCode wake bootstrap failed for '${record.id}' during ${stage}: ${error?.message ?? String(error)}`);
             try {
                 fs.rmSync(route.envelopePath, {force: true});
             } catch {
@@ -4210,26 +4215,15 @@ class FleetLifecycleService extends Base {
 
         const proof = pinned ? {harnessType, binaryPath, launchBinaryPath, harnessGeneration: pinned.harnessGeneration} : {harnessType, binaryPath, launchBinaryPath};
 
-        if (harnessType === 'claude-desktop') return proof;
+        if (harnessType === 'claude-desktop' || harnessType === 'opencode-desktop') return proof;
 
-        let args;
-        let accepts;
+        const probe = resolveRemoteMcpCapabilityProbe(harnessType);
 
-        if (harnessType === 'codex' || harnessType === 'codex-desktop') {
-            args    = ['mcp', 'add', '--help'];
-            accepts = output => output.includes('--url') && output.includes('--bearer-token-env-var')
-        } else if (harnessType === 'claude-code') {
-            args    = ['mcp', 'add', '--help'];
-            accepts = output => output.includes('--transport') && output.includes('--header')
-        } else if (harnessType === 'kimi-code') {
-            args    = ['--version'];
-            accepts = output => /(?:^|\s)0\.29\.1(?:\s|$)/.test(output)
-        } else if (harnessType === 'opencode') {
-            args    = ['--version'];
-            accepts = output => /(?:^|\s)1\.18\.5(?:\s|$)/.test(output)
-        } else {
+        if (!probe) {
             throw new Error(`FleetLifecycleService.assertRemoteMcpCapability: harnessType '${harnessType}' has no remote MCP artifact grammar.`)
         }
+
+        const {args, accepts} = probe;
 
         let output;
 
