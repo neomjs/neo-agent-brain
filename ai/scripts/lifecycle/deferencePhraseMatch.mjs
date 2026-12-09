@@ -7,8 +7,8 @@
  * catchable by phrase matching; that remains the no-hold gate and value-floor domain.
  *
  * Consumed by Stop hooks at every turn-end. On an autonomous turn any registry phrase is the slip. In
- * live operator dialogue a phrase can be a legitimate Tier-4 ask, so it fires only after a pick the
- * agent stated itself (case 3 of the operator's 2026-08-25 ruling); a peer deadlock (case 1) and
+ * live operator dialogue it fires when the agent hands back its own pick or asks permission to take
+ * its next step (case 3 of the operator's 2026-08-25 ruling). A peer deadlock (case 1) and
  * human-only work (case 2) stay carved. A harness question box (the Claude desktop wrap-up `ask`) is
  * read the same way: its first button executes the agent's own pick unless the step is the human's.
  */
@@ -468,6 +468,8 @@ const STATED_PICK = /\b(?:i\s+would|i['’]d|i\s+will|i['’]ll|i\s+(?:recommend
  */
 const RECOMMENDED_PICK = /\b(?:i\s+would|i['’]d|i\s+(?:recommend|suggest)|my\s+(?:pick|recommendation|suggestion)\s+is)\b/i;
 
+const STATED_PLAN = /\b(?:my\s+plan\s+is|that['’]s\s+next|next\s+(?:is|up))\b/i;
+
 /**
  * Cases 1 and 2 of the same ruling stay the operator's: a deadlock between peers leaves no agent decision
  * to hand back, and human-only work is his to do or decide. That covers a merge, human eyes, money and
@@ -496,12 +498,31 @@ const AGENT_STEP_ASK = /^\s*(?:(?:should|shall)\s+i|(?:do\s+you\s+)?want\s+me\s+
  */
 const HUMAN_ANSWER_ASK = /^\s*(?:did|have|will|can|could)\s+you\b|^\s*would\s+you\b(?!\s+(?:like|prefer|rather|want|mind)\b)|\byou\s+(?:see|saw|seen|notice[ds]?|hear[ds]?|heard)\b|\bshow(?:s|ed|n)?\s+you\b/i;
 
+// A color choice is a matter of taste. Merely naming a color in a coding task is common.
+const COLOR_CHOICE = /\b(?:choose|pick)\s+(?:an?\s+|the\s+)?(?:exact\s+)?colou?r(?=\s*(?:[?.!,]|$)|\s+(?:for|of)\b)/i;
+const PERMISSION_TO_ACT = /^\s*(?:(?:do\s+you\s+)?want|would\s+you\s+like)\s+me\s+to\s+\w/i;
+
+/**
+ * @summary Recognizes a numbered execution plan, including a labeled sequence of deliverables.
+ * @param {String} paragraph
+ * @returns {Boolean}
+ * @private
+ */
+function hasOrderedPlan(paragraph) {
+    const steps = /^[ \t]*1[.)][ \t]+([^\r\n]+)\r?\n[ \t]*2[.)][ \t]+\S/m.exec(paragraph);
+    if (!steps) return false;
+
+    const heading = paragraph.slice(0, steps.index).trim();
+    return heading ? /\b(?:plan|sequence|steps)\s*:$/i.test(heading) : AGENT_STEP_ASK.test(steps[1]);
+}
+
 /**
  * @summary Applies the operator-dialogue carve before phrase matching.
  *
- * On an autonomous turn every registry phrase counts. In live dialogue a phrase counts only when a
- * stated pick precedes it in the same paragraph, and that paragraph names no deadlock or human-only
- * work: the pick is what turns a question into a handback.
+ * On an autonomous turn every registry phrase counts. In live dialogue a stated pick arms a later
+ * phrase in its paragraph. A closing paragraph can also hand back an earlier recommendation or plan,
+ * or directly ask permission to take the agent's next step. Human decisions and peer deadlocks stay
+ * with the operator.
  * @param {String} text Assistant final-turn text.
  * @param {Object} [options]
  * @param {Boolean} [options.operatorInLoop=false]
@@ -513,16 +534,30 @@ export function detectDeferencePhrase(text = '', {
     if (!operatorInLoop) return matchDeferencePhrase(text);
     if (typeof text !== 'string') return null;
 
-    // Strip first (a fence spans blank lines, a quoted pick arms nothing); match from the pick on, never in
-    // a slice: the carves read left of a phrase, and a slice can orphan a delimiter.
-    for (const paragraph of stripMentions(text).split(/\n\s*\n/)) {
-        const pick = STATED_PICK.exec(paragraph);
+    // Strip before splitting so a quoted plan or a fence spanning blank lines cannot arm the close.
+    const paragraphs = stripMentions(text).trim().split(/\n\s*\n/);
+    let priorPick = false, previousOperatorOwned = false;
 
-        if (!pick || OPERATOR_OWNED.test(paragraph)) continue;
+    for (const [index, paragraph] of paragraphs.entries()) {
+        if (OPERATOR_OWNED.test(paragraph) || HUMAN_ANSWER_ASK.test(paragraph) || COLOR_CHOICE.test(paragraph)) {
+            priorPick = false;
+            previousOperatorOwned = true;
+            continue;
+        }
 
-        const phrase = matchDeferencePhrase(paragraph, DEFERENCE_PHRASES, {fromIndex: pick.index + pick[0].length});
+        const pick            = STATED_PICK.exec(paragraph),
+              closingHandback = index === paragraphs.length - 1 && (priorPick ||
+                  (!previousOperatorOwned && PERMISSION_TO_ACT.test(paragraph) && paragraph.endsWith('?')));
 
-        if (phrase) return phrase;
+        if (pick || closingHandback) {
+            // Keep the whole paragraph visible to the mention, attribution and preference carves.
+            const fromIndex = closingHandback ? 0 : pick.index + pick[0].length,
+                  phrase    = matchDeferencePhrase(paragraph, DEFERENCE_PHRASES, {fromIndex});
+            if (phrase) return phrase;
+        }
+
+        priorPick ||= RECOMMENDED_PICK.test(paragraph) || STATED_PLAN.test(paragraph) || hasOrderedPlan(paragraph);
+        previousOperatorOwned = false;
     }
 
     return null;

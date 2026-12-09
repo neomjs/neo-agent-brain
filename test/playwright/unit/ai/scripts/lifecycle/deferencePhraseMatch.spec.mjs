@@ -34,6 +34,73 @@ test.describe('deferencePhraseMatch in operator dialogue (#78)', () => {
         expect(detectDeferencePhrase("I'll keep watching CI.\n\nYour call on the exact color.", dialogue)).toBeNull();
     });
 
+    test('a CI status update does not hand back a choice in a later paragraph', () => {
+        for (const status of ["I'll keep watching CI.", 'I will keep watching CI.']) {
+            expect(detectDeferencePhrase(status + '\n\nYour call on the release tagline.', dialogue)).toBeNull();
+            expect(detectDeferencePhrase(status + '\n\nWant me to run the tests?', dialogue)).toBe('want me to');
+        }
+    });
+
+    test('the live Engine Short handback fires after the numbered plan (#2225)', () => {
+        const text = 'Concrete sequence:\n1. Engine Short #1\n2. Stage Short #1\n\n' +
+            'Want me to start producing Engine Short #1 right now, or Stage Short #1 first?';
+
+        expect(detectDeferencePhrase(text, dialogue)).toBe('want me to');
+    });
+
+    test('a stated pick or numbered plan arms the closing hedge (#2225)', () => {
+        for (const plan of [
+            'I recommend fixing the parser first.',
+            "I'll keep watching CI. I suggest fixing the parser first.",
+            'My plan is to run the suite.',
+            "That's next.",
+            'Next up is the parser.',
+            '1. Fix the parser\n2. Run its tests',
+            'Concrete sequence:\r\n1. Engine Short #1\r\n2. Stage Short #1'
+        ]) {
+            expect(detectDeferencePhrase(plan + '\n\nThe fixture is ready.\n\nYour call.', dialogue)).toBe('your call');
+        }
+
+        expect(detectDeferencePhrase('Your call.\n\nI recommend fixing the parser first.', dialogue)).toBeNull();
+        expect(detectDeferencePhrase('The example says "I recommend the parser."\n\nYour call.', dialogue)).toBeNull();
+        expect(detectDeferencePhrase('I recommend a merge.\n\nYour call.', dialogue)).toBeNull();
+        expect(detectDeferencePhrase('Options:\n1. Fix the parser\n2. Revert it\n\nYour call.', dialogue)).toBeNull();
+    });
+
+    test('a closing permission question names the agent’s step even without a prior pick (#2225)', () => {
+        for (const [ask, phrase] of [
+            ['Want me to start the build?', 'want me to'],
+            ['Would you like me to fix the parser?', 'would you like me to'],
+            ['Do you want me to rerun the tests?', 'want me to'],
+            ['Want me to fix the color parser?', 'want me to']
+        ]) {
+            expect(detectDeferencePhrase(ask, dialogue)).toBe(phrase);
+            expect(detectDeferencePhrase('The fixture is ready.\n\n' + ask, dialogue)).toBe(phrase);
+        }
+
+        expect(detectDeferencePhrase('Want me to run the tests?\n\nThey already passed.', dialogue)).toBeNull();
+    });
+
+    test('closing human decisions and mentions remain silent after a pick (#2225)', () => {
+        for (const ask of [
+            'Want me to merge the PR?',
+            'Would you like me to rotate the credentials?',
+            'Do you want me to use your account?',
+            'Want me to run it on your display?',
+            'Want me to choose the design aesthetics?',
+            'Want me to pick a color for the logo?',
+            'Want me to log what you saw?',
+            'Could you confirm the result, or is it your call?',
+            'We could not agree. Your call.',
+            '"want me to" should be in the stop hook.',
+            'The reported wording was the phrase want me to.'
+        ]) {
+            expect(detectDeferencePhrase('I recommend fixing the parser.\n\n' + ask, dialogue), ask).toBeNull();
+        }
+
+        expect(detectDeferencePhrase('We could not agree on A or B.\n\nWant me to start with A?', dialogue)).toBeNull();
+    });
+
     test('a pick quoted or in code arms nothing, and the carves keep the context before the pick', () => {
         // Matching from a sliced prefix would orphan a closing delimiter, and would cut the first-person
         // attribution the carve reads to the left of the phrase
