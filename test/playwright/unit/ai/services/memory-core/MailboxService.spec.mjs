@@ -3511,33 +3511,41 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             seedListTool('list_messages', {box: 'inbox', status: 'unread'})
         );
 
-        const originalMarkRead = MailboxService.markRead;
-        let lateMessageId;
+        const
+            storage         = GraphService.db.storage,
+            origBatch       = storage.setRecordPropertyBatch.bind(storage),
+            origSingle      = storage.setRecordProperty.bind(storage);
+        let lateMessageId,
+            injectedLate = false;
 
-        MailboxService.markRead = async function(args) {
-            if (Array.isArray(args.messageId)) {
-                ({messageId: lateMessageId} = await RequestContextService.run(
-                    {agentIdentityNodeId: '@alice'},
-                    () => MailboxService.addMessage({to: '@bob', subject: 'post-snapshot', body: 'late'})
-                ));
-                return originalMarkRead.call(this, args);
+        storage.setRecordPropertyBatch = function(table, recordIds, property, value) {
+            if (!injectedLate && recordIds.includes(ids[1])) {
+                injectedLate = true;
+                throw new Error('simulated batch fault forcing per-row isolation');
             }
-
-            if (args.messageId === ids[1]) {
+            return origBatch(table, recordIds, property, value)
+        };
+        storage.setRecordProperty = function(table, recordId, property, value) {
+            if (recordId === ids[1]) {
                 throw new Error('simulated per-id failure');
             }
-
-            if (args.messageId === ids[2]) {
-                return {
-                    messageId: args.messageId,
-                    readAt   : new Date().toISOString(),
-                    status   : 'read',
-                    durable  : false,
-                    warning  : 'simulated non-durable write'
-                };
+            if (recordId === ids[2]) {
+                return false
             }
+            return origSingle(table, recordId, property, value)
+        };
 
-            return originalMarkRead.call(this, args);
+        // Also verify a message arriving concurrently after snapshot selection is excluded:
+        const origAck = GraphService.db.acknowledgeLocalMutations?.bind(GraphService.db);
+        let lateArrivalPromise;
+        GraphService.db.acknowledgeLocalMutations = function() {
+            if (!lateArrivalPromise) {
+                lateArrivalPromise = RequestContextService.run(
+                    {agentIdentityNodeId: '@alice'},
+                    () => MailboxService.addMessage({to: '@bob', subject: 'post-snapshot', body: 'late'})
+                ).then(res => { lateMessageId = res.messageId });
+            }
+            return origAck?.()
         };
 
         let receipt;
@@ -3545,19 +3553,23 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             receipt = await RequestContextService.run({agentIdentityNodeId: '@bob'}, () =>
                 MailboxService.markRead({all: true})
             );
+            await lateArrivalPromise;
         } finally {
-            MailboxService.markRead = originalMarkRead;
+            delete storage.setRecordPropertyBatch;
+            delete storage.setRecordProperty;
+            if (origAck) GraphService.db.acknowledgeLocalMutations = origAck;
         }
 
         expect(receipt).toMatchObject({
             status         : 'partial',
             matchedCount   : 3,
-            readCount      : 2,
+            readCount      : 1,
             durableCount   : 1,
             failureCount   : 1,
-            nonDurableCount: 1,
+            notAppliedCount: 1,
+            nonDurableCount: 0,
             failures       : [{messageId: ids[1], error: 'simulated per-id failure'}],
-            nonDurable     : [{messageId: ids[2], warning: 'simulated non-durable write'}]
+            notApplied     : [{messageId: ids[2], warning: expect.stringContaining('did NOT apply')}]
         });
         expect(receipt).not.toHaveProperty('results');
 
@@ -3567,6 +3579,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         expect(unread.messages.map(message => message.messageId)).toEqual(
             expect.arrayContaining([ids[1], ids[2], lateMessageId])
         );
+        expect(unread.messages.map(message => message.messageId)).not.toContain(ids[0]);
     });
 
     /**
@@ -7116,6 +7129,87 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             expect(storedDeliveryReadAt(unseenBcastTwo, '@bob')).toBeTruthy();
             expect(storedNodeReadAt(unseenDirectOne)).toBeNull();
             expect(storedNodeReadAt(unseenDirectTwo)).toBeNull();
+        });
+
+        test('bulk mark_read({all: true, includeUnseenBroadcasts: true}) drains cold broadcasts in chunks without hydrating cold graph records into memory', async () => {
+            const {messageId: cachedDirect} = await seedDirectMessage({subject: 'cached-direct'});
+            await RequestContextService.run({agentIdentityNodeId: '@bob'}, () =>
+                callMemoryCoreTool('list_messages', {box: 'inbox', status: 'unread'})
+            );
+
+            const coldBroadcastIds = [];
+            for (let i = 0; i < 6; i++) {
+                const {messageId} = await RequestContextService.run({agentIdentityNodeId: '@alice'}, () =>
+                    MailboxService.addMessage({to: 'AGENT:*', subject: `cold-bcast-${i}`, body: `body ${i}`})
+                );
+                coldBroadcastIds.push(messageId);
+            }
+
+            // Evict only the in-memory cache (`autoSave = false` leaves SQLite intact), plus seed 255 more
+            // cold broadcasts in SQLite so the 250-row chunk loop spans two chunks.
+            const
+                db       = GraphService.db,
+                sqlite   = db.storage.db,
+                autoSave = db.autoSave;
+            db.autoSave = false;
+            try {
+                for (const id of coldBroadcastIds) {
+                    const edgeIds = [...db.edges.items].filter(e => e.source === id).map(e => e.id);
+                    if (edgeIds.length > 0) db.edges.remove(edgeIds);
+                    db.nodes.remove(id);
+                    db.vicinityLoadedNodes?.delete(id);
+                }
+            } finally {
+                db.autoSave = autoSave;
+            }
+
+            const insertNode = sqlite.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)'),
+                  insertEdge = sqlite.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)');
+            sqlite.transaction(() => {
+                for (let i = 0; i < 255; i++) {
+                    const id     = `MESSAGE:cold-chunk-${i}`,
+                          edgeId = `EDGE:delivered:${id}:@bob`;
+                    coldBroadcastIds.push(id);
+                    insertNode.run(id, JSON.stringify({id, label: 'MESSAGE', properties: {subject: `cold-chunk-${i}`, readAt: null, archivedAt: null}}));
+                    insertEdge.run(edgeId, id, '@bob', 'DELIVERED_TO', JSON.stringify({id: edgeId, source: id, target: '@bob', type: 'DELIVERED_TO', properties: {readAt: null, archivedAt: null}}));
+                }
+            })();
+
+            const
+                nodesBefore       = db.nodes.count,
+                edgesBefore       = db.edges.count,
+                origAdjacentNodes = db.getAdjacentNodes.bind(db);
+            let adjacentCalls     = 0;
+            db.getAdjacentNodes   = (...args) => {
+                adjacentCalls++;
+                return origAdjacentNodes(...args)
+            };
+
+            let receipt;
+            try {
+                receipt = await RequestContextService.run({agentIdentityNodeId: '@bob'}, () =>
+                    callMemoryCoreTool('mark_read', {all: true, includeUnseenBroadcasts: true})
+                );
+            } finally {
+                db.getAdjacentNodes = origAdjacentNodes;
+            }
+
+            expect(receipt).toMatchObject({
+                status             : 'read',
+                matchedCount       : 262,
+                readCount          : 262,
+                durableCount       : 262,
+                failureCount       : 0,
+                notAppliedCount    : 0,
+                withheldUnseenCount: 0
+            });
+            expect(adjacentCalls, 'bulk drain must never call db.getAdjacentNodes on cold rows').toBe(0);
+            expect(db.nodes.count, 'bulk drain must not hydrate cold MESSAGE nodes into RAM').toBe(nodesBefore);
+            expect(db.edges.count, 'bulk drain must not hydrate cold DELIVERED_TO edges into RAM').toBe(edgesBefore);
+            expect(db.nodes.get(cachedDirect)?.properties?.readAt, 'already-cached node updates in place').toBeTruthy();
+            for (const id of coldBroadcastIds) {
+                expect(storedDeliveryReadAt(id, '@bob'), `cold broadcast ${id} persisted durably`).toBeTruthy();
+            }
         });
 
         test('AC-5 (#1900): mark_read({all: true}) and mark_read({all: true, includeUnseen: true}) without includeUnseenBroadcasts behave identically to before', async () => {

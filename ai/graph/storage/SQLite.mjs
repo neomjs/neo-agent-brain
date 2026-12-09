@@ -575,6 +575,36 @@ class SQLite extends Base {
     }
 
     /**
+     * @summary Sets one property under `$.properties` across a batch of record ids in one immediate transaction.
+     *
+     * Uses the same narrow single-path `json_set` and write-guard checks as {@link setRecordProperty}, preparing
+     * the statement once per batch so large bulk drains stay O(1) in heap and avoid one transaction per row.
+     * @param {String}   table    `'Nodes'` or `'Edges'`.
+     * @param {String[]} ids      Record ids to update.
+     * @param {String}   property Property name under `$.properties`; identifier characters only.
+     * @param {*}        value    Value to set; `null` sets JSON null rather than removing the key.
+     * @returns {String[]} Subset of `ids` whose rows matched and were updated.
+     */
+    setRecordPropertyBatch(table, ids, property, value) {
+        const path = this.assertNarrowWrite('setRecordPropertyBatch', table, property);
+
+        if (!path || !Array.isArray(ids) || ids.length === 0) return [];
+
+        return this.db.transaction(() => {
+            const
+                stmt    = this.db.prepare(`UPDATE ${table} SET data = json_set(data, '${path}', ?) WHERE id = ?`),
+                updated = [];
+
+            for (const id of ids) {
+                assertOrdinaryGraphMutation(this.db, {table, id});
+                if (narrowWriteResult(stmt.run(value, id))) updated.push(id);
+            }
+
+            return updated
+        }).immediate();
+    }
+
+    /**
      * @summary Persists ordinary edge upserts after checking protected records and endpoints under serialization.
      * @param {Object[]} edges
      */
