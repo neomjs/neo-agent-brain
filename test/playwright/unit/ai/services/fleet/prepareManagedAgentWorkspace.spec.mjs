@@ -3343,11 +3343,11 @@ test.describe('prepareManagedAgentWorkspace', () => {
             projectPath  = path.join(opts.targetRepoRoot, '.codex', 'config.toml'),
             customTable  = '\n[mcp_servers.custom]\ncommand = "custom-stdio-tool"\n';
 
-        const seeded      = await prepareManagedAgentWorkspace(opts);
-        const receiptPath = path.join(seeded.instanceHome, '.neo-fleet-mcp-project.json');
-        const legacyPlan  = createManagedAgentWorkspacePlan(logicalInput({harnessType: 'codex', mcpTarget: tenantTarget()}));
+        const seeded       = await prepareManagedAgentWorkspace(opts);
+        const receiptPath  = path.join(seeded.instanceHome, '.neo-fleet-mcp-project.json');
+        const legacyPlan   = createManagedAgentWorkspacePlan(logicalInput({harnessType: 'codex', mcpTarget: tenantTarget()}));
         const legacyTables = ['memory-core', 'knowledge-base'].map(key => {
-            const server = legacyPlan.mcpServers.find(entry => entry.key === key);
+            const server  = legacyPlan.mcpServers.find(entry => entry.key === key);
             const envVars = [...new Set([...server.runtimeEnv, ...Object.keys(opts.residentMcpEnv[key] || {})])];
 
             return [
@@ -3796,8 +3796,8 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
             lifecycle = agent => ({
                 beginStart: () => new AbortController().signal,
                 finishStart() {},
-                isRunning                    : () => false,
-                status                       : id => ({id, running: false, state: 'stopped'}),
+                isRunning                      : () => false,
+                status                         : id => ({id, running: false, state: 'stopped'}),
                 resolveHarnessGeneration       : async () => null,
                 getInstanceRoot                : () => instanceRoot,
                 resolveResidentMcpEnvironment  : () => options(makeAgent('claude-code')).residentMcpEnv,
@@ -4297,5 +4297,113 @@ test.describe('prepareManagedAgentWorkspace: project MCP files recognised by rec
             sha256  : expect.stringMatching(/^[a-f0-9]{64}$/),
             previous: expect.stringMatching(/^[a-f0-9]{64}$/)
         });
+    });
+
+    test('OpenCode Desktop routes admitted Neural Link into 0600 home config, migrates legacy 4-server JSONC bidirectionally, and refreshes stale packaged runtime permissions (#2230)', async () => {
+        const
+            agentId         = 'eos-nl-seat',
+            opts            = options(makeAgent('opencode-desktop', {id: agentId}), agentId),
+            projectPath     = path.join(opts.targetRepoRoot, 'opencode.jsonc'),
+            issuer          = 'http://127.0.0.1:47199',
+            grantA          = 'aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            grantB          = 'cccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddd',
+            admissionA      = {issuer, identity: agentId, grants: {'neural-link': grantA}},
+            admissionB      = {issuer, identity: agentId, grants: {'neural-link': grantB}},
+            packagedOldRoot = path.join(opts.agentosRuntimeRoot, 'brain', 'runtime', 'oldhash111', 'host.runtime', 'Contents', 'Resources', 'organism'),
+            packagedNewRoot = path.join(opts.agentosRuntimeRoot, 'brain', 'runtime', 'newhash222', 'host.runtime', 'Contents', 'Resources', 'organism');
+
+        // Seed launcher + server entrypoints in both packaged runtime roots
+        for (const rootDir of [packagedOldRoot, packagedNewRoot]) {
+            for (const rel of [
+                'ai/mcp/client/fleetMcpLauncher.mjs',
+                'ai/mcp/server/memory-core/mcp-server.mjs',
+                'ai/mcp/server/github-workflow/mcp-server.mjs',
+                'ai/mcp/server/knowledge-base/mcp-server.mjs',
+                'ai/mcp/server/neural-link/mcp-server.mjs'
+            ]) {
+                await fs.mkdir(path.dirname(path.join(rootDir, rel)), {recursive: true});
+                await fs.writeFile(path.join(rootDir, rel), 'export {};\n', 'utf8');
+            }
+        }
+
+        // 1. Pre-fix seat: all 4 servers in project opencode.jsonc at old packaged runtime, plus OpenCode's 0644 home file
+        const first          = await prepareManagedAgentWorkspace({...opts, agentosRuntimeRoot: packagedOldRoot});
+        const homeConfigPath = path.join(first.instanceHome, 'opencode', 'opencode.jsonc');
+        await fs.mkdir(path.dirname(homeConfigPath), {recursive: true});
+        await fs.writeFile(homeConfigPath, JSON.stringify({$schema: 'https://opencode.ai/config.json', theme: 'dark'}, null, 2) + '\n', {mode: 0o644});
+
+        // Add operator JSONC comment, operator external_directory grant, and resident MCP entry
+        const seededProject = (await read(projectPath))
+            .replace('"*": "ask",', '"*": "ask",\n      "/operator/docs/**": "allow",')
+            .replace('"mcp": {', '/* keep operator comment */\n  "mcp": {\n    "operator-tool": {"type": "local", "command": ["/bin/true"], "enabled": true},');
+        await fs.writeFile(projectPath, seededProject, 'utf8');
+
+        // 2. Upgrade to new packaged runtime WITH launch admission (exact live Eos transition!)
+        const admitted = await prepareManagedAgentWorkspace({
+            ...opts,
+            agentosRuntimeRoot: packagedNewRoot,
+            launchAdmission   : admissionA
+        });
+
+        expect(admitted.launchAdmissionBinding).toMatchObject({
+            version          : 4,
+            kind             : 'opencode',
+            identity         : agentId,
+            issuer,
+            opencodeConfigDir: path.dirname(homeConfigPath),
+            workspaceRoot    : opts.targetRepoRoot
+        });
+
+        const projectAfter = await read(projectPath);
+        expect(projectAfter).toContain('/* keep operator comment */');
+        expect(projectAfter).toContain('"operator-tool"');
+        expect(projectAfter).toContain('"/operator/docs/**"');
+        expect(projectAfter).toContain(`${packagedNewRoot}/**`);
+        expect(projectAfter).not.toContain(`${packagedOldRoot}/**`);
+        expect(projectAfter).not.toContain('"neo-mjs-neural-link"');
+
+        const homeAfter = JSON.parse(await read(homeConfigPath));
+        expect((await fs.stat(homeConfigPath)).mode & 0o777).toBe(0o600);
+        expect(homeAfter.theme).toBe('dark');
+        expect(homeAfter.mcp['neo-mjs-neural-link']).toMatchObject({
+            type       : 'local',
+            command    : [opts.nodePath, path.join(packagedNewRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'neural-link'],
+            enabled    : true,
+            environment: expect.objectContaining({
+                NEO_AGENT_IDENTITY     : agentId,
+                NEO_FLEET_LAUNCH_ISSUER: issuer,
+                NEO_FLEET_LAUNCH_GRANT : grantA
+            })
+        });
+
+        // 3. Second admitted Start rotates grant cleanly via projection receipt
+        const rotated = await prepareManagedAgentWorkspace({
+            ...opts,
+            agentosRuntimeRoot: packagedNewRoot,
+            launchAdmission   : admissionB
+        });
+        expect(JSON.parse(await read(homeConfigPath)).mcp['neo-mjs-neural-link'].environment.NEO_FLEET_LAUNCH_GRANT).toBe(grantB);
+        expect(rotated.artifacts.find(a => a.path === homeConfigPath)?.status).toBe(WORKSPACE_ARTIFACT_STATES.UPDATED);
+
+        // 4. Unrecorded hand-edit to home launcher row refuses fail-closed
+        const tampered = (await read(homeConfigPath)).replace(grantB, 'eeeeeeeeeeeeeeeeeeeeeeee.fffffffffffffffffffffffffffffffffffffffffff');
+        await fs.writeFile(homeConfigPath, tampered, {mode: 0o600});
+        await expect(prepareManagedAgentWorkspace({
+            ...opts,
+            agentosRuntimeRoot: packagedNewRoot,
+            launchAdmission   : admissionA
+        })).rejects.toMatchObject({code: 'FLEET_WORKSPACE_DIVERGENT'});
+
+        // Restore recorded home config and transition back to non-admitted mode (neural-link returns to project, home row retires)
+        await fs.writeFile(homeConfigPath, tampered.replace('eeeeeeeeeeeeeeeeeeeeeeee.fffffffffffffffffffffffffffffffffffffffffff', grantB), {mode: 0o600});
+        await prepareManagedAgentWorkspace({
+            ...opts,
+            agentosRuntimeRoot: packagedNewRoot
+        });
+        expect(await read(projectPath)).toContain('"neo-mjs-neural-link"');
+        expect(await read(projectPath)).toContain('"operator-tool"');
+        const retiredHome = JSON.parse(await read(homeConfigPath));
+        expect(retiredHome.theme).toBe('dark');
+        expect(retiredHome.mcp).toBeUndefined();
     });
 });

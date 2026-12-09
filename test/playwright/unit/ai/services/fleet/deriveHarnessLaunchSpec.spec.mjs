@@ -1,6 +1,6 @@
-import {test, expect}                                                          from '@playwright/test';
-import * as harnessTypeContract                                                from '../../../../../../src/fleet/contract/harnessTypes.mjs';
-import {HARNESS_TYPES, resolveHarnessSeatSettings}                             from '../../../../../../src/fleet/contract/harnessTypes.mjs';
+import {test, expect}                                                                                    from '@playwright/test';
+import * as harnessTypeContract                                                                          from '../../../../../../src/fleet/contract/harnessTypes.mjs';
+import {HARNESS_TYPES, resolveHarnessSeatSettings}                                                       from '../../../../../../src/fleet/contract/harnessTypes.mjs';
 import {LAUNCHABLE_HARNESS_TYPES, deriveHarnessLaunchSpec, deriveHarnessWakeAddress, getHarnessAuthMode} from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
 
 // Pure function — imported directly (no fs / spawn / env / Neo runtime), so the suite has no
@@ -243,7 +243,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(call).toThrow(/'antigravity'/);
     });
 
-    test('opencode: the headless serve template with the unified two-var XDG home (config + state under <instanceHome>/opencode)', () => {
+    test('opencode: the headless serve template with the unified XDG home (config, data, cache, and state under <instanceHome>)', () => {
         const spec = deriveHarnessLaunchSpec({harnessType: 'opencode', instanceHome: '/srv/instances/p/oc', binaryPath: '/usr/local/bin/opencode'});
 
         expect(spec).toEqual({
@@ -252,7 +252,8 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
             env    : {
                 XDG_CONFIG_HOME: '/srv/instances/p/oc',
                 XDG_DATA_HOME  : '/srv/instances/p/oc',
-                XDG_CACHE_HOME : '/srv/instances/p/oc/cache'
+                XDG_CACHE_HOME : '/srv/instances/p/oc/cache',
+                XDG_STATE_HOME : '/srv/instances/p/oc/state'
             },
             versionProbeArgs: ['--version']
         });
@@ -272,12 +273,13 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         });
 
         expect(spec).toEqual({
-            command         : '/Applications/OpenCode.app/Contents/MacOS/OpenCode',
-            args            : ['--user-data-dir=/srv/instances/p/ocd/electron-profile'],
-            env             : {
+            command: '/Applications/OpenCode.app/Contents/MacOS/OpenCode',
+            args   : ['--user-data-dir=/srv/instances/p/ocd/electron-profile'],
+            env    : {
                 XDG_CONFIG_HOME: '/srv/instances/p/ocd',
                 XDG_DATA_HOME  : '/srv/instances/p/ocd',
-                XDG_CACHE_HOME : '/srv/instances/p/ocd/cache'
+                XDG_CACHE_HOME : '/srv/instances/p/ocd/cache',
+                XDG_STATE_HOME : '/srv/instances/p/ocd/state'
             },
             versionProbeArgs: null
         });

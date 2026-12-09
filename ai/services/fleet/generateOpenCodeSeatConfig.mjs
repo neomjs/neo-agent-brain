@@ -1,6 +1,7 @@
 import {createHash}                                                                             from 'node:crypto';
 import {readFileSync}                                                                           from 'node:fs';
 import path                                                                                     from 'node:path';
+import {normalizeJsonc}                                                                         from './launchProfileCustody.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                                                          from './mcpServers.mjs';
 import {MEMORY_LAYER_BOOT_FILES, renderAboutThisLayerMd, renderIdentityMd, renderMemoryIndexMd} from './seatMemoryLayerTemplate.mjs';
 
@@ -143,14 +144,14 @@ export const OPENCODE_SEAT_SERVERS = Object.freeze([
  * `generateOpenCodeSeatConfig: island guard` when a server script resolves outside
  * `agentosRuntimeRoot`.
  */
-export function generateOpenCodeSeatConfig({agentosRuntimeRoot, targetRepoRoot, seatEnvFile, memoryDir, nodeBinary, environment = {}, extraAllowedPaths = [], wakeHookPath, wakePlantPath, servers = OPENCODE_SEAT_SERVERS, seatHome, remoteServers = {}} = {}) {
+export function generateOpenCodeSeatConfig({agentosRuntimeRoot, targetRepoRoot, seatEnvFile, memoryDir, nodeBinary, environment = {}, extraAllowedPaths = [], wakeHookPath, wakePlantPath, servers = OPENCODE_SEAT_SERVERS, allowEmptyServers = false, seatHome, remoteServers = {}} = {}) {
     assertNonEmptyString(agentosRuntimeRoot, 'agentosRuntimeRoot');
     assertNonEmptyString(targetRepoRoot,     'targetRepoRoot');
     assertNonEmptyString(seatEnvFile,        'seatEnvFile');
     assertNonEmptyString(memoryDir,          'memoryDir');
     assertNonEmptyString(nodeBinary,         'nodeBinary');
 
-    if (!Array.isArray(servers) || servers.length === 0) {
+    if (!Array.isArray(servers) || (!allowEmptyServers && servers.length === 0)) {
         throw new Error("generateOpenCodeSeatConfig: 'servers' must be a non-empty array.");
     }
 
@@ -497,6 +498,61 @@ function assertRemoteServerMap(remoteServers, servers) {
             throw new Error(`generateOpenCodeSeatConfig: remote server '${name}' is malformed.`)
         }
     }
+}
+
+/**
+ * @summary Render one Fleet launcher row in OpenCode's local `mcp.<name>` schema.
+ * @param {{command: String, args: String[], env: Object}} row Canonical desktop launcher row.
+ * @returns {{type: 'local', command: String[], enabled: Boolean, environment: Object}}
+ */
+export function renderOpenCodeLaunchRow(row) {
+    return {
+        type       : 'local',
+        command    : [row.command, ...row.args],
+        enabled    : true,
+        environment: {...row.env}
+    }
+}
+
+/**
+ * @summary Merge Fleet-owned `neo-mjs-*` launcher rows into an OpenCode home config
+ * (`<XDG_CONFIG_HOME>/opencode/opencode.jsonc`), preserving all resident top-level keys and
+ * non-`neo-mjs-*` MCP entries. When `launchRows` is empty, previously managed `neo-mjs-*` rows
+ * are retired and an otherwise empty `mcp` object is omitted.
+ * @param {String|null} source Existing home config JSON/JSONC, or `null` when absent.
+ * @param {Object}      [launchRows={}] Map of `neo-mjs-*` server names to rendered OpenCode MCP rows.
+ * @returns {String} Pretty-printed JSON with trailing newline.
+ */
+export function mergeOpenCodeHomeLaunchConfig(source, launchRows = {}) {
+    const base = source === null || source.trim() === ''
+        ? {$schema: 'https://opencode.ai/config.json'}
+        : JSON.parse(normalizeJsonc(source));
+
+    if (!base || typeof base !== 'object' || Array.isArray(base)) {
+        throw new SyntaxError('OpenCode home config root must be a JSON object.')
+    }
+
+    const existingMcp = base.mcp;
+    if (existingMcp !== undefined && (!existingMcp || typeof existingMcp !== 'object' || Array.isArray(existingMcp))) {
+        throw new SyntaxError('OpenCode home config mcp must be a JSON object.')
+    }
+
+    const nextMcp = {};
+    for (const [name, entry] of Object.entries(existingMcp || {})) {
+        if (!name.startsWith('neo-mjs-')) nextMcp[name] = entry
+    }
+    for (const [name, entry] of Object.entries(launchRows)) {
+        nextMcp[name] = entry
+    }
+
+    const result = {...base};
+    if (Object.keys(nextMcp).length > 0) {
+        result.mcp = nextMcp
+    } else {
+        delete result.mcp
+    }
+
+    return JSON.stringify(result, null, 2) + '\n'
 }
 
 /**

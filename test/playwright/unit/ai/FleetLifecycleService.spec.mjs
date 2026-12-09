@@ -30,22 +30,23 @@ import {bindCurrentRuntime, readRuntimeGeneration, runtimeGenerationArguments, r
 import {addEscapingLink, changePayloadBytes, removeSealed, sealRuntimeGeneration}                    from './services/fleet/fixtures/sealedRuntimeGeneration.mjs';
 
 
-import Neo                                                                                    from 'neo.mjs/src/Neo.mjs';
-import * as core                                                                              from 'neo.mjs/src/core/_export.mjs';
-import AiConfig                                                                               from '../../../../ai/config.template.mjs';
-import neuralLinkConfig                                                                       from '../../../../ai/mcp/server/neural-link/config.template.mjs';
-import FleetControlBridge                                                                     from '../../../../ai/services/fleet/FleetControlBridge.mjs';
-import FleetLifecycleService                                                                  from '../../../../ai/services/fleet/FleetLifecycleService.mjs';
-import FleetManager                                                                           from '../../../../ai/services/fleet/FleetManager.mjs';
-import McpLaunchAdmissionService                                                              from '../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
-import ToolService                                                                            from '../../../../ai/mcp/ToolService.mjs';
-import {dispatchFleetRequest}                                                                 from '../../../../ai/services/fleet/dispatchFleetRequest.mjs';
-import {generateOpenCodeSeatConfig}                                                           from '../../../../ai/services/fleet/generateOpenCodeSeatConfig.mjs';
-import {createManagedAgentWorkspacePlan}                                                      from '../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
-import {startAgentProvisioned}                                                                from '../../../../ai/services/fleet/startAgentProvisioned.mjs';
-import {writeFileAtomicSync}                                                                  from '../../../../ai/services/shared/atomicFileWrite.mjs';
-import {createAntigravityLaunchBinding, createCodexLaunchBinding, createDesktopLaunchBinding} from '../../../../ai/services/fleet/launchProfileCustody.mjs';
-import {materializeHarnessGeneration}                                                         from '../../../../ai/services/fleet/harnessGeneration.mjs';
+import Neo                                                                                                                 from 'neo.mjs/src/Neo.mjs';
+import * as core                                                                                                           from 'neo.mjs/src/core/_export.mjs';
+import AiConfig                                                                                                            from '../../../../ai/config.template.mjs';
+import neuralLinkConfig                                                                                                    from '../../../../ai/mcp/server/neural-link/config.template.mjs';
+import FleetControlBridge                                                                                                  from '../../../../ai/services/fleet/FleetControlBridge.mjs';
+import FleetLifecycleService                                                                                               from '../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import FleetManager                                                                                                        from '../../../../ai/services/fleet/FleetManager.mjs';
+import McpLaunchAdmissionService                                                                                           from '../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
+import ToolService                                                                                                         from '../../../../ai/mcp/ToolService.mjs';
+import {dispatchFleetRequest}                                                                                              from '../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {generateOpenCodeSeatConfig}                                                                                        from '../../../../ai/services/fleet/generateOpenCodeSeatConfig.mjs';
+import {createManagedAgentWorkspacePlan}                                                                                   from '../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
+import {startAgentProvisioned}                                                                                             from '../../../../ai/services/fleet/startAgentProvisioned.mjs';
+import {writeFileAtomicSync}                                                                                               from '../../../../ai/services/shared/atomicFileWrite.mjs';
+import {createAntigravityLaunchBinding, createCodexLaunchBinding, createDesktopLaunchBinding, createOpenCodeLaunchBinding} from '../../../../ai/services/fleet/launchProfileCustody.mjs';
+import {composeTargetEnv}                                                                                                  from '../../../../ai/mcp/client/fleetMcpLauncher.mjs';
+import {materializeHarnessGeneration}                                                                                      from '../../../../ai/services/fleet/harnessGeneration.mjs';
 import {
     createLaunchRequest,
     mintLaunchGrant,
@@ -53,7 +54,7 @@ import {
     verifyLaunchResponse
 }                                   from '../../../../ai/services/fleet/mcpLaunchAdmission.mjs';
 
-import {familyMembershipKey}                                                              from '../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {familyMembershipKey}                                from '../../../../ai/services/shared/identityPublicationKeys.mjs';
 import {createFleetWireRequest, FLEET_WIRE_RESPONSE_STATES} from '../../../../src/fleet/contract/wire.mjs';
 
 /** @summary Keeps the real fixture guard through synchronous or asynchronous reference publication. */
@@ -295,7 +296,7 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
     function installBinding() {
         const agent = agentDef('a', {bindingIncarnation: 'host-birth', planeBindingIncarnation: 'plane-birth',
             publicationSubject: {...subject, providerUsername: 'a'}});
-        const spawn = install({agents: {a: agent}, creds: {}});
+        const spawn    = install({agents: {a: agent}, creds: {}});
         const registry = FleetLifecycleService.getRegistry();
         registry.getPendingRemovals = () => [];
         registry.captureSeatPublicationSubject = async () => ({state: 'available', subject: agent.publicationSubject});
@@ -310,7 +311,7 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
 
     test('a direct checkout Start requires exact registration and keeps reporting an already-running seat', async () => {
         const {spawn} = installBinding();
-        const reader = McpLaunchAdmissionService.readAdmittedBinding;
+        const reader  = McpLaunchAdmissionService.readAdmittedBinding;
         McpLaunchAdmissionService.readAdmittedBinding = null;
         await expect(FleetLifecycleService.start('a')).rejects.toMatchObject({code: 'admitted-binding-unavailable'});
         expect(spawn.calls).toHaveLength(0);
@@ -365,7 +366,7 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
 
     test('a refused canonical Remove keeps the same registered seat startable', async () => {
         const {spawn, registry} = installBinding();
-        const priorLifecycle = FleetManager.lifecycleService;
+        const priorLifecycle    = FleetManager.lifecycleService;
         FleetManager.lifecycleService = FleetLifecycleService;
         registry.beginAgentRemoval = () => { throw Error('A refused prepare must never create a local pending removal.'); };
         registry.completeAgentRemoval = () => { throw Error('A refused prepare must not retire a seat.'); };
@@ -382,9 +383,9 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
     });
 
     test('a cleanup retry cannot spawn while the admitted projection is unavailable', async () => {
-        const {spawn} = installBinding();
+        const {spawn}  = installBinding();
         const finalize = FleetLifecycleService.finalizeCodexDesktopHelpers;
-        const held = {id: 'a', child: null, state: 'failed', cleanupUnresolved: true,
+        const held     = {id: 'a', child: null, state: 'failed', cleanupUnresolved: true,
             electronProfile: {}, crashpadExecutable: '/fixture/crashpad'};
         FleetLifecycleService.processes.set('a', held);
         let cleaned = 0;
@@ -407,7 +408,7 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
 
     test('a provisioned Start observes the binding again at final spawn', async () => {
         const {spawn} = installBinding();
-        let reads = 0;
+        let   reads   = 0;
         McpLaunchAdmissionService.readAdmittedBinding = async reference => {
             if (++reads === 1) return projection(reference);
             return {seatId: reference.seatId, target, status: 'unavailable', code: 'plane-unavailable', pending: null, binding: null};
@@ -421,11 +422,11 @@ test.describe('FleetLifecycleService — admitted plane registration', () => {
 
 test.describe('FleetLifecycleService — completed removal evidence', () => {
     test('only the Stop of the exact pending incarnation may complete removal', async () => {
-        const agent = agentDef('a', {bindingIncarnation: 'birth-one'});
-        const spawn = install({agents: {a: agent}, creds: {}});
+        const agent    = agentDef('a', {bindingIncarnation: 'birth-one'});
+        const spawn    = install({agents: {a: agent}, creds: {}});
         const registry = FleetLifecycleService.getRegistry();
-        const removal = {seatId: 'a', incarnation: 'birth-one', removalId: 'removal-one'};
-        let pending = [];
+        const removal  = {seatId: 'a', incarnation: 'birth-one', removalId: 'removal-one'};
+        let   pending  = [];
         registry.getPendingRemovals = () => pending;
 
         FleetLifecycleService.start('a');
@@ -2311,9 +2312,9 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
     test('accepts only the exact adapter grammar for every supported harness family', async () => {
         install();
         FleetLifecycleService.harnessBinaryPaths = {
-            codex           : process.execPath,
-            'codex-desktop' : process.execPath,
-            'claude-code'   : process.execPath,
+            codex             : process.execPath,
+            'codex-desktop'   : process.execPath,
+            'claude-code'     : process.execPath,
             'claude-desktop'  : process.execPath,
             'kimi-code'       : process.execPath,
             opencode          : process.execPath,
@@ -3283,6 +3284,93 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
         }
     });
 
+    test('an OpenCode Desktop seat redeems a Bridge token the verifier accepts more than a token lifetime after Start (#2230)', async () => {
+        const {spawn, home: initialHome} = installSeat('opencode-desktop'), service = McpLaunchAdmissionService;
+        const root                       = fs.realpathSync(FleetLifecycleService.instanceRoot), home = fs.realpathSync(initialHome), directory = path.join(root, 'custody');
+        const workspace                  = path.join(root, 'workspace'), opencodeConfigDir = path.join(home, 'opencode');
+        const {publicKey, privateKey}    = generateKeyPairSync('ed25519');
+        const ttl                        = 60 * 60 * 1000, started = Date.now(), later = started + ttl + 60_000;
+        const sign                       = (agentId, at) => {
+            const payload = Buffer.from(JSON.stringify({agentId, expiresAt: at + ttl}));
+            return `${payload.toString('base64url')}.${cryptoSign(null, payload, privateKey).toString('base64url')}`
+        };
+        FleetLifecycleService.instanceRoot = root;
+        if (service.httpServer) await new Promise(resolve => service.httpServer.close(resolve));
+        service.httpServer = service.listening = service.issuerOrigin = null;
+        service.generations.clear(); service.grants.clear(); service.continuityPhase = 'ready';
+        const id         = 'a'.repeat(64), runtimeDirectory = path.join(root, id);
+        const generation = {id, directory: runtimeDirectory, payloadDigest: 'b'.repeat(64),
+            runtimeRoot: `${runtimeDirectory}/host.runtime/organism`, executable: `${runtimeDirectory}/host.runtime/node`};
+        const server = new WebSocketServer({host: '127.0.0.1', port: 0});
+        server.on('connection', socket => { socket.send(JSON.stringify(createBridgeVerifierPayload('e'.repeat(64)))); socket.close(); });
+        await once(server, 'listening');
+        const agent = FleetLifecycleService.registry.getDefinition('seat');
+        agent.mcpServers = {'memory-core': false, 'knowledge-base': false, 'neural-link': true, 'github-workflow': false, 'gitlab-workflow': false};
+        const plan = createManagedAgentWorkspacePlan({agent: {id: 'seat', harnessType: 'opencode-desktop'}, mcpMatrix: agent.mcpServers}).mcpServers.map(row => ({...row,
+            sourceRoot: generation.runtimeRoot, command: generation.executable,
+            args      : [path.join(generation.runtimeRoot, row.entrypoint), ...(row.key === 'neural-link' ? ['--cwd', generation.runtimeRoot] : [])]}));
+        FleetLifecycleService.installedRuntime     = {...generation, generation};
+        FleetLifecycleService.residentMcpEnvSource = () => ({NEO_PLANE_ID: 'fixture-plane', NEO_PLANE_DATA_ROOT: path.join(root, 'plane'), NEO_NL_PORT: String(server.address().port)});
+        const captured = FleetLifecycleService.captureResidentMcpInputs(agent);
+        try {
+            FleetLifecycleService.openRuntimeCustody({directory});
+            const reserved = await reserveWithRuntimeReferences({agent, runtimeGeneration: generation, servers: ['neural-link']});
+            const source   = JSON.stringify({
+                $schema: 'https://opencode.ai/config.json',
+                mcp    : {
+                    'neo-mjs-neural-link': {
+                        type       : 'local',
+                        command    : [generation.executable, path.join(generation.runtimeRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'neural-link'],
+                        enabled    : true,
+                        environment: {
+                            NEO_AGENT_IDENTITY     : 'seat',
+                            NEO_FLEET_LAUNCH_ISSUER: reserved.issuer,
+                            NEO_FLEET_LAUNCH_GRANT : reserved.grants['neural-link']
+                        }
+                    }
+                }
+            }, null, 2) + '\n';
+            fs.mkdirSync(opencodeConfigDir, {recursive: true, mode: 0o700});
+            fs.mkdirSync(workspace, {recursive: true, mode: 0o755});
+            fs.writeFileSync(path.join(opencodeConfigDir, 'opencode.jsonc'), source, {mode: 0o600});
+            const profile = createOpenCodeLaunchBinding({identity: 'seat', issuer: reserved.issuer, opencodeConfigDir, workspaceRoot: workspace, source});
+            FleetLifecycleService.processSignalFn  = () => {};
+            FleetLifecycleService.processInspectFn = () => ({startedAt: STARTED_AT,
+                command: spawn.calls[0] ? [spawn.calls[0].command, ...spawn.calls[0].args].join(' ') : ''});
+            startWithRuntimeReferences('seat', {cwd: workspace, runtimeGeneration: generation, runtimePlan: plan,
+                resolvedResidentMcpEnv: captured.environment,
+                launchAdmission       : {generation: reserved.generation, plan, profile, residentInputs: {'neural-link': captured.owners['neural-link']}}});
+
+            expect(Object.hasOwn(spawn.calls[0].opts.env, 'NEO_FLEET_BRIDGE_TOKEN')).toBe(false);
+            expect(Object.hasOwn(spawn.calls[0].opts.env, 'NEO_NL_PORT')).toBe(false);
+
+            const original = FleetLifecycleService.processes.get('seat');
+            FleetLifecycleService.registry.getBridgeSigningAuthority = () => original.bridgeAuthority;
+            FleetLifecycleService.registry.renewBridgeToken          = agentId => ({token: sign(agentId, later)});
+            const grant    = parseLaunchCapability(reserved.grants['neural-link']);
+            const request  = createLaunchRequest({grant, identity: 'seat', server: 'neural-link'});
+            const response = verifyLaunchResponse(grant.secret, request, await service.redeem(request));
+            const realNow  = Date.now;
+
+            try {
+                Date.now = () => later;
+                expect(verifyBridgeToken(response.env.NEO_FLEET_BRIDGE_TOKEN, publicKey)).toBe('seat');
+                expect(verifyBridgeToken(sign('seat', started), publicKey)).toBeNull();
+            } finally {
+                Date.now = realNow
+            }
+        } finally {
+            service.journal?.close(); service.journal = null; service.journalFailed = false; service.readSeatStarts = null;
+            service.generations.clear(); service.grants.clear(); service.continuityPhase = 'ready';
+            if (service.httpServer) await new Promise(resolve => service.httpServer.close(resolve));
+            service.httpServer = service.listening = service.issuerOrigin = null;
+            FleetLifecycleService.processes.clear();
+            server.clients.forEach(socket => socket.terminate());
+            await new Promise(resolve => server.close(resolve));
+            fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
+
     // A seat whose process is gone at the next boot reads `stopped`, the state the roster starts from;
     // `exited` is what the first durable-custody builds wrote for it.
     for (const saved of ['stopped', 'exited', 'running']) {
@@ -3444,7 +3532,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             FleetLifecycleService.installedRuntime = {...pin, generation: pin}; // each seat was Started by a boot of its own runtime
             fs.mkdirSync(home, {recursive: true});
             agent.mcpServers = {'memory-core': remote, 'knowledge-base': remote, 'neural-link': true, 'github-workflow': remote, 'gitlab-workflow': false};
-            const mcpTarget  = remote ? {kind: 'tenant', credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN', resources: {
+            const mcpTarget = remote ? {kind: 'tenant', credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN', resources: {
                 'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}
             }} : null;
             const plan = createManagedAgentWorkspacePlan({agent: {id: agentId, harnessType: 'claude-desktop'}, mcpMatrix: agent.mcpServers, mcpTarget}).mcpServers.map(row => ({...row,
@@ -4021,7 +4109,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
     test('a held invalid lease clears once its recorded process exits or the PID is reused', () => {
         for (const reused of [false, true]) {
             const {home, profile} = installSeat('claude-desktop');
-            const rows = seatRow(profile), signals = stubProcessTable(rows);
+            const rows            = seatRow(profile), signals = stubProcessTable(rows);
             FleetLifecycleService.processListFn = () => Object.values(rows).filter(row => row.alive).map(row => row.command);
             writeLease(home, {bindingIncarnation: 'older-incarnation'});
 
@@ -5704,13 +5792,13 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
         }}});
         fs.mkdirSync(home, {recursive: true});
         Object.assign(FleetLifecycleService, {
-            instanceRoot                 : root,
-            harnessBinaryPaths           : {'codex-desktop': process.execPath, codex: '/bin/sh'},
-            codexDesktopCapabilityProbeFn: () => ({available: true, reason: null, crashpadExecutable: '/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/browser_crashpad_handler'}),
-            codexDesktopCleanupFn        : async () => ({terminated: [], escalated: []}),
-            assertRemoteMcpCapability    : async () => ({harnessType: 'codex-desktop', binaryPath: '/bin/sh', launchBinaryPath: process.execPath}),
+            instanceRoot                   : root,
+            harnessBinaryPaths             : {'codex-desktop': process.execPath, codex: '/bin/sh'},
+            codexDesktopCapabilityProbeFn  : () => ({available: true, reason: null, crashpadExecutable: '/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/browser_crashpad_handler'}),
+            codexDesktopCleanupFn          : async () => ({terminated: [], escalated: []}),
+            assertRemoteMcpCapability      : async () => ({harnessType: 'codex-desktop', binaryPath: '/bin/sh', launchBinaryPath: process.execPath}),
             inspectPreparedRemoteMcpAdapter: async () => ({harnessType: 'codex-desktop', inspected: true}),
-            processListFn                : () => [],
+            processListFn                  : () => [],
             // the seat reads live as the exact command it was spawned with
             processInspectFn: () => ({startedAt: STARTED_AT, command: spawn.calls[0] ? [spawn.calls[0].command, ...spawn.calls[0].args].join(' ') : ''}),
             processSignalFn : () => {}
@@ -5724,8 +5812,8 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
                 resources       : {'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}}
             };
             await startAgentProvisioned({
-                lifecycleService  : FleetLifecycleService,
-                tenantService     : {
+                lifecycleService: FleetLifecycleService,
+                tenantService   : {
                     getDataDir                : () => root,
                     resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: {id: 'plane', dataRoot: '/plane'}}),
                     probeSeatPlaneCredential  : async () => ({ok: true})
@@ -5760,6 +5848,126 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
         } finally {
             delete FleetLifecycleService.assertRemoteMcpCapability;
             delete FleetLifecycleService.inspectPreparedRemoteMcpAdapter;
+            FleetLifecycleService.residentMcpEnvSource = null;
+            await FleetLifecycleService.stop('seat');
+            fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
+
+    test('PRODUCTION COMPOSER: an OpenCode Desktop seat reserves and activates only Neural Link through the issuer and keeps spawn env collision-free (#2230)', async () => {
+        const
+            root              = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-opencode-launch-'))),
+            home              = path.join(root, 'seat', 'harness', 'opencode-desktop'),
+            opencodeConfigDir = path.join(home, 'opencode'),
+            checkout          = path.join(root, 'seat', 'neomjs-neo'),
+            issuer            = McpLaunchAdmissionService,
+            grants            = [],
+            matrix            = {'memory-core': true, 'knowledge-base': true, 'neural-link': true, 'github-workflow': true, 'gitlab-workflow': false};
+
+        const spawn = install({agents: {seat: {
+            id            : 'seat',
+            githubUsername: 'neo-preview',
+            harnessType   : 'opencode-desktop',
+            launchOwner   : 'fleet',
+            metadata      : {repo: {cloneUrl: 'https://github.com/neomjs/neo.git', repoSlug: 'neomjs/neo'}},
+            seatHome      : path.join(root, 'seat')
+        }}});
+        fs.mkdirSync(opencodeConfigDir, {recursive: true, mode: 0o700});
+        fs.mkdirSync(checkout, {recursive: true, mode: 0o755});
+        Object.assign(FleetLifecycleService, {
+            instanceRoot                   : root,
+            harnessBinaryPaths             : {'opencode-desktop': process.execPath},
+            residentMcpEnvSource           : () => ({NEO_PLANE_ID: 'fixture-plane', NEO_PLANE_DATA_ROOT: path.join(root, 'plane'), NEO_NL_PORT: '8088'}),
+            assertRemoteMcpCapability      : async () => ({harnessType: 'opencode-desktop', binaryPath: process.execPath, launchBinaryPath: process.execPath}),
+            inspectPreparedRemoteMcpAdapter: async () => ({harnessType: 'opencode-desktop', inspected: false, serverNames: []}),
+            processInspectFn               : () => ({startedAt: STARTED_AT, command: spawn.calls[0] ? [spawn.calls[0].command, ...spawn.calls[0].args].join(' ') : ''}),
+            processSignalFn                : () => {}
+        });
+        [issuer.generations, issuer.grants, issuer.revocations].forEach(map => map.clear());
+
+        try {
+            const mcpTarget = {
+                kind            : 'tenant',
+                credentialEnvVar: 'NEO_MCP_REMOTE_TOKEN',
+                resources       : {'memory-core': {url: 'https://plane.example.test/mc/mcp'}, 'knowledge-base': {url: 'https://plane.example.test/kb/mcp'}}
+            };
+            await startAgentProvisioned({
+                lifecycleService: FleetLifecycleService,
+                tenantService   : {
+                    getDataDir                : () => root,
+                    resolveSeatPlaneCredential: () => ({credential: 'seat-plane-token', plane: {id: 'plane', dataRoot: '/plane'}}),
+                    probeSeatPlaneCredential  : async () => ({ok: true})
+                },
+                planeBase         : 'https://plane.example.test',
+                agentId           : 'seat',
+                managedRoot       : root,
+                agentosRuntimeRoot: root,
+                ensureRepo        : async () => ({repoPath: checkout}),
+                prepareWorkspace  : async args => {
+                    grants.push(args.launchAdmission?.grants);
+                    const homeSource = JSON.stringify({
+                        $schema: 'https://opencode.ai/config.json',
+                        mcp    : {
+                            'neo-mjs-neural-link': {
+                                type       : 'local',
+                                command    : [process.execPath, path.join(root, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'neural-link'],
+                                enabled    : true,
+                                environment: {
+                                    NEO_AGENT_IDENTITY     : args.launchAdmission.identity,
+                                    NEO_FLEET_LAUNCH_ISSUER: args.launchAdmission.issuer,
+                                    NEO_FLEET_LAUNCH_GRANT : args.launchAdmission.grants['neural-link']
+                                }
+                            }
+                        }
+                    }, null, 2) + '\n';
+                    fs.writeFileSync(path.join(opencodeConfigDir, 'opencode.jsonc'), homeSource, {mode: 0o600});
+
+                    return {
+                        agentosRuntimeRoot: args.agentosRuntimeRoot,
+                        targetRepoRoot    : args.targetRepoRoot,
+                        instanceHome      : home,
+                        mcpMatrix         : matrix,
+                        mcpPlan           : createManagedAgentWorkspacePlan({agent: {id: 'seat', harnessType: 'opencode-desktop'}, mcpMatrix: matrix, mcpTarget}).mcpServers
+                            .map(row => ({...row, command: process.execPath, sourceRoot: root, args: [path.join(root, row.entrypoint)]})),
+                        launchAdmissionBinding: createOpenCodeLaunchBinding({
+                            identity     : args.launchAdmission.identity,
+                            issuer       : args.launchAdmission.issuer,
+                            opencodeConfigDir,
+                            workspaceRoot: args.targetRepoRoot,
+                            source       : homeSource
+                        })
+                    }
+                },
+                resolveGitIdentity : async () => ({state: 'derived', source: 'public', name: 'Fixture', email: 'fixture@example.test'}),
+                convergeGitIdentity: async () => ({state: 'converged', scope: 'local', action: 'kept'}),
+                readModelCatalog   : async () => null,
+                importMemory       : async () => ({state: 'none'}),
+                proveForgeAccount  : async () => ({ok: true})
+            });
+
+            expect(spawn.calls).toHaveLength(1);
+            expect(Object.keys(grants[0])).toEqual(['neural-link']);
+            expect(spawn.calls[0].opts.env.XDG_STATE_HOME).toBe(path.join(home, 'state'));
+            expect(Object.hasOwn(spawn.calls[0].opts.env, 'NEO_FLEET_BRIDGE_TOKEN')).toBe(false);
+            expect(Object.hasOwn(spawn.calls[0].opts.env, 'NEO_NL_PORT')).toBe(false);
+            expect(issuer.statusOf('seat')).toMatchObject({state: 'active', servers: [{key: 'neural-link', state: 'active'}]});
+
+            // OpenCode forwards parent env to local MCP children: redeeming into spawnEnv must never collide with composeTargetEnv
+            const grant    = parseLaunchCapability(grants[0]['neural-link']);
+            const request  = createLaunchRequest({grant, identity: 'neo-preview', server: 'neural-link'});
+            const response = verifyLaunchResponse(grant.secret, request, await issuer.redeem(request));
+            expect(response).toMatchObject({outcome: 'admitted', env: {NEO_NL_PORT: '8088', NEO_FLEET_BRIDGE_TOKEN: expect.any(String)}});
+            const composed = composeTargetEnv({
+                ...spawn.calls[0].opts.env,
+                NEO_FLEET_LAUNCH_ISSUER: issuer.issuerOrigin,
+                NEO_FLEET_LAUNCH_GRANT : grants[0]['neural-link']
+            }, response.env);
+            expect(composed.NEO_NL_PORT).toBe('8088');
+            expect(composed.NEO_FLEET_BRIDGE_TOKEN).toBe(response.env.NEO_FLEET_BRIDGE_TOKEN);
+        } finally {
+            delete FleetLifecycleService.assertRemoteMcpCapability;
+            delete FleetLifecycleService.inspectPreparedRemoteMcpAdapter;
+            FleetLifecycleService.residentMcpEnvSource = null;
             await FleetLifecycleService.stop('seat');
             fs.rmSync(root, {recursive: true, force: true});
         }
