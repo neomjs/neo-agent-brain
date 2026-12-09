@@ -1007,6 +1007,63 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — curated launch + 
         fs.rmSync(root, {recursive: true, force: true});
     });
 
+    test('Fleet-managed OpenCode accepts nested location.directory and {data} session envelopes and rejects mismatched location.directory', async () => {
+        const
+            root  = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-opencode-nested-')),
+            cwd   = path.join(root, 'repo'),
+            real  = (fs.mkdirSync(cwd), fs.realpathSync(cwd)),
+            agent = curatedAgent('open-nested', 'opencode'),
+            spawn = install({agents: {'open-nested': agent}, creds: {}});
+
+        FleetLifecycleService.instanceRoot       = path.join(root, 'instances');
+        FleetLifecycleService.harnessBinaryPaths = {opencode: process.execPath};
+
+        const launch       = FleetLifecycleService.resolveLaunch(agent, {cwd});
+        const hookPath     = path.join(launch.instanceHome, 'write-wake-envelope.mjs');
+        const envelopePath = path.join(launch.instanceHome, 'opencode', 'wake-envelope.json');
+        fs.mkdirSync(launch.instanceHome, {recursive: true});
+        fs.writeFileSync(hookPath, '// stub\n');
+        FleetLifecycleService.openCodeHookExecFileFn = (_cmd, args, opts, cb) => {
+            const flag = name => args[args.indexOf(name) + 1];
+            fs.mkdirSync(path.dirname(envelopePath), {recursive: true});
+            fs.writeFileSync(envelopePath, JSON.stringify({
+                agentIdentity: `@${opts.env.NEO_AGENT_IDENTITY}`,
+                hostname     : '127.0.0.1',
+                port         : Number(flag('--port')),
+                sessionId    : flag('--session-id'),
+                projectId    : flag('--project-id'),
+                directory    : flag('--directory'),
+                username     : opts.env.OPENCODE_SERVER_USERNAME,
+                password     : opts.env.OPENCODE_SERVER_PASSWORD,
+                updatedAt    : new Date().toISOString()
+            }));
+            fs.chmodSync(envelopePath, 0o600);
+            cb(null, '', '');
+        };
+
+        for (const [idx, payload] of [
+            {id: 'ses_loc', projectID: 'proj_loc', location: {directory: real}},
+            {data: {id: 'ses_wrap', projectID: 'proj_wrap', location: {directory: real}}}
+        ].entries()) {
+            FleetLifecycleService.fetchFn = async () => ({ok: true, json: async () => payload});
+            FleetLifecycleService.start('open-nested', {cwd});
+            spawn.calls[idx].child.stdout.emit('data', Buffer.from(`opencode server listening on http://127.0.0.1:${45690 + idx}\n`));
+            await expect.poll(() => FleetLifecycleService.status('open-nested').wakeRoute?.state).toBe('ready');
+            spawn.calls[idx].child.emit('exit', 0, 'SIGTERM');
+            await expect.poll(() => FleetLifecycleService.status('open-nested').state).toBe('stopped');
+        }
+
+        FleetLifecycleService.fetchFn = async () => ({ok: true, json: async () => ({data: {id: 'ses_bad', projectID: 'proj_bad', location: {directory: '/wrong/dir'}}})});
+        FleetLifecycleService.start('open-nested', {cwd});
+        spawn.calls[2].child.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:45692\n'));
+        await expect.poll(() => FleetLifecycleService.status('open-nested').wakeRoute?.state).toBe('degraded');
+        spawn.calls[2].child.emit('exit', 0, 'SIGTERM');
+        await expect.poll(() => FleetLifecycleService.status('open-nested').state).toBe('stopped');
+
+        FleetLifecycleService.processes.clear();
+        fs.rmSync(root, {recursive: true, force: true});
+    });
+
     test('Fleet-managed OpenCode rejects sibling-workspace, child, or malformed creation tuples and never invokes the hook', async () => {
         const cases = [
             {

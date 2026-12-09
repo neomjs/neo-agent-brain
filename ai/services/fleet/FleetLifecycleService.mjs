@@ -3628,11 +3628,10 @@ class FleetLifecycleService extends Base {
 
             stage = 'session response validation';
 
-            const session = await response.json();
-            if (typeof session?.id !== 'string' || session.id.length === 0 ||
-                typeof session?.projectID !== 'string' || session.projectID.length === 0 ||
-                session.directory !== route.directory ||
-                session.parentID != null
+            const raw     = await response.json(),
+                  session = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
+            if (!session?.id || typeof session.id !== 'string' || !session?.projectID || typeof session.projectID !== 'string' ||
+                (session.directory ?? session.location?.directory) !== route.directory || session.parentID != null
             ) {
                 throw new Error('session creation returned an invalid owner tuple');
             }
