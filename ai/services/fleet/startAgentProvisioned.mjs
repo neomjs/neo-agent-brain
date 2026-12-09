@@ -1,9 +1,9 @@
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR}     from './mcpServers.mjs';
 import {ensureAgentRepo, ensureAgentRepos, fastForwardAgentRepo}
     from './ensureAgentRepo.mjs';
-import {installSeatDependencies}  from './installAgentRepoDependencies.mjs';
+import {installSeatDependencies}                          from './installAgentRepoDependencies.mjs';
 import {canConfigureCodexHelpers, requireCodexFleetHooks} from './codexHelperPolicy.mjs';
-import {LAUNCH_ADMISSION_REASONS} from '../../../src/fleet/contract/launchAdmission.mjs';
+import {LAUNCH_ADMISSION_REASONS}                         from '../../../src/fleet/contract/launchAdmission.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, servedPlaneBinding, tenantProvesSeat}
     from './launchCredentialOwners.mjs';
 import {launchRefusalOf}                      from '../../../src/fleet/contract/launchAuthority.mjs';
@@ -18,11 +18,11 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                        from './seatGitIdentity.mjs';
-import {readSeatModelCatalog, unofferedDeclaration}                                      from './seatModelCatalog.mjs';
-import {bindAntigravityProject}                                                          from './antigravityProjectBinding.mjs';
-import {probeAntigravityRuntime, verifyAntigravityProfileListener}                       from './probeAntigravityRuntime.mjs';
-import {excludeManagedWorkspaceFiles}                                                    from './excludeManagedWorkspaceFiles.mjs';
-import {readCodexWakeArtifact}                                                           from './readCodexWakeArtifact.mjs';
+import {readSeatModelCatalog, unofferedDeclaration}                   from './seatModelCatalog.mjs';
+import {bindAntigravityProject}                                       from './antigravityProjectBinding.mjs';
+import {probeAntigravityRuntime, verifyAntigravityProfileListener}    from './probeAntigravityRuntime.mjs';
+import {excludeManagedWorkspaceFiles}                                 from './excludeManagedWorkspaceFiles.mjs';
+import {readCodexWakeArtifact}                                        from './readCodexWakeArtifact.mjs';
 import {buildCodexWakeHookCommand, resolveInstalledCodexHookLauncher} from './codexHookLauncher.mjs';
 import {assertRuntimeGenerationReferences, RUNTIME_REFERENCE_START_WAIT_MS,
         waitForRuntimeGenerationReferences}                                    from './runtimeGenerationLease.mjs';
@@ -511,12 +511,12 @@ async function provisionAgent({
         startSignal.throwIfAborted()
     }
 
-    // Non-Stop admission invalidations retain their mark; Stop is owned by the lifecycle signal. A Codex Desktop
-    // seat starts only Neural Link through the issuer, whose Bridge token renews at every launch; its other rows
-    // keep the seat env the Fleet spawns it with.
+    // Non-Stop admission invalidations retain their mark; Stop is owned by the lifecycle signal. Codex Desktop
+    // and OpenCode Desktop seats start only Neural Link through the issuer, whose Bridge token renews at every
+    // launch (and over parent IPC); their other rows keep the seat env the Fleet spawns them with.
     const
         desktopRows    = Boolean(repo) && ['claude-desktop', 'antigravity'].includes(agent.harnessType),
-        launchedRows   = Boolean(repo) && agent.harnessType === 'codex-desktop' ? ['neural-link'] : null,
+        launchedRows   = Boolean(repo) && ['codex-desktop', 'opencode-desktop'].includes(agent.harnessType) ? ['neural-link'] : null,
         admission      = desktopRows || launchedRows ? lifecycleService.getLaunchAdmission() : null,
         admissionSince = admission ? admissionMark ?? admission.revocationMark(agentId) : null;
 

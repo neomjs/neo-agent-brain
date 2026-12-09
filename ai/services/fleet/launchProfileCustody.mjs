@@ -1,9 +1,9 @@
-import {createHash}          from 'node:crypto';
-import {constants}           from 'node:fs';
-import fs                    from 'node:fs/promises';
-import path                  from 'node:path';
-import {parse as parseToml}  from 'smol-toml';
-import {MCP_SERVERS}         from '../../../src/fleet/contract/mcpServers.mjs';
+import {createHash}         from 'node:crypto';
+import {constants}          from 'node:fs';
+import fs                   from 'node:fs/promises';
+import path                 from 'node:path';
+import {parse as parseToml} from 'smol-toml';
+import {MCP_SERVERS}        from '../../../src/fleet/contract/mcpServers.mjs';
 import {ANTIGRAVITY_MCP_DIRECTORY, ANTIGRAVITY_MCP_WORKSPACE_FILE, generateAntigravityMcpFiles, parseAntigravityMcpInvoker}
     from './generateAntigravityMcpFiles.mjs';
 import {
@@ -23,12 +23,15 @@ import {
 export const DESKTOP_PROFILE_RECEIPT = '.neo-fleet-claude-desktop-profile.json';
 /** @summary A Codex seat's own config in its `CODEX_HOME`, the carrier of its capability-bearing tables. */
 export const CODEX_HOME_CONFIG = 'config.toml';
-const PROFILE = 'claude_desktop_config.json', PREFIX = 'neo-mjs-', MAX_BYTES = 8 * 1024 * 1024;
-const CODEX_PROJECT_CONFIG = path.join('.codex', 'config.toml');
-const SEAT_SETTINGS        = new Set(['enabled', 'tools']);
-const digest  = value => createHash('sha256').update(value).digest('hex');
-const isHash  = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const exact   = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
+/** @summary An OpenCode seat's own config in its `XDG_CONFIG_HOME`, the carrier of its capability-bearing rows. */
+export const OPENCODE_HOME_CONFIG = path.join('opencode', 'opencode.jsonc');
+const PROFILE                 = 'claude_desktop_config.json', PREFIX = 'neo-mjs-', MAX_BYTES = 8 * 1024 * 1024;
+const CODEX_PROJECT_CONFIG    = path.join('.codex', 'config.toml');
+const OPENCODE_PROJECT_CONFIG = 'opencode.jsonc';
+const SEAT_SETTINGS           = new Set(['enabled', 'tools']);
+const digest                  = value => createHash('sha256').update(value).digest('hex');
+const isHash                  = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const exact                   = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).sort().join(',') === [...keys].sort().join(',');
 const absolute   = value => typeof value === 'string' && !value.includes('\0') && path.isAbsolute(value) && path.resolve(value) === value;
 const serverKeys = new Set(MCP_SERVERS.map(row => row.key));
@@ -144,7 +147,417 @@ export function createCodexLaunchBinding({identity, issuer, codexHome, workspace
 }
 
 /**
- * @summary Validates the closed Claude JSON (v1), Antigravity invoker (v2) or Codex TOML (v3) binding without file access.
+ * @summary Normalize legal JSONC comments and trailing commas for semantic comparison and unambiguous parsing
+ * without rewriting the resident's source artifact. String content and line structure are preserved.
+ * @param {String} source
+ * @returns {String}
+ */
+export function normalizeJsonc(source) {
+    const
+        withoutComments = [],
+        length          = source.length;
+    let
+        cursor   = 0,
+        inString = false,
+        escaped  = false;
+
+    while (cursor < length) {
+        const character = source[cursor];
+
+        if (inString) {
+            withoutComments.push(character);
+
+            if (escaped) {
+                escaped = false
+            } else if (character === '\\') {
+                escaped = true
+            } else if (character === '"') {
+                inString = false
+            }
+
+            cursor++;
+            continue
+        }
+
+        if (character === '"') {
+            inString = true;
+            withoutComments.push(character);
+            cursor++;
+            continue
+        }
+
+        if (source.startsWith('//', cursor)) {
+            while (cursor < length && source[cursor] !== '\n') {
+                withoutComments.push(' ');
+                cursor++
+            }
+            continue
+        }
+
+        if (source.startsWith('/*', cursor)) {
+            const end = source.indexOf('*/', cursor + 2);
+
+            if (end < 0) throw new SyntaxError('Unterminated JSONC block comment.');
+
+            while (cursor < end + 2) {
+                withoutComments.push(source[cursor] === '\n' ? '\n' : ' ');
+                cursor++
+            }
+            continue
+        }
+
+        withoutComments.push(character);
+        cursor++
+    }
+
+    const
+        normalized = withoutComments.join(''),
+        output     = normalized.split('');
+
+    inString = false;
+    escaped  = false;
+
+    for (cursor = 0; cursor < normalized.length; cursor++) {
+        const character = normalized[cursor];
+
+        if (inString) {
+            if (escaped) {
+                escaped = false
+            } else if (character === '\\') {
+                escaped = true
+            } else if (character === '"') {
+                inString = false
+            }
+            continue
+        }
+
+        if (character === '"') {
+            inString = true;
+            continue
+        }
+
+        if (character === ',') {
+            let lookahead = cursor + 1;
+
+            while (/\s/.test(normalized[lookahead])) lookahead++;
+            if (normalized[lookahead] === '}' || normalized[lookahead] === ']') output[cursor] = ' '
+        }
+    }
+
+    return output.join('')
+}
+
+/**
+ * @summary Apply surgical property value replacements, key renames, deletions, and additions inside a JSONC
+ * object range without disturbing comments or resident entries outside the edited keys.
+ * @param {String}   source
+ * @param {{start: Number, end: Number}} objectRange
+ * @param {Object[]} props Direct properties of `objectRange` from {@link directJsonProperties}.
+ * @param {Object}   [operations]
+ * @returns {String}
+ */
+export function editJsonObjectProperties(source, objectRange, props, {replace = new Map(), rename = new Map(), remove = new Set(), add = []} = {}) {
+    const edits       = [];
+    let   lastKeptIdx = -1;
+
+    props.forEach((entry, idx) => {
+        if (!remove.has(entry.key)) lastKeptIdx = idx
+    });
+
+    props.forEach((entry, idx) => {
+        if (remove.has(entry.key)) {
+            const after = skipJsonTrivia(source, entry.valueEnd);
+            let   start = entry.keyStart;
+            while (start > 0 && (source[start - 1] === ' ' || source[start - 1] === '\t')) start--;
+            if (source[after] === ',') {
+                const end = source[after + 1] === '\n' ? after + 2 : after + 1;
+                edits.push({start, end, value: ''})
+            } else {
+                const delStart = start > 0 && source[start - 1] === '\n' ? start - 1 : start;
+                edits.push({start: delStart, end: entry.valueEnd, value: ''});
+                if (idx > lastKeptIdx && lastKeptIdx >= 0) {
+                    const commaPos = skipJsonTrivia(source, props[lastKeptIdx].valueEnd);
+                    if (source[commaPos] === ',') edits.push({start: commaPos, end: commaPos + 1, value: ''});
+                    lastKeptIdx = -1
+                }
+            }
+            return
+        }
+        if (rename.has(entry.key)) edits.push({start: entry.keyStart, end: entry.keyEnd, value: rename.get(entry.key)});
+        if (replace.has(entry.key)) edits.push({start: entry.valueStart, end: entry.valueEnd, value: replace.get(entry.key)})
+    });
+
+    let output = source;
+    for (const edit of edits.sort((a, b) => b.start - a.start)) {
+        output = output.slice(0, edit.start) + edit.value + output.slice(edit.end)
+    }
+
+    if (!add.length) return output;
+
+    const
+        updatedRange = {start: objectRange.start, end: scanJsonValueEnd(output, objectRange.start)},
+        remaining    = directJsonProperties(output, updatedRange);
+
+    if (remaining.length) {
+        const
+            last     = remaining.at(-1),
+            after    = skipJsonTrivia(output, last.valueEnd),
+            hasComma = output[after] === ',',
+            insertAt = hasComma ? after + 1 : last.valueEnd;
+
+        return output.slice(0, insertAt) + `${hasComma ? '' : ','}\n    ${add.join(',\n    ')}` + output.slice(insertAt)
+    }
+
+    return output.slice(0, updatedRange.start + 1) + `\n    ${add.join(',\n    ')}\n  ` + output.slice(updatedRange.end - 1)
+}
+
+/**
+ * @summary Locate the root `{...}` range of a JSON(C) document.
+ * @param {String} source
+ * @returns {{start: Number, end: Number}|null}
+ */
+export function findJsonObjectRange(source) {
+    const start = skipJsonTrivia(source, 0);
+
+    if (source[start] !== '{') return null;
+
+    return {start, end: scanJsonValueEnd(source, start)}
+}
+
+/**
+ * @summary Locate the value span of one direct property inside a JSON(C) object range.
+ * @param {String} source
+ * @param {{start: Number, end: Number}|null} objectRange
+ * @param {String} propertyName
+ * @returns {{valueStart: Number, valueEnd: Number}|null}
+ */
+export function findDirectJsonProperty(source, objectRange, propertyName) {
+    const property = directJsonProperties(source, objectRange).find(entry => entry.key === propertyName);
+
+    return property ? {valueStart: property.valueStart, valueEnd: property.valueEnd} : null
+}
+
+/**
+ * @summary The direct properties of one object in a JSON(C) source, in order, up to the first one that
+ * does not parse: `{key, keyStart, keyEnd, valueStart, valueEnd}` each.
+ * @param {String} source
+ * @param {{start: Number, end: Number}|null} objectRange
+ * @returns {Object[]}
+ */
+export function directJsonProperties(source, objectRange) {
+    const properties = [];
+
+    if (!objectRange || source[objectRange.start] !== '{') return properties;
+
+    let cursor = objectRange.start + 1;
+
+    while (cursor < objectRange.end) {
+        cursor = skipJsonTrivia(source, cursor);
+        if (source[cursor] === ',') {
+            cursor++;
+            continue
+        }
+        if (source[cursor] !== '"') break;
+
+        const keyStart = cursor;
+        const keyEnd   = scanJsonStringEnd(source, cursor);
+        const key      = JSON.parse(source.slice(keyStart, keyEnd));
+
+        cursor = skipJsonTrivia(source, keyEnd);
+        if (source[cursor] !== ':') break;
+
+        const valueStart = skipJsonTrivia(source, cursor + 1);
+        const valueEnd   = scanJsonValueEnd(source, valueStart);
+
+        properties.push({key, keyStart, keyEnd, valueStart, valueEnd});
+        cursor = valueEnd
+    }
+
+    return properties
+}
+
+/**
+ * @summary The source ranges, key through value, of the direct properties a predicate selects in the object
+ * at `objectPath` (an empty path is the root object).
+ * @param {String}   source
+ * @param {String[]} objectPath
+ * @param {Function} selects `(key) => Boolean`.
+ * @returns {Number[][]} `[start, end]` per selected property.
+ */
+export function jsonPropertyRanges(source, objectPath, selects) {
+    let range = findJsonObjectRange(source);
+
+    for (const name of objectPath) {
+        const property = findDirectJsonProperty(source, range, name);
+
+        if (!property || source[property.valueStart] !== '{') return [];
+
+        range = {start: property.valueStart, end: property.valueEnd}
+    }
+
+    return directJsonProperties(source, range).filter(entry => selects(entry.key)).map(entry => [entry.keyStart, entry.valueEnd])
+}
+
+/**
+ * @summary Advance past whitespace and JSONC comments starting at `start`.
+ * @param {String} source
+ * @param {Number} start
+ * @returns {Number}
+ */
+export function skipJsonTrivia(source, start) {
+    let cursor = start;
+
+    while (cursor < source.length) {
+        if (/\s/.test(source[cursor])) {
+            cursor++;
+        } else if (source.startsWith('//', cursor)) {
+            cursor = source.indexOf('\n', cursor + 2);
+            if (cursor < 0) return source.length;
+        } else if (source.startsWith('/*', cursor)) {
+            const end = source.indexOf('*/', cursor + 2);
+            if (end < 0) return source.length;
+            cursor = end + 2
+        } else {
+            break
+        }
+    }
+
+    return cursor
+}
+
+/** @private */
+function scanJsonStringEnd(source, start) {
+    let escaped = false;
+
+    for (let cursor = start + 1; cursor < source.length; cursor++) {
+        const character = source[cursor];
+
+        if (escaped) {
+            escaped = false
+        } else if (character === '\\') {
+            escaped = true
+        } else if (character === '"') {
+            return cursor + 1
+        }
+    }
+
+    return source.length
+}
+
+/** @private */
+function scanJsonValueEnd(source, start) {
+    if (source[start] === '"') return scanJsonStringEnd(source, start);
+
+    if (source[start] === '{' || source[start] === '[') {
+        const stack = [source[start] === '{' ? '}' : ']'];
+
+        for (let cursor = start + 1; cursor < source.length; cursor++) {
+            if (source[cursor] === '"') {
+                cursor = scanJsonStringEnd(source, cursor) - 1;
+                continue
+            }
+            if (source.startsWith('//', cursor)) {
+                const end = source.indexOf('\n', cursor + 2);
+                if (end < 0) return source.length;
+                cursor = end;
+                continue
+            }
+            if (source.startsWith('/*', cursor)) {
+                const end = source.indexOf('*/', cursor + 2);
+                if (end < 0) return source.length;
+                cursor = end + 1;
+                continue
+            }
+            if (source[cursor] === '{') {
+                stack.push('}')
+            } else if (source[cursor] === '[') {
+                stack.push(']')
+            } else if (source[cursor] === stack.at(-1)) {
+                stack.pop();
+                if (!stack.length) return cursor + 1
+            }
+        }
+
+        return source.length
+    }
+
+    let cursor = start;
+    while (cursor < source.length &&
+        source[cursor] !== ',' &&
+        source[cursor] !== '}' &&
+        source[cursor] !== ']' &&
+        !source.startsWith('//', cursor) &&
+        !source.startsWith('/*', cursor)) cursor++;
+    return cursor
+}
+
+/**
+ * @summary The canonical Neo-owned MCP entries of an OpenCode config (`mcp["neo-mjs-*"]`), mapped into the
+ * shared `{type, enabled, command, args, env}` custody projection hashed by binding and recovery.
+ * Non-`neo-mjs-*` servers and unrelated user settings stay outside the projection.
+ * @param {String} source JSON/JSONC.
+ * @returns {Object} The `neo-mjs-*` server rows.
+ */
+export function opencodeProfileProjection(source) {
+    let normalized;
+    try { normalized = normalizeJsonc(source) } catch { throw refuse('invalid-json') }
+    const parsed = parseUnambiguous(normalized);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw refuse('invalid-json');
+    const mcp = parsed.mcp;
+    if (mcp !== undefined && (!mcp || typeof mcp !== 'object' || Array.isArray(mcp))) throw refuse('invalid-json');
+    return JSON.parse(canonicalJson(Object.fromEntries(
+        Object.entries(mcp || {})
+            .filter(([name]) => name.startsWith(PREFIX))
+            .map(([name, row]) => [name, row && typeof row === 'object' && !Array.isArray(row) &&
+                row.type === 'local' && Array.isArray(row.command) && row.command.length > 0 &&
+                row.command.every(arg => typeof arg === 'string')
+                ? {
+                    type   : row.type,
+                    enabled: row.enabled,
+                    command: row.command[0],
+                    args   : row.command.slice(1),
+                    env    : row.environment && typeof row.environment === 'object' && !Array.isArray(row.environment) ? row.environment : {}
+                }
+                : row])
+    )))
+}
+
+/**
+ * @summary Binds an OpenCode seat's original Start to the capability-bearing entries of its home config
+ * (`<XDG_CONFIG_HOME>/opencode/opencode.jsonc`). The home config lives outside every checkout; a project
+ * `opencode.jsonc` would win over it for an entry both name, so recovery also proves the original workspace
+ * names none of the bound entries.
+ * @param {Object} options
+ * @param {String} options.identity Validated forge login.
+ * @param {String} options.issuer The original loopback origin.
+ * @param {String} options.opencodeConfigDir Canonical `<instanceHome>/opencode` directory holding `opencode.jsonc`.
+ * @param {String} options.workspaceRoot Canonical original workspace.
+ * @param {String} options.source The home config exactly as preparation writes it.
+ * @returns {Object} Closed non-secret binding: hashes, identity, issuer and the two roots.
+ */
+export function createOpenCodeLaunchBinding({identity, issuer, opencodeConfigDir, workspaceRoot, source}) {
+    if (!absolute(opencodeConfigDir) || !absolute(workspaceRoot) || typeof source !== 'string') throw refuse('invalid-binding');
+    const {projectionSha256, grants} = createDesktopLaunchBinding({rows: opencodeProfileProjection(source), identity, issuer});
+    return {version: 4, kind: 'opencode', identity, issuer, opencodeConfigDir, workspaceRoot, projectionSha256, grants}
+}
+
+/**
+ * @summary Removes env slots owned exclusively by an admitted `neural-link` launcher (`bridgeTokenEnvVar`
+ * and `NEO_NL_PORT`) from the spawned harness child env while leaving the parent `env` intact for admission
+ * activation. Prevents env-forwarding harnesses (such as OpenCode Desktop) from passing static values that
+ * collide with `fleetMcpLauncher.composeTargetEnv`'s fail-closed check.
+ * @param {Object}      env               Resolved harness environment passed to admission activation.
+ * @param {Object|null} launchAdmission   Reserved launch admission descriptor for this Start, if any.
+ * @param {String}      bridgeTokenEnvVar Name of the Fleet Bridge token env slot.
+ * @returns {Object} Child environment safe to pass to `spawn()`.
+ */
+export function spawnEnvForLaunchAdmission(env, launchAdmission, bridgeTokenEnvVar) {
+    if (!launchAdmission?.plan?.some(row => row.key === 'neural-link' && row.enabled)) return env;
+    return Object.fromEntries(Object.entries(env).filter(([name]) => name !== bridgeTokenEnvVar && name !== 'NEO_NL_PORT'))
+}
+
+/**
+ * @summary Validates the closed Claude JSON (v1), Antigravity invoker (v2), Codex TOML (v3) or OpenCode JSONC (v4) binding without file access.
  * @param {*} value Candidate non-secret original-Start profile metadata.
  * @returns {Boolean} Unknown fields, formats, paths and server sets refuse.
  */
@@ -158,6 +571,10 @@ export function isLaunchProfileBinding(value) {
     if (value.version === 3) {
         return exact(value, ['version', 'kind', 'identity', 'issuer', 'codexHome', 'workspaceRoot', 'projectionSha256', 'grants']) &&
             value.kind === 'codex' && absolute(value.codexHome) && absolute(value.workspaceRoot) && isHash(value.projectionSha256)
+    }
+    if (value.version === 4) {
+        return exact(value, ['version', 'kind', 'identity', 'issuer', 'opencodeConfigDir', 'workspaceRoot', 'projectionSha256', 'grants']) &&
+            value.kind === 'opencode' && absolute(value.opencodeConfigDir) && absolute(value.workspaceRoot) && isHash(value.projectionSha256)
     }
     return Boolean(value.version === 2 && exact(value, ['version', 'kind', 'identity', 'issuer', 'instanceHome', 'workspaceRoot', 'workspaceSha256', 'invokerSha256', 'grants']) &&
         value.kind === 'antigravity' && absolute(value.instanceHome) && absolute(value.workspaceRoot) && isHash(value.workspaceSha256) &&
@@ -305,6 +722,26 @@ export async function recoverLaunchProfileGrants({managedRoot, instanceHome, wor
                     const named = codexProfileProjection((await read(project, false)).toString('utf8'));
                     if (Object.keys(binding.grants).some(key => Object.hasOwn(named, PREFIX + key))) throw refuse('workspace-mismatch');
                 }
+            }
+        } else if (binding.version === 4) {
+            const below = path.relative(home, binding.opencodeConfigDir);
+            if (below.startsWith('..') || path.isAbsolute(below) || workspaceRoot !== binding.workspaceRoot ||
+                await fileSystem.realpath(workspaceRoot) !== workspaceRoot) throw refuse('profile-binding-mismatch');
+            let current = home;
+            for (const part of below ? below.split(path.sep) : []) {
+                current = path.join(current, part);
+                await directory(current);
+            }
+            const rows = opencodeProfileProjection((await read(path.join(binding.opencodeConfigDir, OPENCODE_PROJECT_CONFIG))).toString('utf8'));
+            if (digest(canonicalJson(rows)) !== binding.projectionSha256) throw refuse('projection-mismatch');
+            if (canonicalJson(Object.keys(rows).sort()) !== canonicalJson(Object.keys(binding.grants).map(key => PREFIX + key).sort())) throw refuse('row-set-mismatch');
+            for (const key of Object.keys(binding.grants)) capabilities[key] = capability(rows[PREFIX + key], key);
+            // A project mcp entry wins over home for a server both name: the workspace must leave the bound ones to home.
+            await directory(workspaceRoot);
+            const project = path.join(workspaceRoot, OPENCODE_PROJECT_CONFIG);
+            if (await present(project)) {
+                const named = opencodeProfileProjection((await read(project, false)).toString('utf8'));
+                if (Object.keys(binding.grants).some(key => Object.hasOwn(named, PREFIX + key))) throw refuse('workspace-mismatch');
             }
         } else {
             if (home !== binding.instanceHome || workspaceRoot !== binding.workspaceRoot ||

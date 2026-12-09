@@ -351,12 +351,13 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
         const electronProfile = guiProfileDir(harnessType, instanceHome);
 
         return {
-            command         : binaryPath,
-            args            : [`${contract.homeArgFlag}=${electronProfile}`],
-            env             : {
+            command: binaryPath,
+            args   : [`${contract.homeArgFlag}=${electronProfile}`],
+            env    : {
                 XDG_CONFIG_HOME: instanceHome,
                 XDG_DATA_HOME  : instanceHome,
-                XDG_CACHE_HOME : path.join(instanceHome, 'cache')
+                XDG_CACHE_HOME : path.join(instanceHome, 'cache'),
+                XDG_STATE_HOME : path.join(instanceHome, 'state')
             },
             versionProbeArgs: null
         };
@@ -370,6 +371,7 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
                 XDG_CONFIG_HOME: instanceHome,
                 XDG_DATA_HOME  : instanceHome,
                 XDG_CACHE_HOME : path.join(instanceHome, 'cache'),
+                XDG_STATE_HOME : path.join(instanceHome, 'state'),
                 // Wake-server auth (opt-in): when the caller provisions a per-seat server
                 // password, the seat's embedded server demands basic auth and the seat-side
                 // wake-envelope plugin can copy the credential pair from its own env. The

@@ -14,12 +14,22 @@ import {deriveNodeRuntimeEnv}                         from './deriveNodeRuntimeE
 import {PACKAGE_RECEIPT_PATH}                         from './runtimeGeneration.mjs';
 import {
     DESKTOP_PROFILE_RECEIPT,
+    OPENCODE_HOME_CONFIG,
     codexProfileProjection,
     createAntigravityLaunchBinding,
     createCodexLaunchBinding,
     createDesktopLaunchBinding,
+    createOpenCodeLaunchBinding,
     desktopProfileProjection as claudeJsonOwnedProjection,
-    recoverLaunchProfileGrants
+    directJsonProperties,
+    editJsonObjectProperties,
+    findDirectJsonProperty,
+    findJsonObjectRange,
+    jsonPropertyRanges,
+    normalizeJsonc,
+    opencodeProfileProjection,
+    recoverLaunchProfileGrants,
+    skipJsonTrivia
 } from './launchProfileCustody.mjs';
 import {KIMI_SEAT_SERVERS, generateKimiSeatConfig}                                            from './generateKimiSeatConfig.mjs';
 import {ANTIGRAVITY_MEMORY_FILE, ANTIGRAVITY_MCP_WORKSPACE_FILE, generateAntigravityMcpFiles} from './generateAntigravityMcpFiles.mjs';
@@ -38,9 +48,16 @@ import {
     selectEnabledSeatServers
 } from './managedAgentWorkspacePlan.mjs';
 import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, isLaunchIdentity}                                            from './mcpLaunchAdmission.mjs';
-import {OPENCODE_SEAT_SERVERS, WAKE_ENVELOPE_PLANT_FILE_NAME, generateOpenCodeSeatConfig, isUnmodifiedGeneration} from './generateOpenCodeSeatConfig.mjs';
-import {SEAT_INSTRUCTION_STATES, projectSeatInstructions}                                                         from './projectSeatInstructions.mjs';
-import {ensureSeatEnvFile, seatEnvFilePath}                                                                       from './seatEnvFile.mjs';
+import {
+    OPENCODE_SEAT_SERVERS,
+    WAKE_ENVELOPE_PLANT_FILE_NAME,
+    generateOpenCodeSeatConfig,
+    isUnmodifiedGeneration,
+    mergeOpenCodeHomeLaunchConfig,
+    renderOpenCodeLaunchRow
+} from './generateOpenCodeSeatConfig.mjs';
+import {SEAT_INSTRUCTION_STATES, projectSeatInstructions} from './projectSeatInstructions.mjs';
+import {ensureSeatEnvFile, seatEnvFilePath}               from './seatEnvFile.mjs';
 import {
     isAntigravityMemoryLoader,
     renderAboutThisLayerMd,
@@ -834,7 +851,7 @@ async function prepareHarnessArtifacts({
             return {artifacts: await prepareKimiArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem})};
         case 'opencode':
         case 'opencode-desktop':
-            return {artifacts: await prepareOpenCodeArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, fileSystem})};
+            return prepareOpenCodeArtifacts({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, residentMcpEnv, launchAdmission, fileSystem});
         case 'claude-code':
             return {artifacts: await prepareClaudeJsonArtifact({
                 agent,
@@ -1339,7 +1356,7 @@ async function convergeCodexHomeLaunchTables({filePath, tables, trustedRoot, fil
     const
         actualHash  = hashContent(JSON.stringify(actual)),
         desiredHash = hashContent(JSON.stringify(codexProfileProjection(tables || ''))),
-        recorded    = await readCodexLaunchReceipt({receiptPath, fileSystem}),
+        recorded    = await readProjectMcpReceipt({receiptPath, artifact: 'config.toml', fileSystem}),
         record      = previous => publishTextAtomically({
             filePath: receiptPath,
             content : JSON.stringify({version: 1, artifact: path.basename(filePath), sha256: desiredHash, previous}, null, 2) + '\n',
@@ -1393,26 +1410,6 @@ async function convergeCodexHomeLaunchTables({filePath, tables, trustedRoot, fil
     await publishTextAtomically({filePath, content: output, fileSystem});
 
     return true
-}
-
-/**
- * @returns {Promise<String[]>} The table projections the Codex launch receipt admits: the ones Fleet wrote
- *     last, and the ones before them while that write may not have landed. Empty when no receipt can vouch.
- * @private
- */
-async function readCodexLaunchReceipt({receiptPath, fileSystem}) {
-    let receipt;
-
-    try {
-        receipt = JSON.parse(await fileSystem.readFile(receiptPath, 'utf8'))
-    } catch (error) {
-        if (error?.code === 'ENOENT' || error instanceof SyntaxError) return [];
-        throw error
-    }
-
-    return receipt?.version === 1 && receipt.artifact === 'config.toml'
-        ? [receipt.sha256, receipt.previous].filter(hash => /^[a-f0-9]{64}$/.test(hash ?? ''))
-        : []
 }
 
 /**
@@ -2198,26 +2195,37 @@ async function readOptionalText(filePath, fileSystem) {
  * shared by Kimi and OpenCode seat preparation.
  * @private
  */
-function renderSeatConfigSets({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, previous, catalog, generate, extraOptions}) {
-    const servers = selectEnabledSeatServers(catalog, plan, NEO_MCP_NAME_PREFIX);
-    if (servers.length === 0) throw unsupported(`harness '${agent.harnessType}' has no enabled MCP servers to wire`);
+function renderSeatConfigSets({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, allPlan = plan, extraLegacyPlans = [], previous, catalog, generate, extraOptions}) {
+    if (selectEnabledSeatServers(catalog, allPlan, NEO_MCP_NAME_PREFIX).length === 0) {
+        throw unsupported(`harness '${agent.harnessType}' has no enabled MCP servers to wire`)
+    }
 
     const
+        servers       = selectEnabledSeatServers(catalog, plan, NEO_MCP_NAME_PREFIX),
         remoteServers = createRemoteServerMap(plan),
-        environment   = plan[0].environment,
+        environment   = allPlan[0].environment,
         optionsAt     = placement => ({
             agentosRuntimeRoot,
             targetRepoRoot: placement.targetRepoRoot,
             seatEnvFile   : seatEnvFilePath(path.join(placement.instanceRoot, placement.agentId ?? agent.id)),
             memoryDir     : deriveAgentMemoryDir({instanceRoot: placement.instanceRoot, agentId: placement.agentId ?? agent.id}),
-            nodeBinary    : plan[0].command,
+            nodeBinary    : allPlan[0].command,
             servers,
             ...extraOptions(placement)
         }),
         options       = optionsAt({targetRepoRoot, instanceHome, instanceRoot}),
         legacyEnv     = {...options, seatEnvFile: path.join(targetRepoRoot, '.env')},
         env           = environment ? {environment} : {},
-        noEnv         = environment ? {environment: {}} : {};
+        noEnv         = environment ? {environment: {}} : {},
+        extraLegacy   = extraLegacyPlans.flatMap(legacyPlan => {
+            const legacyServers = selectEnabledSeatServers(catalog, legacyPlan, NEO_MCP_NAME_PREFIX);
+            const legacyOpts    = {...options, servers: legacyServers, allowEmptyServers: legacyServers.length === 0};
+            return [
+                generate({...legacyOpts, ...env, remoteServers}).files,
+                generate({...legacyOpts, ...env}).files,
+                generate({...legacyOpts, seatEnvFile: path.join(targetRepoRoot, '.env'), ...env, remoteServers}).files
+            ]
+        });
 
     return {
         options,
@@ -2228,7 +2236,8 @@ function renderSeatConfigSets({agent, instanceRoot, targetRepoRoot, instanceHome
         placementLegacyFiles   : [
             generate({...legacyEnv, ...env, remoteServers}).files,
             generate({...legacyEnv, ...env}).files,
-            ...(environment ? [generate({...legacyEnv, ...noEnv, remoteServers}).files] : [])
+            ...(environment ? [generate({...legacyEnv, ...noEnv, remoteServers}).files] : []),
+            ...extraLegacy
         ],
         previousFiles          : previous && rehomeFiles(
             generate({...optionsAt(previous), ...env, remoteServers}).files,
@@ -2264,33 +2273,178 @@ async function prepareKimiArtifacts(params) {
  * @private
  */
 async function prepareOpenCodeArtifacts(params) {
-    const sets = renderSeatConfigSets({
-        ...params,
-        catalog     : OPENCODE_SEAT_SERVERS,
-        generate    : generateOpenCodeSeatConfig,
-        extraOptions: placement => ({
-            seatHome     : placement.instanceHome,
-            wakeHookPath : path.join(placement.instanceHome, 'write-wake-envelope.mjs'),
-            // `deriveHarnessLaunchSpec` points `XDG_CONFIG_HOME` at `instanceHome`, so the plant lands
-            // where the seat's first OpenCode process loads plugins before the boot hook runs.
-            wakePlantPath: path.join(placement.instanceHome, 'opencode', 'plugins', WAKE_ENVELOPE_PLANT_FILE_NAME)
-        })
-    });
+    const
+        {agent, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, residentMcpEnv = {}, launchAdmission = null, fileSystem} = params,
+        launched    = launchAdmission ? plan.filter(server => server.key === 'neural-link' && server.enabled) : [],
+        projectPlan = plan.filter(server => !launched.includes(server)),
+        formerPlan  = launched.length ? plan : plan.filter(server => server.key !== 'neural-link'),
+        sets        = renderSeatConfigSets({
+            ...params,
+            plan            : projectPlan,
+            allPlan         : plan,
+            extraLegacyPlans: [formerPlan],
+            catalog         : OPENCODE_SEAT_SERVERS,
+            generate        : generateOpenCodeSeatConfig,
+            extraOptions    : placement => ({
+                seatHome         : placement.instanceHome,
+                allowEmptyServers: launched.length > 0,
+                wakeHookPath     : path.join(placement.instanceHome, 'write-wake-envelope.mjs'),
+                // `deriveHarnessLaunchSpec` points `XDG_CONFIG_HOME` at `instanceHome`, so the plant lands
+                // where the seat's first OpenCode process loads plugins before the boot hook runs.
+                wakePlantPath    : path.join(placement.instanceHome, 'opencode', 'plugins', WAKE_ENVELOPE_PLANT_FILE_NAME)
+            })
+        });
     const
         plantFile  = sets.files.find(file => file.path === sets.options.wakePlantPath),
         rest       = sets.files.filter(file => file.path !== sets.options.wakePlantPath),
-        legacyRest = sets.legacyFiles.filter(file => file.path !== sets.options.wakePlantPath);
+        legacyRest = sets.legacyFiles.filter(file => file.path !== sets.options.wakePlantPath),
+        artifacts  = [
+            ...await convergeSeatConfigFiles({
+                ...sets, files: rest, legacyFiles: legacyRest, repoPath: targetRepoRoot, instanceHome, memoryDir: sets.options.memoryDir, fileSystem,
+                policies: [
+                    {match: /opencode\.jsonc$/, ownedProjection: opencodeJsoncOwnedProjection, relocatableLines: opencodeJsoncRelocatableLines, ownedLabel: 'mcp."neo-mjs-*",instructions', transport: {adapter: 'opencode', containerName: 'mcp'}},
+                    {match: /write-wake-envelope\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated wake-envelope boot hook'}
+                ]
+            }),
+            ...await convergeWakeEnvelopePlant({plantFile, instanceHome, fileSystem})
+        ],
+        projectPath = path.join(targetRepoRoot, 'opencode.jsonc');
 
-    return [
-        ...await convergeSeatConfigFiles({
-            ...sets, files: rest, legacyFiles: legacyRest, repoPath: params.targetRepoRoot, instanceHome: params.instanceHome, memoryDir: sets.options.memoryDir, fileSystem: params.fileSystem,
-            policies: [
-                {match: /opencode\.jsonc$/, ownedProjection: opencodeJsoncOwnedProjection, relocatableLines: opencodeJsoncRelocatableLines, ownedLabel: 'mcp."neo-mjs-*",instructions', transport: {adapter: 'opencode', containerName: 'mcp'}},
-                {match: /write-wake-envelope\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated wake-envelope boot hook'}
-            ]
-        }),
-        ...await convergeWakeEnvelopePlant({plantFile, instanceHome: params.instanceHome, fileSystem: params.fileSystem})
-    ];
+    if (await refreshOpenCodePackagedPermission({filePath: projectPath, runtimeRoot: agentosRuntimeRoot, trustedRoot: targetRepoRoot, fileSystem})) {
+        const entry = artifacts.find(artifact => artifact.path === projectPath);
+        if (entry && entry.status === WORKSPACE_ARTIFACT_STATES.MATCH) entry.status = WORKSPACE_ARTIFACT_STATES.UPDATED
+    }
+
+    if (launched.length) await assertLaunchEntrypoints({plan: launched, fileSystem});
+
+    const
+        homePath   = path.join(instanceHome, OPENCODE_HOME_CONFIG),
+        launchRows = launched.length
+            ? Object.fromEntries(Object.entries(renderDesktopLaunchRows({agent, plan: launched, residentMcpEnv, launchAdmission}))
+                .map(([name, row]) => [name, renderOpenCodeLaunchRow(row)]))
+            : {},
+        homeArtifact = await convergeOpenCodeHomeLaunch({filePath: homePath, launchRows, trustedRoot: instanceHome, fileSystem});
+
+    homeArtifact && artifacts.push(homeArtifact);
+
+    return {
+        artifacts,
+        launchAdmissionBinding: launched.length ? createOpenCodeLaunchBinding({
+            identity         : launchAdmission.identity,
+            issuer           : launchAdmission.issuer,
+            opencodeConfigDir: path.dirname(homePath),
+            workspaceRoot    : targetRepoRoot,
+            source           : await fileSystem.readFile(homePath, 'utf8')
+        }) : null
+    }
+}
+
+/**
+ * @summary Converge the `neo-mjs-*` launcher rows of an OpenCode home config (`<instanceHome>/opencode/opencode.jsonc`)
+ * under a projection receipt, preserving resident home settings and non-`neo-mjs-*` servers.
+ * @private
+ */
+async function convergeOpenCodeHomeLaunch({filePath, launchRows, trustedRoot, fileSystem}) {
+    const
+        receiptPath = path.join(path.dirname(filePath), OPENCODE_LAUNCH_RECEIPT),
+        ownedLabel  = 'mcp."neo-mjs-*"';
+
+    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: ownedLabel});
+    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: receiptPath, fileSystem, label: 'launch receipt'});
+
+    let existing = null;
+    try {
+        existing = await fileSystem.readFile(filePath, 'utf8')
+    } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+    }
+
+    if (existing === null && !Object.keys(launchRows).length) return null;
+
+    let actual;
+    try {
+        actual = existing === null || existing.trim() === '' ? {} : opencodeProfileProjection(existing)
+    } catch {
+        throw divergentArtifact(filePath, ownedLabel, 'invalid OpenCode home config')
+    }
+
+    const
+        desiredContent = mergeOpenCodeHomeLaunchConfig(existing, launchRows),
+        actualHash     = hashContent(JSON.stringify(actual)),
+        desiredHash    = hashContent(JSON.stringify(opencodeProfileProjection(desiredContent))),
+        recorded       = await readProjectMcpReceipt({receiptPath, artifact: path.basename(filePath), fileSystem}),
+        record         = previous => publishTextAtomically({
+            filePath: receiptPath,
+            content : JSON.stringify({version: 1, artifact: path.basename(filePath), sha256: desiredHash, previous}, null, 2) + '\n',
+            fileSystem
+        });
+
+    if (existing !== null && actualHash === desiredHash) {
+        if (!Object.keys(actual).length) return null;
+        await fileSystem.chmod(filePath, 0o600);
+        !recorded.includes(desiredHash) && await record(null);
+        return {path: filePath, status: WORKSPACE_ARTIFACT_STATES.MATCH, ownedKeys: ownedLabel}
+    }
+
+    if (Object.keys(actual).length && !recorded.includes(actualHash)) {
+        throw divergentArtifact(filePath, ownedLabel, 'Fleet-owned OpenCode home rows differ from what Fleet last wrote')
+    }
+
+    await fileSystem.mkdir(path.dirname(filePath), {recursive: true});
+    await record(Object.keys(actual).length ? actualHash : null);
+    await publishTextAtomically({filePath, content: desiredContent, fileSystem});
+
+    return {
+        path     : filePath,
+        status   : existing === null ? WORKSPACE_ARTIFACT_STATES.CREATED : WORKSPACE_ARTIFACT_STATES.UPDATED,
+        ownedKeys: ownedLabel
+    }
+}
+
+/**
+ * @summary Refresh stale packaged-runtime organism entries (`.../Contents/Resources/organism/**`) inside
+ * `permission.external_directory` of a project `opencode.jsonc` without disturbing comments or operator grants.
+ * @private
+ */
+async function refreshOpenCodePackagedPermission({filePath, runtimeRoot, trustedRoot, fileSystem}) {
+    const
+        posixOrganism = PACKAGED_ORGANISM.replace(/\\/g, '/'),
+        normalized    = path.posix.normalize(runtimeRoot.replace(/\\/g, '/')).replace(/(.)\/+$/, '$1');
+
+    if (!normalized.endsWith('/' + posixOrganism)) return false;
+
+    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: 'permission.external_directory'});
+
+    const source = await fileSystem.readFile(filePath, 'utf8');
+    const root   = findJsonObjectRange(source);
+    const perm   = root && findDirectJsonProperty(source, root, 'permission');
+    const ext    = perm && source[perm.valueStart] === '{'
+        ? findDirectJsonProperty(source, {start: perm.valueStart, end: perm.valueEnd}, 'external_directory')
+        : null;
+
+    if (!ext || source[ext.valueStart] !== '{') return false;
+
+    const
+        suffix     = `/${posixOrganism}/**`,
+        desiredKey = `${normalized}/**`,
+        extRange   = {start: ext.valueStart, end: ext.valueEnd},
+        props      = directJsonProperties(source, extRange),
+        stale      = props.filter(entry => entry.key.endsWith(suffix) && entry.key !== desiredKey),
+        hasDesired = props.some(entry => entry.key === desiredKey);
+
+    if (!stale.length) return false;
+
+    const
+        replaceKey = hasDesired ? null : stale[0],
+        removeKeys = new Set((hasDesired ? stale : stale.slice(1)).map(entry => entry.key)),
+        output     = editJsonObjectProperties(source, extRange, props, {
+            ...(replaceKey ? {rename: new Map([[replaceKey.key, JSON.stringify(desiredKey)]])} : {}),
+            remove: removeKeys
+        });
+
+    parseJsonLike(output);
+    await publishTextAtomically({filePath, content: output, fileSystem});
+    return true
 }
 
 /**
@@ -3099,6 +3253,9 @@ const PROJECT_MCP_RECEIPT_FILE = '.neo-fleet-mcp-project.json';
 // Beside a Codex home config: the projection of the launcher tables Fleet last wrote there.
 const CODEX_LAUNCH_RECEIPT = '.neo-fleet-codex-launch.json';
 
+// Beside an OpenCode home config: the projection of the launcher rows Fleet last wrote there.
+const OPENCODE_LAUNCH_RECEIPT = '.neo-fleet-opencode-launch.json';
+
 /**
  * @summary Recognize the former exact invocation without widening any other managed setting.
  * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
@@ -3699,307 +3856,40 @@ function mergeJsonTransport(existing, desired, containerName, names = TRANSPORT_
         throw transportDivergence(containerName, 'JSON MCP container', 'desired container source is missing')
     }
 
-    const selectedNames = names === TRANSPORT_SERVER_NAMES ? names : names.filter(name => Object.hasOwn(desiredBag, name));
-    const replacements  = selectedNames.map(name => {
-        const
-            current = findDirectJsonProperty(existing, {
-                start: containerRange.valueStart,
-                end  : containerRange.valueEnd
-            }, name),
-            target  = findDirectJsonProperty(desired, {
-                start: desiredContainerRange.valueStart,
-                end  : desiredContainerRange.valueEnd
-            }, name);
+    const
+        existingRange = {start: containerRange.valueStart, end: containerRange.valueEnd},
+        desiredRange  = {start: desiredContainerRange.valueStart, end: desiredContainerRange.valueEnd},
+        existingProps = directJsonProperties(existing, existingRange),
+        desiredProps  = directJsonProperties(desired, desiredRange),
+        existingKeys  = new Set(existingProps.map(entry => entry.key)),
+        desiredByKey  = new Map(desiredProps.map(entry => [entry.key, entry])),
+        replace       = new Map(),
+        remove        = new Set(),
+        add           = [];
 
-        if (!current || !target || !Object.hasOwn(desiredBag, name)) {
-            throw transportDivergence(name, 'JSON MCP entry', 'managed entry is missing')
+    for (const name of names) {
+        const hasCurrent = existingKeys.has(name), target = desiredByKey.get(name);
+        if (!hasCurrent && !target) {
+            if (names === TRANSPORT_SERVER_NAMES) throw transportDivergence(name, 'JSON MCP entry', 'managed entry is missing');
+            continue
         }
-
-        return {
-            start: current.valueStart,
-            end  : current.valueEnd,
-            value: desired.slice(target.valueStart, target.valueEnd)
+        if (hasCurrent && target) {
+            replace.set(name, desired.slice(target.valueStart, target.valueEnd))
+        } else if (hasCurrent) {
+            if (names === TRANSPORT_SERVER_NAMES) throw transportDivergence(name, 'JSON MCP entry', 'managed entry is missing');
+            remove.add(name)
+        } else {
+            if (names === TRANSPORT_SERVER_NAMES) throw transportDivergence(name, 'JSON MCP entry', 'managed entry is missing');
+            add.push(desired.slice(target.keyStart, target.valueEnd))
         }
-    }).sort((a, b) => b.start - a.start);
-
-    let output = existing;
-
-    for (const replacement of replacements) {
-        output = output.slice(0, replacement.start) + replacement.value + output.slice(replacement.end)
     }
 
-    return output
+    return editJsonObjectProperties(existing, existingRange, existingProps, {replace, remove, add})
 }
 
 /** @private */
 function parseJsonLike(source) {
     return JSON.parse(normalizeJsonc(source))
-}
-
-/**
- * @summary Normalize legal JSONC comments and trailing commas for semantic comparison without
- * rewriting the resident's source artifact. String content and line structure are preserved.
- * @param {String} source
- * @returns {String}
- * @private
- */
-function normalizeJsonc(source) {
-    const
-        withoutComments = [],
-        length          = source.length;
-    let
-        cursor   = 0,
-        inString = false,
-        escaped  = false;
-
-    while (cursor < length) {
-        const character = source[cursor];
-
-        if (inString) {
-            withoutComments.push(character);
-
-            if (escaped) {
-                escaped = false
-            } else if (character === '\\') {
-                escaped = true
-            } else if (character === '"') {
-                inString = false
-            }
-
-            cursor++;
-            continue
-        }
-
-        if (character === '"') {
-            inString = true;
-            withoutComments.push(character);
-            cursor++;
-            continue
-        }
-
-        if (source.startsWith('//', cursor)) {
-            while (cursor < length && source[cursor] !== '\n') {
-                withoutComments.push(' ');
-                cursor++
-            }
-            continue
-        }
-
-        if (source.startsWith('/*', cursor)) {
-            const end = source.indexOf('*/', cursor + 2);
-
-            if (end < 0) throw new SyntaxError('Unterminated JSONC block comment.');
-
-            while (cursor < end + 2) {
-                withoutComments.push(source[cursor] === '\n' ? '\n' : ' ');
-                cursor++
-            }
-            continue
-        }
-
-        withoutComments.push(character);
-        cursor++
-    }
-
-    const
-        normalized = withoutComments.join(''),
-        output     = normalized.split('');
-
-    inString = false;
-    escaped  = false;
-
-    for (cursor = 0; cursor < normalized.length; cursor++) {
-        const character = normalized[cursor];
-
-        if (inString) {
-            if (escaped) {
-                escaped = false
-            } else if (character === '\\') {
-                escaped = true
-            } else if (character === '"') {
-                inString = false
-            }
-            continue
-        }
-
-        if (character === '"') {
-            inString = true;
-            continue
-        }
-
-        if (character === ',') {
-            let lookahead = cursor + 1;
-
-            while (/\s/.test(normalized[lookahead])) lookahead++;
-            if (normalized[lookahead] === '}' || normalized[lookahead] === ']') output[cursor] = ' '
-        }
-    }
-
-    return output.join('')
-}
-
-/** @private */
-function findJsonObjectRange(source) {
-    const start = skipJsonTrivia(source, 0);
-
-    if (source[start] !== '{') return null;
-
-    return {start, end: scanJsonValueEnd(source, start)}
-}
-
-/** @private */
-function findDirectJsonProperty(source, objectRange, propertyName) {
-    const property = directJsonProperties(source, objectRange).find(entry => entry.key === propertyName);
-
-    return property ? {valueStart: property.valueStart, valueEnd: property.valueEnd} : null
-}
-
-/**
- * @summary The direct properties of one object in a JSON(C) source, in order, up to the first one that
- * does not parse: `{key, keyStart, valueStart, valueEnd}` each.
- * @private
- */
-function directJsonProperties(source, objectRange) {
-    const properties = [];
-
-    if (!objectRange || source[objectRange.start] !== '{') return properties;
-
-    let cursor = objectRange.start + 1;
-
-    while (cursor < objectRange.end) {
-        cursor = skipJsonTrivia(source, cursor);
-        if (source[cursor] === ',') {
-            cursor++;
-            continue
-        }
-        if (source[cursor] !== '"') break;
-
-        const keyStart = cursor;
-        const keyEnd   = scanJsonStringEnd(source, cursor);
-        const key      = JSON.parse(source.slice(keyStart, keyEnd));
-
-        cursor = skipJsonTrivia(source, keyEnd);
-        if (source[cursor] !== ':') break;
-
-        const valueStart = skipJsonTrivia(source, cursor + 1);
-        const valueEnd   = scanJsonValueEnd(source, valueStart);
-
-        properties.push({key, keyStart, valueStart, valueEnd});
-        cursor = valueEnd
-    }
-
-    return properties
-}
-
-/**
- * @summary The source ranges, key through value, of the direct properties a predicate selects in the object
- * at `objectPath` (an empty path is the root object).
- * @param {String}   source
- * @param {String[]} objectPath
- * @param {Function} selects `(key) => Boolean`.
- * @returns {Number[][]} `[start, end]` per selected property.
- * @private
- */
-function jsonPropertyRanges(source, objectPath, selects) {
-    let range = findJsonObjectRange(source);
-
-    for (const name of objectPath) {
-        const property = findDirectJsonProperty(source, range, name);
-
-        if (!property || source[property.valueStart] !== '{') return [];
-
-        range = {start: property.valueStart, end: property.valueEnd}
-    }
-
-    return directJsonProperties(source, range).filter(entry => selects(entry.key)).map(entry => [entry.keyStart, entry.valueEnd])
-}
-
-/** @private */
-function skipJsonTrivia(source, start) {
-    let cursor = start;
-
-    while (cursor < source.length) {
-        if (/\s/.test(source[cursor])) {
-            cursor++;
-        } else if (source.startsWith('//', cursor)) {
-            cursor = source.indexOf('\n', cursor + 2);
-            if (cursor < 0) return source.length;
-        } else if (source.startsWith('/*', cursor)) {
-            const end = source.indexOf('*/', cursor + 2);
-            if (end < 0) return source.length;
-            cursor = end + 2
-        } else {
-            break
-        }
-    }
-
-    return cursor
-}
-
-/** @private */
-function scanJsonStringEnd(source, start) {
-    let escaped = false;
-
-    for (let cursor = start + 1; cursor < source.length; cursor++) {
-        const character = source[cursor];
-
-        if (escaped) {
-            escaped = false
-        } else if (character === '\\') {
-            escaped = true
-        } else if (character === '"') {
-            return cursor + 1
-        }
-    }
-
-    return source.length
-}
-
-/** @private */
-function scanJsonValueEnd(source, start) {
-    if (source[start] === '"') return scanJsonStringEnd(source, start);
-
-    if (source[start] === '{' || source[start] === '[') {
-        const stack = [source[start] === '{' ? '}' : ']'];
-
-        for (let cursor = start + 1; cursor < source.length; cursor++) {
-            if (source[cursor] === '"') {
-                cursor = scanJsonStringEnd(source, cursor) - 1;
-                continue
-            }
-            if (source.startsWith('//', cursor)) {
-                const end = source.indexOf('\n', cursor + 2);
-                if (end < 0) return source.length;
-                cursor = end;
-                continue
-            }
-            if (source.startsWith('/*', cursor)) {
-                const end = source.indexOf('*/', cursor + 2);
-                if (end < 0) return source.length;
-                cursor = end + 1;
-                continue
-            }
-            if (source[cursor] === '{') {
-                stack.push('}')
-            } else if (source[cursor] === '[') {
-                stack.push(']')
-            } else if (source[cursor] === stack.at(-1)) {
-                stack.pop();
-                if (!stack.length) return cursor + 1
-            }
-        }
-
-        return source.length
-    }
-
-    let cursor = start;
-    while (cursor < source.length &&
-        source[cursor] !== ',' &&
-        source[cursor] !== '}' &&
-        source[cursor] !== ']' &&
-        !source.startsWith('//', cursor) &&
-        !source.startsWith('/*', cursor)) cursor++;
-    return cursor
 }
 
 /** @private */
