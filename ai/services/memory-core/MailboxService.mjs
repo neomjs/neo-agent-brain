@@ -57,6 +57,7 @@ import {getMissingMemoryWalLeaves}            from './helpers/memoryWalStore.mjs
 import {isSubjectSelectionActive}             from './helpers/subjectBinding.mjs';
 import {writerStamp}                          from '../../daemons/wake/sunsetReceipt.mjs';
 import {
+    buildUnreadMailboxSnapshotQueries,
     classifyMailboxReadState,
     normalizeMailboxIdentityForComparison,
     validateMailboxReadStateRequest
@@ -5896,8 +5897,10 @@ class MailboxService extends Base {
      * path because their shared MESSAGE read state cannot satisfy this operation's per-recipient
      * isolation contract.
      *
-     * Every selected id delegates through `markRead`, preserving its authorization, graph repair,
-     * direct/broadcast carrier ownership, and durable-write receipts. The public response is
+     * Every selected target persists `readAt` in 250-row chunks via `setRecordPropertyBatch`
+     * (updating `db.nodes` / `db.edges` only when a record is already cached and yielding between
+     * chunks), preserving direct/broadcast carrier ownership, write guards, and durable-write
+     * receipts without hydrating cold message subgraphs into RAM. The public response is
      * intentionally compact: successful rows become counts; only failures and non-durable receipts
      * retain per-message detail.
      *
@@ -5939,101 +5942,91 @@ class MailboxService extends Base {
         });
 
         const
-            placeholders        = targetStorageVariants.map(() => '?').join(', '),
-            snapshotAt          = new Date().toISOString(),
-            directSeenClause    = includeUnseen ? '' : "AND json_extract(n.data, '$.properties.seenAt') IS NOT NULL",
-            broadcastSeenClause = (includeUnseen || includeUnseenBroadcasts)
-                ? ''
-                : "AND json_extract(e.data, '$.properties.seenAt') IS NOT NULL",
-            rows                = sqlite.prepare(`
-                WITH unread_messages AS (
-                    SELECT n.id AS messageId
-                    FROM Edges e INDEXED BY idx_edges_target
-                    CROSS JOIN Nodes n ON n.id = e.source
-                    WHERE e.type = 'SENT_TO'
-                      AND e.target IN (${placeholders})
-                      AND +json_extract(n.data, '$.label') = 'MESSAGE'
-                      AND json_extract(n.data, '$.properties.readAt') IS NULL
-                      AND json_extract(n.data, '$.properties.archivedAt') IS NULL
-                      ${directSeenClause}
+            snapshotAt       = new Date().toISOString(),
+            {unreadSql, withheldSql, withheldBranchCount} = buildUnreadMailboxSnapshotQueries(
+                targetStorageVariants.length,
+                {includeUnseen, includeUnseenBroadcasts}
+            ),
+            rows             = sqlite.prepare(unreadSql).all(...targetStorageVariants, ...targetStorageVariants),
+            targetsByMessage = new Map();
 
-                    UNION
+        for (const row of rows) {
+            if (!targetsByMessage.has(row.messageId)) targetsByMessage.set(row.messageId, row);
+        }
 
-                    SELECT n.id AS messageId
-                    FROM Edges e INDEXED BY idx_edges_target
-                    CROSS JOIN Nodes n ON n.id = e.source
-                    WHERE e.type = 'DELIVERED_TO'
-                      AND e.target IN (${placeholders})
-                      AND json_extract(e.data, '$.properties.readAt') IS NULL
-                      AND json_extract(e.data, '$.properties.archivedAt') IS NULL
-                      ${broadcastSeenClause}
-                      AND +json_extract(n.data, '$.label') = 'MESSAGE'
-                )
-                SELECT DISTINCT messageId
-                FROM unread_messages
-                ORDER BY messageId
-            `).all(...targetStorageVariants, ...targetStorageVariants),
-            messageIds = rows.map(row => row.messageId);
-
-        const {results = []} = await this.markRead({messageId: messageIds});
         const
-            failures   = results
-                .filter(result => result.status === 'error')
-                .map(({messageId, error}) => ({messageId, error})),
-            nonDurable = results
-                .filter(result => result.status === 'read' && result.durable === false)
-                .map(({messageId, warning}) => ({messageId, warning})),
-            notApplied = results
-                .filter(result => result.status === 'not_applied')
-                .map(({messageId, warning}) => ({messageId, warning})),
-            readCount    = results.filter(result => result.status === 'read').length,
-            durableCount = readCount - nonDurable.length,
-            status       = messageIds.length === 0
+            targets    = [...targetsByMessage.values()],
+            failures   = [],
+            nonDurable = [],
+            notApplied = [],
+            settledIds = [],
+            useBatch   = (!Object.hasOwn(db.storage, 'setRecordProperty') || Object.hasOwn(db.storage, 'setRecordPropertyBatch'))
+                && typeof db.storage.setRecordPropertyBatch === 'function';
+        let readCount  = 0;
+
+        // Chunk narrow SQLite writes directly without calling `db.getAdjacentNodes`: hydrating 15k+ cold
+        // message subgraphs into the unbounded in-memory graph cache OOM-kills `mc-server` on returning seats.
+        for (let offset = 0; offset < targets.length; offset += MESSAGE_GRAPH_REPAIR_LIMIT) {
+            const chunk = targets.slice(offset, offset + MESSAGE_GRAPH_REPAIR_LIMIT);
+
+            for (const [table, cache] of [['Edges', db.edges], ['Nodes', db.nodes]]) {
+                const entries = chunk.filter(row => row.carrier === table);
+                if (entries.length === 0) continue;
+
+                let updated = null;
+                if (useBatch) {
+                    try {
+                        updated = new Set(db.storage.setRecordPropertyBatch(table, entries.map(row => row.recordId), 'readAt', snapshotAt));
+                    } catch {
+                        // A single failing row rolls back the batch transaction; isolate per-row so healthy siblings commit.
+                        updated = null;
+                    }
+                }
+
+                for (const entry of entries) {
+                    try {
+                        const applied = updated !== null
+                            ? updated.has(entry.recordId)
+                            : Boolean(db.storage.setRecordProperty(table, entry.recordId, 'readAt', snapshotAt));
+
+                        if (applied) {
+                            const cached = cache.get(entry.recordId);
+                            if (cached) getRecordProperties(cached).readAt = snapshotAt;
+                            readCount++;
+                            settledIds.push(entry.messageId);
+                        } else {
+                            notApplied.push({messageId: entry.messageId, warning: 'mark_read did NOT apply — target row missing from durable storage.'});
+                        }
+                    } catch (error) {
+                        failures.push({messageId: entry.messageId, error: error.message});
+                    }
+                }
+            }
+
+            db.acknowledgeLocalMutations?.();
+            if (offset + MESSAGE_GRAPH_REPAIR_LIMIT < targets.length) {
+                await new Promise(resolve => setImmediate(resolve));
+            }
+        }
+
+        if (settledIds.length > 0) {
+            void WakeSubscriptionService.settleHandledSources(me, settledIds)
+                .catch(error => logger.warn?.(`[MailboxService] wake settle skipped: ${error.message}`));
+        }
+
+        const
+            durableCount        = readCount - nonDurable.length,
+            status              = targets.length === 0
                 ? 'noop'
                 : failures.length === 0 && nonDurable.length === 0 && notApplied.length === 0
                     ? 'read'
-                    : 'partial';
-
-        const withheldUnseenCount = includeUnseen
-            ? 0
-            : includeUnseenBroadcasts
-                ? sqlite.prepare(`
-                    SELECT COUNT(DISTINCT n.id) AS count
-                    FROM Edges e INDEXED BY idx_edges_target
-                    CROSS JOIN Nodes n ON n.id = e.source
-                    WHERE e.type = 'SENT_TO'
-                      AND e.target IN (${placeholders})
-                      AND +json_extract(n.data, '$.label') = 'MESSAGE'
-                      AND json_extract(n.data, '$.properties.readAt') IS NULL
-                      AND json_extract(n.data, '$.properties.archivedAt') IS NULL
-                      AND json_extract(n.data, '$.properties.seenAt') IS NULL
-                `).get(...targetStorageVariants)?.count ?? 0
-                : sqlite.prepare(`
-                    WITH unseen_unread AS (
-                        SELECT n.id AS messageId
-                        FROM Edges e INDEXED BY idx_edges_target
-                        CROSS JOIN Nodes n ON n.id = e.source
-                        WHERE e.type = 'SENT_TO'
-                          AND e.target IN (${placeholders})
-                          AND +json_extract(n.data, '$.label') = 'MESSAGE'
-                          AND json_extract(n.data, '$.properties.readAt') IS NULL
-                          AND json_extract(n.data, '$.properties.archivedAt') IS NULL
-                          AND json_extract(n.data, '$.properties.seenAt') IS NULL
-
-                        UNION
-
-                        SELECT n.id AS messageId
-                        FROM Edges e INDEXED BY idx_edges_target
-                        CROSS JOIN Nodes n ON n.id = e.source
-                        WHERE e.type = 'DELIVERED_TO'
-                          AND e.target IN (${placeholders})
-                          AND json_extract(e.data, '$.properties.readAt') IS NULL
-                          AND json_extract(e.data, '$.properties.archivedAt') IS NULL
-                          AND json_extract(e.data, '$.properties.seenAt') IS NULL
-                          AND +json_extract(n.data, '$.label') = 'MESSAGE'
-                    )
-                    SELECT COUNT(DISTINCT messageId) AS count FROM unseen_unread
-                `).get(...targetStorageVariants, ...targetStorageVariants)?.count ?? 0;
+                    : 'partial',
+            withheldParams      = withheldBranchCount === 2
+                ? [...targetStorageVariants, ...targetStorageVariants]
+                : targetStorageVariants,
+            withheldUnseenCount = withheldSql
+                ? (sqlite.prepare(withheldSql).get(...withheldParams)?.count ?? 0)
+                : 0;
 
         if ((status === 'read' || status === 'noop') && withheldUnseenCount === 0 &&
             failures.length === 0 && nonDurable.length === 0 && notApplied.length === 0) {
@@ -6045,7 +6038,7 @@ class MailboxService extends Base {
         return {
             status,
             snapshotAt,
-            matchedCount   : messageIds.length,
+            matchedCount   : targets.length,
             readCount,
             durableCount,
             failureCount   : failures.length,

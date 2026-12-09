@@ -83,6 +83,18 @@ class Base extends NeoBase {
     }
 
     /**
+     * @summary Sets ONE property across a batch of existing records in a single storage transaction.
+     * @param {String}   table    `'Nodes'` or `'Edges'`.
+     * @param {String[]} ids      Record ids.
+     * @param {String}   property Property name under `$.properties`.
+     * @param {*}        value    Value to set; `null` is a legitimate value, not a no-op.
+     * @returns {String[]} Subset of `ids` whose rows were updated.
+     */
+    setRecordPropertyBatch(table, ids, property, value) {
+        return []
+    }
+
+    /**
      * Purges specific Nodes array data natively resolving cascade anomalies internally at the driver stratum.
      * @param {Object[]|String[]} nodes
      * @returns {Number} Count of physical rows removed from storage.

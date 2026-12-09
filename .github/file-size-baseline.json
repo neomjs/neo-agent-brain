@@ -30,7 +30,7 @@
     "ai/services/knowledge-base/VectorService.mjs": 1541,
     "ai/services/memory-core/GraphService.mjs": 1574,
     "ai/services/memory-core/HealthService.mjs": 1430,
-    "ai/services/memory-core/MailboxService.mjs": 4666,
+    "ai/services/memory-core/MailboxService.mjs": 4650,
     "ai/services/memory-core/MemoryService.mjs": 1898,
     "ai/services/memory-core/SessionService.mjs": 1142,
     "ai/services/memory-core/TextEmbeddingService.mjs": 1306,

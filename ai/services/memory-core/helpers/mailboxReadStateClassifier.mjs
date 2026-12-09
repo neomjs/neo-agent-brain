@@ -366,3 +366,63 @@ export function classifyMailboxReadState({
         carrier: null
     })
 }
+
+/**
+ * @summary Builds the carrier-aware SQLite queries for a recipient's unread inbox snapshot and withheld count.
+ *
+ * Mirrors {@link classifyMailboxReadState}'s carrier split: direct `SENT_TO` messages carry `readAt`,
+ * `archivedAt`, and `seenAt` on the `MESSAGE` node (`'Nodes'`), while receipt-backed broadcasts carry
+ * them on the caller's `DELIVERED_TO` edge (`'Edges'`). Pure SQL string assembly — performs no I/O.
+ *
+ * @param {Number}  variantCount Number of identity storage variants bound to each `IN (...)` clause.
+ * @param {Object}  [options]
+ * @param {Boolean} [options.includeUnseen=false] Include unseen direct messages and unseen broadcasts.
+ * @param {Boolean} [options.includeUnseenBroadcasts=false] Include unseen broadcasts while withholding unseen DMs.
+ * @returns {{unreadSql: String, withheldSql: String|null, withheldBranchCount: Number}}
+ */
+export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen = false, includeUnseenBroadcasts = false} = {}) {
+    const
+        placeholders    = Array.from({length: variantCount}, () => '?').join(', '),
+        directBranch    = seenFilter => `
+            SELECT n.id AS messageId, 'Nodes' AS carrier, n.id AS recordId, 1 AS priority
+            FROM Edges e INDEXED BY idx_edges_target
+            CROSS JOIN Nodes n ON n.id = e.source
+            WHERE e.type = 'SENT_TO'
+              AND e.target IN (${placeholders})
+              AND +json_extract(n.data, '$.label') = 'MESSAGE'
+              AND json_extract(n.data, '$.properties.readAt') IS NULL
+              AND json_extract(n.data, '$.properties.archivedAt') IS NULL
+              ${seenFilter}`,
+        broadcastBranch = seenFilter => `
+            SELECT n.id AS messageId, 'Edges' AS carrier, e.id AS recordId, 0 AS priority
+            FROM Edges e INDEXED BY idx_edges_target
+            CROSS JOIN Nodes n ON n.id = e.source
+            WHERE e.type = 'DELIVERED_TO'
+              AND e.target IN (${placeholders})
+              AND json_extract(e.data, '$.properties.readAt') IS NULL
+              AND json_extract(e.data, '$.properties.archivedAt') IS NULL
+              ${seenFilter}
+              AND +json_extract(n.data, '$.label') = 'MESSAGE'`,
+        unreadSql       = `
+            WITH unread_messages AS (
+                ${directBranch(includeUnseen ? '' : "AND json_extract(n.data, '$.properties.seenAt') IS NOT NULL")}
+                UNION ALL
+                ${broadcastBranch((includeUnseen || includeUnseenBroadcasts) ? '' : "AND json_extract(e.data, '$.properties.seenAt') IS NOT NULL")}
+            )
+            SELECT messageId, carrier, recordId
+            FROM unread_messages
+            ORDER BY messageId, priority`,
+        unseenUnion     = includeUnseen
+            ? null
+            : includeUnseenBroadcasts
+                ? directBranch("AND json_extract(n.data, '$.properties.seenAt') IS NULL")
+                : `${directBranch("AND json_extract(n.data, '$.properties.seenAt') IS NULL")}
+                   UNION ALL
+                   ${broadcastBranch("AND json_extract(e.data, '$.properties.seenAt') IS NULL")}`;
+
+    return {
+        unreadSql,
+        withheldSql        : unseenUnion ? `SELECT COUNT(DISTINCT messageId) AS count FROM (${unseenUnion})` : null,
+        withheldBranchCount: includeUnseen ? 0 : (includeUnseenBroadcasts ? 1 : 2)
+    }
+}

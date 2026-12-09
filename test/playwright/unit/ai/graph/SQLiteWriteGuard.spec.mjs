@@ -128,6 +128,28 @@ test.describe('Neo.ai.graph.storage.SQLite — a narrow write reports the row it
             expect(read().seenAt).toBe('first');
 
             expect(storage.setRecordProperty('Nodes', 'MESSAGE:missing', 'readAt', 'x'), 'no row, no write').toBe(false);
+
+            storage.addNodes([{id: 'MESSAGE:batch-2', label: 'MESSAGE', properties: {readAt: null}}]);
+            expect(
+                storage.setRecordPropertyBatch('Nodes', ['MESSAGE:narrow-write', 'MESSAGE:batch-2', 'MESSAGE:missing'], 'readAt', '2026-12-09T15:00:00.000Z'),
+                'batch updates existing rows in one transaction and skips missing ids'
+            ).toEqual(['MESSAGE:narrow-write', 'MESSAGE:batch-2']);
+            expect(read().readAt).toBe('2026-12-09T15:00:00.000Z');
+            expect(JSON.parse(storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('MESSAGE:batch-2').data).properties.readAt)
+                .toBe('2026-12-09T15:00:00.000Z');
+            expect(() => storage.setRecordPropertyBatch('Nodes', ['MESSAGE:narrow-write'], 'bad.path', 'x'))
+                .toThrow(/property must/);
+
+            storage.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(
+                'identity-family-founding-batch-guard',
+                JSON.stringify({id: 'identity-family-founding-batch-guard', label: 'IDENTITY_FAMILY_FOUNDING', properties: {readAt: null}})
+            );
+            expect(
+                () => storage.setRecordPropertyBatch('Nodes', ['MESSAGE:batch-2', 'identity-family-founding-batch-guard'], 'readAt', '2026-12-09T16:00:00.000Z'),
+                'batch refuses protected identity publication records and rolls back atomically'
+            ).toThrow(/typed admission owner/);
+            expect(JSON.parse(storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('MESSAGE:batch-2').data).properties.readAt)
+                .toBe('2026-12-09T15:00:00.000Z');
         } finally {
             storage.destroy();
         }
