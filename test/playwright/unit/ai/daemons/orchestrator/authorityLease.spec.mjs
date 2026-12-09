@@ -197,7 +197,7 @@ test.describe('#16230 — orchestrator wiring: lease before receipt, refusal is 
         // The full start() is un-runnable on a prototype instance (reactive configs need the
         // constructed singleton), so the ordering is pinned where it lives: in the source.
         const source = fs.readFileSync(
-            new URL('../../../../../../ai/daemons/orchestrator/Orchestrator.mjs', import.meta.url),
+            new URL('../../../../../../ai/daemons/orchestrator/OrchestratorBase.mjs', import.meta.url),
             'utf8'
         );
 

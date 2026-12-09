@@ -336,3 +336,171 @@ test.describe('#16229 — the ADR carries the amended default clause', () => {
         expect(adr).toContain('`authorityProfile` has NO default — a role is declared, never inherited');
     });
 });
+
+test.describe('#61 — host-edge is graphless: zero container-plane modules or artifacts, fail-loud guard', () => {
+    test('AC-1 + AC-3: a real host-edge boot starts cleanly with ZERO container-plane modules loaded', () => {
+        const
+            tmpRoot      = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-61-host-edge-boot-')),
+            stateDir     = path.join(tmpRoot, 'host-edge'),
+            emptyEnvFile = path.join(tmpRoot, 'empty.env');
+
+        fs.writeFileSync(emptyEnvFile, '');
+
+        try {
+            // Observe EVERY module resolved across a real `applyHostEdgePosture()` + `bootOrchestratorCli()`
+            // boot via Node's synchronous module hook, then stop cleanly after the first poll runs.
+            const probeScript = `
+                import {registerHooks} from 'node:module';
+                import {fileURLToPath} from 'node:url';
+                const resolvedUrls = [];
+                registerHooks({
+                    resolve(specifier, context, nextResolve) {
+                        const res = nextResolve(specifier, context);
+                        resolvedUrls.push({specifier, url: res?.url || ''});
+                        return res;
+                    }
+                });
+                const {applyHostEdgePosture} = await import('./ai/daemons/orchestrator/hostEdge.mjs');
+                applyHostEdgePosture();
+                const {bootOrchestratorCli, classifyHostEdgeModuleTarget} = await import('./ai/daemons/orchestrator/daemon.mjs');
+                await bootOrchestratorCli();
+                await new Promise(resolve => setTimeout(resolve, 200));
+                const forbidden = resolvedUrls
+                    .map(entry => ({...entry, check: classifyHostEdgeModuleTarget({specifier: entry.specifier, resolvedUrl: entry.url})}))
+                    .filter(entry => entry.check.forbidden);
+                process.stdout.write('PROBE_RESULT:' + JSON.stringify({
+                    totalResolved: resolvedUrls.length,
+                    forbidden
+                }) + '\\n');
+                process.exit(0);
+            `;
+
+            const result = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+                cwd     : REPO_ROOT,
+                encoding: 'utf8',
+                timeout : 30000,
+                env     : {
+                    DOTENV_CONFIG_PATH                : emptyEnvFile,
+                    HOME                              : process.env.HOME,
+                    NEO_AI_ORCHESTRATOR_DIR           : stateDir,
+                    NEO_ORCHESTRATOR_LMS_ENABLED      : 'false',
+                    NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED: 'false',
+                    PATH                              : process.env.PATH
+                }
+            });
+
+            expect(result.status, `host-edge boot failed: ${result.stderr}\n${result.stdout}`).toBe(0);
+            expect(fs.existsSync(path.join(stateDir, 'orchestrator-authority.json'))).toBe(true);
+            expect(fs.existsSync(path.join(stateDir, 'orchestrator.log'))).toBe(true);
+
+            const marker = result.stdout.split('\n').find(line => line.startsWith('PROBE_RESULT:'));
+            expect(marker, `missing probe output: ${result.stdout}`).toBeTruthy();
+
+            const parsed = JSON.parse(marker.slice('PROBE_RESULT:'.length));
+            expect(parsed.totalResolved).toBeGreaterThan(10);
+            expect(parsed.forbidden, 'host-edge must resolve zero container-plane modules').toEqual([]);
+        } finally {
+            fs.rmSync(tmpRoot, {force: true, recursive: true});
+        }
+    });
+
+    test('AC-2: armed host-edge guard fails loud naming the resolved path on forbidden container-plane imports', () => {
+        const
+            tmpRoot      = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-61-guard-')),
+            stateDir     = path.join(tmpRoot, 'host-edge'),
+            emptyEnvFile = path.join(tmpRoot, 'empty.env');
+
+        fs.writeFileSync(emptyEnvFile, '');
+
+        try {
+            const probeScript = `
+                const {applyHostEdgePosture} = await import('./ai/daemons/orchestrator/hostEdge.mjs');
+                applyHostEdgePosture();
+                const {bootOrchestratorCli} = await import('./ai/daemons/orchestrator/daemon.mjs');
+                await bootOrchestratorCli();
+                const targets = [
+                    './ai/services.mjs',
+                    './ai/services/memory-core/GraphService.mjs',
+                    './ai/graph/storage/SQLite.mjs',
+                    './ai/mcp/server/memory-core/logger.mjs',
+                    'better-sqlite3'
+                ];
+                const outcomes = [];
+                for (const target of targets) {
+                    try {
+                        await import(target);
+                        outcomes.push({target, refused: false});
+                    } catch (error) {
+                        outcomes.push({target, refused: true, message: error.message});
+                    }
+                }
+                process.stdout.write('GUARD_OUTCOMES:' + JSON.stringify(outcomes) + '\\n');
+                process.exit(0);
+            `;
+
+            const result = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+                cwd     : REPO_ROOT,
+                encoding: 'utf8',
+                timeout : 30000,
+                env     : {
+                    DOTENV_CONFIG_PATH                : emptyEnvFile,
+                    HOME                              : process.env.HOME,
+                    NEO_AI_ORCHESTRATOR_DIR           : stateDir,
+                    NEO_ORCHESTRATOR_LMS_ENABLED      : 'false',
+                    NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED: 'false',
+                    PATH                              : process.env.PATH
+                }
+            });
+
+            expect(result.status, `guard probe failed: ${result.stderr}\n${result.stdout}`).toBe(0);
+
+            const marker = result.stdout.split('\n').find(line => line.startsWith('GUARD_OUTCOMES:'));
+            expect(marker, `missing guard output: ${result.stdout}`).toBeTruthy();
+
+            const outcomes = JSON.parse(marker.slice('GUARD_OUTCOMES:'.length));
+            for (const outcome of outcomes) {
+                expect(outcome.refused, `${outcome.target} must be refused under host-edge`).toBe(true);
+                expect(outcome.message).toContain('[host-edge]');
+                expect(outcome.message).toContain('resolved:');
+                expect(outcome.message).toContain(REPO_ROOT);
+            }
+        } finally {
+            fs.rmSync(tmpRoot, {force: true, recursive: true});
+        }
+    });
+
+    test('AC-2: host-edge refuses a dataDir inside the checkout .neo-ai-data plane root, naming the resolved path', () => {
+        const
+            tmpRoot       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-61-plane-dir-')),
+            emptyEnvFile  = path.join(tmpRoot, 'empty.env'),
+            planeProbeDir = path.join(REPO_ROOT, '.neo-ai-data', `neo-61-refusal-probe-${process.pid}`);
+
+        fs.writeFileSync(emptyEnvFile, '');
+
+        try {
+            const result = spawnSync(process.execPath, [DAEMON_ENTRY], {
+                cwd     : REPO_ROOT,
+                encoding: 'utf8',
+                timeout : 30000,
+                env     : {
+                    DOTENV_CONFIG_PATH                : emptyEnvFile,
+                    HOME                              : process.env.HOME,
+                    [ROLE_ENV]                        : ORCHESTRATOR_AUTHORITY_PROFILE.hostEdge,
+                    NEO_AI_DEPLOYMENT_MODE            : 'local',
+                    NEO_AI_ORCHESTRATOR_DIR           : planeProbeDir,
+                    NEO_ORCHESTRATOR_LMS_ENABLED      : 'false',
+                    NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED: 'false',
+                    PATH                              : process.env.PATH
+                }
+            });
+
+            expect(result.status).not.toBe(0);
+            expect(`${result.stderr}${result.stdout}`).toContain('[host-edge]');
+            expect(`${result.stderr}${result.stdout}`).toContain(planeProbeDir);
+            expect(fs.existsSync(planeProbeDir), 'refused boot must create zero directories inside .neo-ai-data').toBe(false);
+        } finally {
+            fs.rmSync(planeProbeDir, {force: true, recursive: true});
+            fs.rmSync(tmpRoot, {force: true, recursive: true});
+        }
+    });
+});

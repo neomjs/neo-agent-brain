@@ -169,7 +169,7 @@ export function buildOrchestratorSchedulingOptions({orchestrator, config, now, r
             hooks: {
                 log                                 : orchestrator.writeLog.bind(orchestrator),
                 summaryGetDueTask                   : orchestrator.summaryGetDueTask,
-                publishFocusItemsDefect             : orchestrator.publishFocusItemsDefect.bind(orchestrator),
+                publishFocusItemsDefect             : orchestrator.publishFocusItemsDefect?.bind(orchestrator),
                 backupGetDueTask                    : orchestrator.backupGetDueTask,
                 graphLogCompactionGetDueTask        : orchestrator.graphLogCompactionGetDueTask,
                 primaryDevSyncGetDueTask            : orchestrator.primaryDevSyncGetDueTask,
@@ -177,7 +177,7 @@ export function buildOrchestratorSchedulingOptions({orchestrator, config, now, r
                 dreamGetDueTask                     : orchestrator.dreamGetDueTask,
                 goldenPathGetDueTask                : orchestrator.goldenPathGetDueTask,
                 swarmHeartbeatGetDueTask            : orchestrator.swarmHeartbeatGetDueTask,
-                swarmHeartbeatInitFailed            : !!orchestrator.swarmHeartbeatService.initFailed,
+                swarmHeartbeatInitFailed            : !!orchestrator.swarmHeartbeatService?.initFailed,
                 embedDrainLivenessWatchdogGetDueTask: orchestrator.embedDrainLivenessWatchdogGetDueTask,
                 datedItemsOverdueGetDueTask         : orchestrator.datedItemsOverdueGetDueTask,
                 datedItemsSourcePath                : orchestrator.datedItemsSourcePath

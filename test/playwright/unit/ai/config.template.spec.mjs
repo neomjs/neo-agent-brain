@@ -7,10 +7,10 @@ import vm               from 'node:vm';
 import {parse}          from 'acorn';
 import Neo              from 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import ConfigProvider, {createConfigProxy, leaf} from '../../../../ai/ConfigProvider.mjs';
-import RootConfigBase                            from '../../../../ai/configBase.mjs';
-import {CHROMA_TEST_DATABASE}                    from '../../../../ai/services/shared/vector/chromaTestIsolation.mjs';
-import Env                                       from '../../../../ai/Env.mjs';
+import ConfigProvider, {createConfigProxy, leaf}        from '../../../../ai/ConfigProvider.mjs';
+import RootConfigBase                                   from '../../../../ai/configBase.mjs';
+import {CHROMA_TEST_DATABASE}                           from '../../../../ai/services/shared/vector/chromaTestIsolation.mjs';
+import Env                                              from '../../../../ai/Env.mjs';
 import {CONTINUOUS_TASK_REGISTRY, isTaskOwnedByProfile} from '../../../../ai/daemons/orchestrator/taskAuthority.mjs';
 
 test.describe('Tier 1 Config Immutability', () => {
@@ -325,8 +325,8 @@ test.describe('Tier 1 Config Immutability', () => {
             batchEmbeddingChunkSize: Number(process.env.NEO_OPENAI_COMPATIBLE_BATCH_EMBEDDING_CHUNK_SIZE) || 5,
             batchEmbeddingYieldMs  : Number(process.env.NEO_OPENAI_COMPATIBLE_BATCH_EMBEDDING_YIELD_MS) || 0,
             // null by default: the OpenAI-compatible client sends `keep_alive` only when an operator set it
-            keep_alive             : Env.parseKeepAlive('NEO_OPENAI_COMPATIBLE_KEEP_ALIVE') ?? null,
-            requireParallelModels  : Env.parseNumber('NEO_OPENAI_COMPATIBLE_REQUIRE_PARALLEL_MODELS') ?? 2
+            keep_alive           : Env.parseKeepAlive('NEO_OPENAI_COMPATIBLE_KEEP_ALIVE') ?? null,
+            requireParallelModels: Env.parseNumber('NEO_OPENAI_COMPATIBLE_REQUIRE_PARALLEL_MODELS') ?? 2
         });
         expect(Config.localModels).toMatchObject({
             chat: {
@@ -400,14 +400,13 @@ test.describe('Tier 1 Config Immutability', () => {
     });
 
     test('the graph-attached wake gate preserves explicit OFF and ON without mutating shared config', async () => {
-        // Importing the full Orchestrator initializes graph-backed singletons. Execute its exact
-        // gate and continuous-dispatch statements with a private provider and a stub supervisor.
-        const source = await fs.readFile(new URL('../../../../ai/daemons/orchestrator/Orchestrator.mjs', import.meta.url), 'utf8'),
-            tree = parse(source, {ecmaVersion: 'latest', sourceType: 'module'}),
-            one = nodes => { expect(nodes).toHaveLength(1); return nodes[0] },
-            text = node => source.slice(node.start, node.end),
-            owner = one(tree.body.map(node => node.type === 'ExportNamedDeclaration' ? node.declaration : node)
-                .filter(node => node?.type === 'ClassDeclaration' && node.id?.name === 'Orchestrator')),
+        // Execute the exact graphless base gate and continuous-dispatch statements with a private provider and a stub supervisor.
+        const source = await fs.readFile(new URL('../../../../ai/daemons/orchestrator/OrchestratorBase.mjs', import.meta.url), 'utf8'),
+            tree     = parse(source, {ecmaVersion: 'latest', sourceType: 'module'}),
+            one      = nodes => { expect(nodes).toHaveLength(1); return nodes[0] },
+            text     = node => source.slice(node.start, node.end),
+            owner    = one(tree.body.map(node => node.type === 'ExportNamedDeclaration' ? node.declaration : node)
+                .filter(node => node?.type === 'ClassDeclaration' && node.id?.name === 'OrchestratorBase')),
             method = name => one(owner.body.body.filter(node => node.key?.name === name)),
             helpers = ['resolveLocalDeploymentDefault', 'resolveDeploymentEnabled'].map(name =>
                 text(one(tree.body.filter(node => node.type === 'FunctionDeclaration' && node.id.name === name)))).join('\n'),
@@ -417,7 +416,7 @@ test.describe('Tier 1 Config Immutability', () => {
             start = statements.findIndex(node => node.type === 'VariableDeclaration' && node.declarations.some(entry => entry.id.name === 'continuousTasks'));
         expect(start).toBeGreaterThanOrEqual(0);
         expect(statements[start + 2].type).toBe('ForOfStatement');
-        const loop = statements.slice(start, start + 3).map(text).join('\n'),
+        const loop   = statements.slice(start, start + 3).map(text).join('\n'),
             isolated = createIsolatedConfig(), shared = Config.orchestrator.localOnly.bridgeDaemonEnabled, calls = [];
         try {
             const run = vm.runInNewContext(`${helpers}\nclass Gate {${methods}}\nconst gate = new Gate();
@@ -425,9 +424,9 @@ test.describe('Tier 1 Config Immutability', () => {
                 gate.processSupervisorService = supervisor;
                 gate.taskStateService = states;
                 const run = function () {${loop}}; () => run.call(gate)`, {
-                AiConfig: isolated, CONTINUOUS_TASK_REGISTRY, isTaskOwnedByProfile, now: 123456,
+                AiConfig  : isolated, CONTINUOUS_TASK_REGISTRY, isTaskOwnedByProfile, now: 123456,
                 supervisor: {reconcileSingletonPort() {}, superviseTask(name) { calls.push(name) }},
-                states: {getTaskState() { return {running: false, lastRunAt: 0} }}
+                states    : {getTaskState() { return {running: false, lastRunAt: 0} }}
             });
             isolated.setEnvOverride('NEO_AI_ORCHESTRATOR_AUTHORITY_PROFILE', 'host-edge');
             for (const mode of ['local', 'cloud']) for (const enabled of [false, true]) {
