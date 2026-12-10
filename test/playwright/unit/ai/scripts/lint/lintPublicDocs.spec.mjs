@@ -12,18 +12,20 @@ const createdRoots = [];
  * @returns {String}
  */
 function createFixture({
-    guideBody          = '# Memory Core\n\nSee [A2A](./A2A.md) and [`ai/services.mjs`](../../ai/services.mjs) by `@neo-opus-grace`.\n',
-    extraTreeLeaf      = false,
-    extraManifestEntry = false,
-    includeAdrInTree   = false,
-    orphanParentId     = false,
-    routeOverride      = null
+    guideBody              = '# Memory Core\n\nSee [A2A](./A2A.md) and [`ai/services.mjs`](../../ai/services.mjs) by `@neo-opus-grace`.\n',
+    extraTreeLeaf          = false,
+    extraManifestEntry     = false,
+    includeMeasurementTree = false,
+    excludedDirs           = undefined,
+    orphanParentId         = false,
+    routeOverride          = null
 } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-public-docs-'));
     createdRoots.push(root);
 
     fs.mkdirSync(path.join(root, 'docs'), {recursive: true});
     fs.mkdirSync(path.join(root, 'learn/agentos/decisions'), {recursive: true});
+    fs.mkdirSync(path.join(root, 'learn/agentos/measurements'), {recursive: true});
     fs.mkdirSync(path.join(root, 'learn/benefits/brain'), {recursive: true});
     fs.mkdirSync(path.join(root, 'ai/mcp/server/knowledge-base'), {recursive: true});
     fs.mkdirSync(path.join(root, 'deploy/cloud'), {recursive: true});
@@ -33,8 +35,9 @@ function createFixture({
     fs.writeFileSync(path.join(root, 'deploy/cloud/docker-compose.yml'), 'services: {}\n');
     fs.writeFileSync(path.join(root, 'learn/agentos/A2A.md'), '# A2A\n');
     fs.writeFileSync(path.join(root, 'learn/agentos/MemoryCore.md'), guideBody);
-    fs.writeFileSync(path.join(root, 'learn/agentos/IdentitySchema.md'), '# Unlisted Stage-2 Doc\n');
+    fs.writeFileSync(path.join(root, 'learn/agentos/v13-path.md'), '# Unlisted Draft\n');
     fs.writeFileSync(path.join(root, 'learn/agentos/decisions/0019-aiconfig-reactive-provider-ssot.md'), '# ADR 0019\n');
+    fs.writeFileSync(path.join(root, 'learn/agentos/measurements/serving-cost.md'), '# Serving Cost\n');
 
     const treeData = [
         {name: 'Brain Interface, Fleet & Agent Tooling', parentId: null,              isLeaf: false, id: 'AgentInterfaces'},
@@ -54,10 +57,18 @@ function createFixture({
     ];
 
     if (extraManifestEntry) {
-        entries.push({file: 'learn/agentos/IdentitySchema.md', route: '/learn/agentos/IdentitySchema'})
+        entries.push({file: 'learn/agentos/v13-path.md', route: '/learn/agentos/v13-path'})
     }
 
-    if (includeAdrInTree) {
+    if (includeMeasurementTree) {
+        treeData.push({name: 'Serving Cost', parentId: 'AgentOS', id: 'agentos/measurements/serving-cost'});
+        entries.push({
+            file : 'learn/agentos/measurements/serving-cost.md',
+            route: '/learn/agentos/measurements/serving-cost'
+        })
+    }
+
+    if (excludedDirs?.includes('learn/agentos/decisions')) {
         treeData.push({name: 'ADR 0019', parentId: 'AgentOS', id: 'agentos/decisions/0019-aiconfig-reactive-provider-ssot'});
         entries.push({
             file : 'learn/agentos/decisions/0019-aiconfig-reactive-provider-ssot.md',
@@ -70,6 +81,7 @@ function createFixture({
         schema    : 'public-manifest.v1',
         spoke     : 'neomjs/neo-agent-brain',
         treeFile  : 'learn/tree.json',
+        ...(excludedDirs !== undefined ? {excludedDirs} : {}),
         treeMounts: [
             {parentId: 'AgentInterfaces', id: 'AgentOS', name: 'Agent OS'}
         ],
@@ -86,27 +98,30 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         }
     });
 
-    test('the live neomjs/neo-agent-brain manifest admits all 62 pre-split product guides (6 + 23 + 18 + 15) and excludes ADRs/measurements/incidents', () => {
+    test('the live neomjs/neo-agent-brain manifest admits all 107 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
         const result = lintPublicDocs();
 
-        expect(result.entryCount).toBe(62);
+        expect(result.entryCount).toBe(107);
 
-        const benefitsRoutes = result.routes.filter(r => r.startsWith('/learn/benefits/brain/'));
-        const toolingRoutes  = result.routes.filter(r => r.startsWith('/learn/agentos/tooling/'));
-        const cloudRoutes    = result.routes.filter(r => r.startsWith('/learn/agentos/cloud-deployment/'));
-        const coreRoutes     = result.routes.filter(r =>
-            r.startsWith('/learn/agentos/') &&
-            !r.startsWith('/learn/agentos/tooling/') &&
-            !r.startsWith('/learn/agentos/cloud-deployment/')
+        const byPrefix = prefix => result.routes.filter(r => r.startsWith(prefix));
+        const subdirs  = ['/learn/agentos/tooling/', '/learn/agentos/cloud-deployment/', '/learn/agentos/decisions/',
+            '/learn/agentos/process/', '/learn/agentos/wake-substrate/', '/learn/agentos/incidents/'];
+        const coreRoutes = result.routes.filter(r =>
+            r.startsWith('/learn/agentos/') && !subdirs.some(prefix => r.startsWith(prefix))
         );
 
-        expect(benefitsRoutes).toHaveLength(6);
-        expect(coreRoutes).toHaveLength(23);
-        expect(toolingRoutes).toHaveLength(18);
-        expect(cloudRoutes).toHaveLength(15);
+        expect(byPrefix('/learn/benefits/brain/')).toHaveLength(6);
+        expect(coreRoutes).toHaveLength(25);
+        expect(byPrefix('/learn/agentos/decisions/')).toHaveLength(30);
+        expect(byPrefix('/learn/agentos/process/')).toHaveLength(4);
+        expect(byPrefix('/learn/agentos/wake-substrate/')).toHaveLength(3);
+        expect(byPrefix('/learn/agentos/incidents/')).toHaveLength(3);
+        expect(byPrefix('/learn/agentos/tooling/')).toHaveLength(21);
+        expect(byPrefix('/learn/agentos/cloud-deployment/')).toHaveLength(15);
 
         for (const required of [
             '/learn/agentos/tooling/Introduction',
+            '/learn/agentos/tooling/MCPServerBaseClass',
             '/learn/agentos/SharedDeployment',
             '/learn/agentos/DeploymentCookbook',
             '/learn/agentos/cloud-deployment/PipelineWiring',
@@ -117,6 +132,12 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
             '/learn/agentos/StrategicWorkflows',
             '/learn/agentos/SelfHealing',
             '/learn/agentos/CodeExecution',
+            '/learn/agentos/IdentitySchema',
+            '/learn/agentos/ModelStats',
+            '/learn/agentos/decisions/0019-aiconfig-reactive-provider-ssot',
+            '/learn/agentos/process/contract-ledger',
+            '/learn/agentos/wake-substrate/NightShiftLeasedDriver',
+            '/learn/agentos/incidents/2026-06-14-agent-identity-drift',
             '/learn/benefits/brain/AIEngineeringTeam',
             '/learn/benefits/brain/IdentityRitualsCulture',
             '/learn/benefits/brain/AgentMemory',
@@ -127,7 +148,8 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
             expect(result.routes).toContain(required)
         }
 
-        expect(result.routes.some(r => /\/(?:decisions|measurements|incidents)\//.test(r))).toBe(false)
+        expect(result.routes.some(r => r.startsWith('/learn/agentos/measurements/'))).toBe(false);
+        expect(result.routes).not.toContain('/learn/agentos/v13-path')
     });
 
     test('passes clean prose with committed ai/** links, /Users/<you>/ placeholders, and public @neo-* handles', () => {
@@ -153,7 +175,7 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         expect(() => lintPublicDocs({root: winRoot})).toThrow(/forbidden Windows host filesystem path/)
     });
 
-    test('rejects private repository references, externally supplied forbidden terms, and ADR leakage', () => {
+    test('rejects private repository references, externally supplied forbidden terms, and excluded records', () => {
         for (const repo of ['neomjs/business', 'neomjs/neo-stage', 'neomjs/neo-pro']) {
             const root = createFixture({guideBody: `# Leak\n\nSee ${repo}#10.\n`});
             expect(() => lintPublicDocs({root})).toThrow(/forbidden private-repository reference/)
@@ -175,8 +197,9 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         expect(cleanRun.exitCode).toBe(0);
         expect(cleanRun.forbiddenTermCount).toBe(0);
 
-        const adrRoot = createFixture({includeAdrInTree: true});
-        expect(() => lintPublicDocs({root: adrRoot})).toThrow(/excluded internal record/)
+        expect(() => lintPublicDocs({root: createFixture({includeMeasurementTree: true})})).toThrow(/excluded internal record/);
+        expect(() => lintPublicDocs({root: createFixture({excludedDirs: ['learn/agentos/decisions']})})).toThrow(/excluded internal record/);
+        expect(() => lintPublicDocs({root: createFixture({excludedDirs: ['../outside']})})).toThrow(/excludedDirs must be an array/)
     });
 
     test('rejects manifest/tree drift, orphan parentIds, and unpublished/gitignored/non-ai relative links', () => {
@@ -184,7 +207,7 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
             .toThrow(/leaf "learn\/agentos\/Extra\.md" is missing/);
 
         expect(() => lintPublicDocs({root: createFixture({extraManifestEntry: true})}))
-            .toThrow(/"learn\/agentos\/IdentitySchema\.md" is not a leaf/);
+            .toThrow(/"learn\/agentos\/v13-path\.md" is not a leaf/);
 
         expect(() => lintPublicDocs({root: createFixture({orphanParentId: true})}))
             .toThrow(/references missing or leaf parentId "Missing"/);
@@ -199,9 +222,9 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         expect(lintPublicDocs({root: fencedRoot}).entryCount).toBe(2);
 
         const unlistedDocRoot = createFixture({
-            guideBody: '# Memory Core\n\nSee [IdentitySchema](./IdentitySchema.md) and [ADR](./decisions/0019-aiconfig-reactive-provider-ssot.md).\n'
+            guideBody: '# Memory Core\n\nSee [Draft](./v13-path.md) and [Measurement](./measurements/serving-cost.md).\n'
         });
-        expect(() => lintPublicDocs({root: unlistedDocRoot})).toThrow(/broken relative Markdown link "\.\/IdentitySchema\.md"/);
+        expect(() => lintPublicDocs({root: unlistedDocRoot})).toThrow(/broken relative Markdown link "\.\/v13-path\.md"/);
 
         const gitignoredConfigRoot = createFixture({
             guideBody: '# Memory Core\n\nSee [`config.mjs`](../../ai/mcp/server/knowledge-base/config.mjs).\n'
