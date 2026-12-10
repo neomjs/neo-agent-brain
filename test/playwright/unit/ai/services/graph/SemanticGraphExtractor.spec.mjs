@@ -334,11 +334,32 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
 
     test('unresolved provenance Memory/Session edges are culled directly with zero lazy-queue file writes (#2235)', async () => {
         const
-            baseGenerate   = OpenAiCompatible.prototype.generate,
-            baseAppendFile = fs.promises.appendFile,
-            appendCalls    = [];
+            baseGenerate       = OpenAiCompatible.prototype.generate,
+            baseAppendFile     = fs.promises.appendFile,
+            baseMkdir          = fs.promises.mkdir,
+            baseRemRunStateDir = rootAiConfig.remRunStateDir,
+            isolatedTmpDir     = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'neo-sge-provenance-'))),
+            remRunStateDir     = path.join(isolatedTmpDir, 'rem-runs'),
+            externalMkdirCalls = [],
+            appendCalls        = [];
 
         try {
+            setConfigOverrides({[ENV.REM_RUN_STATE_DIR]: remRunStateDir});
+
+            const testDbDir = path.resolve(path.dirname(testDbPath));
+
+            fs.promises.mkdir = async (targetPath, options) => {
+                const resolved = path.resolve(String(targetPath));
+                if (
+                    resolved === testDbDir ||
+                    resolved === isolatedTmpDir ||
+                    resolved.startsWith(`${isolatedTmpDir}${path.sep}`)
+                ) {
+                    return baseMkdir.call(fs.promises, targetPath, options);
+                }
+                externalMkdirCalls.push(resolved);
+                return undefined;
+            };
             fs.promises.appendFile = async (...args) => {
                 appendCalls.push(args);
             };
@@ -399,13 +420,15 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
             const edges = GraphService.db.edges.items;
             expect(edges.some(e => e.type === 'RELATES_TO' && e.source === 'test-concept')).toBe(true);
 
-            // Unresolved provenance edges are culled directly rather than queued or linked,
-            // performing zero appendFile writes (base cca548df appended 2 JSONL entries here).
+            // Unresolved provenance edges are culled directly with zero external mkdir or appendFile writes.
             expect(edges.some(e => e.type === 'MENTIONED_IN' || e.type === 'DISCUSSED_IN')).toBe(false);
-            expect(appendCalls).toEqual([]);
+            expect({externalMkdirCalls, appendCalls}).toEqual({externalMkdirCalls: [], appendCalls: []});
         } finally {
             OpenAiCompatible.prototype.generate = baseGenerate;
+            fs.promises.mkdir                   = baseMkdir;
             fs.promises.appendFile              = baseAppendFile;
+            setConfigOverrides({[ENV.REM_RUN_STATE_DIR]: baseRemRunStateDir});
+            fs.rmSync(isolatedTmpDir, {recursive: true, force: true});
         }
     });
     test('should extract concepts from message bodies', async () => {
