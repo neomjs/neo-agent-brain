@@ -27,6 +27,7 @@ import {createOpenWorkProducer}                                     from './open
 import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
 import {resolveAgentIdentityAlias}                                  from '../graph/agentFamilyResolution.mjs';
+import {isKnownModelFamily}                                         from '../graph/outsideCommitRepair.mjs';
 import {writeFileAtomicSync}                                        from '../shared/atomicFileWrite.mjs';
 
 /** @summary The existing pulse cadence; measured quota evidence determines whether it fits each issuer. */
@@ -82,9 +83,10 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
 }
 
 /**
- * @summary Each seat's model family, from the verbose presence answer whose rows carry the plane's identity facts.
- * A row without a family is left out, so its seat stays eligible for a pick and verifies no approval. The open-work
- * projection and the wake round both decide with it, so they agree on whose turn a pull request is.
+ * @summary Each seat's concrete attested model family, from the verbose presence answer whose rows carry the plane's
+ * identity facts. A row without a known family (blank, null, or the `'unknown'` sentinel) is left out, so its seat
+ * stays eligible for a pick and verifies no cross-family approval. The open-work projection and the wake round both
+ * decide with it, so they agree on whose turn a pull request is.
  * @param {Object} presence The verbose `who_is_online` answer.
  * @returns {Object<String,String>|null} Seat to family; `null` when the answer holds no rows.
  */
@@ -92,7 +94,7 @@ export function familiesOf(presence) {
     if (!Array.isArray(presence?.agents)) return null;
 
     return Object.fromEntries(presence.agents
-        .filter(row => typeof row?.identity === 'string' && typeof row.family === 'string' && row.family.length > 0)
+        .filter(row => typeof row?.identity === 'string' && isKnownModelFamily(row.family))
         .map(row => [row.identity, row.family]))
 }
 

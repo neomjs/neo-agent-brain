@@ -15,9 +15,12 @@
  * `unobserved`, never shown as current work.
  */
 
-import {holderOf, mergeLineOf}                                   from './openWorkHolder.mjs';
+import {hasKnownSeatFamilies, resolveOutsideApprovalEligibility} from '../graph/outsideCommitRepair.mjs';
+import {holderOf, isEligibleOutsidePullRequest, mergeLineOf}     from './openWorkHolder.mjs';
 import {credentialRefusalOf}                                     from './seatGitIdentity.mjs';
 import {openWorkFreshness, STALE_AFTER_MS, UNAVAILABLE_AFTER_MS} from './openWorkFreshness.mjs';
+
+const UNVERIFIABLE_FAMILIES_REASON = 'seat model families unavailable — external cross-family approvals could not be verified';
 
 /**
  * @summary The part of a row a holder acts on, with its title, when it was last observed and who holds
@@ -49,6 +52,9 @@ function emptySeatWork() {
  * @summary Project the producer's state into the per-seat envelope. Each `seats[id]` entry carries
  * `{authored, reviewing, credentialRefusal, tokenExpiresAt}`, creating an entry even when a seat holds
  * no open pull-request rows so a refused credential or expiring token is surfaced on `fleetOpenWork.seats[id]`.
+ * When `seatFamilies` has zero known families and at least one open outside PR carries an unverifiable on-head
+ * cross-family approval, `coverage` downgrades from `'complete'` to `'partial'` with an explicit `reason` so
+ * Fleet Manager never renders a degraded merge queue as a complete empty list.
  * @param {Object|null} state The producer's state.
  * @param {Object}   options
  * @param {Function} options.now `() → epoch ms`.
@@ -86,9 +92,11 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
     }
 
     const
-        rows   = Object.values(state.snapshot?.rows ?? {}),
-        decide = {seatFamilies, line: mergeLineOf(rows, {seatFamilies, absentSeats, now: time})};
-    let unobserved = 0;
+        rows          = Object.values(state.snapshot?.rows ?? {}),
+        knownFamilies = hasKnownSeatFamilies(seatFamilies),
+        decide        = {seatFamilies, line: mergeLineOf(rows, {seatFamilies, absentSeats, now: time})};
+    let familyVerificationDegraded = false,
+        unobserved                 = 0;
 
     for (const row of rows) {
         const rowFreshness = freshnessOf(row.observedAt);
@@ -100,6 +108,18 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
 
         const summary = summaryOf(row, rowFreshness === 'stale', decide);
 
+        if (!knownFamilies && summary.holder.role === 'unknown' && isEligibleOutsidePullRequest(row) &&
+            resolveOutsideApprovalEligibility({
+                disclosedFamilies: row.disclosedFamilies,
+                eligible         : true,
+                head             : row.head,
+                opinions         : row.opinions,
+                outsideRepair    : row.outsideRepair,
+                seatFamilies
+            }).unverifiableApproval) {
+            familyVerificationDegraded = true
+        }
+
         row.owner?.seat && seat(row.owner.seat).authored.push(summary);
         row.requested.filter(id => id.startsWith('@')).forEach(id => seat(id).reviewing.push(summary));
         summary.holder.role === 'operator' && awaitingMerge.push(summary)
@@ -108,8 +128,8 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
     return {
         state     : freshness === 'stale' || state.coverage === 'stale' ? 'stale' : 'ok',
         observedAt: state.observedAt,
-        coverage  : state.coverage,
-        reason    : state.reason ?? null,
+        coverage  : familyVerificationDegraded && state.coverage === 'complete' ? 'partial' : state.coverage,
+        reason    : state.reason ?? (familyVerificationDegraded ? UNVERIFIABLE_FAMILIES_REASON : null),
         detail    : state.detail ?? null,
         unobserved,
         seats,

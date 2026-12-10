@@ -515,7 +515,7 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         expect(triage({seatFamilies: families}, {owner: outside})).toEqual([ADA])
     });
 
-    test('an approval the first pass cannot verify still plans, so the round reads the families and decides again', () => {
+    test('empty or missing seat families withhold rotation review wakes on approved disclosed PRs instead of looping (#2245)', () => {
         const
             outside  = {kind: 'outside', seat: null, login: 'contributor'},
             approval = {reviewer: GPT, state: 'APPROVED', onHead: true},
@@ -526,8 +526,10 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
                 return run.step(1, [row], {}, {rotationSeats: [ADA, GPT], seatFamilies}).wakes
             };
 
-        expect(plan(null).map(({role, kind}) => ({role, kind}))).toEqual([{role: 'rotation', kind: 'review'}]);
-        expect(plan({[ADA]: 'claude', [GPT]: 'gpt'})).toEqual([])
+        expect(plan(null)).toEqual([]);
+        expect(plan({})).toEqual([]);
+        expect(plan({[ADA]: 'claude', [GPT]: 'gpt'})).toEqual([]);
+        expect(plan({[ADA]: 'claude', [GPT]: 'claude'}).map(({role, kind}) => ({role, kind}))).toEqual([{role: 'rotation', kind: 'review'}])
     });
 
     test('a rotation action seen on the producer\'s first pulse wakes one seat once, while a seat-held action stays its baseline (#1629)', () => {

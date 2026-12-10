@@ -184,16 +184,56 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
         }
     });
 
-    test('resolveOutsideApprovalEligibility excludes repairing seats (even unknown family) and fails closed on stale head', () => {
+    test('resolveOutsideApprovalEligibility excludes repairing seats, rejects unknown sentinel families, and flags unverifiable approvals (#1765, #2245)', () => {
         const unknownSeat = resolveOutsideApprovalEligibility({
             eligible     : true, head: OID_1, disclosedFamilies: [],
             outsideRepair: completeOutsideRepair(OID_1, {repairSeats: ['@neo-new'], repairAuthorIds: ['501']}),
             seatFamilies : {'@neo-new': 'unknown', '@neo-gpt': 'gpt'},
             opinions     : [{reviewer: '@neo-new', reviewerId: '501', state: 'APPROVED', onHead: true}]
         });
-        expect(unknownSeat).toMatchObject({approved: false, authorFamilies: ['unknown']});
+        expect(unknownSeat).toMatchObject({
+            approved            : false,
+            authorFamilies      : [],
+            evidenceComplete    : false,
+            evidenceCode        : 'repair-author-family-unclassified',
+            unverifiableApproval: false
+        });
         expect(unknownSeat.counts({reviewer: '@neo-new', reviewerId: '501'})).toBe(false);
-        expect(unknownSeat.counts({reviewer: '@neo-gpt', reviewerId: '101'})).toBe(true);
+        expect(unknownSeat.counts({reviewer: '@neo-gpt', reviewerId: '101'})).toBe(false);
+
+        const unknownStoredRepairFamily = resolveOutsideApprovalEligibility({
+            eligible     : true, head: OID_1, disclosedFamilies: [],
+            outsideRepair: completeOutsideRepair(OID_1, {repairSeats: ['@neo-new'], repairAuthorIds: ['501'], repairAuthorFamilies: ['unknown']}),
+            seatFamilies : {'@neo-gpt': 'gpt'},
+            opinions     : [{reviewer: '@neo-gpt', reviewerId: '101', state: 'APPROVED', onHead: true}]
+        });
+        expect(unknownStoredRepairFamily).toMatchObject({approved: false, evidenceComplete: false, evidenceCode: 'repair-author-family-unclassified', unverifiableApproval: true});
+
+        const unknownApprover = resolveOutsideApprovalEligibility({
+            eligible     : true, head: OID_1, disclosedFamilies: ['gemini'],
+            outsideRepair: completeOutsideRepair(OID_1),
+            seatFamilies : {'@neo-preview': 'unknown', '@neo-gpt': 'gpt'},
+            opinions     : [{reviewer: '@neo-preview', reviewerId: '319961410', state: 'APPROVED', onHead: true}]
+        });
+        expect(unknownApprover).toMatchObject({approved: false, unverifiableApproval: true});
+        expect(unknownApprover.counts({reviewer: '@neo-preview'})).toBe(false);
+        expect(unknownApprover.counts({reviewer: '@neo-gpt'})).toBe(true);
+
+        const emptyFamilies = resolveOutsideApprovalEligibility({
+            eligible     : true, head: OID_1, disclosedFamilies: ['claude'],
+            outsideRepair: completeOutsideRepair(OID_1),
+            seatFamilies : {},
+            opinions     : [{reviewer: '@neo-gemini-julia', state: 'APPROVED', onHead: true}]
+        });
+        expect(emptyFamilies).toMatchObject({approved: false, unverifiableApproval: true});
+
+        const sameLab = resolveOutsideApprovalEligibility({
+            eligible     : true, head: OID_1, disclosedFamilies: ['claude'],
+            outsideRepair: completeOutsideRepair(OID_1),
+            seatFamilies : {'@neo-opus-vega': 'claude', '@neo-gpt': 'gpt'},
+            opinions     : [{reviewer: '@neo-opus-vega', state: 'APPROVED', onHead: true}]
+        });
+        expect(sameLab).toMatchObject({approved: false, unverifiableApproval: false});
 
         const stale = resolveOutsideApprovalEligibility({
             eligible     : true, head: OID_2, disclosedFamilies: ['claude'],
@@ -201,7 +241,7 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
             seatFamilies : {'@neo-gpt': 'gpt'},
             opinions     : [{reviewer: '@neo-gpt', state: 'APPROVED', onHead: true}]
         });
-        expect(stale).toMatchObject({approved: false, repairEvidenceMissing: true});
+        expect(stale).toMatchObject({approved: false, repairEvidenceMissing: true, unverifiableApproval: false});
         expect(stale.counts('@neo-gpt')).toBe(false);
     });
 

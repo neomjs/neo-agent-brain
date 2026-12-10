@@ -293,11 +293,17 @@ test.describe('openWorkHolder — an outside PR that names a model needs an appr
         expect(holderOf(named(approved(GPT)), {seatFamilies: families})).toEqual(merge)
     });
 
-    test('without the seats\' families, or from a seat of unknown family, no approval is verified', () => {
-        // the wake round's first pass has no family map: an approval it cannot verify still plans, so the round reads
-        // the families and decides again instead of settling on an approved head
-        expect(holderOf(named(approved(GPT)))).toEqual(review);
-        expect(holderOf(named(approved('@neo-new-seat')), {seatFamilies: families})).toEqual(review)
+    test('without any known seat families an approval holds as unknown; with known families an unclassified or unknown-sentinel seat still routes to rotation (#2245)', () => {
+        const unknown = {role: 'unknown', kind: null, ids: []};
+
+        // Plane-wide missing/empty seatFamilies: hold as unknown instead of looping rotation review wakes
+        expect(holderOf(named(approved(GPT)))).toEqual(unknown);
+        expect(holderOf(named(approved(GPT)), {seatFamilies: {}})).toEqual(unknown);
+        expect(holderOf(named({ci: null, mergeState: 'CLEAN', ...approved(GPT)}), {seatFamilies: {}})).toEqual(unknown);
+        // Healthy seatFamilies with a single unclassified or 'unknown'-sentinel approver: still route to rotation
+        expect(holderOf(named(approved('@neo-new-seat')), {seatFamilies: families})).toEqual(review);
+        expect(holderOf(named(approved('@neo-preview')), {seatFamilies: {...families, '@neo-preview': 'unknown'}})).toEqual(review);
+        expect(holderOf(named(approved('@neo-preview')), {seatFamilies: {'@neo-preview': 'unknown'}})).toEqual(unknown)
     });
 
     test('an outside PR that names nothing, and a member\'s PR, keep their routes', () => {

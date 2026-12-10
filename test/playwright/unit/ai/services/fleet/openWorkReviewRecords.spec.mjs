@@ -214,3 +214,47 @@ test('partial original history leaves the same current-review wake eligible', ()
     expect(ordinary.wakes).toHaveLength(1);
     expect(incompleteHistory).toEqual(ordinary);
 });
+
+test('projectOpenWork downgrades coverage to partial with reason when empty seatFamilies hides approved disclosed outside PRs (#2245)', () => {
+    const outsideApproved = {
+        key              : `${REPO}#8`,
+        repo             : REPO,
+        number           : 8,
+        title            : 'feat: outside contribution',
+        head             : HEAD,
+        base             : 'dev',
+        ci               : 'green',
+        verdict          : 'APPROVED',
+        mergeable        : 'MERGEABLE',
+        mergeState       : 'CLEAN',
+        draft            : false,
+        authorAssociation: 'CONTRIBUTOR',
+        bot              : false,
+        owner            : {kind: 'outside', seat: null, login: 'contributor'},
+        disclosedFamilies: ['claude'],
+        requested        : [],
+        reviews          : [{reviewer: '@neo-gemini-julia', state: 'APPROVED', onHead: true}],
+        opinions         : [{reviewer: '@neo-gemini-julia', state: 'APPROVED', onHead: true, at: at(20)}],
+        outsideRepair    : {state: 'complete', head: HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null},
+        blockedTargets   : [],
+        targetsComplete  : true,
+        partial          : false,
+        observedAt       : at(20)
+    };
+    const envelope = {
+        snapshot  : {rows: {[outsideApproved.key]: outsideApproved}},
+        observedAt: at(20),
+        coverage  : 'complete',
+        reason    : null
+    };
+
+    const degraded = projectOpenWork(envelope, {now: () => Date.parse(at(21)), seatFamilies: {}});
+    expect(degraded.awaitingMerge).toEqual([]);
+    expect(degraded.coverage).toBe('partial');
+    expect(degraded.reason).toContain('seat model families unavailable');
+
+    const healthy = projectOpenWork(envelope, {now: () => Date.parse(at(21)), seatFamilies: {'@neo-gemini-julia': 'gemini'}});
+    expect(healthy.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#8`]);
+    expect(healthy.coverage).toBe('complete');
+    expect(healthy.reason).toBeNull();
+});
