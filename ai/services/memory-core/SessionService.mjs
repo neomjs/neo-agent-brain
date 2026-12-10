@@ -223,11 +223,11 @@ class SessionService extends Base {
      * `unclassified`.
      *
      * @param {Object[]} [metadatas=[]] Source memory metadata rows.
+     * @param {Map<String, String>} [identityTiers] Pre-read graph trust map (defaults to live GraphService SQLite).
      * @returns {{sourceAgentIdentities: String[], sourceTrustTier: String, unclassifiedSourceCount: Number}}
      */
-    static resolveSummarySourceProvenance(metadatas = []) {
-        const sourceAgentIdentities = new Set(),
-              identityTiers         = readGraphIdentityTrustById(GraphService.db?.storage?.db);
+    static resolveSummarySourceProvenance(metadatas = [], identityTiers = readGraphIdentityTrustById(GraphService.db?.storage?.db)) {
+        const sourceAgentIdentities = new Set();
         let   sourceTrustTier       = null,
             unclassifiedSourceCount = 0;
 
@@ -886,9 +886,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             return null;
         }
 
-        const result       = guardrailed.result;
-        const responseText = result.response.text();
-        const summaryData  = Json.extract(responseText);
+        const summaryData = Json.extract(guardrailed.result.response.text());
 
         if (!summaryData) {
             logger.warn(`Failed to parse summary for session ${sessionId}`);
@@ -900,14 +898,17 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         const summaryId = `summary_${sessionId}`;
         const timestamp = new Date(lastActivity).toISOString();
 
-        // Multi-tenant isolation tag: private summaries keep the active request userId;
-        // core-swarm summaries use the shared sentinel so every named peer can observe the
-        // compressed navigation artifact after tenant-aware reads are applied.
-        const userId = resolveSummaryVisibilityUserId({
-            userId: RequestContextService.getUserId(),
-            participatingAgents
-        });
-        const sourceProvenance = this.constructor.resolveSummarySourceProvenance(memories.metadatas);
+        // Multi-tenant isolation tag: graph-trusted non-external sessions use `shared`;
+        // private sessions keep the active request userId or unanimous background source tenant.
+        const identityTiers    = readGraphIdentityTrustById(GraphService.db?.storage?.db),
+              sourceProvenance = this.constructor.resolveSummarySourceProvenance(memories.metadatas, identityTiers),
+              userId           = resolveSummaryVisibilityUserId({
+                  userId               : RequestContextService.getUserId(),
+                  participatingAgents,
+                  sourceAgentIdentities: sourceProvenance.sourceAgentIdentities,
+                  trustedIdentities    : identityTiers,
+                  sourceUserIds        : memories.metadatas?.map(m => m?.userId)
+              });
 
         const summaryMetadata = {
             sessionId, timestamp: lastActivity, memoryCount: memories.ids.length, dreamInputRevision,
@@ -960,10 +961,9 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         // Tie the summary strategically to the current focal point
         GraphService.linkNodes('frontier', summaryId, 'SESSION_COMPLETED', 1.0);
 
-        const identityTiers        = readGraphIdentityTrustById(GraphService.db?.storage?.db),
-              graphAgentIdentities = sourceProvenance.sourceAgentIdentities.filter(
-                  agentIdentity => lookupIdentityTrustTier(identityTiers, agentIdentity) !== TRUST_TIERS.UNCLASSIFIED
-              );
+        const graphAgentIdentities = sourceProvenance.sourceAgentIdentities.filter(
+            agentIdentity => lookupIdentityTrustTier(identityTiers, agentIdentity) !== TRUST_TIERS.UNCLASSIFIED
+        );
 
         for (const agentIdentity of graphAgentIdentities) {
             GraphService.linkNodes(summaryId, agentIdentity, 'AUTHORED_BY', 1.0, {
