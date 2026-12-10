@@ -67,11 +67,11 @@ function buildTestZip(entries) {
     return Buffer.concat([...locals, cdBuf, eocd]);
 }
 
-function binaryResponse(buf, {headers = null, chunkSize = null, onChunkRead = null, onCancel = null} = {}) {
+function binaryResponse(buf, {headers = null, chunkSize = buf.length || 1, streaming = true, onChunkRead = null, onCancel = null, onArrayBuffer = null} = {}) {
     const headerMap = new Map(Object.entries(headers || {}).map(([key, value]) => [key.toLowerCase(), String(value)])),
-          body      = chunkSize
+          body      = streaming
               ? new ReadableStream({
-                  start(controller) {
+                  start() {
                       this.offset = 0;
                   },
                   pull(controller) {
@@ -96,7 +96,10 @@ function binaryResponse(buf, {headers = null, chunkSize = null, onChunkRead = nu
         statusText : 'OK',
         headers    : {get: name => headerMap.get(String(name).toLowerCase()) ?? null},
         body,
-        arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+        arrayBuffer: async () => {
+            onArrayBuffer?.();
+            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+        }
     };
 }
 
@@ -367,5 +370,21 @@ test.describe('githubActions — the bounded Actions REST reads', () => {
 
         expect(await textBoundClient.fetchRunArtifactText(7, 'pass-manifest-unit-70')).toBeNull();
         expect(await textBoundClient.fetchRunArtifactText(7, 'pass-manifest-unit-70', {maxTextBytes: payloadBytes})).toBe(payload);
+
+        // 5. Non-streaming response lacking `body.getReader()` fails closed (`null`) without calling `arrayBuffer()`.
+        let   arrayBufferCalls   = 0;
+        const nonStreamingClient = createGithubActionsClient({
+            repoSlug : 'neomjs/neo',
+            token    : 'secret',
+            fetchImpl: async url => {
+                if (url.includes('/artifacts?')) {
+                    return jsonResponse({artifacts: [{id: 14, name: 'pass-manifest-unit-70', expired: false, size_in_bytes: deflatedZip.length, archive_download_url: 'https://api.github.com/repos/neomjs/neo/actions/artifacts/14/zip'}]});
+                }
+                return binaryResponse(deflatedZip, {streaming: false, onArrayBuffer: () => { arrayBufferCalls++; }});
+            }
+        });
+
+        expect(await nonStreamingClient.fetchRunArtifactText(7, 'pass-manifest-unit-70')).toBeNull();
+        expect(arrayBufferCalls).toBe(0);
     });
 });

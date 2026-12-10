@@ -43,11 +43,12 @@ function resolveByteLimit(value, fallback, name) {
 }
 
 /**
- * @summary Reads a binary response body up to `maxBytes` without materializing an oversized archive.
- * Rejects early on `Content-Length` or as soon as streamed chunks cross `maxBytes` (cancelling the stream).
+ * @summary Reads a streaming binary response body up to `maxBytes` without materializing an
+ * oversized archive. Rejects early on `Content-Length`, on non-streaming responses lacking
+ * `body.getReader()`, or as soon as streamed chunks cross `maxBytes` (cancelling the stream).
  * @param {Response} response
  * @param {Number}   maxBytes
- * @returns {Promise<Buffer|null>} Bounded buffer, or `null` when the payload exceeds `maxBytes`.
+ * @returns {Promise<Buffer|null>} Bounded buffer, or `null` when non-streaming or over `maxBytes`.
  */
 async function readBoundedBinary(response, maxBytes) {
     const rawLength     = response.headers?.get?.('content-length'),
@@ -60,42 +61,39 @@ async function readBoundedBinary(response, maxBytes) {
         return null;
     }
 
-    if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader(),
-              chunks = [];
-        let total = 0;
-
-        try {
-            while (true) {
-                const {done, value} = await reader.read();
-
-                if (done) break;
-                if (!value) continue;
-
-                const chunk = Buffer.isBuffer(value)
-                    ? value
-                    : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-
-                total += chunk.length;
-
-                if (total > maxBytes) {
-                    await reader.cancel();
-                    return null;
-                }
-
-                chunks.push(chunk);
-            }
-        } finally {
-            reader.releaseLock?.();
-        }
-
-        return Buffer.concat(chunks, total);
+    if (!response.body || typeof response.body.getReader !== 'function') {
+        return null;
     }
 
-    // Fallback for minimal non-streaming test doubles lacking `response.body`.
-    const buf = Buffer.from(await response.arrayBuffer());
+    const reader = response.body.getReader(),
+          chunks = [];
+    let total = 0;
 
-    return buf.length > maxBytes ? null : buf;
+    try {
+        while (true) {
+            const {done, value} = await reader.read();
+
+            if (done) break;
+            if (!value) continue;
+
+            const chunk = Buffer.isBuffer(value)
+                ? value
+                : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+
+            total += chunk.length;
+
+            if (total > maxBytes) {
+                await reader.cancel();
+                return null;
+            }
+
+            chunks.push(chunk);
+        }
+    } finally {
+        reader.releaseLock?.();
+    }
+
+    return Buffer.concat(chunks, total);
 }
 
 /**
