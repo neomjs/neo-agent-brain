@@ -515,13 +515,14 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         expect(triage({seatFamilies: families}, {owner: outside})).toEqual([ADA])
     });
 
-    test('empty or missing seat families withhold rotation review wakes on approved disclosed PRs instead of looping (#2245)', () => {
+    test('empty or missing seat families withhold ownerless rotation wakes while preserving direct reviewer requests and standing Round-2 re-reviews (#2245)', () => {
         const
-            outside  = {kind: 'outside', seat: null, login: 'contributor'},
-            approval = {reviewer: GPT, state: 'APPROVED', onHead: true},
-            row      = {owner: outside, disclosedFamilies: ['claude'], ci: 'green', reviews: [approval], opinions: [approval]},
-            plan     = seatFamilies => {
-                const run = journey();
+            outside   = {kind: 'outside', seat: null, login: 'contributor'},
+            approval  = {reviewer: GPT, state: 'APPROVED', onHead: true},
+            earlierCr = {reviewer: ADA, state: 'CHANGES_REQUESTED', onHead: false},
+            baseRow   = {owner: outside, disclosedFamilies: ['claude'], ci: 'green', mergeable: 'MERGEABLE', reviews: [approval], opinions: [approval]},
+            plan      = (seatFamilies, extra = {}) => {
+                const run = journey(), row = {...baseRow, ...extra};
                 run.step(0, [{...row, ci: 'pending'}], {}, {rotationSeats: [ADA, GPT]});
                 return run.step(1, [row], {}, {rotationSeats: [ADA, GPT], seatFamilies}).wakes
             };
@@ -529,7 +530,13 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         expect(plan(null)).toEqual([]);
         expect(plan({})).toEqual([]);
         expect(plan({[ADA]: 'claude', [GPT]: 'gpt'})).toEqual([]);
-        expect(plan({[ADA]: 'claude', [GPT]: 'claude'}).map(({role, kind}) => ({role, kind}))).toEqual([{role: 'rotation', kind: 'review'}])
+        expect(plan({[ADA]: 'claude', [GPT]: 'claude'}).map(({role, kind}) => ({role, kind}))).toEqual([{role: 'rotation', kind: 'review'}]);
+
+        // Same green outside row with empty seatFamilies: explicit GitHub request and standing Round-2 CR still wake the named reviewer directly
+        expect(plan({}, {requested: [ADA]}).map(({to, role, kind}) => ({to, role, kind})))
+            .toEqual([{to: ADA, role: 'reviewer', kind: 'review'}]);
+        expect(plan({}, {reviews: [earlierCr, approval], opinions: [earlierCr, approval]}).map(({to, role, kind}) => ({to, role, kind})))
+            .toEqual([{to: ADA, role: 'reviewer', kind: 'review'}])
     });
 
     test('a rotation action seen on the producer\'s first pulse wakes one seat once, while a seat-held action stays its baseline (#1629)', () => {

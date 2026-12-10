@@ -293,17 +293,36 @@ test.describe('openWorkHolder — an outside PR that names a model needs an appr
         expect(holderOf(named(approved(GPT)), {seatFamilies: families})).toEqual(merge)
     });
 
-    test('without any known seat families an approval holds as unknown; with known families an unclassified or unknown-sentinel seat still routes to rotation (#2245)', () => {
-        const unknown = {role: 'unknown', kind: null, ids: []};
+    test('without any known seat families ownerless rotation holds as unknown while explicit requests and standing Round-2 reviews keep reviewer/review (#2245)', () => {
+        const
+            unknown   = {role: 'unknown', kind: null, ids: []},
+            ADA       = '@neo-opus-ada',
+            VEGA      = '@neo-opus-vega',
+            earlierCr = {reviewer: ADA, state: 'CHANGES_REQUESTED', onHead: false},
+            approval  = {reviewer: GPT, state: 'APPROVED', onHead: true};
 
-        // Plane-wide missing/empty seatFamilies: hold as unknown instead of looping rotation review wakes
+        // Plane-wide missing/empty seatFamilies without a named obligation: hold ownerless rotation as unknown
         expect(holderOf(named(approved(GPT)))).toEqual(unknown);
         expect(holderOf(named(approved(GPT)), {seatFamilies: {}})).toEqual(unknown);
         expect(holderOf(named({ci: null, mergeState: 'CLEAN', ...approved(GPT)}), {seatFamilies: {}})).toEqual(unknown);
+        expect(holderOf(named(approved(GPT)), {seatFamilies: {'@neo-preview': 'unknown'}})).toEqual(unknown);
+
+        // Same green outside row during family-read outage: live request and standing Round-2 review keep reviewer/review,
+        // while existing conflict and review-admission gates remain enforced and unverifiable approval never reaches merge
+        expect(holderOf(named({...approved(GPT), requested: [ADA], mergeable: 'MERGEABLE'}), {seatFamilies: {}}))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [ADA]});
+        expect(holderOf(named({...approved(GPT), requested: [ADA], mergeable: 'CONFLICTING'}), {seatFamilies: {}}))
+            .toEqual({role: 'rotation', kind: 'rebase', ids: []});
+        expect(holderOf(named({...approved(GPT), requested: [ADA], mergeable: 'MERGEABLE', reviewAdmission: 'failure'}), {seatFamilies: {}}))
+            .toEqual(unknown);
+        expect(holderOf(named({reviews: [earlierCr, approval], opinions: [earlierCr, approval], mergeable: 'MERGEABLE'}), {seatFamilies: {}}))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [ADA]});
+        expect(holderOf(named({requested: [VEGA], reviews: [earlierCr, approval], opinions: [earlierCr, approval], mergeable: 'MERGEABLE'}), {seatFamilies: {}}))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [VEGA, ADA]});
+
         // Healthy seatFamilies with a single unclassified or 'unknown'-sentinel approver: still route to rotation
         expect(holderOf(named(approved('@neo-new-seat')), {seatFamilies: families})).toEqual(review);
-        expect(holderOf(named(approved('@neo-preview')), {seatFamilies: {...families, '@neo-preview': 'unknown'}})).toEqual(review);
-        expect(holderOf(named(approved(GPT)), {seatFamilies: {'@neo-preview': 'unknown'}})).toEqual(unknown)
+        expect(holderOf(named(approved('@neo-preview')), {seatFamilies: {...families, '@neo-preview': 'unknown'}})).toEqual(review)
     });
 
     test('an outside PR that names nothing, and a member\'s PR, keep their routes', () => {

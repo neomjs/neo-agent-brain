@@ -300,13 +300,6 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return {role: 'unknown', kind: null, ids: []}
     }
 
-    // When plane-wide seatFamilies has zero known families (unbound/unreadable family source), an on-head approval
-    // on a named/repaired outside PR cannot be verified against any lab: hold as unknown instead of waking reviewers.
-    if (named && (ci === 'green' || ci === null && mergeState === 'CLEAN') && !approved &&
-        outsideEligibility.unverifiableApproval && !hasKnownSeatFamilies(seatFamilies)) {
-        return {role: 'unknown', kind: null, ids: []}
-    }
-
     if (!draft && !approved && ci === 'green' && requested.length) {
         if (mergeable === 'CONFLICTING') {
             return eligible
@@ -329,6 +322,13 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         if (ids.length) {
             return {role: 'reviewer', kind: 'review', ids}
         }
+    }
+
+    // When plane-wide seatFamilies has zero known families (unbound/unreadable family source), hold ownerless
+    // rotation as unknown instead of looping wakes while preserving explicit requests and standing Round-2 reviews above.
+    if (named && (ci === 'green' || ci === null && mergeState === 'CLEAN') && !approved && !requested.length &&
+        outsideEligibility.unverifiableApproval && !hasKnownSeatFamilies(seatFamilies)) {
+        return {role: 'unknown', kind: null, ids: []}
     }
 
     // A head approval that does not count leaves a named outside PR's review to a rotation seat of another lab
