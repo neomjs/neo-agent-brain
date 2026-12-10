@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
  * @module ai.scripts.lint.lint-public-docs
- * @summary Validates `docs/public-manifest.json` against `learn/tree.json`, excludes ADR/measurement/incident records,
- * and enforces public-publish hygiene across every manifest-admitted Brain Markdown guide.
+ * @summary Validates `docs/public-manifest.json` against `learn/tree.json`, enforces `excludedDirs` plus mandatory
+ * measurement exclusion, and enforces public-publish hygiene across every manifest-admitted Brain Markdown guide.
  *
  * Guarantees enforced on every run:
  * 1. **Structural parity:** `docs/public-manifest.json` and `learn/tree.json` have a `1:1` leaf mapping, valid
- *    non-orphan `parentId` hierarchy, and canonical `/learn/<id>` routes with zero ADR/measurement/incident leakage.
+ *    non-orphan `parentId` hierarchy, and canonical `/learn/<id>` routes with zero excluded-directory leakage.
  * 2. **Content hygiene:** Admitted guides contain zero real host filesystem paths (`/Users/<name>/`, `/home/<name>/`,
  *    `C:\Users\<name>\`, or `file://` URLs targeting them), zero private-repository identifiers (`neomjs/business`,
  *    `neomjs/neo-stage`, `neomjs/neo-pro`), zero externally supplied forbidden terms (`forbiddenTerms` /
@@ -24,17 +24,17 @@ import {fileURLToPath} from 'node:url';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 const
-    __filename        = fileURLToPath(import.meta.url),
-    ROOT_DIR          = path.resolve(path.dirname(__filename), '../../..'),
-    EXPECTED_SCHEMA   = 'public-manifest.v1',
-    EXPECTED_SPOKE    = 'neomjs/neo-agent-brain',
-    EXCLUDED_SUBDIRS  = ['learn/agentos/decisions/', 'learn/agentos/measurements/', 'learn/agentos/incidents/'],
-    UNIX_HOST_PATH_RE = /(?:^|[\s`'"(=:]|file:\/\/)(\/(?:Users|home)\/(?![<{]|(?:you|user|username)(?:\/|\b))[A-Za-z0-9._-]+\/[^\s`'")>\]]*)/gm,
-    WIN_HOST_PATH_RE  = /(?:^|[\s`'"(=:]|file:\/\/\/?)([A-Za-z]:[\\/]Users[\\/](?![<{]|(?:you|user|username)(?:[\\/]|\b))[A-Za-z0-9._-]+[\\/][^\s`'")>\]]*)/gm,
-    PRIVATE_REPO_RE   = /\bneomjs\/(?:business|neo-stage|neo-pro)\b/gi,
-    REL_LINK_RE       = /\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)\)/g,
-    INLINE_CODE_RE    = /`[^`\n]+`/g,
-    FENCE_RE          = /^ {0,3}(`{3,}|~{3,})/;
+    __filename              = fileURLToPath(import.meta.url),
+    ROOT_DIR                = path.resolve(path.dirname(__filename), '../../..'),
+    EXPECTED_SCHEMA         = 'public-manifest.v1',
+    EXPECTED_SPOKE          = 'neomjs/neo-agent-brain',
+    ALWAYS_EXCLUDED_SUBDIRS = ['learn/agentos/measurements/'],
+    UNIX_HOST_PATH_RE       = /(?:^|[\s`'"(=:]|file:\/\/)(\/(?:Users|home)\/(?![<{]|(?:you|user|username)(?:\/|\b))[A-Za-z0-9._-]+\/[^\s`'")>\]]*)/gm,
+    WIN_HOST_PATH_RE        = /(?:^|[\s`'"(=:]|file:\/\/\/?)([A-Za-z]:[\\/]Users[\\/](?![<{]|(?:you|user|username)(?:[\\/]|\b))[A-Za-z0-9._-]+[\\/][^\s`'")>\]]*)/gm,
+    PRIVATE_REPO_RE         = /\bneomjs\/(?:business|neo-stage|neo-pro)\b/gi,
+    REL_LINK_RE             = /\[(?:[^\[\]]|\[[^\]]*\])*\]\(([^)\s]+)\)/g,
+    INLINE_CODE_RE          = /`[^`\n]+`/g,
+    FENCE_RE                = /^ {0,3}(`{3,}|~{3,})/;
 
 /**
  * @summary Every path glob whose modification can change this lint's verdict.
@@ -183,10 +183,21 @@ export function lintPublicDocs({
     if (!Array.isArray(manifest?.entries) || manifest.entries.length === 0) {
         errors.push('entries must be a non-empty array')
     }
+    if (manifest?.excludedDirs !== undefined && !(
+        Array.isArray(manifest.excludedDirs) &&
+        manifest.excludedDirs.every(d => typeof d === 'string' && d.startsWith('learn/') && !d.includes('..') && path.posix.normalize(d) === d)
+    )) {
+        errors.push('excludedDirs must be an array of normalized "learn/..." paths')
+    }
 
     if (errors.length > 0) {
         throw new Error(`[public-docs] ${manifestRelPath} failed header validation:\n  - ${errors.join('\n  - ')}`)
     }
+
+    const excludedPrefixes = [...new Set([
+        ...ALWAYS_EXCLUDED_SUBDIRS,
+        ...(manifest.excludedDirs || []).map(dir => dir.endsWith('/') ? dir : `${dir}/`)
+    ])];
 
     const treePath = path.resolve(root, manifest.treeFile);
     if (!fs.existsSync(treePath)) {
@@ -258,7 +269,7 @@ export function lintPublicDocs({
             continue
         }
 
-        if (EXCLUDED_SUBDIRS.some(prefix => entry.file.startsWith(prefix))) {
+        if (excludedPrefixes.some(prefix => entry.file.startsWith(prefix))) {
             errors.push(`${label}: excluded internal record "${entry.file}" cannot be published`)
         }
 
