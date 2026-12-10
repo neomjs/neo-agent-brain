@@ -374,11 +374,19 @@ export function acquireFileLease({
                         throw new FileLeaseLostError({lockPath, pid, reason: 'lifecycle guard evicted mid-pulse'});
                     }
 
-                    fsImpl.writeFileSync(
-                        lockPath,
-                        JSON.stringify({...holder, lastPulse: new Date(now()).toISOString()}),
-                        {encoding: 'utf8'}
-                    );
+                    const refreshed = JSON.stringify({...holder, lastPulse: new Date(now()).toISOString()});
+
+                    if (
+                        typeof fsImpl.renameSync === 'function'
+                        && typeof fsImpl.mkdirSync === 'function'
+                        && typeof fsImpl.rmSync === 'function'
+                        && typeof fsImpl.statSync === 'function'
+                        && typeof fsImpl.chmodSync === 'function'
+                    ) {
+                        writeFileAtomicSync(lockPath, refreshed, {fsModule: fsImpl, preserveMode: true});
+                    } else {
+                        fsImpl.writeFileSync(lockPath, refreshed, {encoding: 'utf8'});
+                    }
 
                     return {contended: false, held: true};
                 } finally {
@@ -417,10 +425,10 @@ export function acquireFileLease({
     // At most two passes: claim; on EEXIST, guarded inspect + (if reclaimable) unlink + re-claim.
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            fsImpl.writeFileSync(
+            writeExclusiveLeaseSync(
                 lockPath,
                 JSON.stringify({pid, owner, ownerToken: token, ...fields, startedAt, lastPulse: startedAt}),
-                {encoding: 'utf8', flag: 'wx'}
+                fsImpl
             );
             log('INFO', `[file-lease] acquired by ${owner} pid ${pid} (${lockPath})`);
             return makeHandle();
@@ -600,14 +608,123 @@ function checkGuardedLeaseOwnership(current, token, tokenField, flagName) {
     return null;
 }
 
+function buildScratchPath(targetPath) {
+    return `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+}
+
+function isLinkUnsupported(err) {
+    return err?.code === 'ENOTSUP' || err?.code === 'EOPNOTSUPP';
+}
+
+function hasScratchCleanup(fsModule) {
+    return typeof fsModule.rm === 'function' || typeof fsModule.remove === 'function' || typeof fsModule.unlink === 'function';
+}
+
+function hasScratchCleanupSync(fsModule) {
+    return typeof fsModule.rmSync === 'function' || typeof fsModule.removeSync === 'function' || typeof fsModule.unlinkSync === 'function';
+}
+
+async function cleanupScratch(scratchPath, fsModule) {
+    if (typeof fsModule.rm === 'function') {
+        await fsModule.rm(scratchPath, {force: true}).catch(() => {});
+    } else if (typeof fsModule.remove === 'function') {
+        await fsModule.remove(scratchPath).catch(() => {});
+    } else if (typeof fsModule.unlink === 'function') {
+        await fsModule.unlink(scratchPath).catch(() => {});
+    }
+}
+
+function cleanupScratchSync(scratchPath, fsModule) {
+    try {
+        if (typeof fsModule.rmSync === 'function') {
+            fsModule.rmSync(scratchPath, {force: true});
+        } else if (typeof fsModule.removeSync === 'function') {
+            fsModule.removeSync(scratchPath);
+        } else if (typeof fsModule.unlinkSync === 'function') {
+            fsModule.unlinkSync(scratchPath);
+        }
+    } catch {}
+}
+
+/**
+ * @summary Atomically publishes a complete lease payload at `leasePath` without exposing a
+ * transient 0-byte inode: writes to a unique same-directory scratch file, links it onto `leasePath`
+ * (`EEXIST` on contention), and removes the scratch entry in `finally`.
+ * @param {String} leasePath
+ * @param {String} payload
+ * @param {Object} fsModule
+ * @returns {Promise<void>}
+ */
 async function writeExclusiveGuardedLease(leasePath, payload, fsModule) {
     await fsModule.ensureDir(path.dirname(leasePath));
-    await fsModule.writeFile(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+
+    if (typeof fsModule.link !== 'function' || !hasScratchCleanup(fsModule)) {
+        await fsModule.writeFile(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+        return;
+    }
+
+    const scratch = buildScratchPath(leasePath);
+
+    try {
+        await fsModule.writeFile(scratch, payload, {encoding: 'utf8', flag: 'wx'});
+
+        try {
+            await fsModule.link(scratch, leasePath);
+        } catch (err) {
+            if (isLinkUnsupported(err)) {
+                await fsModule.writeFile(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+                return;
+            }
+
+            throw err;
+        }
+    } finally {
+        await cleanupScratch(scratch, fsModule);
+    }
+}
+
+/**
+ * @summary Synchronous mirror of {@link writeExclusiveGuardedLease} used by both
+ * `acquireGuardedFileLeaseSync` and `acquireFileLease`.
+ * @param {String}  leasePath
+ * @param {String}  payload
+ * @param {Object}  fsModule
+ * @param {Object}  [options]
+ * @param {Boolean} [options.ensureDir=false]
+ * @returns {void}
+ */
+function writeExclusiveLeaseSync(leasePath, payload, fsModule, {ensureDir = false} = {}) {
+    if (ensureDir) {
+        fsModule.ensureDirSync(path.dirname(leasePath));
+    }
+
+    if (typeof fsModule.linkSync !== 'function' || !hasScratchCleanupSync(fsModule)) {
+        fsModule.writeFileSync(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+        return;
+    }
+
+    const scratch = buildScratchPath(leasePath);
+
+    try {
+        fsModule.writeFileSync(scratch, payload, {encoding: 'utf8', flag: 'wx'});
+
+        try {
+            fsModule.linkSync(scratch, leasePath);
+        } catch (err) {
+            if (isLinkUnsupported(err)) {
+                fsModule.writeFileSync(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+                return;
+            }
+
+            throw err;
+        }
+    } finally {
+        cleanupScratchSync(scratch, fsModule);
+    }
 }
 
 function writeExclusiveGuardedLeaseSync(leasePath, payload, fsModule) {
-    fsModule.ensureDirSync(path.dirname(leasePath));
-    fsModule.writeFileSync(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
+    writeExclusiveLeaseSync(leasePath, payload, fsModule, {ensureDir: true});
 }
 
 /**
