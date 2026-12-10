@@ -361,7 +361,10 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             emptyEnvFile = path.join(tmpRoot, 'empty.env'),
             observerFile = path.join(tmpRoot, 'independent-observer.mjs'),
             reportFile   = path.join(tmpRoot, 'observer-report.json'),
-            planeRoot    = fs.realpathSync(path.join(REPO_ROOT, '.neo-ai-data'));
+            rawPlaneRoot = path.join(REPO_ROOT, '.neo-ai-data'),
+            planeRoot    = fs.existsSync(rawPlaneRoot)
+                ? fs.realpathSync(rawPlaneRoot)
+                : path.join(fs.realpathSync(REPO_ROOT), '.neo-ai-data');
 
         fs.writeFileSync(emptyEnvFile, '');
 
