@@ -1,32 +1,25 @@
 // Class bootstrap belongs to `daemon.mjs`; this consumed class relies on global Neo.
-import fs                                                                        from 'fs-extra';
-import {spawn}                                                                   from 'child_process';
-import net                                                                       from 'net';
-import path                                                                      from 'path';
-import Base                                                                      from 'neo.mjs/src/core/Base.mjs';
-import ClassSystemUtil                                                           from 'neo.mjs/src/util/ClassSystem.mjs';
-import AiConfig                                                                  from '../../config.mjs';
-import {createIdentityPublicationClient}                                         from '../../services/shared/identityPublicationClient.mjs';
-import {normalizeSeatPlaneTarget, normalizeSecureMcpEndpoint, planeMcpResources} from '../../services/fleet/mcpWireParsing.mjs';
+import fs              from 'fs-extra';
+import net             from 'net';
+import path            from 'path';
+import ClassSystemUtil from 'neo.mjs/src/util/ClassSystem.mjs';
+import AiConfig        from '../../config.mjs';
+import OrchestratorBase, {
+    pruneOldDailyLogs,
+    rotateLogFileIfNewDay
+} from './OrchestratorBase.mjs';
 import HealthService, {
     createEmbeddingProbeTimeoutError
 }                      from '../../services/memory-core/HealthService.mjs';
 import SQLite          from '../../graph/storage/SQLite.mjs';
-import MaintenanceBackpressureService, {
-    DEFAULT_HEAVY_MAINTENANCE_TASK_NAMES,
-    DEFAULT_GOLDEN_PATH_DEPENDENCY_TASK_NAMES
-} from './services/MaintenanceBackpressureService.mjs';
-import {buildConfiguredTaskDefinitions as buildConfiguredTaskDefinitionsImport}   from './services/ConfiguredTaskDefinitionsService.mjs';
 import {
     describeMemoryWindowReachability,
     describeSaturationThresholdDomain
 }                                                                                from './services/memoryPressureDisposition.mjs';
-import PrimaryRepoSyncService                                                     from './services/PrimaryRepoSyncService.mjs';
 import TenantRepoSyncService                                                      from './services/TenantRepoSyncService.mjs';
 import {getDueTask as summaryGetDueTaskImport}                                    from './scheduling/summary.mjs';
 import {getDueTask as backupGetDueTaskImport}                                     from './scheduling/backup.mjs';
 import {getDueTask as graphLogCompactionGetDueTaskImport}                         from './scheduling/graphLogCompaction.mjs';
-import {getDueTask as primaryDevSyncGetDueTaskImport}                             from './scheduling/primaryDevSync.mjs';
 import {getDueTask as goldenPathGetDueTaskImport}                                 from './scheduling/goldenPath.mjs';
 import {getDueTask as dreamGetDueTaskImport}                                      from './scheduling/dream.mjs';
 import {getDueTask as embedDrainLivenessWatchdogGetDueTaskImport}                 from './scheduling/embedDrainLivenessWatchdog.mjs';
@@ -42,8 +35,6 @@ import {readWakeRecord}                                                         
 import OperatorPresenceService                                                    from '../../services/memory-core/OperatorPresenceService.mjs';
 import RequestContextService                                                      from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {normalizeAgentIdentityNodeId}                                             from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import TaskStateService                                                           from './services/TaskStateService.mjs';
-import ProcessSupervisorService                                                   from './services/ProcessSupervisorService.mjs';
 import DeploymentRuntimeAccessService                                             from './services/DeploymentRuntimeAccessService.mjs';
 import DeploymentStateBridgeService                                               from './services/DeploymentStateBridgeService.mjs';
 import RecoveryActuatorService                                                    from './services/RecoveryActuatorService.mjs';
@@ -93,43 +84,24 @@ import {
     createLiveKbDeadElementGatherer,
     readLiveKbDeadElements
 } from './services/kbDeadElementGatherer.mjs';
-import {createRemDigestion}    from '../../../src/evolution/createRemDigestion.mjs';
-import ConceptDiscoveryService from '../../services/ingestion/ConceptDiscoveryService.mjs';
-import SwarmHeartbeatService   from './services/SwarmHeartbeatService.mjs';
-import GoldenPathSynthesizer   from '../../services/graph/GoldenPathSynthesizer.mjs';
-import {
-    collectFocusV1Projection,
-    writeFocusV1Projection
-} from '../../services/graph/focusV1Section.mjs';
+import {createRemDigestion}                           from '../../../src/evolution/createRemDigestion.mjs';
+import ConceptDiscoveryService                        from '../../services/ingestion/ConceptDiscoveryService.mjs';
+import SwarmHeartbeatService                          from './services/SwarmHeartbeatService.mjs';
+import GoldenPathSynthesizer                          from '../../services/graph/GoldenPathSynthesizer.mjs';
 import {getDueTask as tenantRepoSyncGetDueTaskImport} from './scheduling/tenantRepoSync.mjs';
-import {TASK_REGISTRY}                                from './scheduling/registry.mjs';
-import {
-    buildOrchestratorSchedulingOptions,
-    runSchedulingPipeline
-} from './scheduling/pipeline.mjs';
-import {DEFAULT_SCRIPT_DIR} from './taskDefinitions.mjs';
-import {
-    AUXILIARY_TASK_REGISTRY,
-    buildAuthorityReceipt as buildTaskAuthorityReceipt,
-    CONTINUOUS_TASK_REGISTRY,
-    INTERNAL_TASK_REGISTRY,
-    isTaskOwnedByProfile,
-    partitionRegistryByAuthority,
-    resolveAuthorityClassOwner
-} from './taskAuthority.mjs';
-import {acquireAuthorityLease, authorityLeaseFilename} from './authorityLease.mjs';
-import {FileLeaseLostError}                            from '../shared/fileLease.mjs';
-import {writeBootIdentityFact}                         from './services/bootIdentityFactStore.mjs';
+import {authorityLeaseFilename}                       from './authorityLease.mjs';
+import {FileLeaseLostError}                           from '../shared/fileLease.mjs';
+import {writeBootIdentityFact}                        from './services/bootIdentityFactStore.mjs';
 import {
     getProviderActivityMetrics,
     PROVIDER_ACTIVITY_PRODUCER_TTL_MS
 } from '../../services/shared/providerActivityLedger.mjs';
-import {inspectProviderActivityStatus}                 from '../../services/shared/providerActivityStatusStore.mjs';
-import {
-    inspectHeavyMaintenanceLeaseSync,
-    withHeavyMaintenanceLease
-} from './services/heavyMaintenanceLeasePrimitives.mjs';
+import {inspectProviderActivityStatus} from '../../services/shared/providerActivityStatusStore.mjs';
+import {withHeavyMaintenanceLease}     from './services/heavyMaintenanceLeasePrimitives.mjs';
+
 import {resolveCloudOnlyDefault} from './services/deploymentDurabilityPosture.mjs';
+
+export {pruneOldDailyLogs, rotateLogFileIfNewDay};
 
 /**
  * Stable waiter identity for the provider-residency repair actuator.
@@ -158,24 +130,6 @@ export async function initializeDatabaseSelfBootstrap(dbPath) {
 }
 
 /**
- * Resolves a deployment-aware boolean toggle from `AiConfig.orchestrator.localOnly[key]`.
- * `null` or missing keys mean "use the deployment-profile default" (local = enabled,
- * cloud = disabled); explicit `true`/`false` overrides. Missing-key fallback keeps
- * gitignored operator configs safe when a newly tracked template key is introduced.
- *
- * @param {String} key
- * @returns {Boolean}
- */
-function resolveLocalDeploymentDefault(cfg) {
-    if (cfg != null) return cfg;
-    return AiConfig.orchestrator.deploymentMode !== 'cloud';
-}
-
-function resolveDeploymentEnabled(key) {
-    return resolveLocalDeploymentDefault(AiConfig.orchestrator.localOnly[key]);
-}
-
-/**
  * Resolves a cloud-deployment-aware boolean toggle from `AiConfig.orchestrator.cloudOnly[key]`.
  * Inverse of `resolveDeploymentEnabled`: `null` in cloudOnly means "use the deployment-profile
  * default" (cloud = enabled, local = disabled); explicit `true`/`false` overrides. Used for
@@ -191,112 +145,38 @@ export function resolveCloudOnlyEnabled(key) {
     return resolveCloudOnlyDefault(AiConfig.orchestrator.cloudOnly[key], AiConfig.orchestrator.deploymentMode);
 }
 
-const LOG_RETENTION_DAYS = 30;
-
 /**
- * @summary Rotates a daemon log file when its mtime falls on a prior calendar day.
+ * @summary Container-plane Neo daemon class for Agent OS maintenance scheduling.
  *
- * Renames the previous-day file to `<logFile>.YYYY-MM-DD` so the active file only ever holds the
- * current day's lines — bounding the otherwise-unbounded growth (the orchestrator polls every few
- * seconds, so its `writeLog` reliably triggers this once per day). Best-effort: failures are
- * swallowed — log integrity must never gate daemon liveness (mirrors the embed/message/wake daemons).
- * @param {String} logFile Active log file path.
- * @returns {void}
- */
-export function rotateLogFileIfNewDay(logFile) {
-    if (!logFile || !fs.existsSync(logFile)) return;
-
-    try {
-        const fileDay  = fs.statSync(logFile).mtime.toISOString().split('T')[0],
-              todayDay = new Date().toISOString().split('T')[0];
-
-        if (fileDay !== todayDay) {
-            fs.renameSync(logFile, `${logFile}.${fileDay}`);
-        }
-    } catch (e) {
-        // Best-effort; the daemon stays alive even if rotation fails.
-    }
-}
-
-/**
- * @summary Prunes archived daemon log files older than the retention window.
- *
- * Deletes `<baseName>.*` archives (e.g. `orchestrator.log.2026-05-01`) whose mtime is older than
- * `retentionDays`, leaving the active `<baseName>` untouched. Best-effort; runs once at startup.
- * @param {Object} options
- * @param {String} options.dir Daemon data directory.
- * @param {String} options.baseName Active log file name (archives are `<baseName>.*`).
- * @param {Number} [options.retentionDays=LOG_RETENTION_DAYS] Days of archives to keep.
- * @returns {void}
- */
-export function pruneOldDailyLogs({dir, baseName, retentionDays = LOG_RETENTION_DAYS}) {
-    if (!dir || !baseName) return;
-
-    const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-
-    try {
-        for (const entry of fs.readdirSync(dir)) {
-            if (!entry.startsWith(`${baseName}.`) || entry === baseName) continue;
-
-            const fullPath = path.join(dir, entry);
-
-            try {
-                if (fs.statSync(fullPath).mtime.getTime() < cutoff) {
-                    fs.unlinkSync(fullPath);
-                }
-            } catch (e) {
-                // Per-entry failure is non-fatal.
-            }
-        }
-    } catch (e) {
-        // Directory-listing failure is non-fatal.
-    }
-}
-
-/**
- * @summary Neo daemon class for Agent OS maintenance scheduling.
- *
- * The process wrapper lives in `daemon.mjs`; cadence decisions and descriptor
- * dispatch live in `scheduling/*`. This class keeps boot, continuous-daemon
- * supervision, and the timer loop thin.
+ * Extends {@link Neo.ai.daemons.OrchestratorBase} with container-plane capabilities
+ * (graph storage, Chroma, container health/recovery, tenant repo sync, REM digestion,
+ * and Golden Path synthesis). `host-edge` processes use `OrchestratorBase` directly so
+ * importing the daemon never pulls container-plane stores or MCP server loggers.
  *
  * @class Neo.ai.daemons.Orchestrator
- * @extends Neo.core.Base
+ * @extends Neo.ai.daemons.OrchestratorBase
  * @singleton
  * @see ai/daemons/orchestrator/daemon.mjs
+ * @see ai/daemons/orchestrator/OrchestratorBase.mjs
  * @see ai/daemons/orchestrator/scheduling/summary.mjs
  * @see ai/services/memory-core/HealthService.mjs#recordTaskOutcome
  * @see learn/agentos/v13-path.md
  */
-export class Orchestrator extends Base {
+export class Orchestrator extends OrchestratorBase {
     static config = {
         className                        : 'Neo.ai.daemons.Orchestrator',
         singleton                        : true,
-        processSupervisorService_        : null,
         deploymentRuntimeAccessService_  : null,
         deploymentStateBridgeService_    : null,
-        recoveryActuatorService_         : null,
         containerHealthDiagnosisService_ : null,
         containerHealthControllerService_: null,
         diskPressureDefectService_       : null,
         identityPublicationDefectService_: null,
         dataRecoveryActuatorService_     : null,
         dataIntegrityDiagnosisService_   : null,
-        maintenanceBackpressureService_  : MaintenanceBackpressureService,
-        // null = "resolve from the owning config leaf on read" (see beforeGetDataDir): a leaf
-        // value in this static block would freeze at module load, not at the use site.
-        dataDir_                        : null,
-        // Same contract as dataDir_: the singleton is constructed during module import, so a
-        // class-field leaf read would still be a module-load capture.
-        dbPath_                   : null,
-        taskDefinitions_          : null,
-        taskStateService_         : TaskStateService,
-        healthService_            : HealthService,
-        spawnFn_                  : spawn,
-        heavyMaintenanceLeasePath_: null
+        healthService                    : HealthService
     }
 
-    primaryRepoSyncService   = PrimaryRepoSyncService
     tenantRepoSyncService    = TenantRepoSyncService
     /** @summary Defers community storage imports until this authority owns an executing task. */
     communityReconciliationService = {
@@ -320,40 +200,20 @@ export class Orchestrator extends Base {
     summaryGetDueTask        = summaryGetDueTaskImport
     backupGetDueTask         = backupGetDueTaskImport
     graphLogCompactionGetDueTask = graphLogCompactionGetDueTaskImport
-    primaryDevSyncGetDueTask = primaryDevSyncGetDueTaskImport
     tenantRepoSyncGetDueTask = tenantRepoSyncGetDueTaskImport
     dreamGetDueTask          = dreamGetDueTaskImport
     goldenPathGetDueTask     = goldenPathGetDueTaskImport
     embedDrainLivenessWatchdogGetDueTask = embedDrainLivenessWatchdogGetDueTaskImport
     datedItemsOverdueGetDueTask          = datedItemsOverdueGetDueTaskImport
-    buildConfiguredTaskDefinitionsService = buildConfiguredTaskDefinitionsImport
-    inspectHeavyMaintenanceLeaseFn = inspectHeavyMaintenanceLeaseSync
     recordBootIdentityFactFn       = recordBootIdentityFact
 
-    isPolling                     = false
-    pollHandle                    = null
-    db                            = null
-    logFile                       = null
-    stateFile                     = null
-    authorityProfile              = null
-    authorityReceipt              = null
-    authorityReceiptFile          = null
-    primaryDevSyncRootsConfig     = null
-    maintenanceDeferralLogKeys    = null
     embeddingAuthorizationFlight  = null
-    focusV1ProjectionCollector    = null
-    focusV1ProjectionFlight       = null
-    lastFocusV1ProjectionAt       = 0
-    heavyMaintenanceTaskNames     = DEFAULT_HEAVY_MAINTENANCE_TASK_NAMES
-    goldenPathDependencyTaskNames = DEFAULT_GOLDEN_PATH_DEPENDENCY_TASK_NAMES
     /** @summary The session-rotation lane's logged wait reason per receipt, kept across passes. */
     rotationWaitsLogged           = new Map()
 
-    processSupervisorWriteLog = (level, msg) => this.writeLog(level, msg)
     deploymentRuntimeAccessWriteLog  = (level, msg) => this.writeLog(level, msg)
     deploymentStateBridgeWriteLog    = (level, msg) => this.writeLog(level, msg)
     containerHealthControllerWriteLog = (level, msg) => this.writeLog(level, msg)
-    maintenanceBackpressureWriteLog = (level, msg) => this.writeLog(level, msg)
 
     /**
      * @summary One-shot active alarm dispatcher for the embed-drain liveness watchdog.
@@ -556,45 +416,6 @@ export class Orchestrator extends Base {
             readRotationRecord         : readWakeRecord,
             waitsLogged                : this.rotationWaitsLogged
         })
-    }
-
-    /**
-     * @summary Resolves the runtime-state directory from the owning config leaf when no explicit
-     * value was set — a per-read use-site resolution, never a module-load capture.
-     * @param {String|null} value
-     * @returns {String}
-     */
-    beforeGetDataDir(value) {
-        return value ?? AiConfig.orchestrator.dataDir
-    }
-
-    /**
-     * @summary Resolves the graph database path from the owning config leaf when no explicit value
-     * was set, preserving Provider refreshes before orchestrator start.
-     * @param {String|null} value
-     * @returns {String}
-     */
-    beforeGetDbPath(value) {
-        return value ?? AiConfig.orchestrator.dbPath
-    }
-
-    /**
-     * @param {Neo.ai.daemons.services.ProcessSupervisorService|Object|null} value
-     * @returns {Neo.ai.daemons.services.ProcessSupervisorService}
-     */
-    beforeSetProcessSupervisorService(value) {
-        return ClassSystemUtil.beforeSetInstance(value, ProcessSupervisorService, {
-            // Resolved at the use site and injected across the narrow construction seam
-            // (ADR-0019 [not-ticket-ref: decision-record authority] §5.1/§5.5). The supervisor never reads the env var itself.
-            supervisedTaskHeapMb   : AiConfig.orchestrator.supervisedTaskHeapMb,
-            dataDir                : this.dataDir,
-            taskDefinitions        : this.getAuthorityScopedTaskDefinitions(),
-            taskStateService       : this.taskStateService,
-            healthService          : this.healthService,
-            recoveryActuatorService: this.recoveryActuatorService,
-            writeLog               : this.processSupervisorWriteLog,
-            spawnFn                : this.spawnFn
-        });
     }
 
     /**
@@ -933,19 +754,6 @@ export class Orchestrator extends Base {
             // Observability must never take down the actuator it observes.
             this.writeLog('ERROR', `[Orchestrator] Provider-residency deferral record failed: ${error.message}`)
         }
-    }
-
-    beforeSetMaintenanceBackpressureService(value) {
-        return ClassSystemUtil.beforeSetInstance(value, MaintenanceBackpressureService, {
-            heavyMaintenanceTaskNames    : this.heavyMaintenanceTaskNames,
-            goldenPathDependencyTaskNames: this.goldenPathDependencyTaskNames,
-            heavyMaintenanceLeasePath    : this.heavyMaintenanceLeasePath,
-            dataDir                      : this.dataDir,
-            taskStateService             : this.taskStateService,
-            healthService                : this.healthService,
-            taskDefinitions              : this.taskDefinitions,
-            writeLog                     : this.maintenanceBackpressureWriteLog
-        });
     }
 
     /**
@@ -1589,9 +1397,8 @@ export class Orchestrator extends Base {
 
     afterSetDataDir(value, oldValue) {
         if (oldValue === undefined) return;
-        this.processSupervisorService.dataDir          = value;
-        this.recoveryActuatorService.dataDir           = value;
-        this.maintenanceBackpressureService.dataDir    = value;
+        super.afterSetDataDir(value, oldValue);
+        if (this.recoveryActuatorService) this.recoveryActuatorService.dataDir = value;
         // The bridge derives its heal-ledger dir from dataDir at construction — keep it coherent when dataDir
         // changes at runtime, else the actuator writes the NEW ledger while the bridge keeps reading the OLD one.
         if (this.deploymentStateBridgeService) {
@@ -1604,27 +1411,8 @@ export class Orchestrator extends Base {
         if (this.diskPressureDefectService) this.diskPressureDefectService.stateDir = value;
         if (this.identityPublicationDefectService) this.identityPublicationDefectService.stateDir = value;
     }
-    afterSetTaskDefinitions(value, oldValue) {
-        if (oldValue === undefined) return;
-        this.processSupervisorService.taskDefinitions       = this.getAuthorityScopedTaskDefinitions(value);
-        this.maintenanceBackpressureService.taskDefinitions = value;
-    }
-    // Service-graph reconciliation, not arbitrary circular wiring: the supervisor needs the actuator to
-    // route its escalate-only diagnoses (a failed maintenance task), and the actuator needs the supervisor
-    // to execute restart/recover actions. Each setter back-links the other so either arrival order
-    // converges to the same bidirectional pair.
-    afterSetProcessSupervisorService(value, oldValue) {
-        if (this.recoveryActuatorService) {
-            this.recoveryActuatorService.processSupervisorService = value;
-            if (value) {
-                value.recoveryActuatorService = this.recoveryActuatorService;
-            }
-        }
-    }
     afterSetRecoveryActuatorService(value, oldValue) {
-        if (this.processSupervisorService) {
-            this.processSupervisorService.recoveryActuatorService = value;
-        }
+        super.afterSetRecoveryActuatorService(value, oldValue);
         // Arrival-order independence, same contract as the supervisor back-link above: the controller is
         // constructed after the actuator, but a runtime actuator swap must reach it too — a controller
         // holding a stale actuator would route into an envelope nothing else is counting against.
@@ -1634,17 +1422,10 @@ export class Orchestrator extends Base {
     }
     afterSetTaskStateService(value, oldValue) {
         if (oldValue === undefined) return;
-        this.processSupervisorService.taskStateService       = value;
-        this.maintenanceBackpressureService.taskStateService = value;
+        super.afterSetTaskStateService(value, oldValue);
         if (this.deploymentStateBridgeService) {
             this.deploymentStateBridgeService.taskStateService = value;
         }
-    }
-    afterSetHealthService(value, oldValue) {
-        if (oldValue === undefined) return;
-        this.processSupervisorService.healthService       = value;
-        this.recoveryActuatorService.healthService        = value;
-        this.maintenanceBackpressureService.healthService = value;
     }
     afterSetDeploymentRuntimeAccessService(value, oldValue) {
         if (this.recoveryActuatorService) {
@@ -1659,16 +1440,7 @@ export class Orchestrator extends Base {
             this.deploymentStateBridgeService.diagnosisService = value;
         }
     }
-    afterSetSpawnFn(value, oldValue) {
-        if (oldValue === undefined) return;
-        this.processSupervisorService.spawnFn = value;
-    }
-    afterSetHeavyMaintenanceLeasePath(value, oldValue) {
-        if (oldValue === undefined) return;
-        this.maintenanceBackpressureService.heavyMaintenanceLeasePath = value;
-    }
 
-    get swarmHeartbeatIdentity()      { return process.env.NEO_AGENT_IDENTITY?.trim() || undefined; }
     get swarmHeartbeatExplicitTargets() {
         const raw = AiConfig.orchestrator.swarmHeartbeat.targets;
         if (!raw) return null;
@@ -1678,20 +1450,13 @@ export class Orchestrator extends Base {
 
     get kbSyncEnabled()                  { return resolveCloudOnlyEnabled('kbSyncEnabled');                   }
     get corpusProjectionEnabled()        { return AiConfig.orchestrator.corpusProjection.enabled;             }
-    get primaryDevSyncEnabled()          { return resolveDeploymentEnabled('primaryDevSyncEnabled');          }
     get tenantRepoSyncEnabled()          { return resolveCloudOnlyEnabled('tenantRepoSyncEnabled');           }
     get composeServiceRecoveryEnabled()  { return resolveCloudOnlyEnabled('composeServiceRecoveryEnabled');   }
-    get chromaDaemonEnabled()            { return resolveDeploymentEnabled('chromaDaemonEnabled');            }
-    get bridgeDaemonEnabled()            { return resolveDeploymentEnabled('bridgeDaemonEnabled');            }
-    get neuralLinkBridgeEnabled()        { return resolveDeploymentEnabled('neuralLinkBridgeEnabled');        }
-    get embedDaemonEnabled()             { return resolveDeploymentEnabled('embedDaemonEnabled');             }
-    get messageDaemonEnabled()           { return resolveDeploymentEnabled('messageDaemonEnabled');           }
     get embedDrainLivenessWatchdogWalDir()      { return memoryCoreConfig.memoryWal.dir; }
     get embedDrainLivenessWatchdogThresholdMs() { return memoryCoreConfig.memoryWal.embedDrainStallThresholdMs; }
     get remConsolidationWatchdogRunStateDir()   { return memoryCoreConfig.remRunStateDir; }
     get remConsolidationWatchdogThresholdMs()   { return memoryCoreConfig.remConsolidationStallThresholdMs; }
     get datedItemsSourcePath()                  { return memoryCoreConfig.datedItemsSourcePath; }
-    get heavyMaintenanceStarvationDegradeAfterMs() { return AiConfig.orchestrator.heavyMaintenanceLease.starvationDegradeAfterMs; }
     /** @summary The Memory Core compose-service id targeted by data-integrity diagnoses. */
     get dataIntegrityServiceId() { return 'mc-server'; }
     /**
@@ -1793,36 +1558,11 @@ export class Orchestrator extends Base {
             };
         };
     }
-    get swarmHeartbeatEnabled()          { return resolveDeploymentEnabled('swarmHeartbeatEnabled');          }
-    get goldenPathRepoEnrichmentEnabled(){ return resolveDeploymentEnabled('goldenPathRepoEnrichmentEnabled');}
     get graphLogCompactionEnabled()      { return AiConfig.orchestrator.graphLogCompaction.enabled;      }
     // local-only lane: the aggregation reads checkout-bound sources (resources/content, git log origin/dev,
     // learn/agentos/decisions), so it is disabled in a cloud profile. Runs only when the deployment allows it
     // AND the opt-in is set — both resolved leaves read at the use site.
     get temporalSummaryEnabled()         { return resolveCloudOnlyEnabled('temporalSummaryEnabled') && AiConfig.temporalSummary.aggregationEnabled; }
-    get neuralLinkBridgeLivenessTimeoutMs() { return AiConfig.orchestrator.neuralLinkBridge.livenessProbeTimeoutMs; }
-
-    /**
-     * @summary Returns the entrypoint-resolved authority profile. Before `start()` captures
-     * the leaf, construction-time service wiring reads the same Tier-1 value directly.
-     * @returns {String}
-     */
-    getResolvedAuthorityProfile() {
-        return this.authorityProfile ?? AiConfig.orchestrator.authorityProfile
-    }
-
-    /**
-     * @summary Resolves whether this orchestrator role owns one task's canonical class.
-     * Profile routing is strict; per-lane enable flags cannot transfer ownership.
-     * @param {String} taskName Stable orchestrator task name.
-     * @returns {Boolean}
-     */
-    isTaskAuthorityOwned(taskName) {
-        return isTaskOwnedByProfile({
-            profile: this.getResolvedAuthorityProfile(),
-            taskName
-        });
-    }
 
     /**
      * @summary Opens the graph database only for roles that own graph-backed plane work.
@@ -1843,267 +1583,20 @@ export class Orchestrator extends Base {
     }
 
     /**
-     * @summary Returns the enabled continuous children owned by this role.
-     *
-     * Registry presence supplies identity/classification; the existing AiConfig getter
-     * supplies enablement. Both must pass, preventing an authority profile from reviving
-     * a lane whose deployment-mode toggle disabled it.
-     *
-     * @param {Object} [taskDefinitions=this.taskDefinitions] Built task table.
-     * @returns {String[]}
-     */
-    getEnabledContinuousTaskNames(taskDefinitions = this.taskDefinitions) {
-        return CONTINUOUS_TASK_REGISTRY
-            .filter(descriptor => taskDefinitions?.[descriptor.taskName])
-            .filter(descriptor => !descriptor.enabledBy || Boolean(this[descriptor.enabledBy]))
-            .filter(descriptor => this.isTaskAuthorityOwned(descriptor.taskName))
-            .map(descriptor => descriptor.taskName);
-    }
-
-    /**
-     * @summary Projects the full task-definition map to the subset this role may
-     * supervise or recover.
-     *
-     * Scheduled definitions follow authority directly. Continuous children additionally
-     * honor their enable gate; the auxiliary Chroma-defrag child follows Chroma's actual
-     * supervision eligibility. This keeps PID recovery from crossing the authority split
-     * before the first poll.
-     *
-     * @param {Object} [taskDefinitions=this.taskDefinitions] Full task table.
-     * @returns {Object}
-     */
-    getAuthorityScopedTaskDefinitions(taskDefinitions = this.taskDefinitions) {
-        if (!taskDefinitions) {
-            return {};
-        }
-
-        const continuousNames        = new Set(CONTINUOUS_TASK_REGISTRY.map(({taskName}) => taskName));
-        const enabledContinuousNames = new Set(this.getEnabledContinuousTaskNames(taskDefinitions));
-
-        return Object.fromEntries(Object.entries(taskDefinitions).filter(([taskName]) => {
-            if (!this.isTaskAuthorityOwned(taskName)) {
-                return false;
-            }
-            if (continuousNames.has(taskName)) {
-                return enabledContinuousNames.has(taskName);
-            }
-            if (taskName === 'chromaDefrag') {
-                return enabledContinuousNames.has('chroma');
-            }
-            return true;
-        }));
-    }
-
-    /**
-     * @summary Splits the scheduled registry into the lanes this role runs and the lanes it
-     * deliberately does not, in ONE pass.
-     *
-     * Both halves matter and only one was ever produced. The complement — the capabilities this
-     * role is dropping — existed solely as an `active` flag inside the authority receipt, which is
-     * written to disk and never read back, so a dropped lane with no running replacement announced
-     * itself nowhere.
-     *
-     * @returns {{scheduled: Object[], disabled: Object[]}}
-     */
-    getAuthorityRegistryPartition() {
-        return partitionRegistryByAuthority({
-            profile : this.getResolvedAuthorityProfile(),
-            registry: TASK_REGISTRY
-        });
-    }
-
-    /**
-     * @summary Returns the scheduled descriptor registry owned by this role.
-     *
-     * Delegates to {@link getAuthorityRegistryPartition} rather than filtering separately: a
-     * complement computed by a second traversal is one edit away from disagreeing with this one,
-     * and a lane that fell out of both would be neither run nor announced.
-     * @returns {Object[]}
-     */
-    getAuthorityScheduledRegistry() {
-        return this.getAuthorityRegistryPartition().scheduled;
-    }
-
-    /**
-     * @summary Builds the one-line startup statement of which lanes this role is NOT running.
-     *
-     * A capability this process drops is currently invisible: the authority receipt records it and
-     * nothing reads the receipt, so a machine can run for hours with its scheduler correctly
-     * declining graph work while nothing elsewhere picks that work up. There is no signal at the
-     * moment the gap opens, which is when it is cheap to notice.
-     *
-     * **Deliberately bounded to what this process can honestly assert.** The line names the lanes
-     * and the role that owns each, and stops there — it does NOT claim the owning role is running.
-     * A graphless host edge cannot probe the container plane it is forbidden to open, so a
-     * "replacement is live" check from here would either be a guess or a boundary violation. The
-     * honest form is "I am not running X; container-plane owns it", which is enough for an operator
-     * to ask the next question, and is true regardless of what else is up.
-     *
-     * @returns {String|null} The message, or null when this role owns every lane (`legacy-mixed`).
-     */
-    buildDisabledLaneAnnouncement() {
-        const {disabled} = this.getAuthorityRegistryPartition();
-
-        if (disabled.length === 0) {
-            return null;
-        }
-
-        const byOwner = new Map();
-
-        for (const {authorityClass, taskName} of disabled) {
-            // Derived, never a literal. A `shared-primitive → container-plane` constant here would
-            // be correct only while the topology has exactly two roles, and it would encode that
-            // assumption in presentation logic where nobody would look for it — still producing a
-            // confident answer after a third role made it wrong.
-            const owner = resolveAuthorityClassOwner({authorityClass});
-
-            byOwner.set(owner, [...(byOwner.get(owner) || []), taskName]);
-        }
-
-        const groups = [...byOwner.entries()]
-            .map(([owner, tasks]) => `${owner} owns ${tasks.sort().join(', ')}`)
-            .join('; ');
-
-        return `[Orchestrator] Not running ${disabled.length} lane(s) this role does not own — ${groups}. ` +
-            'This process does not verify that the owning role is live.';
-    }
-
-    /**
-     * @summary Emits {@link buildDisabledLaneAnnouncement} once, at startup.
-     * WARN rather than INFO: a dropped capability with no confirmed owner is the condition an
-     * operator needs to see, and it is emitted exactly once per boot so it cannot become the next
-     * drumbeat this ticket exists to remove.
+     * @summary Wires container-plane services ahead of child PID recovery during `start()`.
      * @returns {void}
+     * @protected
      */
-    announceDisabledLanes() {
-        const message = this.buildDisabledLaneAnnouncement();
-
-        message && this.writeLog('WARN', message);
-    }
-
-    /**
-     * @summary Projects persisted task state to this role's owned task set.
-     *
-     * A host-edge cutover reuses the former mixed supervisor's data directory. Filtering
-     * prevents stale plane-task `running` flags from backpressuring host-only work after
-     * PID recovery has correctly stopped adopting those plane children.
-     *
-     * @returns {Object}
-     */
-    getAuthorityTaskState() {
-        const state      = this.taskStateService.getState();
-        const ownedNames = new Set([
-            ...this.getAuthorityScheduledRegistry().map(({taskName}) => taskName),
-            ...Object.keys(this.getAuthorityScopedTaskDefinitions())
-        ]);
-
-        return Object.fromEntries(
-            Object.entries(state).filter(([taskName]) => ownedNames.has(taskName))
-        );
-    }
-
-    /**
-     * @summary Audits the canonical topology and builds this role's machine-readable
-     * ownership receipt. Unknown profiles, unclassified lanes, gaps, and duplicates throw.
-     * @returns {Object}
-     */
-    createAuthorityReceipt() {
-        return buildTaskAuthorityReceipt({
-            profile           : this.getResolvedAuthorityProfile(),
-            auxiliaryRegistry : AUXILIARY_TASK_REGISTRY,
-            continuousRegistry: CONTINUOUS_TASK_REGISTRY,
-            scheduledRegistry : TASK_REGISTRY,
-            internalRegistry  : INTERNAL_TASK_REGISTRY
-        });
-    }
-
-    /**
-     * @summary Persists the already-audited, secret-free authority receipt before any
-     * child recovery, database initialization, or polling begins.
-     * @returns {void}
-     */
-    writeAuthorityReceipt() {
-        this.authorityReceipt = {
-            ...this.authorityReceipt,
-            generatedAt: new Date().toISOString()
-        };
-        fs.writeJsonSync(this.authorityReceiptFile, this.authorityReceipt, {spaces: 2});
-    }
-
-    /**
-     * @summary Delegates config-backed task-table construction to the orchestrator task builder.
-     * @param {Object} options
-     * @param {String} options.scriptDir Script directory.
-     * @param {String} options.nodeBin Node executable.
-     * @returns {Object}
-     */
-    buildConfiguredTaskDefinitions({scriptDir, nodeBin}) {
-        return this.buildConfiguredTaskDefinitionsService({
-            scriptDir,
-            nodeBin,
-            neuralLinkBridgeLivenessTimeoutMs: this.neuralLinkBridgeLivenessTimeoutMs
-        });
-    }
-
-    /** @summary Starts the orchestrator timer loop after the wrapper selects this process. */
-    async start(options = {}) {
-        if (this.isPolling) {
-            this.writeLog('INFO', '[Orchestrator] Already polling; start() is a no-op.');
-            return;
-        }
-
-        this.authorityProfile = AiConfig.orchestrator.authorityProfile;
-        this.authorityReceipt = this.createAuthorityReceipt();
-
-        const scriptDir = options.scriptDir || DEFAULT_SCRIPT_DIR;
-        const dataDir   = options.dataDir   || AiConfig.orchestrator.dataDir;
-
-        this.dataDir                   = dataDir;
-        this.taskDefinitions   = options.taskDefinitions || this.buildConfiguredTaskDefinitions({
-            scriptDir,
-            nodeBin: options.nodeBin || process.argv[0]
-        });
-
-        this.dbPath                    = options.dbPath   || AiConfig.orchestrator.dbPath;
-        this.logFile                   = options.logFile  || path.join(dataDir, 'orchestrator.log');
-        this.stateFile                 = options.stateFile || path.join(dataDir, 'orchestrator-state.json');
-        this.authorityReceiptFile       = options.authorityReceiptFile || path.join(dataDir, 'orchestrator-authority.json');
-        this.heavyMaintenanceLeasePath = options.heavyMaintenanceLeasePath ?? this.heavyMaintenanceLeasePath;
-        this.primaryDevSyncRootsConfig = options.primaryDevSyncRootsConfig !== undefined
-            ? options.primaryDevSyncRootsConfig
-            : AiConfig.orchestrator.devSyncRoots;
-        this.maintenanceDeferralLogKeys = new Set();
+    initPlaneServices() {
         this._chromaDefragPending  = false;
         this._chromaDefragInFlight = false;
-
-        fs.ensureDirSync(this.dataDir);
-
-        // The CLI boot claims the lease ahead of the legacy PID singleton and passes it in; the
-        // standalone seam acquires here. Either way the lease precedes the receipt write: a
-        // refused boot leaves the plane exactly as it found it.
-        this.authorityLease = options.authorityLease
-            ?? this.acquireRoleLease({dataDir: this.dataDir, factory: options.authorityLeaseFactory});
-        process.once('exit', () => this.authorityLease?.release());
-
-        this.writeAuthorityReceipt();
-
-        // Prune stale daily-rotated archives so the data dir doesn't accrue them unboundedly.
-        pruneOldDailyLogs({dir: path.dirname(this.logFile), baseName: path.basename(this.logFile)});
-
-        this.taskStateService.configure({
-            stateFile      : this.stateFile,
-            taskDefinitions: this.taskDefinitions,
-            writeLogFn     : this.writeLog.bind(this)
-        });
 
         // The session-rotation lane signs and sends from this process, so the sender takes the same
         // attempt bound the Memory Core entrypoint gives it (by reference: see Memory Core's `boot`).
         WebhookDeliveryService.configure(AiConfig.orchestrator.wakeDispatch);
 
         this.initBootIdentitySource();
-        this.initFocusV1ProjectionCollector();
 
-        this.processSupervisorService = {};
         this.deploymentRuntimeAccessService = {};
         this.containerHealthDiagnosisService = {};
         this.deploymentStateBridgeService = {};
@@ -2115,8 +1608,14 @@ export class Orchestrator extends Base {
         this.identityPublicationDefectService = {};
         this.dataRecoveryActuatorService = {};
         this.dataIntegrityDiagnosisService = {};
-        this.processSupervisorService.recoverTasks();
+    }
 
+    /**
+     * @summary Opens container-plane storage and runs boot-time warmups before the first poll.
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async initPlaneRuntime() {
         this.db = await this.initializeGraphDatabaseIfOwned();
 
         if (this.isTaskAuthorityOwned('swarm-heartbeat') && this.swarmHeartbeatEnabled) {
@@ -2135,11 +1634,6 @@ export class Orchestrator extends Base {
 
         await this.prewarmConfiguredTenantRepoCoverage();
         await this.observeProviderLaneShapeBeforeFirstPoll();
-
-        this.isPolling = true;
-        this.writeLog('INFO', `[Orchestrator] Started. authorityProfile=${this.authorityProfile} authorityReceipt=${this.authorityReceiptFile} summaryInterval=${AiConfig.orchestrator.intervals.summarySweepMs}ms kbSyncInterval=${AiConfig.orchestrator.intervals.kbSyncMs}ms poll=${AiConfig.orchestrator.intervals.pollMs}ms.`);
-        this.announceDisabledLanes();
-        this.poll();
     }
 
     /**
@@ -2255,201 +1749,6 @@ export class Orchestrator extends Base {
     }
 
     /**
-     * @summary Initializes the host-edge Focus (v1) projection collector once at daemon start when
-     * this role owns host-edge work (`primary-dev-sync` authority class). Kept null until `start()`
-     * so un-started prototype or test instances never spawn `gh` during generic `poll()` probes.
-     * @returns {void}
-     */
-    initFocusV1ProjectionCollector() {
-        if (!this.isTaskAuthorityOwned('primary-dev-sync')) {
-            return;
-        }
-        this.focusV1ProjectionCollector = collectFocusV1Projection;
-    }
-
-    /**
-     * @summary Reads family history through explicit remote-plane inputs, never the daemon's local graph or forge token.
-     * The transient client proves the captured forge viewer against its separate MC credential and
-     * independently declared target, then closes before returning. Missing inputs leave the report unavailable.
-     * @param {Object} viewer Original authenticated forge viewer for this acquisition.
-     * @param {Object} dependencies Internal client-construction test seam.
-     * @returns {Promise<Object>} Qualified source observation or named unavailability.
-     */
-    async readFamilySource(viewer, {createClient = createIdentityPublicationClient} = {}) {
-        if (this.isDestroying || this.isDestroyed) return {state: 'unavailable', code: 'family-source-closed'};
-        const endpoint = normalizeSecureMcpEndpoint(AiConfig.seat.planeBase);
-        let   client;
-        try {
-            const target = normalizeSeatPlaneTarget(AiConfig.seat.planeTarget);
-            if (AiConfig.seat.planeBearer === '') {
-                return {state: 'unavailable', code: 'family-source-configuration-unavailable'};
-            }
-            if (!endpoint || !target || !viewer?.login) {
-                return {state: 'unavailable', code: 'family-source-configuration-unavailable'};
-            }
-            client = createClient({baseUrl: planeMcpResources(endpoint)['memory-core'].url, credential: AiConfig.seat.planeBearer,
-                expectedIdentity: '@' + viewer.login, expectedTarget: target});
-            await client.ready();
-            const result = await client.readSnapshot();
-            return this.isDestroying || this.isDestroyed ? {state: 'unavailable', code: 'family-source-closed'} : result;
-        } catch {
-            return {state: 'unavailable', code: 'family-source-unavailable'};
-        } finally {
-            if (client) {try {await client.close();} finally {client.destroy();}}
-        }
-    }
-
-    /**
-     * @summary Collects the GitHub-sourced Focus (v1) blocks on the host edge and writes the
-     * admitted `focus-v1-projection.v1` JSON artifact for the container plane to consume without
-     * holding GitHub credentials.
-     *
-     * Gated to the host-edge role (`isTaskAuthorityOwned('primary-dev-sync')`), single-flight,
-     * cadence-bounded by `goldenPathMs`, and write-fenced by `!this.authorityLeaseLost`.
-     * @param {Number} [now=Date.now()] Current epoch milliseconds.
-     * @param {Object} [options={}]
-     * @param {String} [options.projectionPath=memoryCoreConfig.focusV1ProjectionPath] Destination projection file path.
-     * @param {String} [options.outboundLedgerPath=memoryCoreConfig.outboundLedgerSourcePath] Optional outbound-ledger.v1 file path.
-     * @returns {Promise<Object|null>}
-     */
-    async refreshFocusV1ProjectionIfDue(now = Date.now(), {
-        projectionPath     = memoryCoreConfig.focusV1ProjectionPath,
-        outboundLedgerPath = memoryCoreConfig.outboundLedgerSourcePath
-    } = {}) {
-        if (
-            !this.isTaskAuthorityOwned('primary-dev-sync') ||
-            !this.goldenPathRepoEnrichmentEnabled ||
-            this.authorityLeaseLost ||
-            this.focusV1ProjectionFlight ||
-            typeof this.focusV1ProjectionCollector !== 'function'
-        ) {
-            return null;
-        }
-
-        const intervalMs = AiConfig.orchestrator.intervals.goldenPathMs;
-        if (!(intervalMs > 0)) {
-            return null;
-        }
-
-        if (this.lastFocusV1ProjectionAt > 0 && (now - this.lastFocusV1ProjectionAt) < intervalMs) {
-            return null;
-        }
-
-        if (typeof projectionPath !== 'string' || !projectionPath.trim()) {
-            return null;
-        }
-
-        this.focusV1ProjectionFlight = (async () => {
-            const projection = await this.focusV1ProjectionCollector({
-                now                : new Date(now),
-                outboundLedgerPath,
-                readReviewReadiness: async coordinates => {
-                    const {default: PullRequestService} = await import('../../services/github-workflow/PullRequestService.mjs');
-                    return PullRequestService.observeReviewReadiness(coordinates, {
-                        now: () => new Date(now), readFamilySource: viewer => this.readFamilySource(viewer)
-                    });
-                }
-            });
-            if (this.authorityLeaseLost) {
-                return null;
-            }
-            const written = writeFocusV1Projection({projectionPath, projection});
-            this.lastFocusV1ProjectionAt = now;
-            return written;
-        })();
-
-        try {
-            return await this.focusV1ProjectionFlight;
-        } finally {
-            this.focusV1ProjectionFlight = null;
-        }
-    }
-
-    /**
-     * Stops the polling loop.
-     * @returns {void}
-     */
-    /**
-     * @summary Claims the single-owner authority lease for this role — BEFORE the receipt write.
-     * The receipt is a last-writer-wins artifact, so writing it is itself the
-     * collision the lease closes: a refused boot (a fresh same-role holder, in ANY pid
-     * namespace) must leave the plane exactly as it found it — no receipt, no PID file, no state.
-     *
-     * Extracted from `start()` so the seam is exercisable on a prototype-only instance: the
-     * class's reactive configs (`this.set`) make a full `start()` un-runnable without
-     * constructing the singleton.
-     *
-     * @param {Object} options
-     * @param {String} options.dataDir Orchestrator data dir — the lease lives beside the receipt.
-     * @param {Function} [options.factory] Lease factory (test seam). Defaults to {@link acquireAuthorityLease}.
-     * @returns {Object} The lease handle.
-     */
-    acquireRoleLease({dataDir, factory}) {
-        this.authorityLease = (factory ?? acquireAuthorityLease)({
-            dir    : dataDir,
-            profile: this.authorityProfile,
-            log    : this.writeLog.bind(this)
-        });
-
-        return this.authorityLease;
-    }
-
-    stop() {
-        if (this.pollHandle) {
-            clearTimeout(this.pollHandle);
-            this.pollHandle = null;
-        }
-
-        this.isPolling = false;
-
-        if (this.authorityLease) {
-            this.authorityLease.release();
-            this.authorityLease = null;
-        }
-    }
-
-    /**
-     * @summary The authority-lease heartbeat: refreshes `lastPulse` and re-verifies ownership
-     * before this poll's mutating actions.
-     *
-     * A lost lease — reclaimed by a successor while this process was paused, or deleted
-     * externally — routes to the refusal path: ERROR, stop, non-zero exit code. Never silent
-     * continuation: an orchestrator that lost its role lease must not keep running lanes
-     * against the plane another holder now owns.
-     * @returns {Boolean} `false` when the lease is lost and the current poll must abort.
-     */
-    pulseAuthorityLease() {
-        if (!this.authorityLease) {
-            return 'held'; // no lease wired (prototype/test seams) — nothing to fence
-        }
-
-        let result;
-
-        try {
-            result = this.authorityLease.pulse();
-        } catch (err) {
-            if (err.code === 'FILE_LEASE_LOST') {
-                this.writeLog('ERROR', `[Orchestrator] Authority lease lost: ${err.message} Stopping — a displaced orchestrator must not keep running lanes.`);
-                this.authorityLeaseLost = true;
-                this.stop();
-                process.exitCode = 1;
-                return 'lost';
-            }
-            throw err;
-        }
-
-        if (result?.contended) {
-            // Unverified is not held: someone else is mid-transition on the lease. Defer THIS
-            // sweep's mutations — but never the cadence: contention is transient by
-            // construction, and the next pulse IS the revalidation.
-            this.writeLog('INFO', '[Orchestrator] Authority lease contended (another transition in flight); deferring this sweep, cadence preserved.');
-            return 'contended';
-        }
-
-        return 'held';
-    }
-
-    /**
      * @summary Effect-boundary lease fence for deferred plane writes: the latch is re-checked at
      * WRITE time, not at invocation — a loss detected while an effect was still being produced
      * must void the write, or a displaced orchestrator keeps mutating the plane another holder
@@ -2466,56 +1765,11 @@ export class Orchestrator extends Base {
         return writeBootIdentityFact(fact, opts);
     }
 
-    /**
-     * Appends a daemon log line to disk and mirrors it to stdout/stderr.
-     * @param {String} level Log level.
-     * @param {String} message Log message.
-     * @returns {void}
-     */
-    writeLog(level, message) {
-        rotateLogFileIfNewDay(this.logFile);
-
-        const timestamp = new Date().toISOString();
-        const line      = `[${timestamp}] [PID:${process.pid}] [${level}] ${message}`;
-
-        try {
-            if (this.logFile) {
-                fs.appendFileSync(this.logFile, line + '\n', 'utf8');
-            }
-        } catch (e) {}
-
-        if (level === 'ERROR') {
-            console.error(line);
-        } else {
-            console.log(line);
-        }
-    }
-
     /** @summary Returns true when the Chroma supervised process exceeds max runtime. */
     isChromaRecycleDue(state, now) {
         const maxRuntimeMs = AiConfig.orchestrator.chroma.maxRuntimeMs;
         const lastRunAt    = state?.lastRunAt || 0;
         return Boolean(state?.running) && maxRuntimeMs > 0 && lastRunAt > 0 && (now - lastRunAt) > maxRuntimeMs;
-    }
-
-    /** @summary Returns true while an active or uninspectable heavy-maintenance lease blocks shared heavy-resource work. */
-    isHeavyMaintenanceLeaseActive(now) {
-        try {
-            const inspection = this.inspectHeavyMaintenanceLeaseFn({
-                leasePath: this.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath(),
-                now
-            });
-
-            if (inspection.status === 'unreadable' || inspection.status === 'malformed') {
-                this.writeLog('ERROR', `[Orchestrator] Heavy-maintenance lease is ${inspection.status}; deferring heavy-resource work.`);
-                return true;
-            }
-
-            return Boolean(inspection.active);
-        } catch (e) {
-            this.writeLog('ERROR', `[Orchestrator] Heavy-maintenance lease inspection failed; deferring heavy-resource work: ${e.message}`);
-            return true;
-        }
     }
 
     /** @summary Resolves true when Chroma's TCP port accepts a connection. */
@@ -2531,84 +1785,74 @@ export class Orchestrator extends Base {
     }
 
     /**
-     * Executes a sweep and schedules the next poll when the daemon remains active.
-     * @returns {void}
+     * @summary Intercepts continuous Chroma lifecycle when max-runtime recycling is due.
+     * @param {String} taskName
+     * @param {Object} state
+     * @param {Number} now
+     * @param {Number} restartCooldownMs
+     * @returns {Boolean} `true` when Chroma recycle handled supervision for this tick.
+     * @protected
      */
-    poll() {
-        const leaseState = this.pulseAuthorityLease();
-
-        if (leaseState === 'lost') {
-            return; // stop() owns the shutdown — no sweep, no cadence
+    handleContinuousTaskLifecycle(taskName, state, now, restartCooldownMs) {
+        if (taskName !== 'chroma' || !this.isChromaRecycleDue(state, now)) {
+            return false;
         }
 
-        if (leaseState === 'contended') {
-            // Defer every mutating action in THIS sweep — but arm the next cadence, or one
-            // contended poll silently disables every future sweep.
-            if (this.isPolling) {
-                this.pollHandle = setTimeout(() => this.poll(), AiConfig.orchestrator.intervals.pollMs);
-            }
-            return;
+        if (this.isHeavyMaintenanceLeaseActive(now)) {
+            this.processSupervisorService.superviseTask(taskName, now, restartCooldownMs);
+            return true;
         }
 
-        const now         = Date.now();
-        const executeTask = this.processSupervisorService.runTask.bind(this.processSupervisorService);
+        this.processSupervisorService.killTask('chroma', `max-runtime:${now - (state.lastRunAt || 0)}ms>${AiConfig.orchestrator.chroma.maxRuntimeMs}ms`);
+        this._chromaDefragPending = true;
+        return true;
+    }
 
-        const continuousTasks     = this.getEnabledContinuousTaskNames();
-        const RESTART_COOLDOWN_MS = 15000;
-        for (const taskName of continuousTasks) {
-            this.processSupervisorService.reconcileSingletonPort(taskName);
+    /**
+     * @summary Triggers post-recycle Chroma defrag once the supervised Chroma instance accepts TCP connections.
+     * @param {String} taskName
+     * @param {Object} state
+     * @param {Number} now
+     * @param {Function} executeTask
+     * @returns {void}
+     * @protected
+     */
+    afterSuperviseContinuousTask(taskName, state, now, executeTask) {
+        if (
+            taskName === 'chroma' &&
+            state?.running &&
+            this._chromaDefragPending &&
+            !this._chromaDefragInFlight &&
+            !this.isHeavyMaintenanceLeaseActive(now)
+        ) {
+            this._chromaDefragInFlight = true;
+            this.probeChromaReady()
+                .then(ready => {
+                    // Deferred continuations re-fence on arrival: a lease lost after this
+                    // poll scheduled us must not produce a mutating effect. Latched flag —
+                    // prototypes without a lease wired are unaffected.
+                    if (this.authorityLeaseLost) {
+                        return;
+                    }
 
-            const state = this.taskStateService.getTaskState(taskName);
-
-            if (taskName === 'chroma' && this.isChromaRecycleDue(state, now)) {
-                if (this.isHeavyMaintenanceLeaseActive(now)) {
-                    this.processSupervisorService.superviseTask(taskName, now, RESTART_COOLDOWN_MS);
-                    continue;
-                }
-
-                this.processSupervisorService.killTask('chroma', `max-runtime:${now - (state.lastRunAt || 0)}ms>${AiConfig.orchestrator.chroma.maxRuntimeMs}ms`);
-                this._chromaDefragPending = true;
-                continue;
-            }
-
-            this.processSupervisorService.superviseTask(taskName, now, RESTART_COOLDOWN_MS);
-
-            if (
-                taskName === 'chroma' &&
-                state?.running &&
-                this._chromaDefragPending &&
-                !this._chromaDefragInFlight &&
-                !this.isHeavyMaintenanceLeaseActive(now)
-            ) {
-                this._chromaDefragInFlight = true;
-                this.probeChromaReady()
-                    .then(ready => {
-                        // Deferred continuations re-fence on arrival: a lease lost after this
-                        // poll scheduled us must not produce a mutating effect. Latched flag —
-                        // prototypes without a lease wired are unaffected.
-                        if (this.authorityLeaseLost) {
-                            return;
-                        }
-
-                        if (ready && this._chromaDefragPending) {
-                            this._chromaDefragPending = false;
-                            executeTask('chromaDefrag', 'chroma-recycle-defrag');
-                        }
-                    })
-                    .catch(() => {})
-                    .finally(() => { this._chromaDefragInFlight = false; });
-            }
+                    if (ready && this._chromaDefragPending) {
+                        this._chromaDefragPending = false;
+                        executeTask('chromaDefrag', 'chroma-recycle-defrag');
+                    }
+                })
+                .catch(() => {})
+                .finally(() => { this._chromaDefragInFlight = false; });
         }
+    }
 
-        runSchedulingPipeline({
-            ...buildOrchestratorSchedulingOptions({
-                orchestrator: this,
-                config      : AiConfig,
-                now,
-                registry    : this.getAuthorityScheduledRegistry()
-            })
-        });
-
+    /**
+     * @summary Executes container-plane internal poll effects (boot identity, deployment state bridge,
+     * freeze re-probe, and tenant-repo embedding proof).
+     * @param {Number} now Current epoch milliseconds.
+     * @returns {void}
+     * @protected
+     */
+    pollPlaneCapabilities(now) {
         // Persist this process's advisory boot-identity fact to the shared runtime-state dir for the
         // fleet control-plane's cross-process getBootIdentity() read. recordBootIdentityFact is fail-soft
         // (never gates a cycle) and self-observing: a genuine produce/write failure is surfaced through
@@ -2639,15 +1883,6 @@ export class Orchestrator extends Base {
         if (this.isTaskAuthorityOwned('tenant-repo-sync') && this.tenantRepoSyncEnabled && !this.authorityLeaseLost) {
             this.runEmbeddingAuthorizationProofIfNeeded()
                 .catch(error => this.writeLog('ERROR', `[Orchestrator] Embedding authorization proof failed: ${error.message}`));
-        }
-
-        if (this.isTaskAuthorityOwned('primary-dev-sync') && this.goldenPathRepoEnrichmentEnabled && !this.authorityLeaseLost) {
-            this.refreshFocusV1ProjectionIfDue(now)
-                .catch(error => this.writeLog('ERROR', `[Orchestrator] Focus (v1) host-edge projection failed: ${error.message}`));
-        }
-
-        if (this.isPolling) {
-            this.pollHandle = setTimeout(() => this.poll(), AiConfig.orchestrator.intervals.pollMs);
         }
     }
 }

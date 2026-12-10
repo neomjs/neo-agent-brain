@@ -202,8 +202,8 @@ export const listHistoricalLogFiles = ({
                 name: entry.name,
                 filePath,
                 date: match[1],
-                time    : Date.parse(`${match[1]}T00:00:00.000Z`),
-                size    : includeSize ? statFile(filePath).size : undefined
+                time: Date.parse(`${match[1]}T00:00:00.000Z`),
+                size: includeSize ? statFile(filePath).size : undefined
             };
         })
         .filter(Boolean)
@@ -224,7 +224,7 @@ export const selectPrunableLogFiles = ({files, retention, today}) => {
         return [];
     }
 
-    const prunable = new Set();
+    const prunable  = new Set();
     const todayTime = Date.parse(`${today}T00:00:00.000Z`);
 
     if (Number.isFinite(retention.maxAgeDays) && Number.isFinite(todayTime)) {
@@ -539,5 +539,31 @@ export const createLogger = (aiConfig = {}, fallbackLoggerConfig = {}) => {
 
     return logger;
 };
+
+/**
+ * @summary Defers loading a concrete server logger until a log method or `flush()` is invoked.
+ *
+ * Keeps shared modules (such as `providerReadinessHelper`) from pulling a container-plane MCP
+ * server logger (`mc-server-*.log`) at import time when callers inject their own logger.
+ * @param {Function} load `() => Promise<Object>` returning the concrete logger.
+ * @returns {Object} Logger-shaped facade supporting `debug`, `info`, `warn`, `error`, and `flush`.
+ */
+export function createLazyLogger(load) {
+    let pending = Promise.resolve(),
+        target  = null;
+
+    const resolve = () => target ??= load();
+    const invoke  = method => (...args) => {
+        pending = pending.then(resolve).then(resolved => resolved?.[method]?.(...args));
+    };
+
+    return {
+        debug: invoke('debug'),
+        info : invoke('info'),
+        warn : invoke('warn'),
+        error: invoke('error'),
+        flush: () => pending.then(resolve).then(resolved => resolved?.flush?.())
+    };
+}
 
 export default createLogger;

@@ -733,9 +733,13 @@ test.describe('Orchestrator source-level invariants (#11834 AC4)', () => {
     });
 
     test('Orchestrator.mjs delegates configured child-process task composition (#13875)', async () => {
+        const orchestratorBaseSource = stripCommentsAndStrings(await fs.readFile(
+            path.join(REPO_ROOT, 'ai/daemons/orchestrator/OrchestratorBase.mjs'),
+            'utf8'
+        ));
         const orchestratorSource = stripCommentsAndStrings(await fs.readFile(ORCHESTRATOR_MJS_PATH, 'utf8'));
 
-        expect(orchestratorSource).toContain('buildConfiguredTaskDefinitionsService');
+        expect(`${orchestratorBaseSource}\n${orchestratorSource}`).toContain('buildConfiguredTaskDefinitionsService');
 
         for (const snippet of [
             'applyConfiguredMlxTask',
@@ -747,6 +751,7 @@ test.describe('Orchestrator source-level invariants (#11834 AC4)', () => {
             'ensureOllamaModelsReady',
             'OLLAMA_CONTEXT_LENGTH'
         ]) {
+            expect(orchestratorBaseSource, `OrchestratorBase.mjs must not own configured task composition detail: ${snippet}`).not.toContain(snippet);
             expect(orchestratorSource, `Orchestrator.mjs must not own configured task composition detail: ${snippet}`).not.toContain(snippet);
         }
     });

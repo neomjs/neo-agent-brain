@@ -7,7 +7,7 @@ import path                              from 'path';
 import aiConfig                          from '../../mcp/server/memory-core/config.mjs';
 import {isEmbeddingContextBelowSafeBand} from '../../embeddingSafeBand.mjs';
 import {PROVIDER_LANE_ENDPOINT_CONTRACT} from '../../scripts/diagnostics/providerLaneComposition.mjs';
-import logger                            from '../../mcp/server/memory-core/logger.mjs';
+import {createLazyLogger}                from '../../mcp/server/shared/logger.mjs';
 import {
     buildOllamaEvalAttribution,
     extractOllamaEvalSample
@@ -17,14 +17,12 @@ import {
     isOpenAiCompatibleProvider,
     resolveGraphModelProvider
 } from './providerDispatch.mjs';
-import {
-    withLmsEmbeddingInputSuffix
-} from '../shared/vector/lmsEmbeddingInputSuffix.mjs';
-import {
-    observeUnqueuedProviderActivity
-} from '../shared/providerActivityLedger.mjs';
-import {readSecretCarrier}   from '../shared/secretCarrier.mjs';
-import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
+import {withLmsEmbeddingInputSuffix}     from '../shared/vector/lmsEmbeddingInputSuffix.mjs';
+import {observeUnqueuedProviderActivity} from '../shared/providerActivityLedger.mjs';
+import {readSecretCarrier}               from '../shared/secretCarrier.mjs';
+import {writeFileAtomicSync}             from '../shared/atomicFileWrite.mjs';
+
+const logger = createLazyLogger(() => import('../../mcp/server/memory-core/logger.mjs').then(mod => mod.default));
 
 let openAiCompatibleEmbeddingServingProbeQueue = Promise.resolve(),
     lmsResidencyMutationQueue                  = Promise.resolve(),

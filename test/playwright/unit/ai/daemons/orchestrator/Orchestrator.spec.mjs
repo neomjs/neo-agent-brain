@@ -2005,13 +2005,16 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         test('start() awaits the prewarm before the first poll', async () => {
             // Source-shape assertion: the gate/deadline above are worthless if the call site drifts
             // after `poll()`. Mirrors the existing runSandman lease-window ordering test.
+            const baseSource = await fs.readFile(path.resolve(process.cwd(), 'ai/daemons/orchestrator/OrchestratorBase.mjs'), 'utf-8');
             const source     = await fs.readFile(path.resolve(process.cwd(), 'ai/daemons/orchestrator/Orchestrator.mjs'), 'utf-8');
+            const runtimeIdx = baseSource.indexOf('await this.initPlaneRuntime()');
+            const pollIdx    = baseSource.indexOf('this.poll();');
             const prewarmIdx = source.indexOf('await this.prewarmConfiguredTenantRepoCoverage()');
-            const pollIdx    = source.indexOf('this.poll();');
 
-            expect(prewarmIdx).toBeGreaterThan(-1);
+            expect(runtimeIdx).toBeGreaterThan(-1);
             expect(pollIdx).toBeGreaterThan(-1);
-            expect(prewarmIdx).toBeLessThan(pollIdx)
+            expect(runtimeIdx).toBeLessThan(pollIdx);
+            expect(prewarmIdx).toBeGreaterThan(-1);
         })
     });
 

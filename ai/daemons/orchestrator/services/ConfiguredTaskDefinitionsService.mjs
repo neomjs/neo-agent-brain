@@ -17,6 +17,30 @@ import {
 import {attachTaskAuthority} from '../taskAuthority.mjs';
 
 /**
+ * @summary Adapts an orchestrator `writeLog(level, msg)` callback into the `{info, warn, error}`
+ * logger shape consumed by `providerReadinessHelper` so host-edge readiness logs land in
+ * `orchestrator.log` instead of opening `mc-server-*.log`.
+ * @param {Function|null} writeLog
+ * @returns {Object|null}
+ * @private
+ */
+function createTaskLogger(writeLog) {
+    if (typeof writeLog !== 'function') {
+        return null;
+    }
+
+    const format = (msg, meta) => meta === undefined
+        ? String(msg)
+        : `${msg} ${typeof meta === 'string' ? meta : JSON.stringify(meta)}`;
+
+    return {
+        info : (msg, meta) => writeLog('INFO',  format(msg, meta)),
+        warn : (msg, meta) => writeLog('WARN',  format(msg, meta)),
+        error: (msg, meta) => writeLog('ERROR', format(msg, meta))
+    };
+}
+
+/**
  * @summary Builds the orchestrator's config-backed child-process task table.
  * @probeDisposition intervention (abort-in-flight, occupy-slot, warm-or-evict, advance-state)
  *
@@ -30,15 +54,18 @@ import {attachTaskAuthority} from '../taskAuthority.mjs';
  * @param {String} options.nodeBin Node executable.
  * @param {Number} options.neuralLinkBridgeLivenessTimeoutMs Neural Link Bridge liveness timeout.
  * @param {Function|null} [options.ensureLmsModelsLoadedFn] Optional process-free unit-test seam.
+ * @param {Function|null} [options.writeLog] Optional orchestrator log callback (`(level, msg) => void`).
  * @returns {Object}
  */
 export function buildConfiguredTaskDefinitions({
     scriptDir,
     nodeBin,
     neuralLinkBridgeLivenessTimeoutMs,
-    ensureLmsModelsLoadedFn = null
+    ensureLmsModelsLoadedFn = null,
+    writeLog                = null
 }) {
-    const tasks = buildTaskDefinitions({
+    const taskLog = createTaskLogger(writeLog);
+    const tasks   = buildTaskDefinitions({
         scriptDir,
         nodeBin,
         chromaDataDir       : AiConfig.engines.chroma.dataDir,
@@ -50,8 +77,8 @@ export function buildConfiguredTaskDefinitions({
 
     applyConfiguredGraphLogCompaction(tasks);
     applyConfiguredMlxTask(tasks, {scriptDir});
-    applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn});
-    applyConfiguredOllamaTask(tasks);
+    applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn, taskLog});
+    applyConfiguredOllamaTask(tasks, {taskLog});
 
     return attachTaskAuthority(tasks);
 }
@@ -103,7 +130,7 @@ function applyConfiguredMlxTask(tasks, {scriptDir}) {
  * @param {Function|null} options.ensureLmsModelsLoadedFn Optional process-free unit-test seam.
  * @returns {void}
  */
-function applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn}) {
+function applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn, taskLog}) {
     if (!AiConfig.orchestrator.lms.enabled) {
         return;
     }
@@ -173,6 +200,7 @@ function applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn}) {
                 timeoutMs               : AiConfig.orchestrator.providerReadiness.timeoutMs,
                 modelDiscoveryFreshness : 'routine',
                 modelDiscoveryCacheTtlMs: AiConfig.orchestrator.providerReadiness.routineCacheTtlMs,
+                ...(taskLog ? {log: taskLog} : {}),
                 embeddingServingProbe   : embeddingModel
                     ? ({host, timeoutMs, lmsLoadedModels}) => checkOpenAiCompatibleEmbeddingServing({
                         host,
@@ -194,7 +222,7 @@ function applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn}) {
  * @param {Object} tasks Task table.
  * @returns {void}
  */
-function applyConfiguredOllamaTask(tasks) {
+function applyConfiguredOllamaTask(tasks, {taskLog}) {
     if (!AiConfig.orchestrator.ollama.enabled) {
         return;
     }
@@ -236,7 +264,8 @@ function applyConfiguredOllamaTask(tasks) {
                     allowPartial         : true,
                     attempts             : AiConfig.orchestrator.providerReadiness.attempts,
                     delayMs              : AiConfig.orchestrator.providerReadiness.delayMs,
-                    timeoutMs            : AiConfig.orchestrator.providerReadiness.timeoutMs
+                    timeoutMs            : AiConfig.orchestrator.providerReadiness.timeoutMs,
+                    ...(taskLog ? {log: taskLog} : {})
                 });
 
                 if (
@@ -263,7 +292,8 @@ function applyConfiguredOllamaTask(tasks) {
                 allowPartial         : true,
                 attempts             : AiConfig.orchestrator.providerReadiness.attempts,
                 delayMs              : AiConfig.orchestrator.providerReadiness.delayMs,
-                timeoutMs            : AiConfig.orchestrator.providerReadiness.timeoutMs
+                timeoutMs            : AiConfig.orchestrator.providerReadiness.timeoutMs,
+                ...(taskLog ? {log: taskLog} : {})
             });
         }
     };

@@ -1,14 +1,17 @@
 import fs                              from 'fs-extra';
-import Database                        from 'better-sqlite3';
+import {createRequire}                 from 'node:module';
 import {writeFileAtomicSync}           from '../../services/shared/atomicFileWrite.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE } from '../../graph/storage/constants.mjs';
 // Only the WAKE_SUBSCRIPTION reads below use this. The HARNESS_PRESENCE query later in this file
 // carries the same COALESCE idiom for a DIFFERENT entity and must not be folded into it.
 import { activeWakeSubscriptionStatusSql } from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
 
+const require = createRequire(import.meta.url);
+
 export function initializeDatabase(dbPath) {
     try {
-        const db = new Database(dbPath, { fileMustExist: true });
+        const Database = require('better-sqlite3');
+        const db       = new Database(dbPath, { fileMustExist: true });
         db.pragma('journal_mode = WAL');
         db.pragma('busy_timeout = 5000');
         return db;

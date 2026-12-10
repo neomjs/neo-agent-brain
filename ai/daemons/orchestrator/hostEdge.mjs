@@ -27,7 +27,8 @@ import {
     buildHostEdgeEnv,
     HOST_EDGE_STATE_DIR_ENV
 } from '../../../src/composition/orchestrator/hostEdgeProfile.mjs';
-import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
+import {installHostEdgeContainerPlaneGuard} from './hostEdgeGuard.mjs';
+import {isEntryModule}                      from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @summary Env key whose value IS the declaration this entrypoint makes.
@@ -75,13 +76,15 @@ export function applyHostEdgePosture({
 if (isEntryModule(import.meta.url)) {
     try {
         applyHostEdgePosture();
+        installHostEdgeContainerPlaneGuard();
     } catch (error) {
         console.error(error.message);
         process.exit(1);
     }
 
-    // Imported AFTER the posture is applied: the daemon's module graph resolves `AiConfig` at
-    // import time, so an earlier static import would read the environment this file exists to set.
+    // Imported AFTER both the posture and container-plane guard are armed: the daemon's module
+    // graph resolves `AiConfig` at import time, and any accidental static import or artifact open
+    // targeting `.neo-ai-data` fails loud from the cold host entry before daemon boot executes.
     const {bootOrchestratorCli} = await import('./daemon.mjs');
 
     await bootOrchestratorCli();

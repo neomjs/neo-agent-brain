@@ -30,9 +30,18 @@ import {fileURLToPath}                                                   from 'u
 import fs                                                                from 'fs-extra';
 import path                                                              from 'path';
 import AiConfig                                                          from '../../config.mjs';
-import ConceptService                                                    from '../../services/ConceptService.mjs';
-import Orchestrator, {rotateLogFileIfNewDay}                             from './Orchestrator.mjs';
+import {OrchestratorBase, rotateLogFileIfNewDay}                         from './OrchestratorBase.mjs';
 import {acquireAuthorityLease, AUTHORITY_LEASE_TTL_MS}                   from './authorityLease.mjs';
+import {
+    HOST_EDGE_FORBIDDEN_MODULE_TAILS,
+    HOST_EDGE_FORBIDDEN_PACKAGES,
+    assertHostEdgeArtifactPathAllowed,
+    assertHostEdgeDataDirIsolated,
+    classifyHostEdgeModuleTarget,
+    installHostEdgeContainerPlaneGuard,
+    isPathInsideRoot,
+    uninstallHostEdgeContainerPlaneGuard
+} from './hostEdgeGuard.mjs';
 import {assertAuthorityProfile, isTaskOwnedByProfile}                    from './taskAuthority.mjs';
 import {describeStarvationReceiptReachability}                           from './scheduling/heavyMaintenanceStarvationWatchdog.mjs';
 import {assertConfigFresh}                                               from '../../scripts/setup/initServerConfigs.mjs';
@@ -120,6 +129,17 @@ function writeLog(level, message) {
 
 let releasePidFile = null;
 
+export {
+    HOST_EDGE_FORBIDDEN_MODULE_TAILS,
+    HOST_EDGE_FORBIDDEN_PACKAGES,
+    assertHostEdgeArtifactPathAllowed,
+    assertHostEdgeDataDirIsolated,
+    classifyHostEdgeModuleTarget,
+    installHostEdgeContainerPlaneGuard,
+    isPathInsideRoot,
+    uninstallHostEdgeContainerPlaneGuard
+};
+
 /**
  * @summary Reconciles the persisted daemon PID file and claims it for this process.
  *
@@ -147,11 +167,12 @@ export async function enforceSingleton({pidFile = pidFilePath()} = {}) {
 
 /**
  * @summary Installs the shutdown handlers, and makes a crash exit non-zero via {@link installDaemonExitHandlers}.
+ * @param {Object} orchestrator Running orchestrator instance.
  */
-function setupCleanupHandlers() {
+function setupCleanupHandlers(orchestrator) {
     installDaemonExitHandlers({
         releasePidFile,
-        onShutdown: () => Orchestrator.stop(),
+        onShutdown: () => orchestrator.stop(),
         writeLog,
         logPrefix : '[Orchestrator]'
     });
@@ -376,15 +397,65 @@ export async function acquireAuthorityLeaseSurvivingSelfSuccession({
     }
 }
 
+/**
+ * @summary Collects all container-plane roots and artifact paths declared by `AiConfig` (excluding
+ * `orchestrator.dataDir`, which is host-edge's own isolated state directory) so the `host-edge`
+ * guard covers both the checkout `.neo-ai-data` anchor and any env/overlay-relocated plane roots.
+ * @param {Object} [aiConfig=AiConfig]
+ * @returns {String[]}
+ * @private
+ */
+function collectHostEdgeForbiddenPlaneRoots(aiConfig = AiConfig) {
+    const members = collectPlaneMembers({
+        memberPaths   : TIER1_PLANE_MEMBER_PATHS,
+        resolvedConfig: aiConfig,
+        descriptorData: Tier1ConfigBase.config.data
+    });
+
+    return [
+        resolvePlaneDataRoot({rootDir: REPO_ROOT}),
+        aiConfig.plane.dataRoot,
+        ...members
+            .filter(member => member.path !== 'orchestrator.dataDir')
+            .map(member => member.resolved)
+    ];
+}
+
 export async function startOrchestrator(options = {}) {
-    const dataDir = daemonDataDir();
+    let   dataDir    = daemonDataDir();
+    const needsPlane = requiresOrchestratorPlane();
+
+    if (!needsPlane) {
+        const forbiddenRoots = collectHostEdgeForbiddenPlaneRoots();
+        assertHostEdgeDataDirIsolated({dataDir, planeRoots: forbiddenRoots});
+        installHostEdgeContainerPlaneGuard({planeRoots: forbiddenRoots});
+    }
 
     fs.ensureDirSync(dataDir);
     await loadLocalAiConfig();
 
-    // Concept services are Neo-free of config imports. This entrypoint owns resolution and injects
-    // the already-resolved plane member after local overlays have applied, before any REM lane runs.
-    ConceptService.defaultConceptsDir = path.join(AiConfig.plane.dataRoot, 'concepts');
+    if (!needsPlane) {
+        dataDir = daemonDataDir();
+        const forbiddenRoots = collectHostEdgeForbiddenPlaneRoots();
+        assertHostEdgeDataDirIsolated({dataDir, planeRoots: forbiddenRoots});
+        installHostEdgeContainerPlaneGuard({planeRoots: forbiddenRoots});
+    }
+
+    let orchestrator;
+
+    if (needsPlane) {
+        // Concept services are Neo-free of config imports. This entrypoint owns resolution and injects
+        // the already-resolved plane member after local overlays have applied, before any REM lane runs.
+        const [{default: ConceptService}, {default: Orchestrator}] = await Promise.all([
+            import('../../services/ConceptService.mjs'),
+            import('./Orchestrator.mjs')
+        ]);
+
+        ConceptService.defaultConceptsDir = path.join(AiConfig.plane.dataRoot, 'concepts');
+        orchestrator = Orchestrator;
+    } else {
+        orchestrator = Neo.create(OrchestratorBase);
+    }
 
     // The role authority lease is claimed AHEAD of the legacy PID singleton: a refused boot must
     // leave the incumbent unsignaled and the plane untouched — enforceSingleton() can SIGTERM
@@ -395,17 +466,17 @@ export async function startOrchestrator(options = {}) {
     });
 
     await enforceSingleton();
-    setupCleanupHandlers();
+    setupCleanupHandlers(orchestrator);
 
     // AFTER the config load, BEFORE anything is scheduled: a plane-owning scheduler that has
     // already started its lanes has already written. Host-edge is intentionally graphless and
-    // owns no Docker plane path, so applying the Tier-1 assertion there would reconnect it to
-    // the retired checkout plane the split exists to leave behind.
-    if (requiresOrchestratorPlane()) {
+    // owns no Docker plane path; its isolation is enforced above by `assertHostEdgeDataDirIsolated`
+    // and `installHostEdgeContainerPlaneGuard`.
+    if (needsPlane) {
         assertOrchestratorPlane();
     }
 
-    return Orchestrator.start({
+    return orchestrator.start({
         dataDir,
         primaryDevSyncRootsConfig: AiConfig.orchestrator.devSyncRoots,
         authorityLease,
