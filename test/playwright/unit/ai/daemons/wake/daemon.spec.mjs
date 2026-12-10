@@ -597,26 +597,29 @@ test.describe('Wake Daemon', () => {
 
         await waitForDaemonReady(daemonProcess);
 
-        insertMessageWake(db, {
-            agentId,
-            subject: 'Normal Priority Direct'
-        });
-        insertMessageWake(db, {
-            agentId,
-            subject: 'Normal Priority Broadcast',
-            target : 'AGENT:*'
-        });
-        insertMessageWake(db, {
-            agentId,
-            priority: 'high',
-            subject : 'High Priority Direct'
-        });
-        insertMessageWake(db, {
-            agentId,
-            priority: 'high',
-            subject : 'High Priority Broadcast',
-            target  : 'AGENT:*'
-        });
+        // Commit the mixed priority batch atomically so the 50ms urgent coalesce window cannot split it across polls.
+        db.transaction(() => {
+            insertMessageWake(db, {
+                agentId,
+                subject: 'Normal Priority Direct'
+            });
+            insertMessageWake(db, {
+                agentId,
+                subject: 'Normal Priority Broadcast',
+                target : 'AGENT:*'
+            });
+            insertMessageWake(db, {
+                agentId,
+                priority: 'high',
+                subject : 'High Priority Direct'
+            });
+            insertMessageWake(db, {
+                agentId,
+                priority: 'high',
+                subject : 'High Priority Broadcast',
+                target  : 'AGENT:*'
+            });
+        })();
 
         const output = await deliveryPromise;
         expect(output).toContain('[WAKE][priority:high]');
@@ -2344,49 +2347,52 @@ test.describe('Wake Daemon', () => {
 
         await waitForDaemonReady(daemonProcess);
 
-        const highMsgId = 'msg_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(highMsgId, JSON.stringify({
-            id        : highMsgId,
-            label     : 'MESSAGE',
-            properties: {
-                from    : '@sender',
-                priority: 'high',
-                sentAt  : new Date().toISOString(),
-                subject : 'High Priority Wake Event'
-            }
-        }));
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(highMsgId, 'nodes');
+        // Commit both messages and edges atomically so the 50ms urgent coalesce window cannot flush high before low arrives.
+        db.transaction(() => {
+            const highMsgId = 'msg_' + crypto.randomUUID();
+            db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(highMsgId, JSON.stringify({
+                id        : highMsgId,
+                label     : 'MESSAGE',
+                properties: {
+                    from    : '@sender',
+                    priority: 'high',
+                    sentAt  : new Date().toISOString(),
+                    subject : 'High Priority Wake Event'
+                }
+            }));
+            db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(highMsgId, 'nodes');
 
-        const highEdgeId = 'edge_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(highEdgeId, JSON.stringify({
-            id    : highEdgeId,
-            source: highMsgId,
-            target: agentId,
-            type  : 'SENT_TO'
-        }), highMsgId, agentId, 'SENT_TO');
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(highEdgeId, 'edges');
+            const highEdgeId = 'edge_' + crypto.randomUUID();
+            db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(highEdgeId, JSON.stringify({
+                id    : highEdgeId,
+                source: highMsgId,
+                target: agentId,
+                type  : 'SENT_TO'
+            }), highMsgId, agentId, 'SENT_TO');
+            db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(highEdgeId, 'edges');
 
-        const lowMsgId = 'msg_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(lowMsgId, JSON.stringify({
-            id        : lowMsgId,
-            label     : 'MESSAGE',
-            properties: {
-                from    : '@sender',
-                priority: 'low',
-                sentAt  : new Date().toISOString(),
-                subject : 'Low Priority Wake Event'
-            }
-        }));
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(lowMsgId, 'nodes');
+            const lowMsgId = 'msg_' + crypto.randomUUID();
+            db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(lowMsgId, JSON.stringify({
+                id        : lowMsgId,
+                label     : 'MESSAGE',
+                properties: {
+                    from    : '@sender',
+                    priority: 'low',
+                    sentAt  : new Date().toISOString(),
+                    subject : 'Low Priority Wake Event'
+                }
+            }));
+            db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(lowMsgId, 'nodes');
 
-        const lowEdgeId = 'edge_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(lowEdgeId, JSON.stringify({
-            id    : lowEdgeId,
-            source: lowMsgId,
-            target: agentId,
-            type  : 'SENT_TO'
-        }), lowMsgId, agentId, 'SENT_TO');
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(lowEdgeId, 'edges');
+            const lowEdgeId = 'edge_' + crypto.randomUUID();
+            db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(lowEdgeId, JSON.stringify({
+                id    : lowEdgeId,
+                source: lowMsgId,
+                target: agentId,
+                type  : 'SENT_TO'
+            }), lowMsgId, agentId, 'SENT_TO');
+            db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(lowEdgeId, 'edges');
+        })();
 
         const output = await deliveryPromise;
         expect(output).toContain('[WAKE][priority:high]');
