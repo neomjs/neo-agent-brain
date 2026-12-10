@@ -633,6 +633,7 @@ export function resolveOutsideApprovalEligibility({
     disclosedFamilies = [],
     outsideRepair = null,
     seatFamilies = null,
+    unclassifiedSeats = null,
     opinions = []
 } = {}) {
     const
@@ -676,6 +677,15 @@ export function resolveOutsideApprovalEligibility({
     }
 
     const
+        unclassifiedSet    = unclassifiedSeats instanceof Set
+            ? unclassifiedSeats
+            : new Set(Array.isArray(unclassifiedSeats) ? unclassifiedSeats : []),
+        isExplicitUnknown  = reviewer => {
+            if (!reviewer) return false;
+            if (unclassifiedSet.has(reviewer)) return true;
+            const raw = seatFamilies?.[reviewer];
+            return typeof raw === 'string' && raw.trim().toLowerCase() === 'unknown';
+        },
         evidenceComplete   = !missingRepairFamily,
         isRepairingOpinion = opinion => {
             const
@@ -693,10 +703,12 @@ export function resolveOutsideApprovalEligibility({
             return Boolean(approverFamily && !authorFamilies.includes(approverFamily));
         },
         approved             = safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && counts(o)),
+        // Incomplete evidence (missing/unbound approver or missing repair family) is distinct from a bound seat
+        // explicitly classified as 'unknown' (a truly unclassified reviewer on a healthy family source).
         unverifiableApproval = Boolean(
             !approved && (authorFamilies.length > 0 || missingRepairFamily) &&
             safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && !isRepairingOpinion(o) &&
-                (missingRepairFamily || !isKnownModelFamily(o?.reviewer ? seatFamilies?.[o.reviewer] : null)))
+                (missingRepairFamily || (!isKnownModelFamily(o?.reviewer ? seatFamilies?.[o.reviewer] : null) && !isExplicitUnknown(o?.reviewer))))
         );
 
     return makeResult({

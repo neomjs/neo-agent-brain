@@ -215,9 +215,27 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
             seatFamilies : {'@neo-preview': 'unknown', '@neo-gpt': 'gpt'},
             opinions     : [{reviewer: '@neo-preview', reviewerId: '319961410', state: 'APPROVED', onHead: true}]
         });
-        expect(unknownApprover).toMatchObject({approved: false, unverifiableApproval: true});
+        expect(unknownApprover).toMatchObject({approved: false, unverifiableApproval: false});
         expect(unknownApprover.counts({reviewer: '@neo-preview'})).toBe(false);
         expect(unknownApprover.counts({reviewer: '@neo-gpt'})).toBe(true);
+
+        const unclassifiedViaSet = resolveOutsideApprovalEligibility({
+            eligible         : true, head: OID_1, disclosedFamilies: ['gemini'],
+            outsideRepair    : completeOutsideRepair(OID_1),
+            seatFamilies     : {'@neo-gpt': 'gpt'},
+            unclassifiedSeats: ['@neo-preview'],
+            opinions         : [{reviewer: '@neo-preview', reviewerId: '319961410', state: 'APPROVED', onHead: true}]
+        });
+        expect(unclassifiedViaSet).toMatchObject({approved: false, unverifiableApproval: false});
+
+        const partialSeedUnbound = resolveOutsideApprovalEligibility({
+            eligible         : true, head: OID_1, disclosedFamilies: ['claude'],
+            outsideRepair    : completeOutsideRepair(OID_1),
+            seatFamilies     : {'@neo-gpt': 'gpt'},
+            unclassifiedSeats: ['@neo-preview'],
+            opinions         : [{reviewer: '@neo-gemini-julia', state: 'APPROVED', onHead: true}]
+        });
+        expect(partialSeedUnbound).toMatchObject({approved: false, unverifiableApproval: true});
 
         const emptyFamilies = resolveOutsideApprovalEligibility({
             eligible     : true, head: OID_1, disclosedFamilies: ['claude'],

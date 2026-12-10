@@ -15,7 +15,7 @@
  * `unobserved`, never shown as current work.
  */
 
-import {hasKnownSeatFamilies, resolveOutsideApprovalEligibility} from '../graph/outsideCommitRepair.mjs';
+import {resolveOutsideApprovalEligibility}                    from '../graph/outsideCommitRepair.mjs';
 import {holderOf, isEligibleOutsidePullRequest, mergeLineOf}     from './openWorkHolder.mjs';
 import {credentialRefusalOf}                                     from './seatGitIdentity.mjs';
 import {openWorkFreshness, STALE_AFTER_MS, UNAVAILABLE_AFTER_MS} from './openWorkFreshness.mjs';
@@ -52,9 +52,11 @@ function emptySeatWork() {
  * @summary Project the producer's state into the per-seat envelope. Each `seats[id]` entry carries
  * `{authored, reviewing, credentialRefusal, tokenExpiresAt}`, creating an entry even when a seat holds
  * no open pull-request rows so a refused credential or expiring token is surfaced on `fleetOpenWork.seats[id]`.
- * When `seatFamilies` has zero known families and at least one open outside PR carries an unverifiable on-head
- * cross-family approval, `coverage` downgrades from `'complete'` to `'partial'` with an explicit `reason` so
- * Fleet Manager never renders a degraded merge queue as a complete empty list.
+ * When at least one open outside PR carries an on-head approval whose cross-family status cannot be verified
+ * due to incomplete evidence (empty/unavailable `seatFamilies` OR a partially seeded map missing that approver's
+ * binding, as distinct from a bound seat explicitly classified as `'unknown'`), `coverage` downgrades from
+ * `'complete'` to `'partial'` with an explicit `reason` so Fleet Manager never renders a degraded merge queue
+ * as a complete list.
  * @param {Object|null} state The producer's state.
  * @param {Object}   options
  * @param {Function} options.now `() → epoch ms`.
@@ -62,12 +64,14 @@ function emptySeatWork() {
  * @param {Number}   [options.unavailableAfterMs]
  * @param {Object<String,String>|null} [options.seatFamilies=null] Seat to model family, from the presence read: an
  *     outside PR that names a model reads approved only from a seat of a known other family, as in the wake round.
+ * @param {String[]|Set<String>|null} [options.unclassifiedSeats=null] Bound seats explicitly carrying the `'unknown'`
+ *     family sentinel (truly unclassified reviewers rather than incomplete evidence).
  * @param {String[]|null} [options.absentSeats=null] Seats the presence read shows no sign of acting: a row ahead in
  *     the merge line whose author is one of them holds no place, as in the wake round.
  * @returns {{state: 'ok'|'stale'|'unavailable', observedAt: String|null, coverage: String, reason: String|null,
  *     detail: String|null, unobserved: Number, seats: Object<String, {authored: Object[], reviewing: Object[], credentialRefusal: Object|null, tokenExpiresAt: String|null}>, awaitingMerge: Object[]}}
  */
-export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unavailableAfterMs = UNAVAILABLE_AFTER_MS, seatFamilies = null, absentSeats = null}) {
+export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unavailableAfterMs = UNAVAILABLE_AFTER_MS, seatFamilies = null, unclassifiedSeats = null, absentSeats = null}) {
     const
         time          = now(),
         freshnessOf   = observedAt => openWorkFreshness(observedAt, {now: time, staleAfterMs, unavailableAfterMs}),
@@ -92,9 +96,8 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
     }
 
     const
-        rows          = Object.values(state.snapshot?.rows ?? {}),
-        knownFamilies = hasKnownSeatFamilies(seatFamilies),
-        decide        = {seatFamilies, line: mergeLineOf(rows, {seatFamilies, absentSeats, now: time})};
+        rows   = Object.values(state.snapshot?.rows ?? {}),
+        decide = {seatFamilies, line: mergeLineOf(rows, {seatFamilies, absentSeats, now: time})};
     let familyVerificationDegraded = false,
         unobserved                 = 0;
 
@@ -108,14 +111,17 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
 
         const summary = summaryOf(row, rowFreshness === 'stale', decide);
 
-        if (!knownFamilies && summary.holder.role === 'unknown' && isEligibleOutsidePullRequest(row) &&
+        if (!familyVerificationDegraded && summary.holder.role !== 'operator' &&
+            (row.ci === 'green' || row.ci === null && row.mergeState === 'CLEAN') &&
+            isEligibleOutsidePullRequest(row) &&
             resolveOutsideApprovalEligibility({
                 disclosedFamilies: row.disclosedFamilies,
                 eligible         : true,
                 head             : row.head,
                 opinions         : row.opinions,
                 outsideRepair    : row.outsideRepair,
-                seatFamilies
+                seatFamilies,
+                unclassifiedSeats
             }).unverifiableApproval) {
             familyVerificationDegraded = true
         }
@@ -148,7 +154,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
  * @param {Number}   [options.unavailableAfterMs]
  * @returns {{readOpenWork: Function}}
  */
-export function createFleetOpenWorkSource({producer, now = () => Date.now(), seatFamilies = () => null, absentSeats = () => null, ...bounds}) {
+export function createFleetOpenWorkSource({producer, now = () => Date.now(), seatFamilies = () => null, unclassifiedSeats = () => null, absentSeats = () => null, ...bounds}) {
     return {
         /**
          * @summary One seat's open work, or every seat's, under the producer's envelope. The
@@ -158,7 +164,7 @@ export function createFleetOpenWorkSource({producer, now = () => Date.now(), sea
          * @returns {Object}
          */
         readOpenWork({seat = null} = {}) {
-            const projection = projectOpenWork(producer.getState(), {now, ...bounds, seatFamilies: seatFamilies(), absentSeats: absentSeats()});
+            const projection = projectOpenWork(producer.getState(), {now, ...bounds, seatFamilies: seatFamilies(), unclassifiedSeats: unclassifiedSeats(), absentSeats: absentSeats()});
 
             return seat
                 ? {...projection, seats: {[seat]: projection.seats[seat] ?? emptySeatWork()}}

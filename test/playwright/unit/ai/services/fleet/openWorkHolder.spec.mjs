@@ -303,7 +303,7 @@ test.describe('openWorkHolder — an outside PR that names a model needs an appr
         // Healthy seatFamilies with a single unclassified or 'unknown'-sentinel approver: still route to rotation
         expect(holderOf(named(approved('@neo-new-seat')), {seatFamilies: families})).toEqual(review);
         expect(holderOf(named(approved('@neo-preview')), {seatFamilies: {...families, '@neo-preview': 'unknown'}})).toEqual(review);
-        expect(holderOf(named(approved('@neo-preview')), {seatFamilies: {'@neo-preview': 'unknown'}})).toEqual(unknown)
+        expect(holderOf(named(approved(GPT)), {seatFamilies: {'@neo-preview': 'unknown'}})).toEqual(unknown)
     });
 
     test('an outside PR that names nothing, and a member\'s PR, keep their routes', () => {

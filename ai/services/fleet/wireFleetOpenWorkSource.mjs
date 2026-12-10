@@ -99,6 +99,20 @@ export function familiesOf(presence) {
 }
 
 /**
+ * @summary Seats whose verbose presence row explicitly carries the `'unknown'` family sentinel (bound, truly
+ * unclassified reviewers such as preview seats), distinct from seats with `family: null` (unbound/incomplete evidence).
+ * @param {Object} presence The verbose `who_is_online` answer.
+ * @returns {String[]|null} Identity list, or `null` when the answer holds no rows.
+ */
+export function unclassifiedFamiliesOf(presence) {
+    if (!Array.isArray(presence?.agents)) return null;
+
+    return presence.agents
+        .filter(row => typeof row?.identity === 'string' && typeof row.family === 'string' && row.family.trim().toLowerCase() === 'unknown')
+        .map(row => row.identity)
+}
+
+/**
  * @summary The seats the Fleet's verbose presence answer shows no sign of acting: presence `dark`, and a wake that is
  * not `reachable`, since a receiver whose route lands can open a dark seat's session. Empty when unreadable. The
  * projection and the wake round both read it, so a dark author's PR holds no place in either one's merge line.
@@ -511,6 +525,11 @@ export function wireFleetOpenWorkSource({
             const rows = currentIdentityRows();
 
             return rows?.length ? familiesOf({agents: rows}) : null
+        },
+        unclassifiedSeats: () => {
+            const rows = currentIdentityRows();
+
+            return rows?.length ? unclassifiedFamiliesOf({agents: rows}) : null
         },
         absentSeats: () => {
             const rows = currentIdentityRows();

@@ -10,7 +10,7 @@ import Neo                                                                      
 import * as core                                                                          from 'neo.mjs/src/core/_export.mjs';
 import {createHash}                                                                       from 'node:crypto';
 import {createOpenWorkWakeRound, failedChecksOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
-import {familiesOf, rotationPresenceOf}                                                   from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
+import {familiesOf, rotationPresenceOf, unclassifiedFamiliesOf}                           from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 import {ROTATION_SILENT_MS}                                                               from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {completeOutsideRepair}                                                            from '../../helpers/outsideRepairFixtures.mjs';
 
@@ -230,15 +230,18 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
         expect(await triage(async () => null)).toEqual([{to: CLAUDE, kind: 'triage-outside'}]);
         expect(await triage(async () => ({[CLAUDE]: 'claude', [GPT]: 'gpt'}))).toEqual([{to: GPT, kind: 'triage-outside'}]);
         // a row without a concrete family (null, blank, or 'unknown' sentinel) is left out, so its seat stays eligible and verifies nothing
-        expect(familiesOf({agents: [
+        const mixedPresence = {agents: [
             {identity: CLAUDE, family: 'claude'},
             {identity: GPT, family: null},
             {identity: '@neo-preview', family: 'unknown'},
             {identity: '@neo-preview-upper', family: ' Unknown '},
             {family: 'gpt'}
-        ]})).toEqual({[CLAUDE]: 'claude'});
+        ]};
+        expect(familiesOf(mixedPresence)).toEqual({[CLAUDE]: 'claude'});
+        expect(unclassifiedFamiliesOf(mixedPresence)).toEqual(['@neo-preview', '@neo-preview-upper']);
         expect(familiesOf({agents: [{identity: CLAUDE, family: null}, {identity: '@neo-preview', family: 'unknown'}]})).toEqual({});
-        expect(familiesOf({})).toBeNull()
+        expect(familiesOf({})).toBeNull();
+        expect(unclassifiedFamiliesOf({})).toBeNull()
     });
 
     test('the presence answer marks absent seats, so a rotation slot moves on from a seat that shows no sign of acting (#1849)', async () => {
