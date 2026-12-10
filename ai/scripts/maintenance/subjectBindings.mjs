@@ -233,10 +233,10 @@ function readFormerSpellings(db, identities) {
 
 /**
  * @summary The cutover inventory, inside the caller's read transaction: the activation record, the founding
- * side, every identity with its binding or its remedy, every former spelling with its stored rows, the
- * unresolved rows, and the blockers that keep activation shut. Its revision digests all of it, so an
- * activation can name the exact inventory it rests on.
- * @returns {Object} `{revision, readyToActivate, activation, founding, identities, foundingSubjects, formerSpellings, unresolved, blockers}`.
+ * side (plus its dry-run `foundingPlan` dispositions when qualified), every identity with its binding or
+ * its remedy, every former spelling with its stored rows, the unresolved rows, and the blockers that keep
+ * activation shut. Its revision digests the cutover body, so an activation can name the exact inventory it rests on.
+ * @returns {Object} `{revision, readyToActivate, activation, founding, identities, foundingSubjects, formerSpellings, unresolved, blockers, foundingPlan?}`.
  */
 function inventoryCutover(db, {bootText, target, now}) {
     const
@@ -300,7 +300,16 @@ function inventoryCutover(db, {bootText, target, now}) {
     return {
         revision       : `cutover-inventory-${crypto.createHash('sha256').update(stringifyCanonicalJson(body)).digest('hex')}`,
         readyToActivate: blockers.length === 0,
-        ...body
+        ...body,
+        ...(qualified ? {
+            foundingPlan: {
+                bound     : founding.bound,
+                matching  : founding.matching,
+                held      : founding.held,
+                refused   : founding.refused,
+                unresolved: founding.unresolved
+            }
+        } : {})
     };
 }
 

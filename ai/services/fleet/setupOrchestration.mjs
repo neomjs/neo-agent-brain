@@ -670,46 +670,58 @@ function summarizeSubjectBindingOutcome({mode, applied, foundingRevision = null,
     });
 }
 
-/** @summary Classifies founding-relevant rows from a read-only `subjectBindings.mjs inventory` answer. */
+/**
+ * @summary Extracts the writer's authoritative dry-run founding dispositions (`foundingPlan`) from a
+ * read-only `subjectBindings.mjs inventory` answer so existing-binding conflicts (`refused`) and endpoint
+ * moves (`held`) are never masked behind cutover `identities[].state === 'bound'`.
+ */
 function partitionFoundingInventory(inventory, expectedPairs) {
-    const
-        expectedIds = new Set(expectedPairs.map(({identityId}) => identityId)),
-        byId        = new Map((Array.isArray(inventory?.identities) ? inventory.identities : []).map(item => [item.id, item])),
-        bound       = [],
-        seedable    = [],
-        held        = [],
-        refused     = [],
-        unresolved  = [];
+    const plan = inventory?.foundingPlan;
+    if (plan && typeof plan === 'object' && !Array.isArray(plan)) {
+        return {
+            bound     : Array.isArray(plan.matching) ? plan.matching : [],
+            seedable  : Array.isArray(plan.bound) ? plan.bound : [],
+            held      : Array.isArray(plan.held) ? plan.held : [],
+            refused   : Array.isArray(plan.refused) ? plan.refused : [],
+            unresolved: Array.isArray(plan.unresolved) ? plan.unresolved : []
+        };
+    }
 
-    for (const item of Array.isArray(inventory?.identities) ? inventory.identities : []) {
-        if (item.state === 'ambiguous-founding') unresolved.push({identityIds: [item.id], reason: 'several-identities'});
-        else if (!expectedIds.has(item.id)) continue;
-        else if (item.state === 'bound') bound.push(item);
-        else if (item.state === 'seedable') seedable.push(item);
-        else if (item.state === 'held') held.push({identityId: item.id});
-        else if (item.state === 'refused') refused.push({identityId: item.id, code: 'SUBJECT_BINDING_CONFLICT'});
-        else unresolved.push({identityIds: [item.id], reason: item.state});
-    }
-    for (const item of Array.isArray(inventory?.foundingSubjects) ? inventory.foundingSubjects : []) {
-        unresolved.push({identityIds: [...(item.identityIds ?? [])], reason: 'identity-unknown'});
-    }
-    for (const {identityId} of expectedPairs) {
-        if (!byId.has(identityId) && !unresolved.some(u => u.identityIds.includes(identityId))) {
-            unresolved.push({identityIds: [identityId], reason: 'identity-unknown'});
-        }
-    }
-    return {bound, seedable, held, refused, unresolved};
+    return {
+        bound     : [],
+        seedable  : [],
+        held      : [],
+        refused   : [],
+        unresolved: expectedPairs.map(({identityId}) => ({identityIds: [identityId], reason: 'founding-plan-missing'}))
+    };
 }
 
 /**
  * @summary Proves expected exact singleton founding binding coverage against fresh post-step reads:
  * - On an already-baselined plane (`freshSnapshot.state === 'available'`), verifies every expected pair
  *   is present verbatim in `freshSnapshot.subjectBindings`.
- * - On a pre-baseline plane (`freshSnapshot.code === 'membership-unknown'`), verifies via a fresh read-only
- *   `inventory` inside `mc-server` that every expected pair is `bound` with exact subject match.
+ * - Only on an explicit, qualified pre-baseline response (`freshSnapshot.state === 'unavailable'` and
+ *   `freshSnapshot.code === 'membership-unknown'`), verifies via a fresh read-only `inventory` inside
+ *   `mc-server` that every expected pair is `bound` with exact subject match.
+ * - Any missing, rejected, or non-`membership-unknown` snapshot read fails closed as `unavailable`.
  */
 async function verifyExpectedSubjectBindings({expectedPairs, readSnapshot, readInventory}) {
-    const freshSnapshot = typeof readSnapshot === 'function' ? await readSnapshot().catch(() => null) : null;
+    if (typeof readSnapshot !== 'function') {
+        return {ok: false, state: 'unavailable', code: 'publication-snapshot-unavailable', missingBindings: []};
+    }
+
+    let freshSnapshot;
+    try {
+        freshSnapshot = await readSnapshot();
+    } catch (error) {
+        return {
+            ok             : false,
+            state          : 'unavailable',
+            code           : typeof error?.code === 'string' && error.code ? error.code : 'publication-snapshot-unavailable',
+            missingBindings: []
+        };
+    }
+
     if (freshSnapshot?.state === 'available') {
         if (!Array.isArray(freshSnapshot.subjectBindings)) {
             return {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: expectedPairs.map(({identityId}) => identityId)};
@@ -721,8 +733,13 @@ async function verifyExpectedSubjectBindings({expectedPairs, readSnapshot, readI
             : {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: missing};
     }
 
-    if (freshSnapshot && freshSnapshot.code !== 'membership-unknown') {
-        return {ok: false, state: 'unavailable', code: freshSnapshot.code ?? 'publication-snapshot-unavailable', missingBindings: []};
+    if (freshSnapshot?.state !== 'unavailable' || freshSnapshot?.code !== 'membership-unknown') {
+        return {
+            ok             : false,
+            state          : 'unavailable',
+            code           : typeof freshSnapshot?.code === 'string' && freshSnapshot.code ? freshSnapshot.code : 'publication-snapshot-unavailable',
+            missingBindings: []
+        };
     }
 
     let freshInventory;
@@ -819,7 +836,7 @@ async function reconcileFoundingSubjectBindings({context, foundingInput, host, o
         const verified = await verifyExpectedSubjectBindings({
             expectedPairs,
             readSnapshot,
-            readInventory: async () => inventory
+            readInventory: () => invoke('inventory')
         });
         if (!verified.ok) {
             return Object.freeze({

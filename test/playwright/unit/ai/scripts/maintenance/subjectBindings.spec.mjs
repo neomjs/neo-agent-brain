@@ -292,7 +292,8 @@ test.describe('ai/scripts/maintenance/subjectBindings', () => {
             const result = inventory();
 
             expect(result).toMatchObject({ok: true, command: 'inventory', readyToActivate: false, activation: {state: 'dormant'},
-                founding: {state: 'qualified', foundingRevision: 'reviewed-source:fixture'}, foundingSubjects: [{subject: U, identityIds: ['@clio']}]});
+                founding: {state: 'qualified', foundingRevision: 'reviewed-source:fixture'}, foundingSubjects: [{subject: U, identityIds: ['@clio']}],
+                foundingPlan: {bound: [{subject: S, identityId: '@ada'}], matching: [], held: [], refused: [], unresolved: UNRESOLVED}});
             expect(stateOf(result)).toEqual({'@ada': 'seedable', '@grace': 'ambiguous-founding', '@maryam': 'non-rostered', '@vega': 'ambiguous-founding'});
             // Last-seen provider properties are a candidate only: they bind nothing and count as no evidence
             expect(result.identities.find(({id}) => id === '@maryam').candidate).toEqual({...S, providerUserId: '5005'});
@@ -376,6 +377,35 @@ test.describe('ai/scripts/maintenance/subjectBindings', () => {
             expect(spelling('@neo-gemini-pro')).toMatchObject({reclaimed: true, messages: 1, edges: [edge], state: 'ambiguous-legacy-ownership'});
             expect(result.unresolved).toContainEqual(expect.objectContaining({row: '@neo-gemini-pro', state: 'ambiguous-legacy-ownership'}));
             expect(result.blockers).toContainEqual({blocker: 'former-spelling-rows', spellings: ['@neo-gemini-pro', '@neo-gpt']});
+        });
+
+        test('preserves dry-run foundingPlan held and refused dispositions even when the identity already carries a cutover bound row (#2246)', () => {
+            // Administrative move leaves @ada physically bound on another endpoint while foundingPlan holds it
+            const moved = {...S, providerBaseUrl: 'https://github.example.com/api/v3'};
+            bind({apply: true, subject: moved, identityId: '@ada'});
+
+            const heldInv = inventory();
+            expect(stateOf(heldInv)['@ada']).toBe('bound');
+            expect(heldInv.foundingPlan).toMatchObject({
+                bound   : [],
+                matching: [],
+                held    : [{subject: S, identityId: '@ada'}],
+                refused : []
+            });
+
+            // Conflicting binding on another identity keeps cutover state bound while foundingPlan refuses @ada
+            fs.rmSync(dbPath);
+            seedGraph();
+            bind({apply: true, subject: S, identityId: '@grace'});
+
+            const refusedInv = inventory();
+            expect(stateOf(refusedInv)['@grace']).toBe('bound');
+            expect(refusedInv.foundingPlan).toMatchObject({
+                bound   : [],
+                matching: [],
+                held    : [],
+                refused : [{subject: S, identityId: '@ada', code: 'SUBJECT_BINDING_SUBJECT_CLAIMED'}]
+            });
         });
     });
 

@@ -1457,6 +1457,7 @@ function jointWitnessScript(root) {
                                         ok              : true,
                                         command         : 'inventory',
                                         founding        : {state: 'qualified', foundingRevision: 'joint-witness-rev-1'},
+                                        foundingPlan    : {bound: [], matching: [{identityId: '@founder', subject: binding}], held: [], refused: [], unresolved: []},
                                         identities      : [{id: '@founder', state: 'bound', binding}],
                                         foundingSubjects: []
                                     })
