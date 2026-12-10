@@ -19,7 +19,7 @@ import {
     readSubjectBinding,
     readSubjectBindingRecords
 } from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
-import {runSubjectBindingAdmin}                      from '../../../../../../ai/scripts/maintenance/subjectBindings.mjs';
+import {runCli as runSubjectBindingsCli, runSubjectBindingAdmin} from '../../../../../../ai/scripts/maintenance/subjectBindings.mjs';
 
 /**
  * @summary The plane-local administrative bind: a dry run unless applied, bound only to an identity the graph
@@ -433,6 +433,50 @@ test.describe('ai/scripts/maintenance/subjectBindings', () => {
         expect(runSubjectBindingAdmin({dbPath, command: 'list'})).toEqual({
             ok: true, command: 'list', records: [{type: 'subject-binding', data: stored(db => readSubjectBinding(db, S))}]
         });
+    });
+
+    test('--configured-graph resolves non-default Memory Core graph paths for inventory/seed and enforces plane/dataRoot target guards (#2246)', async () => {
+        const altDir  = path.join(root, 'custom-db-dir');
+        const altPath = path.join(altDir, 'custom-graph.sqlite');
+        fs.mkdirSync(altDir, {recursive: true});
+        fs.copyFileSync(dbPath, altPath);
+
+        const aiConfig = {
+            identityPublicationBoot: bootText,
+            plane                  : {id: target.planeId, dataRoot: target.dataRoot},
+            storagePaths           : {graph: altPath}
+        };
+
+        const inv = await runSubjectBindingsCli(
+            ['node', 'subjectBindings.mjs', 'inventory', '--configured-graph', '--plane-id', target.planeId, '--data-root', target.dataRoot],
+            {aiConfig, now: () => 500}
+        );
+        expect(inv.ok).toBe(true);
+        expect(inv.identities.find(item => item.id === '@ada')?.state).toBe('seedable');
+
+        const seeded = await runSubjectBindingsCli(
+            ['node', 'subjectBindings.mjs', 'seed', '--configured-graph', '--plane-id', target.planeId, '--data-root', target.dataRoot, '--apply'],
+            {aiConfig, now: () => 500}
+        );
+        expect(seeded).toMatchObject({ok: true, applied: true, bound: [{identityId: '@ada', subject: S}]});
+
+        // Plane/dataRoot mismatch and disallowed command combinations refuse cleanly
+        await expect(runSubjectBindingsCli(
+            ['node', 'subjectBindings.mjs', 'inventory', '--configured-graph', '--plane-id', 'other-plane', '--data-root', target.dataRoot],
+            {aiConfig}
+        )).rejects.toMatchObject({code: 'SUBJECT_BINDING_TARGET_MISMATCH'});
+        await expect(runSubjectBindingsCli(
+            ['node', 'subjectBindings.mjs', 'inventory', '--configured-graph', '--plane-id', target.planeId, '--data-root', '/other/root'],
+            {aiConfig}
+        )).rejects.toMatchObject({code: 'SUBJECT_BINDING_TARGET_MISMATCH'});
+        await expect(runSubjectBindingsCli(
+            ['node', 'subjectBindings.mjs', 'bind', '--configured-graph', '--identity', '@ada'],
+            {aiConfig}
+        )).rejects.toMatchObject({code: 'SUBJECT_BINDING_INVALID'});
+        await expect(runSubjectBindingsCli(
+            ['node', 'subjectBindings.mjs', 'seed', '--db-path', altPath, '--configured-graph'],
+            {aiConfig}
+        )).rejects.toMatchObject({code: 'SUBJECT_BINDING_INVALID'});
     });
 
     test('no MCP tool, HTTP route or Fleet wire reaches the administrative writer or the activation', () => {

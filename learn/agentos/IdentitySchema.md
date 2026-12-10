@@ -284,12 +284,16 @@ stopped plane keeps its volume and answers no lineage. Any other plane refuses
 `founding-input-required` before writing, and a seed other than the installed one refuses
 `founding-source-conflict`, because the install is one-way.
 Compose passes the line with a `:-null` default. Class 9 completes when the snapshot shows the input's
-founding digest and—for non-empty founding seeds—after seeding free singleton `SubjectBinding` rows
-idempotently inside `mc-server` via `ai/scripts/maintenance/subjectBindings.mjs seed --db-path <dataRoot>/sqlite/memory-core-graph.sqlite --apply`
-(leaving `SubjectBindingActivation` untouched). Until the Fleet publisher admits a baseline that digest is all
-the snapshot shows, so an installed founding never means restored reviews. A plane its operator composes by
-hand gets the same trust and founding subject bindings through `firstRun.mjs --publication-only`, which
-changes only the carrier's publication keys and recomposes through the running plane's own compose files.
+founding digest and—for non-empty founding seeds—after taking `#1814`'s read-only `inventory` prerequisite
+inside `mc-server` via `ai/scripts/maintenance/subjectBindings.mjs inventory|seed --configured-graph --plane-id <id> --data-root <root>`
+(resolving the effective graph path through Memory Core's in-container provider without re-deriving a default
+filename), seeding free singleton `SubjectBinding` rows only when needed (no-write retry when already bound,
+distinct `partial`/`blocked`/`refused`/`unavailable` outcomes when `held`, `unresolved`, or `refused` rows
+remain), and proving exact singleton binding coverage on a fresh qualified read (leaving `SubjectBindingActivation`
+untouched). Until the Fleet publisher admits a baseline that digest is all the snapshot shows, so an installed
+founding never means restored reviews. A plane its operator composes by hand gets the same trust and founding
+subject bindings through `firstRun.mjs --publication-only`, which changes only the carrier's publication keys
+and recomposes through the running plane's own compose files.
 
 [AuthService](../../ai/mcp/server/shared/services/AuthService.mjs) owns
 `POST /identity/family-publications`, after the common host/origin/CORS guards and before ordinary

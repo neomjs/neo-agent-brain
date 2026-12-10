@@ -1447,9 +1447,24 @@ function jointWitnessScript(root) {
                             const execIdx = args.indexOf('exec');
                             const cliIdx  = args.indexOf('ai/scripts/maintenance/subjectBindings.mjs');
                             assert.deepEqual(args.slice(execIdx, cliIdx + 1), ['exec', '-T', 'mc-server', 'node', 'ai/scripts/maintenance/subjectBindings.mjs']);
+                            const cliArgs = args.slice(cliIdx + 1);
+                            assert.ok(cliArgs.includes('--configured-graph'));
+                            const binding = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900001'};
+                            if (cliArgs[0] === 'inventory') {
+                                return {
+                                    stderr: '',
+                                    stdout: JSON.stringify({
+                                        ok              : true,
+                                        command         : 'inventory',
+                                        founding        : {state: 'qualified', foundingRevision: 'joint-witness-rev-1'},
+                                        identities      : [{id: '@founder', state: 'bound', binding}],
+                                        foundingSubjects: []
+                                    })
+                                };
+                            }
                             return {
                                 stderr: '',
-                                stdout: JSON.stringify({ok: true, command: 'seed', applied: true, foundingRevision: 'joint-witness-rev-1', bound: [], matching: [], held: [], refused: [], unresolved: []})
+                                stdout: JSON.stringify({ok: true, command: 'seed', applied: true, foundingRevision: 'joint-witness-rev-1', bound: [{identityId: '@founder', subject: binding}], matching: [], held: [], refused: [], unresolved: []})
                             };
                         }
                         if (command === 'docker' && args[0] === 'compose' && args.includes('exec') && args.includes(PUBLICATION_JOURNAL_CLI)) {

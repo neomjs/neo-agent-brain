@@ -11,8 +11,8 @@ import * as yaml                                                 from 'js-yaml';
 
 import {hostLayout, productionObservers}                        from '../../../../../../ai/scripts/setup/firstRun.mjs';
 import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
-import {runSubjectBindingAdmin}                                   from '../../../../../../ai/scripts/maintenance/subjectBindings.mjs';
-import {initializeFamilyPublicationJournal}                     from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
+import {runCli as runSubjectBindingsCli}                          from '../../../../../../ai/scripts/maintenance/subjectBindings.mjs';
+import {initializeFamilyPublicationJournal}                       from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
 import {
     DEFAULT_PUBLICATION_ISSUER, EMPTY_FOUNDING_TEXT, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
     buildBootDescriptor, deriveEd25519Spki, expectedLineageHead, inspectPrivateCustodyFile,
@@ -240,6 +240,8 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
 
     await fs.mkdir(path.dirname(dbPath), {recursive: true, mode: 0o700});
     const db = openMcDatabase(dbPath);
+    db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)')
+        .run('@founder', JSON.stringify({id: '@founder', label: 'AgentIdentity', properties: {accountType: 'agent'}}));
     await fs.mkdir(fleetVolumeDir, {recursive: true, mode: 0o700});
 
     const layout = {
@@ -286,14 +288,13 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
             if (args.includes(SUBJECT_BINDINGS_CLI)) {
                 const cliArgs = args.slice(args.indexOf(SUBJECT_BINDINGS_CLI) + 1);
                 subjectBindLog.push({args: [...args], cliArgs});
-                const result = runSubjectBindingAdmin({
-                    dbPath,
-                    command            : cliArgs[0],
-                    apply              : cliArgs.includes('--apply'),
-                    bootText,
-                    target             : mcTarget,
-                    configuredGraphPath: dbPath,
-                    now                : host.now
+                const result = await runSubjectBindingsCli(['node', SUBJECT_BINDINGS_CLI, ...cliArgs], {
+                    aiConfig: {
+                        identityPublicationBoot: bootText,
+                        plane                  : {id: mcTarget.planeId, dataRoot: mcTarget.dataRoot},
+                        storagePaths           : {graph: dbPath}
+                    },
+                    now: host.now
                 });
                 return {stdout: JSON.stringify(result), stderr: ''};
             }
@@ -1764,53 +1765,157 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
         });
     });
 
-    test('provisionPublicationInSetup seeds SubjectBinding via mc-server for non-empty founding seeds, is idempotent on rerun, skips empty seeds, never activates, and fails closed on refusal/unavailability (#2246)', async () => {
+    test('provisionPublicationInSetup runs inventory prerequisite via --configured-graph, seeds singleton pairs, verifies fresh coverage, handles no-write retry, lost reply, mixed partial, blocked, refused, and empty seeds (#2246)', async () => {
         await withFixture(async fixture => {
-            fixture.db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)')
-                .run('@founder', JSON.stringify({id: '@founder', label: 'AgentIdentity', properties: {accountType: 'agent'}}));
-
             const bound = await fixture.runProvision({
                 mintAttemptId: () => 'attempt-seed-1',
                 mintKid      : () => 'gen-seed-1'
             });
             expect(bound.state).toBe('bound');
-            expect(fixture.subjectBindLog).toHaveLength(1);
+            // Inventory prerequisite -> seed --apply -> post-seed fresh inventory proof (pre-baseline membership-unknown)
+            expect(fixture.subjectBindLog.map(call => call.cliArgs[0])).toEqual(['inventory', 'seed', 'inventory']);
             expect(fixture.subjectBindLog[0].args.slice(fixture.subjectBindLog[0].args.indexOf('exec'))).toEqual([
                 'exec', '-T', 'mc-server', 'node', SUBJECT_BINDINGS_CLI,
-                'seed', '--db-path', path.posix.join(mcTarget.dataRoot, 'sqlite', 'memory-core-graph.sqlite'), '--apply'
+                'inventory', '--configured-graph', '--plane-id', mcTarget.planeId, '--data-root', mcTarget.dataRoot
+            ]);
+            expect(fixture.subjectBindLog[1].args.slice(fixture.subjectBindLog[1].args.indexOf('exec'))).toEqual([
+                'exec', '-T', 'mc-server', 'node', SUBJECT_BINDINGS_CLI,
+                'seed', '--configured-graph', '--plane-id', mcTarget.planeId, '--data-root', mcTarget.dataRoot, '--apply'
             ]);
             expect(bound.subjectBindings).toMatchObject({
-                ok      : true,
-                applied : true,
-                bound   : [{identityId: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900001'}}],
-                matching: [],
-                refused : []
+                mode   : 'seed',
+                applied: true,
+                counts : {bound: 1, matching: 0, held: 0, refused: 0, unresolved: 0, verifiedBindings: 1}
             });
             expect(readSubjectBindingRecords(fixture.db)).toHaveLength(1);
             expect(readSubjectBindingActivation(fixture.db)).toBeNull();
 
-            // Idempotent rerun reports matching instead of re-binding, still never activates
+            // Already-bound legacy resume / no-write retry with matches: runs inventory only, zero seed writes
+            const beforeRerunCount = fixture.subjectBindLog.length;
             const rerun = await fixture.runProvision({founding: null, record: bound.record});
             expect(rerun.state).toBe('bound');
-            expect(fixture.subjectBindLog).toHaveLength(2);
-            expect(rerun.subjectBindings).toMatchObject({ok: true, applied: true, bound: [], matching: [{identityId: '@founder'}], refused: []});
+            expect(fixture.subjectBindLog.slice(beforeRerunCount).map(call => call.cliArgs[0])).toEqual(['inventory']);
+            expect(rerun.subjectBindings).toMatchObject({
+                mode   : 'verified-no-write',
+                applied: false,
+                counts : {bound: 0, matching: 1, held: 0, refused: 0, unresolved: 0, verifiedBindings: 1}
+            });
             expect(readSubjectBindingActivation(fixture.db)).toBeNull();
 
-            // Seed refusal fails closed
+            // Fresh post-seed available snapshot missing an expected binding MUST fail closed
+            const incompleteVerify = await fixture.runProvision({
+                founding    : null,
+                record      : bound.record,
+                readSnapshot: async () => ({
+                    state                 : 'available',
+                    publicationObservation: {founding: {digest: JSON.parse(FOUNDING).seed.digest}},
+                    snapshot              : {foundingProvenance: {sourceRevision: 'reviewed-rev-1'}},
+                    subjectBindings       : []
+                })
+            });
+            expect(incompleteVerify).toMatchObject({
+                state          : 'refused',
+                code           : 'subject-binding-verification-incomplete',
+                subjectBindings: {missingBindings: ['@founder']}
+            });
+
+            // Refusal and unavailable exec fail closed distinctly
             const refused = await fixture.runProvision({
                 founding           : null,
                 record             : bound.record,
-                seedSubjectBindings: async () => ({ok: false, command: 'seed', applied: true, refused: [{identityId: '@founder', code: 'SUBJECT_BINDING_SUBJECT_CLAIMED'}]})
+                seedSubjectBindings: async ({command}) => command === 'inventory'
+                    ? {ok: true, founding: {state: 'qualified', foundingRevision: 'reviewed-rev-1'}, identities: [{id: '@founder', state: 'refused'}], foundingSubjects: []}
+                    : {ok: false, refused: [{identityId: '@founder', code: 'SUBJECT_BINDING_SUBJECT_CLAIMED'}]}
             });
             expect(refused).toMatchObject({state: 'refused', code: 'subject-binding-seed-refused'});
 
-            // Unavailable mc-server exec fails closed
             const unavailable = await fixture.runProvision({
                 founding           : null,
                 record             : bound.record,
                 seedSubjectBindings: async () => { throw Object.assign(new Error('mc-server exec failed'), {code: 'subject-binding-seed-unavailable'}); }
             });
             expect(unavailable).toMatchObject({state: 'unavailable', code: 'subject-binding-seed-unavailable'});
+        });
+
+        // Lost reply after seed commits: first attempt returns unavailable; retry sees bound rows in inventory (no write) and completes
+        await withFixture(async fixture => {
+            let lostOnce = false;
+            const lostReplyHost = createHost({
+                fsModule: fixture.host.fsModule,
+                now     : fixture.host.now,
+                platform: fixture.host.platform,
+                uid     : fixture.host.uid,
+                run     : async (command, args) => {
+                    const out = await fixture.host.run(command, args);
+                    if (args.includes(SUBJECT_BINDINGS_CLI) && args.includes('seed') && !lostOnce) {
+                        lostOnce = true;
+                        throw new Error('connection reset after commit');
+                    }
+                    return out;
+                }
+            });
+
+            const firstAttempt = await fixture.runProvision({
+                host         : lostReplyHost,
+                mintAttemptId: () => 'attempt-lost-1',
+                mintKid      : () => 'gen-lost-1'
+            });
+            expect(firstAttempt).toMatchObject({state: 'unavailable', code: 'subject-binding-seed-unavailable'});
+            expect(readSubjectBindingRecords(fixture.db)).toHaveLength(1);
+
+            const beforeRetry = fixture.subjectBindLog.length;
+            const retry       = await fixture.runProvision({founding: null, record: firstAttempt.record});
+            expect(retry.state).toBe('bound');
+            expect(fixture.subjectBindLog.slice(beforeRetry).map(call => call.cliArgs[0])).toEqual(['inventory']);
+            expect(retry.subjectBindings).toMatchObject({mode: 'verified-no-write', applied: false, counts: {matching: 1, verifiedBindings: 1}});
+        });
+
+        // Mixed outcome (one seedable + one identity-unknown) returns partial (never bound) and persists class9.failure through performEffects
+        await withFixture(async fixture => {
+            const mixedFounding = stringifyCanonicalJson({
+                sourceRevision: 'reviewed-mixed-1',
+                seed          : compileFoundingFamilySeed({
+                    identities: [
+                        {id: '@founder', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'claude'}},
+                        {id: '@missing', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gpt'}}
+                    ],
+                    subjects: [
+                        {identityKey: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900001'}},
+                        {identityKey: '@missing', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900002'}}
+                    ]
+                })
+            });
+
+            const partial = await fixture.runProvision({
+                founding     : mixedFounding,
+                mintAttemptId: () => 'attempt-mixed-1',
+                mintKid      : () => 'gen-mixed-1'
+            });
+            expect(partial).toMatchObject({
+                state          : 'partial',
+                code           : 'subject-binding-seed-incomplete',
+                subjectBindings: {mode: 'seed', applied: true, counts: {bound: 1, unresolved: 1}}
+            });
+            expect(readSubjectBindingRecords(fixture.db)).toHaveLength(1);
+
+            // Rerun with @founder now bound and @missing still absent is blocked (zero seed writes) and persists through performEffects
+            const beforeBlocked = fixture.subjectBindLog.length;
+            const blocked       = await fixture.runProvision({founding: null, record: partial.record});
+            expect(blocked).toMatchObject({
+                state          : 'blocked',
+                code           : 'subject-binding-seed-blocked',
+                subjectBindings: {mode: 'inventory', applied: false, counts: {matching: 1, unresolved: 1}}
+            });
+            expect(fixture.subjectBindLog.slice(beforeBlocked).map(call => call.cliArgs[0])).toEqual(['inventory']);
+
+            const reports = [];
+            const effectsRecord = await fixture.runEffects({
+                record     : partial.record,
+                report     : msg => reports.push(msg),
+                publication: {setupRoot: fixture.setupRoot, readLineage: fixture.readLineage, founding: null}
+            });
+            expect(reports.some(msg => msg.includes('blocked: subject-binding-seed-blocked'))).toBe(true);
+            expect(effectsRecord.class9.failure).toMatchObject({state: 'blocked', code: 'subject-binding-seed-blocked'});
         });
 
         // Empty founding seed skips subjectBindings seeding cleanly
