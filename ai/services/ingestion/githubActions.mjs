@@ -1,3 +1,5 @@
+import {inflateRawSync} from 'node:zlib';
+
 /**
  * @summary The GitHub Actions REST reads the CI failure ingestor needs — runs in a creation window
  * (optionally bounded above, so an unfinished window can be drained slice by slice), one run by id,
@@ -16,6 +18,163 @@
 
 const API_VERSION = '2022-11-28';
 const USER_AGENT  = 'neo-agent-brain ci-failure-ingestor';
+
+/** @summary Default upper bound on a downloaded artifact `.zip` archive before materialization (5 MiB). */
+export const DEFAULT_MAX_ARTIFACT_ARCHIVE_BYTES = 5 * 1024 * 1024;
+
+/** @summary Default upper bound on extracted UTF-8 pass-manifest text before materialization (16 MiB). */
+export const DEFAULT_MAX_ARTIFACT_TEXT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * @summary Resolves and validates a positive integer byte limit so callers cannot accidentally disable bounds.
+ * @param {Number|undefined} value
+ * @param {Number}           fallback
+ * @param {String}           name
+ * @returns {Number}
+ */
+function resolveByteLimit(value, fallback, name) {
+    const resolved = value === undefined ? fallback : value;
+
+    if (!Number.isInteger(resolved) || resolved <= 0) {
+        throw new RangeError(`githubActions: ${name} must be a positive integer, got ${resolved}`);
+    }
+
+    return resolved;
+}
+
+/**
+ * @summary Reads a streaming binary response body up to `maxBytes` without materializing an
+ * oversized archive. Rejects early on `Content-Length`, on non-streaming responses lacking
+ * `body.getReader()`, or as soon as streamed chunks cross `maxBytes` (cancelling the stream).
+ * @param {Response} response
+ * @param {Number}   maxBytes
+ * @returns {Promise<Buffer|null>} Bounded buffer, or `null` when non-streaming or over `maxBytes`.
+ */
+async function readBoundedBinary(response, maxBytes) {
+    const rawLength     = response.headers?.get?.('content-length'),
+          contentLength = rawLength !== null && rawLength !== undefined && String(rawLength).trim() !== ''
+              ? Number(rawLength)
+              : NaN;
+
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await response.body?.cancel?.();
+        return null;
+    }
+
+    if (!response.body || typeof response.body.getReader !== 'function') {
+        return null;
+    }
+
+    const reader = response.body.getReader(),
+          chunks = [];
+    let total = 0;
+
+    try {
+        while (true) {
+            const {done, value} = await reader.read();
+
+            if (done) break;
+            if (!value) continue;
+
+            const chunk = Buffer.isBuffer(value)
+                ? value
+                : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+
+            total += chunk.length;
+
+            if (total > maxBytes) {
+                await reader.cancel();
+                return null;
+            }
+
+            chunks.push(chunk);
+        }
+    } finally {
+        reader.releaseLock?.();
+    }
+
+    return Buffer.concat(chunks, total);
+}
+
+/**
+ * @summary Extracts the first file entry from a `.zip` archive buffer as UTF-8 text using built-in
+ * `node:zlib` (no shell-outs, no external dependencies), enforcing `maxBytes` before materializing
+ * uncompressed text. Reads compression method, compressed size, and uncompressed size from the
+ * Central Directory header so bit-3 data-descriptor archives inflate reliably and oversized entries
+ * fail closed before full inflation.
+ * @param {Buffer|Uint8Array|ArrayBuffer} input Raw zip bytes.
+ * @param {Object} [options]
+ * @param {Number} [options.maxBytes=DEFAULT_MAX_ARTIFACT_TEXT_BYTES] Maximum extracted byte length.
+ * @returns {String|null} Extracted UTF-8 contents, or `null` when malformed, unsupported, or over `maxBytes`.
+ */
+export function extractFirstZipText(input, {maxBytes = DEFAULT_MAX_ARTIFACT_TEXT_BYTES} = {}) {
+    const limit = resolveByteLimit(maxBytes, DEFAULT_MAX_ARTIFACT_TEXT_BYTES, 'maxBytes'),
+          buf   = Buffer.isBuffer(input)
+              ? input
+              : input instanceof ArrayBuffer
+                  ? Buffer.from(input)
+                  : ArrayBuffer.isView(input)
+                      ? Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+                      : null;
+
+    if (!buf || buf.length < 22) return null;
+
+    let eocdOffset = -1;
+
+    for (let offset = buf.length - 22; offset >= Math.max(0, buf.length - 65557); offset--) {
+        if (buf.readUInt32LE(offset) === 0x06054b50) {
+            eocdOffset = offset;
+            break;
+        }
+    }
+
+    if (eocdOffset === -1) return null;
+
+    const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+    let   cdOffset     = buf.readUInt32LE(eocdOffset + 16);
+
+    for (let entry = 0; entry < totalEntries; entry++) {
+        if (cdOffset + 46 > buf.length || buf.readUInt32LE(cdOffset) !== 0x02014b50) return null;
+
+        const method            = buf.readUInt16LE(cdOffset + 10),
+              compressedSize    = buf.readUInt32LE(cdOffset + 20),
+              uncompressedSize  = buf.readUInt32LE(cdOffset + 24),
+              cdNameLength      = buf.readUInt16LE(cdOffset + 28),
+              cdExtraLength     = buf.readUInt16LE(cdOffset + 30),
+              cdCommentLength   = buf.readUInt16LE(cdOffset + 32),
+              localHeaderOffset = buf.readUInt32LE(cdOffset + 42),
+              entryName         = buf.subarray(cdOffset + 46, cdOffset + 46 + cdNameLength).toString('utf8');
+
+        cdOffset += 46 + cdNameLength + cdExtraLength + cdCommentLength;
+
+        if (entryName.endsWith('/')) continue;
+        if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) return null;
+        if (uncompressedSize > limit) return null;
+        if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) return null;
+
+        const nameLength  = buf.readUInt16LE(localHeaderOffset + 26),
+              extraLength = buf.readUInt16LE(localHeaderOffset + 28),
+              dataStart   = localHeaderOffset + 30 + nameLength + extraLength,
+              dataEnd     = dataStart + compressedSize;
+
+        if (dataEnd > buf.length) return null;
+
+        const payload = buf.subarray(dataStart, dataEnd);
+
+        if (method === 0) return payload.length > limit ? null : payload.toString('utf8');
+        if (method === 8) {
+            try {
+                return inflateRawSync(payload, {maxOutputLength: limit}).toString('utf8');
+            } catch {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    return null;
+}
 
 /**
  * @summary Reads the GitHub credential: explicit override → `GH_TOKEN` → `GITHUB_TOKEN`, `null` when
@@ -74,9 +233,19 @@ function mapRun(run) {
  * @param {Function} [options.fetchImpl=globalThis.fetch]
  * @param {String}   [options.apiBase='https://api.github.com']
  * @param {Number}   [options.timeoutMs=30000] Per-request bound — a supervised child must not hang on one read.
- * @returns {{listRuns: Function, getRun: Function, listJobs: Function, fetchJobLog: Function}}
+ * @param {Number}   [options.maxArtifactArchiveBytes=DEFAULT_MAX_ARTIFACT_ARCHIVE_BYTES] Maximum downloaded artifact zip size in bytes.
+ * @param {Number}   [options.maxArtifactTextBytes=DEFAULT_MAX_ARTIFACT_TEXT_BYTES] Maximum extracted artifact UTF-8 text size in bytes.
+ * @returns {{listRuns: Function, getRun: Function, listJobs: Function, fetchJobLog: Function, fetchRunArtifactText: Function}}
  */
-export function createGithubActionsClient({repoSlug, token, fetchImpl = globalThis.fetch, apiBase = 'https://api.github.com', timeoutMs = 30000}) {
+export function createGithubActionsClient({
+    repoSlug,
+    token,
+    fetchImpl               = globalThis.fetch,
+    apiBase                 = 'https://api.github.com',
+    timeoutMs               = 30000,
+    maxArtifactArchiveBytes = DEFAULT_MAX_ARTIFACT_ARCHIVE_BYTES,
+    maxArtifactTextBytes    = DEFAULT_MAX_ARTIFACT_TEXT_BYTES
+}) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(String(repoSlug || ''))) {
         throw new Error(`githubActions: repoSlug must be owner/name, got "${repoSlug}"`);
     }
@@ -84,21 +253,24 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
         throw new Error('githubActions: a token is required');
     }
 
-    const base    = `${apiBase.replace(/\/+$/, '')}/repos/${repoSlug}`,
-          headers = {
+    const archiveLimit = resolveByteLimit(maxArtifactArchiveBytes, DEFAULT_MAX_ARTIFACT_ARCHIVE_BYTES, 'maxArtifactArchiveBytes'),
+          textLimit    = resolveByteLimit(maxArtifactTextBytes, DEFAULT_MAX_ARTIFACT_TEXT_BYTES, 'maxArtifactTextBytes'),
+          base         = `${apiBase.replace(/\/+$/, '')}/repos/${repoSlug}`,
+          headers      = {
               Accept                : 'application/vnd.github+json',
               Authorization         : `Bearer ${token}`,
               'User-Agent'          : USER_AGENT,
               'X-GitHub-Api-Version': API_VERSION
           };
 
-    async function request(url, {text = false} = {}) {
+    async function request(url, {text = false, binary = false, maxBytes = archiveLimit} = {}) {
         const response = await fetchImpl(url, {headers, redirect: 'follow', signal: AbortSignal.timeout(timeoutMs)});
 
         if (!response.ok) {
             throw new Error(`githubActions: ${response.status} ${response.statusText || ''} for ${url.replace(apiBase, '')}`.trim());
         }
 
+        if (binary) return readBoundedBinary(response, maxBytes);
         return text ? response.text() : response.json();
     }
 
@@ -119,10 +291,10 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
          * @returns {Promise<{runs: Object[], complete: Boolean}>} Runs per {@link mapRun}.
          */
         async listRuns({since, until = null, perPage = 100, maxPages = 5}) {
-            const runs      = [],
-                  sinceMs   = Date.parse(since),
-                  created   = until ? `${since}..${until}` : `>=${since}`;
-            let   complete  = false;
+            const runs    = [],
+                  sinceMs = Date.parse(since),
+                  created = until ? `${since}..${until}` : `>=${since}`;
+            let complete = false;
 
             for (let page = 1; page <= maxPages; page++) {
                 const query    = new URLSearchParams({per_page: String(perPage), page: String(page), created}),
@@ -157,9 +329,10 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
         },
 
         /**
-         * @summary A run's jobs with their steps — the step conclusions are the evidence rule's input.
+         * @summary A run's jobs with their attempt coordinate and steps — step conclusions and
+         * `runAttempt` are the evidence rule's inputs.
          * @param {Number} runId
-         * @returns {Promise<Object[]>} `{id, name, conclusion, htmlUrl, steps: [{name, conclusion}]}`
+         * @returns {Promise<Object[]>} `{id, name, runAttempt, conclusion, htmlUrl, steps: [{name, conclusion}]}`
          */
         async listJobs(runId) {
             const data = await request(`${base}/actions/runs/${runId}/jobs?per_page=100`);
@@ -167,6 +340,7 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
             return (data.jobs || []).map(job => ({
                 id        : job.id,
                 name      : job.name,
+                runAttempt: Number.isInteger(job.run_attempt) && job.run_attempt > 0 ? job.run_attempt : null,
                 conclusion: job.conclusion,
                 htmlUrl   : job.html_url,
                 steps     : (job.steps || []).map(step => ({name: step.name, conclusion: step.conclusion}))
@@ -181,6 +355,39 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
          */
         fetchJobLog(jobId) {
             return request(`${base}/actions/jobs/${jobId}/logs`, {text: true});
+        },
+
+        /**
+         * @summary Downloads the unique non-expired named artifact of a workflow run within bounded
+         * archive and extracted-text byte limits and returns its first entry as UTF-8 text, or `null`
+         * when absent, ambiguous (multiple active matches), or over either byte limit.
+         * @param {Number} runId
+         * @param {String} artifactName e.g. `pass-manifest-unit-121`
+         * @param {Object} [options]
+         * @param {Number} [options.maxArchiveBytes] Per-call archive byte cap override.
+         * @param {Number} [options.maxTextBytes]    Per-call extracted UTF-8 byte cap override.
+         * @returns {Promise<String|null>}
+         */
+        async fetchRunArtifactText(runId, artifactName, {maxArchiveBytes = archiveLimit, maxTextBytes = textLimit} = {}) {
+            const effectiveArchiveLimit = resolveByteLimit(maxArchiveBytes, archiveLimit, 'maxArchiveBytes'),
+                  effectiveTextLimit    = resolveByteLimit(maxTextBytes, textLimit, 'maxTextBytes'),
+                  query                 = new URLSearchParams({name: artifactName, per_page: '10'}),
+                  data                  = await request(`${base}/actions/runs/${runId}/artifacts?${query}`),
+                  active                = (data.artifacts || []).filter(entry => entry?.name === artifactName && !entry.expired && entry.archive_download_url);
+
+            if (active.length !== 1) return null;
+
+            const [artifact] = active;
+
+            if (Number.isFinite(artifact.size_in_bytes) && artifact.size_in_bytes > effectiveArchiveLimit) {
+                return null;
+            }
+
+            const zip = await request(artifact.archive_download_url, {binary: true, maxBytes: effectiveArchiveLimit});
+
+            if (zip === null) return null;
+
+            return extractFirstZipText(zip, {maxBytes: effectiveTextLimit});
         }
     };
 }

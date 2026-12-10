@@ -47,10 +47,22 @@ const HEADER_LINE_PATTERN   = /^(?:##\[error\])?\s*\d+\) \[([^\]]+)\] › (\S+?)
 const PASS_LINE_PATTERN     = /^\s*✓\s+\d+\s+\[([^\]]+)\] › (\S+?):(\d+):(\d+) › (.+?)\s*$/;
 const PASS_SUFFIX_PATTERN   = /\s*\((?:\d+(?:\.\d+)?(?:ms|s|m)|retry #\d+)\)$/;
 const ERROR_LINE_PATTERN    = /^\s*Error: (.+?)\s*$/;
-const SUITE_RUN_STEP        = /^Run .+ tests$/;
+const SUITE_RUN_STEP        = /^Run (?:.+ tests|unit family|e2e \(.+\))$/;
+
+/** @summary Artifact name prefix for compact green-run pass-manifest JSON uploads. */
+export const PASS_MANIFEST_PREFIX = 'pass-manifest-';
 
 const SYMPTOM_MAX_LENGTH = 160;
 const DETAIL_MAX_LINES   = 12;
+
+/**
+ * @summary Checks whether a value is a positive integer execution coordinate (`runId`, `jobId`, `runAttempt`).
+ * @param {*} value
+ * @returns {Boolean}
+ */
+function isPositiveInt(value) {
+    return Number.isInteger(value) && value > 0;
+}
 
 /**
  * @summary The thread every note of one CI job travels under — the fold's independence coordinate
@@ -241,6 +253,86 @@ export function parsePlaywrightPasses(logText) {
 }
 
 /**
+ * @summary Canonical artifact name bound to one job execution (`pass-manifest-<sanitizedJobName>-<jobId>`).
+ * Returns `null` when either `jobName` or positive integer `jobId` is absent so callers never look up
+ * a run-scoped name that could collide across workflow reruns.
+ * @param {String} jobName e.g. `unit`
+ * @param {Number} jobId   Unique GitHub Actions job id (`job.check_run_id`).
+ * @returns {String|null}
+ */
+export function buildPassManifestArtifactName(jobName, jobId) {
+    const safeName = String(jobName || '').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+
+    if (!safeName || !isPositiveInt(jobId)) return null;
+
+    return `${PASS_MANIFEST_PREFIX}${safeName}-${jobId}`;
+}
+
+/**
+ * @summary Reads passed test surfaces from an execution-bound pass-manifest JSON payload
+ * (`{version: 1, runId, jobId, runAttempt, jobName, surfaces: String[]}`).
+ * Malformed JSON, unsupported versions, missing execution coordinates, mismatched `expected`
+ * coordinates, and non-string entries yield an empty set rather than throwing or accepting stale
+ * rerun evidence.
+ * @param {String|Object|null} raw JSON string or parsed manifest object.
+ * @param {Object|null}        [expected=null] Optional `{runId, jobId, runAttempt, jobName}` to bind against.
+ * @returns {Set<String>} Surfaces observed passing for the matching job execution.
+ */
+export function parsePassManifest(raw, expected = null) {
+    const passes = new Set();
+
+    if (!raw) return passes;
+
+    let parsed = raw;
+
+    if (typeof raw === 'string') {
+        try {
+            parsed = JSON.parse(raw);
+        } catch {
+            return passes;
+        }
+    }
+
+    if (
+        parsed?.version !== 1
+        || !isPositiveInt(parsed.runId)
+        || !isPositiveInt(parsed.jobId)
+        || !isPositiveInt(parsed.runAttempt)
+        || typeof parsed.jobName !== 'string'
+        || !parsed.jobName.trim()
+        || !Array.isArray(parsed.surfaces)
+    ) {
+        return passes;
+    }
+
+    if (expected !== null) {
+        if (
+            !isPositiveInt(expected?.runId)
+            || !isPositiveInt(expected?.jobId)
+            || !isPositiveInt(expected?.runAttempt)
+            || typeof expected?.jobName !== 'string'
+            || !expected.jobName.trim()
+            || parsed.runId !== expected.runId
+            || parsed.jobId !== expected.jobId
+            || parsed.runAttempt !== expected.runAttempt
+            || parsed.jobName.trim() !== expected.jobName.trim()
+        ) {
+            return passes;
+        }
+    }
+
+    for (const entry of parsed.surfaces) {
+        if (typeof entry !== 'string') continue;
+
+        const trimmed = entry.trim();
+
+        if (trimmed) passes.add(trimmed);
+    }
+
+    return passes;
+}
+
+/**
  * @summary Walks one numbered failure block: the first `Error:` line is the symptom, the lines up
  * to and past it (bounded) are the human-facing detail for the note body.
  * @param {String[]} lines
@@ -347,8 +439,9 @@ function buildNoteBody({failure, run, job, repoSlug}) {
 
 /**
  * @summary A job counts as evidence that its suite ran green only when it succeeded AND its
- * `Run … tests` step ran — the workflow skips a suite with a successful no-op job when nothing
- * in scope changed, and a skipped suite proves nothing about a red test.
+ * suite execution step (`Run … tests`, `Run unit family`, or `Run e2e (…)`) succeeded — the
+ * workflow skips a suite with a successful no-op job when nothing in scope changed, and a skipped
+ * suite proves nothing about a red test.
  * @param {{conclusion: String, steps: Array<{name: String, conclusion: String}>}} job
  * @returns {Boolean}
  */
@@ -422,21 +515,24 @@ export function selectRecoveryCandidates({records, greenJobs, now, recoveryAfter
  * @summary The `[recovered]` note for a candidate whose evidence was proven. It re-joins the
  * record's own surface and symptom, so it fingerprints to the observation the fold already holds;
  * the evidence run, its head and the proof ride the body.
- * @param {{record: Object, evidence: Object, newest: Object}} candidate
+ * @param {{record: Object, evidence: Object, newest: Object, source?: 'log'|'artifact'}} candidate
  * @returns {{subject: String, fingerprint: String, partOfThread: String, body: String}}
  */
-export function buildRecoveryNote({record, evidence, newest}) {
-    const subject = `defect-note: [recovered] ${record.surface} broke ${record.symptom}`;
+export function buildRecoveryNote({record, evidence, newest, source = 'log'}) {
+    const subject       = `defect-note: [recovered] ${record.surface} broke ${record.symptom}`,
+          evidenceLabel = source === 'artifact'
+              ? 'that job\'s pass-manifest artifact'
+              : 'that job\'s log';
 
     return {
         subject,
         fingerprint : defectNoteFingerprint(subject),
         partOfThread: buildCiThreadId({workflowPath: evidence.workflowPath, jobName: evidence.jobName, runId: evidence.runId}),
         body        : [
-            'Filed by the CI failure ingestor: no sighting for the recovery window, and the job that last sighted this test ran its suite green in a newer run whose log names the test passing.',
+            `Filed by the CI failure ingestor: no sighting for the recovery window, and the job that last sighted this test ran its suite green in a newer run whose ${source === 'artifact' ? 'pass-manifest artifact' : 'log'} names the test passing.`,
             '',
             `- recovered by run ${evidence.runId}, job ${evidence.jobName} (${evidence.workflowPath}) on \`${evidence.headBranch || '?'}\` @ ${String(evidence.headSha || '').slice(0, 10)}`,
-            `- observed passing in that job's log: \`${record.surface}\``,
+            `- observed passing in ${evidenceLabel}: \`${record.surface}\``,
             `- last red sighting: run ${newest.runId} at ${record.lastSeenAt}`
         ].join('\n')
     };

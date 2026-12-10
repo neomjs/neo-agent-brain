@@ -11,10 +11,12 @@ import {writeFileAtomic}          from '../../services/shared/atomicFileWrite.mj
 import {
     buildCiThreadId,
     buildDefectNotes,
+    buildPassManifestArtifactName,
     buildRecoveryNote,
     isCanonicalNote,
     isSuiteRunGreen,
     parseCiThreadId,
+    parsePassManifest,
     parsePlaywrightPasses,
     parsePlaywrightReport,
     selectRecoveryCandidates
@@ -280,7 +282,7 @@ async function listTickRuns({github, receipt, since}) {
  * @summary One producer tick over injected reads and writes.
  *
  * @param {Object}   options
- * @param {Object}   options.github        `{listRuns, getRun, listJobs, fetchJobLog}`
+ * @param {Object}   options.github        `{listRuns, getRun, listJobs, fetchJobLog, fetchRunArtifactText?}`
  * @param {Object}   options.mailbox       `{listMessages, addMessage}` — plane client or in-process adapter
  * @param {String}   options.repoSlug
  * @param {Object}   options.receipt       From {@link readReceipt}.
@@ -402,7 +404,15 @@ export async function runIngest({
             summary.jobsRead++;
 
             if (isSuiteRunGreen(job)) {
-                greenJobs.push({workflowPath: run.path, jobName: job.name, runId: run.id, jobId: job.id, headSha: run.headSha, headBranch: run.headBranch});
+                greenJobs.push({
+                    workflowPath: run.path,
+                    jobName     : job.name,
+                    runId       : run.id,
+                    jobId       : job.id,
+                    runAttempt  : Number.isInteger(job.runAttempt) && job.runAttempt > 0 ? job.runAttempt : null,
+                    headSha     : run.headSha,
+                    headBranch  : run.headBranch
+                });
                 continue;
             }
             if (job.conclusion !== 'failure') continue;
@@ -487,30 +497,57 @@ export async function runIngest({
         for (const candidate of candidates) {
             const {record, evidence} = candidate;
 
-            let passes = passesByJob.get(evidence.jobId);
+            let resolved = passesByJob.get(evidence.jobId);
 
-            if (!passes) {
-                try {
-                    passes = parsePlaywrightPasses(await github.fetchJobLog(evidence.jobId));
-                } catch (error) {
-                    summary.skippedRecoveries.push({fingerprint: record.fingerprint, reason: 'evidence-log-unreadable', runId: evidence.runId, error: error?.message || String(error)});
-                    continue;
+            if (!resolved) {
+                let passes = new Set(),
+                    source = 'log';
+
+                const artifactName = buildPassManifestArtifactName(evidence.jobName, evidence.jobId);
+
+                if (artifactName && Number.isInteger(evidence.runAttempt) && evidence.runAttempt > 0 && typeof github.fetchRunArtifactText === 'function') {
+                    try {
+                        const manifestText = await github.fetchRunArtifactText(evidence.runId, artifactName);
+
+                        if (manifestText !== null) {
+                            passes = parsePassManifest(manifestText, {
+                                runId     : evidence.runId,
+                                jobId     : evidence.jobId,
+                                runAttempt: evidence.runAttempt,
+                                jobName   : evidence.jobName
+                            });
+                            if (passes.size > 0) source = 'artifact';
+                        }
+                    } catch {
+                        // Fall through to job-log parsing when artifact lookup fails.
+                    }
                 }
 
-                passesByJob.set(evidence.jobId, passes);
+                if (passes.size === 0) {
+                    try {
+                        passes = parsePlaywrightPasses(await github.fetchJobLog(evidence.jobId));
+                        source = 'log';
+                    } catch (error) {
+                        summary.skippedRecoveries.push({fingerprint: record.fingerprint, reason: 'evidence-log-unreadable', runId: evidence.runId, error: error?.message || String(error)});
+                        continue;
+                    }
+                }
+
+                resolved = {passes, source};
+                passesByJob.set(evidence.jobId, resolved);
             }
 
-            if (passes.size === 0) {
+            if (resolved.passes.size === 0) {
                 summary.skippedRecoveries.push({fingerprint: record.fingerprint, reason: 'no-per-test-evidence', runId: evidence.runId, job: evidence.jobName});
                 continue;
             }
 
-            if (!passes.has(record.surface)) {
+            if (!resolved.passes.has(record.surface)) {
                 summary.skippedRecoveries.push({fingerprint: record.fingerprint, reason: 'test-not-observed-passing', runId: evidence.runId, job: evidence.jobName});
                 continue;
             }
 
-            const recovery = buildRecoveryNote(candidate);
+            const recovery = buildRecoveryNote({...candidate, source: resolved.source});
 
             await send(recovery);
             summary.recoveries.push({fingerprint: recovery.fingerprint, subject: recovery.subject, thread: recovery.partOfThread, evidenceRunId: evidence.runId});
