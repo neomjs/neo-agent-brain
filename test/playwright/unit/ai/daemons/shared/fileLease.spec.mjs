@@ -1421,14 +1421,71 @@ test.describe('guarded file lease core (sync + async)', () => {
             };
 
             const handle = acquireFileLease({...LEASE_OPTS(dir), filename: lockName, pid: 4242, now, fs: pulseFs});
+            fs.chmodSync(lockPath, 0o640);
             advance(5_000);
             expect(handle.pulse()).toEqual({contended: false, held: true});
             expect(inPlaceWrites).toBe(0);
             expect(atomicRenames).toBe(1);
+            expect(fs.statSync(lockPath).mode & 0o777, 'pulse preserves the live lease permission bits').toBe(0o640);
             expect(fs.readJsonSync(lockPath).lastPulse).toBe('2026-07-31T23:00:05.000Z');
             handle.release();
         } finally {
             fs.removeSync(dir);
+        }
+    });
+
+    test('unlink-only filesystem adapters clean up hard-link scratch entries across async and sync paths (#2256)', async () => {
+        const dir     = tmpDir();
+        const freshAt = new Date(T0 + TTL).toISOString();
+        const isStale = isExpired(T0);
+
+        try {
+            let asyncUnlinks = 0,
+                syncUnlinks  = 0;
+
+            const unlinkOnlyAsyncFs = {
+                ensureDir: (...args) => fs.ensureDir(...args),
+                writeFile: (...args) => fs.writeFile(...args),
+                readFile : (...args) => fs.readFile(...args),
+                link     : (...args) => fs.link(...args),
+                unlink   : (...args) => {
+                    asyncUnlinks += 1;
+                    return fs.unlink(...args);
+                }
+            };
+            const unlinkOnlySyncFs = {
+                ensureDirSync: (...args) => fs.ensureDirSync(...args),
+                writeFileSync: (...args) => fs.writeFileSync(...args),
+                readFileSync : (...args) => fs.readFileSync(...args),
+                linkSync     : (...args) => fs.linkSync(...args),
+                unlinkSync   : (...args) => {
+                    syncUnlinks += 1;
+                    return fs.unlinkSync(...args);
+                }
+            };
+
+            const asyncPath = path.join(dir, 'unlink-only-async.json');
+            const syncPath  = path.join(dir, 'unlink-only-sync.json');
+
+            await expect(acquireGuardedFileLease({
+                leasePath: asyncPath,
+                lease    : {owner: 'async-owner', token: 't-async', expiresAt: freshAt},
+                fsModule : unlinkOnlyAsyncFs,
+                isStale
+            })).resolves.toMatchObject({acquired: true, status: 'acquired'});
+
+            expect(acquireGuardedFileLeaseSync({
+                leasePath: syncPath,
+                lease    : {owner: 'sync-owner', token: 't-sync', expiresAt: freshAt},
+                fsModule : unlinkOnlySyncFs,
+                isStale
+            })).toMatchObject({acquired: true, status: 'acquired'});
+
+            expect(asyncUnlinks).toBe(1);
+            expect(syncUnlinks).toBe(1);
+            expect(fs.readdirSync(dir).sort()).toEqual(['unlink-only-async.json', 'unlink-only-sync.json']);
+        } finally {
+            await fs.remove(dir);
         }
     });
 });

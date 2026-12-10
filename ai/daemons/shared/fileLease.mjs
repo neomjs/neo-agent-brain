@@ -376,8 +376,14 @@ export function acquireFileLease({
 
                     const refreshed = JSON.stringify({...holder, lastPulse: new Date(now()).toISOString()});
 
-                    if (typeof fsImpl.renameSync === 'function' && typeof fsImpl.mkdirSync === 'function' && typeof fsImpl.rmSync === 'function') {
-                        writeFileAtomicSync(lockPath, refreshed, {fsModule: fsImpl});
+                    if (
+                        typeof fsImpl.renameSync === 'function'
+                        && typeof fsImpl.mkdirSync === 'function'
+                        && typeof fsImpl.rmSync === 'function'
+                        && typeof fsImpl.statSync === 'function'
+                        && typeof fsImpl.chmodSync === 'function'
+                    ) {
+                        writeFileAtomicSync(lockPath, refreshed, {fsModule: fsImpl, preserveMode: true});
                     } else {
                         fsImpl.writeFileSync(lockPath, refreshed, {encoding: 'utf8'});
                     }
@@ -610,11 +616,21 @@ function isLinkUnsupported(err) {
     return err?.code === 'ENOTSUP' || err?.code === 'EOPNOTSUPP';
 }
 
+function hasScratchCleanup(fsModule) {
+    return typeof fsModule.rm === 'function' || typeof fsModule.remove === 'function' || typeof fsModule.unlink === 'function';
+}
+
+function hasScratchCleanupSync(fsModule) {
+    return typeof fsModule.rmSync === 'function' || typeof fsModule.removeSync === 'function' || typeof fsModule.unlinkSync === 'function';
+}
+
 async function cleanupScratch(scratchPath, fsModule) {
     if (typeof fsModule.rm === 'function') {
         await fsModule.rm(scratchPath, {force: true}).catch(() => {});
     } else if (typeof fsModule.remove === 'function') {
         await fsModule.remove(scratchPath).catch(() => {});
+    } else if (typeof fsModule.unlink === 'function') {
+        await fsModule.unlink(scratchPath).catch(() => {});
     }
 }
 
@@ -624,6 +640,8 @@ function cleanupScratchSync(scratchPath, fsModule) {
             fsModule.rmSync(scratchPath, {force: true});
         } else if (typeof fsModule.removeSync === 'function') {
             fsModule.removeSync(scratchPath);
+        } else if (typeof fsModule.unlinkSync === 'function') {
+            fsModule.unlinkSync(scratchPath);
         }
     } catch {}
 }
@@ -640,7 +658,7 @@ function cleanupScratchSync(scratchPath, fsModule) {
 async function writeExclusiveGuardedLease(leasePath, payload, fsModule) {
     await fsModule.ensureDir(path.dirname(leasePath));
 
-    if (typeof fsModule.link !== 'function') {
+    if (typeof fsModule.link !== 'function' || !hasScratchCleanup(fsModule)) {
         await fsModule.writeFile(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
         return;
     }
@@ -680,7 +698,7 @@ function writeExclusiveLeaseSync(leasePath, payload, fsModule, {ensureDir = fals
         fsModule.ensureDirSync(path.dirname(leasePath));
     }
 
-    if (typeof fsModule.linkSync !== 'function') {
+    if (typeof fsModule.linkSync !== 'function' || !hasScratchCleanupSync(fsModule)) {
         fsModule.writeFileSync(leasePath, payload, {encoding: 'utf8', flag: 'wx'});
         return;
     }
