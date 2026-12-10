@@ -4,9 +4,9 @@ The Native Edge Graph's `MEMORY` and `SESSION` node types are materialized from 
 
 ## Why Back-Fill Exists
 
-Live ingestion handles sessions going forward from its deployment — every REM cycle processes newly-summarized sessions and materializes their Memory + Session graph nodes. But the Memory Core has a long history: ~9,040 pre-migration Chroma rows (8,246 memories + 794 summaries at filing) pre-date the live ingestion contract. Edges from extracted provenance (`MENTIONED_IN`, `DISCUSSED_IN`, `REFERENCED_BY` per #10152) and future mailbox threading (`IN_REPLY_TO` per #10147) reference these historical rows — if the target graph node doesn't yet exist, the edge would silently cull, leaving permanent asymmetry.
+Live ingestion handles sessions going forward from its deployment — every REM cycle processes newly-summarized sessions and materializes their Memory + Session graph nodes. Because Memory Core also holds historical Chroma rows predating live ingestion (~9,040 pre-migration rows at `#10153` filing), linking directly to an unmaterialized `memory:` / `session:` target through sync `linkNodes` silently culls the edge.
 
-Back-fill closes this asymmetry **lazily** (reactive — only materialize what's actually referenced when `GraphService.linkNodesAsync` encounters a missing `memory:` / `session:` endpoint).
+Back-fill closes this asymmetry **lazily** (reactive — `GraphService.linkNodesAsync` resolves and materializes a missing `memory:` / `session:` endpoint from Chroma on demand before delegating to `linkNodes`).
 
 ## Entry Points
 
@@ -39,7 +39,7 @@ GraphService.linkNodes(source, target, relationship, weight);
 const ok = await GraphService.linkNodesAsync(source, target, relationship, weight);
 ```
 
-**Why two methods rather than making `linkNodes` async:** sync `linkNodes` is called from many synchronous code paths where adding an `await` would propagate through wide call chains. Back-fill-aware callers (mailbox/identity edge creators traversing historical references) use `linkNodesAsync`; everything else remains unaffected.
+**Why two methods rather than making `linkNodes` async:** sync `linkNodes` is called from many synchronous code paths where adding an `await` would propagate through wide call chains. Any async caller that wants on-demand Chroma back-fill for missing `memory:` / `session:` endpoints before linking can opt into `linkNodesAsync`; synchronous `linkNodes` callers remain unaffected. (Note: `linkNodesAsync` is a standalone async helper on `GraphService` — no production caller under `ai/` invokes it directly after `#2235` retired `LazyEdgeDrainer`.)
 
 **Prefix normalization:** both endpoints are routed through `normalizeGraphNodeId` before the lookup. The edge lands on the canonical lowercase form regardless of input case. An edge passed as `MEMORY:xyz` lands in SQLite with `target = 'memory:xyz'`.
 

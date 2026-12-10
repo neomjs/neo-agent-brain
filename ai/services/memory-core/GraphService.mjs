@@ -1268,9 +1268,8 @@ class GraphService extends Base {
      *
      * **Why a separate method rather than making `linkNodes` async:** the sync `linkNodes` is
      * called from many synchronous code paths where adding an `await` would have wide blast
-     * radius. Back-fill-aware callers such as mailbox `IN_REPLY_TO` and
-     * identity `AUTHORED_BY` edge creators use this async path; existing sync callers remain
-     * unaffected.
+     * radius. Callers that require on-demand back-fill of missing `memory:` / `session:` endpoints
+     * before linking opt into this async helper; existing sync callers remain unaffected.
      *
      * **Prefix resolution:** uppercase `MEMORY:`/`SESSION:` input is normalized before lookup.
      * SESSION persists lowercase-prefixed. A Chroma-backed MEMORY request resolves to the existing

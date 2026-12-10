@@ -332,10 +332,16 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
         expect(GraphService.db.nodes.get(node.id).properties.confidence, 'retirement does not backfill historical values').toBe(0.25)
     });
 
-    test('unresolved provenance Memory/Session edges are culled directly instead of queueing (#2235)', async () => {
-        const baseGenerate = OpenAiCompatible.prototype.generate;
+    test('unresolved provenance Memory/Session edges are culled directly with zero lazy-queue file writes (#2235)', async () => {
+        const
+            baseGenerate   = OpenAiCompatible.prototype.generate,
+            baseAppendFile = fs.promises.appendFile,
+            appendCalls    = [];
 
         try {
+            fs.promises.appendFile = async (...args) => {
+                appendCalls.push(args);
+            };
             OpenAiCompatible.prototype.generate = async function(messages) {
                 return {
                     content: JSON.stringify({
@@ -393,10 +399,13 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
             const edges = GraphService.db.edges.items;
             expect(edges.some(e => e.type === 'RELATES_TO' && e.source === 'test-concept')).toBe(true);
 
-            // Unresolved provenance edges are culled directly rather than queued or linked.
+            // Unresolved provenance edges are culled directly rather than queued or linked,
+            // performing zero appendFile writes (base cca548df appended 2 JSONL entries here).
             expect(edges.some(e => e.type === 'MENTIONED_IN' || e.type === 'DISCUSSED_IN')).toBe(false);
+            expect(appendCalls).toEqual([]);
         } finally {
             OpenAiCompatible.prototype.generate = baseGenerate;
+            fs.promises.appendFile              = baseAppendFile;
         }
     });
     test('should extract concepts from message bodies', async () => {
