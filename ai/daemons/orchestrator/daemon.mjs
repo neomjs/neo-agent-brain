@@ -26,13 +26,22 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 
-import {registerHooks}                                                   from 'node:module';
 import {fileURLToPath}                                                   from 'url';
 import fs                                                                from 'fs-extra';
 import path                                                              from 'path';
 import AiConfig                                                          from '../../config.mjs';
 import {OrchestratorBase, rotateLogFileIfNewDay}                         from './OrchestratorBase.mjs';
 import {acquireAuthorityLease, AUTHORITY_LEASE_TTL_MS}                   from './authorityLease.mjs';
+import {
+    HOST_EDGE_FORBIDDEN_MODULE_TAILS,
+    HOST_EDGE_FORBIDDEN_PACKAGES,
+    assertHostEdgeArtifactPathAllowed,
+    assertHostEdgeDataDirIsolated,
+    classifyHostEdgeModuleTarget,
+    installHostEdgeContainerPlaneGuard,
+    isPathInsideRoot,
+    uninstallHostEdgeContainerPlaneGuard
+} from './hostEdgeGuard.mjs';
 import {assertAuthorityProfile, isTaskOwnedByProfile}                    from './taskAuthority.mjs';
 import {describeStarvationReceiptReachability}                           from './scheduling/heavyMaintenanceStarvationWatchdog.mjs';
 import {assertConfigFresh}                                               from '../../scripts/setup/initServerConfigs.mjs';
@@ -118,186 +127,18 @@ function writeLog(level, message) {
     }
 }
 
-let releasePidFile      = null;
-let hostEdgeGuardHandle = null;
+let releasePidFile = null;
 
-/**
- * @summary Container-plane packages that a graphless `host-edge` process must never resolve.
- * @type {ReadonlySet<String>}
- */
-export const HOST_EDGE_FORBIDDEN_PACKAGES = Object.freeze(new Set([
-    'better-sqlite3',
-    'chromadb',
-    '@google/generative-ai'
-]));
-
-/**
- * @summary Container-plane repo-relative modules that a graphless `host-edge` process must never load.
- * @type {ReadonlyArray<String>}
- */
-export const HOST_EDGE_FORBIDDEN_MODULE_TAILS = Object.freeze([
-    'ai/services.mjs',
-    'ai/graph/storage/SQLite.mjs',
-    'ai/services/memory-core/GraphService.mjs',
-    'ai/mcp/server/memory-core/logger.mjs',
-    'ai/mcp/server/knowledge-base/logger.mjs',
-    'ai/mcp/server/neural-link/logger.mjs',
-    'ai/daemons/orchestrator/Orchestrator.mjs'
-]);
-
-/**
- * @summary Resolves a path through symlinks when present, falling back to `path.resolve` for paths not yet created.
- * @param {String} targetPath
- * @param {Function} [realpathSync=fs.realpathSync]
- * @returns {String}
- * @private
- */
-function resolveRealOrLexical(targetPath, realpathSync = fs.realpathSync) {
-    const resolved = path.resolve(targetPath);
-
-    try {
-        return realpathSync(resolved);
-    } catch {
-        const parent = path.dirname(resolved);
-        if (parent !== resolved) {
-            try {
-                return path.join(realpathSync(parent), path.basename(resolved));
-            } catch {
-                return resolved;
-            }
-        }
-        return resolved;
-    }
-}
-
-/**
- * @summary Normalizes a module resolution URL into a display filesystem path when `file:`, else returns the URL.
- * @param {String} url
- * @returns {String}
- * @private
- */
-function resolveModuleDisplayPath(url) {
-    if (typeof url === 'string' && url.startsWith('file://')) {
-        try {
-            return fileURLToPath(url);
-        } catch {
-            return url;
-        }
-    }
-
-    return String(url ?? '');
-}
-
-/**
- * @summary Classifies whether a module specifier or resolved URL crosses into forbidden container-plane code.
- * @param {Object} options
- * @param {String} options.specifier Raw import specifier.
- * @param {String} options.resolvedUrl Resolved module URL from Node's module loader.
- * @returns {{forbidden: Boolean, resolvedPath: String, reason?: String}}
- */
-export function classifyHostEdgeModuleTarget({specifier, resolvedUrl}) {
-    const bareName = typeof specifier === 'string'
-        ? specifier.startsWith('@')
-            ? specifier.split('/').slice(0, 2).join('/')
-            : specifier.split('/')[0]
-        : '';
-    const resolvedPath = resolveModuleDisplayPath(resolvedUrl);
-    const normalized   = resolvedPath.replace(/\\/g, '/');
-
-    if (HOST_EDGE_FORBIDDEN_PACKAGES.has(bareName)) {
-        return {forbidden: true, resolvedPath, reason: `forbidden package "${bareName}"`};
-    }
-
-    for (const pkg of HOST_EDGE_FORBIDDEN_PACKAGES) {
-        if (normalized.includes(`/node_modules/${pkg}/`)) {
-            return {forbidden: true, resolvedPath, reason: `forbidden package "${pkg}"`};
-        }
-    }
-
-    for (const tail of HOST_EDGE_FORBIDDEN_MODULE_TAILS) {
-        if (normalized.endsWith(`/${tail}`) || normalized === tail) {
-            return {forbidden: true, resolvedPath, reason: `container-plane module "${tail}"`};
-        }
-    }
-
-    return {forbidden: false, resolvedPath};
-}
-
-/**
- * @summary Refuses a `host-edge` data directory that resolves inside the checkout's `.neo-ai-data` plane root.
- * @param {Object} options
- * @param {String} options.dataDir Resolved `orchestrator.dataDir`.
- * @param {String} [options.repoRoot=REPO_ROOT] Checkout root anchoring the plane directory.
- * @param {Function} [options.realpathSync=fs.realpathSync] Symlink resolver seam for tests.
- * @returns {String} The verified host-local data directory path.
- * @throws {Error} Naming the exact resolved path when `dataDir` falls inside `.neo-ai-data`.
- */
-export function assertHostEdgeDataDirIsolated({
-    dataDir,
-    repoRoot     = REPO_ROOT,
-    realpathSync = fs.realpathSync
-}) {
-    const resolvedDataDir   = resolveRealOrLexical(dataDir, realpathSync);
-    const resolvedPlaneRoot = resolveRealOrLexical(resolvePlaneDataRoot({rootDir: repoRoot}), realpathSync);
-    const relative          = path.relative(resolvedPlaneRoot, resolvedDataDir);
-
-    if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) {
-        throw new Error(
-            `[host-edge] Refusing to open container-plane artifact root "${resolvedDataDir}" ` +
-            `(inside "${resolvedPlaneRoot}") under authorityProfile="host-edge". ` +
-            'Set NEO_AI_ORCHESTRATOR_DIR to a host-local state directory outside .neo-ai-data.'
-        );
-    }
-
-    return resolvedDataDir;
-}
-
-/**
- * @summary Installs a synchronous Node module-load hook that fails loud if a `host-edge` process
- * attempts to resolve container-plane stores, native drivers, or MCP server loggers.
- *
- * Armed ahead of orchestrator construction so any static or dynamic import that pulls
- * `ai/services.mjs`, `GraphService`, `SQLite`, `better-sqlite3`, `chromadb`,
- * `@google/generative-ai`, or `{mc,kb,nl}-server` loggers fails immediately naming the
- * resolved path rather than opening an orphaned host graph or server log.
- *
- * @returns {Object} Node module hook handle (supports `.deregister()`).
- */
-export function installHostEdgeContainerPlaneGuard() {
-    if (hostEdgeGuardHandle) {
-        return hostEdgeGuardHandle;
-    }
-
-    hostEdgeGuardHandle = registerHooks({
-        resolve(specifier, context, nextResolve) {
-            const result = nextResolve(specifier, context);
-            const check  = classifyHostEdgeModuleTarget({specifier, resolvedUrl: result?.url});
-
-            if (check.forbidden) {
-                throw new Error(
-                    `[host-edge] Refusing to load ${check.reason} via "${specifier}" ` +
-                    `(resolved: ${check.resolvedPath}) under authorityProfile="host-edge". ` +
-                    'A graphless host-edge process must not open container-plane artifacts.'
-                );
-            }
-
-            return result;
-        }
-    });
-
-    return hostEdgeGuardHandle;
-}
-
-/**
- * @summary Removes the active `host-edge` module-load guard (primarily for isolated tests).
- * @returns {void}
- */
-export function uninstallHostEdgeContainerPlaneGuard() {
-    if (hostEdgeGuardHandle) {
-        hostEdgeGuardHandle.deregister();
-        hostEdgeGuardHandle = null;
-    }
-}
+export {
+    HOST_EDGE_FORBIDDEN_MODULE_TAILS,
+    HOST_EDGE_FORBIDDEN_PACKAGES,
+    assertHostEdgeArtifactPathAllowed,
+    assertHostEdgeDataDirIsolated,
+    classifyHostEdgeModuleTarget,
+    installHostEdgeContainerPlaneGuard,
+    isPathInsideRoot,
+    uninstallHostEdgeContainerPlaneGuard
+};
 
 /**
  * @summary Reconciles the persisted daemon PID file and claims it for this process.
