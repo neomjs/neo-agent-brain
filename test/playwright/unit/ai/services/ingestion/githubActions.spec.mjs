@@ -1,9 +1,73 @@
-import {test, expect} from '@playwright/test';
+import {test, expect}   from '@playwright/test';
+import {deflateRawSync} from 'node:zlib';
 import {
     createGithubActionsClient,
+    extractFirstZipText,
     readGithubToken,
     resolveGithubToken
 } from '../../../../../../ai/services/ingestion/githubActions.mjs';
+
+/**
+ * Builds a minimal valid `.zip` buffer for testing both store (method 0) and deflate (method 8),
+ * optionally zeroing Local File Header sizes (bit-3 data descriptor shape used by Actions artifacts).
+ * @param {Array<{name: String, content: String, deflate?: Boolean, dataDescriptor?: Boolean}>} entries
+ * @returns {Buffer}
+ */
+function buildTestZip(entries) {
+    const locals   = [],
+          centrals = [];
+    let offset = 0;
+
+    for (const entry of entries) {
+        const nameBuf    = Buffer.from(entry.name, 'utf8'),
+              raw        = Buffer.from(entry.content, 'utf8'),
+              compressed = entry.deflate ? deflateRawSync(raw) : raw,
+              method     = entry.deflate ? 8 : 0,
+              flags      = entry.dataDescriptor ? 0x0008 : 0,
+              local      = Buffer.alloc(30 + nameBuf.length);
+
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(flags, 6);
+        local.writeUInt16LE(method, 8);
+        local.writeUInt32LE(entry.dataDescriptor ? 0 : compressed.length, 18);
+        local.writeUInt32LE(entry.dataDescriptor ? 0 : raw.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        nameBuf.copy(local, 30);
+
+        const central = Buffer.alloc(46 + nameBuf.length);
+
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(20, 4);
+        central.writeUInt16LE(20, 6);
+        central.writeUInt16LE(flags, 8);
+        central.writeUInt16LE(method, 10);
+        central.writeUInt32LE(compressed.length, 20);
+        central.writeUInt32LE(raw.length, 24);
+        central.writeUInt16LE(nameBuf.length, 28);
+        central.writeUInt32LE(offset, 42);
+        nameBuf.copy(central, 46);
+
+        locals.push(local, compressed);
+        centrals.push(central);
+        offset += local.length + compressed.length;
+    }
+
+    const cdBuf = Buffer.concat(centrals),
+          eocd  = Buffer.alloc(22);
+
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+
+    return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+function binaryResponse(buf) {
+    return {ok: true, status: 200, statusText: 'OK', arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)};
+}
 
 // Pure over an injected fetch — no network, no shell.
 
@@ -123,5 +187,37 @@ test.describe('githubActions — the bounded Actions REST reads', () => {
         expect(await client.listJobs(7)).toEqual([{id: 70, name: 'components', conclusion: 'failure', htmlUrl: 'https://github.com/neomjs/neo/actions/runs/7/job/70', steps: [{name: 'Run components tests', conclusion: 'failure'}]}]);
         expect(await client.fetchJobLog(70)).toBe('2026-09-05T01:00:51.2134944Z   1 failed\n');
         await expect(client.fetchJobLog(71)).rejects.toThrow(/404/);
+    });
+
+    test('extractFirstZipText and fetchRunArtifactText decode stored, deflated, and data-descriptor zips without shell-outs (#2253)', async () => {
+        const payload     = JSON.stringify({version: 1, surfaces: ['test/playwright/unit/a.spec.mjs › suite › passes']}),
+              storedZip   = buildTestZip([{name: 'pass-manifest.json', content: payload, deflate: false}]),
+              deflatedZip = buildTestZip([{name: 'nested/', content: ''}, {name: 'nested/pass-manifest.json', content: payload, deflate: true, dataDescriptor: true}]);
+
+        expect(extractFirstZipText(storedZip)).toBe(payload);
+        expect(extractFirstZipText(deflatedZip)).toBe(payload);
+        expect(extractFirstZipText(Buffer.from('not a zip'))).toBeNull();
+        expect(extractFirstZipText(null)).toBeNull();
+
+        const fetchImpl = async url => {
+            if (url.endsWith('/actions/runs/7/artifacts?name=pass-manifest-unit&per_page=10')) {
+                return jsonResponse({artifacts: [
+                    {id: 1, name: 'pass-manifest-unit', expired: true,  archive_download_url: 'https://api.github.com/repos/neomjs/neo/actions/artifacts/1/zip'},
+                    {id: 2, name: 'pass-manifest-unit', expired: false, archive_download_url: 'https://api.github.com/repos/neomjs/neo/actions/artifacts/2/zip'}
+                ]});
+            }
+            if (url === 'https://api.github.com/repos/neomjs/neo/actions/artifacts/2/zip') {
+                return binaryResponse(deflatedZip);
+            }
+            if (url.endsWith('/actions/runs/8/artifacts?name=pass-manifest-unit&per_page=10')) {
+                return jsonResponse({artifacts: []});
+            }
+            return jsonResponse({message: 'Not Found'}, {status: 404});
+        };
+
+        const client = createGithubActionsClient({repoSlug: 'neomjs/neo', token: 'secret', fetchImpl});
+
+        expect(await client.fetchRunArtifactText(7, 'pass-manifest-unit')).toBe(payload);
+        expect(await client.fetchRunArtifactText(8, 'pass-manifest-unit')).toBeNull();
     });
 });

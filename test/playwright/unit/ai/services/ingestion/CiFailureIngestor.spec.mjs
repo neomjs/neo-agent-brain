@@ -2,12 +2,14 @@ import {test, expect} from '@playwright/test';
 import {
     buildCiThreadId,
     buildDefectNotes,
+    buildPassManifestArtifactName,
     buildRecoveryNote,
     buildSurface,
     isCanonicalNote,
     isSuiteRunGreen,
     normalizeSymptom,
     parseCiThreadId,
+    parsePassManifest,
     parsePlaywrightFailures,
     parsePlaywrightPasses,
     parsePlaywrightReport,
@@ -156,7 +158,7 @@ test.describe('CiFailureIngestor — the defect ledger\'s machine producer', () 
         expect(new Set(notes.map(note => note.fingerprint)).size).toBe(2);
         expect(notes.every(note => isCanonicalNote(note.subject))).toBe(true);
         expect(notes.every(note => note.partOfThread === 'ci:.github%2Fworkflows%2Ftest.yml:unit:33887831112')).toBe(true);
-        // The retry echo of test A is one block: its first `Error:` line, not the `Retry #1` rule.
+        // The retry echo of test A is one block: its first `Error:` line, not the retry separator rule.
         expect(notes[0].symptom).toBe('expect(received).toEqual(expected) // deep equality');
     });
 
@@ -304,9 +306,48 @@ test.describe('CiFailureIngestor — the defect ledger\'s machine producer', () 
 
         // The evidence rule: success with the suite step run, never a skipped suite's no-op success.
         expect(isSuiteRunGreen({conclusion: 'success', steps: [{name: 'Skip components tests', conclusion: 'skipped'}, {name: 'Run components tests', conclusion: 'success'}]})).toBe(true);
+        expect(isSuiteRunGreen({conclusion: 'success', steps: [{name: 'Run unit family', conclusion: 'success'}]})).toBe(true);
+        expect(isSuiteRunGreen({conclusion: 'success', steps: [{name: 'Run e2e (engine tier)', conclusion: 'success'}]})).toBe(true);
+        expect(isSuiteRunGreen({conclusion: 'success', steps: [{name: 'Run unit family', conclusion: 'skipped'}]})).toBe(false);
         expect(isSuiteRunGreen({conclusion: 'success', steps: [{name: 'Skip components tests', conclusion: 'success'}, {name: 'Run components tests', conclusion: 'skipped'}]})).toBe(false);
         expect(isSuiteRunGreen({conclusion: 'failure', steps: [{name: 'Run components tests', conclusion: 'failure'}]})).toBe(false);
         expect(isSuiteRunGreen(null)).toBe(false);
+    });
+
+    test('parsePassManifest reads v1 pass-manifest JSON/objects cleanly and ignores malformed or unsupported inputs (#2253)', () => {
+        expect(buildPassManifestArtifactName('unit')).toBe('pass-manifest-unit');
+        expect(buildPassManifestArtifactName(' components ')).toBe('pass-manifest-components');
+
+        const manifest = JSON.stringify({
+            version : 1,
+            surfaces: [
+                `  test/playwright/component/tab/OverflowAction.spec.mjs › ${OVERFLOW_TITLE}  `,
+                '',
+                null,
+                42,
+                'test/playwright/unit/util/Logger.spec.mjs › Neo.util.Logger › write'
+            ]
+        });
+
+        expect([...parsePassManifest(manifest)]).toEqual([
+            `test/playwright/component/tab/OverflowAction.spec.mjs › ${OVERFLOW_TITLE}`,
+            'test/playwright/unit/util/Logger.spec.mjs › Neo.util.Logger › write'
+        ]);
+        expect([...parsePassManifest({version: 1, surfaces: ['a › b']})]).toEqual(['a › b']);
+        expect(parsePassManifest('{"version":2,"surfaces":["a › b"]}').size).toBe(0);
+        expect(parsePassManifest('{broken json').size).toBe(0);
+        expect(parsePassManifest(null).size).toBe(0);
+
+        const note     = buildDefectNotes({failures: parsePlaywrightFailures(COMPONENTS_LOG), run: RUN, job: JOB, repoSlug: 'neomjs/neo'}).notes[0],
+              recovery = buildRecoveryNote({
+                  record  : {surface: note.surface, symptom: note.symptom, lastSeenAt: '2026-09-05T01:05:00Z'},
+                  evidence: {workflowPath: '.github/workflows/test.yml', jobName: 'unit', runId: 99, headSha: 'abcdef123456', headBranch: 'dev'},
+                  newest  : {runId: 10},
+                  source  : 'artifact'
+              });
+
+        expect(recovery.body).toContain('pass-manifest artifact');
+        expect(isCanonicalNote(recovery.subject)).toBe(true);
     });
 
     test('a green job\'s log names the tests that passed — by surface, whatever the project, line or retry; a dot reporter names none (RA-2)', () => {

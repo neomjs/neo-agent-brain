@@ -1,3 +1,5 @@
+import {inflateRawSync} from 'node:zlib';
+
 /**
  * @summary The GitHub Actions REST reads the CI failure ingestor needs — runs in a creation window
  * (optionally bounded above, so an unfinished window can be drained slice by slice), one run by id,
@@ -16,6 +18,80 @@
 
 const API_VERSION = '2022-11-28';
 const USER_AGENT  = 'neo-agent-brain ci-failure-ingestor';
+
+/**
+ * @summary Extracts the first file entry from a `.zip` archive buffer as UTF-8 text using built-in
+ * `node:zlib` (no shell-outs, no external dependencies). Reads compression method and compressed
+ * size from the Central Directory header so archives written with bit-3 data descriptors (such as
+ * GitHub Actions `actions/upload-artifact` zips) inflate reliably.
+ * @param {Buffer|Uint8Array|ArrayBuffer} input Raw zip bytes.
+ * @returns {String|null} Extracted UTF-8 contents, or `null` when malformed or unsupported.
+ */
+export function extractFirstZipText(input) {
+    const buf = Buffer.isBuffer(input)
+        ? input
+        : input instanceof ArrayBuffer
+            ? Buffer.from(input)
+            : ArrayBuffer.isView(input)
+                ? Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+                : null;
+
+    if (!buf || buf.length < 22) return null;
+
+    let eocdOffset = -1;
+
+    for (let offset = buf.length - 22; offset >= Math.max(0, buf.length - 65557); offset--) {
+        if (buf.readUInt32LE(offset) === 0x06054b50) {
+            eocdOffset = offset;
+            break;
+        }
+    }
+
+    if (eocdOffset === -1) return null;
+
+    const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+    let   cdOffset     = buf.readUInt32LE(eocdOffset + 16);
+
+    for (let entry = 0; entry < totalEntries; entry++) {
+        if (cdOffset + 46 > buf.length || buf.readUInt32LE(cdOffset) !== 0x02014b50) return null;
+
+        const method            = buf.readUInt16LE(cdOffset + 10),
+              compressedSize    = buf.readUInt32LE(cdOffset + 20),
+              cdNameLength      = buf.readUInt16LE(cdOffset + 28),
+              cdExtraLength     = buf.readUInt16LE(cdOffset + 30),
+              cdCommentLength   = buf.readUInt16LE(cdOffset + 32),
+              localHeaderOffset = buf.readUInt32LE(cdOffset + 42),
+              entryName         = buf.subarray(cdOffset + 46, cdOffset + 46 + cdNameLength).toString('utf8');
+
+        cdOffset += 46 + cdNameLength + cdExtraLength + cdCommentLength;
+
+        if (entryName.endsWith('/')) continue;
+        if (compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) return null;
+        if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) return null;
+
+        const nameLength  = buf.readUInt16LE(localHeaderOffset + 26),
+              extraLength = buf.readUInt16LE(localHeaderOffset + 28),
+              dataStart   = localHeaderOffset + 30 + nameLength + extraLength,
+              dataEnd     = dataStart + compressedSize;
+
+        if (dataEnd > buf.length) return null;
+
+        const payload = buf.subarray(dataStart, dataEnd);
+
+        if (method === 0) return payload.toString('utf8');
+        if (method === 8) {
+            try {
+                return inflateRawSync(payload).toString('utf8');
+            } catch {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    return null;
+}
 
 /**
  * @summary Reads the GitHub credential: explicit override → `GH_TOKEN` → `GITHUB_TOKEN`, `null` when
@@ -74,7 +150,7 @@ function mapRun(run) {
  * @param {Function} [options.fetchImpl=globalThis.fetch]
  * @param {String}   [options.apiBase='https://api.github.com']
  * @param {Number}   [options.timeoutMs=30000] Per-request bound — a supervised child must not hang on one read.
- * @returns {{listRuns: Function, getRun: Function, listJobs: Function, fetchJobLog: Function}}
+ * @returns {{listRuns: Function, getRun: Function, listJobs: Function, fetchJobLog: Function, fetchRunArtifactText: Function}}
  */
 export function createGithubActionsClient({repoSlug, token, fetchImpl = globalThis.fetch, apiBase = 'https://api.github.com', timeoutMs = 30000}) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(String(repoSlug || ''))) {
@@ -92,13 +168,14 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
               'X-GitHub-Api-Version': API_VERSION
           };
 
-    async function request(url, {text = false} = {}) {
+    async function request(url, {text = false, binary = false} = {}) {
         const response = await fetchImpl(url, {headers, redirect: 'follow', signal: AbortSignal.timeout(timeoutMs)});
 
         if (!response.ok) {
             throw new Error(`githubActions: ${response.status} ${response.statusText || ''} for ${url.replace(apiBase, '')}`.trim());
         }
 
+        if (binary) return Buffer.from(await response.arrayBuffer());
         return text ? response.text() : response.json();
     }
 
@@ -119,10 +196,10 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
          * @returns {Promise<{runs: Object[], complete: Boolean}>} Runs per {@link mapRun}.
          */
         async listRuns({since, until = null, perPage = 100, maxPages = 5}) {
-            const runs      = [],
-                  sinceMs   = Date.parse(since),
-                  created   = until ? `${since}..${until}` : `>=${since}`;
-            let   complete  = false;
+            const runs    = [],
+                  sinceMs = Date.parse(since),
+                  created = until ? `${since}..${until}` : `>=${since}`;
+            let complete = false;
 
             for (let page = 1; page <= maxPages; page++) {
                 const query    = new URLSearchParams({per_page: String(perPage), page: String(page), created}),
@@ -181,6 +258,25 @@ export function createGithubActionsClient({repoSlug, token, fetchImpl = globalTh
          */
         fetchJobLog(jobId) {
             return request(`${base}/actions/jobs/${jobId}/logs`, {text: true});
+        },
+
+        /**
+         * @summary Downloads the newest non-expired named artifact of a workflow run and returns
+         * its first entry as UTF-8 text, or `null` when no matching active artifact exists.
+         * @param {Number} runId
+         * @param {String} artifactName e.g. `pass-manifest-unit`
+         * @returns {Promise<String|null>}
+         */
+        async fetchRunArtifactText(runId, artifactName) {
+            const query    = new URLSearchParams({name: artifactName, per_page: '10'}),
+                  data     = await request(`${base}/actions/runs/${runId}/artifacts?${query}`),
+                  artifact = (data.artifacts || []).find(entry => entry?.name === artifactName && !entry.expired && entry.archive_download_url);
+
+            if (!artifact) return null;
+
+            const zip = await request(artifact.archive_download_url, {binary: true});
+
+            return extractFirstZipText(zip);
         }
     };
 }

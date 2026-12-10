@@ -1,4 +1,4 @@
-import {test, expect}      from '@playwright/test';
+import {test, expect}       from '@playwright/test';
 import {mkdtemp, writeFile} from 'node:fs/promises';
 import {tmpdir}             from 'node:os';
 import path                 from 'node:path';
@@ -26,7 +26,7 @@ const DAY       = 24 * 60 * 60 * 1000;
  * @returns {String}
  */
 function playwrightLog(tests = [{title: TITLE, line: 134, symptom: 'locator.click: Test timeout of 30000ms exceeded.'}]) {
-    const blocks   = tests.flatMap((entry, index) => [
+    const blocks = tests.flatMap((entry, index) => [
               `2026-09-05T01:00:51.2109221Z   ${index + 1}) [chromium] › ${SPEC}:${entry.line}:5 › ${entry.title} `,
               '2026-09-05T01:00:51.2110458Z ',
               `2026-09-05T01:00:51.2111226Z     Error: ${entry.symptom}`
@@ -72,11 +72,11 @@ function redNote(sentAt, {thread = 'ci:.github%2Fworkflows%2Ftest.yml:components
  * @param {Object} world `{runs, listing, slices, runsById, jobsByRun, logsByJob, messages}`
  * @returns {Object}
  */
-function harness({runs = [], listing = null, slices = {}, runsById = {}, jobsByRun = {}, logsByJob = {}, messages = []} = {}) {
-    const sent = [], receipts = [], logFetches = [], runReads = [], listCalls = [], runListings = [];
+function harness({runs = [], listing = null, slices = {}, runsById = {}, jobsByRun = {}, logsByJob = {}, artifactsByRun = {}, messages = []} = {}) {
+    const sent = [], receipts = [], logFetches = [], artifactFetches = [], runReads = [], listCalls = [], runListings = [];
 
     return {
-        sent, receipts, logFetches, runReads, listCalls, runListings,
+        sent, receipts, logFetches, artifactFetches, runReads, listCalls, runListings,
         github: {
             listRuns   : async ({since, until = null}) => {
                 runListings.push({since, until});
@@ -94,6 +94,12 @@ function harness({runs = [], listing = null, slices = {}, runsById = {}, jobsByR
                 logFetches.push(jobId);
                 if (logsByJob[jobId] instanceof Error) throw logsByJob[jobId];
                 return logsByJob[jobId] ?? '';
+            },
+            fetchRunArtifactText: async (runId, artifactName) => {
+                artifactFetches.push({runId, artifactName});
+                const value = artifactsByRun[`${runId}:${artifactName}`];
+                if (value instanceof Error) throw value;
+                return value ?? null;
             }
         },
         mailbox: {
@@ -201,9 +207,9 @@ test.describe('ingestCiFailures — the producer tick over injected reads and wr
     });
 
     test('an interrupted write resumes at the note it lost: admission is per observation, not per job (RA-1)', async () => {
-        const two   = [{title: TITLE, line: 134, symptom: 'expected A'}, {title: TITLE_TWO, line: 134, symptom: 'expected B'}],
-              shape = () => ({runs: [run(10, {createdAt: '2026-09-05T01:00:00Z'})], jobsByRun: {10: [job(101, 'components', 'failure')]}, logsByJob: {101: playwrightLog(two)}}),
-              world = harness(shape()),
+        const two     = [{title: TITLE, line: 134, symptom: 'expected A'}, {title: TITLE_TWO, line: 134, symptom: 'expected B'}],
+              shape   = () => ({runs: [run(10, {createdAt: '2026-09-05T01:00:00Z'})], jobsByRun: {10: [job(101, 'components', 'failure')]}, logsByJob: {101: playwrightLog(two)}}),
+              world   = harness(shape()),
               realAdd = world.mailbox.addMessage;
 
         // Control: an uninterrupted tick files two notes.
@@ -429,7 +435,7 @@ test.describe('ingestCiFailures — the producer tick over injected reads and wr
         expect(quiet.skippedRecoveries).toEqual([{fingerprint: quiet.notes[0].fingerprint, reason: 'test-not-observed-passing', runId: 12, job: 'components'}]);
 
         // A reporter that names no passing tests can prove nothing: red stays red.
-        const dots = build(DOT_PASS_LOG),
+        const dots  = build(DOT_PASS_LOG),
               blind = await tick(dots, {recoveryAfterMs: 0});
 
         expect(dots.sent).toHaveLength(1);
@@ -455,9 +461,9 @@ test.describe('ingestCiFailures — the producer tick over injected reads and wr
     });
 
     test('recovery reads the whole mailbox or certifies nothing: a red record on the second page is found, and a capped scan files sightings but no recovery (RA-3)', async () => {
-        const noise   = Array.from({length: 120}, (_, index) => ({from: '@neo-opus-vega', sentAt: '2026-09-05T01:00:00Z', subject: `[lane-claim] #${index}`})),
-              old     = redNote('2026-09-03T01:00:00Z'),
-              shape   = () => harness({
+        const noise = Array.from({length: 120}, (_, index) => ({from: '@neo-opus-vega', sentAt: '2026-09-05T01:00:00Z', subject: `[lane-claim] #${index}`})),
+              old   = redNote('2026-09-03T01:00:00Z'),
+              shape = () => harness({
                   runs     : [run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'}), run(13, {createdAt: '2026-09-05T01:50:00Z'})],
                   jobsByRun: {12: [job(121, 'components', 'success')], 13: [job(131, 'components', 'failure')]},
                   logsByJob: {121: passLog([TITLE]), 131: playwrightLog([{title: TITLE_TWO, line: 300, symptom: 'expected B'}])},
@@ -480,5 +486,43 @@ test.describe('ingestCiFailures — the producer tick over injected reads and wr
         expect(partial.skippedRecoveries).toEqual([{reason: 'mailbox-scan-incomplete', read: 100, cap: 100}]);
         expect(capped.sent, 'the new sighting is still filed').toHaveLength(1);
         expect(capped.sent[0].subject.startsWith('defect-note: [recovered]')).toBe(false);
+    });
+
+    test('unit family recovery reads pass-manifest-unit artifact without fetching the job log, and falls back to job log when artifact is absent or unreadable (#2253)', async () => {
+        const unitJob = (id, conclusion) => ({
+            id,
+            name   : 'unit',
+            conclusion,
+            htmlUrl: `https://example/job/${id}`,
+            steps  : [{name: 'Run unit family', conclusion}]
+        });
+
+        const artifactWorld = harness({
+            runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+            jobsByRun     : {10: [unitJob(101, 'failure')], 12: [unitJob(121, 'success')]},
+            logsByJob     : {101: playwrightLog(), 121: DOT_PASS_LOG},
+            artifactsByRun: {'12:pass-manifest-unit': JSON.stringify({version: 1, surfaces: [`${SPEC} › ${TITLE}`]})}
+        });
+
+        const summary = await tick(artifactWorld, {recoveryAfterMs: 0});
+
+        expect(artifactWorld.artifactFetches).toEqual([{runId: 12, artifactName: 'pass-manifest-unit'}]);
+        expect(artifactWorld.logFetches, 'green unit job log is never fetched when pass-manifest artifact supplies passes').toEqual([101]);
+        expect(summary.recoveries).toHaveLength(1);
+        expect(artifactWorld.sent[1].body).toContain('pass-manifest artifact');
+
+        // When artifact read fails, ingestor falls back seamlessly to job-log parsing.
+        const fallbackWorld = harness({
+            runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+            jobsByRun     : {10: [unitJob(101, 'failure')], 12: [unitJob(121, 'success')]},
+            logsByJob     : {101: playwrightLog(), 121: passLog()},
+            artifactsByRun: {'12:pass-manifest-unit': new Error('githubActions: 502 Bad Gateway')}
+        });
+
+        const fallback = await tick(fallbackWorld, {recoveryAfterMs: 0});
+
+        expect(fallbackWorld.logFetches).toEqual([101, 121]);
+        expect(fallback.recoveries).toHaveLength(1);
+        expect(fallbackWorld.sent[1].body).toContain('that job\'s log');
     });
 });
