@@ -1,5 +1,7 @@
 import {test, expect}                                                                from '@playwright/test';
 import {spawn, spawnSync}                                                            from 'node:child_process';
+import http                                                                          from 'node:http';
+import net                                                                           from 'node:net';
 import fs                                                                            from 'fs';
 import os                                                                            from 'os';
 import path                                                                          from 'path';
@@ -394,7 +396,7 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
         return [];
     }
 
-    test('AC-1 + AC-3: cold `hostEdge.mjs` boot loads ZERO container-plane modules/addons and holds ZERO plane/SQLite OS FDs (independent JS + OS kernel witness)', async () => {
+    test('AC-1 + AC-3: cold `hostEdge.mjs` boot with default elected lanes (`lms` + `neuralLinkBridge` via isolated loopback stand-ins) loads ZERO container-plane modules/addons and holds ZERO plane/SQLite OS FDs after first poll', async () => {
         const
             tmpRoot            = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-61-host-edge-boot-')),
             stateDir           = path.join(tmpRoot, 'host-edge'),
@@ -410,10 +412,34 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
 
         fs.writeFileSync(emptyEnvFile, '');
 
+        // Isolated loopback stand-ins for the two default elected host-edge lanes (`lms` HTTP +
+        // `neuralLinkBridge` TCP) so the witness exercises the real default posture and its first
+        // elected poll without touching live host LM Studio or Neural Link services.
+        let lmsHits      = 0;
+        let nlBridgeHits = 0;
+        const nlSockets  = new Set();
+
+        const lmsServer = http.createServer((req, res) => {
+            lmsHits++;
+            res.writeHead(200, {'connection': 'close', 'content-type': 'application/json'});
+            res.end(JSON.stringify({data: [{id: 'standin-model'}]}));
+        });
+        await new Promise(resolve => lmsServer.listen(0, '127.0.0.1', resolve));
+        const lmsPort = lmsServer.address().port;
+
+        const nlServer = net.createServer(socket => {
+            nlBridgeHits++;
+            nlSockets.add(socket);
+            socket.once('close', () => nlSockets.delete(socket));
+            socket.end();
+        });
+        await new Promise(resolve => nlServer.listen(0, '127.0.0.1', resolve));
+        const nlPort = nlServer.address().port;
+
         // Independent preload observer: imports ZERO Neo/Brain guard code, records every resolved
         // module URL and every raw `node:fs` / `node:fs/promises` touch during cold `hostEdge.mjs`
-        // boot, writes the report atomically once booted, and stays alive so the parent inspects
-        // the live process's OS-level FD + mapped-binary table (`/proc/<pid>` or `lsof`).
+        // boot + first elected poll, and flushes its report on SIGUSR2 after the parent confirms
+        // both elected lanes ran and inspects OS-level FDs/mappings.
         fs.writeFileSync(observerFile, `
             import fs                                     from 'node:fs';
             import fsPromises                             from 'node:fs/promises';
@@ -424,9 +450,7 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             const rawRealpath  = fs.realpathSync;
             const rawWriteFile = fs.writeFileSync;
             const rawRename    = fs.renameSync;
-            const rawExists    = fs.existsSync;
             const reportPath   = process.env.NEO_61_OBSERVER_REPORT;
-            const stateDir     = process.env.NEO_AI_ORCHESTRATOR_DIR;
             const resolvedUrls = [];
             const fsTouches    = [];
 
@@ -472,14 +496,10 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
 
             syncBuiltinESMExports();
 
-            const timer = setInterval(() => {
-                if (rawExists(path.join(stateDir, 'orchestrator-authority.json')) && rawExists(path.join(stateDir, 'orchestrator.log'))) {
-                    clearInterval(timer);
-                    rawWriteFile(reportPath + '.tmp', JSON.stringify({resolvedUrls, fsTouches}), 'utf8');
-                    rawRename(reportPath + '.tmp', reportPath);
-                }
-            }, 50);
-            timer.unref();
+            process.on('SIGUSR2', () => {
+                rawWriteFile(reportPath + '.tmp', JSON.stringify({resolvedUrls, fsTouches}), 'utf8');
+                rawRename(reportPath + '.tmp', reportPath);
+            });
         `);
 
         let child = null;
@@ -487,6 +507,8 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             let stdout = '';
             let stderr = '';
 
+            // Default host-edge posture: neither `NEO_ORCHESTRATOR_LMS_ENABLED` nor
+            // `NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED` is overridden, so `buildHostEdgeEnv()` elects both.
             child = spawn(
                 process.execPath,
                 ['--import', `file://${observerFile}`, HOST_EDGE_ENTRY],
@@ -494,14 +516,16 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
                     cwd  : REPO_ROOT,
                     stdio: ['ignore', 'pipe', 'pipe'],
                     env  : {
-                        DOTENV_CONFIG_PATH                : emptyEnvFile,
-                        HOME                              : process.env.HOME,
-                        NEO_61_OBSERVER_REPORT            : reportFile,
-                        NEO_AI_ORCHESTRATOR_DIR           : stateDir,
-                        NEO_ORCHESTRATOR_LMS_ENABLED      : 'false',
-                        NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED: 'false',
-                        NEO_PLANE_DATA_ROOT               : relocatedPlaneRoot,
-                        PATH                              : process.env.PATH
+                        DOTENV_CONFIG_PATH               : emptyEnvFile,
+                        HOME                             : process.env.HOME,
+                        NEO_61_OBSERVER_REPORT           : reportFile,
+                        NEO_AI_ORCHESTRATOR_DIR          : stateDir,
+                        NEO_NL_PORT                      : String(nlPort),
+                        NEO_OPENAI_COMPATIBLE_HOST       : `http://127.0.0.1:${lmsPort}`,
+                        NEO_ORCHESTRATOR_LMS_PORT        : String(lmsPort),
+                        NEO_ORCHESTRATOR_POLL_INTERVAL_MS: '250',
+                        NEO_PLANE_DATA_ROOT              : relocatedPlaneRoot,
+                        PATH                             : process.env.PATH
                     }
                 }
             );
@@ -509,16 +533,49 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
             child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
 
-            const deadline = Date.now() + 25000;
-            while (!fs.existsSync(reportFile) && child.exitCode === null && Date.now() < deadline) {
+            const receiptPath     = path.join(stateDir, 'orchestrator-authority.json');
+            const logPath         = path.join(stateDir, 'orchestrator.log');
+            const nlDeferText     = `Neural Link Bridge port ${nlPort} held by an external instance`;
+            const hasNlBridgeWork = () =>
+                nlBridgeHits >= 1 ||
+                (fs.existsSync(logPath) && fs.readFileSync(logPath, 'utf8').includes(nlDeferText));
+            const deadline        = Date.now() + 25000;
+            while (
+                !(fs.existsSync(receiptPath) && fs.existsSync(logPath) && lmsHits >= 1 && hasNlBridgeWork()) &&
+                child.exitCode === null &&
+                Date.now() < deadline
+            ) {
                 await new Promise(resolve => setTimeout(resolve, 50));
             }
 
-            expect(child.exitCode, `cold hostEdge.mjs exited early: ${stderr}\n${stdout}`).toBeNull();
-            expect(fs.existsSync(reportFile), `observer report not written in time: ${stderr}\n${stdout}`).toBe(true);
+            // Let the in-flight lms livenessProbe response parse & supervisor continuation settle.
+            await new Promise(resolve => setTimeout(resolve, 100));
 
-            // Inspect OS-level FDs and mapped binaries while the child process is LIVE (zero JS hooks).
+            expect(child.exitCode, `cold hostEdge.mjs exited early: ${stderr}\n${stdout}`).toBeNull();
+            expect(fs.existsSync(receiptPath), `authority receipt missing: ${stderr}\n${stdout}`).toBe(true);
+            expect(fs.existsSync(logPath), `orchestrator.log missing: ${stderr}\n${stdout}`).toBe(true);
+            expect(lmsHits, `default elected lms lane must probe stand-in: ${stderr}\n${stdout}`).toBeGreaterThanOrEqual(1);
+            expect(
+                hasNlBridgeWork(),
+                `default elected neuralLinkBridge lane must reconcile or probe stand-in port ${nlPort}: ${stderr}\n${stdout}`
+            ).toBe(true);
+
+            const logContent   = fs.readFileSync(logPath, 'utf8');
+            const disabledLine = logContent.split('\n').find(line => line.includes('[Orchestrator] Not running ')) || '';
+            expect(logContent).toContain('authorityProfile=host-edge');
+            expect(disabledLine, 'default host-edge posture must elect lms').not.toMatch(/\blms\b/);
+            expect(disabledLine, 'default host-edge posture must elect neuralLinkBridge').not.toMatch(/\bneuralLinkBridge\b/);
+
+            // Inspect OS-level FDs and mapped binaries AFTER first elected poll while child is LIVE.
             const osHandles = inspectProcessOsHandles(child.pid);
+
+            // Flush independent JS module/FS observer report after first elected work completed.
+            child.kill('SIGUSR2');
+            const reportDeadline = Date.now() + 5000;
+            while (!fs.existsSync(reportFile) && child.exitCode === null && Date.now() < reportDeadline) {
+                await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            expect(fs.existsSync(reportFile), `observer report not flushed on SIGUSR2: ${stderr}\n${stdout}`).toBe(true);
 
             const closed = new Promise(resolve => child.once('close', resolve));
             child.kill('SIGTERM');
@@ -542,10 +599,14 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             ];
 
             expect(resolvedUrls.length).toBeGreaterThan(10);
+            expect(
+                resolvedUrls.some(({url}) => /providerReadinessHelper\.mjs$/i.test(url)),
+                'elected lms livenessProbe must have dynamically loaded providerReadinessHelper.mjs under the armed guard'
+            ).toBe(true);
             const forbiddenModules = resolvedUrls.filter(({specifier, url}) =>
                 independentForbiddenPatterns.some(rx => rx.test(specifier) || rx.test(url))
             );
-            expect(forbiddenModules, 'cold hostEdge.mjs must resolve zero container-plane modules').toEqual([]);
+            expect(forbiddenModules, 'cold hostEdge.mjs + elected lanes must resolve zero container-plane modules').toEqual([]);
 
             // Positive control on independent JS FS observer: must capture host-local writes.
             const realStateDir = fs.realpathSync(stateDir);
@@ -561,7 +622,7 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             const planeArtifactTouches = fsTouches.filter(entry =>
                 independentlyInside(entry.path, planeRoot) || independentlyInside(entry.path, realRelocatedRoot)
             );
-            expect(planeArtifactTouches, 'cold hostEdge.mjs must open zero container-plane artifacts').toEqual([]);
+            expect(planeArtifactTouches, 'cold hostEdge.mjs + elected lanes must open zero container-plane artifacts').toEqual([]);
 
             // OS kernel FD/maps witness (Linux /proc/<pid> & macOS lsof): covers native opens & addons.
             if (process.platform === 'linux' || process.platform === 'darwin') {
@@ -585,6 +646,12 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             if (child && child.exitCode === null && child.signalCode === null) {
                 child.kill('SIGKILL');
             }
+            for (const socket of nlSockets) {
+                socket.destroy();
+            }
+            lmsServer.closeAllConnections?.();
+            await new Promise(resolve => lmsServer.close(() => resolve()));
+            await new Promise(resolve => nlServer.close(() => resolve()));
             fs.rmSync(tmpRoot, {force: true, recursive: true});
         }
     });
