@@ -314,29 +314,48 @@ test.describe('CiFailureIngestor — the defect ledger\'s machine producer', () 
         expect(isSuiteRunGreen(null)).toBe(false);
     });
 
-    test('parsePassManifest reads v1 pass-manifest JSON/objects cleanly and ignores malformed or unsupported inputs (#2253)', () => {
-        expect(buildPassManifestArtifactName('unit')).toBe('pass-manifest-unit');
-        expect(buildPassManifestArtifactName(' components ')).toBe('pass-manifest-components');
+    test('parsePassManifest binds v1 payloads to execution coordinates and rejects unbound, mismatched, or malformed inputs (#2253)', () => {
+        expect(buildPassManifestArtifactName('unit', 121)).toBe('pass-manifest-unit-121');
+        expect(buildPassManifestArtifactName(' components ', 122)).toBe('pass-manifest-components-122');
+        expect(buildPassManifestArtifactName('e2e-engine (1/26)', 123)).toBe('pass-manifest-e2e-engine-1-26-123');
+        expect(buildPassManifestArtifactName('unit', null)).toBeNull();
+        expect(buildPassManifestArtifactName('unit', 0)).toBeNull();
+        expect(buildPassManifestArtifactName('   ', 121)).toBeNull();
 
-        const manifest = JSON.stringify({
-            version : 1,
-            surfaces: [
-                `  test/playwright/component/tab/OverflowAction.spec.mjs › ${OVERFLOW_TITLE}  `,
-                '',
-                null,
-                42,
-                'test/playwright/unit/util/Logger.spec.mjs › Neo.util.Logger › write'
-            ]
-        });
+        const expected = {runId: 12, jobId: 121, runAttempt: 1, jobName: 'unit'},
+              manifest = JSON.stringify({
+                  version   : 1,
+                  runId     : 12,
+                  jobId     : 121,
+                  runAttempt: 1,
+                  jobName   : 'unit',
+                  surfaces  : [
+                      `  test/playwright/component/tab/OverflowAction.spec.mjs › ${OVERFLOW_TITLE}  `,
+                      '',
+                      null,
+                      42,
+                      'test/playwright/unit/util/Logger.spec.mjs › Neo.util.Logger › write'
+                  ]
+              });
 
-        expect([...parsePassManifest(manifest)]).toEqual([
+        expect([...parsePassManifest(manifest, expected)]).toEqual([
             `test/playwright/component/tab/OverflowAction.spec.mjs › ${OVERFLOW_TITLE}`,
             'test/playwright/unit/util/Logger.spec.mjs › Neo.util.Logger › write'
         ]);
-        expect([...parsePassManifest({version: 1, surfaces: ['a › b']})]).toEqual(['a › b']);
-        expect(parsePassManifest('{"version":2,"surfaces":["a › b"]}').size).toBe(0);
-        expect(parsePassManifest('{broken json').size).toBe(0);
-        expect(parsePassManifest(null).size).toBe(0);
+        expect([...parsePassManifest({version: 1, ...expected, surfaces: ['a › b']}, expected)]).toEqual(['a › b']);
+        expect([...parsePassManifest({version: 1, ...expected, surfaces: ['a › b']})]).toEqual(['a › b']);
+
+        // Unbound or mismatched execution coordinates fail closed so a rerun cannot inherit an earlier attempt.
+        expect(parsePassManifest({version: 1, surfaces: ['a › b']}).size).toBe(0);
+        expect(parsePassManifest({version: 1, surfaces: ['a › b']}, expected).size).toBe(0);
+        expect(parsePassManifest(manifest, {...expected, jobId: 122}).size).toBe(0);
+        expect(parsePassManifest(manifest, {...expected, runAttempt: 2}).size).toBe(0);
+        expect(parsePassManifest(manifest, {...expected, runId: 13}).size).toBe(0);
+        expect(parsePassManifest(manifest, {...expected, jobName: 'components'}).size).toBe(0);
+        expect(parsePassManifest(manifest, {...expected, runAttempt: null}).size).toBe(0);
+        expect(parsePassManifest('{"version":2,"runId":12,"jobId":121,"runAttempt":1,"jobName":"unit","surfaces":["a › b"]}').size).toBe(0);
+        expect(parsePassManifest('{broken json', expected).size).toBe(0);
+        expect(parsePassManifest(null, expected).size).toBe(0);
 
         const note     = buildDefectNotes({failures: parsePlaywrightFailures(COMPONENTS_LOG), run: RUN, job: JOB, repoSlug: 'neomjs/neo'}).notes[0],
               recovery = buildRecoveryNote({
@@ -346,7 +365,7 @@ test.describe('CiFailureIngestor — the defect ledger\'s machine producer', () 
                   source  : 'artifact'
               });
 
-        expect(recovery.body).toContain('pass-manifest artifact');
+        expect(recovery.body).toContain('that job\'s pass-manifest artifact');
         expect(isCanonicalNote(recovery.subject)).toBe(true);
     });
 

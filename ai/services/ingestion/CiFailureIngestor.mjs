@@ -56,6 +56,15 @@ const SYMPTOM_MAX_LENGTH = 160;
 const DETAIL_MAX_LINES   = 12;
 
 /**
+ * @summary Checks whether a value is a positive integer execution coordinate (`runId`, `jobId`, `runAttempt`).
+ * @param {*} value
+ * @returns {Boolean}
+ */
+function isPositiveInt(value) {
+    return Number.isInteger(value) && value > 0;
+}
+
+/**
  * @summary The thread every note of one CI job travels under — the fold's independence coordinate
  * and the ingestor's admission key.
  * @param {Object} options
@@ -244,21 +253,32 @@ export function parsePlaywrightPasses(logText) {
 }
 
 /**
- * @summary Canonical artifact name for a job's compact pass-manifest JSON (`pass-manifest-<jobName>`).
+ * @summary Canonical artifact name bound to one job execution (`pass-manifest-<sanitizedJobName>-<jobId>`).
+ * Returns `null` when either `jobName` or positive integer `jobId` is absent so callers never look up
+ * a run-scoped name that could collide across workflow reruns.
  * @param {String} jobName e.g. `unit`
- * @returns {String}
+ * @param {Number} jobId   Unique GitHub Actions job id (`job.check_run_id`).
+ * @returns {String|null}
  */
-export function buildPassManifestArtifactName(jobName) {
-    return `${PASS_MANIFEST_PREFIX}${String(jobName || '').trim()}`;
+export function buildPassManifestArtifactName(jobName, jobId) {
+    const safeName = String(jobName || '').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+
+    if (!safeName || !isPositiveInt(jobId)) return null;
+
+    return `${PASS_MANIFEST_PREFIX}${safeName}-${jobId}`;
 }
 
 /**
- * @summary Reads passed test surfaces from a compact pass-manifest JSON payload (`{version: 1, surfaces: String[]}`).
- * Malformed JSON, unsupported versions, and non-string entries yield an empty set rather than throwing.
+ * @summary Reads passed test surfaces from an execution-bound pass-manifest JSON payload
+ * (`{version: 1, runId, jobId, runAttempt, jobName, surfaces: String[]}`).
+ * Malformed JSON, unsupported versions, missing execution coordinates, mismatched `expected`
+ * coordinates, and non-string entries yield an empty set rather than throwing or accepting stale
+ * rerun evidence.
  * @param {String|Object|null} raw JSON string or parsed manifest object.
- * @returns {Set<String>} Surfaces observed passing.
+ * @param {Object|null}        [expected=null] Optional `{runId, jobId, runAttempt, jobName}` to bind against.
+ * @returns {Set<String>} Surfaces observed passing for the matching job execution.
  */
-export function parsePassManifest(raw) {
+export function parsePassManifest(raw, expected = null) {
     const passes = new Set();
 
     if (!raw) return passes;
@@ -273,7 +293,33 @@ export function parsePassManifest(raw) {
         }
     }
 
-    if (parsed?.version !== 1 || !Array.isArray(parsed.surfaces)) return passes;
+    if (
+        parsed?.version !== 1
+        || !isPositiveInt(parsed.runId)
+        || !isPositiveInt(parsed.jobId)
+        || !isPositiveInt(parsed.runAttempt)
+        || typeof parsed.jobName !== 'string'
+        || !parsed.jobName.trim()
+        || !Array.isArray(parsed.surfaces)
+    ) {
+        return passes;
+    }
+
+    if (expected !== null) {
+        if (
+            !isPositiveInt(expected?.runId)
+            || !isPositiveInt(expected?.jobId)
+            || !isPositiveInt(expected?.runAttempt)
+            || typeof expected?.jobName !== 'string'
+            || !expected.jobName.trim()
+            || parsed.runId !== expected.runId
+            || parsed.jobId !== expected.jobId
+            || parsed.runAttempt !== expected.runAttempt
+            || parsed.jobName.trim() !== expected.jobName.trim()
+        ) {
+            return passes;
+        }
+    }
 
     for (const entry of parsed.surfaces) {
         if (typeof entry !== 'string') continue;
@@ -475,7 +521,7 @@ export function selectRecoveryCandidates({records, greenJobs, now, recoveryAfter
 export function buildRecoveryNote({record, evidence, newest, source = 'log'}) {
     const subject       = `defect-note: [recovered] ${record.surface} broke ${record.symptom}`,
           evidenceLabel = source === 'artifact'
-              ? 'that run\'s pass-manifest artifact'
+              ? 'that job\'s pass-manifest artifact'
               : 'that job\'s log';
 
     return {

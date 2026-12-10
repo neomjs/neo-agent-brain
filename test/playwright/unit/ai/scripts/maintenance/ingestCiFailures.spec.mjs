@@ -2,6 +2,7 @@ import {test, expect}       from '@playwright/test';
 import {mkdtemp, writeFile} from 'node:fs/promises';
 import {tmpdir}             from 'node:os';
 import path                 from 'node:path';
+import {deflateRawSync}     from 'node:zlib';
 import {
     listAllMessages,
     parseArgs,
@@ -9,7 +10,8 @@ import {
     resolveSince,
     runIngest
 } from '../../../../../../ai/scripts/maintenance/ingestCiFailures.mjs';
-import {defectNoteFingerprint} from '../../../../../../ai/services/memory-core/helpers/defectObservationFold.mjs';
+import {createGithubActionsClient} from '../../../../../../ai/services/ingestion/githubActions.mjs';
+import {defectNoteFingerprint}     from '../../../../../../ai/services/memory-core/helpers/defectObservationFold.mjs';
 
 // The script's pure units over injected reads and writes — no GitHub, no mailbox, no plane.
 
@@ -488,35 +490,105 @@ test.describe('ingestCiFailures — the producer tick over injected reads and wr
         expect(capped.sent[0].subject.startsWith('defect-note: [recovered]')).toBe(false);
     });
 
-    test('unit family recovery reads pass-manifest-unit artifact without fetching the job log, and falls back to job log when artifact is absent or unreadable (#2253)', async () => {
-        const unitJob = (id, conclusion) => ({
+    test('unit family recovery binds pass-manifest artifacts to job execution, rejects retained rerun artifacts, and falls back on over-limit data (#2253)', async () => {
+        const unitJob = (id, conclusion, runAttempt = 1) => ({
             id,
             name   : 'unit',
+            runAttempt,
             conclusion,
             htmlUrl: `https://example/job/${id}`,
             steps  : [{name: 'Run unit family', conclusion}]
         });
 
+        const manifestJson = ({runId, jobId, runAttempt, jobName = 'unit', surfaces}) => JSON.stringify({
+            version: 1, runId, jobId, runAttempt, jobName, surfaces
+        });
+
         const artifactWorld = harness({
             runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
-            jobsByRun     : {10: [unitJob(101, 'failure')], 12: [unitJob(121, 'success')]},
+            jobsByRun     : {10: [unitJob(101, 'failure', 1)], 12: [unitJob(121, 'success', 1)]},
             logsByJob     : {101: playwrightLog(), 121: DOT_PASS_LOG},
-            artifactsByRun: {'12:pass-manifest-unit': JSON.stringify({version: 1, surfaces: [`${SPEC} › ${TITLE}`]})}
+            artifactsByRun: {'12:pass-manifest-unit-121': manifestJson({runId: 12, jobId: 121, runAttempt: 1, surfaces: [`${SPEC} › ${TITLE}`]})}
         });
 
         const summary = await tick(artifactWorld, {recoveryAfterMs: 0});
 
-        expect(artifactWorld.artifactFetches).toEqual([{runId: 12, artifactName: 'pass-manifest-unit'}]);
-        expect(artifactWorld.logFetches, 'green unit job log is never fetched when pass-manifest artifact supplies passes').toEqual([101]);
+        expect(artifactWorld.artifactFetches).toEqual([{runId: 12, artifactName: 'pass-manifest-unit-121'}]);
+        expect(artifactWorld.logFetches, 'green unit job log is never fetched when execution-bound pass-manifest artifact supplies passes').toEqual([101]);
         expect(summary.recoveries).toHaveLength(1);
-        expect(artifactWorld.sent[1].body).toContain('pass-manifest artifact');
+        expect(artifactWorld.sent[1].body).toContain('that job\'s pass-manifest artifact');
+
+        // Retained-artifact rerun case: attempt 1 passed TITLE and retained its artifact on run 12,
+        // while the selected attempt-2 job (122) omits TITLE. The record MUST stay red.
+        const retainedRerunWorld = harness({
+            runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+            jobsByRun     : {10: [unitJob(101, 'failure', 1)], 12: [unitJob(122, 'success', 2)]},
+            logsByJob     : {101: playwrightLog(), 122: passLog([TITLE_TWO])},
+            artifactsByRun: {
+                '12:pass-manifest-unit'    : manifestJson({runId: 12, jobId: 121, runAttempt: 1, surfaces: [`${SPEC} › ${TITLE}`]}),
+                '12:pass-manifest-unit-121': manifestJson({runId: 12, jobId: 121, runAttempt: 1, surfaces: [`${SPEC} › ${TITLE}`]})
+            }
+        });
+
+        const retainedRerun = await tick(retainedRerunWorld, {recoveryAfterMs: 0});
+
+        expect(retainedRerunWorld.artifactFetches).toEqual([{runId: 12, artifactName: 'pass-manifest-unit-122'}]);
+        expect(retainedRerunWorld.logFetches, 'attempt 2 falls back to its own job log').toEqual([101, 122]);
+        expect(retainedRerun.recoveries).toEqual([]);
+        expect(retainedRerun.skippedRecoveries).toEqual([{fingerprint: retainedRerun.notes[0].fingerprint, reason: 'test-not-observed-passing', runId: 12, job: 'unit'}]);
+
+        // Even if a stale attempt-1 payload is served under attempt 2's artifact name, execution-coordinate
+        // verification rejects it and falls back to job 122's log, keeping the record red.
+        const stalePayloadWorld = harness({
+            runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+            jobsByRun     : {10: [unitJob(101, 'failure', 1)], 12: [unitJob(122, 'success', 2)]},
+            logsByJob     : {101: playwrightLog(), 122: passLog([TITLE_TWO])},
+            artifactsByRun: {'12:pass-manifest-unit-122': manifestJson({runId: 12, jobId: 121, runAttempt: 1, surfaces: [`${SPEC} › ${TITLE}`]})}
+        });
+
+        const stalePayload = await tick(stalePayloadWorld, {recoveryAfterMs: 0});
+
+        expect(stalePayloadWorld.logFetches).toEqual([101, 122]);
+        expect(stalePayload.recoveries).toEqual([]);
+        expect(stalePayload.skippedRecoveries).toEqual([{fingerprint: stalePayload.notes[0].fingerprint, reason: 'test-not-observed-passing', runId: 12, job: 'unit'}]);
+
+        // Ambiguous attempt (runAttempt absent): skip artifact lookup and fall back to the job's own log.
+        const ambiguousAttemptWorld = harness({
+            runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+            jobsByRun     : {10: [unitJob(101, 'failure', 1)], 12: [unitJob(122, 'success', null)]},
+            logsByJob     : {101: playwrightLog(), 122: passLog([TITLE_TWO])},
+            artifactsByRun: {'12:pass-manifest-unit-122': manifestJson({runId: 12, jobId: 122, runAttempt: 2, surfaces: [`${SPEC} › ${TITLE}`]})}
+        });
+
+        const ambiguousAttempt = await tick(ambiguousAttemptWorld, {recoveryAfterMs: 0});
+
+        expect(ambiguousAttemptWorld.artifactFetches).toEqual([]);
+        expect(ambiguousAttemptWorld.logFetches).toEqual([101, 122]);
+        expect(ambiguousAttempt.recoveries).toEqual([]);
+
+        // When attempt 2 uploads its own execution-bound manifest omitting TITLE, the record stays red without fetching the log.
+        const rerunOwnManifestWorld = harness({
+            runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+            jobsByRun     : {10: [unitJob(101, 'failure', 1)], 12: [unitJob(122, 'success', 2)]},
+            logsByJob     : {101: playwrightLog(), 122: DOT_PASS_LOG},
+            artifactsByRun: {
+                '12:pass-manifest-unit-121': manifestJson({runId: 12, jobId: 121, runAttempt: 1, surfaces: [`${SPEC} › ${TITLE}`]}),
+                '12:pass-manifest-unit-122': manifestJson({runId: 12, jobId: 122, runAttempt: 2, surfaces: [`${SPEC} › ${TITLE_TWO}`]})
+            }
+        });
+
+        const rerunOwnManifest = await tick(rerunOwnManifestWorld, {recoveryAfterMs: 0});
+
+        expect(rerunOwnManifestWorld.logFetches).toEqual([101]);
+        expect(rerunOwnManifest.recoveries).toEqual([]);
+        expect(rerunOwnManifest.skippedRecoveries).toEqual([{fingerprint: rerunOwnManifest.notes[0].fingerprint, reason: 'test-not-observed-passing', runId: 12, job: 'unit'}]);
 
         // When artifact read fails, ingestor falls back seamlessly to job-log parsing.
         const fallbackWorld = harness({
             runs          : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
-            jobsByRun     : {10: [unitJob(101, 'failure')], 12: [unitJob(121, 'success')]},
+            jobsByRun     : {10: [unitJob(101, 'failure', 1)], 12: [unitJob(121, 'success', 1)]},
             logsByJob     : {101: playwrightLog(), 121: passLog()},
-            artifactsByRun: {'12:pass-manifest-unit': new Error('githubActions: 502 Bad Gateway')}
+            artifactsByRun: {'12:pass-manifest-unit-121': new Error('githubActions: 502 Bad Gateway')}
         });
 
         const fallback = await tick(fallbackWorld, {recoveryAfterMs: 0});
@@ -524,5 +596,101 @@ test.describe('ingestCiFailures — the producer tick over injected reads and wr
         expect(fallbackWorld.logFetches).toEqual([101, 121]);
         expect(fallback.recoveries).toHaveLength(1);
         expect(fallbackWorld.sent[1].body).toContain('that job\'s log');
+
+        // Over-limit archive and over-limit extracted text both route cleanly through the job-log fallback
+        // against a real createGithubActionsClient with small test limits and an ordinary small zip fixture.
+        const buildSingleFileZip = content => {
+            const nameBuf    = Buffer.from('pass-manifest.json', 'utf8'),
+                  raw        = Buffer.from(content, 'utf8'),
+                  compressed = deflateRawSync(raw),
+                  local      = Buffer.alloc(30 + nameBuf.length),
+                  central    = Buffer.alloc(46 + nameBuf.length),
+                  eocd       = Buffer.alloc(22);
+
+            local.writeUInt32LE(0x04034b50, 0);
+            local.writeUInt16LE(20, 4);
+            local.writeUInt16LE(8, 8);
+            local.writeUInt32LE(compressed.length, 18);
+            local.writeUInt32LE(raw.length, 22);
+            local.writeUInt16LE(nameBuf.length, 26);
+            nameBuf.copy(local, 30);
+
+            central.writeUInt32LE(0x02014b50, 0);
+            central.writeUInt16LE(20, 4);
+            central.writeUInt16LE(20, 6);
+            central.writeUInt16LE(8, 10);
+            central.writeUInt32LE(compressed.length, 20);
+            central.writeUInt32LE(raw.length, 24);
+            central.writeUInt16LE(nameBuf.length, 28);
+            central.writeUInt32LE(0, 42);
+            nameBuf.copy(central, 46);
+
+            eocd.writeUInt32LE(0x06054b50, 0);
+            eocd.writeUInt16LE(1, 8);
+            eocd.writeUInt16LE(1, 10);
+            eocd.writeUInt32LE(central.length, 12);
+            eocd.writeUInt32LE(local.length + compressed.length, 16);
+
+            return Buffer.concat([local, compressed, central, eocd]);
+        };
+
+        const smallManifest = manifestJson({
+                  runId     : 12,
+                  jobId     : 121,
+                  runAttempt: 1,
+                  surfaces  : [`${SPEC} › ${TITLE}`, `test/playwright/unit/${'x'.repeat(160)}.spec.mjs › padding`]
+              }),
+              smallZip      = buildSingleFileZip(smallManifest),
+              runBounded    = async ({maxArtifactArchiveBytes, maxArtifactTextBytes}) => {
+                  const baseWorld = harness({
+                            runs     : [run(10, {createdAt: '2026-09-05T01:00:00Z'}), run(12, {createdAt: '2026-09-05T01:40:00Z', conclusion: 'success', headSha: 'green-sha'})],
+                            jobsByRun: {10: [unitJob(101, 'failure', 1)], 12: [unitJob(121, 'success', 1)]},
+                            logsByJob: {101: playwrightLog(), 121: passLog()}
+                        }),
+                        realClient = createGithubActionsClient({
+                            repoSlug : 'neomjs/neo',
+                            token    : 'secret',
+                            maxArtifactArchiveBytes,
+                            maxArtifactTextBytes,
+                            fetchImpl: async url => {
+                                if (url.includes('/actions/runs/12/artifacts?')) {
+                                    return {
+                                        ok  : true, status: 200, statusText: 'OK',
+                                        json: async () => ({artifacts: [{id: 50, name: 'pass-manifest-unit-121', expired: false, size_in_bytes: smallZip.length, archive_download_url: 'https://api.github.com/repos/neomjs/neo/actions/artifacts/50/zip'}]})
+                                    };
+                                }
+                                return {
+                                    ok         : true, status: 200, statusText: 'OK',
+                                    headers    : {get: () => null},
+                                    body       : new ReadableStream({start(c) { c.enqueue(smallZip); c.close(); }}),
+                                    arrayBuffer: async () => smallZip.buffer.slice(smallZip.byteOffset, smallZip.byteOffset + smallZip.byteLength)
+                                };
+                            }
+                        });
+
+                  baseWorld.github.fetchRunArtifactText = realClient.fetchRunArtifactText;
+
+                  const result = await tick(baseWorld, {recoveryAfterMs: 0});
+
+                  return {world: baseWorld, result};
+              };
+
+        // Archive over limit → falls back to job log and recovers.
+        const overArchive = await runBounded({maxArtifactArchiveBytes: 32, maxArtifactTextBytes: 4096});
+        expect(overArchive.world.logFetches).toEqual([101, 121]);
+        expect(overArchive.result.recoveries).toHaveLength(1);
+        expect(overArchive.world.sent[1].body).toContain('that job\'s log');
+
+        // Extracted text over limit (archive itself fits) → falls back to job log and recovers.
+        const overText = await runBounded({maxArtifactArchiveBytes: smallZip.length + 64, maxArtifactTextBytes: 64});
+        expect(overText.world.logFetches).toEqual([101, 121]);
+        expect(overText.result.recoveries).toHaveLength(1);
+        expect(overText.world.sent[1].body).toContain('that job\'s log');
+
+        // Control: within both limits → recovers from artifact without reading job 121's log.
+        const withinBounds = await runBounded({maxArtifactArchiveBytes: smallZip.length + 64, maxArtifactTextBytes: Buffer.byteLength(smallManifest, 'utf8') + 64});
+        expect(withinBounds.world.logFetches).toEqual([101]);
+        expect(withinBounds.result.recoveries).toHaveLength(1);
+        expect(withinBounds.world.sent[1].body).toContain('that job\'s pass-manifest artifact');
     });
 });

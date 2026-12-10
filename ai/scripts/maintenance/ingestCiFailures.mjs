@@ -282,7 +282,7 @@ async function listTickRuns({github, receipt, since}) {
  * @summary One producer tick over injected reads and writes.
  *
  * @param {Object}   options
- * @param {Object}   options.github        `{listRuns, getRun, listJobs, fetchJobLog}`
+ * @param {Object}   options.github        `{listRuns, getRun, listJobs, fetchJobLog, fetchRunArtifactText?}`
  * @param {Object}   options.mailbox       `{listMessages, addMessage}` — plane client or in-process adapter
  * @param {String}   options.repoSlug
  * @param {Object}   options.receipt       From {@link readReceipt}.
@@ -404,7 +404,15 @@ export async function runIngest({
             summary.jobsRead++;
 
             if (isSuiteRunGreen(job)) {
-                greenJobs.push({workflowPath: run.path, jobName: job.name, runId: run.id, jobId: job.id, headSha: run.headSha, headBranch: run.headBranch});
+                greenJobs.push({
+                    workflowPath: run.path,
+                    jobName     : job.name,
+                    runId       : run.id,
+                    jobId       : job.id,
+                    runAttempt  : Number.isInteger(job.runAttempt) && job.runAttempt > 0 ? job.runAttempt : null,
+                    headSha     : run.headSha,
+                    headBranch  : run.headBranch
+                });
                 continue;
             }
             if (job.conclusion !== 'failure') continue;
@@ -495,12 +503,19 @@ export async function runIngest({
                 let passes = new Set(),
                     source = 'log';
 
-                if (typeof github.fetchRunArtifactText === 'function') {
+                const artifactName = buildPassManifestArtifactName(evidence.jobName, evidence.jobId);
+
+                if (artifactName && Number.isInteger(evidence.runAttempt) && evidence.runAttempt > 0 && typeof github.fetchRunArtifactText === 'function') {
                     try {
-                        const manifestText = await github.fetchRunArtifactText(evidence.runId, buildPassManifestArtifactName(evidence.jobName));
+                        const manifestText = await github.fetchRunArtifactText(evidence.runId, artifactName);
 
                         if (manifestText !== null) {
-                            passes = parsePassManifest(manifestText);
+                            passes = parsePassManifest(manifestText, {
+                                runId     : evidence.runId,
+                                jobId     : evidence.jobId,
+                                runAttempt: evidence.runAttempt,
+                                jobName   : evidence.jobName
+                            });
                             if (passes.size > 0) source = 'artifact';
                         }
                     } catch {
