@@ -11,6 +11,7 @@ import * as yaml                                                 from 'js-yaml';
 
 import {hostLayout, productionObservers}                        from '../../../../../../ai/scripts/setup/firstRun.mjs';
 import {parseArgs as parseJournalArgs, runCli as runJournalCli} from '../../../../../../ai/scripts/fleet/familyPublicationJournal.mjs';
+import {runSubjectBindingAdmin}                                   from '../../../../../../ai/scripts/maintenance/subjectBindings.mjs';
 import {initializeFamilyPublicationJournal}                     from '../../../../../../ai/services/fleet/familyPublicationJournalCustody.mjs';
 import {
     DEFAULT_PUBLICATION_ISSUER, EMPTY_FOUNDING_TEXT, PUBLICATION_SIGNER_CONTAINER_PATH, PUBLICATION_SIGNER_SECRET_NAME,
@@ -30,6 +31,7 @@ import {consumeIdentityPublicationBoot, readIdentityPublicationLineage, verifyId
 import {readIdentityPublicationSnapshot}                                                                        from '../../../../../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs';
 import {installIdentityFoundingSource}                                                                          from '../../../../../../ai/services/memory-core/helpers/identityFoundingStorage.mjs';
 import {fenceIdentityPublication}                                                                               from '../../../../../../ai/services/memory-core/helpers/identityPublicationFence.mjs';
+import {readSubjectBindingActivation, readSubjectBindingRecords}                                                from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 import {stringifyCanonicalJson}                                                                                 from '../../../../../../ai/services/shared/canonicalJson.mjs';
 import {compileFoundingFamilySeed}                                                                              from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {target as mcTarget}                                                                                     from './fixtures/familyPublicationFixture.mjs';
@@ -45,6 +47,7 @@ const
     PAT                     = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
     FORGE_CLI               = 'ai/scripts/fleet/forgeConnections.mjs',
     PUBLICATION_JOURNAL_CLI = 'ai/scripts/fleet/familyPublicationJournal.mjs',
+    SUBJECT_BINDINGS_CLI    = 'ai/scripts/maintenance/subjectBindings.mjs',
     target                  = {...mcTarget, endpoint: 'http://127.0.0.1:3102'},
     COLD                    = new Error('connect ECONNREFUSED 127.0.0.1:3102');
 
@@ -227,13 +230,16 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
         setupRoot      = path.join(stateRoot, 'setup'),
         recordPath     = setupRecordPath(setupRoot, runId),
         patPath        = path.join(root, 'operator', 'plane-pat'),
-        db             = openMcDatabase(),
+        dbPath         = path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
         forge          = scriptedForge(),
         composeLog     = [],
         envLog         = [],
-        journalLog     = [];
+        journalLog     = [],
+        subjectBindLog = [];
     let bootText = null, foundingFailure = null, tick = 0, lastMountedDir = null;
 
+    await fs.mkdir(path.dirname(dbPath), {recursive: true, mode: 0o700});
+    const db = openMcDatabase(dbPath);
     await fs.mkdir(fleetVolumeDir, {recursive: true, mode: 0o700});
 
     const layout = {
@@ -276,6 +282,20 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
                     throw Object.assign(new Error(`publication journal CLI refused (${result.code})`), {stdout, stderr: ''});
                 }
                 return {stdout, stderr: ''};
+            }
+            if (args.includes(SUBJECT_BINDINGS_CLI)) {
+                const cliArgs = args.slice(args.indexOf(SUBJECT_BINDINGS_CLI) + 1);
+                subjectBindLog.push({args: [...args], cliArgs});
+                const result = runSubjectBindingAdmin({
+                    dbPath,
+                    command            : cliArgs[0],
+                    apply              : cliArgs.includes('--apply'),
+                    bootText,
+                    target             : mcTarget,
+                    configuredGraphPath: dbPath,
+                    now                : host.now
+                });
+                return {stdout: JSON.stringify(result), stderr: ''};
             }
             if (args.includes(FORGE_CLI)) return {stdout: JSON.stringify(forge(args.slice(args.indexOf(FORGE_CLI) + 1))), stderr: ''};
             return {stdout: '', stderr: ''};
@@ -323,7 +343,7 @@ async function withFixture(fn, {runId = RUN_A, preset = 'local-small', desktopWa
 
     const evaluateHost = makeObservers().evaluate;
     const fixture      = {
-        root, stateRoot, fleetVolumeDir, journalDir, setupRoot, recordPath, patPath, db, layout, host, record, composeLog, envLog, journalLog,
+        root, stateRoot, fleetVolumeDir, journalDir, setupRoot, recordPath, patPath, dbPath, db, layout, host, record, composeLog, envLog, journalLog, subjectBindLog,
         custodyPath : path.join(layout.secretsDir, PUBLICATION_SIGNER_SECRET_NAME), envPath: path.resolve(layout.envFile),
         readLineage : () => readIdentityPublicationLineage(db, bootText, mcTarget), getBootText: () => bootText, setBootText: next => { bootText = next; },
         readSnapshot: async () => foundingFailure ? {code: foundingFailure, state: 'unavailable'} : bootText === null
@@ -1741,6 +1761,68 @@ process.stdout.write(JSON.stringify({pid: process.pid, runId, result}) + '\\n');
             });
             expect(restored.state).toBe('bound');
             expect(await fs.readFile(sentinelPath, 'utf8')).toBe(sentinelBytes);
+        });
+    });
+
+    test('provisionPublicationInSetup seeds SubjectBinding via mc-server for non-empty founding seeds, is idempotent on rerun, skips empty seeds, never activates, and fails closed on refusal/unavailability (#2246)', async () => {
+        await withFixture(async fixture => {
+            fixture.db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)')
+                .run('@founder', JSON.stringify({id: '@founder', label: 'AgentIdentity', properties: {accountType: 'agent'}}));
+
+            const bound = await fixture.runProvision({
+                mintAttemptId: () => 'attempt-seed-1',
+                mintKid      : () => 'gen-seed-1'
+            });
+            expect(bound.state).toBe('bound');
+            expect(fixture.subjectBindLog).toHaveLength(1);
+            expect(fixture.subjectBindLog[0].args.slice(fixture.subjectBindLog[0].args.indexOf('exec'))).toEqual([
+                'exec', '-T', 'mc-server', 'node', SUBJECT_BINDINGS_CLI,
+                'seed', '--db-path', path.posix.join(mcTarget.dataRoot, 'sqlite', 'memory-core-graph.sqlite'), '--apply'
+            ]);
+            expect(bound.subjectBindings).toMatchObject({
+                ok      : true,
+                applied : true,
+                bound   : [{identityId: '@founder', subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '900001'}}],
+                matching: [],
+                refused : []
+            });
+            expect(readSubjectBindingRecords(fixture.db)).toHaveLength(1);
+            expect(readSubjectBindingActivation(fixture.db)).toBeNull();
+
+            // Idempotent rerun reports matching instead of re-binding, still never activates
+            const rerun = await fixture.runProvision({founding: null, record: bound.record});
+            expect(rerun.state).toBe('bound');
+            expect(fixture.subjectBindLog).toHaveLength(2);
+            expect(rerun.subjectBindings).toMatchObject({ok: true, applied: true, bound: [], matching: [{identityId: '@founder'}], refused: []});
+            expect(readSubjectBindingActivation(fixture.db)).toBeNull();
+
+            // Seed refusal fails closed
+            const refused = await fixture.runProvision({
+                founding           : null,
+                record             : bound.record,
+                seedSubjectBindings: async () => ({ok: false, command: 'seed', applied: true, refused: [{identityId: '@founder', code: 'SUBJECT_BINDING_SUBJECT_CLAIMED'}]})
+            });
+            expect(refused).toMatchObject({state: 'refused', code: 'subject-binding-seed-refused'});
+
+            // Unavailable mc-server exec fails closed
+            const unavailable = await fixture.runProvision({
+                founding           : null,
+                record             : bound.record,
+                seedSubjectBindings: async () => { throw Object.assign(new Error('mc-server exec failed'), {code: 'subject-binding-seed-unavailable'}); }
+            });
+            expect(unavailable).toMatchObject({state: 'unavailable', code: 'subject-binding-seed-unavailable'});
+        });
+
+        // Empty founding seed skips subjectBindings seeding cleanly
+        await withFixture(async fixture => {
+            const boundEmpty = await fixture.runProvision({
+                founding     : EMPTY_FOUNDING_TEXT,
+                mintAttemptId: () => 'attempt-seed-empty-1',
+                mintKid      : () => 'gen-seed-empty-1'
+            });
+            expect(boundEmpty.state).toBe('bound');
+            expect(fixture.subjectBindLog).toHaveLength(0);
+            expect(boundEmpty.subjectBindings).toBeUndefined();
         });
     });
 });

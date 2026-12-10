@@ -29,7 +29,7 @@ import {
 }                                                                                             from './familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                                                 from './firstRunRecipe.mjs';
 import {
-    EFFECT_IDS, applyEffect, effectInputKey, patchEnvFile, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt, writeOwnerOnly
+    EFFECT_IDS, applyEffect, effectInputKey, patchEnvFile, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, runSubjectBindings, settleReceipt, writeOwnerOnly
 } from './hostEffects.mjs';
 import {presets}                                                                                                                        from './placementPresets.mjs';
 import {createPlaneWitnessClient}                                                                                                       from './planeWitnessClient.mjs';
@@ -623,7 +623,7 @@ export async function performEffects({record, recordPath, host, layout, target, 
  */
 export async function provisionPublicationInSetup({
     setupRoot, record, recordPath, host, layout, target, readLineage, readSnapshot, founding = null, freshPlane = false, handManaged = false,
-    journalDirectory = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
+    journalDirectory = null, seedSubjectBindings = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
 } = {}) {
     const
         refused      = code => Object.freeze({code, record, state: 'refused'}),
@@ -728,7 +728,41 @@ export async function provisionPublicationInSetup({
     if (result.state !== 'bound') return result;
 
     const observed = classifyFoundingObservation(typeof readSnapshot === 'function' ? await readSnapshot().catch(() => null) : null, foundingText);
-    return Object.freeze(observed.kind === 'installed' ? {...result, founding: observed} : {...result, code: observed.code, founding: observed, state: observed.kind});
+    if (observed.kind !== 'installed') {
+        return Object.freeze({...result, code: observed.code, founding: observed, state: observed.kind});
+    }
+
+    const foundingInput = foundingText ? JSON.parse(foundingText) : null;
+    if (!Array.isArray(foundingInput?.seed?.entries) || foundingInput.seed.entries.length === 0) {
+        return Object.freeze({...result, founding: observed});
+    }
+
+    const graphDbPath = path.posix.join(target.dataRoot, 'sqlite', 'memory-core-graph.sqlite');
+    let subjectBindings;
+    try {
+        subjectBindings = typeof seedSubjectBindings === 'function'
+            ? await seedSubjectBindings({context, dbPath: graphDbPath, host, target})
+            : await runSubjectBindings(context, ['seed', '--db-path', graphDbPath, '--apply'], host);
+    } catch (error) {
+        return Object.freeze({
+            ...result,
+            code    : typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-seed-unavailable',
+            founding: observed,
+            state   : 'unavailable'
+        });
+    }
+
+    if (subjectBindings?.ok !== true || (Array.isArray(subjectBindings.refused) && subjectBindings.refused.length > 0)) {
+        return Object.freeze({
+            ...result,
+            code           : 'subject-binding-seed-refused',
+            founding       : observed,
+            state          : 'refused',
+            subjectBindings
+        });
+    }
+
+    return Object.freeze({...result, founding: observed, subjectBindings});
 }
 
 /**

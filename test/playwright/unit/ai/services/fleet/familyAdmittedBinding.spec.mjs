@@ -1443,6 +1443,15 @@ function jointWitnessScript(root) {
                     now     : () => Date.now() + (++setupTick * 1000),
                     platform: () => 'darwin',
                     run     : async (command, args) => {
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('exec') && args.includes('ai/scripts/maintenance/subjectBindings.mjs')) {
+                            const execIdx = args.indexOf('exec');
+                            const cliIdx  = args.indexOf('ai/scripts/maintenance/subjectBindings.mjs');
+                            assert.deepEqual(args.slice(execIdx, cliIdx + 1), ['exec', '-T', 'mc-server', 'node', 'ai/scripts/maintenance/subjectBindings.mjs']);
+                            return {
+                                stderr: '',
+                                stdout: JSON.stringify({ok: true, command: 'seed', applied: true, foundingRevision: 'joint-witness-rev-1', bound: [], matching: [], held: [], refused: [], unresolved: []})
+                            };
+                        }
                         if (command === 'docker' && args[0] === 'compose' && args.includes('exec') && args.includes(PUBLICATION_JOURNAL_CLI)) {
                             const execIdx = args.indexOf('exec');
                             const cliIdx  = args.indexOf(PUBLICATION_JOURNAL_CLI);
