@@ -29,7 +29,7 @@ import {
 }                                                                                             from './familyPublicationProvisioning.mjs';
 import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                                                 from './firstRunRecipe.mjs';
 import {
-    EFFECT_IDS, applyEffect, effectInputKey, patchEnvFile, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, settleReceipt, writeOwnerOnly
+    EFFECT_IDS, applyEffect, effectInputKey, patchEnvFile, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, runSubjectBindings, settleReceipt, writeOwnerOnly
 } from './hostEffects.mjs';
 import {presets}                                                                                                                        from './placementPresets.mjs';
 import {createPlaneWitnessClient}                                                                                                       from './planeWitnessClient.mjs';
@@ -621,9 +621,305 @@ export async function performEffects({record, recordPath, host, layout, target, 
  * @returns {Promise<Readonly<Object>>} Result from {@link provisionFamilyPublicationTrust}, with the founding
  * observation; a bound lineage whose founding is not installed carries the founding refusal instead.
  */
+/** @summary Collects exact singleton `(identityId, subject)` pairs from a validated founding seed. */
+function singletonFoundingPairs(entries) {
+    const bySubject = new Map();
+    for (const entry of entries) {
+        const key = JSON.stringify([entry.subject.authProvider, entry.subject.providerBaseUrl, entry.subject.providerUserId]);
+        if (!bySubject.has(key)) bySubject.set(key, []);
+        bySubject.get(key).push(entry);
+    }
+    return [...bySubject.values()]
+        .filter(group => group.length === 1)
+        .map(([entry]) => ({identityId: entry.identityKey, subject: entry.subject}));
+}
+
+/** @summary Whether two exact subject tuples match verbatim without normalization. */
+function sameExactSubject(a, b) {
+    return Boolean(a && b) &&
+        a.authProvider === b.authProvider &&
+        a.providerBaseUrl === b.providerBaseUrl &&
+        a.providerUserId === b.providerUserId;
+}
+
+/** @summary Lists expected singleton founding pairs missing from a binding map (`identityId -> subject`). */
+function missingExpectedBindings(expectedPairs, bindingByIdentity) {
+    return expectedPairs
+        .filter(({identityId, subject}) => !sameExactSubject(bindingByIdentity.get(identityId), subject))
+        .map(({identityId}) => identityId);
+}
+
+/** @summary Builds a bounded secret-free summary of a Class-9 subject-binding inventory/seed outcome. */
+function summarizeSubjectBindingOutcome({mode, applied, foundingRevision = null, bound = [], matching = [], held = [], refused = [], unresolved = [], verifiedBindings = 0, missingBindings = []}) {
+    return Object.freeze({
+        mode,
+        applied,
+        foundingRevision,
+        counts: Object.freeze({
+            bound     : bound.length,
+            matching  : matching.length,
+            held      : held.length,
+            refused   : refused.length,
+            unresolved: unresolved.length,
+            verifiedBindings
+        }),
+        ...(held.length ? {held: held.map(item => item.identityId ?? item.row ?? item)} : {}),
+        ...(refused.length ? {refused: refused.map(item => ({identityId: item.identityId ?? item.row ?? null, code: item.code ?? null}))} : {}),
+        ...(unresolved.length ? {unresolved: unresolved.map(item => ({identityIds: item.identityIds ?? (item.row ? [item.row] : []), reason: item.reason ?? item.state ?? null}))} : {}),
+        ...(missingBindings.length ? {missingBindings} : {})
+    });
+}
+
+/**
+ * @summary Extracts the writer's authoritative dry-run founding dispositions (`foundingPlan`) from a
+ * read-only `subjectBindings.mjs inventory` answer so existing-binding conflicts (`refused`) and endpoint
+ * moves (`held`) are never masked behind cutover `identities[].state === 'bound'`.
+ */
+function partitionFoundingInventory(inventory, expectedPairs) {
+    const plan = inventory?.foundingPlan;
+    if (plan && typeof plan === 'object' && !Array.isArray(plan)) {
+        return {
+            bound     : Array.isArray(plan.matching) ? plan.matching : [],
+            seedable  : Array.isArray(plan.bound) ? plan.bound : [],
+            held      : Array.isArray(plan.held) ? plan.held : [],
+            refused   : Array.isArray(plan.refused) ? plan.refused : [],
+            unresolved: Array.isArray(plan.unresolved) ? plan.unresolved : []
+        };
+    }
+
+    return {
+        bound     : [],
+        seedable  : [],
+        held      : [],
+        refused   : [],
+        unresolved: expectedPairs.map(({identityId}) => ({identityIds: [identityId], reason: 'founding-plan-missing'}))
+    };
+}
+
+/**
+ * @summary Proves expected exact singleton founding binding coverage against fresh post-step reads:
+ * - On an already-baselined plane (`freshSnapshot.state === 'available'`), verifies every expected pair
+ *   is present verbatim in `freshSnapshot.subjectBindings`.
+ * - Only on an explicit, qualified pre-baseline response (`freshSnapshot.state === 'unavailable'` and
+ *   `freshSnapshot.code === 'membership-unknown'`), verifies via a fresh read-only `inventory` inside
+ *   `mc-server` that every expected pair is `bound` with exact subject match.
+ * - Any missing, rejected, or non-`membership-unknown` snapshot read fails closed as `unavailable`.
+ */
+async function verifyExpectedSubjectBindings({expectedPairs, readSnapshot, readInventory}) {
+    if (typeof readSnapshot !== 'function') {
+        return {ok: false, state: 'unavailable', code: 'publication-snapshot-unavailable', missingBindings: []};
+    }
+
+    let freshSnapshot;
+    try {
+        freshSnapshot = await readSnapshot();
+    } catch (error) {
+        return {
+            ok             : false,
+            state          : 'unavailable',
+            code           : typeof error?.code === 'string' && error.code ? error.code : 'publication-snapshot-unavailable',
+            missingBindings: []
+        };
+    }
+
+    if (freshSnapshot?.state === 'available') {
+        if (!Array.isArray(freshSnapshot.subjectBindings)) {
+            return {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: expectedPairs.map(({identityId}) => identityId)};
+        }
+        const byId    = new Map(freshSnapshot.subjectBindings.map(row => [row.identityId, row.subject]));
+        const missing = missingExpectedBindings(expectedPairs, byId);
+        return missing.length === 0
+            ? {ok: true, verifiedBindings: expectedPairs.length}
+            : {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: missing};
+    }
+
+    if (freshSnapshot?.state !== 'unavailable' || freshSnapshot?.code !== 'membership-unknown') {
+        return {
+            ok             : false,
+            state          : 'unavailable',
+            code           : typeof freshSnapshot?.code === 'string' && freshSnapshot.code ? freshSnapshot.code : 'publication-snapshot-unavailable',
+            missingBindings: []
+        };
+    }
+
+    let freshInventory;
+    try {
+        freshInventory = await readInventory();
+    } catch (error) {
+        return {ok: false, state: 'unavailable', code: typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-inventory-unavailable', missingBindings: []};
+    }
+    if (freshInventory?.ok !== true || freshInventory.founding?.state !== 'qualified') {
+        return {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: expectedPairs.map(({identityId}) => identityId)};
+    }
+    const byId = new Map(
+        (Array.isArray(freshInventory.identities) ? freshInventory.identities : [])
+            .filter(item => item.state === 'bound' && item.binding)
+            .map(item => [item.id, item.binding])
+    );
+    const missing = missingExpectedBindings(expectedPairs, byId);
+    return missing.length === 0
+        ? {ok: true, verifiedBindings: expectedPairs.length}
+        : {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: missing};
+}
+
+/**
+ * @summary Reconciles protected `SubjectBinding` rows for a non-empty installed founding seed:
+ * 1. Runs the read-only `inventory` prerequisite via Memory Core's in-container provider (`--configured-graph`).
+ * 2. Performs zero writes on an already-bound resume (`matching` only) or when blocked/refused ahead of seed.
+ * 3. Runs `seed --configured-graph --apply` only when free singleton founding pairs are seedable, carrying distinct
+ *    `refused` / `partial` / `blocked` / `unavailable` outcomes rather than treating `ok: true` with `held`/`unresolved`
+ *    as complete.
+ * 4. Proves expected exact singleton binding coverage on a fresh qualified read before reporting `bound`.
+ */
+async function reconcileFoundingSubjectBindings({context, foundingInput, host, observed, readSnapshot, result, seedSubjectBindings, target}) {
+    const entries = foundingInput?.seed?.entries;
+    if (!Array.isArray(entries) || entries.length === 0) {
+        return Object.freeze({...result, founding: observed});
+    }
+
+    const
+        expectedPairs = singletonFoundingPairs(entries),
+        invoke        = (command, extra = []) => {
+            const args = [command, '--configured-graph', '--plane-id', target.planeId, '--data-root', target.dataRoot, ...extra];
+            return typeof seedSubjectBindings === 'function'
+                ? seedSubjectBindings({args, command, context, host, target})
+                : runSubjectBindings(context, args, host);
+        };
+
+    let inventory;
+    try {
+        inventory = await invoke('inventory');
+    } catch (error) {
+        return Object.freeze({
+            ...result,
+            code    : typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-inventory-unavailable',
+            founding: observed,
+            state   : 'unavailable'
+        });
+    }
+
+    if (inventory?.ok !== true || inventory.founding?.state !== 'qualified') {
+        return Object.freeze({
+            ...result,
+            code           : 'subject-binding-founding-unqualified',
+            founding       : observed,
+            state          : 'refused',
+            subjectBindings: summarizeSubjectBindingOutcome({mode: 'inventory', applied: false, unresolved: [{identityIds: [], reason: inventory?.founding?.code ?? 'founding-unavailable'}]})
+        });
+    }
+
+    const
+        foundingRevision = inventory.founding.foundingRevision ?? null,
+        pre              = partitionFoundingInventory(inventory, expectedPairs);
+
+    if (pre.refused.length > 0) {
+        return Object.freeze({
+            ...result,
+            code           : 'subject-binding-seed-refused',
+            founding       : observed,
+            state          : 'refused',
+            subjectBindings: summarizeSubjectBindingOutcome({mode: 'inventory', applied: false, foundingRevision, matching: pre.bound, held: pre.held, refused: pre.refused, unresolved: pre.unresolved})
+        });
+    }
+
+    if (pre.seedable.length === 0) {
+        if (pre.held.length > 0 || pre.unresolved.length > 0) {
+            return Object.freeze({
+                ...result,
+                code           : 'subject-binding-seed-blocked',
+                founding       : observed,
+                state          : 'blocked',
+                subjectBindings: summarizeSubjectBindingOutcome({mode: 'inventory', applied: false, foundingRevision, matching: pre.bound, held: pre.held, unresolved: pre.unresolved})
+            });
+        }
+
+        const verified = await verifyExpectedSubjectBindings({
+            expectedPairs,
+            readSnapshot,
+            readInventory: () => invoke('inventory')
+        });
+        if (!verified.ok) {
+            return Object.freeze({
+                ...result,
+                code           : verified.code,
+                founding       : observed,
+                state          : verified.state,
+                subjectBindings: summarizeSubjectBindingOutcome({mode: 'verified-no-write', applied: false, foundingRevision, matching: pre.bound, missingBindings: verified.missingBindings})
+            });
+        }
+
+        return Object.freeze({
+            ...result,
+            founding       : observed,
+            subjectBindings: summarizeSubjectBindingOutcome({mode: 'verified-no-write', applied: false, foundingRevision, matching: pre.bound, verifiedBindings: verified.verifiedBindings})
+        });
+    }
+
+    let seedOutcome;
+    try {
+        seedOutcome = await invoke('seed', ['--apply']);
+    } catch (error) {
+        return Object.freeze({
+            ...result,
+            code    : typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-seed-unavailable',
+            founding: observed,
+            state   : 'unavailable'
+        });
+    }
+
+    const
+        bound      = Array.isArray(seedOutcome?.bound) ? seedOutcome.bound : [],
+        matching   = Array.isArray(seedOutcome?.matching) ? seedOutcome.matching : [],
+        held       = Array.isArray(seedOutcome?.held) ? seedOutcome.held : [],
+        refused    = Array.isArray(seedOutcome?.refused) ? seedOutcome.refused : [],
+        unresolved = Array.isArray(seedOutcome?.unresolved) ? seedOutcome.unresolved : [],
+        rev        = seedOutcome?.foundingRevision ?? foundingRevision;
+
+    if (seedOutcome?.ok !== true || refused.length > 0) {
+        return Object.freeze({
+            ...result,
+            code           : 'subject-binding-seed-refused',
+            founding       : observed,
+            state          : 'refused',
+            subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, held, refused, unresolved})
+        });
+    }
+
+    if (held.length > 0 || unresolved.length > 0) {
+        return Object.freeze({
+            ...result,
+            code           : 'subject-binding-seed-incomplete',
+            founding       : observed,
+            state          : 'partial',
+            subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, held, refused, unresolved})
+        });
+    }
+
+    const verified = await verifyExpectedSubjectBindings({
+        expectedPairs,
+        readSnapshot,
+        readInventory: () => invoke('inventory')
+    });
+    if (!verified.ok) {
+        return Object.freeze({
+            ...result,
+            code           : verified.code,
+            founding       : observed,
+            state          : verified.state,
+            subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, missingBindings: verified.missingBindings})
+        });
+    }
+
+    return Object.freeze({
+        ...result,
+        founding       : observed,
+        subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, verifiedBindings: verified.verifiedBindings})
+    });
+}
+
 export async function provisionPublicationInSetup({
     setupRoot, record, recordPath, host, layout, target, readLineage, readSnapshot, founding = null, freshPlane = false, handManaged = false,
-    journalDirectory = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
+    journalDirectory = null, seedSubjectBindings = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
 } = {}) {
     const
         refused      = code => Object.freeze({code, record, state: 'refused'}),
@@ -728,7 +1024,20 @@ export async function provisionPublicationInSetup({
     if (result.state !== 'bound') return result;
 
     const observed = classifyFoundingObservation(typeof readSnapshot === 'function' ? await readSnapshot().catch(() => null) : null, foundingText);
-    return Object.freeze(observed.kind === 'installed' ? {...result, founding: observed} : {...result, code: observed.code, founding: observed, state: observed.kind});
+    if (observed.kind !== 'installed') {
+        return Object.freeze({...result, code: observed.code, founding: observed, state: observed.kind});
+    }
+
+    return reconcileFoundingSubjectBindings({
+        context,
+        foundingInput: foundingText ? JSON.parse(foundingText) : null,
+        host,
+        observed,
+        readSnapshot,
+        result,
+        seedSubjectBindings,
+        target
+    });
 }
 
 /**

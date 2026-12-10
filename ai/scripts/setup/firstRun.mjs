@@ -867,7 +867,7 @@ export async function runPublicationOnly({options, host, layout, target, stdout,
         readSnapshot: () => readPlane(client => client.publicationSnapshot())
     });
 
-    stdout.write(`${JSON.stringify({runId, recordPath, state: result.state, code: result.code ?? null, founding: result.founding ?? null}, null, 2)}\n`);
+    stdout.write(`${JSON.stringify({runId, recordPath, state: result.state, code: result.code ?? null, founding: result.founding ?? null, subjectBindings: result.subjectBindings ?? null}, null, 2)}\n`);
     return result.state === 'bound' ? 0 : 1;
 }
 

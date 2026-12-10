@@ -233,10 +233,10 @@ function readFormerSpellings(db, identities) {
 
 /**
  * @summary The cutover inventory, inside the caller's read transaction: the activation record, the founding
- * side, every identity with its binding or its remedy, every former spelling with its stored rows, the
- * unresolved rows, and the blockers that keep activation shut. Its revision digests all of it, so an
- * activation can name the exact inventory it rests on.
- * @returns {Object} `{revision, readyToActivate, activation, founding, identities, foundingSubjects, formerSpellings, unresolved, blockers}`.
+ * side (plus its dry-run `foundingPlan` dispositions when qualified), every identity with its binding or
+ * its remedy, every former spelling with its stored rows, the unresolved rows, and the blockers that keep
+ * activation shut. Its revision digests the cutover body, so an activation can name the exact inventory it rests on.
+ * @returns {Object} `{revision, readyToActivate, activation, founding, identities, foundingSubjects, formerSpellings, unresolved, blockers, foundingPlan?}`.
  */
 function inventoryCutover(db, {bootText, target, now}) {
     const
@@ -300,7 +300,16 @@ function inventoryCutover(db, {bootText, target, now}) {
     return {
         revision       : `cutover-inventory-${crypto.createHash('sha256').update(stringifyCanonicalJson(body)).digest('hex')}`,
         readyToActivate: blockers.length === 0,
-        ...body
+        ...body,
+        ...(qualified ? {
+            foundingPlan: {
+                bound     : founding.bound,
+                matching  : founding.matching,
+                held      : founding.held,
+                refused   : founding.refused,
+                unresolved: founding.unresolved
+            }
+        } : {})
     };
 }
 
@@ -406,14 +415,19 @@ export function runSubjectBindingAdmin({dbPath, command, subject, identityId, cu
 }
 
 /**
- * @summary Builds the CLI: a command, the mandatory `--db-path`, the subject and identity for `bind`, and `--apply`.
+ * @summary Builds the CLI: a command, `--db-path` (or `--configured-graph` for `inventory`/`seed` inside the
+ * plane's Memory Core container), optional target assertions (`--plane-id`, `--data-root`), subject/identity
+ * flags for `bind`, and `--apply`.
  * @returns {Command}
  */
 export function createCommand() {
     return new Command('subjectBindings')
         .description('Bind provider subjects to existing identities on the plane host, one at a time or from the founding record, or take the cutover inventory. Dry run unless --apply.')
         .argument('<command>', COMMANDS.join(' | '))
-        .requiredOption('--db-path <path>', 'live graph SQLite file (explicit, must exist)')
+        .option('--db-path <path>', 'live graph SQLite file (explicit, must exist)')
+        .option('--configured-graph', 'resolve the live graph path from Memory Core config (inventory/seed only; mutually exclusive with --db-path)', false)
+        .option('--plane-id <id>', 'expected plane identifier; refuses on mismatch with configured plane')
+        .option('--data-root <path>', 'expected plane data root; refuses on mismatch with configured plane')
         .option('--auth-provider <provider>', 'the subject\'s forge, as admissions present it')
         .option('--provider-base-url <url>', 'the forge API base, as admissions present it')
         .option('--provider-user-id <id>', 'the forge account id, never its login')
@@ -424,32 +438,60 @@ export function createCommand() {
 
 /**
  * @summary Parses `argv` and runs the command; every command but `list` reads the plane's boot descriptor, target
- * and graph path from config.
+ * and graph path from config. `--configured-graph` resolves `dbPath` from Memory Core's provider (never re-derived
+ * from `dataRoot`) for `inventory` and `seed` only, and optional `--plane-id`/`--data-root` enforce exact plane match.
  * @param {String[]} [argv=process.argv]
+ * @param {Object}   [overrides] Test seam for supplying resolved Memory Core config without booting full server config.
  * @returns {Promise<Object>}
  */
-export async function runCli(argv = process.argv) {
+export async function runCli(argv = process.argv, overrides = null) {
     const
         program = createCommand().parse(argv),
         options = program.opts(),
         command = program.args[0];
 
+    if (options.configuredGraph && options.dbPath) {
+        throw refusal('SUBJECT_BINDING_INVALID', 'Pass either --db-path or --configured-graph, not both.');
+    }
+    if (options.configuredGraph && !['inventory', 'seed'].includes(command)) {
+        throw refusal('SUBJECT_BINDING_INVALID', '--configured-graph is only allowed for inventory and seed.');
+    }
+    if (!options.configuredGraph && !options.dbPath) {
+        throw refusal('SUBJECT_BINDING_INVALID', 'The graph database path is explicit (--db-path or --configured-graph for inventory/seed).');
+    }
+
     if (command === 'list' || !COMMANDS.includes(command)) return runSubjectBindingAdmin({dbPath: options.dbPath, command});
 
-    await import('neo.mjs/src/Neo.mjs');
-    await import('neo.mjs/src/core/_export.mjs');
-    const {default: aiConfig} = await import('../../mcp/server/memory-core/config.mjs');
+    let aiConfig = overrides?.aiConfig ?? null;
+    if (!aiConfig) {
+        await import('neo.mjs/src/Neo.mjs');
+        await import('neo.mjs/src/core/_export.mjs');
+        ({default: aiConfig} = await import('../../mcp/server/memory-core/config.mjs'));
+    }
+
+    const configuredTarget = {planeId: aiConfig.plane.id, dataRoot: aiConfig.plane.dataRoot};
+    if (options.planeId !== undefined && options.planeId !== configuredTarget.planeId) {
+        throw refusal('SUBJECT_BINDING_TARGET_MISMATCH', `Plane id mismatch: expected ${options.planeId}, configured ${configuredTarget.planeId}.`);
+    }
+    if (options.dataRoot !== undefined && options.dataRoot !== configuredTarget.dataRoot) {
+        throw refusal('SUBJECT_BINDING_TARGET_MISMATCH', `Plane data root mismatch: expected ${options.dataRoot}, configured ${configuredTarget.dataRoot}.`);
+    }
+
+    const
+        configuredGraphPath = aiConfig.storagePaths.graph,
+        dbPath              = options.configuredGraph ? configuredGraphPath : options.dbPath;
 
     return runSubjectBindingAdmin({
-        dbPath             : options.dbPath,
+        dbPath,
         command,
         subject            : {authProvider: options.authProvider, providerBaseUrl: options.providerBaseUrl, providerUserId: options.providerUserId},
         identityId         : options.identity,
         cutoverRevision    : options.cutoverRevision,
         apply              : options.apply,
         bootText           : aiConfig.identityPublicationBoot,
-        target             : {planeId: aiConfig.plane.id, dataRoot: aiConfig.plane.dataRoot},
-        configuredGraphPath: aiConfig.storagePaths.graph
+        target             : configuredTarget,
+        configuredGraphPath,
+        ...(overrides?.now ? {now: overrides.now} : {})
     });
 }
 
