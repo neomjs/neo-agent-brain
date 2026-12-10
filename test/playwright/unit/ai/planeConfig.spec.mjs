@@ -311,8 +311,7 @@ test.describe('plane-member derivation witnesses — #15791 seat-variance ground
         expect(data.hookProjectionRoot.default).toBe(path.resolve(anchor, 'hook-projections'));
         expect(data.datasets.rlaif.trajectories.default).toBe(path.resolve(anchor, 'datasets/rlaif/trajectories.jsonl'));
         expect(data.goldenPathRouteAttributionLedgerDirProd.default).toBe(path.resolve(anchor, 'orchestrator-daemon/route-attribution'));
-        expect(data.logPath.default).toBe(path.resolve(anchor, 'logs'));
-        expect(data.lazyEdgesQueuePath.default).toBe(path.resolve(anchor, 'memory-core/lazy-edges.jsonl'))
+        expect(data.logPath.default).toBe(path.resolve(anchor, 'logs'))
     });
 
     test('knowledge-base + neural-link members derive from the same anchor', async () => {

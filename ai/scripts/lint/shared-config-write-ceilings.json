@@ -21,7 +21,6 @@
         "test/playwright/unit/ai/mcp/server/shared/AuthService.spec.mjs": 3,
         "test/playwright/unit/ai/mcp/server/shared/logger.spec.mjs": 1,
         "test/playwright/unit/ai/mcp/server/shared/services/DestructiveOperationGuard.spec.mjs": 12,
-        "test/playwright/unit/ai/services/graph/LazyEdgeDrainer.spec.mjs": 1,
         "test/playwright/unit/ai/services/ingestion/AdrIngestor.spec.mjs": 2,
         "test/playwright/unit/ai/services/ingestion/ConceptDiscoveryService.spec.mjs": 3,
         "test/playwright/unit/ai/services/ingestion/ConceptIngestor.spec.mjs": 1,

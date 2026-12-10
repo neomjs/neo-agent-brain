@@ -417,7 +417,7 @@ test.describe('Neo.ai.daemons.services.MemorySessionIngestor', () => {
     // ------------------------------------------------------------------------------------------
     // ingestSingleRow — per-row back-fill primitive. Consumed by
     // `GraphService.ensureNodeExists` when `linkNodesAsync` hits a missing `memory:`/`session:`
-    // endpoint, and by `LazyEdgeDrainer` when draining the lazy-edges JSONL queue.
+    // endpoint.
     // ------------------------------------------------------------------------------------------
 
     /**

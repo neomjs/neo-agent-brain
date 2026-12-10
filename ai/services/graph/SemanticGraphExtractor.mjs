@@ -59,9 +59,9 @@ class SemanticGraphExtractor extends Base {
     /**
      * Tests whether a graph node ID references a row-backed Memory or Session node.
      *
-     * @summary Anchor & Echo: Defines the producer-side provenance predicate for the
-     * Memory/Session lazy-edge queue. Matching is case-insensitive for compatibility
-     * with legacy uppercase inputs while non-row-backed prefixes remain untouched.
+     * @summary Anchor & Echo: Identifies row-backed `memory:` / `session:` node IDs for
+     * prefix normalization in `normalizeMemorySessionGraphNodeId`. Matching is case-insensitive
+     * for compatibility with legacy uppercase inputs while non-row-backed prefixes remain untouched.
      *
      * @param {String} id Graph node ID candidate
      * @returns {Boolean} `true` for Memory/Session graph node IDs
@@ -911,22 +911,6 @@ class SemanticGraphExtractor extends Base {
             const targetExists = validNodeRefs.has(resolvedTarget) || GraphService.db.nodes.has(resolvedTarget);
 
             if (!sourceExists || !targetExists) {
-                const isProvenance           = ['MENTIONED_IN', 'DISCUSSED_IN', 'REFERENCED_BY'].includes(edge.relationship);
-                const targetsSessionOrMemory = this.isMemorySessionGraphNodeId(resolvedTarget) || this.isMemorySessionGraphNodeId(resolvedSource);
-
-                if (isProvenance && targetsSessionOrMemory) {
-                    logger.info(`[SemanticGraphExtractor] Queuing unresolved provenance edge for lazy back-fill: ${resolvedSource} -> ${resolvedTarget}`);
-                    const lazyQueueFile = AiConfig.lazyEdgesQueuePath;
-                    const edgeData      = JSON.stringify({ ...edge, source: resolvedSource, target: resolvedTarget, timestamp: new Date().toISOString() }) + '\n';
-                    try {
-                        await fs.promises.mkdir(path.dirname(lazyQueueFile), { recursive: true });
-                        await fs.promises.appendFile(lazyQueueFile, edgeData, 'utf8');
-                    } catch (err) {
-                        logger.error('[SemanticGraphExtractor] Failed to queue lazy edge:', err);
-                    }
-                    continue;
-                }
-
                 logger.warn(`[SemanticGraphExtractor] Culling hallucinated edge from ${resolvedSource} to ${resolvedTarget}`);
                 continue;
             }

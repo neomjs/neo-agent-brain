@@ -1261,15 +1261,14 @@ class GraphService extends Base {
      * graph, this async path first attempts to materialize the missing endpoints from their
      * Chroma source rows via `MemorySessionIngestor.ingestSingleRow`. Back-fill applies only to
      * node IDs matching the `memory:<chromaId>` or `session:<sessionId>` prefix (case-insensitive
-     * — consumes the uppercase-prefix convention used by queued lazy edges without requiring a
-     * canonical-format migration). Unrecognized prefixes fall
+     * — accepts legacy uppercase inputs without requiring a canonical-format migration).
+     * Unrecognized prefixes fall
      * through to the sync `linkNodes` cull behavior unchanged.
      *
      * **Why a separate method rather than making `linkNodes` async:** the sync `linkNodes` is
      * called from many synchronous code paths where adding an `await` would have wide blast
-     * radius. Back-fill-aware callers such as `LazyEdgeDrainer`, mailbox `IN_REPLY_TO`, and
-     * identity `AUTHORED_BY` edge creators use this async path; existing sync callers remain
-     * unaffected.
+     * radius. Callers that require on-demand back-fill of missing `memory:` / `session:` endpoints
+     * before linking opt into this async helper; existing sync callers remain unaffected.
      *
      * **Prefix resolution:** uppercase `MEMORY:`/`SESSION:` input is normalized before lookup.
      * SESSION persists lowercase-prefixed. A Chroma-backed MEMORY request resolves to the existing
@@ -1351,7 +1350,7 @@ class GraphService extends Base {
 
     /**
      * Ensures a graph node exists, attempting lazy back-fill from its Chroma source row if
-     * absent. Used by `linkNodesAsync` and the `LazyEdgeDrainer` to resolve missing endpoints
+     * absent. Used by `linkNodesAsync` to resolve missing endpoints
      * before edge creation.
      *
      * Back-fill applies only to the `memory:` / `session:` prefix pattern — nodes managed by

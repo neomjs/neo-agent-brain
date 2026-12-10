@@ -4,19 +4,17 @@ The Native Edge Graph's `MEMORY` and `SESSION` node types are materialized from 
 
 ## Why Back-Fill Exists
 
-Live ingestion handles sessions going forward from its deployment — every REM cycle processes newly-summarized sessions and materializes their Memory + Session graph nodes. But the Memory Core has a long history: ~9,040 pre-migration Chroma rows (8,246 memories + 794 summaries at filing) pre-date the live ingestion contract. Edges from extracted provenance (`MENTIONED_IN`, `DISCUSSED_IN`, `REFERENCED_BY` per #10152) and future mailbox threading (`IN_REPLY_TO` per #10147) reference these historical rows — if the target graph node doesn't yet exist, the edge would silently cull, leaving permanent asymmetry.
+Live ingestion handles sessions going forward from its deployment — every REM cycle processes newly-summarized sessions and materializes their Memory + Session graph nodes. Because Memory Core also holds historical Chroma rows predating live ingestion (~9,040 pre-migration rows at `#10153` filing), linking directly to an unmaterialized `memory:` / `session:` target through sync `linkNodes` silently culls the edge.
 
-Back-fill closes this asymmetry **lazily** (reactive — only materialize what's actually referenced) with an **eager CLI** opt-in for operators who need pre-warmed throughput before mass operations.
+Back-fill closes this asymmetry **lazily** (reactive — `GraphService.linkNodesAsync` resolves and materializes a missing `memory:` / `session:` endpoint from Chroma on demand before delegating to `linkNodes`).
 
 ## Entry Points
 
 | Trigger | Path | When |
 |---|---|---|
 | `GraphService.linkNodesAsync(source, target, ...)` | Per-edge lazy resolution | On any edge-creation attempt with a missing `memory:` / `session:` endpoint |
-| `LazyEdgeDrainer.drainQueue()` | JSONL queue consumer | Once per REM cycle (or on-demand), drains `.neo-ai-data/memory-core/lazy-edges.jsonl` written by #10165's `SemanticGraphExtractor` |
-| `node ai/scripts/priorityBackfill.mjs` | Eager batch CLI | Operator-triggered before workloads that span many historical sessions |
 
-All three converge on the same primitive: `MemorySessionIngestor.ingestSingleRow(graphNodeId)`.
+This path delegates to the per-row primitive `MemorySessionIngestor.ingestSingleRow(graphNodeId)`. (The earlier `lazy-edges.jsonl` queue, `LazyEdgeDrainer`, and `priorityBackfill.mjs` CLI were retired in `#2235` after live telemetry showed unresolved provenance edges were overwhelmingly LLM placeholders.)
 
 ## Primitive: `ingestSingleRow`
 
@@ -41,19 +39,9 @@ GraphService.linkNodes(source, target, relationship, weight);
 const ok = await GraphService.linkNodesAsync(source, target, relationship, weight);
 ```
 
-**Why two methods rather than making `linkNodes` async:** sync `linkNodes` is called from many synchronous code paths where adding an `await` would propagate through wide call chains. Net-new back-fill-aware callers (the `LazyEdgeDrainer`, future mailbox/identity edge creators that traverse historical references) use `linkNodesAsync`; everything else remains unaffected.
+**Why two methods rather than making `linkNodes` async:** sync `linkNodes` is called from many synchronous code paths where adding an `await` would propagate through wide call chains. Any async caller that wants on-demand Chroma back-fill for missing `memory:` / `session:` endpoints before linking can opt into `linkNodesAsync`; synchronous `linkNodes` callers remain unaffected. (Note: `linkNodesAsync` is a standalone async helper on `GraphService` — no production caller under `ai/` invokes it directly after `#2235` retired `LazyEdgeDrainer`.)
 
 **Prefix normalization:** both endpoints are routed through `normalizeGraphNodeId` before the lookup. The edge lands on the canonical lowercase form regardless of input case. An edge passed as `MEMORY:xyz` lands in SQLite with `target = 'memory:xyz'`.
-
-## JSONL Lazy Queue (Producer/Consumer Contract with #10165 / #10172)
-
-Gemini 3.1 Pro's [PR #10165](https://github.com/neomjs/neo/pull/10165) (ticket #10152) shipped the **producer** side: `SemanticGraphExtractor` writes provenance edges whose `memory:` / `session:` targets aren't yet in the graph to `aiConfig.lazyEdgesQueuePath` (default `.neo-ai-data/memory-core/lazy-edges.jsonl`) as one JSON object per line. Pre-#10172 queue entries may still contain `MEMORY:` / `SESSION:` targets; the consumer path treats those as compatibility inputs and normalizes them before back-fill/linking.
-
-This ticket (#10153) ships the **consumer** side: `LazyEdgeDrainer.drainQueue()` reads the queue, retries each edge via `linkNodesAsync` (which triggers `ingestSingleRow` for missing endpoints), writes failures back for the next cycle, and deletes the queue when fully drained.
-
-**Atomicity via rename-then-drain:** the queue file is renamed to a `.draining` suffix at the start of a drain cycle. Concurrent producer appends create a fresh queue file rather than racing the read. After processing, failures append to the (potentially fresh) queue for the next cycle. Standard log-rotation pattern.
-
-**Malformed-line policy:** lines that fail JSON parsing or lack the required `{source, target, relationship}` fields are counted and **discarded** — they would never succeed on retry and retaining them would bloat the queue.
 
 ## Provenance Markers
 
@@ -81,18 +69,6 @@ GraphService.db.nodes.values().filter(n =>
 
 Nodes that exist in the graph WITHOUT either marker are pre-#10153 legacy — treat them as live-ingested for historical reasoning; they'll receive the `liveIngested` tag on next payload-hash mismatch upsert.
 
-## Operator: `priorityBackfill.mjs`
-
-```
-node ai/scripts/priorityBackfill.mjs [--days N] [--dry-run] [--skip-drain]
-```
-
-- `--days N` — window in days (default 30). Sessions with `metadata.createdAt >= (now - N)` are ingested via `syncSessionToGraph`.
-- `--dry-run` — count what would be back-filled without mutating graph or queue.
-- `--skip-drain` — skip the post-ingest `LazyEdgeDrainer.drainQueue` pass.
-
-Use before mass cross-tenant operations (e.g. post-#10146 permission grant rollouts, or #10139 Mailbox traffic demonstrations across historical sessions) to avoid per-request latency spikes from lazy back-fills during the workload.
-
 ## Node-ID Canonical Format (Coordination Note)
 
 Canonical row-backed Memory and Session graph IDs use lowercase prefixes:
@@ -102,7 +78,7 @@ Canonical row-backed Memory and Session graph IDs use lowercase prefixes:
 
 This convention applies only to row-backed Memory/Session nodes. Semantic and identity prefixes such as `CONCEPT:`, `CLASS:`, and `AGENT:` remain outside this contract and are not recased by #10172.
 
-Uppercase `MEMORY:<chromaId>` and `SESSION:<sessionId>` remain compatibility input forms for historical lazy-queue lines, review artifacts, and manual operator probes. `GraphService.normalizeGraphNodeId`, `ingestSingleRow`, and `linkNodesAsync` normalize those inputs to the lowercase canonical form before storage/linking. New producer output should emit the lowercase canonical form directly.
+Uppercase `MEMORY:<chromaId>` and `SESSION:<sessionId>` remain compatibility input forms for historical records, review artifacts, and manual operator probes. `GraphService.normalizeGraphNodeId`, `ingestSingleRow`, and `linkNodesAsync` normalize those inputs to the lowercase canonical form before storage/linking. New producer output should emit the lowercase canonical form directly.
 
 ## Chroma Collection Mapping
 
@@ -116,9 +92,7 @@ Tests inject stubs conforming to the same `collection.get({ids} | {where})` cont
 ## See Also
 
 - `ai/services/ingestion/MemorySessionIngestor.mjs` — `ingestSingleRow` + `syncSessionToGraph`
-- `ai/services/graph/LazyEdgeDrainer.mjs` — JSONL queue consumer
 - `ai/services/memory-core/GraphService.mjs` — `linkNodesAsync`, `ensureNodeExists`, `normalizeGraphNodeId`
-- `ai/scripts/priorityBackfill.mjs` — operator CLI
 - `learn/agentos/tooling/MemoryCoreMcpAuth.md` — identity propagation (orthogonal; user-tenant tagging happens at write time regardless of back-fill source)
 - `learn/agentos/DreamPipeline.md` — the REM cycle where live ingestion runs
 
