@@ -397,17 +397,49 @@ export async function acquireAuthorityLeaseSurvivingSelfSuccession({
     }
 }
 
+/**
+ * @summary Collects all container-plane roots and artifact paths declared by `AiConfig` (excluding
+ * `orchestrator.dataDir`, which is host-edge's own isolated state directory) so the `host-edge`
+ * guard covers both the checkout `.neo-ai-data` anchor and any env/overlay-relocated plane roots.
+ * @param {Object} [aiConfig=AiConfig]
+ * @returns {String[]}
+ * @private
+ */
+function collectHostEdgeForbiddenPlaneRoots(aiConfig = AiConfig) {
+    const members = collectPlaneMembers({
+        memberPaths   : TIER1_PLANE_MEMBER_PATHS,
+        resolvedConfig: aiConfig,
+        descriptorData: Tier1ConfigBase.config.data
+    });
+
+    return [
+        resolvePlaneDataRoot({rootDir: REPO_ROOT}),
+        aiConfig.plane.dataRoot,
+        ...members
+            .filter(member => member.path !== 'orchestrator.dataDir')
+            .map(member => member.resolved)
+    ];
+}
+
 export async function startOrchestrator(options = {}) {
-    const dataDir    = daemonDataDir();
+    let   dataDir    = daemonDataDir();
     const needsPlane = requiresOrchestratorPlane();
 
     if (!needsPlane) {
-        assertHostEdgeDataDirIsolated({dataDir});
-        installHostEdgeContainerPlaneGuard();
+        const forbiddenRoots = collectHostEdgeForbiddenPlaneRoots();
+        assertHostEdgeDataDirIsolated({dataDir, planeRoots: forbiddenRoots});
+        installHostEdgeContainerPlaneGuard({planeRoots: forbiddenRoots});
     }
 
     fs.ensureDirSync(dataDir);
     await loadLocalAiConfig();
+
+    if (!needsPlane) {
+        dataDir = daemonDataDir();
+        const forbiddenRoots = collectHostEdgeForbiddenPlaneRoots();
+        assertHostEdgeDataDirIsolated({dataDir, planeRoots: forbiddenRoots});
+        installHostEdgeContainerPlaneGuard({planeRoots: forbiddenRoots});
+    }
 
     let orchestrator;
 

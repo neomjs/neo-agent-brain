@@ -1,11 +1,13 @@
 /**
  * @module ai/daemons/orchestrator/hostEdgeGuard
- * @summary Fail-loud module-resolution and filesystem artifact-open boundary for `host-edge`
- * orchestrator processes.
+ * @summary Fail-loud module-resolution, native-addon, and filesystem artifact-open boundary
+ * for `host-edge` orchestrator processes.
  *
  * Kept free of Neo/AiConfig/fs-extra imports so the cold host-edge launcher can arm the guard
- * BEFORE the daemon module graph evaluates — ensuring neither a static import nor a direct
- * filesystem open can touch container-plane stores or MCP server logs under `.neo-ai-data`.
+ * BEFORE the daemon module graph evaluates — refusing container-plane packages (including
+ * `better-sqlite3` and `node:sqlite`), native `.node` addons via `process.dlopen`, and
+ * `node:fs` / `node:fs/promises` / `fs-extra` opens under both the checkout `.neo-ai-data`
+ * anchor and any `AiConfig`-resolved container-plane roots added during daemon boot.
  *
  * @see ai/planeConfig.mjs
  */
@@ -23,11 +25,13 @@ const rawRealpathSync = fs.realpathSync;
 let activeGuard = null;
 
 /**
- * @summary Container-plane packages that a graphless `host-edge` process must never resolve.
+ * @summary Container-plane packages and SQLite runtimes that a graphless `host-edge` process must never resolve.
  * @type {ReadonlySet<String>}
  */
 export const HOST_EDGE_FORBIDDEN_PACKAGES = Object.freeze(new Set([
     'better-sqlite3',
+    'node:sqlite',
+    'sqlite',
     'chromadb',
     '@google/generative-ai'
 ]));
@@ -46,43 +50,39 @@ export const HOST_EDGE_FORBIDDEN_MODULE_TAILS = Object.freeze([
     'ai/daemons/orchestrator/Orchestrator.mjs'
 ]);
 
-const GUARDED_FS_SYNC_AND_CALLBACK_METHODS = Object.freeze([
-    'openSync',
-    'readFileSync',
-    'writeFileSync',
-    'appendFileSync',
-    'mkdirSync',
-    'createReadStream',
-    'createWriteStream',
-    'open',
-    'readFile',
-    'writeFile',
-    'appendFile',
-    'mkdir'
+const GUARDED_FS_SINGLE_PATH_METHODS = Object.freeze([
+    'openSync', 'readFileSync', 'writeFileSync', 'appendFileSync', 'mkdirSync',
+    'opendirSync', 'readdirSync', 'truncateSync', 'rmSync', 'unlinkSync',
+    'createReadStream', 'createWriteStream', 'openAsBlob',
+    'open', 'readFile', 'writeFile', 'appendFile', 'mkdir',
+    'opendir', 'readdir', 'truncate', 'rm', 'unlink'
 ]);
 
-const GUARDED_FS_PROMISE_METHODS = Object.freeze([
-    'open',
-    'readFile',
-    'writeFile',
-    'appendFile',
-    'mkdir'
+const GUARDED_FS_TWO_PATH_METHODS = Object.freeze([
+    'copyFileSync', 'cpSync', 'renameSync', 'linkSync', 'symlinkSync',
+    'copyFile', 'cp', 'rename', 'link', 'symlink'
 ]);
 
-const GUARDED_FS_EXTRA_METHODS = Object.freeze([
-    ...GUARDED_FS_SYNC_AND_CALLBACK_METHODS,
-    'ensureDir',
-    'ensureDirSync',
-    'mkdirp',
-    'mkdirpSync',
-    'ensureFile',
-    'ensureFileSync',
-    'outputFile',
-    'outputFileSync',
-    'readJson',
-    'readJsonSync',
-    'writeJson',
-    'writeJsonSync'
+const GUARDED_FS_PROMISE_SINGLE_METHODS = Object.freeze([
+    'open', 'readFile', 'writeFile', 'appendFile', 'mkdir',
+    'opendir', 'readdir', 'truncate', 'rm', 'unlink'
+]);
+
+const GUARDED_FS_PROMISE_TWO_METHODS = Object.freeze([
+    'copyFile', 'cp', 'rename', 'link', 'symlink'
+]);
+
+const GUARDED_FS_EXTRA_SINGLE_METHODS = Object.freeze([
+    ...GUARDED_FS_SINGLE_PATH_METHODS,
+    'ensureDir', 'ensureDirSync', 'mkdirp', 'mkdirpSync',
+    'ensureFile', 'ensureFileSync', 'outputFile', 'outputFileSync',
+    'readJson', 'readJsonSync', 'writeJson', 'writeJsonSync',
+    'remove', 'removeSync', 'emptyDir', 'emptyDirSync'
+]);
+
+const GUARDED_FS_EXTRA_TWO_METHODS = Object.freeze([
+    ...GUARDED_FS_TWO_PATH_METHODS,
+    'copy', 'copySync', 'move', 'moveSync'
 ]);
 
 /**
@@ -155,6 +155,47 @@ function resolveModuleDisplayPath(url) {
 }
 
 /**
+ * @summary Builds a deduplicated list of resolved forbidden container-plane roots from the
+ * checkout anchor and any explicit `planeRoot` / `planeRoots` overrides.
+ * @param {Object} options
+ * @param {String} [options.repoRoot=REPO_ROOT]
+ * @param {String} [options.planeRoot]
+ * @param {Iterable<String>} [options.planeRoots]
+ * @param {Function} [options.realpathSync=rawRealpathSync]
+ * @returns {String[]}
+ * @private
+ */
+function resolveForbiddenPlaneRoots({
+    repoRoot     = REPO_ROOT,
+    planeRoot,
+    planeRoots,
+    realpathSync = rawRealpathSync
+} = {}) {
+    const resolved = new Set();
+    const rawList  = [];
+
+    if (planeRoot) {
+        rawList.push(planeRoot);
+    } else {
+        rawList.push(resolvePlaneDataRoot({rootDir: repoRoot}));
+    }
+
+    if (planeRoots) {
+        for (const root of planeRoots) {
+            if (typeof root === 'string' && root.length > 0) {
+                rawList.push(root);
+            }
+        }
+    }
+
+    for (const candidate of rawList) {
+        resolved.add(resolveRealOrLexical(candidate, realpathSync));
+    }
+
+    return [...resolved];
+}
+
+/**
  * @summary Checks path-component containment: returns `true` iff `targetPath` is equal to or a
  * descendant of `rootPath` (never misclassifying `..`-prefixed basenames such as `.neo-ai-data/..hidden`
  * as outside `rootPath`).
@@ -182,20 +223,20 @@ export function isPathInsideRoot(targetPath, rootPath) {
  * @returns {{forbidden: Boolean, resolvedPath: String, reason?: String}}
  */
 export function classifyHostEdgeModuleTarget({specifier, resolvedUrl}) {
-    const bareName = typeof specifier === 'string'
-        ? specifier.startsWith('@')
-            ? specifier.split('/').slice(0, 2).join('/')
-            : specifier.split('/')[0]
-        : '';
+    const rawSpec  = typeof specifier === 'string' ? specifier : '';
+    const bareName = rawSpec.startsWith('@')
+        ? rawSpec.split('/').slice(0, 2).join('/')
+        : rawSpec.split('/')[0];
     const resolvedPath = resolveModuleDisplayPath(resolvedUrl);
     const normalized   = resolvedPath.replace(/\\/g, '/');
 
-    if (HOST_EDGE_FORBIDDEN_PACKAGES.has(bareName)) {
-        return {forbidden: true, resolvedPath, reason: `forbidden package "${bareName}"`};
+    if (HOST_EDGE_FORBIDDEN_PACKAGES.has(rawSpec) || HOST_EDGE_FORBIDDEN_PACKAGES.has(bareName) || HOST_EDGE_FORBIDDEN_PACKAGES.has(resolvedPath)) {
+        const hit = HOST_EDGE_FORBIDDEN_PACKAGES.has(rawSpec) ? rawSpec : (HOST_EDGE_FORBIDDEN_PACKAGES.has(bareName) ? bareName : resolvedPath);
+        return {forbidden: true, resolvedPath, reason: `forbidden package "${hit}"`};
     }
 
     for (const pkg of HOST_EDGE_FORBIDDEN_PACKAGES) {
-        if (normalized.includes(`/node_modules/${pkg}/`)) {
+        if (!pkg.startsWith('node:') && normalized.includes(`/node_modules/${pkg}/`)) {
             return {forbidden: true, resolvedPath, reason: `forbidden package "${pkg}"`};
         }
     }
@@ -210,94 +251,147 @@ export function classifyHostEdgeModuleTarget({specifier, resolvedUrl}) {
 }
 
 /**
- * @summary Fails loud if a `host-edge` filesystem operation targets any artifact inside the
- * checkout's container-plane `.neo-ai-data` root, naming the exact resolved path.
+ * @summary Fails loud if a `host-edge` filesystem operation targets any artifact inside a
+ * forbidden container-plane root, naming the exact resolved path.
  * @param {Object} options
  * @param {String} options.targetPath Target path passed to a filesystem call.
  * @param {String} [options.operation='open'] Operation label for diagnostics.
  * @param {String} [options.repoRoot=REPO_ROOT] Checkout root anchoring `.neo-ai-data`.
- * @param {String} [options.planeRoot] Pre-resolved plane root override.
+ * @param {String} [options.planeRoot] Pre-resolved single plane root override.
+ * @param {Iterable<String>} [options.planeRoots] Additional forbidden container-plane roots/artifacts.
  * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
  * @returns {String} The verified host-local path.
- * @throws {Error} Naming the resolved path when `targetPath` falls inside `.neo-ai-data`.
+ * @throws {Error} Naming the resolved path when `targetPath` falls inside a forbidden container-plane root.
  */
 export function assertHostEdgeArtifactPathAllowed({
     targetPath,
     operation    = 'open',
     repoRoot     = REPO_ROOT,
     planeRoot,
+    planeRoots,
     realpathSync = rawRealpathSync
 }) {
-    const resolvedTarget    = resolveRealOrLexical(targetPath, realpathSync);
-    const resolvedPlaneRoot = resolveRealOrLexical(
-        planeRoot ?? resolvePlaneDataRoot({rootDir: repoRoot}),
-        realpathSync
-    );
+    const resolvedTarget = resolveRealOrLexical(targetPath, realpathSync);
+    const roots          = resolveForbiddenPlaneRoots({repoRoot, planeRoot, planeRoots, realpathSync});
 
-    if (isPathInsideRoot(resolvedTarget, resolvedPlaneRoot)) {
-        throw new Error(
-            `[host-edge] Refusing to open container-plane artifact "${resolvedTarget}" ` +
-            `(inside "${resolvedPlaneRoot}") via ${operation} under authorityProfile="host-edge". ` +
-            'A host-edge process may own isolated host state, but must not open container-plane artifacts.'
-        );
+    for (const root of roots) {
+        if (isPathInsideRoot(resolvedTarget, root)) {
+            throw new Error(
+                `[host-edge] Refusing to open container-plane artifact "${resolvedTarget}" ` +
+                `(inside "${root}") via ${operation} under authorityProfile="host-edge". ` +
+                'A host-edge process may own isolated host state, but must not open container-plane artifacts.'
+            );
+        }
     }
 
     return resolvedTarget;
 }
 
 /**
- * @summary Refuses a `host-edge` data directory that resolves inside the checkout's `.neo-ai-data` plane root.
+ * @summary Refuses a `host-edge` data directory that resolves inside any forbidden container-plane root.
  * @param {Object} options
  * @param {String} options.dataDir Resolved `orchestrator.dataDir`.
  * @param {String} [options.repoRoot=REPO_ROOT] Checkout root anchoring the plane directory.
+ * @param {Iterable<String>} [options.planeRoots] Additional container-plane roots from `AiConfig`.
  * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
  * @returns {String} The verified host-local data directory path.
- * @throws {Error} Naming the exact resolved path when `dataDir` falls inside `.neo-ai-data`.
+ * @throws {Error} Naming the exact resolved path when `dataDir` falls inside a container-plane root.
  */
 export function assertHostEdgeDataDirIsolated({
     dataDir,
     repoRoot     = REPO_ROOT,
+    planeRoots,
     realpathSync = rawRealpathSync
 }) {
-    const resolvedDataDir   = resolveRealOrLexical(dataDir, realpathSync);
-    const resolvedPlaneRoot = resolveRealOrLexical(resolvePlaneDataRoot({rootDir: repoRoot}), realpathSync);
+    const resolvedDataDir = resolveRealOrLexical(dataDir, realpathSync);
+    const roots           = resolveForbiddenPlaneRoots({repoRoot, planeRoots, realpathSync});
 
-    if (isPathInsideRoot(resolvedDataDir, resolvedPlaneRoot)) {
-        throw new Error(
-            `[host-edge] Refusing to open container-plane artifact root "${resolvedDataDir}" ` +
-            `(inside "${resolvedPlaneRoot}") under authorityProfile="host-edge". ` +
-            'Set NEO_AI_ORCHESTRATOR_DIR to a host-local state directory outside .neo-ai-data.'
-        );
+    for (const root of roots) {
+        if (isPathInsideRoot(resolvedDataDir, root)) {
+            throw new Error(
+                `[host-edge] Refusing to open container-plane artifact root "${resolvedDataDir}" ` +
+                `(inside "${root}") under authorityProfile="host-edge". ` +
+                'Set NEO_AI_ORCHESTRATOR_DIR to a host-local state directory outside the container-plane data root.'
+            );
+        }
     }
 
     return resolvedDataDir;
 }
 
 /**
- * @summary Arms both the synchronous module-resolution guard and the `node:fs` / `node:fs/promises`
- * container-plane artifact-open boundary for a `host-edge` process.
+ * @summary Wraps a path-taking filesystem method to assert path isolation before delegating.
+ * @param {Function} original
+ * @param {String} operation
+ * @param {Set<String>} forbiddenRoots
+ * @param {String} repoRoot
+ * @param {Number} pathArgCount
+ * @param {Boolean} isAsync
+ * @returns {Function}
+ * @private
+ */
+function wrapFsMethod(original, operation, forbiddenRoots, repoRoot, pathArgCount, isAsync) {
+    const check = (args) => {
+        for (let i = 0; i < pathArgCount && i < args.length; i++) {
+            const normalized = normalizeFsTargetPath(args[i]);
+            if (normalized !== null) {
+                assertHostEdgeArtifactPathAllowed({
+                    operation,
+                    planeRoots: forbiddenRoots,
+                    repoRoot,
+                    targetPath: normalized
+                });
+            }
+        }
+    };
+
+    if (isAsync) {
+        return async function guardedAsyncFsMethod(...args) {
+            check(args);
+            return original.apply(this, args);
+        };
+    }
+
+    return function guardedSyncFsMethod(...args) {
+        check(args);
+        return original.apply(this, args);
+    };
+}
+
+/**
+ * @summary Arms the synchronous module-resolution guard, native-addon `process.dlopen` refusal,
+ * and `node:fs` / `node:fs/promises` / `fs-extra` container-plane artifact-open boundary for a
+ * `host-edge` process.
  *
- * Designed to run at cold host entry (before importing the daemon module graph) and idempotently
- * inside daemon boot so neither static/dynamic container-plane imports nor direct filesystem opens
- * under `.neo-ai-data` can succeed silently.
+ * Idempotent: calling again with additional `AiConfig`-resolved `planeRoots` merges them into
+ * the live guard's forbidden-root set without duplicating hooks.
  *
  * @param {Object} [options]
  * @param {String} [options.repoRoot=REPO_ROOT] Checkout root anchoring `.neo-ai-data`.
- * @param {String} [options.planeRoot] Explicit plane root override for isolated tests.
- * @returns {{deregister: Function}} Guard handle supporting `.deregister()`.
+ * @param {String} [options.planeRoot] Explicit single plane root override for isolated tests.
+ * @param {Iterable<String>} [options.planeRoots] Additional container-plane roots/artifacts to guard.
+ * @returns {{deregister: Function, forbiddenRoots: ReadonlySet<String>}} Guard handle.
  */
 export function installHostEdgeContainerPlaneGuard({
     repoRoot  = REPO_ROOT,
-    planeRoot
+    planeRoot,
+    planeRoots
 } = {}) {
+    const resolvedRoots = resolveForbiddenPlaneRoots({
+        repoRoot,
+        planeRoot,
+        planeRoots,
+        realpathSync: rawRealpathSync
+    });
+
     if (activeGuard) {
+        for (const root of resolvedRoots) {
+            activeGuard.forbiddenRoots.add(root);
+        }
         return activeGuard.handle;
     }
 
-    const resolvedPlaneRoot = resolveRealOrLexical(
-        planeRoot ?? resolvePlaneDataRoot({rootDir: repoRoot}),
-        rawRealpathSync
-    );
+    const forbiddenRoots = new Set(resolvedRoots);
 
     const moduleHook = registerHooks({
         resolve(specifier, context, nextResolve) {
@@ -316,56 +410,40 @@ export function installHostEdgeContainerPlaneGuard({
         }
     });
 
+    const originalDlopen = process.dlopen;
+    process.dlopen = function guardedHostEdgeDlopen(mod, filename, ...rest) {
+        const resolvedAddon = typeof filename === 'string'
+            ? resolveRealOrLexical(filename, rawRealpathSync)
+            : String(filename ?? '');
+        throw new Error(
+            `[host-edge] Refusing to load native addon "${resolvedAddon}" via process.dlopen ` +
+            'under authorityProfile="host-edge". Native addons bypass JS filesystem guards and are ' +
+            'disallowed in a graphless host-edge process.'
+        );
+    };
+
     const originalFsMethods        = new Map();
     const originalFsPromiseMethods = new Map();
     const patchedCachedModules     = [];
 
-    for (const methodName of GUARDED_FS_SYNC_AND_CALLBACK_METHODS) {
-        const original = fs[methodName];
-        if (typeof original !== 'function') {
-            continue;
-        }
-
-        originalFsMethods.set(methodName, original);
-        fs[methodName] = function guardedFsMethod(target, ...rest) {
-            const normalized = normalizeFsTargetPath(target);
-            if (normalized !== null) {
-                assertHostEdgeArtifactPathAllowed({
-                    operation : `fs.${methodName}`,
-                    planeRoot : resolvedPlaneRoot,
-                    repoRoot,
-                    targetPath: normalized
-                });
+    const patchTarget = (targetObj, methods, prefix, pathArgCount, isAsync, store) => {
+        for (const methodName of methods) {
+            const original = targetObj[methodName];
+            if (typeof original !== 'function' || store.has(methodName)) {
+                continue;
             }
-
-            return original.call(this, target, ...rest);
-        };
-    }
-
-    for (const methodName of GUARDED_FS_PROMISE_METHODS) {
-        const original = fsPromises[methodName];
-        if (typeof original !== 'function') {
-            continue;
+            store.set(methodName, original);
+            targetObj[methodName] = wrapFsMethod(
+                original, `${prefix}.${methodName}`, forbiddenRoots, repoRoot, pathArgCount, isAsync
+            );
         }
+    };
 
-        originalFsPromiseMethods.set(methodName, original);
-        fsPromises[methodName] = async function guardedFsPromiseMethod(target, ...rest) {
-            const normalized = normalizeFsTargetPath(target);
-            if (normalized !== null) {
-                assertHostEdgeArtifactPathAllowed({
-                    operation : `fs.promises.${methodName}`,
-                    planeRoot : resolvedPlaneRoot,
-                    repoRoot,
-                    targetPath: normalized
-                });
-            }
+    patchTarget(fs, GUARDED_FS_SINGLE_PATH_METHODS, 'fs', 1, false, originalFsMethods);
+    patchTarget(fs, GUARDED_FS_TWO_PATH_METHODS, 'fs', 2, false, originalFsMethods);
+    patchTarget(fsPromises, GUARDED_FS_PROMISE_SINGLE_METHODS, 'fs.promises', 1, true, originalFsPromiseMethods);
+    patchTarget(fsPromises, GUARDED_FS_PROMISE_TWO_METHODS, 'fs.promises', 2, true, originalFsPromiseMethods);
 
-            return original.call(this, target, ...rest);
-        };
-    }
-
-    // Cover already-loaded CommonJS fs wrappers (`graceful-fs` / `fs-extra`) when the guard is
-    // armed after static imports (e.g. direct `daemon.mjs` launch with `authorityProfile=host-edge`).
     for (const [cacheKey, mod] of Object.entries(nodeRequire.cache ?? {})) {
         const normalizedKey = cacheKey.replace(/\\/g, '/');
         if (!normalizedKey.includes('/node_modules/fs-extra/') && !normalizedKey.includes('/node_modules/graceful-fs/')) {
@@ -378,27 +456,8 @@ export function installHostEdgeContainerPlaneGuard({
         }
 
         const originals = new Map();
-        for (const methodName of GUARDED_FS_EXTRA_METHODS) {
-            const original = exportsObj[methodName];
-            if (typeof original !== 'function') {
-                continue;
-            }
-
-            originals.set(methodName, original);
-            exportsObj[methodName] = function guardedCachedFsMethod(target, ...rest) {
-                const normalized = normalizeFsTargetPath(target);
-                if (normalized !== null) {
-                    assertHostEdgeArtifactPathAllowed({
-                        operation : `fs-extra.${methodName}`,
-                        planeRoot : resolvedPlaneRoot,
-                        repoRoot,
-                        targetPath: normalized
-                    });
-                }
-
-                return original.call(this, target, ...rest);
-            };
-        }
+        patchTarget(exportsObj, GUARDED_FS_EXTRA_SINGLE_METHODS, 'fs-extra', 1, false, originals);
+        patchTarget(exportsObj, GUARDED_FS_EXTRA_TWO_METHODS, 'fs-extra', 2, false, originals);
 
         if (originals.size > 0) {
             patchedCachedModules.push({exportsObj, originals});
@@ -408,6 +467,7 @@ export function installHostEdgeContainerPlaneGuard({
     syncBuiltinESMExports();
 
     const handle = {
+        forbiddenRoots,
         deregister() {
             uninstallHostEdgeContainerPlaneGuard();
         }
@@ -415,7 +475,9 @@ export function installHostEdgeContainerPlaneGuard({
 
     activeGuard = {
         handle,
+        forbiddenRoots,
         moduleHook,
+        originalDlopen,
         originalFsMethods,
         originalFsPromiseMethods,
         patchedCachedModules
@@ -425,7 +487,7 @@ export function installHostEdgeContainerPlaneGuard({
 }
 
 /**
- * @summary Removes the active `host-edge` module and filesystem artifact guard (primarily for tests).
+ * @summary Removes the active `host-edge` module, `process.dlopen`, and filesystem artifact guard (primarily for tests).
  * @returns {void}
  */
 export function uninstallHostEdgeContainerPlaneGuard() {
@@ -433,8 +495,16 @@ export function uninstallHostEdgeContainerPlaneGuard() {
         return;
     }
 
-    const {moduleHook, originalFsMethods, originalFsPromiseMethods, patchedCachedModules} = activeGuard;
+    const {
+        moduleHook,
+        originalDlopen,
+        originalFsMethods,
+        originalFsPromiseMethods,
+        patchedCachedModules
+    } = activeGuard;
     activeGuard = null;
+
+    process.dlopen = originalDlopen;
 
     for (const [methodName, original] of originalFsMethods) {
         fs[methodName] = original;
