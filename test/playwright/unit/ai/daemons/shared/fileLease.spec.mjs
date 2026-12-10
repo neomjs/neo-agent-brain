@@ -228,6 +228,18 @@ test.describe('#16230 — file lease: claim, refuse, reclaim, release (TTL-liven
             let   released = false;
             const fsImpl   = {
                 ...fs,
+                linkSync(source, target) {
+                    try {
+                        return fs.linkSync(source, target)
+                    } catch (error) {
+                        if (target === incumbent.lockPath && error.code === 'EEXIST' && !released) {
+                            incumbent.release();
+                            released = true
+                        }
+
+                        throw error
+                    }
+                },
                 writeFileSync(target, ...args) {
                     try {
                         return fs.writeFileSync(target, ...args)
@@ -1014,8 +1026,8 @@ test.describe('guarded file lease core (sync + async)', () => {
         try {
             const asyncPath = path.join(dir, 'async-swap.json');
             await fs.writeJson(asyncPath, {token: 'stale-token', expiresAt: staleAt});
-            let asyncSwapped = false;
-            const asyncRes   = await acquireGuardedFileLease({
+            let   asyncSwapped = false;
+            const asyncRes     = await acquireGuardedFileLease({
                 leasePath: asyncPath,
                 lease    : {token: 'reclaimer', expiresAt: freshAt},
                 isStale,
@@ -1035,8 +1047,8 @@ test.describe('guarded file lease core (sync + async)', () => {
 
             const syncPath = path.join(dir, 'sync-swap.json');
             fs.writeJsonSync(syncPath, {token: 'stale-token', expiresAt: staleAt});
-            let syncSwapped = false;
-            const syncRes   = acquireGuardedFileLeaseSync({
+            let   syncSwapped = false;
+            const syncRes     = acquireGuardedFileLeaseSync({
                 leasePath: syncPath,
                 lease    : {token: 'reclaimer', expiresAt: freshAt},
                 isStale,
@@ -1066,8 +1078,8 @@ test.describe('guarded file lease core (sync + async)', () => {
         try {
             const asyncPath = path.join(dir, 'async-release-swap.json');
             await fs.writeJson(asyncPath, {token: 'old-token', expiresAt: freshAt});
-            let asyncSwapped = false;
-            const asyncRes   = await releaseGuardedFileLease({
+            let   asyncSwapped = false;
+            const asyncRes     = await releaseGuardedFileLease({
                 leasePath: asyncPath,
                 token    : 'old-token',
                 isStale,
@@ -1087,8 +1099,8 @@ test.describe('guarded file lease core (sync + async)', () => {
 
             const syncPath = path.join(dir, 'sync-release-swap.json');
             fs.writeJsonSync(syncPath, {token: 'old-token', expiresAt: freshAt});
-            let syncSwapped = false;
-            const syncRes   = releaseGuardedFileLeaseSync({
+            let   syncSwapped = false;
+            const syncRes     = releaseGuardedFileLeaseSync({
                 leasePath: syncPath,
                 token    : 'old-token',
                 isStale,
@@ -1274,6 +1286,149 @@ test.describe('guarded file lease core (sync + async)', () => {
             expect((await fs.readJson(leasePath)).token).toBe('token-s');
         } finally {
             await fs.remove(dir);
+        }
+    });
+
+    test('paused in-flight exclusive write never exposes a 0-byte malformed lease or split-brain dual owner (#2256)', async () => {
+        const dir       = tmpDir();
+        const leasePath = path.join(dir, 'atomic-publish.json');
+        const freshAt   = new Date(T0 + TTL).toISOString();
+        const isStale   = isExpired(T0);
+
+        try {
+            let releaseWriteA,
+                pausedOnce = false;
+            const writeStarted = new Promise(resolve => {
+                // Resolved as soon as contender A has opened its file and paused mid-write.
+                releaseWriteA = {markStarted: resolve, release: null};
+            });
+            const writeGate = new Promise(resolve => { releaseWriteA.release = resolve; });
+
+            const slowFsA = {
+                ...fs,
+                async writeFile(target, payload, opts) {
+                    if (!pausedOnce && typeof target === 'string' && target.startsWith(leasePath)) {
+                        pausedOnce = true;
+                        const fh = await fs.promises.open(target, 'wx');
+                        releaseWriteA.markStarted();
+                        await writeGate;
+                        await fh.writeFile(payload, 'utf8');
+                        await fh.close();
+                        return;
+                    }
+                    return fs.writeFile(target, payload, opts);
+                }
+            };
+
+            const contenderA = acquireGuardedFileLease({
+                leasePath,
+                lease   : {owner: 'summary', token: 'token-a', expiresAt: freshAt},
+                fsModule: slowFsA,
+                isStale
+            });
+            await writeStarted;
+
+            // While contender A is still writing its scratch file, leasePath has never appeared as a
+            // 0-byte file; contender B claims cleanly via atomic link and contender A sees EEXIST → held.
+            const resultB = await acquireGuardedFileLease({
+                leasePath,
+                lease: {owner: 'kbSync', token: 'token-b', expiresAt: freshAt},
+                isStale
+            });
+            releaseWriteA.release();
+            const resultA = await contenderA;
+
+            const winners = [resultA, resultB].filter(result => result.acquired);
+            expect(winners).toHaveLength(1);
+            expect(resultB).toMatchObject({acquired: true, status: 'acquired'});
+            expect(resultA).toMatchObject({acquired: false, status: 'held', lease: {owner: 'kbSync', token: 'token-b'}});
+            expect((await fs.readJson(leasePath)).token).toBe('token-b');
+            expect(await fs.readdir(dir), 'no leaked .tmp scratch files remain after contention').toEqual(['atomic-publish.json']);
+        } finally {
+            await fs.remove(dir);
+        }
+    });
+
+    test('sync exclusive publish uses linkSync with ENOTSUP fallback and pulse rewrites atomically via renameSync (#2256)', () => {
+        const dir       = tmpDir();
+        const leasePath = path.join(dir, 'sync-atomic.json');
+        const freshAt   = new Date(T0 + TTL).toISOString();
+        const isStale   = isExpired(T0);
+
+        try {
+            let   linkCalls = 0;
+            const trackedFs = {
+                ...fs,
+                linkSync(source, target) {
+                    linkCalls += 1;
+                    return fs.linkSync(source, target);
+                }
+            };
+
+            const acquired = acquireGuardedFileLeaseSync({
+                leasePath,
+                lease   : {owner: 'summary', token: 'token-1', expiresAt: freshAt},
+                fsModule: trackedFs,
+                isStale
+            });
+            expect(acquired).toMatchObject({acquired: true, status: 'acquired'});
+            expect(linkCalls).toBe(1);
+
+            const contended = acquireGuardedFileLeaseSync({
+                leasePath,
+                lease   : {owner: 'kbSync', token: 'token-2', expiresAt: freshAt},
+                fsModule: trackedFs,
+                isStale
+            });
+            expect(contended).toMatchObject({acquired: false, status: 'held'});
+            expect(linkCalls).toBe(2);
+            expect(fs.readdirSync(dir), 'no leaked .tmp scratch files remain after sync acquire/contention').toEqual(['sync-atomic.json']);
+
+            // ENOTSUP fallback still creates exclusively without leaking scratch files.
+            const fallbackPath = path.join(dir, 'enotsup.json');
+            const enotsupFs    = {
+                ...fs,
+                linkSync() {
+                    const err = new Error('Operation not supported');
+                    err.code = 'ENOTSUP';
+                    throw err;
+                }
+            };
+            expect(acquireGuardedFileLeaseSync({
+                leasePath: fallbackPath,
+                lease    : {owner: 'fallback', token: 'token-f', expiresAt: freshAt},
+                fsModule : enotsupFs,
+                isStale
+            })).toMatchObject({acquired: true, status: 'acquired'});
+            expect(fs.readdirSync(dir).sort()).toEqual(['enotsup.json', 'sync-atomic.json']);
+
+            // pulse() publishes refreshed heartbeats via atomic renameSync, never truncating lockPath in place.
+            const {now, advance} = clock();
+            const lockName       = '.authority-lease-pulse-atomic';
+            const lockPath       = path.join(dir, lockName);
+            let   inPlaceWrites  = 0;
+            let   atomicRenames  = 0;
+            const pulseFs        = {
+                ...fs,
+                writeFileSync(target, ...args) {
+                    if (target === lockPath) inPlaceWrites += 1;
+                    return fs.writeFileSync(target, ...args);
+                },
+                renameSync(source, target) {
+                    if (target === lockPath) atomicRenames += 1;
+                    return fs.renameSync(source, target);
+                }
+            };
+
+            const handle = acquireFileLease({...LEASE_OPTS(dir), filename: lockName, pid: 4242, now, fs: pulseFs});
+            advance(5_000);
+            expect(handle.pulse()).toEqual({contended: false, held: true});
+            expect(inPlaceWrites).toBe(0);
+            expect(atomicRenames).toBe(1);
+            expect(fs.readJsonSync(lockPath).lastPulse).toBe('2026-07-31T23:00:05.000Z');
+            handle.release();
+        } finally {
+            fs.removeSync(dir);
         }
     });
 });
