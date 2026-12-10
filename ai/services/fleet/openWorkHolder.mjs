@@ -43,16 +43,18 @@
  * contributor's question is no less owed while the head is red or a merge waits.
  *
  * An outside PR that names a model (`disclosedFamilies`) needs its approval from another lab (operator ruling,
- * 2026-11-14). A head approval ends its review only from a seat whose family is known and is none the PR names;
- * any other leaves the review to a rotation seat. Without the seats' families no such approval can be verified,
- * so the wake round reads them and decides again.
+ * 2026-11-14). A head approval ends its review only from a seat whose concrete family is known (never `'unknown'`)
+ * and is none the PR names; any same-lab approval, or an unclassified single seat's approval while other seats carry
+ * known families, leaves the review to a rotation seat. When `seatFamilies` carries zero known families at all
+ * (unbound or unreadable plane family source), an unverifiable on-head approval resolves to `unknown` rather than
+ * waking a futile rotation review loop; the wake round's `needsOutsideFamilies` gate still refreshes families.
  *
  * A rebase waits its turn when the reader passes the snapshot's merge line ({@link mergeLineOf}): an approved PR that
  * conflicts behind another approved PR of its repository reads `await-merge-turn`, and rebases once that PR has merged.
  */
 
-import {resolveOutsideApprovalEligibility} from '../graph/outsideCommitRepair.mjs';
-import {openWorkFreshness}                 from './openWorkFreshness.mjs';
+import {hasKnownSeatFamilies, resolveOutsideApprovalEligibility} from '../graph/outsideCommitRepair.mjs';
+import {openWorkFreshness}                                       from './openWorkFreshness.mjs';
 
 /**
  * @summary A native seat's reviewer id; a login without a seat names nobody a wake can reach.
@@ -320,6 +322,13 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         if (ids.length) {
             return {role: 'reviewer', kind: 'review', ids}
         }
+    }
+
+    // When plane-wide seatFamilies has zero known families (unbound/unreadable family source), hold ownerless
+    // rotation as unknown instead of looping wakes while preserving explicit requests and standing Round-2 reviews above.
+    if (named && (ci === 'green' || ci === null && mergeState === 'CLEAN') && !approved && !requested.length &&
+        outsideEligibility.unverifiableApproval && !hasKnownSeatFamilies(seatFamilies)) {
+        return {role: 'unknown', kind: null, ids: []}
     }
 
     // A head approval that does not count leaves a named outside PR's review to a rotation seat of another lab

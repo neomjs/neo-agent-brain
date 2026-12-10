@@ -548,6 +548,27 @@ export function resolveOutsideCrossFamilyBoolean({
 }
 
 /**
+ * @summary Whether a family label is a concrete attested model family (non-empty and not the `'unknown'` sentinel).
+ * @param {*} value
+ * @returns {Boolean}
+ */
+export function isKnownModelFamily(value) {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    return trimmed.length > 0 && trimmed.toLowerCase() !== 'unknown';
+}
+
+/**
+ * @summary Whether a `seatFamilies` map carries at least one concrete attested model family.
+ * @param {Object<String,String>|null|undefined} seatFamilies
+ * @returns {Boolean}
+ */
+export function hasKnownSeatFamilies(seatFamilies) {
+    return Boolean(seatFamilies && typeof seatFamilies === 'object' &&
+        Object.values(seatFamilies).some(isKnownModelFamily));
+}
+
+/**
  * @summary Derives the normalized author-family union, repairing seats, and repairing actor ids for
  * an outside PR row from disclosed families and head-bound repair evidence. Shared by
  * `resolveOutsideApprovalEligibility` and Fleet's `openWorkWakes`.
@@ -573,13 +594,17 @@ export function resolveOutsideAuthorContext({
 
     let repairSeats = [], repairAuthorIds = [], missingRepairFamily = false;
     if (repairValid) {
+        const
+            rawRepairFamilies   = clean(outsideRepair.repairAuthorFamilies),
+            knownRepairFamilies = rawRepairFamilies.filter(isKnownModelFamily);
         repairSeats     = clean(outsideRepair.repairSeats);
         repairAuthorIds = clean(outsideRepair.repairAuthorIds);
-        clean(outsideRepair.repairAuthorFamilies).forEach(family => families.add(family));
-        if (repairSeats.length > 0 && outsideRepair.repairAuthorFamilies.length === 0) {
+        knownRepairFamilies.forEach(family => families.add(family));
+        if (rawRepairFamilies.length > knownRepairFamilies.length) missingRepairFamily = true;
+        if (repairSeats.length > 0 && knownRepairFamilies.length === 0) {
             for (const seat of repairSeats) {
                 const family = seatFamilies?.[seat];
-                if (typeof family === 'string' && family.length > 0) families.add(family);
+                if (isKnownModelFamily(family)) families.add(family);
                 else missingRepairFamily = true;
             }
         }
@@ -608,11 +633,12 @@ export function resolveOutsideApprovalEligibility({
     disclosedFamilies = [],
     outsideRepair = null,
     seatFamilies = null,
+    unclassifiedSeats = null,
     opinions = []
 } = {}) {
     const
         safeOpinions = Array.isArray(opinions) ? opinions : [],
-        makeResult   = ({approved, authorFamilies = [], counts, evidenceCode = null, evidenceComplete = true, named = false, repairAuthorIds = [], repairEvidenceMissing = false, repairSeats = []}) =>
+        makeResult   = ({approved, authorFamilies = [], counts, evidenceCode = null, evidenceComplete = true, named = false, repairAuthorIds = [], repairEvidenceMissing = false, repairSeats = [], unverifiableApproval = false}) =>
             Object.freeze({
                 approved,
                 authorFamilies : Object.freeze(authorFamilies),
@@ -622,7 +648,8 @@ export function resolveOutsideApprovalEligibility({
                 named,
                 repairAuthorIds: Object.freeze(repairAuthorIds),
                 repairEvidenceMissing,
-                repairSeats    : Object.freeze(repairSeats)
+                repairSeats    : Object.freeze(repairSeats),
+                unverifiableApproval
             });
 
     if (!eligible) {
@@ -650,26 +677,49 @@ export function resolveOutsideApprovalEligibility({
     }
 
     const
-        evidenceComplete = !missingRepairFamily,
-        counts           = opinion => {
-            if (!evidenceComplete) return false;
+        unclassifiedSet    = unclassifiedSeats instanceof Set
+            ? unclassifiedSeats
+            : new Set(Array.isArray(unclassifiedSeats) ? unclassifiedSeats : []),
+        isExplicitUnknown  = reviewer => {
+            if (!reviewer) return false;
+            if (unclassifiedSet.has(reviewer)) return true;
+            const raw = seatFamilies?.[reviewer];
+            return typeof raw === 'string' && raw.trim().toLowerCase() === 'unknown';
+        },
+        evidenceComplete   = !missingRepairFamily,
+        isRepairingOpinion = opinion => {
             const
                 reviewer   = typeof opinion === 'string' ? opinion : opinion?.reviewer,
                 reviewerId = typeof opinion === 'object' && opinion ? opinion.reviewerId : null;
-            if ((reviewer && repairSeats.includes(reviewer)) || (reviewerId && repairAuthorIds.includes(String(reviewerId)))) return false;
+            return Boolean((reviewer && repairSeats.includes(reviewer)) || (reviewerId && repairAuthorIds.includes(String(reviewerId))));
+        },
+        counts             = opinion => {
+            if (!evidenceComplete) return false;
+            if (isRepairingOpinion(opinion)) return false;
             if (authorFamilies.length === 0) return true;
-            const approverFamily = reviewer && typeof seatFamilies?.[reviewer] === 'string' ? seatFamilies[reviewer] : null;
+            const
+                reviewer       = typeof opinion === 'string' ? opinion : opinion?.reviewer,
+                approverFamily = reviewer && isKnownModelFamily(seatFamilies?.[reviewer]) ? seatFamilies[reviewer] : null;
             return Boolean(approverFamily && !authorFamilies.includes(approverFamily));
-        };
+        },
+        approved             = safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && counts(o)),
+        // Incomplete evidence (missing/unbound approver or missing repair family) is distinct from a bound seat
+        // explicitly classified as 'unknown' (a truly unclassified reviewer on a healthy family source).
+        unverifiableApproval = Boolean(
+            !approved && (authorFamilies.length > 0 || missingRepairFamily) &&
+            safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && !isRepairingOpinion(o) &&
+                (missingRepairFamily || (!isKnownModelFamily(o?.reviewer ? seatFamilies?.[o.reviewer] : null) && !isExplicitUnknown(o?.reviewer))))
+        );
 
     return makeResult({
-        approved    : safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && counts(o)),
+        approved,
         authorFamilies,
         counts,
         evidenceCode: evidenceComplete ? null : 'repair-author-family-unclassified',
         evidenceComplete,
         named       : authorFamilies.length > 0 || repairSeats.length > 0 || repairAuthorIds.length > 0,
         repairAuthorIds,
-        repairSeats
+        repairSeats,
+        unverifiableApproval
     });
 }

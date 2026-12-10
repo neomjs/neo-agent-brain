@@ -214,3 +214,81 @@ test('partial original history leaves the same current-review wake eligible', ()
     expect(ordinary.wakes).toHaveLength(1);
     expect(incompleteHistory).toEqual(ordinary);
 });
+
+test('projectOpenWork distinguishes incomplete evidence (empty or partial seed) from a truly unclassified reviewer on one immutable snapshot (#2245)', () => {
+    const baseRow = (number, overrides) => ({
+        key              : `${REPO}#${number}`,
+        repo             : REPO,
+        number,
+        title            : `PR #${number}`,
+        head             : HEAD,
+        base             : 'dev',
+        ci               : 'green',
+        verdict          : 'APPROVED',
+        mergeable        : 'MERGEABLE',
+        mergeState       : 'CLEAN',
+        draft            : false,
+        bot              : false,
+        requested        : [],
+        blockedTargets   : [],
+        targetsComplete  : true,
+        partial          : false,
+        observedAt       : at(20),
+        ...overrides
+    });
+    const outsideApproved = (number, disclosedFamilies, reviewerId) => baseRow(number, {
+        authorAssociation: 'CONTRIBUTOR',
+        owner            : {kind: 'outside', seat: null, login: `contrib-${number}`},
+        disclosedFamilies,
+        reviews          : [{reviewer: reviewerId, state: 'APPROVED', onHead: true}],
+        opinions         : [{reviewer: reviewerId, state: 'APPROVED', onHead: true, at: at(20)}],
+        outsideRepair    : {state: 'complete', head: HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null}
+    });
+    const teamApproved = baseRow(10, {
+        authorAssociation: 'MEMBER',
+        owner            : {kind: 'seat', seat: '@neo-gemini-julia', login: 'neo-gemini-julia'},
+        disclosedFamilies: [],
+        reviews          : [{reviewer: '@neo-gpt-euclid', state: 'APPROVED', onHead: true}],
+        opinions         : [{reviewer: '@neo-gpt-euclid', state: 'APPROVED', onHead: true, at: at(20)}]
+    });
+    const immutableSnapshot = Object.freeze({
+        snapshot: {
+            rows: {
+                [teamApproved.key]: teamApproved,
+                [`${REPO}#11`]    : outsideApproved(11, ['claude'], '@neo-gemini-julia'),
+                [`${REPO}#12`]    : outsideApproved(12, ['claude'], '@neo-gpt-euclid'),
+                [`${REPO}#13`]    : outsideApproved(13, ['gemini'], '@neo-preview')
+            }
+        },
+        observedAt: at(20),
+        coverage  : 'complete',
+        reason    : null
+    });
+    const now = () => Date.parse(at(21));
+
+    // 1. Fully unbound plane: team PR positive control survives; outside PRs withheld with partial coverage + reason
+    const unbound = projectOpenWork(immutableSnapshot, {now, seatFamilies: {}, unclassifiedSeats: []});
+    expect(unbound.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`]);
+    expect(unbound.coverage).toBe('partial');
+    expect(unbound.reason).toContain('seat model families unavailable');
+
+    // 2. Partial seed (non-empty map, Euclid bound, Julia still unbound, Preview unclassified): Euclid-approved item joins team control, while Julia-approved item keeps coverage partial
+    const partialSeed = projectOpenWork(immutableSnapshot, {
+        now,
+        seatFamilies     : {'@neo-gpt-euclid': 'gpt'},
+        unclassifiedSeats: ['@neo-preview']
+    });
+    expect(partialSeed.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`, `${REPO}#12`]);
+    expect(partialSeed.coverage).toBe('partial');
+    expect(partialSeed.reason).toContain('seat model families unavailable');
+
+    // 3. Fully seeded plane: team + Euclid + Julia items enter awaitingMerge; unclassified-reviewer item (@neo-preview) stays out while coverage is complete
+    const fullySeeded = projectOpenWork(immutableSnapshot, {
+        now,
+        seatFamilies     : {'@neo-gpt-euclid': 'gpt', '@neo-gemini-julia': 'gemini'},
+        unclassifiedSeats: ['@neo-preview']
+    });
+    expect(fullySeeded.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`, `${REPO}#11`, `${REPO}#12`]);
+    expect(fullySeeded.coverage).toBe('complete');
+    expect(fullySeeded.reason).toBeNull();
+});

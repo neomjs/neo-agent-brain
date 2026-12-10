@@ -10,7 +10,7 @@ import Neo                                                                      
 import * as core                                                                          from 'neo.mjs/src/core/_export.mjs';
 import {createHash}                                                                       from 'node:crypto';
 import {createOpenWorkWakeRound, failedChecksOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
-import {familiesOf, rotationPresenceOf}                                                   from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
+import {familiesOf, rotationPresenceOf, unclassifiedFamiliesOf}                           from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 import {ROTATION_SILENT_MS}                                                               from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {completeOutsideRepair}                                                            from '../../helpers/outsideRepairFixtures.mjs';
 
@@ -229,9 +229,19 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
 
         expect(await triage(async () => null)).toEqual([{to: CLAUDE, kind: 'triage-outside'}]);
         expect(await triage(async () => ({[CLAUDE]: 'claude', [GPT]: 'gpt'}))).toEqual([{to: GPT, kind: 'triage-outside'}]);
-        // a row without a family is left out, so its seat stays eligible and verifies nothing
-        expect(familiesOf({agents: [{identity: CLAUDE, family: 'claude'}, {identity: GPT, family: null}, {family: 'gpt'}]})).toEqual({[CLAUDE]: 'claude'});
-        expect(familiesOf({})).toBeNull()
+        // a row without a concrete family (null, blank, or 'unknown' sentinel) is left out, so its seat stays eligible and verifies nothing
+        const mixedPresence = {agents: [
+            {identity: CLAUDE, family: 'claude'},
+            {identity: GPT, family: null},
+            {identity: '@neo-preview', family: 'unknown'},
+            {identity: '@neo-preview-upper', family: ' Unknown '},
+            {family: 'gpt'}
+        ]};
+        expect(familiesOf(mixedPresence)).toEqual({[CLAUDE]: 'claude'});
+        expect(unclassifiedFamiliesOf(mixedPresence)).toEqual(['@neo-preview', '@neo-preview-upper']);
+        expect(familiesOf({agents: [{identity: CLAUDE, family: null}, {identity: '@neo-preview', family: 'unknown'}]})).toEqual({});
+        expect(familiesOf({})).toBeNull();
+        expect(unclassifiedFamiliesOf({})).toBeNull()
     });
 
     test('the presence answer marks absent seats, so a rotation slot moves on from a seat that shows no sign of acting (#1849)', async () => {
@@ -1646,5 +1656,55 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
         await round(repairedRow(1, 'green', true));
         expect(familyReads).toBe(1);
         expect(sends.map(({to, kind}) => ({to, kind}))).toEqual([{to: GPT, kind: 'review'}]);
+    });
+
+    test('wired wake round still refreshes families via needsOutsideFamilies and suppresses review wakes when seat families are unbound (#2245)', async () => {
+        const
+            GPT      = '@neo-gpt',
+            roster   = [SEAT, GPT],
+            approval = {reviewer: GPT, reviewerId: '202', state: 'APPROVED', onHead: true},
+            disclosedRow = (minute, ci, withApproval = true) => {
+                const value = state(minute, ci);
+                Object.assign(value.snapshot.rows['acme/app#7'], {
+                    owner            : {kind: 'outside', seat: null, login: 'contributor'},
+                    disclosedFamilies: ['claude'],
+                    outsideRepair    : outsideRepair(),
+                    reviews          : withApproval ? [approval] : [],
+                    opinions         : withApproval ? [approval] : []
+                });
+                return value;
+            };
+
+        const runWith = async readFamilies => {
+            const sends = [];
+            let minute = 0, familyReads = 0;
+            const round = createOpenWorkWakeRound({
+                store        : memoryStore(),
+                gateOf       : openGate,
+                now          : () => at(minute),
+                rotationSeats: roster,
+                readFamilies : async () => { familyReads++; return readFamilies(); },
+                admitWake    : async message => sends.push(message)
+            });
+            await round(disclosedRow(0, 'pending', false));
+            minute = 1;
+            await round(disclosedRow(1, 'green', true));
+            return {familyReads, sends};
+        };
+
+        // Unbound plane (families = {}): Pass 2 still refreshes families, emits zero spurious review wakes
+        const unbound = await runWith(() => ({}));
+        expect(unbound.familyReads).toBe(1);
+        expect(unbound.sends).toEqual([]);
+
+        // Healthy plane with same-lab approval: Pass 2 refreshes families and wakes the cross-family seat
+        const sameLab = await runWith(() => ({[SEAT]: 'gpt', [GPT]: 'claude'}));
+        expect(sameLab.familyReads).toBe(1);
+        expect(sameLab.sends.map(({to, kind}) => ({to, kind}))).toEqual([{to: SEAT, kind: 'review'}]);
+
+        // Healthy plane with cross-family approval: Pass 2 refreshes families and emits zero wakes
+        const crossLab = await runWith(() => ({[SEAT]: 'claude', [GPT]: 'gpt'}));
+        expect(crossLab.familyReads).toBe(1);
+        expect(crossLab.sends).toEqual([]);
     });
 });
