@@ -656,11 +656,11 @@ function summarizeSubjectBindingOutcome({mode, applied, foundingRevision = null,
         applied,
         foundingRevision,
         counts: Object.freeze({
-            bound           : bound.length,
-            matching        : matching.length,
-            held            : held.length,
-            refused         : refused.length,
-            unresolved      : unresolved.length,
+            bound     : bound.length,
+            matching  : matching.length,
+            held      : held.length,
+            refused   : refused.length,
+            unresolved: unresolved.length,
             verifiedBindings
         }),
         ...(held.length ? {held: held.map(item => item.identityId ?? item.row ?? item)} : {}),
@@ -747,7 +747,7 @@ async function verifyExpectedSubjectBindings({expectedPairs, readSnapshot, readI
 
 /**
  * @summary Reconciles protected `SubjectBinding` rows for a non-empty installed founding seed:
- * 1. Runs `#1814`'s read-only `inventory` prerequisite via Memory Core's in-container provider (`--configured-graph`).
+ * 1. Runs the read-only `inventory` prerequisite via Memory Core's in-container provider (`--configured-graph`).
  * 2. Performs zero writes on an already-bound resume (`matching` only) or when blocked/refused ahead of seed.
  * 3. Runs `seed --configured-graph --apply` only when free singleton founding pairs are seedable, carrying distinct
  *    `refused` / `partial` / `blocked` / `unavailable` outcomes rather than treating `ok: true` with `held`/`unresolved`
