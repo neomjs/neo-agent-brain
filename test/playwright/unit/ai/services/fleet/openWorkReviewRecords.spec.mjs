@@ -272,7 +272,7 @@ test('projectOpenWork distinguishes incomplete evidence (empty or partial seed) 
     expect(unbound.coverage).toBe('partial');
     expect(unbound.reason).toContain('seat model families unavailable');
 
-    // 2. Partial seed (non-empty map, Euclid bound, Julia still unbound, Preview unclassified): #12 joins #10, but #11 keeps coverage partial
+    // 2. Partial seed (non-empty map, Euclid bound, Julia still unbound, Preview unclassified): Euclid-approved item joins team control, while Julia-approved item keeps coverage partial
     const partialSeed = projectOpenWork(immutableSnapshot, {
         now,
         seatFamilies     : {'@neo-gpt-euclid': 'gpt'},
@@ -282,7 +282,7 @@ test('projectOpenWork distinguishes incomplete evidence (empty or partial seed) 
     expect(partialSeed.coverage).toBe('partial');
     expect(partialSeed.reason).toContain('seat model families unavailable');
 
-    // 3. Fully seeded plane: #10/#11/#12 enter awaitingMerge; #13 (truly unclassified @neo-preview) stays out while coverage is complete
+    // 3. Fully seeded plane: team + Euclid + Julia items enter awaitingMerge; unclassified-reviewer item (@neo-preview) stays out while coverage is complete
     const fullySeeded = projectOpenWork(immutableSnapshot, {
         now,
         seatFamilies     : {'@neo-gpt-euclid': 'gpt', '@neo-gemini-julia': 'gemini'},
