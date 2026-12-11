@@ -264,6 +264,9 @@ export async function verifyCodexWakeAdmission(options) {
         : {verified: false, reason: 'codex-hook-awaiting-presence'}
 }
 
+// Ranking and explicit reads must admit the same standalone Desktop roots.
+const DESKTOP_ROOT = `source = 'vscode' AND originator = 'Codex Desktop' AND attached_thread_parent_id IS NULL
+    AND thread_source IN ('user', 'agent_created_thread')`;
 
 function readIndex(home, query, ...params) {
     const db = new Database(path.join(home, 'state_5.sqlite'), {readonly: true, fileMustExist: true});
@@ -307,7 +310,7 @@ async function newestCodexRoot(rows, order, read) {
 }
 
 /**
- * @summary Lists indexed, unarchived Desktop user roots in one workspace. No result asserts liveness or ownership.
+ * @summary Selects the latest standalone Desktop chat across both start paths. An archived winner blocks fallback.
  * @param {Object} options
  * @param {String} options.home Absolute seat home.
  * @param {String} options.workspaceRoot Absolute exact workspace path.
@@ -319,8 +322,7 @@ export async function listCodexWakeTargets({home, workspaceRoot}) {
     const rows = readIndex(home, `
         WITH candidates AS MATERIALIZED (
             SELECT id, created_at_ms, thread_start_ms(id) AS threadStartMs FROM threads
-            WHERE cwd = ? AND source = 'vscode' AND thread_source = 'user' AND originator = 'Codex Desktop'
-                AND attached_thread_parent_id IS NULL
+            WHERE cwd = ? AND ${DESKTOP_ROOT}
         ), indexed AS (
             SELECT * FROM candidates ORDER BY created_at_ms DESC LIMIT 101
         ), allocated AS (
@@ -329,7 +331,7 @@ export async function listCodexWakeTargets({home, workspaceRoot}) {
             SELECT *, 'created_at_ms' AS ordering FROM indexed
             UNION ALL SELECT *, 'threadStartMs' AS ordering FROM allocated
         )
-        SELECT ranked.*, threads.rollout_path, threads.cwd, threads.archived,
+        SELECT ranked.*, threads.rollout_path, threads.cwd, threads.archived, threads.thread_source,
             NOT EXISTS (SELECT 1 FROM candidates WHERE threadStartMs IS NULL) AS allRanked
         FROM ranked JOIN threads USING (id)
         ORDER BY ordering, CASE ordering WHEN 'created_at_ms' THEN ranked.created_at_ms ELSE threadStartMs END DESC`, workspaceRoot);
@@ -357,7 +359,7 @@ export async function listCodexWakeTargets({home, workspaceRoot}) {
 }
 
 /**
- * @summary Proves the supplied UUID names one Desktop user root inside this seat home.
+ * @summary Proves the supplied UUID names a standalone Desktop chat inside this seat home.
  * @param {Object} options
  * @param {String} options.home Absolute Codex home.
  * @param {String} options.threadId Explicit caller-selected thread UUID.
@@ -365,14 +367,13 @@ export async function listCodexWakeTargets({home, workspaceRoot}) {
  */
 export async function readCodexWakeTarget({home, threadId}) {
     validate(home, threadId);
-    const rows = readIndex(home, 'SELECT rollout_path, cwd, created_at_ms, archived, source, thread_source, originator, attached_thread_parent_id FROM threads WHERE id = ?', threadId);
-    const row  = rows[0];
-    if (rows.length !== 1 || row.source !== 'vscode' || row.thread_source !== 'user' ||
-        row.originator !== 'Codex Desktop' || row.attached_thread_parent_id !== null) throw new Error('Codex session is not a proven Desktop user root');
-    return (await readCodexRolloutRoot(home, threadId, row)).target
+    const rows = readIndex(home, `SELECT rollout_path, cwd, created_at_ms, archived, thread_source
+        FROM threads WHERE id = ? AND ${DESKTOP_ROOT}`, threadId);
+    if (rows.length !== 1) throw new Error('Codex session is not a proven Desktop root');
+    return (await readCodexRolloutRoot(home, threadId, rows[0])).target
 }
 
-/** @summary Verifies root identity and cursor on the owned rollout; legacy headers may omit the workspace. */
+/** @summary Matches the index to the owned rollout. Only legacy user headers may omit the workspace. */
 async function readCodexRolloutRoot(home, threadId, row) {
     validate(home, threadId);
     const file = row.rollout_path, {handle, size, device, inode} = await openRollout(home, file, threadId);
@@ -391,13 +392,15 @@ async function readCodexRolloutRoot(home, threadId, row) {
     } catch { throw new Error('Invalid Codex session metadata') } finally { await handle.close() }
     const meta = first?.payload;
     if (first?.type !== 'session_meta' || meta?.id !== threadId || meta?.session_id !== threadId ||
-        meta?.source !== 'vscode' || meta?.thread_source !== 'user' || meta?.originator !== 'Codex Desktop') {
-        throw new Error('Codex session is not a proven Desktop user root')
+        meta?.source !== 'vscode' || meta?.thread_source !== row.thread_source || meta?.originator !== 'Codex Desktop') {
+        throw new Error('Codex session is not a proven Desktop root')
     }
     if (meta.forked_from_id != null || meta.parent_thread_id != null || meta.attached_thread === true) {
         const error = new Error('Codex session is a fork or attached child'); error.code = 'CODEX_NON_ROOT'; throw error
     }
-    if (meta.cwd !== undefined && meta.cwd !== row.cwd) throw new Error('Codex root workspace disagrees with the index');
+    if (!path.isAbsolute(row.cwd || '') || (meta.cwd !== undefined || row.thread_source !== 'user') && meta.cwd !== row.cwd) {
+        throw new Error('Codex root workspace disagrees with the index')
+    }
     if (!Number.isSafeInteger(row.created_at_ms) || row.created_at_ms <= 0) throw new Error('Codex root start is unavailable');
     if (row.archived !== 0) throw new Error('Codex session is not a proven eligible Desktop root');
     return {
