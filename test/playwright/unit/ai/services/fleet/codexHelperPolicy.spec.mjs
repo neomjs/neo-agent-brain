@@ -110,6 +110,55 @@ test('the projected hook accepts only an explicit fresh Terra or Luna launch', a
     expect(decide('resume_agent', {})).toBe('deny')
 });
 
+test('a Desktop helper window admits only the named fresh model on its seat until expiry', async ({home: root}) => {
+    const seat = path.join(root, 'seat-a'), home = path.join(seat, 'harness', 'codex-desktop', 'codex-home'),
+          file = path.join(seat, '.neo-codex-helper-window.json'), model = 'gpt-6.3-astra',
+          now = Math.floor(Date.now() / 1000), grant = {seat:'seat-a', model, start:now-60, end:now+600},
+          write = value => fs.writeFile(file, JSON.stringify(value), {mode:0o600});
+
+    await fs.mkdir(home, {recursive:true});
+    const native = nativeConfig(home);
+    await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
+    const command = (await helperGroup(home)).hooks[0].command;
+    const decide = (args = {}, tool = 'spawn_agent') => {
+        const input = JSON.stringify({tool_name:tool, tool_input:{model, fork_turns:'none', ...args}});
+        const res = spawnSync('/bin/sh', ['-c', command], {encoding:'utf8', input});
+        expect(res.status, res.stderr).toBe(0);
+        return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput.permissionDecision : 'allow'
+    };
+    expect(decide()).toBe('deny');
+    await write(grant);
+    expect(decide()).toBe('deny');
+    await fs.writeFile(path.join(seat,'.neo-codex-helper-policy.json'), '{"policy":"fresh-terra-luna"}', {mode:0o600});
+    expect(decide()).toBe('allow');
+    expect(native.local.agents.default_subagent_model).toBe('gpt-6-luna');
+    for (const args of [{fork_turns:'all'}, {fork_turns:undefined}, {fork_context:true}, {agent_type:'x'},
+            {model:'gpt-6.2-astra'}, {model:'gpt-6.2-sol'}, {model:undefined}]) expect(decide(args)).toBe('deny');
+    for (const tool of ['resume_agent','spawn_agents_on_csv']) expect(decide({},tool)).toBe('deny');
+
+    for (const bad of [{seat:'seat-b'}, {start:now+100}, {end:now}, {end:now+21600},
+            {model:'gpt-6.2-sol'}, {start:false}, {end:String(now+10)}, {other:true}]) {
+        await write({...grant,...bad});
+        expect(decide()).toBe('deny');
+        expect(decide({model:'gpt-6.1-terra'})).toBe('allow')
+    }
+    await write(grant);
+    await fs.chmod(file,0o644);
+    expect(decide()).toBe('deny');
+    await fs.chmod(file,0o600);
+    const saved = file+'.saved';
+    await fs.rename(file,saved);
+    expect(decide()).toBe('deny');
+    await fs.symlink(saved,file);
+    expect(decide()).toBe('deny');
+    await fs.unlink(file);
+    await fs.writeFile(file,'{broken',{mode:0o600});
+    expect(decide()).toBe('deny');
+    expect(decide({model:'gpt-6-luna'})).toBe('allow');
+    await fs.writeFile(file, JSON.stringify(grant).replace('{','{"seat":"foreign",'));
+    expect(decide()).toBe('deny')
+});
+
 test('refreshes a versioned instruction block in place and preserves every permitted resident default', async ({home}) => {
     const cwd    = home, begin = '<!-- Fleet Codex helper policy begin -->',
           end    = '<!-- Fleet Codex helper policy end -->',
@@ -149,8 +198,11 @@ test('adopts the exact pilot paragraph and refuses ambiguous markers before writ
     expect(native.calls.map(c => c.method)).toEqual(['config/read'])
 });
 
-test('follow-ups only reach the current family’s open, fresh, lightweight helper', async () => {
-    const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'helper-family-')));
+test('follow-ups recheck eligibility for open fresh helpers in the current family', async ({home: root}) => {
+    const seat = path.join(root,'seat-b'), home = path.join(seat,'harness','codex-desktop','codex-home'),
+          file = path.join(seat,'.neo-codex-helper-window.json'), now = Math.floor(Date.now()/1000);
+    await fs.mkdir(home, {recursive:true});
+    await fs.writeFile(path.join(seat,'.neo-codex-helper-policy.json'), '{"policy":"fresh-terra-luna"}', {mode:0o600});
     const db   = new Database(path.join(home, 'state_5.sqlite'));
     try {
         await fs.mkdir(path.join(home, 'sessions'));
@@ -162,7 +214,9 @@ test('follow-ups only reach the current family’s open, fresh, lightweight help
         for (const [name,parent,model,fork,status] of [
             ['fresh','owner','gpt-6-luna',false,'open'], ['costly','owner','gpt-6.2-sol',false,'open'],
             ['inherited','owner','gpt-6.1-terra',true,'open'], ['closed','owner','gpt-6-luna',false,'closed'],
-            ['foreign','outsider','gpt-6-luna',false,'open']
+            ['foreign','outsider','gpt-6-luna',false,'open'],
+            ['window','owner','gpt-6.3-astra',false,'open'], ['fork','owner','gpt-6.3-astra',true,'open'],
+            ['stranger','outsider','gpt-6.3-astra',false,'open']
         ]) {
             const file = path.join(home, 'sessions', name+'.jsonl');
             add.run(name,model,'/root/'+name,file,'subagent'); edge.run(parent,name,status);
@@ -172,17 +226,24 @@ test('follow-ups only reach the current family’s open, fresh, lightweight help
         const native = nativeConfig(home);
         await reconcileCodexHelperPolicy({home, cwd:home, request:native.request});
         const command = (await helperGroup(home)).hooks[0].command;
-        for (const target of ['fresh','costly','inherited','closed','foreign','missing']) {
+        const check = (target, expected) => {
             const result = spawnSync('/bin/sh', ['-c',command], {
                 encoding:'utf8',input:JSON.stringify({tool_name:'followup_task',session_id:'owner',tool_input:{target}})
             });
             expect(result.status, result.stderr).toBe(0);
-            if (target === 'fresh') expect(result.stdout).toBe('');
-            else expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
-        }
+            expect(result.stdout ? JSON.parse(result.stdout).hookSpecificOutput.permissionDecision : 'allow').toBe(expected)
+        };
+        check('fresh','allow');
+        check('window','deny');
+        const grant = {seat:'seat-b',model:'gpt-6.3-astra',start:now-120,end:now+600};
+        await fs.writeFile(file,JSON.stringify(grant),{mode:0o600});
+        check('window','allow');
+        for (const target of ['costly','inherited','closed','foreign','missing','fork','stranger']) check(target,'deny');
+        await fs.writeFile(file,JSON.stringify({...grant,end:now}));
+        check('window','deny');
+        check('fresh','allow')
     } finally {
-        db.close();
-        await fs.rm(home, {recursive:true,force:true})
+        db.close()
     }
 });
 
@@ -538,8 +599,8 @@ test('sealed shipped codexHelperPolicy.mjs and fresh-helpers.py satisfy the host
         const {models, rendered} = JSON.parse(parsed.stdout);
         expect(models).toEqual(['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna']);
 
-        const dispatch = (tool, args) => {
-            const res = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', rendered, home], {
+        const dispatch = (tool, args, scope = home) => {
+            const res = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', rendered, scope], {
                 encoding: 'utf8',
                 input   : JSON.stringify({tool_name: tool, tool_input: args})
             });
@@ -551,7 +612,16 @@ test('sealed shipped codexHelperPolicy.mjs and fresh-helpers.py satisfy the host
             expect(dispatch('spawn_agent', {model, fork_turns: 'none'})).toBe('allow');
             expect(dispatch('spawn_agent', {model, fork_turns: 'all'})).toBe('deny')
         }
-        expect(dispatch('spawn_agent', {model: 'gpt-6.2-sol', fork_turns: 'none'})).toBe('deny')
+        expect(dispatch('spawn_agent', {model: 'gpt-6.2-sol', fork_turns: 'none'})).toBe('deny');
+        const seat = path.join(home,'launch'), desktop = path.join(seat,'harness','codex-desktop','codex-home'),
+              now = Math.floor(Date.now()/1000), request = {model:'gpt-6.3-astra', fork_turns:'none'};
+        await fs.mkdir(desktop,{recursive:true});
+        await fs.writeFile(path.join(seat,'.neo-codex-helper-policy.json'), '{"policy":"fresh-terra-luna"}', {mode:0o600});
+        expect(dispatch('spawn_agent', request, desktop)).toBe('deny');
+        await fs.writeFile(path.join(seat,'.neo-codex-helper-window.json'),
+            JSON.stringify({seat:'launch',model:request.model,start:now-60,end:now+600}), {mode:0o600});
+        expect(dispatch('spawn_agent', request, desktop)).toBe('allow');
+        expect(dispatch('spawn_agent', {...request,fork_turns:'all'}, desktop)).toBe('deny')
     } finally {
         const unlock = async file => {
             const st = await fs.lstat(file);

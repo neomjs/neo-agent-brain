@@ -171,6 +171,14 @@ During **Start**, after verifying owner-only non-symlink (`0700`/`0500`) custody
 
 Fleet keeps an existing supported Luna or Terra helper default and otherwise selects Luna. It updates its own marked paragraph in the seat instructions on subsequent starts. For each launch, explicitly select either family and set `fork_turns: "none"`. Give the helper the facts, file paths or symbols it needs in a brief. The guard rejects inherited history, unpinned bulk launches and resuming an unverified helper. A fresh helper still receives its ordinary system and workspace instructions.
 
+### Temporary Desktop helper window
+
+An operator can allow one additional model for a limited time on one enrolled Codex Desktop seat. Use the existing enrollment above. With a Fleet package that supports windows installed, place a separate `.neo-codex-helper-window.json` beside the enrollment in the seat directory. Both records must be regular files owned by the account running Fleet, mode `0600`, without links. Keep both outside repositories and the harness home. These are operator files. Processes with the same account and permission to write the seat directory share this trust boundary.
+
+The window has exactly four fields. Use the seat directory name for `seat`, `gpt-6.3-astra` for `model`, and integer UTC Unix seconds for `start` and `end`. The start is inclusive and the end exclusive, at most six hours apart. Choose the end no later than the intended reset. Fleet checks the clock at each request. It cannot observe an early provider reset, so remove the window if the reset arrives sooner.
+
+A missing, invalid, removed or expired window leaves the usual choices in force. A running helper finishes its current work. Further Astra turns require an active window and the usual proof of a fresh, open helper in the caller’s family. The window leaves fresh history, the thread cap, the default model and native hook trust unchanged. This optional declaration has no effect on a package that predates window support.
+
 ## Provision Git Commit Identity
 
 `NEO_AGENT_IDENTITY` binds a harness to its Memory Core node, and a per-clone `GH_TOKEN`
