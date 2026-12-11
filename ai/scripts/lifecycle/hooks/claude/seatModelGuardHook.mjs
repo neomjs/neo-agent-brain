@@ -19,7 +19,7 @@ import {isEntryModule} from '../../../../services/shared/isEntryModule.mjs';
  * - `stop` (Stop) records the family the seat actually ran, read from the transcript.
  *
  * The record is found without any projected path: Desktop starts its bundled CLI from
- * `<userData>/claude-code/…` (`CLAUDE_CODE_EXECPATH`) and names the session in
+ * `<userData>/claude-code…/` (`CLAUDE_CODE_EXECPATH`, {@link resolveUserDataDir}) and names the session in
  * `CLAUDE_CODE_HOST_SESSION_ID`, and the record is `<userData>/claude-code-sessions/<…>/<…>/<id>.json`.
  * That layout is the app's and undocumented, so every step fails open: anything missing or unexpected
  * lets the prompt run. The guard reads the record's `model` and `cliSessionId` only, writes nothing of the
@@ -51,6 +51,8 @@ export const GUARD_DIR = 'neo-seat-guard';
 export const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 
 const
+    // The folder the app keeps its bundled CLI in: `claude-code`, `claude-code-fixed`, or a later sibling.
+    CLI_FOLDER      = /^claude-code(?:-[a-z]+)?$/,
     HOST_SESSION_ID = /^local_[0-9a-f-]{8,}$/i,
     // A bare alias or `claude-<family>-<version>`, each optionally `[1m]`. Anything else is unknown, so an
     // id that merely contains a family name never gains the authority to block.
@@ -68,16 +70,19 @@ export function modelFamily(model) {
 }
 
 /**
- * @summary The app's user-data directory, derived from the path of the CLI it bundles.
- * @param {*} execPath `CLAUDE_CODE_EXECPATH`, e.g. `<userData>/claude-code/2.1.295/<hash>/claude.app/…`.
+ * @summary The app's user-data directory: the parent of the folder the app keeps its bundled CLI in.
+ * @param {*} execPath `CLAUDE_CODE_EXECPATH`, e.g. `<userData>/claude-code/2.1.295/<hash>/claude.app/…` or
+ * `<userData>/claude-code-fixed/b/claude.app/…`.
  * @returns {String|null}
  */
 export function resolveUserDataDir(execPath) {
     if (typeof execPath !== 'string' || !path.isAbsolute(execPath)) return null;
 
-    const index = execPath.lastIndexOf(`${path.sep}claude-code${path.sep}`);
+    const
+        parts = execPath.split(path.sep),
+        index = parts.findLastIndex(part => CLI_FOLDER.test(part));
 
-    return index > 0 ? execPath.slice(0, index) : null
+    return index > 0 && parts.slice(0, index).join(path.sep) || null
 }
 
 /**

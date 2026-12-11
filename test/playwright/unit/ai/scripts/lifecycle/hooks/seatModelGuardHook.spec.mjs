@@ -110,7 +110,14 @@ test('the decision table: only a known family differing from a known expected fa
 test('the user-data dir comes from the bundled CLI path; anything else fails open', () => {
     expect(resolveUserDataDir('/Users/x/agents/vega/harness/claude-desktop/claude-code/2.1.295/h/claude.app/Contents/MacOS/claude'))
         .toBe('/Users/x/agents/vega/harness/claude-desktop');
-    expect([undefined, '', 'relative/claude-code/x', '/usr/local/bin/claude'].map(resolveUserDataDir)).toEqual([null, null, null, null])
+    expect([undefined, '', 'relative/claude-code/x', '/usr/local/bin/claude', '/claude-code/x'].map(resolveUserDataDir)).toEqual([null, null, null, null, null])
+});
+
+test('the user-data dir comes from the app\'s claude-code-fixed slot layout as well', () => {
+    expect(resolveUserDataDir('/Users/x/.neo-ai/agents/vega/harness/claude-desktop/claude-code-fixed/b/claude.app/Contents/MacOS/claude'))
+        .toBe('/Users/x/.neo-ai/agents/vega/harness/claude-desktop');
+    expect(resolveUserDataDir('/Users/x/claude-code-notes/harness/claude-desktop/claude-code-fixed/a/claude.app/Contents/MacOS/claude'))
+        .toBe('/Users/x/claude-code-notes/harness/claude-desktop')
 });
 
 test('the record counts only when its cliSessionId joins the hook session and its id is a host session id', () => {
