@@ -1,9 +1,9 @@
-import {exec, execFile}                   from 'child_process';
-import {createHash}                       from 'crypto';
-import {readFileSync}                     from 'fs';
-import path                               from 'path';
-import {promisify}                        from 'util';
-import Base                               from 'neo.mjs/src/core/Base.mjs';
+import {exec, execFile} from 'child_process';
+import {createHash}     from 'crypto';
+import {readFileSync}   from 'fs';
+import path             from 'path';
+import {promisify}      from 'util';
+import Base             from 'neo.mjs/src/core/Base.mjs';
 import {
     EFFORT_PROFILE_ANCHOR,
     EFFORT_PROFILES,
@@ -15,6 +15,7 @@ import {
     REMEDIES,
     ROUND_2_FINAL_METRICS_HEADING,
     ROUND_2_MICRO_EXEMPTION,
+    round2Incoherence,
     SKELETON_ANCHORS
 } from 'neo-agent-skills/pr-review-policy';
 import GraphqlService                     from './GraphqlService.mjs';
@@ -1810,86 +1811,19 @@ function round2RelationFailure(lines) {
 /**
  * @summary Refuses a Round-2 body whose declared `**Status:**` contradicts its own disposition table.
  *
- * The submit gate already refuses `STILL_OPEN` under a non-`COMMENT` state, but it does so by
- * comparing the table to the API `state` argument — which a dry-run holding only a body never
- * receives. That much of the divergence is structural. This is the part that is not: the body
- * ALSO declares its verdict on its own `**Status:**` line, so the same contradiction is decidable
- * with no pull request resolved.
- *
- * **Why naming this is safe.** The invisible anchor layer stays silent because an anchor is
- * stuffable — told which token is missing, a caller can paste the token and skip the structure.
- * A contradiction is not stuffable: the only way to satisfy it is to decide which of the author's
- * two declarations is true, and that decision IS the required content.
- *
- * Live specimen: a Round 2 carrying `**Status:** Request Changes`, two `STILL_OPEN` rows, and a
- * Verdict opening `COMMENT.` was accepted by the dry-run and by CI, then refused by the submit
- * gate. The author had followed the template — whose Status enum omitted `Comment` entirely while
- * its own Verdict rule required it, so no coherent Status existed for a `STILL_OPEN` round. Both
- * halves are fixed together; the enum without this check would leave the contradiction silent, and
- * this check without the enum would refuse a body the template told the author to write.
- *
+ * The body declares its verdict on its own `**Status:**` line, so the contradiction is decidable with
+ * no pull request resolved and the dry-run refuses what the submit gate refuses. The rule is the policy's
+ * `round2Incoherence`. Naming it is safe because a contradiction is not stuffable: satisfying it means
+ * deciding which of the author's two declarations is true.
  * @param {String} body The candidate PR review body.
  * @returns {Object|null} A structured refusal, or `null` when the body is coherent or out of scope.
  */
 function getRound2StateCoherenceFailure(body) {
-    if (!isRound2PrReview(body)) return null;
+    const incoherence = isRound2PrReview(body) && round2Incoherence(body);
 
-    const statusMatch = String(body || '').match(ROUND_2_STATUS_PATTERN);
-
-    // A rule that reads one declaration is only as good as the guarantee the declaration EXISTS.
-    // An earlier revision deferred this to the structural anchor layer in a comment and never
-    // checked that the anchor layer refuses it — it does not, so a Round 2 with no Status passed
-    // entirely and the coherence rule silently did not apply to the body that most needed it.
-    if (!statusMatch) {
-        return round2StateCoherenceFailure([
-            '- This Round 2 declares no `**Status:**` line.',
-            `- A Round 2 states exactly one of ${ROUND_2_LEGAL_STATUSES.map(status => `\`${status}\``).join(', ')}.`,
-            '',
-            'Add the Status your disposition table already implies: any `STILL_OPEN` row means `Comment`.'
-        ])
-    }
-
-    const rows = extractDispositionRows(body);
-
-    if (rows.length === 0) return null;
-
-    const declaredRaw = statusMatch[1].replace(/[*_`]/g, '').trim(),
-          declared    = declaredRaw.toLowerCase(),
-          stillOpen   = rows.some(row => row.disposition === 'STILL_OPEN');
-
-    // `Request Changes` is deliberately absent from the legal set. Every branch below refuses it —
-    // with a STILL_OPEN row it must be `Comment`, and without one a fully dispositioned round does
-    // not spend another round — so offering it is an enum carrying a value with no legal branch,
-    // which is the same defect this whole change started from.
-    if (!ROUND_2_LEGAL_STATUSES.some(status => status.toLowerCase() === declared)) {
-        return round2StateCoherenceFailure([
-            `- \`**Status:** ${declaredRaw}\` is not a legal Round-2 status.`,
-            `- The legal set is ${ROUND_2_LEGAL_STATUSES.map(status => `\`${status}\``).join(', ')}.`,
-            '',
-            '`Request Changes` is not among them: a round that dispositions everything is `Approved`,',
-            'and one leaving an item open is `Comment`, which keeps the ORIGINAL review authoritative.'
-        ])
-    }
-
-    if (stillOpen && declared !== 'comment') {
-        return round2StateCoherenceFailure([
-            `- The table carries a \`STILL_OPEN\` row while \`**Status:**\` reads "${statusMatch[1].trim()}".`,
-            '- A `STILL_OPEN` round keeps the ORIGINAL review authoritative, so its Status is `Comment`.',
-            '',
-            'Set `**Status:** Comment`, or disposition the open item as `ADDRESSED` / `DEFENDED` — whichever is true.'
-        ])
-    }
-
-    if (!stillOpen && declared === 'request changes') {
-        return round2StateCoherenceFailure([
-            '- Every prior action is dispositioned, yet `**Status:**` reads "Request Changes".',
-            '- A fully discharged round is `Approved` or `Comment`; it does not spend another round.',
-            '',
-            'Set `**Status:**` to the verdict the table already reached, or say which action is still open.'
-        ])
-    }
-
-    return null
+    return incoherence ? round2StateCoherenceFailure([
+        `- This Round 2 carries ${incoherence}.`, '', REMEDIES.ROUND_2_STATE_INCOHERENT
+    ]) : null
 }
 
 /**
@@ -2123,14 +2057,6 @@ const ROUND_2_DISPOSITION_ROW_PATTERN = /\|[^|\n]*\b(ADDRESSED|DEFENDED|STILL_OP
  * @type {RegExp}
  */
 const ROUND_2_STATUS_PATTERN = /^\*\*Status:\*\*[ \t]*(.+?)[ \t]*$/m;
-
-/**
- * The complete legal Round-2 Status set. `Request Changes` is deliberately absent: the coherence
- * rule refuses it on every branch, so offering it would be an enum carrying a value that can never
- * validate — the exact defect the round-2 template held before this change.
- * @type {String[]}
- */
-const ROUND_2_LEGAL_STATUSES = ['Approved', 'Approve+Follow-Up', 'Comment'];
 
 const ACTION_PACKET_HEADING_PATTERN = /Required\s+Actions?\b/i;
 const ACTION_PACKET_ITEM_PATTERN    = /^[ \t]*[-*][ \t]+\[[ \t]*\][ \t]*\S/;
