@@ -543,12 +543,13 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
                     repository: {
                         activationIssue: null,
                         pullRequest    : {
-                            body          : 'Resolves #1899',
-                            createdAt     : '2026-11-22T15:00:00Z',
-                            headRefOid    : REVIEWED_HEAD,
-                            id            : 'PR_kwDOUBzDFM1899',
-                            reviewDecision: 'REVIEW_REQUIRED',
-                            reviews       : {nodes: [], pageInfo: {hasPreviousPage: false}}
+                            authorAssociation: 'MEMBER',
+                            body             : 'Resolves #1899',
+                            createdAt        : '2026-11-22T15:00:00Z',
+                            headRefOid       : REVIEWED_HEAD,
+                            id               : 'PR_kwDOUBzDFM1899',
+                            reviewDecision   : 'REVIEW_REQUIRED',
+                            reviews          : {nodes: [], pageInfo: {hasPreviousPage: false}}
                         }
                     }
                 };
@@ -729,12 +730,13 @@ test.describe('PullRequestService.managePrReview — live mergeability gate on A
                             }
                         },
                         pullRequest: {
-                            body          : 'Resolves #1899',
-                            createdAt     : '2026-11-22T15:00:00Z',
-                            headRefOid    : REVIEWED_HEAD,
-                            id            : 'PR_kwDOUBzDFM1899',
-                            reviewDecision: 'CHANGES_REQUESTED',
-                            reviews       : {
+                            authorAssociation: 'MEMBER',
+                            body             : 'Resolves #1899',
+                            createdAt        : '2026-11-22T15:00:00Z',
+                            headRefOid       : REVIEWED_HEAD,
+                            id               : 'PR_kwDOUBzDFM1899',
+                            reviewDecision   : 'CHANGES_REQUESTED',
+                            reviews          : {
                                 nodes: [{
                                     id         : 'PRR_rc1',
                                     state      : 'CHANGES_REQUESTED',

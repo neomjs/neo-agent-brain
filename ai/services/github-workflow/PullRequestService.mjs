@@ -4,6 +4,19 @@ import {readFileSync}                     from 'fs';
 import path                               from 'path';
 import {promisify}                        from 'util';
 import Base                               from 'neo.mjs/src/core/Base.mjs';
+import {
+    EFFORT_PROFILE_ANCHOR,
+    EFFORT_PROFILES,
+    FOLLOW_UP_HINTS,
+    INVISIBLE_STRUCTURE_ANCHORS,
+    NUMERIC_METRIC_ANCHORS,
+    plainWordsMissing,
+    PREMISE_ANCHORS,
+    REMEDIES,
+    ROUND_2_FINAL_METRICS_HEADING,
+    ROUND_2_MICRO_EXEMPTION,
+    SKELETON_ANCHORS
+} from 'neo-agent-skills/pr-review-policy';
 import GraphqlService                     from './GraphqlService.mjs';
 import aiConfig                           from '../../mcp/server/github-workflow/config.mjs';
 import logger                             from '../../mcp/server/github-workflow/logger.mjs';
@@ -1452,41 +1465,8 @@ function getTemplateHeadingAnchorsByLabel(templatePath, labels, {
     return anchors;
 }
 
-/**
- * **Visible** evaluation-metric anchor substrings — checked AND named in the error response on miss.
- *
- * These 6 numeric `0-100` tags (`NUMERIC_PR_REVIEW_METRIC_ANCHORS`) plus categorical
- * `EFFORT_PROFILE_PR_REVIEW_ANCHOR` (`[EFFORT_PROFILE]`) are the 7 evaluation-metric tags from
- * `.agents/skills/pr-review/assets/pr-review-template.md` (cycle-1),
- * `.agents/skills/pr-review/assets/pr-review-followup-template.md` (exceptional cycle-N), and
- * `.agents/skills/pr-review/assets/pr-review-round-2-template.md` (Round-2 `Approved` / `Approve+Follow-Up`).
- *
- * Extension protocol: if the pr-review skill adds a new evaluation metric, append numeric `[NEW_TAG]`
- * strings to `NUMERIC_PR_REVIEW_METRIC_ANCHORS` (or categorical tags alongside
- * `EFFORT_PROFILE_PR_REVIEW_ANCHOR`) AND update the template files and `check-pr-review-body.mjs` in lockstep.
- */
-const NUMERIC_PR_REVIEW_METRIC_ANCHORS = Object.freeze([
-    '[ARCH_ALIGNMENT]',
-    '[CONTENT_COMPLETENESS]',
-    '[EXECUTION_QUALITY]',
-    '[PRODUCTIVITY]',
-    '[IMPACT]',
-    '[COMPLEXITY]'
-]);
-
-const EFFORT_PROFILE_PR_REVIEW_ANCHOR = '[EFFORT_PROFILE]';
-
-const VALID_PR_REVIEW_EFFORT_PROFILES = Object.freeze([
-    'Quick Win',
-    'Heavy Lift',
-    'Maintenance',
-    'Architectural Pillar'
-]);
-
-const ROUND_2_FINAL_METRICS_HEADING                  = '### 📊 Final Evaluation Metrics';
-const ROUND_2_MICRO_REVIEW_METRICS_EXEMPTION_PATTERN = /^[ \t]*(?:[-*][ \t]+)?N\/A[ \t]*(?:—|--|-)[ \t]*Cycle[ \t]+1[ \t]+was[ \t]+Micro-Review\.?[ \t]*$/i;
-const NUMERIC_PR_REVIEW_VALUE_AFTER_TAG_PATTERN      = /^[\s*_`]*:[\s*_`]*(\d{1,3})(?:\s*\/\s*100)?(?!\.\d)(?=$|[^0-9A-Za-z_])/;
-const EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN         = new RegExp(`^[\\s*_\`]*:[\\s*_\`]*(${VALID_PR_REVIEW_EFFORT_PROFILES.join('|')})(?=$|[^0-9A-Za-z_])`);
+const NUMERIC_PR_REVIEW_VALUE_AFTER_TAG_PATTERN = /^[\s*_`]*:[\s*_`]*(\d{1,3})(?:\s*\/\s*100)?(?!\.\d)(?=$|[^0-9A-Za-z_])/;
+const EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN    = new RegExp(`^[\\s*_\`]*:[\\s*_\`]*(${EFFORT_PROFILES.join('|')})(?=$|[^0-9A-Za-z_])`);
 
 /**
  * @summary Returns a review body's lines outside fenced code blocks, split on CR/LF.
@@ -1520,7 +1500,7 @@ function unfencedPrReviewLines(body) {
  * @returns {Boolean}
  */
 function hasRound2MicroReviewMetricsExemption(body) {
-    return unfencedPrReviewLines(body).some(line => ROUND_2_MICRO_REVIEW_METRICS_EXEMPTION_PATTERN.test(line))
+    return unfencedPrReviewLines(body).some(line => ROUND_2_MICRO_EXEMPTION.test(line))
 }
 
 /**
@@ -1533,7 +1513,7 @@ function parsePrReviewEvaluationMetrics(body) {
           missingVisible = [],
           parsed         = {};
 
-    for (const tag of NUMERIC_PR_REVIEW_METRIC_ANCHORS) {
+    for (const tag of NUMERIC_METRIC_ANCHORS) {
         const matching = lines.filter(line => line.includes(tag));
 
         if (matching.length === 0) {
@@ -1560,15 +1540,15 @@ function parsePrReviewEvaluationMetrics(body) {
         }
     }
 
-    const profileLines = lines.filter(line => line.includes(EFFORT_PROFILE_PR_REVIEW_ANCHOR));
+    const profileLines = lines.filter(line => line.includes(EFFORT_PROFILE_ANCHOR));
 
     if (profileLines.length === 0) {
-        missingVisible.push(EFFORT_PROFILE_PR_REVIEW_ANCHOR)
+        missingVisible.push(EFFORT_PROFILE_ANCHOR)
     } else {
         let matchedProfile = null;
 
         for (const line of profileLines) {
-            const after = line.slice(line.indexOf(EFFORT_PROFILE_PR_REVIEW_ANCHOR) + EFFORT_PROFILE_PR_REVIEW_ANCHOR.length),
+            const after = line.slice(line.indexOf(EFFORT_PROFILE_ANCHOR) + EFFORT_PROFILE_ANCHOR.length),
                   match = EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN.exec(after);
 
             if (match) {
@@ -1578,7 +1558,7 @@ function parsePrReviewEvaluationMetrics(body) {
         }
 
         if (matchedProfile === null) {
-            missingVisible.push(`${EFFORT_PROFILE_PR_REVIEW_ANCHOR}: ${VALID_PR_REVIEW_EFFORT_PROFILES.join(' | ')}`)
+            missingVisible.push(`${EFFORT_PROFILE_ANCHOR}: ${EFFORT_PROFILES.join(' | ')}`)
         } else {
             parsed.EFFORT_PROFILE = matchedProfile
         }
@@ -1589,67 +1569,6 @@ function parsePrReviewEvaluationMetrics(body) {
         missingVisible
     }
 }
-
-/**
- * **Invisible** template-anchor substrings — checked SILENTLY; NOT named in the error response
- * on miss. Defeats Goodhart anchor-stuffing while preserving useful diagnostics for visible misses.
- *
- * **Failure-mode the invisible layer prevents**:
- * A sophisticated agent receives the visible-list error, hallucinates a body that contains
- * exactly the named visible anchors but omits the actual template structure (e.g., bare
- * `### Strategic-Fit` heading without `Decision`, `### Metrics` without proper structure).
- * Visible-only validation passes the malformed body. The invisible layer catches this by
- * checking structural anchors that span both cycle-1 and cycle-followup templates.
- *
- * **Observed failure mode**: a malformed review can contain all visible metric tags while missing
- * `Depth Floor`, `Required Actions`, and `Strategic-Fit Decision` structure. These 3 substrings
- * empirically distinguish a structurally-correct review from a metric-tag-stuffed hallucination.
- *
- * **Why these specific substrings**:
- * - `Depth Floor` — cycle-1 has `🔬 Depth Floor`, cycle-followup has `Delta Depth Floor`. Both contain the substring.
- * - `Required Actions` — both cycle-1 (`📋 Required Actions`) and cycle-followup carry the literal heading.
- * - `Strategic-Fit Decision` — cycle-1 (`🪜 Strategic-Fit Decision`) and cycle-followup (`Strategic-Fit Decision`)
- *   both include the word `Decision`. Hallucinated headings that drop `Decision` fail this check.
- *
- * **Asymmetry that makes this work**:
- * - Author who reads `.agents/skills/pr-review/SKILL.md` and follows the template → all checks pass
- * - Author who hallucinates from the visible-list error → fails invisible check, retries
- * - Author who enumerates `## ` headings to anchor-stuff → fails because the invisible substrings
- *   require specific phrasing (e.g., `Decision` postfix on `Strategic-Fit`) that's hard to guess
- *   without reading the actual template
- *
- * **Discoverability vs. invisibility tension**: this list IS the substrate; future maintainers
- * editing this constant must understand the invisibility rationale. Hence this docstring. The
- * list is NOT documented in error responses, public README, or skill-file enumerations — only
- * here in the validator's source, where modification requires explicit awareness.
- *
- * **Maintenance protocol**: if the pr-review template adds or renames a structural section,
- * update this array to point at substrings that still distinguish valid from invalid bodies.
- * Tests in `PullRequestService.spec.mjs` assert behavior without naming invisible anchors in
- * prose; they import this constant by reference.
- */
-const INVISIBLE_PR_REVIEW_ANCHORS = [
-    'Depth Floor',
-    'Required Actions',
-    'Strategic-Fit Decision'
-];
-
-/**
- * REQUIRED premise-snapshot anchors — every agent PR review must carry all four. The fourth,
- * **Premise Coherence**, forces the value-coherence verdict ("does this PR's premise cohere with our
- * core values?") that fit-shape review skips — a green checklist over a wrong premise is theater.
- * The forcing-function raises the floor by forcing ARTICULATION, not depth: the field is satisfied
- * by a specific verdict ("coheres: lead stays facilitator-not-delegator" / "conflicts: adds
- * surveillance vs flat-peer-team") OR a scoped "N/A — no value-surface (scope: ...)" for a trivial
- * PR with no value-surface (the marginal-value skip). Match the distinctive bold template labels,
- * not bare prose, so incidental phrases do not satisfy the gate.
- */
-const REQUIRED_PR_REVIEW_PREMISE_ANCHORS = [
-    {label: 'Inputs Read Before Patch',  token: '**Inputs Read Before Patch:**'},
-    {label: 'Expected Solution Shape',   token: '**Expected Solution Shape:**'},
-    {label: 'Patch Verdict',             token: '**Patch Verdict:**'},
-    {label: 'Premise Coherence',         token: '**Premise Coherence:**'}
-];
 
 const PR_REVIEW_ORIGIN_SESSION_PATTERN = /^\s*[*-]\s+\*\*Origin Session ID:\*\*\s+[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\s*$/im;
 
@@ -1674,7 +1593,7 @@ function selectedPrReviewTemplatePath(body) {
     if (isRound2PrReview(body))     return PR_REVIEW_ROUND_2_TEMPLATE_PATH;
     if (isMicroDeltaPrReview(body)) return PR_REVIEW_MICRO_DELTA_TEMPLATE_PATH;
 
-    if (FOLLOWUP_PR_REVIEW_SHAPE_HINTS.some(anchor => body.includes(anchor))) {
+    if (FOLLOW_UP_HINTS.some(anchor => body.includes(anchor))) {
         return PR_REVIEW_FOLLOWUP_TEMPLATE_PATH
     }
 
@@ -2302,21 +2221,6 @@ function collectDemandedActionItems(body) {
     return items
 }
 
-const FOLLOWUP_PR_REVIEW_SHAPE_HINTS = [
-    '# PR Review Follow-Up',
-    '**Cycle:**',
-    '### ⚓ Prior Review Anchor',
-    '### 🔁 Delta Scope',
-    '### Prior Review Anchor',
-    '### Delta Scope',
-    '### ✅ Previous Required Actions Audit',
-    '### Previous Required Actions Audit',
-    '### 🔬 Delta Depth Floor',
-    '### Delta Depth Floor',
-    '### 📊 Metrics Delta',
-    '### Metrics Delta'
-];
-
 const MICRO_DELTA_PR_REVIEW_SHAPE_HINTS = [
     '# Pull Request Micro-Delta Review',
     '### State Vector',
@@ -2345,25 +2249,6 @@ function getRound2PrReviewTemplateSkeletonAnchors() {
     })
 }
 
-const MICRO_DELTA_PR_REVIEW_TEMPLATE_SKELETON_ANCHORS = [
-    '# Pull Request Micro-Delta Review',
-    '> **Context:**',
-    '### State Vector',
-    '- **Target SHA:**',
-    '- **Origin Session ID:**',
-    '- **Current reviewDecision:**',
-    '- **Semantic Status:**',
-    '- **CI Status:**',
-    '- **Remaining Blocker Class:**',
-    '- **Measured Discussion Cost:**',
-    '### Micro-Delta Focus',
-    '*Only defects classified as `mechanical-hygiene` or `metadata-drift` are reviewed here.*',
-    '### Verdict',
-    '**APPROVED**',
-    '**COMMENTED CLOSURE**',
-    '**MAINTAINER POLISH FAST PATH APPLIED**'
-];
-
 const MICRO_DELTA_REVIEW_BLOCKER_CLASS_PATTERN = /(?:^|[^\w-])(mechanical-hygiene|metadata-drift)(?:$|[^\w-])/i;
 const MICRO_DELTA_COMMENTED_CLOSURE_PATTERN    = /^\s*-\s*\[[xX]\]\s*\*\*COMMENTED CLOSURE\*\*/m;
 const MICRO_DELTA_CLOSURE_PACKET_FIELDS        = [
@@ -2383,16 +2268,6 @@ const MICRO_DELTA_CLOSURE_PACKET_FIELDS        = [
 // (human merge gate + peer review), a wrongly-rejected valid micro-review is the theater this tier removes.
 const MICRO_REVIEW_PR_REVIEW_SHAPE_HINTS = [
     '# PR Micro-Review'
-];
-
-const MICRO_REVIEW_PR_REVIEW_TEMPLATE_SKELETON_ANCHORS = [
-    '# PR Micro-Review',
-    '**Class:**',
-    '**Verdict:**',
-    '**Glance:**',
-    // The canonical origin-session line shape shared with every other review form, so provenance
-    // stays mechanically checkable on the light path too.
-    '- **Origin Session ID:**'
 ];
 
 const MICRO_REVIEW_CLASS_PATTERN = /(?:^|[^\w-])(micro|contained|mechanical)(?:$|[^\w-])/i;
@@ -2425,7 +2300,7 @@ function getPrReviewTemplateSkeletonMisses(body) {
         return getRound2PrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor));
     }
 
-    const hasFollowupShape = FOLLOWUP_PR_REVIEW_SHAPE_HINTS.some(anchor => body.includes(anchor));
+    const hasFollowupShape = FOLLOW_UP_HINTS.some(anchor => body.includes(anchor));
 
     if (hasFollowupShape) {
         return getFollowupPrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor));
@@ -2463,7 +2338,7 @@ function isMicroDeltaPrReview(body) {
  * @returns {String[]} Missing Micro-Delta anchors or state constraints.
  */
 function getMicroDeltaPrReviewTemplateMisses(body) {
-    const misses = MICRO_DELTA_PR_REVIEW_TEMPLATE_SKELETON_ANCHORS
+    const misses = SKELETON_ANCHORS['micro-delta']
         .filter(anchor => !body.includes(anchor));
 
     if (!hasValidPrReviewOriginSession(body)) {
@@ -2518,7 +2393,7 @@ function getRound2PrReviewTemplateValidationFailure(body) {
         missing  = getRound2PrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor)),
         // Heading presence alone is no gate: a body carrying the four headings, no cited review, no
         // origin, and an invented action label has zero missing anchors. That is the anti-Goodhart
-        // failure this file already knows about: `INVISIBLE_PR_REVIEW_ANCHORS` exists precisely because
+        // failure this file already knows about: `INVISIBLE_STRUCTURE_ANCHORS` exists precisely because
         // a gate that names its anchors gets satisfied by writing them.
         //
         // A format gate cannot prove a disposition OCCURRED — that needs the cited review, and the
@@ -2649,9 +2524,9 @@ function getMicroDeltaPrReviewTemplateValidationFailure(body) {
  */
 function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDiagnostics = false} = {}) {
     const {missingVisible}        = parsePrReviewEvaluationMetrics(body);
-    const missingInvisible        = INVISIBLE_PR_REVIEW_ANCHORS        .filter(anchor => !body.includes(anchor));
+    const missingInvisible        = INVISIBLE_STRUCTURE_ANCHORS.filter(anchor => !body.includes(anchor));
     const missingTemplateSkeleton = getPrReviewTemplateSkeletonMisses(body);
-    const missingPremiseSnapshot  = REQUIRED_PR_REVIEW_PREMISE_ANCHORS
+    const missingPremiseSnapshot  = PREMISE_ANCHORS
         .filter(anchor => !body.includes(anchor.token))
         .map(anchor => anchor.label);
     const missingOriginSession = hasValidPrReviewOriginSession(body)
@@ -2758,7 +2633,7 @@ function isMicroReview(body) {
  * @returns {String[]} Missing anchors or the class-assertion constraint.
  */
 function getMicroReviewTemplateMisses(body) {
-    const misses = MICRO_REVIEW_PR_REVIEW_TEMPLATE_SKELETON_ANCHORS
+    const misses = SKELETON_ANCHORS.micro
         .filter(anchor => !body.includes(anchor));
 
     const classLine = body.split('\n').find(line => line.includes('**Class:**')) || '';
@@ -4635,6 +4510,8 @@ class PullRequestService extends Base {
      *   - `REQUEST_CHANGES` → `REQUEST_CHANGES`
      *   - `COMMENT`         → `COMMENT`
      *
+     * An `APPROVED` review of an outside author's pull request must carry one `In plain words:` line (`PLAIN_WORDS_MISSING`).
+     *
      * @param {Object} options
      * @param {String} options.action           Either `'create'` or `'update'`.
      * @param {Number} [options.pr_number]      The pull request number (required for `create`).
@@ -4775,6 +4652,18 @@ class PullRequestService extends Base {
                 let submissionBody = body;
 
                 if (event === 'APPROVE') {
+                    if (plainWordsMissing({
+                        body,
+                        pullRequest: {authorAssociation: pullRequest.authorAssociation, authorType: pullRequest.author?.__typename},
+                        state      : 'APPROVED'
+                    })) {
+                        return {
+                            error  : 'Bad Request',
+                            message: REMEDIES.PLAIN_WORDS_MISSING,
+                            code   : 'PLAIN_WORDS_MISSING'
+                        }
+                    }
+
                     const followUpOwnershipFailure = getApproveFollowUpOwnershipFailure({
                         body,
                         // Read from the PR body in the SAME projection already fetched above, so

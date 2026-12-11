@@ -2208,7 +2208,7 @@ function judgeAgentReview({
 }) {
     const envelope = {
         budgetActivation: {base: 'dev', closingPullRequests, issue: 15257},
-        pullRequest     : {createdAt, number: 13910},
+        pullRequest     : {authorAssociation: 'MEMBER', authorType: 'User', createdAt, number: 13910},
         repository      : 'neomjs/neo',
         review          : {body, id: 1391001, reviewer, state}
     };
@@ -2296,7 +2296,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         return error;
     };
 
-    /** @summary Supplies create-side acquisition only; updates keep their ordinary query path without a family source. */
+    /** @summary Supplies create-side acquisition only; updates keep their ordinary query path without a family source. A pull request is a MEMBER's unless a case names its association. */
     const manageReview = (options, overrides = {}) => options.action !== 'create'
         ? PullRequestService.managePrReview(options, overrides)
         : PullRequestService.managePrReview(options, {
@@ -2312,8 +2312,8 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         query           : async (...args) => {
             const result = await GraphqlService.query(...args);
             if (!result || typeof result !== 'object') return result;
-            const withActors = repository => repository && Object.hasOwn(repository, 'pullRequest')
-                ? {...repository, pullRequest: fixturePullRequestActors(repository.pullRequest)} : repository;
+            const withActors = repository => repository?.pullRequest
+                ? {...repository, pullRequest: fixturePullRequestActors({authorAssociation: 'MEMBER', ...repository.pullRequest})} : repository;
             return {...result,
                 viewer: Object.hasOwn(result, 'viewer') ? result.viewer : fixtureActor(submittingLogin),
                 ...(result.repository ? {repository: withActors(result.repository)} : {}),
@@ -2325,7 +2325,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
     // Compact review body that passes BOTH layers of the tool-boundary template-anchor validator:
     // - VISIBLE layer: the 7 evaluation-metric tags from pr-review-template.md / pr-review-followup-template.md
     // - INVISIBLE layer: structural anchors NOT enumerated in error responses; see
-    //   `INVISIBLE_PR_REVIEW_ANCHORS` constant in `ai/services/github-workflow/PullRequestService.mjs`
+    //   `INVISIBLE_STRUCTURE_ANCHORS` in `neo-agent-skills/pr-review-policy`
     //   for the canonical list. Tests deliberately compose this constant with structural substrings
     //   present (rather than naming the invisible-list in test prose) to avoid leaking the safeguard
     //   into discovery surfaces while still asserting behavior.
@@ -3420,6 +3420,66 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         expect(result.code).toBe('PR_REVIEW_STATE_VALIDATION_FAILED');
         expect(result.message).toContain('Invalid acknowledgment disposition(s): @neo-gpt-euclid');
     });
+
+    // An outside author's merge page takes its headline from the approval's one `In plain words:` line, so the
+    // managed path refuses an outside approval without it. Team authors, bots and every other state owe none.
+    for (const {name, pullRequest, state = 'APPROVED', body = VALID_REVIEW_BODY, refused = false} of [{
+        name       : 'an outside author\'s approval without the line is refused before submit',
+        pullRequest: {authorAssociation: 'FIRST_TIME_CONTRIBUTOR'},
+        refused    : true
+    }, {
+        name       : 'an outside author\'s approval with the line is submitted',
+        pullRequest: {authorAssociation: 'FIRST_TIME_CONTRIBUTOR'},
+        body       : `In plain words: You can now drag a card between windows.\n\n${VALID_REVIEW_BODY}`
+    }, {
+        name       : 'a MEMBER author\'s approval needs no line',
+        pullRequest: {authorAssociation: 'MEMBER'}
+    }, {
+        name       : 'a Bot author\'s approval needs no line',
+        pullRequest: {authorAssociation: 'CONTRIBUTOR', author: {__typename: 'Bot', login: 'dependabot'}}
+    }, {
+        name       : 'an outside author\'s Request Changes needs no line',
+        pullRequest: {authorAssociation: 'FIRST_TIME_CONTRIBUTOR'},
+        state      : 'REQUEST_CHANGES',
+        body       : VALID_ORDINARY_REQUEST_CHANGES_BODY
+    }, {
+        name       : 'an outside author\'s comment needs no line',
+        pullRequest: {authorAssociation: 'FIRST_TIME_CONTRIBUTOR'},
+        state      : 'COMMENT'
+    }]) {
+        test(`the plain-words gate: ${name}`, async () => {
+            let selection = '',
+                submitted = 0;
+
+            GraphqlService.query = async query => {
+                if (query.includes('GetPullRequestId')) {
+                    selection = query;
+                    return pullRequestLookup(pullRequest)
+                }
+
+                if (query.includes('AddPullRequestReview')) {
+                    submitted++;
+                    return {addPullRequestReview: {pullRequestReview: REVIEW_NODE}}
+                }
+
+                return null
+            };
+
+            let result = await manageReview({action: 'create', pr_number: 2264, state, body});
+
+            expect(selection).toContain('authorAssociation');
+            expect(selection).toMatch(/\bauthor\s*\{\s*__typename\s*\}/);
+
+            if (refused) {
+                expect(result).toMatchObject({code: 'PLAIN_WORDS_MISSING', error: 'Bad Request'});
+                expect(result.message).toContain('In plain words:')
+            } else {
+                expect(result.error, result.message).toBeUndefined()
+            }
+
+            expect(submitted).toBe(refused ? 0 : 1)
+        });
+    }
 
     test('action:create + state:REQUEST_CHANGES → state enum maps to REQUEST_CHANGES event', async () => {
         // Mock returns CHANGES_REQUESTED state to mirror real GitHub semantics
