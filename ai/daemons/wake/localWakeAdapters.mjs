@@ -965,7 +965,8 @@ export function processAutomationIdLines(indent = '  ') {
  *   record right before Cmd+N and refuses the keystroke when another session holds the seat, when the
  *   record cannot be read, or when a record appeared where none was.
  * @param {String|null} [options.freshSessionModel] With a `freshSessionShortcut`, the seat's last-run model: the
- *   script types `/model <id>` and Return in the fresh session, before the prompt.
+ *   script types `/model <id>` and Return in the fresh session after the draft is cut, before the prompt is pasted.
+ *   It cannot see whether the app accepted the id; the seat model guard blocks a first prompt on another family.
  * @param {Number|null} [options.instancePid] Resolved Unix PID when instance-addressed.
  * @param {String} [options.tabShortcut] Command-key shortcut for the harness tab.
  * @returns {String[]} `osascript` argv fragments ending with the digest.
@@ -1082,15 +1083,15 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
             args.push('-e', '      keystroke "z" using command down', '-e', '      delay 0.2');
         }
     }
-    if (freshSessionShortcut && freshSessionModel) {
-        args.push(
-            '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before model command")',
-            '-e', `      keystroke "/model ${escapeAppleScript(freshSessionModel)}"`,
-            '-e', '      delay 0.3',
-            '-e', '      key code 36',
-            '-e', '      delay 1.5'
-        );
-    }
+    // Typed after the draft is cut and before the prompt is pasted: the composer is empty, so the command's
+    // Return submits nothing of the person's.
+    const modelCommandLines = freshSessionShortcut && freshSessionModel ? [
+        '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before model command")',
+        '-e', `      keystroke "/model ${escapeAppleScript(freshSessionModel)}"`,
+        '-e', '      delay 0.3',
+        '-e', '      key code 36',
+        '-e', '      delay 1.5'
+    ] : [];
 
     args.push(
         '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before prompt clear")',
@@ -1112,6 +1113,7 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
         '-e', '  my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before wake paste")',
         '-e', '  tell application "System Events"',
         ...resolveTargetProcessLines('    ', addressedProcess),
+        ...modelCommandLines,
         '-e', '      keystroke "v" using command down',
         '-e', '      delay 0.5',
         ...(appName === 'Antigravity'
