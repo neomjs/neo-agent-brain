@@ -555,6 +555,40 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
         expect(wake.some(arg => String(arg).includes('keystroke "n"'))).toBe(false);
         expect([...rotation.slice(0, fresh - 1), ...rotation.slice(fresh + 3)]).toEqual(wake)
     });
+
+    test('a rotation with a recorded model types /model <id> after the draft is cut and before the prompt is pasted, and nothing else changes', () => {
+        const base  = {appName: 'Claude', digest: 'boot', instancePid: 4242, freshSessionShortcut: 'n', focusSeedSequence: 'r-undo'},
+              plain = buildOsascriptArgs(base).map(String),
+              lines = buildOsascriptArgs({...base, freshSessionModel: 'claude-opus-5-5'}).map(String),
+              model = lines.indexOf('      keystroke "/model claude-opus-5-5"');
+
+        expect(plain.some(line => line.includes('/model'))).toBe(false);
+        // A draft left in the composer is in the clipboard before the command's Return, never submitted with it.
+        expect(model).toBeGreaterThan(lines.indexOf('      keystroke "x" using command down'));
+        expect(model).toBeGreaterThan(lines.indexOf('    set userInput to the clipboard as string'));
+        expect(model).toBeLessThan(lines.indexOf('      keystroke "v" using command down'));
+        expect(lines[model - 2]).toBe('      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before model command")');
+        expect(lines[model + 4]).toBe('      key code 36');
+        expect([...lines.slice(0, model - 3), ...lines.slice(model + 7)]).toEqual(plain)
+    });
+
+    test('the adapter reads the last-run model from the seat\'s own instance home, for a Claude rotation addressed by it', async () => {
+        const asked   = [],
+              calls   = [],
+              effects = quietEffects({
+                  readSeatLastRunModel: dir => { asked.push(dir); return 'claude-opus-5-5' },
+                  spawnAsync          : async (command, args) => { calls.push(args.map(String)); return '' }
+              });
+
+        await dispatchLocalWake(rotationRecord(), effects);
+
+        expect(asked).toEqual(['/seats/neo-opus-ada/claude-desktop']);
+        expect(calls.find(args => args.some(arg => arg.includes('keystroke "v"')))).toContain('      keystroke "/model claude-opus-5-5"');
+
+        await dispatchLocalWake(rotationRecord({meta: {addressType: 'pid', instanceAddress: '4242'}}), effects);
+
+        expect(asked).toHaveLength(1)
+    });
 });
 
 test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {

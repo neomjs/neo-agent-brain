@@ -20,6 +20,7 @@ import {
 } from './instanceResolver.mjs';
 import {withOutboxLock}       from './outboxLock.mjs';
 import {readProcessStartTime} from '../../services/shared/processStartTime.mjs';
+import {readSeatLastRunModel} from '../../scripts/lifecycle/hooks/claude/seatModelGuardHook.mjs';
 import {
     ROTATION_ABORTED,
     ROTATION_ACTIVATION_LOST,
@@ -282,6 +283,7 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         platform        : process.platform,
         readHumanIdleMs,
         readScreenLocked,
+        readSeatLastRunModel,
         resolveGuiInstancePid,
         spawnAsync,
         ...dependencies
@@ -826,6 +828,10 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
         // An absolute cutoff, so a child process that starts late cannot move it.
         freshSessionCutoffSec: rotation ? Math.floor(rotationDeadline(record) / 1000) : null,
         freshSessionHolder   : rotation ? effects.rotationHolder || null : null,
+        // The fresh session opens on the account's last pick; the seat continues on the model it last ran.
+        freshSessionModel    : rotation && appName === 'Claude' && addressType === 'userDataDir'
+            ? effects.readSeatLastRunModel?.(instanceAddress) ?? null
+            : null,
         instancePid,
         tabShortcut          : resolvedMeta.tabShortcut
     });
@@ -958,11 +964,14 @@ export function processAutomationIdLines(indent = '  ') {
  *   the session that held it at the rotation's first attempt (`null`: no record then). The script re-reads the
  *   record right before Cmd+N and refuses the keystroke when another session holds the seat, when the
  *   record cannot be read, or when a record appeared where none was.
+ * @param {String|null} [options.freshSessionModel] With a `freshSessionShortcut`, the seat's last-run model: the
+ *   script types `/model <id>` and Return in the fresh session after the draft is cut, before the prompt is pasted.
+ *   It cannot see whether the app accepted the id; the seat model guard blocks a first prompt on another family.
  * @param {Number|null} [options.instancePid] Resolved Unix PID when instance-addressed.
  * @param {String} [options.tabShortcut] Command-key shortcut for the harness tab.
  * @returns {String[]} `osascript` argv fragments ending with the digest.
  */
-export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequence, freshSessionShortcut = null, freshSessionCutoffSec = null, freshSessionHolder = null, instancePid, tabShortcut}) {
+export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequence, freshSessionShortcut = null, freshSessionCutoffSec = null, freshSessionHolder = null, freshSessionModel = null, instancePid, tabShortcut}) {
     const fencedFreshSession = Boolean(freshSessionShortcut) && Number.isFinite(freshSessionCutoffSec);
     const escapedAppName     = escapeAppleScript(appName);
     const targetPid          = instancePid ? String(instancePid) : '';
@@ -1074,6 +1083,15 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
             args.push('-e', '      keystroke "z" using command down', '-e', '      delay 0.2');
         }
     }
+    // Typed after the draft is cut and before the prompt is pasted: the composer is empty, so the command's
+    // Return submits nothing of the person's.
+    const modelCommandLines = freshSessionShortcut && freshSessionModel ? [
+        '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before model command")',
+        '-e', `      keystroke "/model ${escapeAppleScript(freshSessionModel)}"`,
+        '-e', '      delay 0.3',
+        '-e', '      key code 36',
+        '-e', '      delay 1.5'
+    ] : [];
 
     args.push(
         '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before prompt clear")',
@@ -1095,6 +1113,7 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
         '-e', '  my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before wake paste")',
         '-e', '  tell application "System Events"',
         ...resolveTargetProcessLines('    ', addressedProcess),
+        ...modelCommandLines,
         '-e', '      keystroke "v" using command down',
         '-e', '      delay 0.5',
         ...(appName === 'Antigravity'
