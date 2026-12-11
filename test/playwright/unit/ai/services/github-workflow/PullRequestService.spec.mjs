@@ -4921,6 +4921,15 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         expect(graphqlCallCount).toBe(2);
     });
 
+    test('#2273: a follow-up body without its Required Actions heading is refused', () => {
+        // "Previous Required Actions Audit" precedes it in the template, so a first-match lookup took that heading.
+        const result = PullRequestService.validatePrReviewBody({
+            body: VALID_FOLLOWUP_REVIEW_BODY.replace('### 📋 Required Actions\n', '')
+        });
+
+        expect(result.valid, 'the follow-up skeleton requires its Required Actions heading').toBe(false)
+    });
+
     test('#13910: accepts documented Micro-Delta review without full metric anchors', async () => {
         let graphqlCallCount = 0;
         GraphqlService.query = async (queryString) => {
