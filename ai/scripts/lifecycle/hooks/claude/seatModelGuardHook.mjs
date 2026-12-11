@@ -71,6 +71,8 @@ export function modelFamily(model) {
 
 /**
  * @summary The app's user-data directory: the parent of the folder the app keeps its bundled CLI in.
+ *
+ * Only folders count: an executable that happens to be named `claude-code` is no CLI folder.
  * @param {*} execPath `CLAUDE_CODE_EXECPATH`, e.g. `<userData>/claude-code/2.1.295/<hash>/claude.app/…` or
  * `<userData>/claude-code-fixed/b/claude.app/…`.
  * @returns {String|null}
@@ -80,7 +82,7 @@ export function resolveUserDataDir(execPath) {
 
     const
         parts = execPath.split(path.sep),
-        index = parts.findLastIndex(part => CLI_FOLDER.test(part));
+        index = parts.slice(0, -1).findLastIndex(part => CLI_FOLDER.test(part));
 
     return index > 0 && parts.slice(0, index).join(path.sep) || null
 }

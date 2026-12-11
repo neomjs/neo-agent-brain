@@ -120,6 +120,11 @@ test('the user-data dir comes from the app\'s claude-code-fixed slot layout as w
         .toBe('/Users/x/claude-code-notes/harness/claude-desktop')
 });
 
+test('an executable named claude-code is no CLI folder, alone or inside a slot', () => {
+    expect(resolveUserDataDir('/usr/local/bin/claude-code')).toBeNull();
+    expect(resolveUserDataDir('/seat/claude-code-fixed/a/claude-code')).toBe('/seat')
+});
+
 test('the record counts only when its cliSessionId joins the hook session and its id is a host session id', () => {
     const {userData} = seat();
 
