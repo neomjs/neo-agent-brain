@@ -155,7 +155,7 @@ test('a Desktop helper window admits only the named fresh model on its seat unti
     await fs.writeFile(file,'{broken',{mode:0o600});
     expect(decide()).toBe('deny');
     expect(decide({model:'gpt-6-luna'})).toBe('allow');
-    await fs.writeFile(file, JSON.stringify(grant).replace('{','{"seat":"foreign",'));
+    await fs.writeFile(file, '{"seat":"foreign",' + JSON.stringify(grant).slice(1));
     expect(decide()).toBe('deny')
 });
 
