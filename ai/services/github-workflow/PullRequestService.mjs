@@ -1,6 +1,5 @@
 import {exec, execFile} from 'child_process';
 import {createHash}     from 'crypto';
-import {readFileSync}   from 'fs';
 import path             from 'path';
 import {promisify}      from 'util';
 import Base             from 'neo.mjs/src/core/Base.mjs';
@@ -1320,152 +1319,6 @@ async function buildMergeReadinessProjection({
     return deepFreeze(result);
 }
 
-const FULL_PR_REVIEW_TEMPLATE_SKELETON_LABELS = [
-    'PR Review Summary',
-    'Strategic-Fit Decision',
-    'Patch-Blind Premise Snapshot',
-    'Context & Graph Linking',
-    'Depth Floor',
-    'Graph Ingestion Notes',
-    'Required Actions',
-    'Evaluation Metrics'
-];
-
-// The EXCEPTIONAL-verdict template only: a validated Drop+Supersede or a guarded repair-minted
-// re-entry. `Delta Depth Floor` and `Metrics Delta` are gone from it deliberately — an ordinary
-// second round no longer reruns audits or re-scores metrics, so requiring those anchors here would
-// force the exceptional template back into the ordinary role the terminal-round decision removed.
-const FOLLOWUP_PR_REVIEW_TEMPLATE_SKELETON_LABELS = [
-    'PR Review Follow-Up',
-    'Patch-Blind Premise Snapshot',
-    'Strategic-Fit Decision',
-    'Prior Review Anchor',
-    'Delta Scope',
-    'Previous Required Actions Audit',
-    'Delta Depth Floor',
-    'Premise Falsifiers',
-    'Metrics Delta',
-    'Required Actions'
-];
-
-// Ordinary Round 2. Four anchors, because the shape IS the constraint: a disposition over the
-// Round-1 actions and nothing else. Adding a fifth here would re-admit the audit rerun this
-// template exists to refuse.
-const ROUND_2_PR_REVIEW_TEMPLATE_SKELETON_LABELS = [
-    'PR Review — Round 2',
-    'Anchor',
-    'Disposition',
-    'Verdict'
-];
-
-const FULL_PR_REVIEW_TEMPLATE_SKELETON_FALLBACK_BY_LABEL = Object.freeze({
-    'PR Review Summary'           : '# PR Review Summary',
-    'Strategic-Fit Decision'      : '### 🪜 Strategic-Fit Decision',
-    'Patch-Blind Premise Snapshot': '### 🧭 Patch-Blind Premise Snapshot',
-    'Context & Graph Linking'     : '### 🕸️ Context & Graph Linking',
-    'Depth Floor'                 : '### 🔬 Depth Floor',
-    'Graph Ingestion Notes'       : '### 🧠 Graph Ingestion Notes',
-    'Required Actions'            : '### 📋 Required Actions',
-    'Evaluation Metrics'          : '### 📊 Evaluation Metrics'
-});
-
-const FOLLOWUP_PR_REVIEW_TEMPLATE_SKELETON_FALLBACK_BY_LABEL = Object.freeze({
-    'PR Review Follow-Up'            : '# PR Review Follow-Up',
-    'Patch-Blind Premise Snapshot'   : '### 🧭 Patch-Blind Premise Snapshot',
-    'Strategic-Fit Decision'         : '### 🪜 Strategic-Fit Decision',
-    'Prior Review Anchor'            : '### ⚓ Prior Review Anchor',
-    'Delta Scope'                    : '### 🔁 Delta Scope',
-    'Previous Required Actions Audit': '### ✅ Previous Required Actions Audit',
-    'Delta Depth Floor'              : '### 🔬 Delta Depth Floor',
-    'Premise Falsifiers'             : '### 🔬 Premise Falsifiers',
-    'Metrics Delta'                  : '### 📊 Metrics Delta',
-    'Required Actions'               : '### 📋 Required Actions'
-});
-
-const ROUND_2_PR_REVIEW_TEMPLATE_SKELETON_FALLBACK_BY_LABEL = Object.freeze({
-    'PR Review — Round 2': '# PR Review — Round 2',
-    'Anchor'             : '### ⚓ Anchor',
-    'Disposition'        : '### 📋 Disposition',
-    'Verdict'            : '### 🔚 Verdict'
-});
-
-const templateHeadingAnchorCache = new Map();
-
-function getTemplateHeadingAnchors(templatePath, {projectRoot = aiConfig.projectRoot} = {}) {
-    return readFileSync(path.resolve(projectRoot, templatePath), 'utf8')
-        .split('\n')
-        .map(line => line.trim())
-        .filter(line => /^#{1,6}\s+/.test(line));
-}
-
-function fallbackTemplateHeadingAnchorsByLabel(labels, fallbackByLabel) {
-    return labels.map(label => {
-        const anchor = fallbackByLabel[label];
-
-        if (!anchor) {
-            throw new Error(`Missing fallback heading for '${label}'`);
-        }
-
-        return anchor;
-    });
-}
-
-function warnTemplateAnchorFallback(message, {log = logger} = {}) {
-    const warn = log?.warn || log?.error || (() => {});
-
-    warn.call(log, message);
-}
-
-function getTemplateHeadingAnchorsByLabel(templatePath, labels, {
-    fallbackByLabel,
-    log = logger,
-    projectRoot = aiConfig.projectRoot
-} = {}) {
-    const cacheKey = `${projectRoot}\u0000${templatePath}\u0000${labels.join('\u0000')}`;
-
-    if (templateHeadingAnchorCache.has(cacheKey)) {
-        return templateHeadingAnchorCache.get(cacheKey);
-    }
-
-    let headings;
-
-    try {
-        headings = getTemplateHeadingAnchors(templatePath, {projectRoot});
-    } catch (error) {
-        const anchors = fallbackTemplateHeadingAnchorsByLabel(labels, fallbackByLabel);
-
-        warnTemplateAnchorFallback(
-            `[PullRequestService] Falling back to built-in pr-review template anchors because ${templatePath} could not be read from '${projectRoot}': ${error.message}`,
-            {log}
-        );
-        templateHeadingAnchorCache.set(cacheKey, anchors);
-        return anchors;
-    }
-
-    const anchors = labels.map(label => {
-        const anchor = headings.find(line => line.includes(label));
-
-        if (anchor) {
-            return anchor;
-        }
-
-        const fallbackAnchor = fallbackByLabel[label];
-
-        if (!fallbackAnchor) {
-            throw new Error(`Missing '${label}' heading in ${templatePath}`);
-        }
-
-        warnTemplateAnchorFallback(
-            `[PullRequestService] Falling back to built-in pr-review heading '${label}' because ${templatePath} no longer exposes it.`,
-            {log}
-        );
-        return fallbackAnchor;
-    });
-
-    templateHeadingAnchorCache.set(cacheKey, anchors);
-    return anchors;
-}
-
 const NUMERIC_PR_REVIEW_VALUE_AFTER_TAG_PATTERN = /^[\s*_`]*:[\s*_`]*(\d{1,3})(?:\s*\/\s*100)?(?!\.\d)(?=$|[^0-9A-Za-z_])/;
 const EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN    = new RegExp(`^[\\s*_\`]*:[\\s*_\`]*(${EFFORT_PROFILES.join('|')})(?=$|[^0-9A-Za-z_])`);
 
@@ -2154,27 +2007,6 @@ const MICRO_DELTA_PR_REVIEW_SHAPE_HINTS = [
     '### Verdict'
 ];
 
-function getFullPrReviewTemplateSkeletonAnchors() {
-    return getTemplateHeadingAnchorsByLabel(PR_REVIEW_TEMPLATE_PATH, FULL_PR_REVIEW_TEMPLATE_SKELETON_LABELS, {
-        fallbackByLabel: FULL_PR_REVIEW_TEMPLATE_SKELETON_FALLBACK_BY_LABEL
-    });
-}
-
-function getFollowupPrReviewTemplateSkeletonAnchors() {
-    // `**Cycle:**` is no longer required. It asked which cycle number this was, and the terminal-round
-    // decision removed cycle NUMBERING as a concept: there is Round 1, one disposition round, and two
-    // named exceptional verdicts. A field whose only answer is "the exceptional one" measures nothing.
-    return getTemplateHeadingAnchorsByLabel(PR_REVIEW_FOLLOWUP_TEMPLATE_PATH, FOLLOWUP_PR_REVIEW_TEMPLATE_SKELETON_LABELS, {
-        fallbackByLabel: FOLLOWUP_PR_REVIEW_TEMPLATE_SKELETON_FALLBACK_BY_LABEL
-    })
-}
-
-function getRound2PrReviewTemplateSkeletonAnchors() {
-    return getTemplateHeadingAnchorsByLabel(PR_REVIEW_ROUND_2_TEMPLATE_PATH, ROUND_2_PR_REVIEW_TEMPLATE_SKELETON_LABELS, {
-        fallbackByLabel: ROUND_2_PR_REVIEW_TEMPLATE_SKELETON_FALLBACK_BY_LABEL
-    })
-}
-
 const MICRO_DELTA_REVIEW_BLOCKER_CLASS_PATTERN = /(?:^|[^\w-])(mechanical-hygiene|metadata-drift)(?:$|[^\w-])/i;
 const MICRO_DELTA_COMMENTED_CLOSURE_PATTERN    = /^\s*-\s*\[[xX]\]\s*\*\*COMMENTED CLOSURE\*\*/m;
 const MICRO_DELTA_CLOSURE_PACKET_FIELDS        = [
@@ -2223,16 +2055,16 @@ function getPrReviewTemplateSkeletonMisses(body) {
     // round against the exceptional template and demand sections it deliberately omits — the guard
     // would then refuse exactly the shape the terminal-round decision introduced.
     if (isRound2PrReview(body)) {
-        return getRound2PrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor));
+        return SKELETON_ANCHORS['round-2'].filter(anchor => !body.includes(anchor));
     }
 
     const hasFollowupShape = FOLLOW_UP_HINTS.some(anchor => body.includes(anchor));
 
     if (hasFollowupShape) {
-        return getFollowupPrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor));
+        return SKELETON_ANCHORS['follow-up'].filter(anchor => !body.includes(anchor));
     }
 
-    return getFullPrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor));
+    return SKELETON_ANCHORS.canonical.filter(anchor => !body.includes(anchor));
 }
 
 /**
@@ -2316,7 +2148,7 @@ function getMicroDeltaPrReviewTemplateMisses(body) {
  */
 function getRound2PrReviewTemplateValidationFailure(body) {
     const
-        missing  = getRound2PrReviewTemplateSkeletonAnchors().filter(anchor => !body.includes(anchor)),
+        missing  = SKELETON_ANCHORS['round-2'].filter(anchor => !body.includes(anchor)),
         // Heading presence alone is no gate: a body carrying the four headings, no cited review, no
         // origin, and an invented action label has zero missing anchors. That is the anti-Goodhart
         // failure this file already knows about: `INVISIBLE_STRUCTURE_ANCHORS` exists precisely because
