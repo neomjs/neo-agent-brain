@@ -1,6 +1,7 @@
 import {disclosedFamiliesOf} from '../graph/disclosedModelFamilies.mjs';
 import {
     collectAssistancePushRecords,
+    isGitHubWebFlow,
     lowerOid,
     nonOpenerCommitActors,
     normalizeCommitActor
@@ -23,6 +24,31 @@ const filePathsOf = files => new Set(
 );
 
 /**
+ * @summary Resolves a GraphQL commit's committer actor, accepting GitHub's verified `web-flow`
+ * signature fallback ONLY when `committer.user` is `null` on a `GitHub <noreply@github.com>` commit
+ * signed with a `VALID` `web-flow` (`19864447`) User signature. Every other unlinked committer fails closed.
+ * @param {Object} commit
+ * @returns {Object}
+ * @private
+ */
+function resolveGraphqlCommitterActor(commit) {
+    const committer = commit.committer;
+    if (committer?.user !== undefined) {
+        if (committer.user !== null) return normalizeCommitActor(committer.user);
+        if (committer.name === 'GitHub' && typeof committer.email === 'string' &&
+            committer.email.toLowerCase() === 'noreply@github.com' &&
+            commit.signature?.isValid === true && commit.signature?.state === 'VALID') {
+            const signer = normalizeCommitActor(commit.signature.signer);
+            if (signer.__typename === 'User' && signer.databaseId !== null && isGitHubWebFlow(signer)) {
+                return signer;
+            }
+        }
+        return normalizeCommitActor(null);
+    }
+    return normalizeCommitActor(committer);
+}
+
+/**
  * @summary Normalizes one GraphQL PullRequestCommit node into the shared pure commit shape.
  * @param {Object|null} node
  * @param {Object} [options]
@@ -34,16 +60,15 @@ export function normalizeGraphqlCommitNode(node, {includeMessage = false} = {}) 
     if (!commit || typeof commit !== 'object') return null;
 
     const
-        parentsConn   = commit.parents,
-        parentOids    = (Array.isArray(parentsConn?.nodes) ? parentsConn.nodes : []).map(p => lowerOid(p?.oid)).filter(Boolean),
-        authorActor   = commit.author?.user !== undefined ? commit.author.user : commit.author,
-        committerUser = commit.committer?.user !== undefined ? commit.committer.user : commit.committer;
+        parentsConn = commit.parents,
+        parentOids  = (Array.isArray(parentsConn?.nodes) ? parentsConn.nodes : []).map(p => lowerOid(p?.oid)).filter(Boolean),
+        authorActor = commit.author?.user !== undefined ? commit.author.user : commit.author;
 
     return {
         author       : normalizeCommitActor(authorActor),
         authoredDate : typeof commit.authoredDate === 'string' ? commit.authoredDate : null,
         committedDate: typeof commit.committedDate === 'string' ? commit.committedDate : null,
-        committer    : Object.hasOwn(commit, 'committer') ? normalizeCommitActor(committerUser) : null,
+        committer    : Object.hasOwn(commit, 'committer') ? resolveGraphqlCommitterActor(commit) : null,
         ...(commit.diffEvidence ? {diffEvidence: commit.diffEvidence} : {}),
         ...(includeMessage ? {message: typeof commit.message === 'string' ? commit.message : null} : {}),
         oid    : lowerOid(commit.oid),

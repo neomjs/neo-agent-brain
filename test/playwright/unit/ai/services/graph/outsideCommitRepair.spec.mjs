@@ -16,6 +16,7 @@ import {
     enrichOutsideCommitsWithDiffEvidence,
     extractPullRequestCommits
 } from '../../../../../../ai/services/github-workflow/outsideRepairEvidence.mjs';
+import {OUTSIDE_COMMIT_FIELDS}                                       from '../../../../../../ai/services/github-workflow/queries/pullRequestQueries.mjs';
 import {completeOutsideRepair, mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const
@@ -324,6 +325,73 @@ test.describe('ai/services/graph/outsideCommitRepair', () => {
             rest             : async () => Array.from({length: 100}, () => ({body: 'chat', author_association: 'NONE', user: {id: 99, login: 'outside-dev', type: 'User'}}))
         });
         expect(capped.assistanceReceiptsTruncated).toBe(true);
+    });
+
+    test('outsideRepairEvidence resolves verified GitHub web-flow GraphQL signatures while failing closed on unverified or mismatched identities (#2260)', async () => {
+        expect(OUTSIDE_COMMIT_FIELDS).toMatch(/committer\s*\{[\s\S]*\bname\b[\s\S]*\bemail\b[\s\S]*user\s*\{/);
+        expect(OUTSIDE_COMMIT_FIELDS).toMatch(/signature\s*\{[\s\S]*\bisValid\b[\s\S]*\bstate\b[\s\S]*signer\s*\{[\s\S]*__typename[\s\S]*login[\s\S]*databaseId/);
+
+        const
+            ghCommitter = {name: 'GitHub', email: 'noreply@github.com', user: null},
+            validSig    = {isValid: true, state: 'VALID', signer: WEB},
+            extracted   = extractPullRequestCommits({
+                totalCount: 2,
+                pageInfo  : {hasNextPage: false},
+                nodes     : [
+                    {commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: MERGE_BASE}]}, author: {user: OPENER}, committer: ghCommitter, signature: validSig}},
+                    {commit: {oid: OID_2, message: "Merge branch 'dev' into feat", parents: {totalCount: 2, nodes: [{oid: OID_1}, {oid: BASE}]}, author: {user: EMMY}, committer: ghCommitter, signature: validSig}}
+                ]
+            });
+
+        expect(extracted.commits[0].committer).toEqual({__typename: 'User', databaseId: '19864447', login: 'web-flow'});
+        expect(extracted.commits[1].committer).toEqual({__typename: 'User', databaseId: '19864447', login: 'web-flow'});
+        expect(commitHasNonOpenerActor(extracted.commits[0], OPENER, 'admitted')).toBe(false);
+
+        const restCalls = [];
+        const enriched  = await enrichOutsideCommitsWithDiffEvidence({
+            owner     : 'neomjs',
+            repo      : 'neo',
+            baseRefOid: BASE,
+            commits   : extracted.commits,
+            opener    : OPENER,
+            rest      : mockMergeRest({base: BASE, branchHead: OID_1, head: OID_2, mergeBase: MERGE_BASE, branchFile: 'contrib.mjs', baseFile: 'base-only.mjs', calls: restCalls})
+        });
+        expect(restCalls).toHaveLength(6);
+        expect(evaluateOutsideRepairCommits({
+            opener              : OPENER,
+            headRefOid          : OID_2,
+            commits             : enriched,
+            commitsComplete     : true,
+            commitsTotalCount   : 2,
+            resolveActorIdentity: resolveActor
+        })).toMatchObject({state: 'complete', commitCount: 2, contentRepairCommitOids: [], repairAuthorFamilies: [], repairAuthorIds: []});
+
+        const failClosedCases = [
+            ['missing signature', {author: {user: OPENER}, committer: ghCommitter, signature: null}],
+            ['invalid signature', {author: {user: OPENER}, committer: ghCommitter, signature: {isValid: false, state: 'INVALID', signer: WEB}}],
+            ['non-VALID state', {author: {user: OPENER}, committer: ghCommitter, signature: {isValid: true, state: 'EXPIRED_KEY', signer: WEB}}],
+            ['non-web-flow signer', {author: {user: OPENER}, committer: ghCommitter, signature: {isValid: true, state: 'VALID', signer: EMMY}}],
+            ['wrong signer databaseId', {author: {user: OPENER}, committer: ghCommitter, signature: {isValid: true, state: 'VALID', signer: {__typename: 'User', databaseId: 999, login: 'web-flow'}}}],
+            ['missing signer databaseId', {author: {user: OPENER}, committer: ghCommitter, signature: {isValid: true, state: 'VALID', signer: {__typename: 'User', login: 'web-flow'}}}],
+            ['wrong committer name', {author: {user: OPENER}, committer: {name: 'Other', email: 'noreply@github.com', user: null}, signature: validSig}],
+            ['wrong committer email', {author: {user: OPENER}, committer: {name: 'GitHub', email: 'other@example.com', user: null}, signature: validSig}],
+            ['missing author with valid web-flow sig', {author: {user: null}, committer: ghCommitter, signature: validSig}]
+        ];
+        for (const [label, fields] of failClosedCases) {
+            const parsed = extractPullRequestCommits({
+                totalCount: 1,
+                pageInfo  : {hasNextPage: false},
+                nodes     : [{commit: {oid: OID_1, message: 'feat: opener', parents: {totalCount: 1, nodes: [{oid: BASE}]}, ...fields}}]
+            });
+            expect(evaluateOutsideRepairCommits({
+                opener              : OPENER,
+                headRefOid          : OID_1,
+                commits             : parsed.commits,
+                commitsComplete     : true,
+                commitsTotalCount   : 1,
+                resolveActorIdentity: resolveActor
+            }), label).toMatchObject({state: 'unavailable', code: 'repair-commit-identity-unavailable'});
+        }
     });
 
     test('outsideCommitRepair.mjs and openWorkHolder.mjs import zero Node-only modules for Fleet browser safety', () => {

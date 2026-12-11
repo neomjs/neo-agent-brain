@@ -502,7 +502,7 @@ export const OPEN_WORK_QUERY_COSTS = Object.freeze([
     Object.freeze({queryHash: 'b5ff22d235e6f55be3d305f2684aeb8102789e434bd2f5f739b407614f68b4f0', formulaCost: 5}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_UNBLOCKED).digest('hex'), formulaCost: 10}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_OUTSIDE_SNAPSHOT).digest('hex'), formulaCost: 6}),
-    Object.freeze({queryHash: 'cc48d6f109037e45aee1f032e624114d81cdd1ce944eaa50ad89d357262a16f2', formulaCost: 6}),
+    Object.freeze({queryHash: 'afe241fc4aa193f8055fa3387cf08269ddbbacc6c94071dcd932fb1a53f0154f', formulaCost: 6}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_CLOSEOUT).digest('hex'), formulaCost: 1})
 ]);
 

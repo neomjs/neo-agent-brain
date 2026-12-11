@@ -106,7 +106,18 @@ export const OUTSIDE_COMMIT_FIELDS = `
     }
   }
   committer {
+    name
+    email
     user {
+      __typename
+      login
+      databaseId
+    }
+  }
+  signature {
+    isValid
+    state
+    signer {
       __typename
       login
       databaseId
