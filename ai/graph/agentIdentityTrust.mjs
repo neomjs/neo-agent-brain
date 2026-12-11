@@ -148,6 +148,83 @@ export function trustByNodeKeys(nodes = []) {
 }
 
 /**
+ * @summary Normalizes graph node/edge records for provenance inspection.
+ * @param {Object} record Graph node/edge record.
+ * @returns {{id: String, type: String, properties: Object}}
+ * @private
+ */
+function normalizeGraphRecord(record = {}) {
+    return {
+        id        : String(record.id || ''),
+        type      : String(record.type || record.label || '').toUpperCase(),
+        properties: record.properties || {}
+    }
+}
+
+/**
+ * @summary Extracts a recognized trust tier from one graph component.
+ * @param {Object} record Graph node/edge record.
+ * @param {Map<String, String>|null} identityTrustByKey Precomputed identity-key trust map.
+ * @returns {String|null}
+ * @private
+ */
+function resolveRecordTrustTier(record = {}, identityTrustByKey = null) {
+    const
+        normalized = normalizeGraphRecord(record),
+        properties = normalized.properties,
+        candidate  = properties.trustTier ||
+            properties.sourceTrustTier ||
+            properties.authorTrust ||
+            properties.sourceTier;
+
+    if (TRUST_TIER_RANKS.has(candidate)) return candidate;
+
+    const identity = properties.agentIdentity || properties.from || properties.userId;
+    const rawKey   = typeof identity === 'string' ? identity.trim() : '';
+
+    if (identityTrustByKey instanceof Map && rawKey) {
+        for (const key of [rawKey, rawKey.replace(/^@/, ''), rawKey.replace(/^@/, '').toLowerCase()]) {
+            if (identityTrustByKey.has(key)) return identityTrustByKey.get(key);
+        }
+    }
+
+    // Edges often carry only visibility / timestamp. With no explicit provenance, they are
+    // neutral connectors; node/source provenance drives the aggregate.
+    if (normalized.type && normalized.type !== 'TAGGED_CONCEPT') return TRUST_TIERS.UNCLASSIFIED;
+
+    return null
+}
+
+/**
+ * @summary Resolves the most-restrictive provenance trust tier across graph components.
+ * @param {Object[]} records Source records.
+ * @param {Object} [options]
+ * @param {Map<String, String>} [options.identityTrustByKey] Precomputed key → trustTier map.
+ * @param {Object[]} [options.identityNodes] Graph `AgentIdentity` node records.
+ * @returns {String} Recognized trust tier, defaulting to `unclassified`.
+ */
+export function resolveAggregateTrustTier(records = [], {identityTrustByKey, identityNodes} = {}) {
+    const trustMap = identityTrustByKey instanceof Map
+        ? identityTrustByKey
+        : Array.isArray(identityNodes)
+            ? trustByNodeKeys(identityNodes)
+            : null;
+    let trustTier = null;
+
+    for (const record of records || []) {
+        const tier = resolveRecordTrustTier(record, trustMap);
+
+        if (!tier) continue;
+
+        if (!trustTier || TRUST_TIER_RANKS.get(tier) > TRUST_TIER_RANKS.get(trustTier)) {
+            trustTier = tier;
+        }
+    }
+
+    return trustTier || TRUST_TIERS.UNCLASSIFIED
+}
+
+/**
  * @summary Reads current `githubLogin` → `trustTier` mappings directly from a graph SQLite handle.
  * @param {Object|null|undefined} db better-sqlite3 handle.
  * @returns {Map<String, String>|null} Normalized login → tier map, or `null` when `db` is absent/unreadable.

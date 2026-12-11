@@ -23,23 +23,20 @@ import {
     buildConservativeTrustByLogin,
     normalizeTrustLogin,
     readGraphIdentityTrustByLogin,
+    readSafeAgentIdentityNodes,
+    resolveAggregateTrustTier,
     resolveGraphNodeTrustTier,
     trustByIdentity,
     trustByLogin,
     trustByNodeKeys,
     trustTierOf
 } from '../../../../../ai/graph/agentIdentityTrust.mjs';
-import GraphService            from '../../../../../ai/services/memory-core/GraphService.mjs';
-import MemoryService           from '../../../../../ai/services/memory-core/MemoryService.mjs';
-import StorageRouter           from '../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
-import SessionService          from '../../../../../ai/services/memory-core/SessionService.mjs';
-import WakeSubscriptionService from '../../../../../ai/services/memory-core/WakeSubscriptionService.mjs';
-import RequestContextService   from '../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
-import {
-    buildConceptTouchMeasurement,
-    readTaggedConceptGraph,
-    resolveAggregateTrustTier
-} from '../../../../../ai/services/graph/conceptTouchMeasurement.mjs';
+import GraphService                           from '../../../../../ai/services/memory-core/GraphService.mjs';
+import MemoryService                          from '../../../../../ai/services/memory-core/MemoryService.mjs';
+import StorageRouter                          from '../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
+import SessionService                         from '../../../../../ai/services/memory-core/SessionService.mjs';
+import WakeSubscriptionService                from '../../../../../ai/services/memory-core/WakeSubscriptionService.mjs';
+import RequestContextService                  from '../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
 import {classifyAuthorTrust}                  from '../../../../../ai/services/shared/contentTrust/authorTrustClassifier.mjs';
 import {projectConversationTrust}             from '../../../../../ai/services/github-workflow/shared/conversationTrust.mjs';
 import {classifyDiscussionRoutingDisposition} from '../../../../../ai/services/github-workflow/shared/discussionRoutingDisposition.mjs';
@@ -129,7 +126,6 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         const targets = [
             'ai/services/memory-core/MemoryService.mjs',
             'ai/services/memory-core/SessionService.mjs',
-            'ai/services/graph/conceptTouchMeasurement.mjs',
             'ai/services/shared/contentTrust/authorTrustClassifier.mjs'
         ];
 
@@ -184,6 +180,15 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
 
         expect(trustByNodeKeys(nodes).get('acme-alpha')).toBe(TRUST_TIERS.PEER_TRUSTED);
         expect(trustByNodeKeys(nodes).has('acme-legacy')).toBe(false);
+    });
+
+    test('resolveAggregateTrustTier uses most-restrictive-source semantics', () => {
+        expect(resolveAggregateTrustTier([
+            {properties: {trustTier: 'peer-trusted'}},
+            {properties: {sourceTrustTier: 'external'}}
+        ])).toBe(TRUST_TIERS.EXTERNAL);
+
+        expect(resolveAggregateTrustTier([{properties: {}}])).toBe(TRUST_TIERS.UNCLASSIFIED);
     });
 
     test('AC-2: a foreign-roster SQLite graph resolves foreign identities and leaves Neo logins unanswered across all 4 readers + MC wire', async () => {
@@ -272,13 +277,7 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
             expect(neoProvenance.sourceTrustTier).toBe(TRUST_TIERS.UNCLASSIFIED);
             expect(neoProvenance.unclassifiedSourceCount).toBe(2);
 
-            // 3. conceptTouchMeasurement (direct SQLite snapshot -> buildConceptTouchMeasurement)
-            const snapshot = readTaggedConceptGraph({graphService: GraphService});
-            const report   = buildConceptTouchMeasurement(snapshot);
-            expect(report.profiles.find(p => p.agentId === '@acme-alpha').trustTierMix).toEqual({[TRUST_TIERS.PEER_TRUSTED]: 1});
-            expect(report.profiles.find(p => p.agentId === '@neo-opus-ada').trustTierMix).toEqual({[TRUST_TIERS.UNCLASSIFIED]: 1});
-
-            // 4. WakeSubscriptionService.whoIsOnline({verbose: true}) -> IdentityPublicationClient -> authorTrustClassifier
+            // 3. WakeSubscriptionService.whoIsOnline({verbose: true}) -> IdentityPublicationClient -> authorTrustClassifier
             const verbosePayload = await WakeSubscriptionService.whoIsOnline({verbose: true});
             const alphaRow       = verbosePayload.agents.find(a => a.identity === '@acme-alpha');
             const ownerRow       = verbosePayload.agents.find(a => a.identity === '@acme-owner');
@@ -359,7 +358,7 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
             expect(SessionService.constructor.resolveSummarySourceProvenance([{agentIdentity: '@acme-late'}]).sourceTrustTier)
                 .toBe(TRUST_TIERS.UNCLASSIFIED);
             expect(resolveAggregateTrustTier([{id: 'm1', type: 'MESSAGE', properties: {from: '@acme-late'}}], {
-                identityNodes: readTaggedConceptGraph({graphService: GraphService}).identityNodes
+                identityNodes: readSafeAgentIdentityNodes(GraphService.db?.storage?.db)
             })).toBe(TRUST_TIERS.UNCLASSIFIED);
 
             const client = createVerboseClient({
@@ -383,7 +382,7 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
                 expect(SessionService.constructor.resolveSummarySourceProvenance([{agentIdentity: '@acme-late'}]).sourceTrustTier)
                     .toBe(TRUST_TIERS.INTERNAL_AUTHORED);
                 expect(resolveAggregateTrustTier([{id: 'm1', type: 'MESSAGE', properties: {from: '@acme-late'}}], {
-                    identityNodes: readTaggedConceptGraph({graphService: GraphService}).identityNodes
+                    identityNodes: readSafeAgentIdentityNodes(GraphService.db?.storage?.db)
                 })).toBe(TRUST_TIERS.INTERNAL_AUTHORED);
 
                 // 4: Cached read stays bounded by maxAgeMs; bypassing cache (maxAgeMs: 0) picks up the new node immediately
