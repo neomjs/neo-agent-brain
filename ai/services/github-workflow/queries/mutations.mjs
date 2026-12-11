@@ -768,6 +768,8 @@ export const GET_PULL_REQUEST_ID = `
     }
     targetRepository: repository(owner: $owner, name: $repo) {
       pullRequest(number: $prNumber) {
+        authorAssociation
+        author { __typename }
         body
         createdAt
         id
