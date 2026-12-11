@@ -4,6 +4,7 @@ import path             from 'path';
 import {promisify}      from 'util';
 import Base             from 'neo.mjs/src/core/Base.mjs';
 import {
+    demandedActionItems,
     EFFORT_PROFILE_ANCHOR,
     EFFORT_PROFILES,
     FOLLOW_UP_HINTS,
@@ -1911,11 +1912,8 @@ const ROUND_2_DISPOSITION_ROW_PATTERN = /\|[^|\n]*\b(ADDRESSED|DEFENDED|STILL_OP
  */
 const ROUND_2_STATUS_PATTERN = /^\*\*Status:\*\*[ \t]*(.+?)[ \t]*$/m;
 
-const ACTION_PACKET_HEADING_PATTERN = /Required\s+Actions?\b/i;
-const ACTION_PACKET_ITEM_PATTERN    = /^[ \t]*[-*][ \t]+\[[ \t]*\][ \t]*\S/;
-const ACTION_PACKET_RA_PATTERN      = /^[ \t]*(?:[-*][ \t]+)?\*{0,2}RA[-_ ]?\d+\*{0,2}[ \t]*[:.)—-][ \t]*\S/i;
-const MARKDOWN_FENCE_PATTERN        = /^[ \t]{0,3}(`{3,}|~{3,})/;
-const MARKDOWN_HEADING_PATTERN      = /^[ \t]{0,3}#{1,6}[ \t]/;
+const MARKDOWN_FENCE_PATTERN = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const MARKDOWN_HEADING_PATTERN = /^[ \t]{0,3}#{1,6}[ \t]/;
 
 /**
  * @summary Matches an owning-issue citation on a follow-up action line.
@@ -1935,70 +1933,6 @@ const ACTION_PACKET_OWNER_PATTERN = /(?:^|[\s([<])#(\d+)\b|\/issues\/(\d+)\b/;
  * @type {RegExp}
  */
 const ACTION_PACKET_NON_OWNER_PATTERN = /\b(?:line|lines|col|column|row|page|step|item|note|comment|pr|commit|run|job|attempt|para|paragraph)[ \t]*#\d+/i;
-
-/**
- * @summary Collects the action items a review body DEMANDS, scoped to its Required Actions section.
- *
- * The scope is the whole finding. An unchecked checkbox is not a demand by itself — the Micro-Delta
- * verdict block is a list of unchecked OPTIONS (`- [ ] **APPROVED**`, `- [ ] **MAINTAINER POLISH**`),
- * and a body-wide scan reads every one of them as a fresh action packet. That false positive would
- * fire on every Micro-Delta review, which is to say on the exact bodies the budget exists to permit.
- *
- * Scoping to `Required Action(s)` is not a guess about where demands live. It was derived by replaying
- * the review history that motivated this guard — the one where reviewer-pushed COMMENTED rounds walked
- * live demands past a budget that recorded a single ordinary round. Every demanded item there sat
- * under that heading, one of them spelled singular, which is why the pattern accepts both.
- *
- * **A demand is not only a checkbox.** Matching unchecked checkboxes alone would read that measured
- * population as the whole grammar, and an `RA-N: fix the production boundary` line under this very
- * heading would sail through. The measured specimens are evidence about what HAS been written, never
- * permission to narrow the contract to that one form — so an `RA-N` demand line counts too. Both forms
- * stay SECTION-scoped, which is what keeps a disposition table's `| RA-N | ... |` rows (they live under
- * `Disposition`, and are cells rather than lines) and a verdict block from reading as fresh demands.
- *
- * Two exclusions fall out of the line shape rather than being special-cased:
- * - **Blockquoted** carried actions (`> - [ ] prior action`) fail the item pattern, so quoting Round 1
- *   verbatim — which a disposition round legitimately does — never reads as minting.
- * - **Fenced** blocks are skipped, so a review that SHOWS an example packet does not raise one. A
- *   fence closes only on its own marker character, so a ``` inside a ~~~ block stays content.
- *
- * Splitting on CR/LF only is deliberate. U+2028/U+2029 are ECMAScript SOURCE line terminators, which
- * is why this repo's JS parsers must honour them; GitHub markdown does not break lines on them, and
- * treating them as breaks here would import a rule from a different grammar.
- *
- * @param {String} body Review body.
- * @returns {String[]} The demanded item lines, trimmed; empty when the body demands nothing.
- */
-function collectDemandedActionItems(body) {
-    const lines = String(body || '').split(/\r\n|[\n\r]/),
-          items = [];
-
-    let fence     = null,
-        inSection = false;
-
-    for (const line of lines) {
-        const fenceMatch = MARKDOWN_FENCE_PATTERN.exec(line);
-
-        if (fenceMatch) {
-            if      (fence === null)             fence = fenceMatch[1][0];
-            else if (fenceMatch[1][0] === fence) fence = null;
-            continue
-        }
-
-        if (fence !== null) continue;
-
-        if (MARKDOWN_HEADING_PATTERN.test(line)) {
-            inSection = ACTION_PACKET_HEADING_PATTERN.test(line);
-            continue
-        }
-
-        if (inSection && (ACTION_PACKET_ITEM_PATTERN.test(line) || ACTION_PACKET_RA_PATTERN.test(line))) {
-            items.push(line.trim())
-        }
-    }
-
-    return items
-}
 
 const MICRO_DELTA_PR_REVIEW_SHAPE_HINTS = [
     '# Pull Request Micro-Delta Review',
@@ -2706,7 +2640,7 @@ function getPrReviewStateValidationFailure({acknowledgedRequestChanges, pr_numbe
  * @returns {Object|null} Failure payload, or null when the comment is permitted.
  */
 function getCommentActionPacketFailure({body, subject}) {
-    const demanded = collectDemandedActionItems(body);
+    const demanded = demandedActionItems(body);
 
     if (demanded.length === 0) return null;
 
@@ -2761,7 +2695,7 @@ function getCommentActionPacketFailure({body, subject}) {
  * @returns {Object|null} Failure payload, or null when the approval is permitted.
  */
 function getApproveFollowUpOwnershipFailure({body, closeTargets = [], subject}) {
-    const unowned = collectDemandedActionItems(body).filter(item => {
+    const unowned = demandedActionItems(body).filter(item => {
         if (ACTION_PACKET_NON_OWNER_PATTERN.test(item)) return true;
 
         const match = ACTION_PACKET_OWNER_PATTERN.exec(item);
@@ -2796,7 +2730,7 @@ function getApproveFollowUpOwnershipFailure({body, closeTargets = [], subject}) 
 function collectFollowUpOwnerNumbers(body) {
     const numbers = new Set();
 
-    for (const item of collectDemandedActionItems(body)) {
+    for (const item of demandedActionItems(body)) {
         const match = ACTION_PACKET_OWNER_PATTERN.exec(item);
 
         if (match) numbers.add(Number(match[1] ?? match[2]))
