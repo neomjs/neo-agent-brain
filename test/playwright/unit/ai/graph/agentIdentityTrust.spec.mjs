@@ -23,12 +23,9 @@ import {
     buildConservativeTrustByLogin,
     normalizeTrustLogin,
     readGraphIdentityTrustByLogin,
-    readSafeAgentIdentityNodes,
-    resolveAggregateTrustTier,
     resolveGraphNodeTrustTier,
     trustByIdentity,
     trustByLogin,
-    trustByNodeKeys,
     trustTierOf
 } from '../../../../../ai/graph/agentIdentityTrust.mjs';
 import GraphService                           from '../../../../../ai/services/memory-core/GraphService.mjs';
@@ -122,7 +119,7 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         GraphService.db = originalDb;
     });
 
-    test('AC-1: the 4 target modules never import IDENTITIES, identityRoots.mjs, or resolveAgentIdentityAlias', () => {
+    test('AC-1: the 3 target modules never import IDENTITIES, identityRoots.mjs, or resolveAgentIdentityAlias', () => {
         const targets = [
             'ai/services/memory-core/MemoryService.mjs',
             'ai/services/memory-core/SessionService.mjs',
@@ -177,21 +174,9 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         expect(trustByLogin(nodes)).toEqual(new Map([
             ['acme-alpha', TRUST_TIERS.PEER_TRUSTED]
         ]));
-
-        expect(trustByNodeKeys(nodes).get('acme-alpha')).toBe(TRUST_TIERS.PEER_TRUSTED);
-        expect(trustByNodeKeys(nodes).has('acme-legacy')).toBe(false);
     });
 
-    test('resolveAggregateTrustTier uses most-restrictive-source semantics', () => {
-        expect(resolveAggregateTrustTier([
-            {properties: {trustTier: 'peer-trusted'}},
-            {properties: {sourceTrustTier: 'external'}}
-        ])).toBe(TRUST_TIERS.EXTERNAL);
-
-        expect(resolveAggregateTrustTier([{properties: {}}])).toBe(TRUST_TIERS.UNCLASSIFIED);
-    });
-
-    test('AC-2: a foreign-roster SQLite graph resolves foreign identities and leaves Neo logins unanswered across all 4 readers + MC wire', async () => {
+    test('AC-2: a foreign-roster SQLite graph resolves foreign identities and leaves Neo logins unanswered across all 3 readers + MC wire', async () => {
         const db = createGraphDb();
 
         try {
@@ -211,46 +196,6 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
                 githubLogin: null,
                 trustTier  : TRUST_TIERS.SYSTEM
             });
-
-            // Seed a TAGGED_CONCEPT tuple using foreign author metadata with no explicit trustTier
-            db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
-                'MSG:foreign',
-                JSON.stringify({
-                    id        : 'MSG:foreign',
-                    label     : 'MESSAGE',
-                    properties: {from: '@acme-alpha', sentAt: '2026-10-01T00:00:00.000Z', visibility: 'team'}
-                })
-            );
-            db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
-                'MSG:neo',
-                JSON.stringify({
-                    id        : 'MSG:neo',
-                    label     : 'MESSAGE',
-                    properties: {from: '@neo-opus-ada', sentAt: '2026-10-01T00:00:01.000Z', visibility: 'team'}
-                })
-            );
-            db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
-                'CONCEPT:Acme',
-                JSON.stringify({
-                    id        : 'CONCEPT:Acme',
-                    label     : 'CONCEPT',
-                    properties: {visibility: 'team', trustTier: TRUST_TIERS.SYSTEM}
-                })
-            );
-            db.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)').run(
-                'edge-foreign',
-                'MSG:foreign',
-                'CONCEPT:Acme',
-                'TAGGED_CONCEPT',
-                JSON.stringify({properties: {timestamp: '2026-10-01T00:00:02.000Z', visibility: 'team'}})
-            );
-            db.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)').run(
-                'edge-neo',
-                'MSG:neo',
-                'CONCEPT:Acme',
-                'TAGGED_CONCEPT',
-                JSON.stringify({properties: {timestamp: '2026-10-01T00:00:03.000Z', visibility: 'team'}})
-            );
 
             GraphService.db = {storage: {db}, nodes: new Map()};
 
@@ -347,19 +292,16 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         }
     });
 
-    test('AC-3: a newly added AgentIdentity node takes effect immediately across all 4 readers without reload', async () => {
+    test('AC-3: a newly added AgentIdentity node takes effect immediately across all 3 readers without reload', async () => {
         const db = createGraphDb();
 
         try {
             GraphService.db = {storage: {db}, nodes: new Map()};
 
-            // Before seeding @acme-late: all 4 readers treat it as unanswered
+            // Before seeding @acme-late: all 3 readers treat it as unanswered
             expect(MemoryService.constructor.resolveMemoryTrustTier({agentIdentity: '@acme-late'})).toBe(TRUST_TIERS.UNCLASSIFIED);
             expect(SessionService.constructor.resolveSummarySourceProvenance([{agentIdentity: '@acme-late'}]).sourceTrustTier)
                 .toBe(TRUST_TIERS.UNCLASSIFIED);
-            expect(resolveAggregateTrustTier([{id: 'm1', type: 'MESSAGE', properties: {from: '@acme-late'}}], {
-                identityNodes: readSafeAgentIdentityNodes(GraphService.db?.storage?.db)
-            })).toBe(TRUST_TIERS.UNCLASSIFIED);
 
             const client = createVerboseClient({
                 whoIsOnline: () => WakeSubscriptionService.whoIsOnline({verbose: true})
@@ -377,15 +319,12 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
                     trustTier  : TRUST_TIERS.INTERNAL_AUTHORED
                 });
 
-                // 1-3: SQLite readers see @acme-late immediately
+                // 1-2: SQLite readers see @acme-late immediately
                 expect(MemoryService.constructor.resolveMemoryTrustTier({agentIdentity: '@acme-late'})).toBe(TRUST_TIERS.INTERNAL_AUTHORED);
                 expect(SessionService.constructor.resolveSummarySourceProvenance([{agentIdentity: '@acme-late'}]).sourceTrustTier)
                     .toBe(TRUST_TIERS.INTERNAL_AUTHORED);
-                expect(resolveAggregateTrustTier([{id: 'm1', type: 'MESSAGE', properties: {from: '@acme-late'}}], {
-                    identityNodes: readSafeAgentIdentityNodes(GraphService.db?.storage?.db)
-                })).toBe(TRUST_TIERS.INTERNAL_AUTHORED);
 
-                // 4: Cached read stays bounded by maxAgeMs; bypassing cache (maxAgeMs: 0) picks up the new node immediately
+                // 3: Cached read stays bounded by maxAgeMs; bypassing cache (maxAgeMs: 0) picks up the new node immediately
                 const cachedMap = await client.readIdentityTrustByLogin({maxAgeMs: 5000});
                 expect(cachedMap.has('acme-late')).toBe(false);
 
@@ -409,7 +348,6 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         expect(MemoryService.constructor.resolveMemoryTrustTier({agentIdentity: '@acme-alpha'})).toBe(TRUST_TIERS.UNCLASSIFIED);
         expect(SessionService.constructor.resolveSummarySourceProvenance([{agentIdentity: '@acme-alpha'}]).sourceTrustTier)
             .toBe(TRUST_TIERS.UNCLASSIFIED);
-        expect(resolveAggregateTrustTier([{id: 'm1', type: 'MESSAGE', properties: {from: '@acme-alpha'}}])).toBe(TRUST_TIERS.UNCLASSIFIED);
 
         // Degraded MC -> returns null (not cached), authorTrustClassifier falls through to collaborators/authorAssociation only
         let   fail = true;
@@ -469,7 +407,7 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         }
     });
 
-    test('RA-1: conflicting current logins resolve conservatively regardless of row order across local, remote, and concept readers; dormant ambiguous former-login never falls through to reclaimed exact row', async () => {
+    test('RA-1: conflicting current logins resolve conservatively regardless of row order across local and remote readers; dormant ambiguous former-login never falls through to reclaimed exact row', async () => {
         const externalRow = {
             id        : '@conflict-ext',
             label     : 'AgentIdentity',
@@ -505,23 +443,13 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
         const reverseNodes = [peerRow, externalRow, peerPartialRow, unclassifiedRow, positiveRow, negativeRow];
 
         for (const ordered of [forwardNodes, reverseNodes]) {
-            const localMap   = trustByLogin(ordered);
-            const conceptMap = trustByNodeKeys(ordered);
+            const localMap = trustByLogin(ordered);
 
             expect(localMap.get('shared-login')).toBe(TRUST_TIERS.EXTERNAL);
             expect(classifyAuthorTrust('Shared-Login', {trustByLogin: localMap})).toBe(TRUST_TIERS.EXTERNAL);
             expect(localMap.has('partial-login')).toBe(false);
             expect(localMap.get('clean-peer')).toBe(TRUST_TIERS.PEER_TRUSTED);
             expect(localMap.get('clean-ext')).toBe(TRUST_TIERS.EXTERNAL);
-
-            expect(conceptMap.get('shared-login')).toBe(TRUST_TIERS.EXTERNAL);
-            expect(conceptMap.get('partial-login')).toBe(TRUST_TIERS.UNCLASSIFIED);
-            expect(conceptMap.get('clean-peer')).toBe(TRUST_TIERS.PEER_TRUSTED);
-            expect(conceptMap.get('clean-ext')).toBe(TRUST_TIERS.EXTERNAL);
-            expect(resolveAggregateTrustTier(
-                [{id: 'm1', type: 'MESSAGE', properties: {from: '@SHARED-LOGIN'}}],
-                {identityNodes: ordered}
-            )).toBe(TRUST_TIERS.EXTERNAL);
 
             // Remote projection agrees in both row orders
             const projectedAgents = ordered.map(node => ({
