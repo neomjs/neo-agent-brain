@@ -45,6 +45,12 @@ export const MODEL_FAMILIES = ['opus', 'fable', 'sonnet', 'haiku'];
 export const GUARD_DIR = 'neo-seat-guard';
 
 /**
+ * @summary The guard's state file in `GUARD_DIR`: `{lastRunModel, recordedAt}`, written at every `stop`.
+ * @type {String}
+ */
+export const STATE_FILE = 'model.json';
+
+/**
  * @summary How much of the transcript's tail `stop` reads to find the last assistant model.
  * @type {Number}
  */
@@ -208,6 +214,22 @@ export function readLastRunModel(transcriptPath) {
     return null
 }
 
+/**
+ * @summary The model the seat last ran, as `stop` recorded it, for a process outside the session.
+ *
+ * The wake receiver types it into a rotation's fresh session (`/model <id>`), so only an id or alias of a
+ * known family passes ({@link modelFamily}); nothing else reaches a keystroke.
+ * @param {*} userDataDir The app's user-data directory.
+ * @returns {String|null}
+ */
+export function readSeatLastRunModel(userDataDir) {
+    if (typeof userDataDir !== 'string' || !path.isAbsolute(userDataDir)) return null;
+
+    const model = parseJson(safeRead(path.join(userDataDir, GUARD_DIR, STATE_FILE)))?.lastRunModel;
+
+    return modelFamily(model) ? model.trim() : null
+}
+
 function safeReaddir(dir) {
     try {
         return fs.readdirSync(dir)
@@ -258,7 +280,7 @@ export function runSeatModelGuard(event, payload, env = process.env) {
 
     const
         guardDir  = path.join(userDataDir, GUARD_DIR),
-        stateFile = path.join(guardDir, 'model.json');
+        stateFile = path.join(guardDir, STATE_FILE);
 
     if (event === 'stop') {
         const model = readLastRunModel(payload?.transcript_path);

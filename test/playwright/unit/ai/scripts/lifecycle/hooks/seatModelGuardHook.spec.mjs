@@ -8,10 +8,12 @@ import {fileURLToPath} from 'node:url';
 import {
     GUARD_DIR,
     MODEL_OK,
+    STATE_FILE,
     decideSeatModelGuard,
     modelFamily,
     accountSharedWithAnotherSeat,
     readLastRunModel,
+    readSeatLastRunModel,
     readSessionRecord,
     resolveUserDataDir,
     runSeatModelGuard
@@ -105,6 +107,33 @@ test('the decision table: only a known family differing from a known expected fa
     expect(mismatch.reason).toContain(MODEL_OK);
     expect(decideSeatModelGuard({currentModel: 'claude-fable-5-1', expectedModel: 'claude-opus-5-5', prompt: `  ${MODEL_OK} today runs on fable`}).block).toBe(false);
     expect(decideSeatModelGuard({currentModel: 'claude-fable-5-1', expectedModel: 'claude-opus-5-5', prompt: `please ${MODEL_OK}`}).block).toBe(true)
+});
+
+test('the seat\'s last-run model reaches a process outside the session only as an id of a known family', () => {
+    const
+        root  = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-guard-state-')),
+        write = data => {
+            fs.mkdirSync(path.join(root, GUARD_DIR), {recursive: true});
+            fs.writeFileSync(path.join(root, GUARD_DIR, STATE_FILE), typeof data === 'string' ? data : JSON.stringify(data))
+        };
+
+    try {
+        expect(readSeatLastRunModel(root)).toBeNull();
+
+        write({lastRunModel: 'claude-opus-5-5', recordedAt: '2026-12-11T20:00:00.000Z'});
+        expect(readSeatLastRunModel(root)).toBe('claude-opus-5-5');
+
+        for (const lastRunModel of ['gpt-6.3', 'claude-opus-5-5" & (do shell script "x', '', null]) {
+            write({lastRunModel});
+            expect(readSeatLastRunModel(root), String(lastRunModel)).toBeNull()
+        }
+
+        write('{not json');
+        expect(readSeatLastRunModel(root)).toBeNull();
+        expect([undefined, '', 'relative/dir'].map(readSeatLastRunModel)).toEqual([null, null, null])
+    } finally {
+        fs.rmSync(root, {recursive: true, force: true})
+    }
 });
 
 test('the user-data dir comes from the bundled CLI path; anything else fails open', () => {
