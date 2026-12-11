@@ -1,6 +1,6 @@
-import {setup}                     from '../../../../setup.mjs';
-import {createHash}                from 'node:crypto';
-import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {setup}                                from '../../../../setup.mjs';
+import {createHash}                           from 'node:crypto';
+import {compileFoundingFamilySeed}            from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 const appName                    = 'PullRequestServiceTest';
@@ -2956,6 +2956,17 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
 
             expect(result.valid, `"${status}" is not a legal Round-2 Status`).toBe(false)
         }
+    });
+
+    test('#2271: Request Changes is refused even when no disposition row parses', () => {
+        // The extractor drops a decorated verb, so this table yields no rows; the legal-Status rule needs none.
+        const body = VALID_ROUND_2_REVIEW_BODY
+                  .replace('**Status:** Approved', '**Status:** Request Changes')
+                  .replace('| ADDRESSED |', '| **ADDRESSED** |'),
+              result = PullRequestService.validatePrReviewBody({body});
+
+        expect(result.valid, 'the dry-run refuses what submit refuses').toBe(false);
+        expect(result.message).toMatch(/contradicts itself/)
     });
 
     test('#17354: each legal Status is accepted in its coherent shape — the paired controls', () => {
