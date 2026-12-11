@@ -39,7 +39,7 @@ const
     modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
     begin           = '<!-- Fleet Codex helper policy begin -->',
     end             = '<!-- Fleet Codex helper policy end -->',
-    instructions    = 'Choose an explicit Terra or Luna model for each helper and set fork_turns="none". Give it a short, self-contained brief with useful file paths or symbols. Keep the parent transcript out of the brief.',
+    instructions    = 'Choose an explicit Terra or Luna model, or the model in an active operator-approved Desktop helper window. Always set fork_turns="none" and give a short, self-contained brief without the parent transcript.',
     unmarked        = 'GPT helper launches must explicitly select a Terra or Luna model and fork_turns="none". Each GPT peer may choose and experiment with either model family for any task. Give each helper a short self-contained brief. Never copy the parent transcript into the brief.',
     earlierUnmarked = unmarked.replace('Each GPT peer may choose and experiment with either model family for any task.', 'Use gpt-6-luna for routine work or gpt-6.1-terra for deeper work.'),
     source          = new URL('../../scripts/lifecycle/hooks/codex/fresh-helpers.py', import.meta.url),
