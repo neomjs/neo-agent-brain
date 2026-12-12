@@ -492,11 +492,8 @@ class TurnPresenceService extends Base {
             SELECT data FROM Nodes
             WHERE json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'
               AND json_extract(data, '$.properties.agentIdentity') = ?
+              AND COALESCE(json_extract(data, '$.properties.expiresAt'), '9') > ?
               AND COALESCE(json_extract(data, '$.properties.status'), 'active') = 'active'
-              AND (
-                json_extract(data, '$.properties.expiresAt') IS NULL
-                OR json_extract(data, '$.properties.expiresAt') > ?
-              )
             ORDER BY json_extract(data, '$.properties.lastProgressAt') DESC
             LIMIT 1
         `).get(agentIdentity, nowDate.toISOString());

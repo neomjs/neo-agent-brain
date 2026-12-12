@@ -5175,11 +5175,10 @@ class MailboxService extends Base {
             const sharing = resolveSharingPolicy({
                 configuredDefault: aiConfig.memorySharing.defaultPolicy,
                 requested        : observer.memorySharing
-            }), permissions = sharing.policy !== 'team' && observer.scope === 'all'
-                ? PermissionService.readPermissions({}, {fromStorage: true}).capabilities
+            }), owners = sharing.policy !== 'team' && observer.scope === 'all'
+                ? PermissionService.getOwners(viewer, 'CAN_READ_INBOX_OF')
                 : [],
-                grants = [...new Set(permissions.filter(item => item.scope === 'CAN_READ_INBOX_OF')
-                    .map(item => normalizeMailboxIdentityForComparison(item.target)))].sort(),
+                grants = [...new Set(owners.map(normalizeMailboxIdentityForComparison))].sort(),
                 observation = {
                     viewer,
                     planeId: aiConfig.plane.id,
@@ -5368,11 +5367,8 @@ class MailboxService extends Base {
             throw RequestContextService.unboundIdentityError('query messages');
         }
 
-        const me     = normalizeMailboxIdentityForComparison(boundIdentity),
-              grants = PermissionService.readPermissions().capabilities
-                  .filter(item => item.scope === 'CAN_READ_INBOX_OF')
-                  .map(item => item.target),
-              filters = [admissionWhere(me, grants)];
+        const me      = normalizeMailboxIdentityForComparison(boundIdentity),
+              filters = [admissionWhere(me, PermissionService.getOwners(me, 'CAN_READ_INBOX_OF'))];
 
         if (fromIdentity) filters.push({from: normalizeMailboxIdentityForComparison(fromIdentity)});
         if (threadId)     filters.push({threadId});

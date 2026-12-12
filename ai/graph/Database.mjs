@@ -92,13 +92,6 @@ class Database extends Base {
     pinnedNodeLabels = new Set();
 
     /**
-     * @summary Edge types the collector never removes, nor the nodes at either end, for the same reason
-     * as {@link Neo.ai.graph.Database#pinnedNodeLabels}.
-     * @member {Set<String>} pinnedEdgeTypes
-     */
-    pinnedEdgeTypes = new Set();
-
-    /**
      * @summary Whether a collector pass is already queued for the next macrotask.
      * @member {Boolean} gcScheduled=false
      * @protected
@@ -233,7 +226,7 @@ class Database extends Base {
      *
      * An evicted node takes its incident edges along, and both ends of every such edge lose their
      * vicinity mark: a later {@link Neo.ai.graph.Database#getAdjacentNodes} on either reloads the whole
-     * vicinity from storage rather than answering from a partial one. Pinned labels and edge types stay.
+     * vicinity from storage rather than answering from a partial one. Nodes with a pinned label stay.
      * Eviction never writes to storage, and it waits while a transaction runs, since the cache then holds
      * state storage has not committed. Callers request it through
      * {@link Neo.ai.graph.Database#requestGarbageCollection}, so it never runs inside their synchronous flow.
@@ -289,29 +282,22 @@ class Database extends Base {
     }
 
     /**
-     * @summary Whether the collector must keep a node: its label is pinned, or an incident edge's type is.
+     * @summary Whether the collector must keep a node, because its label is pinned.
      * @param {String} nodeId
      * @returns {Boolean}
      * @protected
      */
     isPinned(nodeId) {
-        const me = this;
-
-        if (me.pinnedNodeLabels.has(me.nodes.get(nodeId)?.label)) return true;
-        if (me.pinnedEdgeTypes.size === 0) return false;
-
-        return ['source', 'target'].some(property => me.edges.getByIndex(property, nodeId).some(edge => me.pinnedEdgeTypes.has(edge.type)))
+        return this.pinnedNodeLabels.has(this.nodes.get(nodeId)?.label)
     }
 
     /**
-     * @summary Pins node labels and edge types against eviction, see {@link Neo.ai.graph.Database#pinnedNodeLabels}.
+     * @summary Pins node labels against eviction, see {@link Neo.ai.graph.Database#pinnedNodeLabels}.
      * @param {Object} pins
-     * @param {String[]} [pins.labels=[]]
-     * @param {String[]} [pins.edgeTypes=[]]
+     * @param {String[]} pins.labels
      */
-    pin({labels = [], edgeTypes = []}) {
-        labels   .forEach(label => this.pinnedNodeLabels.add(label));
-        edgeTypes.forEach(type  => this.pinnedEdgeTypes .add(type))
+    pin({labels}) {
+        labels.forEach(label => this.pinnedNodeLabels.add(label))
     }
 
     /**
@@ -457,7 +443,6 @@ class Database extends Base {
      * @param {Object} rows
      * @param {Object[]} [rows.edges=[]]
      * @param {Object[]} [rows.nodes=[]]
-     * @protected
      */
     cacheStoredRows({edges = [], nodes = []}) {
         const

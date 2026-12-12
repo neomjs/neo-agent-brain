@@ -210,7 +210,7 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
         }
 
         expect(prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all('@agent-turn', '2026-06-19T00:10:00.000Z').map(row => row.detail))
-            .toContain('SEARCH Nodes USING INDEX idx_nodes_turn_presence_expiry (<expr>=?)')
+            .toContain('SEARCH Nodes USING INDEX idx_nodes_turn_presence_expiry (<expr>=? AND <expr>>?)')
     });
 
     test('refreshes progress without changing startedAt', async () => {

@@ -116,17 +116,11 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('the Memory Core graph cache boots unbounded by default and pins what other services scan (#1959, #1964)', async () => {
-        const
-            aiConfig           = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default,
-            {GRAPH_CACHE_PINS} = await import('../../../../../../ai/services/memory-core/GraphService.mjs'),
-            PermissionService  = (await import('../../../../../../ai/services/memory-core/PermissionService.mjs')).default;
+        const aiConfig = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
 
         // A default bound evicts the identity hubs' vicinities, and every message projection reloads them
         expect(aiConfig.memoryService.graphCacheMaxNodes).toBeNull();
         expect(GraphService.db.maxGraphNodes).toBeNull();
-        // The pinned grant types are PermissionService's scopes: a scope added there and not here would be evictable
-        expect([...GRAPH_CACHE_PINS.edgeTypes]).toEqual(PermissionService.validScopes);
-        expect([...GraphService.db.pinnedEdgeTypes]).toEqual(expect.arrayContaining(PermissionService.validScopes));
         expect(GraphService.db.pinnedNodeLabels.has('WAKE_SUBSCRIPTION')).toBe(true)
     });
 

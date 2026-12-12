@@ -216,13 +216,11 @@ const ORPHAN_COLLECTABLE_LABELS = Object.freeze(['CONCEPT']);
 
 /**
  * The populations other services read straight from the cache, which its collector must never shrink:
- * `WakeSubscriptionService` scans `db.nodes.items` for its subscriptions, and `PermissionService` scans
- * `db.edges.items` for its grants (its `validScopes`). A new reader of that kind pins its class here.
+ * `WakeSubscriptionService` scans `db.nodes.items` for its subscriptions. A new reader of that kind pins its class here.
  * @see Neo.ai.graph.Database#pin
  */
 export const GRAPH_CACHE_PINS = Object.freeze({
-    labels   : Object.freeze(['WAKE_SUBSCRIPTION']),
-    edgeTypes: Object.freeze(['CAN_READ_INBOX_OF', 'CAN_READ_MEMORIES_OF', 'CAN_READ_SESSIONS_OF', 'CAN_REPLY_TO', 'BLOCKED_BY'])
+    labels: Object.freeze(['WAKE_SUBSCRIPTION'])
 });
 
 /**
@@ -440,7 +438,9 @@ class GraphService extends Base {
             edgesCreated = 0;
 
         for (const node of manifest.nodes) {
-            if (!this.db.getNode(node.id)) {
+            this.db.getAdjacentNodes(node.id, 'both');
+
+            if (!this.db.nodes.has(node.id)) {
                 this.upsertGlobalNode(node);
                 nodesCreated++;
             }
@@ -628,9 +628,12 @@ class GraphService extends Base {
             table: 'Nodes', id, record: {id, label: type}, current: this.db?.nodes.get(id)
         });
 
-        // Storage answers a cold miss, so a stub never overwrites a rich SQLite row via addNodes'
-        // ON CONFLICT DO UPDATE semantics.
-        let node = this.db.getNode(id);
+        // Lazy-load from SQLite before in-memory check — prevents cold-cache stubs from
+        // overwriting rich SQLite rows via addNodes' ON CONFLICT DO UPDATE semantics.
+        // Mirrors the read path's cache-warm discipline before mutating cached records.
+        this.db.getAdjacentNodes(id, 'both');
+
+        let node = this.db.nodes.get(id);
 
         // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
         let currentUserId = resolveRlsUserId(this.db.storage?.RequestContextService) ?? undefined;
@@ -856,7 +859,10 @@ class GraphService extends Base {
         // unknown id must not let the caller skip the fail-loud unknown-id contract.
         const record = createGraphBootSeedNodeRecord(getGraphBootSeedNodeSpec(id));
 
-        const existing  = this.db.getNode(id),
+        // Lazy-load from SQLite before inspecting, for the reason upsertNode states.
+        this.db.getAdjacentNodes(id, 'both');
+
+        const existing  = this.db.nodes.get(id),
               divergent = existing ? this.#bootSeedDivergence(existing, record) : null;
 
         if (existing && !divergent) {
@@ -1307,10 +1313,13 @@ class GraphService extends Base {
 
         const normalized = this.normalizeGraphNodeId(graphNodeId);
 
-        // Storage answers a cold miss before a prefixed node counts as missing: a semantic MEMORY row
-        // may exist only in SQLite after LRU eviction, and Chroma absence is no authority to cull it.
+        // Match upsertNode's cold-cache discipline before classifying a prefixed node as missing.
+        // A semantic MEMORY row may exist only in SQLite after LRU eviction; Chroma absence is not
+        // authority to cull it.
+        this.db.getAdjacentNodes(normalized, 'both');
+
         const
-            existing   = this.db.getNode(normalized),
+            existing   = this.db.nodes.get(normalized),
             label      = existing?.isRecord ? existing.get('label') : existing?.label,
             properties = existing?.isRecord ? existing.get('properties') : existing?.properties,
             legacyRaw  = label === LEGACY_RAW_MEMORY_NODE_LABEL && Boolean(properties?.chromaId);
@@ -1479,7 +1488,10 @@ class GraphService extends Base {
      * @returns {Object|null}
      */
     getNode({id, projection = 'lean'}) {
-        let node = this.db.getNode(id);
+        // Guarantee lazy-loading from SQLite triggers if not cached
+        this.db.getAdjacentNodes(id, 'both');
+
+        let node = this.db.nodes.get(id);
         if (!node) {
             return null;
         }
@@ -1511,7 +1523,10 @@ class GraphService extends Base {
      * @returns {Object|null} `{id, type, properties}`, or `null` when the node is absent or RLS-invisible.
      */
     getNodeRecord({id}) {
-        const node = this.db.getNode(id);
+        // Guarantee lazy-loading from SQLite triggers if not cached (mirrors getNode).
+        this.db.getAdjacentNodes(id, 'both');
+
+        const node = this.db.nodes.get(id);
         if (!node) {
             return null;
         }
@@ -1559,7 +1574,10 @@ class GraphService extends Base {
             throw new Error('[GraphService] getUnscopedNodeRecord requires a `writer` name identifying the background writer.');
         }
 
-        const node = this.db.getNode(id);
+        // Guarantee lazy-loading from SQLite triggers if not cached (mirrors the RLS-scoped reads).
+        this.db.getAdjacentNodes(id, 'both');
+
+        const node = this.db.nodes.get(id);
         if (!node) {
             return null;
         }

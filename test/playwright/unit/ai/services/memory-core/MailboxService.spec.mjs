@@ -492,8 +492,9 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             const admitted = await read();
             expect(admitted.totalCount).toBe(1);
             revoke();
-            // Positive stale-cache control: the pre-fix permission-list path still sees the grant.
-            expect(PermissionService.hasPermission(viewer, '@bob', 'CAN_READ_INBOX_OF')).toBe(true);
+            // The cache still holds the edge another process deleted, and no permission check asks the cache
+            expect(GraphService.db.edges.get(grant.id)?.type).toBe('CAN_READ_INBOX_OF');
+            expect(PermissionService.hasPermission(viewer, '@bob', 'CAN_READ_INBOX_OF')).toBe(false);
             const denied = await read();
             expect(denied.totalCount).toBe(0);
             expect(denied.observation.admissionKey).not.toBe(admitted.observation.admissionKey);

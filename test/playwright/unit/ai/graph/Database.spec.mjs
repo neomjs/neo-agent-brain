@@ -255,7 +255,7 @@ test.describe('Neo.ai.graph.Database', () => {
 
     const nextMacrotask = () => new Promise(resolve => setImmediate(resolve));
 
-    // A hub with eight leaves on disk (leaf1 labelled `Pinned`, e2 typed `GRANTS`), read leaf by leaf
+    // A hub with eight leaves on disk (leaf1 labelled `Pinned`), read leaf by leaf
     // through a cache bounded at four nodes. Eviction runs on the macrotask after the reads.
     const readHubLeavesThroughBoundedCache = async ({pins = null, collect = true} = {}) => {
         if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
@@ -269,7 +269,7 @@ test.describe('Neo.ai.graph.Database', () => {
 
         for (let i = 1; i <= 8; i++) {
             writer.addNode({id: `leaf${i}`, label: i === 1 ? 'Pinned' : 'Leaf', properties: {n: i}});
-            writer.addEdge({id: `e${i}`, source: 'hub', target: `leaf${i}`, type: i === 2 ? 'GRANTS' : 'HAS'})
+            writer.addEdge({id: `e${i}`, source: 'hub', target: `leaf${i}`, type: 'HAS'})
         }
 
         writer.destroy();
@@ -302,14 +302,11 @@ test.describe('Neo.ai.graph.Database', () => {
         reader.destroy()
     });
 
-    test('pinned labels and edge types survive eviction, with the nodes at both ends of a pinned edge (#1959)', async () => {
-        const reader = await readHubLeavesThroughBoundedCache({pins: {labels: ['Pinned'], edgeTypes: ['GRANTS']}});
+    test('nodes with a pinned label survive eviction (#1959)', async () => {
+        const reader = await readHubLeavesThroughBoundedCache({pins: {labels: ['Pinned']}});
 
         expect(reader.nodes.get('leaf1')?.label).toBe('Pinned');
-        expect(reader.nodes.get('leaf2')).toBeTruthy();
-        expect(reader.nodes.get('hub')).toBeTruthy();
-        expect(reader.edges.get('e2')?.type).toBe('GRANTS');
-        expect(reader.nodes.get('leaf3')).toBeFalsy();
+        expect(reader.nodes.get('leaf2')).toBeFalsy();
 
         reader.destroy()
     });
@@ -338,7 +335,7 @@ test.describe('Neo.ai.graph.Database', () => {
     test('getNode reads one node without its edges, and leaves its neighbourhood to be loaded (#2355)', async () => {
         const reader = await readHubLeavesThroughBoundedCache(),
               load   = reader.storage.loadNodeVicinitySync;
-        let   loads  = 0;
+        let loads = 0;
 
         reader.storage.loadNodeVicinitySync = (...args) => {loads++; return load.apply(reader.storage, args)};
         reader.autoSave = false;

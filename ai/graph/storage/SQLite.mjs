@@ -15,7 +15,8 @@ const COMPOSITE_MESSAGE_SENT_AT_INDEX_SQL_RE = /ON\s+Nodes\s*\(\s*json_extract\(
  *
  * - `idx_edges_source` finds one exact edge, and a node's edges of one type, on its own. An identity is the target of
  *   every message it ever got, so a lookup that starts at the target walks all of them.
- * - `idx_nodes_turn_presence_expiry` finds a seat's open turns among all the turns it ever had.
+ * - `idx_nodes_turn_presence_expiry` finds a seat's open turns among all the turns it ever had. A turn without an
+ *   expiry sorts behind every date, so one range holds all open ones: `expiresAt IS NULL OR …` would walk the seat's turns.
  * @type {Object[]}
  */
 const GRAPH_INDEXES = [{
@@ -23,7 +24,7 @@ const GRAPH_INDEXES = [{
     sql : 'CREATE INDEX idx_edges_source ON Edges(source, type, target)'
 }, {
     name: 'idx_nodes_turn_presence_expiry',
-    sql : `CREATE INDEX idx_nodes_turn_presence_expiry ON Nodes(json_extract(data, '$.properties.agentIdentity'), json_extract(data, '$.properties.expiresAt')) WHERE json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'`
+    sql : `CREATE INDEX idx_nodes_turn_presence_expiry ON Nodes(json_extract(data, '$.properties.agentIdentity'), COALESCE(json_extract(data, '$.properties.expiresAt'), '9')) WHERE json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'`
 }];
 
 /**
