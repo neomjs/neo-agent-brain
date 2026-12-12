@@ -165,7 +165,7 @@ historical search population into the small, deliberate ontology.
 | **Manual message tag** | `addMessage({taggedConcepts: [...]})` with explicit IDs | Synchronous `TAGGED_CONCEPT` edge at weight `1.0` |
 | **Seeded ontology & curated edge import** | A deployment may seed its store, and maintainers import curated edge additions or decision-backed removals via `ConceptService.importEdges()` (`ai/scripts/maintenance/importConceptEdges.mjs`); `ConceptIngestor` reads `<dataRoot>/concepts/*.jsonl` during REM | Source-owned projected edges plus `validated`, tier, and projection axes |
 | **Scheduled candidate discovery** | The orchestrator runs `message-concept-harvest`; `ConceptDiscoveryService` reads a bounded batch of unharvested MESSAGE nodes, frequency-filters them, and sends one bounded Teaching-Test prompt. Its separate `runDiscoveryCycle()` mines epics and a capped recent-PR set on explicit invocation. | Candidate rows append to `nodes.jsonl` as `validated: false`, tier 3; they remain silent until curator promotion and enter SQLite only on a later ConceptIngestor sync |
-| **Historical inline extraction** | Retired runtime path; `SemanticGraphExtractor.extractMessageConcepts()` remains only as a direct/test helper and has no production caller | Existing `auto_extracted: true` nodes and `TAGGED_CONCEPT` edges at weight `0.8` can remain as legacy provenance |
+| **Historical inline extraction** | Retired runtime path | Existing `auto_extracted: true` nodes and `TAGGED_CONCEPT` edges at weight `0.8` can remain as legacy provenance |
 
 ### Current Message-Discovery Path
 

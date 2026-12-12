@@ -177,7 +177,7 @@ The JSONL store and the SQLite graph are **source and projection**, not independ
 | **Curated message tags** | operator/agent `addMessage({taggedConcepts})` | synchronous `TAGGED_CONCEPT` edge at weight `1.0` |
 | **Seeded ontology (optional)** | a deployment may seed its store; `ConceptIngestor` projects `nodes.jsonl` + `edges.jsonl` during REM | source-owned relationship tuples with `projectionSource` + four axes; node `validated` and tier/weight fields |
 | **Scheduled candidate discovery** | periodic `message-concept-harvest` drains a bounded MESSAGE batch through a frequency pre-filter and one Teaching-Test prompt; explicit `runDiscoveryCycle()` mines epics + capped recent PRs | `validated:false`, tier-3 rows appended to JSONL; no direct graph mutation until the next ConceptIngestor sync |
-| **Historical inline extraction** | retired; `SemanticGraphExtractor.extractMessageConcepts()` has no production caller | retained `auto_extracted:true` nodes and `TAGGED_CONCEPT` weight `0.8` edges may remain as legacy provenance |
+| **Historical inline extraction** | retired | retained `auto_extracted:true` nodes and `TAGGED_CONCEPT` weight `0.8` edges may remain as legacy provenance |
 
 `GapInferenceEngine` explicitly skips `validated:false` discovery candidates and applies
 `guideGapWeightThreshold` to promoted concepts' node weight before emitting structural gaps.
