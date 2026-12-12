@@ -80,9 +80,8 @@ const typeValidators = {
  * @returns {{default:*, env:(String|null), type:(String|null), parse:(Function|null)}}
  */
 export function leaf(defaultValue, env = null, type = null, metadata = null) {
-    // Neo.typeOf returns undefined for objects carrying an own `constructor` key (e.g. the
-    // dummy embedding fn's anti-legacy duck-type), so guard the inference. Such object leaves
-    // simply resolve to a null type (no validator) — pass an explicit `type` to override.
+    // Neo.typeOf has no name for an object without a prototype, so guard the inference: such a leaf
+    // gets a null type (no validator). An instance gets its class name, which has no validator either.
     const resolvedType = type ?? (defaultValue == null
         ? null
         : (Neo.typeOf(defaultValue)?.toLowerCase() ?? null));
@@ -200,7 +199,7 @@ class ConfigProvider extends Provider {
                         parse      : value.parse       ?? null,
                         requiredFor: value.requiredFor ?? null,
                         planeMember: value.planeMember ?? null,
-                        // Guard inference: Neo.typeOf is undefined for objects with an own `constructor` key.
+                        // Guard inference, as `leaf()` does
                         type : value.type  ?? (value.default == null
                             ? null
                             : (Neo.typeOf(value.default)?.toLowerCase() ?? null))

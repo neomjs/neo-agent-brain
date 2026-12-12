@@ -542,11 +542,10 @@ export async function collectConfigPathKindsFromTemplate(templatePath) {
             const key = [...parts, prop].join('.');
 
             if (isDescriptor(value)) {
-                const isObjectDefault = value.default !== null &&
-                                        typeof value.default === 'object' &&
-                                        !Array.isArray(value.default);
+                // An instance, as an array, is the value itself: the config hands it out as it is
+                const isPlainObject = value.default != null && Object.getPrototypeOf(value.default) === Object.prototype;
 
-                (isObjectDefault ? liveProxyPaths : primitiveLeafPaths).add(key)
+                (isPlainObject ? liveProxyPaths : primitiveLeafPaths).add(key)
             } else if (value && typeof value === 'object' && !Array.isArray(value)) {
                 liveProxyPaths.add(key);
                 walk(value, [...parts, prop])
