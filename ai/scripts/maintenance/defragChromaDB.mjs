@@ -11,18 +11,15 @@ import {
     resolveHeavyMaintenanceLeasePath,
     withHeavyMaintenanceLease
 } from '../../daemons/orchestrator/services/HeavyMaintenanceLeaseService.mjs';
-import {
-    chromaListCollectionNames,
-    registerNeoChromaEmbeddingFunctions
-} from '../../services/shared/vector/chromaClientPrimitives.mjs';
-import {auditChromaVectorCoverage}                                   from './checkChromaIntegrity.mjs';
-import {extractMemoryCoreCollectionData, truncateToEmbedTokenBudget} from './repairMemoryCoreStoredEmbeddings.mjs';
-import {toChromaRecordSets}                                          from '../../services/memory-core/helpers/turnDocumentText.mjs';
-import {resolveAutonomousRepairExit}                                 from '../../services/memory-core/helpers/acceptedLossSettlement.mjs';
-import {appendAutoAcceptedLoss}                                      from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
-import {getAcceptedLossAuditFilePath}                                from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
-import {writeAutoAcceptedLossState}                                  from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
-import {isEntryModule}                                               from '../../services/shared/isEntryModule.mjs';
+import {chromaListCollectionNames, registerNeoChromaEmbeddingFunctions} from '../../services/shared/vector/chromaClientPrimitives.mjs';
+import {auditChromaVectorCoverage}                                      from './checkChromaIntegrity.mjs';
+import {extractMemoryCoreCollectionData, truncateToEmbedTokenBudget}    from './repairMemoryCoreStoredEmbeddings.mjs';
+import {toChromaRecordSets}                                             from '../../services/memory-core/helpers/turnDocumentText.mjs';
+import {resolveAutonomousRepairExit}                                    from '../../services/memory-core/helpers/acceptedLossSettlement.mjs';
+import {appendAutoAcceptedLoss}                                         from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
+import {getAcceptedLossAuditFilePath}                                   from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
+import {writeAutoAcceptedLossState}                                     from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
+import {isEntryModule}                                                  from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @summary Defragments collection groups inside the unified ChromaDB store.
@@ -309,23 +306,17 @@ export async function clearDefragState({statePath, fsModule = fs} = {}) {
  */
 export async function discardAbortedShadow({client, statePath, fsModule = fs} = {}) {
     // A missing or unreadable marker names nothing.
-    const state = await fsModule.readJson(statePath).catch(() => null);
+    const state   = await fsModule.readJson(statePath).catch(() => null),
+          aborted = ['creating-shadow', 'shadow-loading', 'shadow-loaded', 'live-rollback-complete'].includes(state?.phase),
+          names   = aborted ? await chromaListCollectionNames({client}) : [];
 
-    if (!['creating-shadow', 'shadow-loading', 'shadow-loaded', 'live-rollback-complete'].includes(state?.phase)) {
-        return
+    if (names.includes(state?.collectionName)) {
+        if (names.includes(state.shadowName)) {
+            await client.deleteCollection({name: state.shadowName})
+        }
+
+        await clearDefragState({statePath, fsModule})
     }
-
-    const names = await chromaListCollectionNames({client});
-
-    if (!names.includes(state.collectionName)) {
-        return
-    }
-
-    if (names.includes(state.shadowName)) {
-        await client.deleteCollection({name: state.shadowName})
-    }
-
-    await clearDefragState({statePath, fsModule})
 }
 
 /**
@@ -692,7 +683,6 @@ export async function rewriteCollectionViaShadowPromotion({
         parkingName
     };
 
-    let shadowCollection;
     let liveCollection;
     let liveParked     = false;
     let shadowPromoted = false;
@@ -700,7 +690,7 @@ export async function rewriteCollectionViaShadowPromotion({
 
     await writeDefragState({statePath, state: {...baseState, phase: 'creating-shadow'}});
 
-    shadowCollection = await client.createCollection({
+    const shadowCollection = await client.createCollection({
         name    : shadowName,
         embeddingFunction,
         metadata: {"hnsw:space": "cosine"}
