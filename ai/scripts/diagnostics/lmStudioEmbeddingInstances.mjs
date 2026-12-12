@@ -6,7 +6,7 @@ import {isEntryModule}                 from '../../services/shared/isEntryModule
 /**
  * Pre-Flight (structural fast-path): authoring
  * `ai/scripts/diagnostics/lmStudioEmbeddingInstances.mjs` matches sibling pattern of
- * `ai/scripts/diagnostics/check-retired-primitives.mjs` and
+ * `ai/scripts/diagnostics/review-cost-meter.mjs` and
  * `ai/scripts/diagnostics/mcpHealthcheck.mjs` in `ai/scripts/diagnostics/`; all are
  * read-only local diagnostics CLIs with exported pure helpers plus unit coverage.
  * Sibling-file-lift applies; no novel directory choice.
