@@ -339,10 +339,16 @@ class IngestionService extends Base {
             summary.tenantId    = tenantContext.tenantId;
             const trustBoundary = this.resolveProfileEnvelopeTrust({payload, controls, summary});
 
-            // Resolve the active tenant-config version for chunk-metadata stamping.
-            // Fail-soft: a graph read must never break an ingest, so a resolution failure degrades to 0.
+            // A failed config read still permits version-zero ingestion but never renewal.
+            let activeProfiles;
             try {
-                tenantContext.configVersion = (await this.getTenantConfig({tenantId: tenantContext.tenantId})).version;
+                const config = await this.getTenantConfig({tenantId: tenantContext.tenantId});
+                tenantContext.configVersion = config.version;
+
+                if (trustBoundary.trusted) {
+                    activeProfiles = new Map(config.tenantRepos?.map(({repoSlug, extractionIdentity}) =>
+                        [repoSlug, {repoSlug, extractionIdentity}]));
+                }
             } catch {
                 tenantContext.configVersion = 0;
             }
@@ -375,6 +381,21 @@ class IngestionService extends Base {
                 totalChunks: chunks.length
             });
 
+            // A delayed replay from a superseded profile must not retire the current rows,
+            // even if its own body already exists. Reject before tombstones or proof changes.
+            if (activeProfiles?.size) {
+                const stale = record => {
+                    const active = activeProfiles.get(record?.repoSlug || tenantContext.repoSlug);
+                    return active && record?.extractionIdentity && record.extractionIdentity !== active.extractionIdentity;
+                };
+
+                if (stale(payload) || stale(trustBoundary.manifestSnapshot) || chunks.some(stale)) {
+                    throw Object.assign(new Error('Tenant sync no longer matches the active extraction profile.'), {
+                        code: 'KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH'
+                    });
+                }
+            }
+
             const embeddableChunks = this.filterEmbeddingInputBudget({chunks, tenantContext, summary, ancestry});
 
             // The accepted corpus is known before provider work starts. Remaining begins as the
@@ -403,6 +424,7 @@ class IngestionService extends Base {
             if (embeddableChunks.length > 0) {
                 this.updateIngestionProgress({phase: 'embedding'});
                 await this.embedChunkGroups({
+                    activeProfiles,
                     chunks                : embeddableChunks,
                     replaceSourceRevisions: trustBoundary.trusted && summary.errors.length === 0,
                     onProviderTimeout     : controls.onProviderTimeout,
@@ -607,6 +629,7 @@ class IngestionService extends Base {
      * @param {AbortSignal} [options.signal] Shared tenant-sweep provider circuit signal.
      * @param {Function} [options.onProviderTimeout] Synchronous native-provider timeout hook.
      * @param {Function} [options.shouldYield] Cooperative lease-bound vote passed to the vector producer.
+     * @param {Map} [options.activeProfiles] Trusted declarations indexed by repository.
      * @param {Map} [options.ancestry] Normalized chunk to original input record mapping.
      * @param {Set} [options.unfinished] Original records with at least one unsettled child.
      * @param {Boolean} [options.replayEmbeddingPoison=false] Process-local operator replay control.
@@ -619,6 +642,7 @@ class IngestionService extends Base {
      * @protected
      */
     async embedChunkGroups({
+        activeProfiles,
         chunks,
         tenantContext,
         summary,
@@ -667,7 +691,7 @@ class IngestionService extends Base {
                     replayEmbeddingPoison,
                     shouldYield,
                     signal,
-                    tenantContext: {...tenantContext, repoSlug},
+                    tenantContext: {...tenantContext, repoSlug, activeProfile: activeProfiles?.get(repoSlug)},
                     viaMcp
                 });
 

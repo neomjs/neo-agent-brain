@@ -1740,6 +1740,25 @@ test.describe('IngestionService.ingestSourceFiles', () => {
         expect(vectorCalls[0].options.tenantContext.configVersion).toBe(7);
     });
 
+    test('only trusted replays receive the declared profile for their own repository', async () => {
+        const profile = {repoSlug: 'repo-a', extractionIdentity: TEST_EXTRACTION_IDENTITY},
+              payload = {tenantId: 'tenant-a', repoSlug: 'repo-a', files: [{parsedChunks: [validParsedChunk()]}]};
+
+        Service.getTenantConfig = async () => ({version: 7, tenantRepos: [profile]});
+        await Service.ingestSourceFiles(payload);
+        await Service.ingestSourceFilesForTenantSync({...payload, files: [
+            ...payload.files, {parsedChunks: [validParsedChunk({repoSlug: 'repo-b'})]}
+        ]});
+
+        expect(vectorCalls.map(call => call.options.tenantContext.activeProfile)).toEqual([undefined, profile, undefined]);
+
+        const stale = validParsedChunk({extractionIdentity: 'a'.repeat(64)});
+        const result = await Service.ingestSourceFilesForTenantSync({...payload, files: [{parsedChunks: [stale]}]});
+
+        expect(result.errors[0]?.code).toBe('KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH');
+        expect(vectorCalls).toHaveLength(3);
+    });
+
     test('degrades tenantConfigVersion to 0 when tenant-config resolution fails — ingest still succeeds (#11637)', async () => {
         Service.getTenantConfig = async () => { throw new Error('graph unavailable'); };
 

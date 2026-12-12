@@ -28,69 +28,14 @@ import {findSharedConfigMutations} from '../../../../../../ai/scripts/lint/check
 import {snapshotAiConfig}          from '../memory-core/util.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
-const __dirname  = path.dirname(__filename);
 
-/**
- * Write-side tenant isolation coverage for `VectorService.embed`.
- *
- * The tests replace ChromaDB with an in-memory spy collection and stub the embedding
- * provider, so they verify only the write-boundary contract: authoritative tenant
- * stamping, spoof handling, and tenant-aware IDs.
- *
- * Serial mode: specs mutate singleton services and KB config.
- */
+// Real, run-owned Chroma for metadata and ownership filters. The provider is a deterministic stub.
 test.describe.configure({mode: 'serial'});
 
-function createSpyCollection({existingIds = []} = {}) {
-    const rows = new Map();
-    existingIds.forEach(id => rows.set(id, {id, metadata: {}, document: ''}));
-
-    const calls = {get: 0, upsert: 0, delete: 0, count: 0};
-
-    return {
-        rows,
-        calls,
-        name: 'spy-knowledge-base',
-
-        async get({limit = 2000, offset = 0, include = []} = {}) {
-            calls.get++;
-            const all   = Array.from(rows.keys());
-            const slice = all.slice(offset, offset + limit);
-
-            return {
-                ids      : slice,
-                metadatas: include.includes('metadatas') ? slice.map(() => ({})) : [],
-                documents: include.includes('documents') ? slice.map(() => '') : []
-            };
-        },
-
-        async upsert({ids, embeddings, metadatas}) {
-            calls.upsert++;
-            ids.forEach((id, i) => rows.set(id, {
-                id,
-                metadata : metadatas?.[i] ?? {},
-                embedding: embeddings?.[i] ?? null
-            }));
-        },
-
-        async delete({ids}) {
-            calls.delete++;
-            ids.forEach(id => rows.delete(id));
-        },
-
-        async count() {
-            calls.count++;
-            return rows.size;
-        }
-    };
-}
+const chunk = {hash: 'raw-hash', type: 'guide', name: 'Guide', className: '', description: 'fixture', content: 'body'};
 
 function writeFixtureJsonl(filePath, chunks) {
     fs.writeFileSync(filePath, chunks.map(chunk => JSON.stringify(chunk)).join('\n'), 'utf8');
-}
-
-function getOnlyRow(spy) {
-    return Array.from(spy.rows.values())[0];
 }
 
 test.describe('VectorService.embed — tenant stamping (#11631)', () => {
@@ -103,9 +48,19 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
     let kbSnapshot;
     let tmpDir, fixturePath;
     let warnCalls;
-    let embeddingCalls;
+    let embeddingCalls, client, store, calls, spy;
+
+    async function getOnlyRow() {
+        const {ids, metadatas} = await store.get({include: ['metadatas']});
+
+        expect(ids).toHaveLength(1);
+        return {id: ids[0], metadata: metadatas[0]};
+    }
 
     test.beforeAll(async () => {
+        const {ChromaClient} = await import('chromadb');
+        expect(process.env.NEO_CHROMA_PORT_TEST).toBeTruthy();
+        client = new ChromaClient({host: '127.0.0.1', port: Number(process.env.NEO_CHROMA_PORT_TEST), ssl: false});
         SDK                  = await import('../../../../../../ai/services.mjs');
         KB_ChromaManager     = SDK.KB_ChromaManager;
         KB_Config            = SDK.KB_Config;
@@ -145,7 +100,19 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
         }
     });
 
-    test.beforeEach(() => {
+    test.beforeEach(async () => {
+        store = await client.createCollection({name: 'stamp-' + process.pid + '-' + Date.now(), embeddingFunction: null});
+        calls = {get: 0, upsert: 0, update: 0};
+        spy   = {name: store.name, count: () => store.count(), delete: opts => store.delete(opts)};
+        for (const op of Object.keys(calls)) {
+            spy[op] = opts => {
+                calls[op]++;
+                return store[op](opts);
+            };
+        }
+        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
+        writeFixtureJsonl(fixturePath, [chunk]);
+
         kbSnapshot?.();
         kbSnapshot = snapshotAiConfig(KB_Config, {
             batchSize         : 50,
@@ -163,26 +130,15 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
         Logger.warn    = (...args) => warnCalls.push(args);
     });
 
-    test.afterEach(() => {
+    test.afterEach(async () => {
+        await client.deleteCollection({name: store.name});
         kbSnapshot?.();
         kbSnapshot = null;
     });
 
     test('stamps Neo default tenant metadata before upsert', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
-        writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-1',
-            type       : 'guide',
-            name       : 'DefaultTenantDoc',
-            className  : '',
-            description: 'default tenant stamping',
-            content    : 'body'
-        }]);
-
         const result = await KB_VectorService.embed(fixturePath);
-        const row    = getOnlyRow(spy);
+        const row    = await getOnlyRow();
 
         expect(result.message).toContain('Embedding complete');
         expect(row.id).toHaveLength(64);
@@ -201,36 +157,16 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
     });
 
     test('stamps the active tenant-config version onto chunk metadata (#11637)', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
-        writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-cfg',
-            type       : 'guide',
-            name       : 'TenantConfigVersionDoc',
-            className  : '',
-            description: 'tenant config version stamping',
-            content    : 'body'
-        }]);
-
         await KB_VectorService.embed(fixturePath, {
             tenantContext: {tenantId: 'tenant-a', repoSlug: 'repo-a', visibility: 'team', configVersion: 7}
         });
 
-        expect(getOnlyRow(spy).metadata.tenantConfigVersion).toBe(7);
+        expect((await getOnlyRow()).metadata.tenantConfigVersion).toBe(7);
     });
 
     test('overwrites conflicting client-supplied tenant metadata and logs diagnostics', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
         writeFixtureJsonl(fixturePath, [{
-            hash               : 'raw-hash-2',
-            type               : 'guide',
-            name               : 'ExternalTenantDoc',
-            className          : '',
-            description        : 'external tenant stamping',
-            content            : 'body',
+            ...chunk,
             tenantId           : 'client-tenant',
             repoSlug           : 'client-repo',
             visibility         : 'public',
@@ -246,7 +182,7 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
             }
         });
 
-        const row          = getOnlyRow(spy);
+        const row          = await getOnlyRow();
         const warnedFields = warnCalls.map(([, details]) => details.field).sort();
 
         expect(row.metadata.tenantId).toBe('server-tenant');
@@ -259,32 +195,10 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
     });
 
     test('derives distinct Chroma IDs for identical chunks in different tenants', async () => {
-        const chunk = {
-            hash       : 'same-content-hash',
-            type       : 'guide',
-            name       : 'SameDoc',
-            className  : '',
-            description: 'same bytes',
-            content    : 'same body'
-        };
-
-        const spyA = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spyA;
-        writeFixtureJsonl(fixturePath, [chunk]);
-        await KB_VectorService.embed(fixturePath, {
-            tenantContext: {tenantId: 'tenant-a', repoSlug: 'repo-a', visibility: 'team'}
-        });
-
-        const idA = getOnlyRow(spyA).id;
-
-        const spyB = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spyB;
-        writeFixtureJsonl(fixturePath, [chunk]);
-        await KB_VectorService.embed(fixturePath, {
-            tenantContext: {tenantId: 'tenant-b', repoSlug: 'repo-a', visibility: 'team'}
-        });
-
-        const idB = getOnlyRow(spyB).id;
+        for (const tenantId of ['tenant-a', 'tenant-b']) {
+            await KB_VectorService.embed(fixturePath, {tenantContext: {tenantId, repoSlug: 'repo-a'}});
+        }
+        const {ids: [idA, idB]} = await store.get({include: []});
 
         expect(idA).toHaveLength(64);
         expect(idB).toHaveLength(64);
@@ -292,17 +206,10 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
     });
 
     test('reject mode fails before Chroma writes when client metadata conflicts', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
         snapshotAiConfig(KB_Config, {spoofRejectionMode: 'reject'});
 
         writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-3',
-            type       : 'guide',
-            name       : 'RejectedTenantDoc',
-            className  : '',
-            description: 'tenant spoof',
-            content    : 'body',
+            ...chunk,
             tenantId   : 'client-tenant'
         }]);
 
@@ -312,8 +219,8 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
             code: 'KB_TENANT_SPOOF_REJECTED'
         });
 
-        expect(spy.calls.get).toBe(0);
-        expect(spy.calls.upsert).toBe(0);
+        expect(calls.get).toBe(0);
+        expect(calls.upsert).toBe(0);
         expect(warnCalls).toHaveLength(0);
     });
 
@@ -385,23 +292,11 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
     });
 
     test('stamps a server-derived ingestedAt timestamp onto chunk metadata (#11712)', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
-        writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-ingestedat',
-            type       : 'guide',
-            name       : 'IngestedAtDoc',
-            className  : '',
-            description: 'ingestedAt stamping',
-            content    : 'body'
-        }]);
-
         const before = Date.now();
         await KB_VectorService.embed(fixturePath);
         const after = Date.now();
 
-        const {ingestedAt} = getOnlyRow(spy).metadata;
+        const {ingestedAt} = (await getOnlyRow()).metadata;
 
         expect(typeof ingestedAt).toBe('number');
         expect(Number.isFinite(ingestedAt)).toBe(true);
@@ -410,27 +305,14 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
         expect(warnCalls).toHaveLength(0);
     });
 
-
     test('stamps the provider-input format id onto chunk metadata through the real upsert path', async () => {
         // INTEGRATION arm, and the reason it lives here rather than beside the helper's unit arms:
         // those call the writer directly, so replacing every VectorService call site with a plain
         // field copy leaves them green. This asserts the marker on metadata the SERVICE actually
         // upserted, which is the only assertion that fails when the service stops calling the writer.
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
-        writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-format-marker',
-            type       : 'guide',
-            name       : 'FormatMarkerDoc',
-            className  : '',
-            description: 'format marker stamping',
-            content    : 'body'
-        }]);
-
         await KB_VectorService.embed(fixturePath);
 
-        const {metadata} = getOnlyRow(spy);
+        const {metadata} = await getOnlyRow();
 
         expect(
             metadata[EMBEDDING_INPUT_FORMAT_METADATA_KEY],
@@ -439,30 +321,20 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
         ).toBe(EMBEDDING_INPUT_FORMAT_ID);
 
         // Non-vacuity: the fixture chunk never carried the key, so the value came from the write path.
-        expect(Object.hasOwn({
-            hash: 'raw-hash-format-marker', type: 'guide', name: 'FormatMarkerDoc'
-        }, EMBEDDING_INPUT_FORMAT_METADATA_KEY)).toBe(false);
+        expect(Object.hasOwn(chunk, EMBEDDING_INPUT_FORMAT_METADATA_KEY)).toBe(false);
         expect(warnCalls).toHaveLength(0);
     });
 
     test('overwrites a client-supplied ingestedAt and logs diagnostics (#11712)', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
         writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-ingestedat-spoof',
-            type       : 'guide',
-            name       : 'IngestedAtSpoofDoc',
-            className  : '',
-            description: 'client ingestedAt spoof',
-            content    : 'body',
+            ...chunk,
             ingestedAt : 111
         }]);
 
         const before = Date.now();
         await KB_VectorService.embed(fixturePath);
 
-        const row = getOnlyRow(spy);
+        const row = await getOnlyRow();
 
         // The server stamp (Date.now()) wins over the client-supplied stale value.
         expect(row.metadata.ingestedAt).not.toBe(111);
@@ -471,17 +343,10 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
     });
 
     test('reject mode rejects a client-supplied ingestedAt before Chroma writes (#11712)', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
         snapshotAiConfig(KB_Config, {spoofRejectionMode: 'reject'});
 
         writeFixtureJsonl(fixturePath, [{
-            hash       : 'raw-hash-ingestedat-reject',
-            type       : 'guide',
-            name       : 'IngestedAtRejectDoc',
-            className  : '',
-            description: 'client ingestedAt spoof, reject mode',
-            content    : 'body',
+            ...chunk,
             ingestedAt : 111
         }]);
 
@@ -489,31 +354,18 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
             code: 'KB_TENANT_SPOOF_REJECTED'
         });
 
-        expect(spy.calls.get).toBe(0);
-        expect(spy.calls.upsert).toBe(0);
+        expect(calls.get).toBe(0);
+        expect(calls.upsert).toBe(0);
         expect(warnCalls).toHaveLength(0);
     });
 
     test('a same-content re-push retains the prior ingestedAt — zero-change fast path (#11712)', async () => {
-        const spy = createSpyCollection();
-        KB_ChromaManager.getKnowledgeBaseCollection = async () => spy;
-
-        const chunk = {
-            hash       : 'raw-hash-repush',
-            type       : 'guide',
-            name       : 'RepushDoc',
-            className  : '',
-            description: 'stable content',
-            content    : 'unchanged body'
-        };
-
-        writeFixtureJsonl(fixturePath, [chunk]);
         await KB_VectorService.embed(fixturePath);
 
-        const firstIngestedAt = getOnlyRow(spy).metadata.ingestedAt;
+        const firstIngestedAt = (await getOnlyRow()).metadata.ingestedAt;
 
         expect(typeof firstIngestedAt).toBe('number');
-        expect(spy.calls.upsert).toBe(1);
+        expect(calls.upsert).toBe(1);
 
         // Re-push byte-identical content: embed()'s zero-change fast path skips the
         // already-known content-hash ID — no re-upsert, so ingestedAt is NOT refreshed.
@@ -521,8 +373,73 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
         writeFixtureJsonl(fixturePath, [chunk]);
         await KB_VectorService.embed(fixturePath);
 
-        expect(spy.calls.upsert).toBe(1); // still 1 — the re-push upserted nothing
-        expect(getOnlyRow(spy).metadata.ingestedAt).toBe(firstIngestedAt);
+        expect(calls.upsert).toBe(1); // still 1 — the re-push upserted nothing
+        expect((await getOnlyRow()).metadata.ingestedAt).toBe(firstIngestedAt);
+    });
+
+    const profile = {repoSlug: 'repo-a', extractionIdentity: 'a'.repeat(64)};
+    const push = (configVersion, activeProfile = profile, viaMcp = false) => KB_VectorService.embed(fixturePath, {
+        tenantContext: {tenantId: 'tenant-a', repoSlug: profile.repoSlug, configVersion, activeProfile},
+        replaceSourceRevisions: true, deleteStale: false, viaMcp
+    });
+
+    test('a trusted replay refreshes only matching, older IDs without touching the embedding', async () => {
+        const input = ['replay', 'other'].map(name => ({
+                  ...chunk, name, ...profile, source: name + '.md', sourcePath: name + '.md'
+              })),
+              read = () => store.get({include: ['embeddings', 'documents', 'metadatas']});
+
+        writeFixtureJsonl(fixturePath, input);
+        expect((await push(1)).embedded).toBe(2);
+        const first = await read();
+
+        writeFixtureJsonl(fixturePath, [input[0], input[0]]);
+        await push(2, {...profile, repoSlug: 'repo-b'});
+        await push(2, {...profile, extractionIdentity: 'b'.repeat(64)});
+        await push(0);
+        expect(calls.update).toBe(0);
+
+        for (const version of [2, 3, 3, 2]) {
+            expect(await push(version)).toMatchObject({embedded: 0, deleted: 0, settled: 1});
+        }
+
+        const after = await read();
+        expect(calls.update).toBe(2);
+        expect(embeddingCalls).toHaveLength(1);
+        expect(calls.upsert).toBe(1);
+        expect(after).toEqual({...first, metadatas: first.metadatas.map(meta => ({
+            ...meta, tenantConfigVersion: meta.name === 'replay' ? 3 : 1
+        }))});
+    });
+
+    test('the volume and maintenance gates protect replay and prior rows until a confirmed retry', async () => {
+        const input = Array.from({length: 52}, (_, i) => ({...chunk, ...profile, name: 'part-' + i, sourcePath: 'same.md'}));
+        writeFixtureJsonl(fixturePath, input);
+        expect((await push(1)).embedded).toBe(52);
+        writeFixtureJsonl(fixturePath, input.slice(1));
+        expect(await push(2, profile, true)).toMatchObject({code: 'KB_SYNC_VOLUME_EXCEEDED', chunksToProcess: 51});
+
+        const {writeGate, embedChunks} = KB_VectorService, update = spy.update;
+        try {
+            KB_VectorService.writeGate = {runWrite(operation) { throw new Error('closed ' + operation); }};
+            await expect(push(2)).rejects.toThrow('closed refresh-config-version');
+            expect(calls.update).toBe(0);
+            KB_VectorService.writeGate = writeGate;
+
+            spy.update = async () => {}; // Chroma can silently skip a missing row.
+            await expect(push(2)).rejects.toThrow(/version/i);
+            expect(await store.count()).toBe(52);
+            spy.update = update;
+
+            // Durable fences can advance the sync checkpoint but never authorize replacement.
+            KB_VectorService.embedChunks = async () => ({embedded: 0, remaining: 0, poisonedChunks: [{chunkId: 'fenced'}]});
+            expect((await push(2)).deleted).toBe(0);
+            expect((await store.get({where: {tenantConfigVersion: 2}, include: [], limit: 52})).ids).toHaveLength(51);
+        } finally {
+            Object.assign(KB_VectorService, {writeGate, embedChunks});
+        }
+        expect(await push(2)).toMatchObject({embedded: 0, deleted: 1});
+        expect(calls.update).toBe(1);
     });
 
     test('zero shared-config mutations (#1091)', () => {
