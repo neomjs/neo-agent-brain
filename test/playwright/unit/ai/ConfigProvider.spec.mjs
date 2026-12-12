@@ -17,11 +17,12 @@ import 'neo.mjs/src/core/_export.mjs';
 
 let ConfigProvider, createConfigProxy, leaf, Env, originalEnv;
 
+const standIn = new class StandIn {name = 'stand_in'}();
+
 /**
  * Fresh meta-leaf tree per test, assigned to the Provider-backed `data` config.
  * Mixes env-bound + env-free leaves, multiple `leaf()` types, a null-default-with-type leaf,
- * a nested namespace, and an object leaf whose value carries an own `constructor` key
- * (the dummy-EF duck-type that breaks `Neo.typeOf` inference — guarded by `leaf()`).
+ * a nested namespace, and a leaf that holds an instance, as Chroma's stand-in does.
  */
 function buildTree() {
     return {
@@ -34,12 +35,7 @@ function buildTree() {
             host   : leaf('localhost'),
             timeout: leaf(5000, 'NEO_TEST_TIMEOUT', 'number')
         },
-        ef: leaf({
-            name       : 'dummy_embedding_function',
-            generate   : () => null,
-            getConfig  : () => ({}),
-            constructor: {buildFromConfig: () => ({generate: () => null})}
-        }, null, 'object')
+        ef: leaf(standIn)
     }
 }
 
@@ -120,13 +116,11 @@ test.describe('Neo.ai.ConfigProvider (data + afterSetData seam + leaf() factory)
         config.destroy()
     });
 
-    test('object leaf with an own constructor key survives compile (typeOf guard)', () => {
-        const config = Neo.create(ConfigProvider, {data: buildTree()}),
-              ef     = config.getDataConfig('ef').get();
+    test('a leaf that holds an instance is kept as it is, also when it is read through the config', () => {
+        const config = Neo.create(ConfigProvider, {data: buildTree()});
 
-        expect(ef.name).toBe('dummy_embedding_function');
-        expect(typeof ef.generate).toBe('function');
-        expect(typeof ef.constructor.buildFromConfig).toBe('function');
+        expect(config.getDataConfig('ef').get()).toBe(standIn);
+        expect(config.data.ef).toBe(standIn);
 
         config.destroy()
     });

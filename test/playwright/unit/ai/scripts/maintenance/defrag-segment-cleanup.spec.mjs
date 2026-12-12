@@ -21,7 +21,7 @@ import * as core                                       from 'neo.mjs/src/core/_e
 import {execSync}                                      from 'child_process';
 import fs                                              from 'fs-extra';
 import path                                            from 'path';
-import {getEmbeddingFunction, knownEmbeddingFunctions} from 'chromadb';
+import {getEmbeddingFunction, knownEmbeddingFunctions, serializeEmbeddingFunction} from 'chromadb';
 
 /**
  * Verifies the unified-store-safe physical orphan cleanup in
@@ -541,6 +541,9 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
 
             expect(dummy?.name).toBe('dummy_embedding_function');
             expect(dummy).toBe(AiConfig.dummyEmbeddingFunction);
+            // What Chroma writes into a collection it creates with the stand-in, read off its class
+            expect(serializeEmbeddingFunction({embeddingFunction: AiConfig.dummyEmbeddingFunction}))
+                .toEqual({type: 'known', name: 'dummy_embedding_function', config: {}});
             expect(dynamic?.name).toBe('dynamic_text_embedding_service');
             expect(warnings).toEqual([]);
         } finally {

@@ -22,6 +22,30 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS  = 24 * HOUR_MS;
 
 /**
+ * @summary Stands in for an embedding function where we bring our own vectors, which Chroma still asks for.
+ * Chroma reads `constructor.buildFromConfig`, so this has to be a real class: a plain object with a `constructor` key is
+ * config data to the Provider, which merges it and loses that key.
+ */
+class DummyEmbeddingFunction {
+    name = 'dummy_embedding_function';
+
+    /** @returns {DummyEmbeddingFunction} */
+    static buildFromConfig() {
+        return new DummyEmbeddingFunction()
+    }
+
+    /** @returns {null} */
+    generate() {
+        return null
+    }
+
+    /** @returns {Object} */
+    getConfig() {
+        return {}
+    }
+}
+
+/**
  * @summary Env parser for the supervised-child heap ceiling — fails closed on anything that is not
  * a positive integer.
  *
@@ -3043,21 +3067,10 @@ class ConfigBase extends ConfigProvider {
                 gcDefragThreshold: 0.10
             }),
             /**
-             * A dummy embedding function to satisfy ChromaDB when embeddings are provided manually.
-             * @returns {Object}
+             * The one embedding function for collections whose vectors we bring ourselves.
+             * @type {DummyEmbeddingFunction}
              */
-            dummyEmbeddingFunction: leaf({
-                generate   : () => null,
-                name       : 'dummy_embedding_function',
-                getConfig  : () => ({}),
-                constructor: {
-                    buildFromConfig: () => ({
-                        generate : () => null,
-                        name     : 'dummy_embedding_function',
-                        getConfig: () => ({})
-                    })
-                }
-            })
+            dummyEmbeddingFunction: leaf(new DummyEmbeddingFunction())
         },
         /**
          * Reactive computed config values (`Neo.state.Provider` formulas).
