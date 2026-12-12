@@ -20,7 +20,6 @@ on:
 
 jobs:
   baseline:
-    name: Shared PR Baseline
     # A published Skills release, named by its tag and never by a commit SHA; dependabot moves the tag.
     uses: neomjs/neo-agent-skills/.github/workflows/reusable-pr-baseline.yml@v2.29.0
     # The roster tells the commit-authorship job whose commits are an agent's. The callee reads it at the
