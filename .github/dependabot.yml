@@ -38,16 +38,16 @@ updates:
         # re-checks it in CI, so a release rewrites the workflows every agent in this checkout obeys.
         # Which rules an agent reads is a reviewed fact or it is an accident.
         #
-        # better-sqlite3, chromadb, @chroma-core/default-embed: the Brain tier. Exact-pinned for
-        # reproducibility, and `playwright.config.unit` names these three as the set whose absence
-        # skips the whole Brain matrix — so one of them moving decides whether the tests run at all.
+        # better-sqlite3, chromadb: the Brain tier. Exact-pinned for reproducibility, and
+        # `playwright.config.unit` names these two as the set whose absence skips the whole Brain
+        # matrix — so one of them moving decides whether the tests run at all.
         # The first grouped run proved the cost: thirteen dependencies in one pull request, a major
         # native rebuild among twelve cosmetic bumps, and a tier failure nobody could attribute to a
         # dependency. A reproducibility pin whose bump arrives camouflaged is not a pin.
         #
         # The Engine's copy also excludes `monaco-editor`; this repository does not depend on it, and
         # a pattern naming an absent package reads as a governing rule while governing nothing.
-        exclude-patterns: ["neo-agent-skills", "better-sqlite3", "chromadb", "@chroma-core/default-embed"]
+        exclude-patterns: ["neo-agent-skills", "better-sqlite3", "chromadb"]
 
   - package-ecosystem: github-actions
     directory: "/"

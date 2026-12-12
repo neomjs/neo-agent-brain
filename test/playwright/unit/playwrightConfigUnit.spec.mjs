@@ -60,10 +60,9 @@ function tierFixture(layout) {
 }
 
 const
-    hostPrebuild  = nativeSqliteArtifacts(sqliteHost())[0],
+    hostPrebuild   = nativeSqliteArtifacts(sqliteHost())[0],
     completeChroma = {
-        [BRAIN_TIER.chroma]: ['dist/chromadb.mjs', CHROMA_CLI_ENTRYPOINT],
-        [BRAIN_TIER.embed] : ['dist/default-embed.mjs']
+        [BRAIN_TIER.chroma]: ['dist/chromadb.mjs', CHROMA_CLI_ENTRYPOINT]
     };
 
 test.describe('Brain tier membership is written once', () => {
@@ -143,8 +142,7 @@ test.describe('hasBrainTier native-artifact admission', () => {
     test('keeps chromadb entrypoints REQUIRED rather than alternatives', () => {
         const root = tierFixture({
             [BRAIN_TIER.sqlite]: ['lib/index.js', hostPrebuild],
-            [BRAIN_TIER.chroma]: ['dist/chromadb.mjs'],
-            [BRAIN_TIER.embed] : ['dist/default-embed.mjs']
+            [BRAIN_TIER.chroma]: ['dist/chromadb.mjs']
         });
 
         expect(hasBrainTier(root)).toBe(false)

@@ -178,19 +178,17 @@ export function nativeSqliteArtifacts({arch, isMusl, platform}) {
 export function brainTierRequirements() {
     return {
         [BRAIN_TIER.sqlite]: ['lib/index.js', nativeSqliteArtifacts(sqliteHost())],
-        [BRAIN_TIER.chroma]: ['dist/chromadb.mjs', CHROMA_CLI_ENTRYPOINT],
-        [BRAIN_TIER.embed] : ['dist/default-embed.mjs']
+        [BRAIN_TIER.chroma]: ['dist/chromadb.mjs', CHROMA_CLI_ENTRYPOINT]
     }
 }
 
 /**
  * @summary Probes whether the Brain-tier set is installed AND consumable, as resolved from `rootDir`.
- * Directory names alone lie: a pruned or corrupt install can leave three empty husks that
+ * Directory names alone lie: a pruned or corrupt install can leave two empty husks that
  * false-green CI. The probe therefore checks each root's consumable entrypoint — for
  * `better-sqlite3` including the native binary (the thing a broken install actually
- * loses). It deliberately stops at artifact presence rather than `require()`: loading the
- * default embedder pulls `@huggingface/transformers` (seconds at every config load), while the
- * only artifact that realistically breaks without leaving a file-level trace is the native one.
+ * loses). It deliberately stops at artifact presence rather than `require()`: the only artifact
+ * that realistically breaks without leaving a file-level trace is the native one.
  *
  * The husk check is why this cannot simply become `require.resolve`: resolution answers "is there an
  * entrypoint", never "is the native binary there", so it would report armed for
