@@ -1691,6 +1691,71 @@ test.describe('session-rotation lane: a handover names its wake time (#1880)', (
         expect((await pass(db, MIN_GAP_MS - 10 * MIN)).outcome.requested).toBe(1)
     });
 
+    // A seat asked for at its wake time, whose next session sunsets again nine minutes later. The first handover is
+    // then older than any lookback, and its request is not.
+    async function sunsetAfterWaking(properties, {answered = true} = {}) {
+        const db = sleeper({wakeAt: WAKE});
+
+        await pass(db, 9 * HOUR);
+
+        if (answered) {
+            insertNode(db, 'MESSAGE:marker', 'MESSAGE', {
+                from     : SEAT, to: SEAT, sentAt: later(9 * HOUR + MIN), taggedConcepts: ['sunset-successor'],
+                inReplyTo: 'MESSAGE:sleep', writerKey: OTHER, writerTurn: 'second'
+            });
+            expect((await pass(db, 9 * HOUR + 2 * MIN)).outcome.completed).toBe(1)
+        }
+
+        handover(db, 'second', 9 * HOUR + 9 * MIN, {key: OTHER, turnId: 'second', ...properties});
+
+        return db
+    }
+
+    const waitedFor = ({logs}) => /waiting for \S+ \((\S+)\), receipt (\S+)/.exec(logs.at(-1)?.message)?.slice(1);
+
+    test('a request counts from when it was made: a second sleep minutes after a long one waits out the minimum interval, then its writer\'s close', async () => {
+        const db = await sunsetAfterWaking({wakeAt: later(20 * HOUR)});
+
+        letter(db, 'urgent', 9 * HOUR + 10 * MIN);
+
+        expect(waitedFor(await pass(db, 9 * HOUR + 10 * MIN))).toEqual(['minimum-interval', 'MESSAGE:second']);
+        expect(waitedFor(await pass(db, 9 * HOUR + MIN_GAP_MS - 1))).toEqual(['minimum-interval', 'MESSAGE:second']);
+        // no save shows who wrote it, so the previous session may still be the one that did
+        expect(waitedFor(await pass(db, 9 * HOUR + MIN_GAP_MS))).toEqual(['writer-close-pending', 'MESSAGE:second']);
+
+        save(db, 'second-close', 9 * HOUR + 9 * MIN + 10 * 1000, OTHER, 'second');
+
+        const {sent} = await pass(db, 9 * HOUR + MIN_GAP_MS + MIN);
+
+        expect(sent).toHaveLength(1);
+        expect(sent[0].envelope.payload.receiptMessageId).toBe('MESSAGE:second')
+    });
+
+    test('a handover without a wake time minutes after a long sleep is refused inside the minimum interval, as ever', async () => {
+        const db = await sunsetAfterWaking();
+
+        expect((await pass(db, 9 * HOUR + 10 * MIN)).outcome).toMatchObject({requested: 0, refused: 1});
+        expect(rotationOf(db, 'MESSAGE:second')).toMatchObject({reason: 'minimum-interval', nextEligibleAt: later(9 * HOUR + MIN_GAP_MS)})
+    });
+
+    test('a request older than the lookback holds no later handover, whoever wrote it', async () => {
+        const db = await sunsetAfterWaking({sentAt: later(17 * HOUR)});
+
+        // the same handover nine minutes after the marker would wait for its writer's close
+        expect((await pass(db, 17 * HOUR + MIN)).outcome).toMatchObject({requested: 1, waiting: 0})
+    });
+
+    test('a long sleeper\'s open request settles before a newer handover gets one', async () => {
+        const db = await sunsetAfterWaking({}, {answered: false});
+
+        for (const at of [9 * HOUR + 10 * MIN, 9 * HOUR + MIN_GAP_MS + MIN]) {
+            const result = await pass(db, at);
+
+            expect(result.sent, String(at)).toEqual([]);
+            expect(waitedFor(result), String(at)).toEqual(['receiver-has-request', 'MESSAGE:sleep'])
+        }
+    });
+
     test('a wake time no session answers closes at the end of its own window, and the note names that time', async () => {
         const db = sleeper({wakeAt: WAKE});
 

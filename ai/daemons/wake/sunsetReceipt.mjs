@@ -125,17 +125,20 @@ export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId,
 }
 
 /**
- * How many of a seat's newest messages may precede its sleeping handover. A seat that sent more since then works.
+ * How many of a seat's newest messages {@link receiptReadStart} searches: three times the most any seat sent within one
+ * lookback (160, 30 days to 2026-12-12).
  * @type {Number}
  */
-const SLEEPER_SEARCH_LIMIT = 200;
+const READ_START_SEARCH_LIMIT = 500;
 
 /**
- * @summary Where a receipt read starts: the caller's lookback, counted from a handover whose seat still sleeps.
+ * @summary Where a receipt read starts: the caller's lookback, counted from a handover older than it that still decides.
  *
- * A wake time may lie further ahead than any lookback reaches back, and what decides its receipt (the turn that
- * wrote it, a predecessor's marker) lies before it. Only the seat's newest self-message can be that receipt, so
- * a settled handover, one without a wake time and a rescinding note leave the lookback as it is.
+ * A wake time may lie further ahead than any lookback reaches back, so two handovers can be older than the range and
+ * decide in it. One is the seat's newest self-message while its seat still sleeps: it is the receipt. The other is the
+ * last self-message before the range when its rotation was requested inside it: that request starts the minimum interval,
+ * may still be open, and makes the next handover's writer prove its close. What decides about either (the turn that
+ * wrote it, a predecessor's marker) lies before it, so the lookback counts from its `sentAt`.
  * @param {Object} db Open `better-sqlite3` handle on the graph store.
  * @param {String} identity Canonical `@<identity>`.
  * @param {Object} options
@@ -145,27 +148,31 @@ const SLEEPER_SEARCH_LIMIT = 200;
  */
 function receiptReadStart(db, identity, {sinceIso, nowIso}) {
     const own = db.prepare(`
-        SELECT json_extract(data, '$.properties.to')                    AS recipient,
-               json_extract(data, '$.properties.sentAt')                AS sentAt,
-               json_extract(data, '$.properties.wakeAt')                AS wakeAt,
-               json_extract(data, '$.properties.taggedConcepts')        AS tags,
-               json_extract(data, '$.properties.sessionRotation.state') AS state
-        FROM Nodes
-        WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.from') = ?
-        ORDER BY json_extract(data, '$.properties.sentAt') DESC
-        LIMIT ${SLEEPER_SEARCH_LIMIT}
-    `).iterate(identity);
+              SELECT json_extract(data, '$.properties.to')                          AS recipient,
+                     json_extract(data, '$.properties.sentAt')                      AS sentAt,
+                     json_extract(data, '$.properties.wakeAt')                      AS wakeAt,
+                     json_extract(data, '$.properties.taggedConcepts')              AS tags,
+                     json_extract(data, '$.properties.sessionRotation.state')       AS state,
+                     json_extract(data, '$.properties.sessionRotation.requestedAt') AS requestedAt
+              FROM Nodes
+              WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.from') = ?
+              ORDER BY json_extract(data, '$.properties.sentAt') DESC
+              LIMIT ${READ_START_SEARCH_LIMIT}
+          `).iterate(identity),
+          lookbackMs = Date.parse(nowIso) - Date.parse(sinceIso),
+          reachFor   = sentAt => new Date(Math.min(Date.parse(sinceIso), Date.parse(sentAt) - lookbackMs)).toISOString();
 
-    for (const {recipient, sentAt, wakeAt, tags, state} of own) {
+    let start = null;
+
+    for (const {recipient, sentAt, wakeAt, tags, state, requestedAt} of own) {
         if (recipient !== identity || tags?.includes(`"${SUNSET_SUCCESSOR_TAG}"`)) continue;
-        if (!wakeAt || TERMINAL_ROTATION_STATES.includes(state)) break;
 
-        const lookbackMs = Date.parse(nowIso) - Date.parse(sinceIso);
+        start ??= wakeAt && !TERMINAL_ROTATION_STATES.includes(state) ? reachFor(sentAt) : sinceIso;
 
-        return new Date(Math.min(Date.parse(sinceIso), Date.parse(sentAt) - lookbackMs)).toISOString()
+        if (sentAt < start) return requestedAt >= start ? reachFor(sentAt) : start
     }
 
-    return sinceIso
+    return start ?? sinceIso
 }
 
 /**
@@ -174,7 +181,8 @@ function receiptReadStart(db, identity, {sinceIso, nowIso}) {
  * The receipt is the seat's NEWEST self-addressed message sent at or after `sinceIso`, successor markers
  * aside, and only when that message is a sunset handover: any newer self-message that is not one (a
  * rescinding note) turns the rotation off. A seat that wrote no self-message in the range has no receipt.
- * A handover whose seat still sleeps stays the receipt however old it is ({@link receiptReadStart}).
+ * A handover whose seat still sleeps stays the receipt however old it is, and one whose rotation was requested in the
+ * range still counts as the previous one ({@link receiptReadStart}).
  * An amendment is no new receipt: a handover sent while an earlier one's rotation was open (requested,
  * not yet settled) and before that rotation's first successor marker folds into it. An open rotation
  * is returned before any later receipt, so a later handover never strands it. The successor is the
