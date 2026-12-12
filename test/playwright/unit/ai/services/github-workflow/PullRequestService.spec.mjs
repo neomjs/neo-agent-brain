@@ -4275,6 +4275,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         });
 
         expect(result.code).toBe('DROP_SUPERSEDE_CONTRACT_VALIDATION_FAILED');
+        expect(result.missing_drop_supersede).toContain('Disposition: implementation-off | ticket-prescription-off | ticket-premise-dead');
         expect(result.missing_drop_supersede).toContain('Salvage map');
         expect(graphqlCallCount).toBe(0);
     });
