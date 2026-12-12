@@ -215,6 +215,8 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                         recordKey,
                         nonce : randomUUID(),
                         ...(target.deliveryMode ? {deliveryMode: target.deliveryMode} : {}),
+                        ...(family === 'codex-desktop' && target.deliveryMode === 'active-turn'
+                            ? {activeTurnId: target.activeTurnId, attemptedAt: new Date().toISOString()} : {}),
                         ...(members ? {members} : {})
                     };
                     await save(statePath, {...state, [activeSlotKey]: nextAttempt});

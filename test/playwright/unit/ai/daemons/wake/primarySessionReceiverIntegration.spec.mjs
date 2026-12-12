@@ -1,4 +1,5 @@
 import {test, expect}                                                                                                                       from '@playwright/test';
+import {decidePrimaryWakeAdmission}                                                                                                         from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
 import crypto                                                                                                                               from 'node:crypto';
 import fs                                                                                                                                   from 'node:fs/promises';
 import os                                                                                                                                   from 'node:os';
@@ -1380,9 +1381,15 @@ test.describe('signed native wake receiver integration', () => {
 
         test('preserves immediate singleton and active-turn urgent sends, isolates recipients, keeps normal catch-up intact, and reconciles crash/retry on an in-flight urgent batch', async () => {
             await new Promise(resolve => server.close(resolve));
-            let busyState      = 'idle',
-                activeTurnOpen = false,
-                steered        = 0;
+            let   busyState      = 'idle', activeTurnOpen = false;
+            const turnId         = crypto.randomUUID(), home = path.join(config.instanceHome, 'codex-home');
+            const transcriptPath = path.join(home, 'sessions', 'root.jsonl');
+            const hook           = path.resolve('ai/daemons/wake/codexWakeHook.mjs');
+            const moduleHash     = crypto.createHash('sha256').update(await fs.readFile(hook)).digest('hex');
+            const configHash     = crypto.createHash('sha256').update('{}').digest('hex');
+            await fs.mkdir(home, {recursive: true});
+            await fs.writeFile(path.join(home, 'hooks.json'), '{}');
+            config.hookLauncherPath = path.join(root, 'codex-hook-launcher');
 
             const subPeer    = 'WAKE_SUB:peer-isolated',
                   seatPeer   = '@peerisolated',
@@ -1404,11 +1411,11 @@ test.describe('signed native wake receiver integration', () => {
             const sentLog         = [];
             const peerConsumed    = [];
             const customTransport = {
-                listCodexWakeTargets : async ({home}) => [{root: true, threadId: home.includes(agentPeer) ? threadPeer : threadId, startedAt: 100, receiptOffset: 0, activeTurnId: 'active-turn-1'}],
+                listCodexWakeTargets : async ({home}) => [{root: true, threadId: home.includes(agentPeer) ? threadPeer : threadId, startedAt: 100, receiptOffset: 0, workspaceRoot: '/fixture/work', rolloutPath: transcriptPath}],
                 readCodexWakeActivity: async ({threadId: tid}) => tid === threadId
-                    ? (busyState === 'busy' ? {state: 'busy', turnId: 'active-turn-1'} : {state: 'idle'})
+                    ? (busyState === 'busy' ? {state: 'busy', turnId} : {state: 'idle'})
                     : {state: 'idle'},
-                verifyCodexWakeAdmission: async () => ({verified: true}),
+                verifyCodexWakeAdmission: async ({activeTurn}) => ({verified: !activeTurn || activeTurnOpen, configHash, moduleHash}),
                 sendCodexSessionWake    : async ({threadId: tid, text}) => {
                     sends++;
                     const nonce = text.match(/\[NEO_WAKE_V1:([^\]]+)\]/)[1];
@@ -1433,9 +1440,12 @@ test.describe('signed native wake receiver integration', () => {
                     }
                     return {status: 'accepted'};
                 },
-                readCodexWakeReceipt    : async ({text, threadId: tid}) => {
+                readCodexWakeReceipt    : async ({text, threadId: tid, activeTurnId}) => {
                     const nonce = text.match(/\[NEO_WAKE_V1:([^\]]+)\]/)[1];
-                    const idx   = sentLog.findIndex(entry => entry.nonce === nonce);
+                    if (activeTurnId === turnId && delivered.has(nonce)) {
+                        return {state: 'turn-sampled', threadId: tid, turnId, observedAt: new Date().toISOString()}
+                    }
+                    const idx = sentLog.findIndex(entry => entry.nonce === nonce);
                     return delivered.has(nonce) ? {state: 'turn-started', threadId: tid, turnId: `turn-${idx + 1}`} : {state: 'unknown'};
                 }
             };
@@ -1447,43 +1457,14 @@ test.describe('signed native wake receiver integration', () => {
             url = `http://127.0.0.1:${server.address().port}/wake`;
 
             const pumpSeat = targetSub => {
-                const transportView = activeTurnOpen
-                    ? {
-                        ...customTransport,
-                        sendCodexActiveTurnWake   : async ({threadId: tid, text}) => {
-                            steered++;
-                            const nonce = text.match(/\[NEO_WAKE_V1:([^\]]+)\]/)[1];
-                            sentLog.push({threadId: tid, nonce, kind: 'active-turn'});
-                            const claim = await consumeNativeWakePrompt({
-                                manifestPath,
-                                stateDir,
-                                agentId,
-                                family,
-                                threadId       : tid,
-                                nonce,
-                                turnId         : 'active-turn-1',
-                                inspectResident: resident,
-                                codexTransport : customTransport
-                            });
-                            if (claim.admitted) {
-                                consumed.push(claim.digest);
-                                delivered.add(nonce);
-                            }
-                            return {status: 'accepted'};
-                        },
-                        readCodexActiveTurnReceipt: async ({text, threadId: tid}) => {
-                            const nonce = text.match(/\[NEO_WAKE_V1:([^\]]+)\]/)[1];
-                            return delivered.has(nonce) ? {state: 'turn-steered', threadId: tid, turnId: 'active-turn-1'} : {state: 'unknown'};
-                        }
-                    }
-                    : customTransport;
                 return drainFleetPrimaryWakeRecord({
                     state,
                     stateDir,
                     manifestPath,
-                    subscriptionId: targetSub,
-                    route         : manifest.routes[targetSub],
-                    dispatch      : (record, options) => dispatchFleetPrimarySessionWake(record, {...options, inspectResident: resident, codexTransport: transportView})
+                    subscriptionId  : targetSub,
+                    route           : manifest.routes[targetSub],
+                    verifyCodexRoute: async () => true,
+                    dispatch        : (record, options) => dispatchFleetPrimarySessionWake(record, {...options, inspectResident: resident, codexTransport: customTransport})
                 });
             };
 
@@ -1497,12 +1478,31 @@ test.describe('signed native wake receiver integration', () => {
 
             busyState      = 'busy';
             activeTurnOpen = true;
-            expect((await post(2, ['MESSAGE:steer-urgent'], urgentDecorate('active-turn singleton steer'))).status).toBe(202);
+            expect((await post(2, ['MESSAGE:pull-urgent'], urgentDecorate('active-turn singleton pull'))).status).toBe(202);
             await receiver.drain();
             await pumpSeat(sub);
             await receiver.drain();
-            expect(steered).toBe(1);
-            expect(consumed[1]).toContain('active-turn singleton steer');
+            expect(consumed).toHaveLength(1);
+            const payload = {hook_event_name: 'PostToolUse', session_id: threadId, turn_id: turnId, transcript_path: transcriptPath};
+            const consume = async args => {
+                const claim = await consumeNativeWakePrompt({...args, inspectResident: resident, codexTransport: customTransport,
+                    pull: {...args.pull, ancestors: [{pid: 123, startedAt: 'start'}]}});
+                if (claim.admitted) delivered.add(args.nonce);
+                return claim
+            };
+            const invoke = extra => decidePrimaryWakeAdmission({...payload, ...extra}, {manifestPath, stateDir, agentId, home, consume});
+            for (const bad of [{agent_id: 'helper'}, {agent_type: 'helper'}, {turn_id: crypto.randomUUID()}, {session_id: threadPeer}]) {
+                expect(await invoke(bad)).toEqual({})
+            }
+            const result = await invoke({});
+            expect(result.hookSpecificOutput?.hookEventName).toBe('PostToolUse');
+            consumed.push(result.hookSpecificOutput.additionalContext);
+            expect(await invoke({})).toEqual({});
+            await pumpSeat(sub);
+            await receiver.drain();
+            expect((await state.list('delivered')).map(r => r.eventId)).toContain('event-2');
+            expect(sends).toBe(1);
+            expect(consumed[1]).toContain('active-turn singleton pull');
 
             activeTurnOpen = false;
             expect((await post(3, ['MESSAGE:batch-hold-1'], urgentDecorate('held urgent 1'))).status).toBe(202);
@@ -1574,7 +1574,7 @@ test.describe('signed native wake receiver integration', () => {
             const allDelivered = await state.list('delivered');
             const expectedIds  = [
                 'MESSAGE:single-fresh-urgent',
-                'MESSAGE:steer-urgent',
+                'MESSAGE:pull-urgent',
                 'MESSAGE:batch-hold-1',
                 'MESSAGE:batch-hold-2',
                 'MESSAGE:late-urgent-3',

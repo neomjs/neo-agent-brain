@@ -32,8 +32,8 @@ export const CODEX_HOOK_INVENTORY_UNVERIFIED_CODE = 'FLEET_CODEX_HOOK_INVENTORY_
 export const CODEX_HOOK_TRUSTED_STATUSES          = Object.freeze(['trusted', 'managed']);
 
 const
-    marker          = '.neo-codex-helper-policy.json',
-    policy          = 'fresh-terra-luna',
+    marker = '.neo-codex-helper-policy.json',
+    policy = 'fresh-terra-luna',
     // Keep the array literal below as the first helperModels assignment; the host launcher extracts it from this file.
     helperModels    = ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'],
     modelSlot       = "set()  # Filled from Fleet's allowed helper models before hashing.",
@@ -228,7 +228,8 @@ export async function ensureManagedCodexHome({instanceRoot, home, create = true}
  * @summary Reconciles Fleet-owned Codex hooks before Start and automatically records native Codex trust
  * strictly for custody-verified (`0700`/`0500`) `codex-hook-launcher` entries in `<codex-home>/hooks.json`.
  * Project `.codex/hooks.json` hooks and non-Fleet user hooks are never touched.
- * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, wake command, CLI resolver, and abort signal.
+ * @param {Object} options Seat definition, instance root, checkout, optional host launcher path, CLI resolver, and abort signal.
+ * @param {String|Object} [options.wakeCommand] A legacy submit command or the prepared launcher commands `{submit, pull}`.
  * @returns {Promise<void>}
  */
 export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveBinary, launcherPath = null, expectedLauncherSha256 = null, wakeCommand = null, signal}) {
@@ -237,7 +238,7 @@ export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveB
     if (!enrolled && !checkWake) return;
     if (launcherPath) await verifyCodexHookLauncherCustody(launcherPath, {expectedSha256: expectedLauncherSha256});
 
-    const home = codexHomeFor(agent, instanceRoot), resolvedCwd = cwd ?? agent.seatHome, hookPath = path.join(home, 'hooks.json');
+    const home         = codexHomeFor(agent, instanceRoot), resolvedCwd = cwd ?? agent.seatHome, hookPath = path.join(home, 'hooks.json');
     const {configPath} = await ensureManagedCodexHome({instanceRoot, home});
     signal?.throwIfAborted();
 
@@ -271,16 +272,21 @@ export async function requireCodexFleetHooks({agent, instanceRoot, cwd, resolveB
             },
             checkWake && {
                 eventName: 'userPromptSubmit',
-                command  : wakeCommand,
+                command  : wakeCommand.submit ?? wakeCommand,
                 matcher  : null,
                 missing  : () => hookRefusal(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, 'Codex hook inventory did not report the prepared Fleet wake hook; retry Start or check the seat hook configuration.')
+            },
+            checkWake && wakeCommand.pull && {
+                eventName: 'postToolUse',
+                command  : wakeCommand.pull,
+                missing  : () => hookRefusal(CODEX_HOOK_INVENTORY_UNVERIFIED_CODE, 'Codex could not verify the synchronous Fleet wake hook.')
             }
         ].filter(Boolean);
 
         const untrusted = [];
         for (const spec of specs) {
             const entry = findExactUserHook(report.hooks, {hookPath, eventName: spec.eventName, command: spec.command, matcher: spec.matcher});
-            if (!entry) throw spec.missing();
+            if (!entry || (spec.eventName === 'postToolUse' && (entry.async !== false || entry.matcher != null))) throw spec.missing();
             if (!isTrustedHook(entry)) untrusted.push({spec, entry})
         }
         if (untrusted.length === 0) return;

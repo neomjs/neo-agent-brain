@@ -1,6 +1,6 @@
 /**
  * @module ai/daemons/wake/codexSessionWake
- * @summary Codex Desktop's explicitly selected root-thread queue transport.
+ * @summary Queue on an idle Codex Desktop root or verify a synchronous urgent pull on a busy one.
  * Rollout identity is evidence of a root, never of current ownership. The caller owns the
  * selection and its generation fence. A successful queue command is not a delivery receipt.
  */
@@ -10,11 +10,12 @@ import {constants as fsConstants}      from 'node:fs';
 import path                            from 'node:path';
 import {execFile, execFileSync, spawn} from 'node:child_process';
 import {createHash}                    from 'node:crypto';
-import {promisify}                     from 'node:util';
+import {isDeepStrictEqual, promisify}  from 'node:util';
 import {codexThreadStartMs}            from './primaryWakeSelection.mjs';
 import {CODEX_HOOK_ADMISSION_REASONS}  from './primaryWakeSpool.mjs';
 import {
     buildCodexWakeHookCommand,
+    buildCodexWakePullCommand,
     isMigratableLegacyCodexWakeCommand,
     shellQuote,
     updateCodexHooksFile,
@@ -99,8 +100,25 @@ export async function materializeCodexWakeAdmission({home, workspaceRoot, nodePa
                 owned = {group, hook}
             }
         }
+        // A pull is synchronous. An async hook could inject private context into a later turn.
+        let addedPull = false;
+        if (launcherPath) {
+            const post = hooks.PostToolUse === undefined ? [] : hooks.PostToolUse;
+            if (!Array.isArray(post) || post.some(group => !Array.isArray(group?.hooks))) throw new Error('Invalid Codex tool hooks');
+            const pull          = buildCodexWakePullCommand({launcherPath, manifestPath, stateDir, agentId});
+            const statusMessage = 'Check for urgent Neo mail';
+            const declaration   = {hooks: [{type: 'command', command: pull, statusMessage, timeout: 10}]};
+            const matches       = post.filter(group => group.hooks.some(hook =>
+                hook?.statusMessage === statusMessage || hook?.command?.includes(launcherPath)));
+            if (matches.length) {
+                if (!isDeepStrictEqual(matches, [declaration])) throw new Error('Conflicting or ambiguous Codex pull hook')
+            } else {
+                hooks.PostToolUse = [...post, declaration];
+                addedPull = true
+            }
+        }
         // Do not rewrite a trusted definition: even harmless formatting changes can invalidate trust.
-        if (owned?.hook.command === command) return false;
+        if (owned?.hook.command === command) return addedPull;
         const nextHook = {type: 'command', command, statusMessage: HOOK_STATUS, timeout: 10};
         if (owned) owned.group.hooks[0] = nextHook;
         else groups.push({hooks: [nextHook]});
@@ -154,14 +172,15 @@ async function queryHookInventory({binary, home, workspaceRoot}) {
  * inspecting the per-thread presence receipt so hooks that have never executed report their trust/enablement
  * cause rather than an `ENOENT` presence failure.
  * @param {Object} options Trusted seat paths, current thread, hook command/launcher and Fleet runtime PID.
- * @returns {Promise<{verified: true, hookHash: String}|{verified: false, reason: String}>}
+ * @param {Boolean} [options.activeTurn=false] Require the synchronous tool hook and return the hashes for redemption.
+ * @returns {Promise<{verified: true, hookHash: String, configHash?: String, moduleHash?: String}|{verified: false, reason: String}>}
  *   Verified only on exact trusted inventory, verified launcher custody (when bound), matching Start-pinned
  *   `moduleHash`, and live process epoch; otherwise returns a closed reason from {@link CODEX_HOOK_ADMISSION_REASONS}.
  */
 export async function verifyCodexWakeAdmission(options) {
     const {
         home, workspaceRoot, binary, threadId, stateDir, agentId, nodePath, modulePath, launcherPath = null,
-        manifestPath, runtimePid,
+        manifestPath, runtimePid, activeTurn = false,
         readInventory    = queryHookInventory,
         readProcessStart = readPidStart
     } = options ?? {};
@@ -182,7 +201,7 @@ export async function verifyCodexWakeAdmission(options) {
         if (launcherPath) {
             await verifyCodexHookLauncherCustody(launcherPath)
         }
-        command = wakeHookCommand({launcherPath, nodePath, modulePath, manifestPath, stateDir, agentId})
+        command = activeTurn ? buildCodexWakePullCommand(options) : wakeHookCommand(options)
     } catch {
         return {verified: false, reason: 'codex-hook-inventory-unavailable'}
     }
@@ -205,12 +224,13 @@ export async function verifyCodexWakeAdmission(options) {
 
     const
         hooks   = cwdEntries.flatMap(entry => Array.isArray(entry.hooks) ? entry.hooks : []),
-        matched = hooks.filter(h => h?.sourcePath === sourcePath && h.eventName === 'userPromptSubmit' && h.command === command);
+        matched = hooks.filter(h => h?.sourcePath === sourcePath && h.eventName === (activeTurn ? 'postToolUse' : 'userPromptSubmit') && h.command === command);
 
     if (matched.length === 0) return {verified: false, reason: 'codex-hook-missing'};
     if (matched.length > 1)   return {verified: false, reason: 'codex-hook-inventory-unavailable'};
 
     const [hook] = matched;
+    if (activeTurn && (hook.async !== false || hook.matcher != null)) return {verified: false, reason: 'codex-hook-inventory-unavailable'};
 
     if (hook.enabled !== true)                              return {verified: false, reason: 'codex-hook-disabled'};
     if (hook.trustStatus === 'modified')                    return {verified: false, reason: 'codex-hook-modified'};
@@ -260,7 +280,7 @@ export async function verifyCodexWakeAdmission(options) {
     }
 
     return currentStart === ancestor.startedAt
-        ? {verified: true, hookHash: hook.currentHash}
+        ? {verified: true, hookHash: hook.currentHash, ...(activeTurn ? {configHash: marker.configHash, moduleHash: marker.moduleHash} : {})}
         : {verified: false, reason: 'codex-hook-awaiting-presence'}
 }
 
@@ -268,11 +288,11 @@ export async function verifyCodexWakeAdmission(options) {
 const DESKTOP_ROOT = `source = 'vscode' AND originator = 'Codex Desktop' AND attached_thread_parent_id IS NULL
     AND thread_source IN ('user', 'agent_created_thread')`;
 
-function readIndex(home, query, ...params) {
-    const db = new Database(path.join(home, 'state_5.sqlite'), {readonly: true, fileMustExist: true});
+function readIndex(home, query, value, timeout = 5000) {
+    const db = new Database(path.join(home, 'state_5.sqlite'), {readonly: true, fileMustExist: true, timeout});
     try {
         db.function('thread_start_ms', {deterministic: true}, codexThreadStartMs);
-        return db.prepare(query).all(...params)
+        return db.prepare(query).all(value)
     } finally { db.close() }
 }
 
@@ -314,9 +334,10 @@ async function newestCodexRoot(rows, order, read) {
  * @param {Object} options
  * @param {String} options.home Absolute seat home.
  * @param {String} options.workspaceRoot Absolute exact workspace path.
+ * @param {Number} [options.indexTimeoutMs] Set to zero when contention must defer a grant.
  * @returns {Promise<Object[]>} At most one root. Its optional threadStartMs requires both native orders and the rollout workspace to agree.
  */
-export async function listCodexWakeTargets({home, workspaceRoot}) {
+export async function listCodexWakeTargets({home, workspaceRoot, indexTimeoutMs}) {
     if (!path.isAbsolute(home || '') || !path.isAbsolute(workspaceRoot || '')) throw new Error('Absolute paths required');
     // Both rankings and the unrankable-ID check see the same index snapshot. Only competitive roots need rollout I/O.
     const rows = readIndex(home, `
@@ -334,7 +355,7 @@ export async function listCodexWakeTargets({home, workspaceRoot}) {
         SELECT ranked.*, threads.rollout_path, threads.cwd, threads.archived, threads.thread_source,
             NOT EXISTS (SELECT 1 FROM candidates WHERE threadStartMs IS NULL) AS allRanked
         FROM ranked JOIN threads USING (id)
-        ORDER BY ordering, CASE ordering WHEN 'created_at_ms' THEN ranked.created_at_ms ELSE threadStartMs END DESC`, workspaceRoot);
+        ORDER BY ordering, CASE ordering WHEN 'created_at_ms' THEN ranked.created_at_ms ELSE threadStartMs END DESC`, workspaceRoot, indexTimeoutMs);
     const roots = new Map();
     const read  = async row => {
         if (!roots.has(row.id)) {
@@ -412,16 +433,21 @@ async function readCodexRolloutRoot(home, threadId, row) {
 /**
  * @summary Reads the latest observed root turn lifecycle; incomplete or oversized evidence is unknown.
  * @param {Object} options Codex home and thread UUID.
+ * @param {Object} [options.receiptOffset] A pull must prove the lifecycle at this exact JSONL boundary.
  * @returns {Promise<Object>} Idle, busy, or unknown; not a lock against a new turn.
  */
-export async function readCodexWakeActivity({home, threadId}) {
-    const target = await readCodexWakeTarget({home, threadId}), {handle, size} = await openRollout(home, target.rolloutPath, threadId);
+export async function readCodexWakeActivity({home, threadId, receiptOffset}) {
+    const target = await readCodexWakeTarget({home, threadId});
+    if (receiptOffset && !isDeepStrictEqual(target.receiptOffset, receiptOffset)) return {state: 'unknown'};
+    const {handle, size, device, inode} = await openRollout(home, target.rolloutPath, threadId);
     try {
-        if (!size) return {state: 'unknown'};
+        if (!size || receiptOffset && (receiptOffset.offset !== size || receiptOffset.device !== device ||
+            receiptOffset.inode !== inode)) return {state: 'unknown'};
         const initial = await handle.stat();
-        const stable  = async state => {
+        const stable  = async (state, turnId) => {
             const after = await handle.stat();
-            return initial.size === size && after.size === size && after.mtimeMs === initial.mtimeMs ? {state} : {state: 'unknown'}
+            return initial.size === size && after.size === size && after.mtimeMs === initial.mtimeMs
+                ? {state, ...(turnId ? {turnId} : {})} : {state: 'unknown'}
         };
         const last = Buffer.alloc(1);
         if ((await handle.read(last, 0, 1, size - 1)).bytesRead !== 1 || last[0] !== 10) return {state: 'unknown'};
@@ -441,7 +467,7 @@ export async function readCodexWakeActivity({home, threadId}) {
                     try { record = JSON.parse(Buffer.concat(pieces, lineBytes).toString('utf8')) } catch { return {state: 'unknown'} }
                     const p = record.payload;
                     if (record.type === 'event_msg' && p?.turn_id && p.turn_id === p.root_turn_id) {
-                        if (p.type === 'task_started' && p.turn_attribution?.parent_turn_id === null) return await stable('busy');
+                        if (p.type === 'task_started' && p.turn_attribution?.parent_turn_id === null) return await stable('busy', p.turn_id);
                         if (['task_complete', 'turn_aborted'].includes(p.type)) return await stable('idle')
                     }
                 }
@@ -486,25 +512,62 @@ export async function sendCodexSessionWake({binary, home, threadId, text, execut
 }
 
 /**
- * @summary Finds an exact queued user message and matching started turn in the selected root rollout.
+ * @summary Track the hook's history position until Codex records a model output sampled through it.
+ * The tool result itself can be appended after the hook while still carrying the previous sample.
+ */
+function activeTurnReceipt(threadId, turnId, acknowledgement) {
+    let sequence, observedAt, ended = false;
+    return {
+        observe({type, payload: p, metadata, timestamp}) {
+            if (ended) return;
+            if (type === 'event_msg' && (p?.type === 'task_started' && p.turn_id === p.root_turn_id ||
+                ['task_complete', 'turn_aborted'].includes(p?.type) && p.turn_id === turnId)) {
+                ended = true;
+                return
+            }
+            const meta = p?.internal_chat_message_metadata_passthrough;
+            if (type !== 'response_item' || meta?.turn_id !== turnId || metadata?.client_authored !== false ||
+                !Number.isSafeInteger(metadata.history_sequence) || metadata.history_sequence < 1) return;
+            if (p.type === 'message' && p.role === 'developer' && p.content?.some((item, index) => {
+                const source = meta.content_item_metadata?.[index]?.provenance;
+                return meta.content_item_kinds?.[index] === 'hooks.additional_context' && source?.type === 'harness' && source.hook === true &&
+                    item?.type === 'input_text' && typeof item.text === 'string' && item.text.split('\n').includes(acknowledgement)
+            })) {
+                if (sequence) throw new Error('Codex wake receipt is ambiguous');
+                sequence = metadata.history_sequence
+            } else if (sequence && !observedAt && (p.type === 'function_call' || (p.type === 'message' && p.role === 'assistant')) &&
+                Number.isSafeInteger(metadata.sampled_through_sequence) && metadata.sampled_through_sequence >= sequence &&
+                metadata.sampled_through_sequence < metadata.history_sequence && typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) {
+                observedAt = timestamp
+            }
+        },
+        result: () => observedAt ? {state: 'turn-sampled', threadId, turnId, observedAt} : {state: 'unknown'}
+    }
+}
+
+/**
+ * @summary Finds an exact queued turn or an in-turn hook sampled in the selected root rollout.
  * A wake turn that completed or aborted without any hook acknowledgement is final: the interrupt
  * landed, the digest did not, and that prompt is never submitted again.
  * @param {Object} options
  * @param {String} options.home Absolute Codex home.
  * @param {String} options.threadId Root thread UUID.
  * @param {String} options.text Exact unique opaque text submitted to the queue.
- * @param {Number} [options.receiptOffset] File size captured before enqueue.
+ * @param {Object} options.receiptOffset Rollout cursor captured before enqueue or pull.
+ * @param {String} [options.activeTurnId] Already running root turn that must sample a pull.
  * @param {String} [options.receiptToken] The redeeming hook's token; without one only `turn-unacknowledged` can be observed.
- * @returns {Promise<Object>} `turn-started` with the acknowledgement, `turn-unacknowledged`, or unknown while unobserved.
+ * @returns {Promise<Object>} `turn-started`, `turn-sampled`, `turn-unacknowledged`, or unknown while unobserved.
  */
-export async function readCodexWakeReceipt({home, threadId, text, receiptOffset, receiptToken}) {
+export async function readCodexWakeReceipt({home, threadId, text, receiptOffset, receiptToken, activeTurnId}) {
     const token = /^\[NEO_WAKE_V1:([0-9a-f-]{36})\] \[WAKE\]$/i.exec(text || '');
     if (!token || !UUID.test(token[1]) || (receiptToken != null && (!UUID.test(receiptToken) || receiptToken === token[1]))) {
         throw new Error('Invalid Codex receipt token')
     }
     const acknowledgement = receiptToken == null ? null : `[NEO_WAKE_RECEIVED:${receiptToken}]`;
-    const target          = await readCodexWakeTarget({home, threadId}), {handle, size} = await openRollout(home, target.rolloutPath, threadId);
-    const cursor          = receiptOffset;
+    if (activeTurnId !== undefined && (!UUID.test(activeTurnId) || !acknowledgement)) return {state: 'unknown'};
+    const active = activeTurnId && activeTurnReceipt(threadId, activeTurnId, acknowledgement);
+    const target = await readCodexWakeTarget({home, threadId}), {handle, size} = await openRollout(home, target.rolloutPath, threadId);
+    const cursor = receiptOffset;
     try {
         const initial = await handle.stat();
         if (!cursor || !Number.isSafeInteger(cursor.offset) || cursor.offset < 1 || cursor.offset > size ||
@@ -530,7 +593,9 @@ export async function readCodexWakeReceipt({home, threadId, text, receiptOffset,
                     let record;
                     try { record = JSON.parse(Buffer.concat(pieces, lineBytes).toString('utf8')) } catch { return {state: 'unknown'} }
                     const p = record.payload, meta = p?.internal_chat_message_metadata_passthrough;
-                    if (record.type === 'event_msg' && p?.type === 'task_started' && p.turn_attribution?.turn_trigger === 'queue' &&
+                    if (active) {
+                        active.observe(record)
+                    } else if (record.type === 'event_msg' && p?.type === 'task_started' && p.turn_attribution?.turn_trigger === 'queue' &&
                         p.turn_attribution?.parent_turn_id === null && p.turn_id && p.turn_id === p.root_turn_id) {
                         currentTurn = p.turn_id; seenUser = false
                     } else if (record.type === 'response_item' && p?.type === 'message' && p.role === 'user' &&
@@ -561,6 +626,7 @@ export async function readCodexWakeReceipt({home, threadId, text, receiptOffset,
         try { current = await fs.lstat(target.rolloutPath) } catch (error) { if (error.code === 'ENOENT') return {state: 'unknown'}; throw error }
         if (lineBytes || !current.isFile() || current.isSymbolicLink() || after.dev !== cursor.device || after.ino !== cursor.inode ||
             current.dev !== cursor.device || current.ino !== cursor.inode || after.size !== size || after.mtimeMs !== initial.mtimeMs) return {state: 'unknown'};
+        if (active) return active.result();
         if (matched) return {state: 'turn-started', threadId, turnId: matched};
         return wakeEnded && !wakeAcknowledged ? {state: 'turn-unacknowledged', threadId, turnId: wakeTurn} : {state: 'unknown'}
     } finally { await handle.close() }
