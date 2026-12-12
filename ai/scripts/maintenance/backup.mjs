@@ -104,9 +104,7 @@ const execFileAsync = promisify(execFile);
  *   Current Memory Core persistence is split between
  *   `.neo-ai-data/sqlite/memory-core-graph.sqlite` for graph state and the
  *   `neo-agent-memory` / `neo-agent-sessions` collections inside the flat unified
- *   Chroma store. `defragSQLiteDB.mjs` targets a different filename
- *   (`knowledge-graph.sqlite`) and never touches this file. No production backup or
- *   restore path reads it.
+ *   Chroma store. No production backup or restore path reads it.
  * - `.neo-ai-data/wake-daemon/{wake-daemon.log,inflight-*.txt,lastSyncId,heartbeat-*.log,sweep-errors.log}`
  *   — operational / process state owned by the wake daemon and heartbeat substrate; classified
  *   as live-orchestration recovery, not substrate backup. Distinct backup track if needed.
