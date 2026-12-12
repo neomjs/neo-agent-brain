@@ -92,13 +92,6 @@ class Database extends Base {
     pinnedNodeLabels = new Set();
 
     /**
-     * @summary Edge types the collector never removes, nor the nodes at either end, for the same reason
-     * as {@link Neo.ai.graph.Database#pinnedNodeLabels}.
-     * @member {Set<String>} pinnedEdgeTypes
-     */
-    pinnedEdgeTypes = new Set();
-
-    /**
      * @summary Whether a collector pass is already queued for the next macrotask.
      * @member {Boolean} gcScheduled=false
      * @protected
@@ -233,7 +226,7 @@ class Database extends Base {
      *
      * An evicted node takes its incident edges along, and both ends of every such edge lose their
      * vicinity mark: a later {@link Neo.ai.graph.Database#getAdjacentNodes} on either reloads the whole
-     * vicinity from storage rather than answering from a partial one. Pinned labels and edge types stay.
+     * vicinity from storage rather than answering from a partial one. Nodes with a pinned label stay.
      * Eviction never writes to storage, and it waits while a transaction runs, since the cache then holds
      * state storage has not committed. Callers request it through
      * {@link Neo.ai.graph.Database#requestGarbageCollection}, so it never runs inside their synchronous flow.
@@ -289,29 +282,22 @@ class Database extends Base {
     }
 
     /**
-     * @summary Whether the collector must keep a node: its label is pinned, or an incident edge's type is.
+     * @summary Whether the collector must keep a node, because its label is pinned.
      * @param {String} nodeId
      * @returns {Boolean}
      * @protected
      */
     isPinned(nodeId) {
-        const me = this;
-
-        if (me.pinnedNodeLabels.has(me.nodes.get(nodeId)?.label)) return true;
-        if (me.pinnedEdgeTypes.size === 0) return false;
-
-        return ['source', 'target'].some(property => me.edges.getByIndex(property, nodeId).some(edge => me.pinnedEdgeTypes.has(edge.type)))
+        return this.pinnedNodeLabels.has(this.nodes.get(nodeId)?.label)
     }
 
     /**
-     * @summary Pins node labels and edge types against eviction, see {@link Neo.ai.graph.Database#pinnedNodeLabels}.
+     * @summary Pins node labels against eviction, see {@link Neo.ai.graph.Database#pinnedNodeLabels}.
      * @param {Object} pins
-     * @param {String[]} [pins.labels=[]]
-     * @param {String[]} [pins.edgeTypes=[]]
+     * @param {String[]} pins.labels
      */
-    pin({labels = [], edgeTypes = []}) {
-        labels   .forEach(label => this.pinnedNodeLabels.add(label));
-        edgeTypes.forEach(type  => this.pinnedEdgeTypes .add(type))
+    pin({labels}) {
+        labels.forEach(label => this.pinnedNodeLabels.add(label))
     }
 
     /**
@@ -453,6 +439,57 @@ class Database extends Base {
     }
 
     /**
+     * @summary Puts rows that came from storage into the cache, without writing them back.
+     * @param {Object} rows
+     * @param {Object[]} [rows.edges=[]]
+     * @param {Object[]} [rows.nodes=[]]
+     */
+    cacheStoredRows({edges = [], nodes = []}) {
+        const
+            me                                 = this,
+            {autoSave, isExecutingTransaction} = me;
+
+        me.autoSave               = false;
+        me.isExecutingTransaction = false;
+
+        try {
+            nodes.length > 0 && me.nodes.add(nodes);
+            edges.length > 0 && me.edges.add(edges)
+        } finally {
+            me.autoSave               = autoSave;
+            me.isExecutingTransaction = isExecutingTransaction
+        }
+    }
+
+    /**
+     * @summary One node without its edges, from the cache or from storage.
+     *
+     * {@link Neo.ai.graph.Database#getAdjacentNodes} loads a whole neighbourhood. For an identity that is every message
+     * it ever sent or got: tens of thousands of edges, and seconds in which the process answers nobody. Whoever needs
+     * a property of a node, or whether it exists, asks here.
+     * @param {String} nodeId
+     * @returns {Object|null} The cached record. The cache is shared, so a request path checks its visibility.
+     */
+    getNode(nodeId) {
+        const me = this;
+
+        me.syncCache();
+
+        if (!me.nodes.has(nodeId)) {
+            const stored = me.storage?.loadNodeSync(nodeId);
+
+            if (!stored) return null;
+
+            me.cacheStoredRows({nodes: [stored]});
+            me.requestGarbageCollection()
+        }
+
+        me.touchNode(nodeId);
+
+        return me.nodes.get(nodeId)
+    }
+
+    /**
      * Extracts adjacent nodes based on semantic relationship topologies for GraphRAG evaluation smoothly dynamically loading Cache Misses synchronously!
      * Ensures strict Multi-Worker Coherence identically verifying Delta bounds, and lazily injecting requested Vicinity networks securely executing isolated.
      * @see Neo.ai.graph.Database#syncCache
@@ -476,20 +513,7 @@ class Database extends Base {
         if (me.storage && !me.vicinityLoadedNodes.has(nodeId)) {
             let vicinity = me.storage.loadNodeVicinitySync(nodeId);
 
-            let wasTransacting = me.isExecutingTransaction;
-            let wasAutoSave    = me.autoSave;
-            me.isExecutingTransaction = false;
-            me.autoSave               = false;
-
-            if (vicinity.nodes.length > 0) {
-                me.nodes.add(vicinity.nodes);
-            }
-            if (vicinity.edges.length > 0) {
-                me.edges.add(vicinity.edges);
-            }
-
-            me.autoSave               = wasAutoSave;
-            me.isExecutingTransaction = wasTransacting;
+            me.cacheStoredRows(vicinity);
 
             // Empty vicinity must not mark loaded; otherwise future adjacency updates would be
             // cached out silently for this node.

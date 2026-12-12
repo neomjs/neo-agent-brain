@@ -116,17 +116,11 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('the Memory Core graph cache boots unbounded by default and pins what other services scan (#1959, #1964)', async () => {
-        const
-            aiConfig           = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default,
-            {GRAPH_CACHE_PINS} = await import('../../../../../../ai/services/memory-core/GraphService.mjs'),
-            PermissionService  = (await import('../../../../../../ai/services/memory-core/PermissionService.mjs')).default;
+        const aiConfig = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
 
         // A default bound evicts the identity hubs' vicinities, and every message projection reloads them
         expect(aiConfig.memoryService.graphCacheMaxNodes).toBeNull();
         expect(GraphService.db.maxGraphNodes).toBeNull();
-        // The pinned grant types are PermissionService's scopes: a scope added there and not here would be evictable
-        expect([...GRAPH_CACHE_PINS.edgeTypes]).toEqual(PermissionService.validScopes);
-        expect([...GraphService.db.pinnedEdgeTypes]).toEqual(expect.arrayContaining(PermissionService.validScopes));
         expect(GraphService.db.pinnedNodeLabels.has('WAKE_SUBSCRIPTION')).toBe(true)
     });
 
@@ -1183,6 +1177,63 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
         expect(link.relationship).toBe('REFERENCES');
         expect(link.weight).toBe(0.95);
         expect(link.source).toBe('RootT');
+    });
+
+    test('a node stored before this process started is found by queryNodeTopology and keeps its name in mutateFrontier (#2355)', async () => {
+        const {db}       = GraphService,
+              emptyCache = () => {
+                  db.autoSave = false;
+                  db.edges.clear();
+                  db.nodes.clear();
+                  db.vicinityLoadedNodes.clear();
+                  db.autoSave = true
+              };
+
+        await GraphService.upsertNode({id: 'StoredT', type: 'ISSUE', name: 'Stored title'});
+        await GraphService.upsertNode({id: 'StoredN', name: 'Neighbour'});
+        await GraphService.linkNodes('StoredT', 'StoredN', 'REFERENCES');
+
+        emptyCache();
+        const topology = await GraphService.queryNodeTopology({nodeId: 'StoredT', maxDepth: 1});
+        expect(topology?.nodes.map(({id}) => id)).toEqual(['StoredT', 'StoredN']);
+
+        emptyCache();
+        await GraphService.mutateFrontier({targetNodeId: 'StoredT'});
+        expect(await GraphService.getNode({id: 'StoredT'})).toMatchObject({name: 'Stored title', type: 'ISSUE'})
+    });
+
+    test('a pivot after a read of the anchor alone still finds the frontier edges (#2355)', async () => {
+        const {db}   = GraphService,
+              stored = () => db.storage.db.prepare(`
+                  SELECT target, json_extract(data, '$.properties.weight') AS weight FROM Edges WHERE source = 'frontier' AND type = 'STRATEGIC_PIVOT' ORDER BY target
+              `).all(),
+              read   = async () => (await GraphService.getContextFrontier()).strategicNeighbors
+                  .filter(({relationship}) => relationship === 'STRATEGIC_PIVOT')
+                  .map(({id, weight}) => ({target: id, weight}))
+                  .sort((a, b) => a.target.localeCompare(b.target)),
+              pivot  = async targetNodeId => {
+                  db.autoSave = false;
+                  db.edges.clear();
+                  db.nodes.clear();
+                  db.vicinityLoadedNodes.clear();
+                  db.autoSave = true;
+
+                  // Caches the anchor without its edges
+                  await GraphService.queryNodeTopology({nodeId: 'frontier', maxDepth: 0});
+                  await GraphService.mutateFrontier({targetNodeId, weight: 4})
+              };
+
+        await GraphService.upsertNode({id: 'PivotA', name: 'A'});
+        await GraphService.upsertNode({id: 'PivotB', name: 'B'});
+        await GraphService.mutateFrontier({targetNodeId: 'PivotA', weight: 4});
+
+        await pivot('PivotA');
+        expect(stored(), 'one edge after A is chosen again').toEqual([{target: 'PivotA', weight: 4}]);
+        expect(await read()).toEqual([{target: 'PivotA', weight: 4}]);
+
+        await pivot('PivotB');
+        expect(stored(), 'A halved, B active').toEqual([{target: 'PivotA', weight: 2}, {target: 'PivotB', weight: 4}]);
+        expect(await read()).toEqual([{target: 'PivotA', weight: 2}, {target: 'PivotB', weight: 4}])
     });
 
     test('linkNodes handles WAL-snapshot lag via cache-warm retry mechanism', async () => {

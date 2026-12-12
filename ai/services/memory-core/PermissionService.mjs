@@ -6,6 +6,14 @@ import logger                         from '../../mcp/server/memory-core/logger.
 import {normalizeAgentIdentityNodeId} from '../../graph/normalizeAgentIdentityNodeId.mjs';
 
 /**
+ * @summary The spellings a stored edge may carry for one canonical identity: rows older than the canonical form can lack
+ * the `@` or have two. A missing identity has none, so a check without one finds no edge instead of everybody's.
+ * @param {String} [identity]
+ * @returns {String[]}
+ */
+const storedSpellings = identity => !identity ? [] : identity.startsWith('@') ? [identity, identity.slice(1), `@${identity}`] : [identity];
+
+/**
  * @summary Service for managing cross-tenant permission edges in the Native Graph.
  *
  * Implements explicit permission checks for the strict-isolation mailbox and
@@ -99,20 +107,13 @@ class PermissionService extends Base {
         const owner = normalizeAgentIdentityNodeId(boundOwner),
             grantee = normalizeAgentIdentityNodeId(to);
 
-        const db            = GraphService.requireDb('PermissionService.revokePermission');
-        const edgesToRemove = [];
-        for (const edge of db.edges.items) {
-            if (
-                normalizeAgentIdentityNodeId(edge.source) === grantee &&
-                normalizeAgentIdentityNodeId(edge.target) === owner &&
-                edge.type === scope
-            ) {
-                edgesToRemove.push(edge);
-            }
-        }
+        const db     = GraphService.requireDb('PermissionService.revokePermission'),
+              stored = this.findEdges(db, {source: grantee, target: owner, scopes: [scope]});
 
-        if (edgesToRemove.length > 0) {
-            db.edges.remove(edgesToRemove);
+        if (stored.length > 0) {
+            // The edge store deletes what it holds, and a grant from before the last start is in storage only
+            db.cacheStoredRows({edges: stored});
+            db.edges.remove(stored.map(({id}) => id));
             WakeSubscriptionService.pump().catch(e => logger.error('[wake-pump]', e));
         }
 
@@ -120,68 +121,52 @@ class PermissionService extends Base {
     }
 
     /**
-     * @summary Lists permissions for an identity. Defaults to the caller.
-     * Ordinary cached reads retain the separately recorded delegated-inbox stale-grant window;
-     * out of scope here (Memory Core defect-note MESSAGE:9cf6556e-5458-4e87-8b0c-3bdf4616950a).
+     * @summary Lists the caller's permissions: what it may do to others, and what others may do to it.
      * @param {Object} opts
-     * @param {String} [opts.forIdentity] The identity to list permissions for.
+     * @param {String} [opts.forIdentity] The identity to list permissions for, which can only be the caller.
      * @returns {Promise<Object>}
      */
-    async listPermissions(args = {}) {
-        return this.readPermissions(args);
-    }
-
-    /**
-     * @summary Applies the same own-identity permission projection synchronously within a caller's read snapshot.
-     * @param {Object} [args] Existing permission-list arguments; only the bound caller is admissible.
-     * @param {Object} [options] Internal service options, never exposed on the MCP request.
-     * @param {Boolean} [options.fromStorage=false] Read persisted capabilities instead of the graph cache.
-     * Observer admission uses this inside its SQLite transaction so another process's revoke cannot
-     * survive in cached capabilities or split permission admission from the message population.
-     * @returns {Object} The canonical permission-list projection.
-     */
-    readPermissions({forIdentity} = {}, {fromStorage = false} = {}) {
+    async listPermissions({forIdentity} = {}) {
         const boundCaller = RequestContextService.getAgentIdentityNodeId();
         if (!boundCaller) throw RequestContextService.unboundIdentityError('list permissions');
 
-        const caller = normalizeAgentIdentityNodeId(boundCaller),
-            targetId = normalizeAgentIdentityNodeId(forIdentity || caller);
+        const identity = normalizeAgentIdentityNodeId(boundCaller),
+              targetId = normalizeAgentIdentityNodeId(forIdentity || identity);
 
         // Prevent arbitrary enumeration of other agents' permissions unless the caller is the target
-        if (targetId !== caller) {
+        if (targetId !== identity) {
             throw new Error(`Unauthorized: Cannot enumerate permissions for ${targetId}`);
         }
 
-        const db              = GraphService.requireDb('PermissionService.listPermissions');
-        const capabilities    = [];     // Things targetId can do to others
-        const grantedToOthers = [];  // Things others can do to targetId
+        const db = GraphService.requireDb('PermissionService.listPermissions');
 
-        const edges = fromStorage
-            ? db.storage.db.prepare(`SELECT source, target, type, data FROM Edges
-                WHERE type IN (SELECT value FROM json_each(?))`).all(JSON.stringify(this.validScopes))
-                .map(row => ({...row, properties: JSON.parse(row.data).properties}))
-            : db.edges.items;
+        return {
+            identity,
+            capabilities: this.findEdges(db, {source: identity}).map(({target, type, properties}) => ({
+                target   : normalizeAgentIdentityNodeId(target),
+                scope    : type,
+                timestamp: properties?.timestamp
+            })),
+            grantedToOthers: this.findEdges(db, {target: identity}).map(({source, type, properties}) => ({
+                grantedTo: normalizeAgentIdentityNodeId(source),
+                scope    : type,
+                timestamp: properties?.timestamp
+            }))
+        };
+    }
 
-        for (const edge of edges) {
-            if (this.validScopes.includes(edge.type)) {
-                if (normalizeAgentIdentityNodeId(edge.source) === targetId) {
-                    capabilities.push({
-                        target   : normalizeAgentIdentityNodeId(edge.target),
-                        scope    : edge.type,
-                        timestamp: edge.properties?.timestamp
-                    });
-                }
-                if (normalizeAgentIdentityNodeId(edge.target) === targetId) {
-                    grantedToOthers.push({
-                        grantedTo: normalizeAgentIdentityNodeId(edge.source),
-                        scope    : edge.type,
-                        timestamp: edge.properties?.timestamp
-                    });
-                }
-            }
-        }
+    /**
+     * @summary The owners who granted one scope to an identity. The mailbox observer asks inside its SQLite
+     * transaction, so no revoke of another process falls between the admission and the messages it admits.
+     * @param {String} grantee
+     * @param {String} scope
+     * @returns {String[]} Canonical identities
+     */
+    getOwners(grantee, scope) {
+        const db = GraphService.requireDb('PermissionService.getOwners');
 
-        return { identity: targetId, capabilities, grantedToOthers };
+        return this.findEdges(db, {source: normalizeAgentIdentityNodeId(grantee), scopes: [scope]})
+            .map(({target}) => normalizeAgentIdentityNodeId(target))
     }
 
     /**
@@ -203,17 +188,30 @@ class PermissionService extends Base {
         if (caller === target) return true;
 
         const db = GraphService.requireDb('PermissionService.hasPermission');
-        for (const edge of db.edges.items) {
-            if (
-                normalizeAgentIdentityNodeId(edge.source) === caller &&
-                normalizeAgentIdentityNodeId(edge.target) === target &&
-                edge.type === scope
-            ) {
-                return true;
-            }
-        }
 
-        return false;
+        return this.findEdges(db, {source: caller, target, scopes: [scope]}).length > 0;
+    }
+
+    /**
+     * @summary Reads permission edges from storage, the only place that holds all of them.
+     *
+     * The graph cache has an edge once a requester who may see that row loads one of its ends, which after a start
+     * nobody has. Whether a permission exists does not depend on who asks, so no row filter applies.
+     * @param {Neo.ai.graph.Database} db
+     * @param {Object} filter
+     * @param {String[]} [filter.scopes=this.validScopes]
+     * @param {String} [filter.source] The grantee, as a canonical identity. Leave the key out to read every grantee.
+     * @param {String} [filter.target] The owner, as a canonical identity. Leave the key out to read every owner.
+     * @returns {Object[]} The edges as stored
+     * @protected
+     */
+    findEdges(db, {scopes = this.validScopes, ...ends}) {
+        const filters = [['type', scopes], ...Object.entries(ends).map(([end, identity]) => [end, storedSpellings(identity)])];
+
+        return db.storage.db.prepare(`SELECT id, source, target, type, data FROM Edges WHERE ${
+            filters.map(([column, values]) => `${column} IN (${values.map(() => '?').join(', ')})`).join(' AND ')
+        }`).all(...filters.flatMap(([, values]) => values))
+            .map(({data, ...edge}) => ({...edge, properties: JSON.parse(data).properties}))
     }
 }
 

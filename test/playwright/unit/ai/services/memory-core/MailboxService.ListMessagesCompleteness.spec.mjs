@@ -431,7 +431,7 @@ test.describe('MailboxService.listMessages — projection (full | compact | coun
 
             const planDetails = originalPrepare(`EXPLAIN QUERY PLAN ${countsSql}`).all(countsParams).map(row => row.detail);
             expect(
-                planDetails.some(detail => detail.includes('SEARCH st USING INDEX idx_edges_source')),
+                planDetails.some(detail => detail.includes('SEARCH st USING COVERING INDEX idx_edges_source')),
                 `EXPLAIN QUERY PLAN must resolve st via idx_edges_source, got: ${planDetails.join(' | ')}`
             ).toBe(true);
         } finally {

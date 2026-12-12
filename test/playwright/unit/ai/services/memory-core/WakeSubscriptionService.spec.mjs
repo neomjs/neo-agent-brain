@@ -2292,6 +2292,47 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
           expect(result.digest).not.toContain('broadcast the seat has read');
       });
 
+      test('a poll finds unread mail that only storage knows, as after a restart, with and without a watermark (#2355)', async () => {
+          const {subscriptionId} = insertDurableSubscription({
+              trigger      : 'SENT_TO_ME',
+              harnessTarget: 'mcp-notifications'
+          });
+
+          GraphService.upsertNode({id: '@alice', type: 'AGENT', name: 'Alice', properties: {}});
+
+          const
+              {db}      = GraphService,
+              watermark = db.storage.getLatestLogId(),
+              sentAt    = new Date().toISOString(),
+              ask       = (method, sinceLogId) => RequestContextService.run({agentIdentityNodeId: '@alice'},
+                  () => WakeSubscriptionService[method]({subscriptionId, sinceLogId}));
+
+          for (const [id, subject, readAt] of [
+              ['MESSAGE:cold-direct',      'direct, unread',    null],
+              ['MESSAGE:cold-direct-read', 'direct, read',      sentAt],
+              ['MESSAGE:cold-broadcast',   'broadcast, unread', null]
+          ]) {
+              GraphService.upsertNode({id, type: 'MESSAGE', properties: {from: '@bob', subject, sentAt, readAt}})
+          }
+          GraphService.linkNodes('MESSAGE:cold-direct',      '@alice',  'SENT_TO', 1.0);
+          GraphService.linkNodes('MESSAGE:cold-direct-read', '@alice',  'SENT_TO', 1.0);
+          GraphService.linkNodes('MESSAGE:cold-broadcast',   'AGENT:*', 'SENT_TO', 1.0);
+          GraphService.linkNodes('MESSAGE:cold-broadcast',   '@alice',  'DELIVERED_TO', 1.0, {deliveredAt: sentAt, readAt: null, deliveryKind: 'broadcast'});
+
+          // A process that just started has none of it in its cache
+          const wasAutoSave = db.autoSave;
+          db.autoSave = false;
+          db.edges.remove(db.edges.items.map(edge => edge.id));
+          db.nodes.remove(db.nodes.items.map(node => node.id));
+          db.vicinityLoadedNodes.clear();
+          db.autoSave = wasAutoSave;
+
+          expect((await ask('pollDigest', 0)).pending, 'current state').toBe(2);
+          expect((await ask('pollDigest', watermark)).pending, 'the log from the watermark on').toBe(2);
+          expect((await ask('resync', watermark)).events.map(event => event.payload.messageId).sort())
+              .toEqual(['MESSAGE:cold-broadcast', 'MESSAGE:cold-direct'])
+      });
+
       test('a watermark-less poll keeps a wake-suppressed broadcast out', async () => {
           const {subscriptionId} = insertDurableSubscription({
               trigger      : 'SENT_TO_ME',

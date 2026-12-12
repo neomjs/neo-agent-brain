@@ -139,6 +139,34 @@ test.describe('Neo.ai.graph.storage.SQLite — expression indexes and schema mig
         expect(readIndexEntry('idx_nodes_session_user_id')).toEqual(sessionUserIndex);
     });
 
+    test('rebuilds an older idx_edges_source, so one exact edge is found without walking its target (#2355)', async () => {
+        const seedDb = new BetterSqlite(dbPath);
+
+        seedDb.exec(`
+            CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+            CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT NOT NULL, target TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE INDEX idx_edges_source ON Edges(source);
+            CREATE INDEX idx_edges_target ON Edges(target);
+        `);
+        seedDb.close();
+
+        storage = Neo.create(SQLite, {dbPath});
+        await storage.initAsync();
+
+        const readIndex = name => storage.db.prepare(`SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = ?`).get(name),
+              plan      = sql => storage.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('a', 'b', 'c').map(row => row.detail).join(' | '),
+              rebuilt   = readIndex('idx_edges_source'),
+              presence  = readIndex('idx_nodes_turn_presence_expiry');
+
+        expect(rebuilt.sql).toBe('CREATE INDEX idx_edges_source ON Edges(source, type, target)');
+        expect(plan('SELECT count(*) AS count FROM Edges WHERE source = ? AND target = ? AND type = ?'))
+            .toBe('SEARCH Edges USING COVERING INDEX idx_edges_source (source=? AND type=? AND target=?)');
+
+        storage.initSchema();
+        expect(readIndex('idx_edges_source'), 'an up-to-date index is left alone').toEqual(rebuilt);
+        expect(readIndex('idx_nodes_turn_presence_expiry')).toEqual(presence)
+    });
+
     test('tolerates concurrent two-opener migration and missing-index drop races without throwing', async () => {
         const seedDb = new BetterSqlite(dbPath);
 

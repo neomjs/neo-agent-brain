@@ -1,13 +1,31 @@
 import Base                                           from './Base.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE }                from './constants.mjs';
+import { ensureIndexes }                              from './ensureIndexes.mjs';
 import { isDisposableStorePath, isTestRunnerContext } from '../../services/shared/storeWriteGuard.mjs';
-import {assertIdentityPublicationAbsent, assertOrdinaryGraphMutation, ensureIdentityPublicationCensusIndexes}
+import {assertIdentityPublicationAbsent, assertOrdinaryGraphMutation, IDENTITY_PUBLICATION_CENSUS_INDEXES}
     from '../identityPublicationProtection.mjs';
 
 const GRAPH_SCHEMA_VERSION                   = 1;
 const GRAPH_SCHEMA_VERSION_ID                = 'graph';
 const GRAPH_SCHEMA_WIPE_ENV                  = 'NEO_ALLOW_SCHEMA_WIPE';
 const COMPOSITE_MESSAGE_SENT_AT_INDEX_SQL_RE = /ON\s+Nodes\s*\(\s*json_extract\(\s*data\s*,\s*'\$\.properties\.sentAt'\s*\)\s+DESC\s*,\s*id\s+DESC\s*\)\s*WHERE\s+id\s+LIKE\s+'MESSAGE:%'/i;
+
+/**
+ * @summary Indexes whose columns decide whether a read takes microseconds or walks tens of thousands of rows.
+ *
+ * - `idx_edges_source` finds one exact edge, and a node's edges of one type, on its own. An identity is the target of
+ *   every message it ever got, so a lookup that starts at the target walks all of them.
+ * - `idx_nodes_turn_presence_expiry` finds a seat's open turns among all the turns it ever had. A turn without an
+ *   expiry sorts behind every date, so one range holds all open ones: `expiresAt IS NULL OR …` would walk the seat's turns.
+ * @type {Object[]}
+ */
+const GRAPH_INDEXES = [{
+    name: 'idx_edges_source',
+    sql : 'CREATE INDEX idx_edges_source ON Edges(source, type, target)'
+}, {
+    name: 'idx_nodes_turn_presence_expiry',
+    sql : `CREATE INDEX idx_nodes_turn_presence_expiry ON Nodes(json_extract(data, '$.properties.agentIdentity'), COALESCE(json_extract(data, '$.properties.expiresAt'), '9')) WHERE json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'`
+}];
 
 /**
  * @summary Checks whether a `sqlite_master.sql` definition declares the composite newest-first
@@ -167,12 +185,11 @@ class SQLite extends Base {
                 FOREIGN KEY (source) REFERENCES Nodes(id) ON DELETE CASCADE,
                 FOREIGN KEY (target) REFERENCES Nodes(id) ON DELETE CASCADE
             );
-            CREATE INDEX IF NOT EXISTS idx_edges_source ON Edges(source);
             CREATE INDEX IF NOT EXISTS idx_edges_target ON Edges(target);
         `);
 
         this.migrateLegacyGraphColumns();
-        ensureIdentityPublicationCensusIndexes(this.db);
+        ensureIndexes(this.db, [...GRAPH_INDEXES, ...IDENTITY_PUBLICATION_CENSUS_INDEXES]);
 
         // The Delta Log Hardware Mechanism mimicking Global Broadcast matrices securely natively without network payloads cleanly!
         this.db.exec(`
@@ -1063,6 +1080,43 @@ class SQLite extends Base {
     }
 
     /**
+     * @summary Limits a read to the rows the bound requester may see: its own, ownerless ones and those shared with
+     * the team.
+     *
+     * The key is resolved canonically (normalized, no `@`) and matches BOTH stored forms, because the `user_id` column
+     * was written in either. A cold load runs before `GraphService.isRlsVisible`, so it has to recover an owner's own
+     * rows without widening across tenants. Mirrors `searchNodes`.
+     * @returns {{params: String[], sql: String}} `sql` continues a `WHERE` clause, `params` follow its own.
+     * @protected
+     */
+    getRowFilter() {
+        const rcs       = this.RequestContextService,
+              rawUserId = rcs ? (rcs.getUserId?.() ?? rcs.getAgentIdentityNodeId?.()) : null,
+              userId    = rawUserId == null ? null : (this.normalizeUserId ? this.normalizeUserId(rawUserId) : rawUserId);
+
+        return {
+            params: [userId, userId == null ? null : '@' + userId],
+            sql   : `AND (user_id = ? OR user_id = ? OR user_id IS NULL OR json_extract(data, '$.properties.sharedEntity') = 1 OR json_extract(data, '$.properties.visibility') = 'team')`
+        }
+    }
+
+    /**
+     * @summary Reads one node the bound requester may see, and none of its edges.
+     * @see Neo.ai.graph.Database#getNode
+     * @param {String} nodeId
+     * @returns {Object|null}
+     */
+    loadNodeSync(nodeId) {
+        if (!this.db) return null;
+        if (!this.db.open) throw new Error('SQLite connection is closed (lifecycle violation).');
+
+        const {params, sql} = this.getRowFilter(),
+              row           = this.db.prepare(`SELECT data FROM Nodes WHERE id = ? ${sql}`).get(nodeId, ...params);
+
+        return row ? JSON.parse(row.data) : null
+    }
+
+    /**
      * Retrieves specific isolated Graph chunks mapping immediate adjacency cleanly back resolving cache misses instantaneously.
      * Operates completely seamlessly inside strictly synchronous V8 traversal loops cleanly mapping boundaries cleanly safely!
      * Circumvents previous asynchronous initialization restrictions preventing destructive disk loop sweeps flawlessly securely dynamically mechanically internally.
@@ -1076,15 +1130,7 @@ class SQLite extends Base {
         let ids = Array.isArray(nodeIds) ? nodeIds : [nodeIds];
         if (ids.length === 0) return {nodes: [], edges: []};
 
-        // Resolve the RLS key canonically (normalized, no-`@`) and match BOTH stored forms: the
-        // user_id column was written in @-prefixed AND normalized forms, so this cold lazy-load (the
-        // path getNode hits BEFORE GraphService.isRlsVisible) must tolerate both — recovering an
-        // owner's own normalized-user_id rows without widening across tenants. Mirrors searchNodes.
-        const rcs       = this.RequestContextService;
-        const rawUserId = rcs ? (rcs.getUserId?.() ?? rcs.getAgentIdentityNodeId?.()) : null;
-        const userId    = rawUserId == null ? null : (this.normalizeUserId ? this.normalizeUserId(rawUserId) : rawUserId);
-        const userIdAt  = userId == null ? null : '@' + userId;
-        let   rlsClause = `AND (user_id = ? OR user_id = ? OR user_id IS NULL OR json_extract(data, '$.properties.sharedEntity') = 1 OR json_extract(data, '$.properties.visibility') = 'team')`;
+        const {params: rlsParams, sql: rlsClause} = this.getRowFilter();
 
         const chunkSize   = SQLITE_IN_CLAUSE_BATCH_SIZE;
         let   targetNodes = [];
@@ -1095,10 +1141,10 @@ class SQLite extends Base {
             let placeholders = chunk.map(() => '?').join(',');
 
             const nodesStmt = this.db.prepare(`SELECT data FROM Nodes WHERE id IN (${placeholders}) ${rlsClause}`);
-            targetNodes.push(...nodesStmt.all(...chunk, userId, userIdAt).map(r => JSON.parse(r.data)));
+            targetNodes.push(...nodesStmt.all(...chunk, ...rlsParams).map(r => JSON.parse(r.data)));
 
             const edgesStmt   = this.db.prepare(`SELECT data FROM Edges WHERE (source IN (${placeholders}) OR target IN (${placeholders})) ${rlsClause}`);
-            const edgesParams = [...chunk, ...chunk, userId, userIdAt];
+            const edgesParams = [...chunk, ...chunk, ...rlsParams];
             edges.push(...edgesStmt.all(...edgesParams).map(r => JSON.parse(r.data)));
         }
 
@@ -1115,7 +1161,7 @@ class SQLite extends Base {
                 let chunk   = adjIdsArray.slice(i, i + chunkSize);
                 let adjPl   = chunk.map(() => '?').join(',');
                 let adjStmt = this.db.prepare(`SELECT data FROM Nodes WHERE id IN (${adjPl}) ${rlsClause}`);
-                adjacentNodes.push(...adjStmt.all(...chunk, userId, userIdAt).map(r => JSON.parse(r.data)));
+                adjacentNodes.push(...adjStmt.all(...chunk, ...rlsParams).map(r => JSON.parse(r.data)));
             }
         }
 

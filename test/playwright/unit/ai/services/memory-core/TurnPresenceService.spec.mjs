@@ -196,6 +196,23 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
         }
     });
 
+    test('the finder reads a seat\'s turns through the index on seat and expiry (#2355)', () => {
+        const sqlite  = GraphService.db.storage.db,
+              prepare = sqlite.prepare;
+        let   sql;
+
+        sqlite.prepare = query => {sql = query; return prepare.call(sqlite, query)};
+
+        try {
+            TurnPresenceService.getFreshTurnPresence('@agent-turn', '2026-06-19T00:10:00.000Z')
+        } finally {
+            sqlite.prepare = prepare
+        }
+
+        expect(prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all('@agent-turn', '2026-06-19T00:10:00.000Z').map(row => row.detail))
+            .toContain('SEARCH Nodes USING INDEX idx_nodes_turn_presence_expiry (<expr>=? AND <expr>>?)')
+    });
+
     test('refreshes progress without changing startedAt', async () => {
         await asAgent(() => TurnPresenceService.recordTurnPresence({
             action: 'start',

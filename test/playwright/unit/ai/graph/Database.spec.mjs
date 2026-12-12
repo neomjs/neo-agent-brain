@@ -255,7 +255,7 @@ test.describe('Neo.ai.graph.Database', () => {
 
     const nextMacrotask = () => new Promise(resolve => setImmediate(resolve));
 
-    // A hub with eight leaves on disk (leaf1 labelled `Pinned`, e2 typed `GRANTS`), read leaf by leaf
+    // A hub with eight leaves on disk (leaf1 labelled `Pinned`), read leaf by leaf
     // through a cache bounded at four nodes. Eviction runs on the macrotask after the reads.
     const readHubLeavesThroughBoundedCache = async ({pins = null, collect = true} = {}) => {
         if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
@@ -269,7 +269,7 @@ test.describe('Neo.ai.graph.Database', () => {
 
         for (let i = 1; i <= 8; i++) {
             writer.addNode({id: `leaf${i}`, label: i === 1 ? 'Pinned' : 'Leaf', properties: {n: i}});
-            writer.addEdge({id: `e${i}`, source: 'hub', target: `leaf${i}`, type: i === 2 ? 'GRANTS' : 'HAS'})
+            writer.addEdge({id: `e${i}`, source: 'hub', target: `leaf${i}`, type: 'HAS'})
         }
 
         writer.destroy();
@@ -302,14 +302,11 @@ test.describe('Neo.ai.graph.Database', () => {
         reader.destroy()
     });
 
-    test('pinned labels and edge types survive eviction, with the nodes at both ends of a pinned edge (#1959)', async () => {
-        const reader = await readHubLeavesThroughBoundedCache({pins: {labels: ['Pinned'], edgeTypes: ['GRANTS']}});
+    test('nodes with a pinned label survive eviction (#1959)', async () => {
+        const reader = await readHubLeavesThroughBoundedCache({pins: {labels: ['Pinned']}});
 
         expect(reader.nodes.get('leaf1')?.label).toBe('Pinned');
-        expect(reader.nodes.get('leaf2')).toBeTruthy();
-        expect(reader.nodes.get('hub')).toBeTruthy();
-        expect(reader.edges.get('e2')?.type).toBe('GRANTS');
-        expect(reader.nodes.get('leaf3')).toBeFalsy();
+        expect(reader.nodes.get('leaf2')).toBeFalsy();
 
         reader.destroy()
     });
@@ -332,6 +329,47 @@ test.describe('Neo.ai.graph.Database', () => {
         expect(reader.nodes.get('leaf1').properties).toEqual({n: 1});
         expect(reader.edges.get('e1').type).toBe('HAS');
 
+        reader.destroy()
+    });
+
+    test('getNode reads one node without its edges, and leaves its neighbourhood to be loaded (#2355)', async () => {
+        const reader = await readHubLeavesThroughBoundedCache(),
+              load   = reader.storage.loadNodeVicinitySync;
+        let loads = 0;
+
+        reader.storage.loadNodeVicinitySync = (...args) => {loads++; return load.apply(reader.storage, args)};
+        reader.autoSave = false;
+        reader.edges.remove(reader.edges.items.map(edge => edge.id));
+        reader.nodes.remove(reader.nodes.items.map(node => node.id));
+        reader.vicinityLoadedNodes.clear();
+        reader.autoSave = true;
+
+        expect(reader.getNode('hub').properties).toEqual({name: 'hub'});
+        expect(reader.getNode('hub'), 'the second read is the cached record').toBe(reader.nodes.get('hub'));
+        expect(reader.getNode('nobody')).toBeNull();
+        expect([loads, reader.nodes.getCount(), reader.edges.getCount()]).toEqual([0, 1, 0]);
+
+        expect(reader.getAdjacentNodes('hub', 'both')).toHaveLength(8);
+        expect(loads).toBe(1);
+
+        reader.destroy()
+    });
+
+    test('getNode answers a peer\'s later write, and writes nothing itself (#2355)', async () => {
+        const reader = await readHubLeavesThroughBoundedCache(),
+              peer   = new BetterSqlite(dbPath),
+              logs   = () => peer.prepare('SELECT count(*) AS count FROM GraphLog').get().count;
+
+        expect(reader.getNode('leaf3').properties).toEqual({n: 3});
+
+        peer.prepare('UPDATE Nodes SET data = ? WHERE id = ?').run(JSON.stringify({id: 'leaf3', label: 'Leaf', properties: {n: 33}}), 'leaf3');
+
+        const before = logs();
+
+        expect(reader.getNode('leaf3').properties).toEqual({n: 33});
+        expect(logs(), 'a read leaves no trace in the log').toBe(before);
+
+        peer.close();
         reader.destroy()
     });
 

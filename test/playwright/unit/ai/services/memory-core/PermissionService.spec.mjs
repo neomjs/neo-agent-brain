@@ -150,6 +150,10 @@ test.describe('Neo.ai.services.memory-core.PermissionService', () => {
         // Charlie checking against Bob
         expect(PermissionService.hasPermission('@charlie', '@bob', 'CAN_READ_INBOX_OF')).toBe(false);
 
+        // Nobody has Alice's grant
+        expect(PermissionService.hasPermission(undefined, '@bob', 'CAN_READ_INBOX_OF')).toBe(false);
+        expect(PermissionService.getOwners(undefined, 'CAN_READ_INBOX_OF')).toEqual([]);
+
         // Bob checking against himself (always true)
         expect(PermissionService.hasPermission('@bob', '@bob', 'CAN_READ_INBOX_OF')).toBe(true);
 
@@ -186,6 +190,48 @@ test.describe('Neo.ai.services.memory-core.PermissionService', () => {
         });
 
         expect(GraphService.db.edges.getCount()).toBe(0);
+    });
+
+    test('a grant and a block from before this process started count, and can be revoked (#2355)', async () => {
+        const {db}  = GraphService,
+              asBob = fn => RequestContextService.run({agentIdentityNodeId: '@bob'}, fn);
+
+        await asBob(() => PermissionService.grantPermission({to: '@alice', scope: 'CAN_READ_INBOX_OF'}));
+        await asBob(() => PermissionService.grantPermission({to: '@alice', scope: 'BLOCKED_BY'}));
+
+        // What a start leaves: every row in storage, none in the cache
+        db.autoSave = false;
+        db.edges.clear();
+        db.nodes.clear();
+        db.vicinityLoadedNodes.clear();
+        db.autoSave = true;
+
+        expect(PermissionService.hasPermission('@alice', '@bob', 'BLOCKED_BY')).toBe(true);
+        expect(PermissionService.getOwners('@alice', 'CAN_READ_INBOX_OF')).toEqual(['@bob']);
+        expect((await asBob(() => PermissionService.listPermissions())).grantedToOthers.map(({scope}) => scope).sort())
+            .toEqual(['BLOCKED_BY', 'CAN_READ_INBOX_OF']);
+
+        await asBob(() => PermissionService.revokePermission({to: '@alice', scope: 'BLOCKED_BY'}));
+
+        expect(PermissionService.hasPermission('@alice', '@bob', 'BLOCKED_BY')).toBe(false);
+        expect(db.storage.db.prepare('SELECT type FROM Edges').pluck().all()).toEqual(['CAN_READ_INBOX_OF'])
+    });
+
+    test('a check finds its edge through the index, however many edges the two identities have (#2355)', () => {
+        const sqlite  = GraphService.db.storage.db,
+              prepare = sqlite.prepare;
+        let   sql;
+
+        sqlite.prepare = query => {sql = query; return prepare.call(sqlite, query)};
+
+        try {
+            PermissionService.hasPermission('@alice', '@bob', 'BLOCKED_BY')
+        } finally {
+            sqlite.prepare = prepare
+        }
+
+        expect(prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all(...Array(7).fill('')).map(row => row.detail))
+            .toEqual(['SEARCH Edges USING INDEX idx_edges_source (source=? AND type=? AND target=?)'])
     });
 
     test('listPermissions denies access when requesting for another identity', async () => {

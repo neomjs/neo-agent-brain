@@ -216,13 +216,11 @@ const ORPHAN_COLLECTABLE_LABELS = Object.freeze(['CONCEPT']);
 
 /**
  * The populations other services read straight from the cache, which its collector must never shrink:
- * `WakeSubscriptionService` scans `db.nodes.items` for its subscriptions, and `PermissionService` scans
- * `db.edges.items` for its grants (its `validScopes`). A new reader of that kind pins its class here.
+ * `WakeSubscriptionService` scans `db.nodes.items` for its subscriptions. A new reader of that kind pins its class here.
  * @see Neo.ai.graph.Database#pin
  */
 export const GRAPH_CACHE_PINS = Object.freeze({
-    labels   : Object.freeze(['WAKE_SUBSCRIPTION']),
-    edgeTypes: Object.freeze(['CAN_READ_INBOX_OF', 'CAN_READ_MEMORIES_OF', 'CAN_READ_SESSIONS_OF', 'CAN_REPLY_TO', 'BLOCKED_BY'])
+    labels: Object.freeze(['WAKE_SUBSCRIPTION'])
 });
 
 /**
@@ -2318,7 +2316,7 @@ class GraphService extends Base {
      * @returns {Object|null}
      */
     queryNodeTopology({nodeId, maxDepth = 2} = {}) {
-        const rootNode = this.db.nodes.get(nodeId);
+        const rootNode = this.db.getNode(nodeId);
         if (!rootNode) {
             logger.info(`[GraphService] Node ${nodeId} not found in graph.`);
             return null;
@@ -2414,6 +2412,9 @@ class GraphService extends Base {
      * @param {String} [args.relationship='STRATEGIC_PIVOT'] The semantic edge type.
      */
     mutateFrontier({targetNodeId, weight = 1.0, relationship = 'STRATEGIC_PIVOT'}) {
+        // Every step below reads the edges of `frontier` from the cache, which can hold the anchor without them
+        this.db.getAdjacentNodes('frontier', 'outbound');
+
         assertOrdinaryGraphMutation(this.db.storage?.db, {
             table: 'Nodes', id: targetNodeId, current: this.db.nodes.get(targetNodeId)
         });
@@ -2449,7 +2450,7 @@ class GraphService extends Base {
         }
 
         // Upsert target node placeholder if it doesn't exist, to prevent getContextFrontier filtering it out
-        if (!this.db.nodes.get(targetNodeId)) {
+        if (!this.db.getNode(targetNodeId)) {
             this.upsertNode({
                 id         : targetNodeId,
                 type       : 'CONTEXT_NODE',
