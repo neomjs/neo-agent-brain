@@ -312,26 +312,39 @@ export async function runRedeployPreflight({
           primaryVolume = initializeRequested
               ? await primaryVolumeProbeFn({composeProject})
               : {reason: 'not-required-for-ordinary-redeploy', state: null},
-          bindMounts    = composeProject
+          baseOutcome   = evaluateRedeployPreconditions({
+              emptySubsystems         : verdict.emptySubsystems ?? null,
+              initializeRequested,
+              markerPresent,
+              primaryVolumeState      : primaryVolume.state,
+              priorStateEvidence      : verdict.priorStateEvidence === true,
+              recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
+              verdictCode             : verdict.code
+          }),
+          // Only query live container bind mounts when the bundle/initialization preconditions would
+          // otherwise allow the deploy to proceed, keeping refused runs strictly pre-Docker.
+          bindMounts    = baseOutcome.proceed && composeProject
               ? await bindMountProbeFn({composeProject})
               : {
                   checkedBindMounts: 0,
                   checkedContainers: 0,
                   containers       : [],
                   missing          : [],
-                  reason           : 'compose-project-unavailable',
+                  reason           : baseOutcome.proceed ? 'compose-project-unavailable' : 'skipped-after-prior-refusal',
                   state            : BIND_MOUNT_PROBE_STATE.SKIPPED
               },
-          outcome       = evaluateRedeployPreconditions({
-              emptySubsystems         : verdict.emptySubsystems ?? null,
-              initializeRequested,
-              markerPresent,
-              missingBindMounts       : bindMounts.missing,
-              primaryVolumeState      : primaryVolume.state,
-              priorStateEvidence      : verdict.priorStateEvidence === true,
-              recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
-              verdictCode             : verdict.code
-          });
+          outcome       = bindMounts.missing?.length > 0
+              ? evaluateRedeployPreconditions({
+                  emptySubsystems         : verdict.emptySubsystems ?? null,
+                  initializeRequested,
+                  markerPresent,
+                  missingBindMounts       : bindMounts.missing,
+                  primaryVolumeState      : primaryVolume.state,
+                  priorStateEvidence      : verdict.priorStateEvidence === true,
+                  recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
+                  verdictCode             : verdict.code
+              })
+              : baseOutcome;
 
     if (outcome.proceed && outcome.writeMarker) {
         await writeInitializationMarker({backupRoot: resolvedRoot, decision: outcome.decision, fsModule});

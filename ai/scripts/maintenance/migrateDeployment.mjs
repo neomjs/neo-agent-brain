@@ -289,10 +289,11 @@ async function inspectPlane(project, services, revisionServices = services) {
 
         if (inspected.ok) {
             try {
-                const parsed = JSON.parse(inspected.stdout);
+                const parsed = JSON.parse(inspected.stdout),
+                      entry  = Array.isArray(parsed) ? parsed[0] : parsed;
 
-                parsedInspect = Array.isArray(parsed) ? parsed[0] : parsed;
-                parsedConfig  = parsedInspect?.Config || null
+                parsedInspect = entry || null;
+                parsedConfig  = entry?.Config || (entry && typeof entry === 'object' && ('Env' in entry || 'Labels' in entry) ? entry : null)
             } catch (error) {
                 unchecked.push(`service '${service}': container inspect was not parseable JSON — ${error.message}`)
             }
