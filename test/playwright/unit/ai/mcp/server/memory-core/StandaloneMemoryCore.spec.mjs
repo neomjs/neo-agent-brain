@@ -464,7 +464,6 @@ test.describe('Standalone Memory Core MCP Server', () => {
 
         expect(bareSpecifiers.has('better-sqlite3')).toBe(false);
         expect(bareSpecifiers.has('chromadb')).toBe(false);
-        expect(bareSpecifiers.has('@chroma-core/default-embed')).toBe(false);
         expect(visitedBasenames).not.toContain('GraphService.mjs');
         expect(visitedBasenames).not.toContain('MemoryService.mjs');
         expect(visitedBasenames).not.toContain('SessionService.mjs');

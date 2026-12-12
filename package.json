@@ -96,7 +96,6 @@
         "test-unit": "playwright test -c test/playwright/playwright.config.unit.mjs"
     },
     "dependencies": {
-        "@chroma-core/default-embed": "0.1.9",
         "@google/generative-ai": "^0.24.1",
         "@modelcontextprotocol/sdk": "^1.32.2",
         "acorn": "^8.19.0",

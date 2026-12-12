@@ -47,7 +47,6 @@ const
 export const FORBIDDEN_RUNTIME_DEPS = Object.freeze([
     'better-sqlite3',
     'chromadb',
-    '@chroma-core/default-embed',
     '@google/generative-ai',
     'playwright'
 ]);

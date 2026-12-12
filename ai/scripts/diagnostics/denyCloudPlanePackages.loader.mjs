@@ -29,12 +29,11 @@
  * `.github/dependabot.yml`'s `exclude-patterns` are asserted against it instead of repeating it: a
  * hand-copied set fails silently when a member joins, because nothing reds; a set asserted against
  * this one reds.
- * @type {Readonly<{sqlite: String, chroma: String, embed: String}>}
+ * @type {Readonly<{sqlite: String, chroma: String}>}
  */
 export const BRAIN_TIER = Object.freeze({
     sqlite: 'better-sqlite3',
-    chroma: 'chromadb',
-    embed : '@chroma-core/default-embed'
+    chroma: 'chromadb'
 });
 
 /**

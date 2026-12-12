@@ -1,8 +1,8 @@
-import {test, expect}  from '@playwright/test';
-import fs              from 'fs';
-import os              from 'os';
-import path            from 'path';
-import {fileURLToPath} from 'url';
+import {test, expect}                                     from '@playwright/test';
+import fs                                                 from 'fs';
+import os                                                 from 'os';
+import path                                               from 'path';
+import {fileURLToPath}                                    from 'url';
 import {collectClosure, moduleSpecifiers, packNeuralLink} from '../../../../../../ai/scripts/setup/packNeuralLink.mjs';
 
 const
@@ -10,7 +10,7 @@ const
     serverDir  = 'ai/mcp/server/neural-link',
     serverJson = JSON.parse(fs.readFileSync(path.join(brainRoot, serverDir, 'server.json'), 'utf8')),
     // Native or store-backed: none of these may reach a package that must install anywhere npx runs.
-    FORBIDDEN  = ['better-sqlite3', 'chromadb', '@chroma-core/default-embed', '@google/generative-ai', 'playwright'];
+    FORBIDDEN  = ['better-sqlite3', 'chromadb', '@google/generative-ai', 'playwright'];
 
 /**
  * The standalone Neural Link package: the server's import closure, its assets and overlays, and a

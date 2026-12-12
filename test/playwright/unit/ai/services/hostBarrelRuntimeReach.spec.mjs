@@ -24,7 +24,7 @@ const
      * the tier, the tier's membership would decide what this proof denies, and a cloud-only package
      * outside the tier would silently stop being denied.
      */
-    CLOUD_ONLY = ['chromadb', '@google/generative-ai', 'better-sqlite3', '@chroma-core/default-embed'];
+    CLOUD_ONLY = ['chromadb', '@google/generative-ai', 'better-sqlite3'];
 
 /**
  * @summary Proves a HOST entrypoint cannot be stopped by cloud-plane packages being absent.

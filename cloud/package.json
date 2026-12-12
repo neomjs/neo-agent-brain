@@ -35,10 +35,9 @@
         "ai:sync-kb"                        : "node ./node_modules/neo-agent-brain/ai/scripts/maintenance/syncKnowledgeBase.mjs"
     },
     "dependencies": {
-        "@chroma-core/default-embed": "0.1.9",
-        "better-sqlite3"            : "12.11.1",
-        "chromadb"                  : "3.5.0",
-        "neo-agent-brain"           : "https://github.com/neomjs/neo-agent-brain/archive/c7be03eaebf21f42fb7f48b9e0bfed9fcad2271e.tar.gz",
-        "neo-agent-skills"          : "^0.1.1"
+        "better-sqlite3"  : "12.11.1",
+        "chromadb"        : "3.5.0",
+        "neo-agent-brain" : "https://github.com/neomjs/neo-agent-brain/archive/c7be03eaebf21f42fb7f48b9e0bfed9fcad2271e.tar.gz",
+        "neo-agent-skills": "^0.1.1"
     }
 }
