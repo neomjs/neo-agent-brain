@@ -6,9 +6,8 @@ import {promisify}    from 'node:util';
 /**
  * @module ai/scripts/maintenance/containerBindMounts
  * @summary Read-only evaluator and Docker metadata observer for container bind mounts across a
- * Compose project: detects missing host bind-mount source paths (deleted-inode reboot outages such
- * as #1794/#1798) and live-versus-rendered Compose mount drift on non-recreated services (`ingress`,
- * `chroma`, etc.).
+ * Compose project: detects missing host bind-mount source paths (deleted-inode reboot outages)
+ * and live-versus-rendered Compose mount drift on non-recreated services (`ingress`, `chroma`, etc.).
  *
  * ## Neo-free on purpose
  *

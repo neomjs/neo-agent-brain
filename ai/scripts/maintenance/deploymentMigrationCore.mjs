@@ -503,7 +503,7 @@ export function buildMigrationPlan({
         `declared config transition on '${service}': ${entries.map(({key, from}) => `${key} (${from} -> declared)`).join(', ')}`
     ));
 
-    // 6. Live bind-mount integrity and non-recreated service drift (#2104).
+    // 6. Live bind-mount integrity and non-recreated service drift.
     if (bindMountFindings && typeof bindMountFindings === 'object') {
         (bindMountFindings.missing || []).forEach(entry => blockers.push({
             kind  : 'bind-mount-source-missing',
