@@ -81,9 +81,9 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 export const DEFAULT_ATTEMPT_TIMEOUT_MS = 10000;
 
 /**
- * The least a route that admits `session/rotate` gets. Opening a session, waiting for its composer and setting
- * its model took 7.6 to 10.1 s over 57 rotations, and one that outlives its budget reads `unknown`: the plane
- * then wakes the old session beside the new one.
+ * The default floor for a route that admits `session/rotate`. Typing one took 7.6 to 10.1 s over 57 rotations,
+ * and one that outlives its budget reads `unknown`, whether or not its session opened. A longer budget for every
+ * route wins, and so does any budget supplied for the route itself.
  * @type {Number}
  */
 export const DEFAULT_ROTATION_TIMEOUT_MS = 30000;
@@ -353,6 +353,8 @@ export function buildWakeReceiverManifest({
         // A rotation route admits only `session/rotate`; a wake route carries no field and admits
         // `wake/digest`, so every manifest published before rotation existed reads unchanged.
         const admits = receiverMetadata.adapter === 'primary-session' ? 'wake/digest' : admittedEventType({trigger});
+        // The floor lifts only a budget the receiver would admit: an invalid one stays, and is refused.
+        const typesLong = admits === SESSION_ROTATE_EVENT_TYPE && Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0;
 
         routes[id] = {
             agentIdentity,
@@ -360,7 +362,7 @@ export function buildWakeReceiverManifest({
             ...(admits ? {admits} : {}),
             harnessTargetMetadata: receiverMetadata,
             adapterConfig        : {
-                attemptTimeoutMs: admits === SESSION_ROTATE_EVENT_TYPE ? Math.max(attemptTimeoutMs, DEFAULT_ROTATION_TIMEOUT_MS) : attemptTimeoutMs,
+                attemptTimeoutMs: typesLong ? Math.max(attemptTimeoutMs, DEFAULT_ROTATION_TIMEOUT_MS) : attemptTimeoutMs,
                 contextGate     : {...DEFAULT_CONTEXT_GATE, ...(contextGateOverride || {})},
                 ...adapterConfigExtra
             }
@@ -654,7 +656,7 @@ export function parseManifestBuilderArgs(argv = process.argv.slice(2)) {
  * @param {String} config.manifestPath      Absolute manifest destination.
  * @param {String} [config.identity]        The caller's `@handle`; derived from unanimous input records when omitted. Required for absence-based route withdrawal.
  * @param {String} [config.adapterConfigPath] JSON file mapping `{subscriptionId: {…}}` — per-route adapter config (e.g. `codexBinary`).
- * @param {Number} [config.attemptTimeoutMs] Per-route dispatch budget override (default 10000; a rotation route gets at least 30000).
+ * @param {Number} [config.attemptTimeoutMs] Per-route dispatch budget override (default 10000, for a rotation route a floor of 30000).
  * @param {String} [config.instanceType]     `pid` | `userDataDir` — the caller's GUI instance tuple type (required to emit osascript routes; `userDataDir` is the durable choice).
  * @param {String} [config.instanceAddress]  The tuple's address (pid value or userDataDir path).
  * @param {Object} [config.lockOptions]      Spec seam: forwarded to `withOutboxLock` (`pid`, `isAlive`, `sleep`, `now`, `fs`, `acquireTimeoutMs`, `retryIntervalMs`).

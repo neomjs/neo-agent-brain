@@ -961,9 +961,10 @@ test.describe('runManifestBuilder — the unrouted-seat warning at the consumer 
 });
 
 test.describe('buildWakeReceiverManifest — session rotation routes', () => {
+    const rotation = {...webhookSubscription, id: 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000c1', trigger: 'SESSION_ROTATE'};
+
     test('a SESSION_ROTATE record publishes a route that admits only session/rotate; a wake route carries no field', () => {
-        const rotation   = {...webhookSubscription, id: 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000c1', trigger: 'SESSION_ROTATE'},
-              {manifest} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE});
+        const {manifest} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE});
 
         expect(manifest.routes[rotation.id].admits).toBe('session/rotate');
         expect(manifest.routes[rotation.id].harnessTargetMetadata.instanceAddress).toBe(INSTANCE.address);
@@ -971,15 +972,30 @@ test.describe('buildWakeReceiverManifest — session rotation routes', () => {
         expect(manifest.routes[webhookSubscription.id]).not.toHaveProperty('admits')
     });
 
-    test('a rotation route gets at least 30 s to type, a wake route keeps its own budget (#2334)', () => {
-        const rotation = {...webhookSubscription, id: 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000c1', trigger: 'SESSION_ROTATE'},
-              budgets  = config => {
-                  const {routes} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE, ...config}).manifest;
-                  return [webhookSubscription, rotation].map(({id}) => routes[id].adapterConfig.attemptTimeoutMs)
-              };
+    test('a rotation route defaults to 30 s, a wake route to 10 s, and a longer or a supplied budget wins (#2334)', () => {
+        const budgets = config => {
+            const {routes} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE, ...config}).manifest;
+            return [webhookSubscription, rotation].map(({id}) => routes[id].adapterConfig.attemptTimeoutMs)
+        };
 
         expect(budgets()).toEqual([10_000, 30_000]);
         expect(budgets({attemptTimeoutMs: 45_000})).toEqual([45_000, 45_000]);
-        expect(budgets({adapterConfigById: {[rotation.id]: {attemptTimeoutMs: 60_000}}}), 'a budget supplied for the route itself wins').toEqual([10_000, 60_000])
+        expect(budgets({adapterConfigById: {[rotation.id]: {attemptTimeoutMs: 5_000}}}), 'supplied for the route itself').toEqual([10_000, 5_000])
+    });
+
+    test('a rotation route alone publishes nothing on a budget the receiver refuses (#2334)', async () => {
+        const dir = await tempDir(), target = path.join(dir, 'routes.json');
+
+        try {
+            for (const attemptTimeoutMs of [0, -1, NaN, 300_001]) {
+                const {manifest} = buildWakeReceiverManifest({subscriptions: [rotation], instance: INSTANCE, attemptTimeoutMs});
+
+                await expect(writeValidatedManifest({manifest, targetPath: target}), `${attemptTimeoutMs} ms`)
+                    .rejects.toThrow(/Refusing to publish a manifest the receiver rejects/i);
+                expect(existsSync(target)).toBe(false)
+            }
+        } finally {
+            await rm(dir, {force: true, recursive: true})
+        }
     })
 });
