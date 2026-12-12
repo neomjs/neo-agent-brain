@@ -6431,8 +6431,8 @@ components:
               example: 0.8766
             compositeScore:
               type: number
-              description: "Hybrid sort key (semanticScore * topologyMultiplier) used by StorageRouter to order re-ranked results. Present only on re-ranked rows; absent when reRanked is false or on via='concept-walk' rows."
-              example: 0.9643
+              description: "Sort key of re-ranked results: the relevance score, with a small bonus for records linked to the current frontier. It decides between near-equal matches only. Present only on re-ranked rows; absent when reRanked is false or on via='concept-walk' rows."
+              example: 0.8922
             via:
               type: string
               description: "Present only on a concept-walk-derived result — the retrieval-path marker 'concept-walk'. Absent on embedding results."
@@ -6648,8 +6648,8 @@ components:
               example: 0.9013
             compositeScore:
               type: number
-              description: "Hybrid sort key (semanticScore * topologyMultiplier) used by StorageRouter to order re-ranked results. Present only on re-ranked rows; absent when reRanked is false."
-              example: 0.9914
+              description: "Sort key of re-ranked results: the relevance score, with a small bonus for records linked to the current frontier. It decides between near-equal matches only. Present only on re-ranked rows; absent when reRanked is false."
+              example: 0.9178
 
     SummarizeSessionRequest:
       type: object
