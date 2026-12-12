@@ -14,6 +14,10 @@
  * evidence or a positive content-to-mechanical decision renews the action; unread evidence retains the
  * prior episode without claiming it is current. Other rotation kinds retain their existing identities.
  *
+ * Nobody holds a head while its checks run again, as after an edited description, or while GitHub recomputes its
+ * mergeability after a merge elsewhere. Such a round ends none of the {@link ONCE_PER_HEAD} actions asked for on it.
+ * An author's `repair-ci` and `route-review` do end: the author waits for the checks, so each result is news.
+ *
  * A skipped merge keeps its original observation and payload until its route answers, even after the
  * transition leaves the producer's bounded history. Admitted merges need no permanent seen set: the
  * saved pulse excludes their original observations on the next round. A merge's `unblocked` wakes, one
@@ -58,6 +62,12 @@ export const ROTATION_SILENT_MS = 30 * 60 * 1000;
  * @type {Set<String>}
  */
 const NOTICE_KINDS = new Set(['await-prerequisite']);
+
+/**
+ * @summary The kinds a new result of the same head's checks does not change, so they are asked for once per head.
+ * @type {Set<String>}
+ */
+const ONCE_PER_HEAD = new Set(['rebase', 'review', 'unowned']);
 
 /**
  * @summary Deterministic rotation seat selection from the participating roster, advancing to the first reachable seat
@@ -335,6 +345,19 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
     };
 
     /**
+     * Keeps the {@link ONCE_PER_HEAD} slots of a head GitHub has no answer for yet, each with its escalations. A review
+     * its seat has given on this head is answered, so a later request for it is a new one.
+     */
+    const keepAsked = row => {
+        for (const [slot, {wake}] of Object.entries(holding)) {
+            if (wake.pr === row.key && wake.head === row.head && ONCE_PER_HEAD.has(wake.kind) &&
+                !(wake.kind === 'review' && row.reviews.some(review => review.onHead && review.reviewer === wake.to))) {
+                [slot, rotationSlot(row, 'holder-silent', wake.to), rotationSlot(row, 'holder-unreachable', wake.to)].forEach(key => current.add(key))
+            }
+        }
+    };
+
+    /**
      * Holds the reply an outside comment is owed. When no seat is engaged yet, an active `triage-outside` slot covers
      * turns up to its episode and pins later turns to its seat; without an active triage slot, an existing seat-held
      * reply stays held across holder transitions (avoiding drops or duplicate wakes) and an uncovered comment rides the
@@ -446,6 +469,8 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 ? holder.ids.filter(native) : [];
 
             for (const seat of seats) holdSeat(row, seat, holder.role, holder.kind, rowBaseline)
+        } else if (holder.role === 'none' && (row.ci === 'pending' || !['CONFLICTING', 'MERGEABLE'].includes(row.mergeable))) {
+            keepAsked(row)
         }
 
         if (!incomplete) respond(row, rowBaseline)

@@ -530,6 +530,25 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
         expect(normalizePullRequest(node({body: '', login: 'dependabot'}), identities).owner).toEqual({kind: 'outside', seat: null, login: 'dependabot'})
     });
 
+    test('a line signed with the seat\'s mark or naming its handle is that seat\'s, while a quoted line or an unknown handle names nobody (#1984)', () => {
+        const owner = (line, login = 'neo-gpt-emmy') => normalizePullRequest(node({body: `Outcome.\n\n${line}\n`, login}), identities).owner;
+
+        for (const line of [
+            'Authored by 🪡 Emmy (GPT-6, Codex). Session 1.',
+            '🪡 Authored by Emmy (GPT-6, Codex). Session 1.',
+            'Authored by ⚖️ Emmy (GPT-6, Codex).',
+            'Authored by @neo-gpt-emmy (Emmy, GPT-6, Codex).'
+        ]) {
+            expect(owner(line), line).toEqual({kind: 'seat', seat: '@neo-gpt-emmy', login: 'neo-gpt-emmy'})
+        }
+
+        for (const line of ['> Authored by 🪡 Emmy (GPT-6, Codex).', 'Co-Authored by Emmy (GPT-6, Codex).', 'Authored by @someone-else (GPT-6, Codex).', 'Authored by 🪡 (GPT-6, Codex).']) {
+            expect(owner(line), line).toEqual({kind: 'unowned', seat: null, login: 'neo-gpt-emmy'})
+        }
+        // an outside account claims no seat by its handle either
+        expect(owner('Authored by @neo-gpt-emmy (GPT-6, Codex).', 'contributor')).toEqual({kind: 'outside', seat: null, login: 'contributor'})
+    });
+
     test('outside and bot authors cannot mint seat ownership via an Authored by <Seat> body line, while registered non-bot seats preserve seat ownership across repository associations (#1008)', () => {
         const
             forgedOutside = {

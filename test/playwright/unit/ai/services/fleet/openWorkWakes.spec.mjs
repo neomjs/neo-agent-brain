@@ -117,6 +117,45 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         expect(run.step(11, [{ci: 'red'}]).wakes).toEqual([])
     });
 
+    test('checks that run again on a green head do not ask its reviewer twice, while a request after their review does (#1984)', () => {
+        const
+            run   = journey(),
+            asked = (minute, ci, reviews = []) => run.step(minute, [{ci, requested: [GPT], reviews}]).wakes.map(({kind, to}) => [kind, to]),
+            given = [opinion('COMMENTED')];
+
+        run.step(0);
+        expect(asked(1, 'green')).toEqual([['review', GPT]]);
+        // an edited description starts the description checks again
+        expect(asked(2, 'pending')).toEqual([]);
+        expect(asked(3, 'green')).toEqual([]);
+        // the seat comments and is requested again before those checks end: a new turn
+        expect(asked(4, 'pending', given)).toEqual([]);
+        expect(asked(5, 'green', given)).toEqual([['review', GPT]])
+    });
+
+    test('a merge elsewhere, after which GitHub recomputes mergeability, does not ask for the same rebase twice (#1984)', () => {
+        const
+            run   = journey(),
+            asked = (minute, mergeable, ci = 'green') => run.step(minute, [{ci, mergeable, ...judged('APPROVED')}]).wakes.map(({kind, to}) => [kind, to]);
+
+        run.step(0);
+        expect(asked(1, 'CONFLICTING')).toEqual([['rebase', ADA]]);
+        expect(asked(2, 'UNKNOWN')).toEqual([]);
+        expect(asked(3, 'CONFLICTING')).toEqual([]);
+        expect(asked(4, 'CONFLICTING', 'pending')).toEqual([]);
+        expect(asked(5, 'CONFLICTING')).toEqual([]);
+        // the conflict goes away and a later merge brings one back
+        expect(asked(6, 'MERGEABLE')).toEqual([]);
+        expect(asked(7, 'CONFLICTING')).toEqual([['rebase', ADA]])
+    });
+
+    test('an author hears every result their checks come to on one head, a second failure included (#1984)', () => {
+        const run = journey(), heard = ['pending', 'red', 'pending', 'red', 'pending', 'green', 'pending', 'green']
+            .map((ci, minute) => run.step(minute, [{ci}]).wakes.map(wake => wake.kind));
+
+        expect(heard).toEqual([[], ['repair-ci'], [], ['repair-ci'], [], ['route-review'], [], ['route-review']])
+    });
+
     test('a row absent from a partial pulse retains its holding, while a complete absence ends it', () => {
         const run = journey();
         run.step(0);
@@ -1276,10 +1315,11 @@ test.describe('openWorkWakes — an action whose holder cannot act escalates to 
 
         expect(summary(red)).toEqual([{to: roster[offset('unowned', roster.length)], role: 'rotation', kind: 'unowned', holder: null}]);
         expect(red.wakes[0].episode).toBe(iso(1));
-        // the author's next action on the same head (green and unrouted) is the same escalation
-        expect(run.step(2, [{owner: unowned, ci: 'green'}], {}, {rotationSeats: roster}).wakes).toEqual([]);
+        // the author's next action on the same head (green and unrouted, after the checks ran again) is the same escalation
+        expect(run.step(2, [{owner: unowned, ci: 'pending'}], {}, {rotationSeats: roster}).wakes).toEqual([]);
+        expect(run.step(3, [{owner: unowned, ci: 'green'}], {}, {rotationSeats: roster}).wakes).toEqual([]);
         // a new head is a new escalation
-        expect(summary(run.step(3, [{owner: unowned, ci: 'red', head: 'b'.repeat(40)}], {}, {rotationSeats: roster})))
+        expect(summary(run.step(4, [{owner: unowned, ci: 'red', head: 'b'.repeat(40)}], {}, {rotationSeats: roster})))
             .toEqual([expect.objectContaining({role: 'rotation', kind: 'unowned'})])
     });
 
@@ -1423,6 +1463,9 @@ test.describe('openWorkWakes — a holder silent after a delivered wake escalate
         // a delivery read that fails after the escalation went out keeps it: the recovered read sends nothing twice
         expect(run.step(2 + 5 * HOURS + 1, [review], {}, {rotationSeats: roster, deliveries: null}).wakes, 'unread').toEqual([]);
         expect(run.step(2 + 5 * HOURS + 2, [review], {}, options).wakes, 'read again').toEqual([]);
+        // checks that run again end neither the silence nor its escalation
+        expect(run.step(2 + 5 * HOURS + 3, [{...review, ci: 'pending'}], {}, options).wakes, 'checks run again').toEqual([]);
+        expect(run.step(2 + 5 * HOURS + 4, [review], {}, options).wakes, 'green again').toEqual([]);
 
         // the holder acts: its slot closes, and the escalation's slot with it
         const acted = run.step(2 + 6 * HOURS, [{ci: 'green', ...{reviews: [opinion('APPROVED')], opinions: [opinion('APPROVED')]}}], {}, options);
