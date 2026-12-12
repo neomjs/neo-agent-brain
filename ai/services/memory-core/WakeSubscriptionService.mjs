@@ -14,8 +14,8 @@ import TurnPresenceService                                                      
 import WebhookDeliveryService                                                                   from './WebhookDeliveryService.mjs';
 import {DELIVERABLE_HARNESS_TARGET, PULL_HARNESS_TARGET, wakeRouteWithdrawalReasonFor}          from '../../daemons/wake/buildReceiverManifest.mjs';
 import {buildWakeDigest, getHighestWakePriority}                                                from '../../daemons/wake/wakeDigestBuilder.mjs';
-import {holdsWakes, SESSION_ROTATE_TRIGGER}                                                     from '../../daemons/wake/sessionRotation.mjs';
-import {getActiveSessionRotateRoutes, readSunsetReceipt}                                        from '../../daemons/wake/sunsetReceipt.mjs';
+import {SESSION_ROTATE_TRIGGER}                                                                 from '../../daemons/wake/sessionRotation.mjs';
+import {holdsSeatWakes, readSleepingSeats}                                                      from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
 import {trustTierOf}                                                                            from '../../graph/agentIdentityTrust.mjs';
@@ -30,8 +30,8 @@ import {
     projectIdentityWakeReachability,
     projectPullRouteVerdict
 } from './wakeDeliveryProjection.mjs';
-import {readWakeDelivery}  from './wakeDeliveryReader.mjs';
-import {ownOpenWorkOf}     from './openWorkCopyStore.mjs';
+import {readWakeDelivery} from './wakeDeliveryReader.mjs';
+import {ownOpenWorkOf}    from './openWorkCopyStore.mjs';
 import {
     COMPOSED_HOST_AXES,
     buildComposedAxesEnvelope,
@@ -819,7 +819,7 @@ class WakeSubscriptionService extends Base {
      * verbose serves each host axis as its full `degraded/none` envelope until the fleet publishes
      * its observations into the plane, and each verbose row carries those axes as `unknown`. The
      * envelope shape is a declared superset of the Fleet Manager's capability-envelope grammar —
-     * see {@link WakeSubscriptionService#_composedAxesEnvelope} for the two added fields. An
+     * see {@link buildComposedAxesEnvelope} for the two added fields. An
      * `unknown` axis never ranks a seat top and never renders as fine. The presence state
      * vocabulary itself is imported from the Fleet's taxonomy (`PRESENCE_STATES`, whose one
      * exporting home is `fleetPresenceStateAdapter`), so the cockpit's downstream mapping can never
@@ -836,7 +836,8 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} Terse (default):
      *   `{generatedAt, operatorPresence, axes, summary, windows, reviewLoad, online[], idle[], dark[], neverConnected[], benched[]}`
      *   (identity arrays). Both shapes carry `operatorPresence`, the operator's mode
-     *   ({@link OperatorPresenceService#getOperatorPresence}). The five buckets separate LIVENESS from MEMBERSHIP: `online` (acting
+     *   ({@link OperatorPresenceService#getOperatorPresence}), and `asleep`, the seats that sleep on purpose with their
+     *   wake times ({@link WakeSubscriptionService#_sleepingSeats}). The five buckets separate LIVENESS from MEMBERSHIP: `online` (acting
      *   now), `idle` (stale but inside the idle cutoff), `dark` (stale beyond it), `neverConnected`
      *   (rostered but never observed on THIS deployment), `benched` (participationStatus gate).
      *   `windows` carries the resolved `{activityFreshMs, idleCutoffMs}` so the counts are
@@ -879,10 +880,11 @@ class WakeSubscriptionService extends Base {
         const validationByLogin = new Map(),
               generatedAt       = new Date(nowMs).toISOString(),
               operatorPresence  = OperatorPresenceService.getOperatorPresence(nowMs),
+              asleep            = this._sleepingSeats(nowMs),
               reviewTrail       = this._readReviewLifecycleLoad(nowMs),
               wake              = await this._readWakeReachability({now: nowMs}),
               seatsAxes         = readHostSeatsAxes({now: nowMs, ttlMs: AiConfig.whoIsOnline.hostAxesTtlMs}),
-              axes              = this._composedAxesEnvelope(generatedAt, reviewTrail, wake, seatsAxes);
+              axes              = buildComposedAxesEnvelope(generatedAt, reviewTrail, wake, seatsAxes);
 
         // Snapshot once per projection. The registry is request-live and deletes its entry on fresh
         // provider validation, so every who_is_online build is naturally latch-free. Values are keyed
@@ -903,6 +905,7 @@ class WakeSubscriptionService extends Base {
             return {
                 generatedAt,
                 operatorPresence,
+                asleep,
                 axes,
                 pools       : this._capacityPools(capacityByIdentity),
                 signalStatus: 'Precedence: (1) participationStatus hard gate; (2) a fresh turn-presence beacon, ' +
@@ -921,7 +924,7 @@ class WakeSubscriptionService extends Base {
                     ...row,
                     githubLogin: nodes[index]?.properties?.githubLogin ?? null,
                     trustTier  : trustTierOf(nodes[index]),
-                    axes       : this._unobservedComposedAxes(),
+                    axes       : unobservedComposedAxes(),
                     seats      : hostSeatsForIdentity(seatsAxes, row.identity),
                     // an unreadable trail serves honest absence (null), never a fabricated zero —
                     // the load envelope above carries the degraded reason
@@ -955,6 +958,7 @@ class WakeSubscriptionService extends Base {
         return {
             generatedAt,
             operatorPresence,
+            asleep,
             // The presence envelope is the default answer's honesty (the plane declaration), so it
             // stays terse-side; the three host-originated envelopes would repeat byte-identical
             // "nothing published" on every call — diagnostics by definition — so terse DECLARES
@@ -1133,55 +1137,6 @@ class WakeSubscriptionService extends Base {
         });
 
         return merged
-    }
-
-    /**
-     * @summary Builds the composed-axes honesty surface both `who_is_online` return shapes carry.
-     *
-     * The shape is a DECLARED SUPERSET of the Fleet Manager's capability-envelope grammar
-     * (`{source, state, confidence, capturedAt, reason}`, per `fleetThrottleStateAdapter.mjs`) with
-     * exactly two added fields, named rather than smuggled: `plane` — which plane the axis's truth
-     * lives on — and `signal` — the owning axis's signal name. The Fleet's envelopes never carry
-     * `plane` because they are emitted by the adapter that OWNS the axis; this tool serves axes it
-     * cannot own, so the plane must travel on the envelope (that IS the tool's plane declaration).
-     * `signal` appears only on `presence`, the one axis with a live signal to name. `source: null`
-     * on the host-originated axes is equally deliberate: the FM's adapters stamp their own source
-     * label because they ARE the producer — an axis nothing has published has no producer to name.
-     *
-     * Envelopes are served UN-FLATTENED per axis, so a degraded source can never paint a healthy
-     * one. `presence` is the axis this tool owns: `wired/observed`, and its `reason` is the plane
-     * declaration (a container-side `add_memory`-recency proxy, not an availability verdict).
-     * `load` is the second container-plane axis: re-review obligations derived from the
-     * plane-resident A2A review-lifecycle trail (`reviewLoadProjection`) — `wired/observed` when
-     * the trail is readable, a `degraded/none` envelope carrying the failure reason when it is
-     * not: absence of observation never renders as a counted zero.
-     * The host-originated axes ({@link COMPOSED_HOST_AXES}) report `degraded/none` with a named reason
-     * until the fleet publishes its observations into the plane — the envelope's `capturedAt` echoes
-     * the projection's own observation bound (`generatedAt`), never a re-stamped clock.
-     * `wake` says whether a wake can reach each seat, from the wake receiver's own dispatch records
-     * (host truth, read through the same reader as `healthcheck`): `wired/observed` when they are
-     * readable, `degraded/none` with the reason when not.
-     * @param {String} capturedAt The projection's observation bound (ISO).
-     * @param {Object} reviewTrail `{available, reason?}` from the trail read — availability is
-     *     tri-state honesty for the `load` envelope, not a caching hint.
-     * @param {Object} [wake={available: false}] `{available, reason?}` from {@link _readWakeReachability}.
-     * @param {Object} [seatsAxes] Result of {@link readHostSeatsAxes}.
-     * @returns {Object} `{presence, load, wake, seats, throttle, lifecycle, liveness}` capability envelopes.
-     * @protected
-     */
-    _composedAxesEnvelope(capturedAt, reviewTrail, wake, seatsAxes) {
-        return buildComposedAxesEnvelope(capturedAt, reviewTrail, wake, seatsAxes)
-    }
-
-    /**
-     * @summary The per-row composed-axes truth for a plane-only projection: every host-originated
-     * axis is `unknown`, because nothing has published it into the plane. A fresh object per row —
-     * rows must never share a mutable axes reference.
-     * @returns {Object} e.g. `{throttle: 'unknown', lifecycle: 'unknown', liveness: 'unknown'}`.
-     * @protected
-     */
-    _unobservedComposedAxes() {
-        return unobservedComposedAxes()
     }
 
     /**
@@ -2350,7 +2305,7 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Whether the plane holds a seat's wakes for its session rotation ({@link holdsWakes}).
+     * @summary Whether the plane holds a seat's wakes for its session rotation ({@link holdsSeatWakes}).
      * Both delivery paths ask it: `pollDigest`, and the push digest through the coalescing engine's
      * injected hold. A read that fails delivers: a withheld wake must never be the cost of an
      * unreadable receipt.
@@ -2360,18 +2315,24 @@ class WakeSubscriptionService extends Base {
      */
     holdsWakesForRotation(identity, now = Date.now()) {
         try {
-            const db       = GraphService.db.storage.db,
-                  windowMs = AiConfig.orchestrator.sessionRotation.windowMs;
-
-            return holdsWakes({
-                hasRotationRoute: getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === identity),
-                read            : readSunsetReceipt(db, identity, {sinceIso: new Date(now - windowMs).toISOString(), nowIso: new Date(now).toISOString()}),
-                now,
-                windowMs
-            })
+            return holdsSeatWakes(GraphService.db.storage.db, identity, {now, windowMs: AiConfig.orchestrator.sessionRotation.windowMs})
         } catch (error) {
             logger.warn(`[WakeSubscription] the rotation hold could not read ${identity}'s receipt, so its wakes are delivered: ${error?.message ?? error}`);
             return false
+        }
+    }
+
+    /**
+     * @summary The seats that sleep until a wake time their sunset handover named ({@link readSleepingSeats}).
+     * @param {Number} now Epoch ms.
+     * @returns {Object|undefined} Identity → wake time; `undefined` when the receipts are unreadable.
+     * @protected
+     */
+    _sleepingSeats(now) {
+        try {
+            return readSleepingSeats(GraphService.db.storage.db, {now, windowMs: AiConfig.orchestrator.sessionRotation.windowMs})
+        } catch (error) {
+            logger.warn(`[WakeSubscription] who_is_online: the sleeping seats are unreadable: ${error?.message ?? error}`)
         }
     }
 

@@ -115,10 +115,12 @@ class SQLite extends Base {
             );
         `);
 
-        // Four expression indexes over the JSON column for hot tool-boundary reads:
+        // Five expression indexes over the JSON column for hot tool-boundary reads:
         // label scans (`json_extract(data, '$.label') = ?`), newest-first `MESSAGE:%` pagination
-        // and horizon scans (`idx_nodes_message_sent_at`), per-agent `AGENT_MEMORY` recency, and
-        // deployment-wide `SESSION` node counts (`idx_nodes_session_user_id`). Legacy single-column
+        // and horizon scans (`idx_nodes_message_sent_at`), one sender's messages in time
+        // (`idx_nodes_message_sender`, the receipt read each seat's listener polls), per-agent
+        // `AGENT_MEMORY` recency, and deployment-wide `SESSION` node counts
+        // (`idx_nodes_session_user_id`). Legacy single-column
         // `idx_nodes_message_sent_at` definitions are rebuilt inside one immediate transaction so
         // concurrent openers serialize cleanly and tie-break `id DESC` sorts avoid a temp B-tree.
         this.db.transaction(() => {
@@ -140,6 +142,9 @@ class SQLite extends Base {
 
         this.db.exec(`
             CREATE INDEX IF NOT EXISTS idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+            CREATE INDEX IF NOT EXISTS idx_nodes_message_sender
+                ON Nodes(json_extract(data, '$.properties.from'), json_extract(data, '$.properties.sentAt'))
+                WHERE id LIKE 'MESSAGE:%';
             CREATE INDEX IF NOT EXISTS idx_nodes_agent_memory_recency
                 ON Nodes(json_extract(data, '$.properties.agentIdentity'), json_extract(data, '$.properties.timestamp'))
                 WHERE json_extract(data, '$.label') = 'AGENT_MEMORY';

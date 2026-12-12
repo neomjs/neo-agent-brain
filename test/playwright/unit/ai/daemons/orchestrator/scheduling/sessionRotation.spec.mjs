@@ -27,7 +27,11 @@ import {Orchestrator}         from '../../../../../../../ai/daemons/orchestrator
 import {TASK_REGISTRY}        from '../../../../../../../ai/daemons/orchestrator/scheduling/registry.mjs';
 import {runSessionRotation}   from '../../../../../../../ai/daemons/orchestrator/scheduling/sessionRotation.mjs';
 import {executeCandidate}     from '../../../../../../../ai/daemons/orchestrator/scheduling/pipeline.mjs';
-import {readSunsetReceipt}    from '../../../../../../../ai/daemons/wake/sunsetReceipt.mjs';
+import {
+    holdsSeatWakes,
+    readSleepingSeats,
+    readSunsetReceipt
+} from '../../../../../../../ai/daemons/wake/sunsetReceipt.mjs';
 import {
     ORCHESTRATOR_AUTHORITY_CLASS,
     getTaskAuthorityClass
@@ -1487,5 +1491,217 @@ test.describe('session-rotation lane: async PostToolUse overlap and pre-request 
             expect(rotationOf(db, 'MESSAGE:4d664b7c')).toMatchObject({state: 'completed', successorMessageId: 'MESSAGE:succ'});
             expect(rotationOf(db, 'MESSAGE:de397fdd')).toBeUndefined()
         }
+    });
+});
+
+test.describe('session-rotation lane: a handover names its wake time (#1880)', () => {
+    const KEY   = 'v1:writer0000000000000000000000000';
+    const OTHER = 'v1:other0000000000000000000000000';
+    const HOUR  = 60 * MIN;
+    const later = ms => new Date(NOW + ms).toISOString();
+    const WAKE  = later(9 * HOUR); // past the 3 h window and the 6.5 h lookback
+
+    const turn = (db, turnId, {from, to = from, key, active = false}) => insertNode(db, `AGENT_TURN_PRESENCE:${SEAT}:${turnId}`, 'AGENT_TURN_PRESENCE', {
+        agentIdentity: SEAT, turnId, startedAt: later(from), lastProgressAt: later(to), status: active ? 'active' : 'terminal',
+        expiresAt    : later(to + HOUR), ...(key ? {writerKey: key} : {})
+    });
+    const save = (db, id, at, key, turnId) => insertNode(db, `MEM:${id}`, 'AGENT_MEMORY', {
+        agentIdentity: SEAT, userId: SEAT, timestamp: later(at), sessionId: `mc-${key}`, writerKey: key, writerTurn: turnId
+    });
+    const handover = (db, id, at, {key = KEY, turnId = 'sunset', ...properties} = {}) => insertNode(db, `MESSAGE:${id}`, 'MESSAGE', {
+        from: SEAT, to: SEAT, subject: '[sunset]', sentAt: later(at), taggedConcepts: ['sunset-protocol-handover'], writerKey: key, writerTurn: turnId, ...properties
+    });
+    const letter = (db, id, at, properties = {}) => insertNode(db, `MESSAGE:${id}`, 'MESSAGE', {
+        from: '@neo-peer', to: SEAT, subject: 'a letter', sentAt: later(at), priority: 'high', readAt: null, wakeSuppressed: false, taggedConcepts: [], ...properties
+    });
+
+    // a seat whose turn wrote its handover at NOW and saved ten seconds later
+    function sleeper(properties) {
+        const db = createGraph();
+
+        insertRoute(db);
+        turn(db, 'sunset', {from: -5 * MIN, to: 10 * 1000, key: KEY});
+        handover(db, 'sleep', 0, properties);
+        save(db, 'close', 10 * 1000, KEY, 'sunset');
+
+        return db
+    }
+
+    const pass  = (db, at, options) => runLane(db, {now: NOW + at, ...options});
+    const holds = (db, at) => holdsSeatWakes(db, SEAT, {now: NOW + at, windowMs: WINDOW_MS});
+    const names = (db, at) => readSleepingSeats(db, {now: NOW + at, windowMs: WINDOW_MS});
+
+    test('AC-3 + AC-8: the seat sleeps past the window and the lookback, and its session is asked for at the wake time, not before', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        for (const at of [MIN, WINDOW_MS + MIN, 2 * WINDOW_MS + MIN_GAP_MS + MIN, 9 * HOUR - 1]) {
+            const {sent, outcome} = await pass(db, at);
+
+            expect(sent, String(at)).toEqual([]);
+            expect(outcome, String(at)).toMatchObject({waiting: 1, incomplete: 0, refused: 0});
+            expect(holds(db, at), String(at)).toBe(true);
+            expect(names(db, at), String(at)).toEqual({[SEAT]: WAKE})
+        }
+
+        const {sent} = await pass(db, 9 * HOUR);
+
+        expect(sent).toHaveLength(1);
+        expect(sent[0].envelope.payload.holdUntil).toBe(later(9 * HOUR + WINDOW_MS));
+        expect(sent[0].envelope.payload.prompt).toContain(`opened by the plane at the wake time (${WAKE}) of your sunset handover MESSAGE:sleep: read it first, then send`);
+        expect(rotationOf(db, 'MESSAGE:sleep')).not.toHaveProperty('wokenBy');
+        expect(names(db, 9 * HOUR)).toEqual({});
+        expect(holds(db, 9 * HOUR)).toBe(true);
+
+        insertNode(db, 'MESSAGE:marker', 'MESSAGE', {from: SEAT, to: SEAT, sentAt: later(9 * HOUR + MIN), inReplyTo: 'MESSAGE:sleep', taggedConcepts: ['sunset-successor'], writerKey: OTHER});
+
+        expect((await pass(db, 9 * HOUR + 2 * MIN)).outcome.completed).toBe(1);
+        expect(holds(db, 9 * HOUR + 2 * MIN)).toBe(false)
+    });
+
+    test('AC-3: a prompt in the session that wrote the handover leaves the wake time standing, and a turn still open there at that time holds it', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        turn(db, 'good-night', {from: 5 * MIN, to: 6 * MIN, key: KEY});
+        save(db, 'good-night', 6 * MIN, KEY, 'good-night');
+
+        expect((await pass(db, HOUR)).outcome).toMatchObject({waiting: 1, refused: 0});
+        expect(holds(db, HOUR)).toBe(true);
+
+        turn(db, 'early-bird', {from: 9 * HOUR - MIN, key: KEY, active: true});
+
+        expect((await pass(db, 9 * HOUR)).outcome).toMatchObject({requested: 0, waiting: 1});
+
+        db.prepare('DELETE FROM Nodes WHERE id = ?').run(`AGENT_TURN_PRESENCE:${SEAT}:early-bird`);
+
+        expect((await pass(db, 9 * HOUR + MIN)).outcome.requested).toBe(1)
+    });
+
+    test('AC-3: that holds too when the handover\'s own save never arrived', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        db.prepare('DELETE FROM Nodes WHERE id = ?').run('MEM:close');
+        turn(db, 'good-night', {from: 5 * MIN, to: 6 * MIN, key: KEY});
+
+        expect((await pass(db, HOUR)).outcome).toMatchObject({waiting: 1, refused: 0});
+        expect((await pass(db, 9 * HOUR)).outcome.requested).toBe(1)
+    });
+
+    for (const [label, key] of [['another session', OTHER], ['a session without a stamp', undefined]]) {
+        test(`a prompt in ${label} starts the seat by hand: no second session, and its wakes flow again`, async () => {
+            const db = sleeper({wakeAt: WAKE});
+
+            turn(db, 'by-hand', {from: HOUR, to: HOUR + MIN, key});
+
+            expect((await pass(db, HOUR + 2 * MIN)).outcome.refused).toBe(1);
+            expect(rotationOf(db, 'MESSAGE:sleep')).toMatchObject({state: 'refused', reason: 'prompted-after-receipt'});
+            expect(holds(db, HOUR + 2 * MIN)).toBe(false);
+            expect((await pass(db, 9 * HOUR)).sent).toEqual([])
+        })
+    }
+
+    test('AC-2: a seat only the operator wakes is never asked for, whatever arrives, and its wakes wait until someone starts it', async () => {
+        const db = sleeper({wakeAt: 'operator'}), DAY = 24 * HOUR;
+
+        letter(db, 'urgent', HOUR);
+
+        for (const at of [2 * HOUR, DAY, 40 * DAY]) {
+            expect((await pass(db, at)).outcome, String(at)).toMatchObject({requested: 0, waiting: 1, incomplete: 0});
+            expect(holds(db, at), String(at)).toBe(true);
+            expect(names(db, at), String(at)).toEqual({[SEAT]: 'operator'})
+        }
+
+        turn(db, 'by-hand', {from: 40 * DAY, key: OTHER, active: true});
+
+        expect(holds(db, 40 * DAY + MIN)).toBe(false);
+        expect((await pass(db, 40 * DAY + MIN)).outcome.refused).toBe(1)
+    });
+
+    test('AC-6: an unread high-priority letter wakes the seat early, under the window of its wake time, and the first prompt names it', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        letter(db, 'normal', HOUR, {priority: 'normal'});
+
+        expect((await pass(db, 2 * HOUR - MIN)).outcome.waiting).toBe(1);
+
+        letter(db, 'urgent', 2 * HOUR);
+
+        const {sent} = await pass(db, 2 * HOUR);
+
+        expect(sent).toHaveLength(1);
+        expect(sent[0].envelope.payload.holdUntil).toBe(later(9 * HOUR + WINDOW_MS));
+        expect(sent[0].envelope.payload.prompt).toContain(`opened by the plane before the wake time (${WAKE}) of your sunset handover MESSAGE:sleep: the unread high-priority MESSAGE:urgent woke you, so read the handover first, then that message, then send`);
+        expect(rotationOf(db, 'MESSAGE:sleep')).toMatchObject({state: 'requested', wokenBy: 'MESSAGE:urgent'});
+        expect(names(db, 2 * HOUR)).toEqual({})
+    });
+
+    for (const [label, properties, sleep] of [
+        ['a normal letter',                       {priority: 'normal'}],
+        ['a letter already read',                 {readAt: later(HOUR)}],
+        ['a letter its sender suppressed',        {wakeSuppressed: true}],
+        ['a broadcast',                           {to: 'AGENT:*'}],
+        ['a letter to another seat',              {to: '@neo-peer'}],
+        ['an urgent letter with wakeEarly false', {}, {wakeEarly: false}]
+    ]) {
+        test(`AC-6: ${label} leaves the seat asleep`, async () => {
+            const db = sleeper({wakeAt: WAKE, ...sleep});
+
+            letter(db, 'letter', HOUR, properties);
+
+            expect((await pass(db, 2 * HOUR)).outcome).toMatchObject({requested: 0, waiting: 1});
+            expect((await pass(db, 9 * HOUR)).outcome.requested).toBe(1)
+        })
+    }
+
+    test('AC-6: an urgent letter that arrived while the seat wrote its handover wakes it too', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        letter(db, 'crossed', -2 * MIN);
+
+        expect((await pass(db, MIN)).outcome.requested).toBe(1);
+        expect(rotationOf(db, 'MESSAGE:sleep').wokenBy).toBe('MESSAGE:crossed')
+    });
+
+    test('the newest handover decides: one with another time moves the sleep, one without wakes the seat at once, and a rescinding note ends it', async () => {
+        const moved = sleeper({wakeAt: WAKE}), atOnce = sleeper({wakeAt: WAKE}), rescinded = sleeper({wakeAt: WAKE});
+
+        handover(moved,  'newer', 2 * 1000, {wakeAt: later(2 * HOUR)});
+        handover(atOnce, 'newer', 2 * 1000);
+        insertNode(rescinded, 'MESSAGE:newer', 'MESSAGE', {from: SEAT, to: SEAT, subject: '[sunset rescinded]', sentAt: later(MIN), taggedConcepts: ['sunset-rescinded'], writerKey: KEY, writerTurn: 'sunset'});
+
+        expect((await pass(moved, HOUR)).outcome.waiting).toBe(1);
+        expect((await pass(moved, 2 * HOUR)).sent[0].envelope.payload.receiptMessageId).toBe('MESSAGE:newer');
+        expect((await pass(atOnce, MIN)).sent[0].envelope.payload.receiptMessageId).toBe('MESSAGE:newer');
+
+        for (const at of [2 * MIN, 9 * HOUR]) {
+            expect((await pass(rescinded, at)).outcome, String(at)).toMatchObject({requested: 0, waiting: 0});
+            expect(holds(rescinded, at), String(at)).toBe(false)
+        }
+    });
+
+    test('the minimum interval delays an early wake instead of refusing it, so the wake time is never lost to it', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        insertNode(db, 'MESSAGE:previous', 'MESSAGE', {
+            from           : SEAT, to: SEAT, subject: '[sunset]', sentAt: later(-11 * MIN), taggedConcepts: ['sunset-protocol-handover'], writerKey: OTHER, writerTurn: 'previous',
+            sessionRotation: {state: 'completed', requestedAt: later(-10 * MIN), deliveredAt: later(-10 * MIN), completedAt: later(-9 * MIN)}
+        });
+        letter(db, 'urgent', MIN);
+
+        expect((await pass(db, 2 * MIN)).outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
+        expect((await pass(db, MIN_GAP_MS - 10 * MIN)).outcome.requested).toBe(1)
+    });
+
+    test('a wake time no session answers closes at the end of its own window, and the note names that time', async () => {
+        const db = sleeper({wakeAt: WAKE});
+
+        await pass(db, 9 * HOUR);
+        expect((await pass(db, 9 * HOUR + WINDOW_MS - 1)).outcome).toMatchObject({incomplete: 0, waiting: 1});
+
+        const {outcome, notes} = await pass(db, 9 * HOUR + WINDOW_MS);
+
+        expect(outcome.incomplete).toBe(1);
+        expect(notes[0].subject).toBe(`defect-note: session rotation broke ${SEAT}: no successor marker within 180 min of the wake time ${WAKE} of its sunset handover MESSAGE:sleep`);
+        expect(parseDefectNote(notes[0].subject)).toMatchObject({parseable: true, surface: 'session rotation'});
+        expect(holds(db, 9 * HOUR + WINDOW_MS)).toBe(false)
     });
 });

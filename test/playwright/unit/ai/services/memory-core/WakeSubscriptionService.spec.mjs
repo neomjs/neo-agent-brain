@@ -4685,6 +4685,44 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             expect(entry.online).toBe(true);
         });
 
+        test('#1880 — both answers name a seat that sleeps until its wake time, and stop once its next session answers; the read rides the sender index', async () => {
+            const sqlite = GraphService.db.storage.db,
+                  HOUR   = 60 * 60 * 1000,
+                  wakeAt = iso(Date.now() + HOUR),
+                  write  = (id, label, properties) => sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, ?, ?)')
+                      .run(id, null, JSON.stringify({id, label, type: label, properties})),
+                  ids    = ['WAKE_SUB:sleeper', 'MESSAGE:sleeper-handover', 'MESSAGE:sleeper-marker'];
+
+            seedAgent('@neo-sleeper');
+
+            try {
+                write(ids[0], 'WAKE_SUBSCRIPTION', {agentIdentity: '@neo-sleeper', trigger: 'SESSION_ROTATE', status: 'active'});
+                // ten hours ago: past the rotation window the hold reads
+                write(ids[1], 'MESSAGE', {from: '@neo-sleeper', to: '@neo-sleeper', sentAt: iso(Date.now() - 10 * HOUR), taggedConcepts: ['sunset-protocol-handover'], wakeAt});
+
+                expect((await callTool('who_is_online', {})).asleep).toEqual({'@neo-sleeper': wakeAt});
+                expect((await callTool('who_is_online', {verbose: true})).asleep).toEqual({'@neo-sleeper': wakeAt});
+                expect(WakeSubscriptionService.holdsWakesForRotation('@neo-sleeper')).toBe(true);
+
+                write(ids[2], 'MESSAGE', {from: '@neo-sleeper', to: '@neo-sleeper', sentAt: iso(Date.now()), inReplyTo: ids[1], taggedConcepts: ['sunset-successor']});
+
+                expect((await callTool('who_is_online', {})).asleep).toEqual({});
+                expect(WakeSubscriptionService.holdsWakesForRotation('@neo-sleeper')).toBe(false)
+            } finally {
+                ids.forEach(id => sqlite.prepare('DELETE FROM Nodes WHERE id = ?').run(id))
+            }
+
+            const plan = sqlite.prepare(`
+                EXPLAIN QUERY PLAN
+                SELECT id FROM Nodes
+                WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.from') = ?
+                ORDER BY json_extract(data, '$.properties.sentAt') DESC LIMIT 200
+            `).all('@neo-sleeper').map(row => row.detail).join(' | ');
+
+            expect(plan).toContain('idx_nodes_message_sender');
+            expect(plan).not.toContain('TEMP B-TREE')
+        });
+
         test('#17225 AC4 — non-disposition mentions of the magic words neither open nor close a loop', async () => {
             seedAgent('@neo-ac4-robust');
             seedActivity('@neo-ac4-robust', {timestamp: iso(T0ms - 2 * 60 * 1000)});

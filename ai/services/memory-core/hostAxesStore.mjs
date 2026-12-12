@@ -275,6 +275,11 @@ export const COMPOSED_HOST_AXES = Object.freeze(['throttle', 'lifecycle', 'liven
 /**
  * @summary Builds the un-flattened `axes` capability envelope map carried by `who_is_online`
  * (`presence`, `load`, `wake`, `seats`, and the remaining unobserved host axes).
+ *
+ * The Fleet's capability envelope (`{source, state, confidence, capturedAt, reason}`) plus two fields: `plane`, where
+ * the axis's truth lives, because this tool serves axes it does not own, and `signal`, the owning axis's signal name.
+ * One envelope per axis, so a degraded source never paints a healthy one, and an axis nothing has published names no
+ * `source`: it has no producer.
  * @param {String} capturedAt Projection observation bound (ISO).
  * @param {Object} reviewTrail `{available, reason?}` from the review-lifecycle trail read.
  * @param {Object} [wake={available: false, reason: 'not read'}] `{available, reason?}` from wake reachability.

@@ -975,6 +975,10 @@ paths:
         ask (org admin, credentials, merges) waits for the return.
 
 
+        Sleeping seats: both answers carry asleep, the seats whose sunset handover named a wake time that
+        still lies ahead. Such a seat reads idle or dark on purpose: route around it until then.
+
+
         Terse by default: {summary, windows, online[], idle[], dark[], neverConnected[], benched[]}
         (identity arrays). Buckets separate liveness from membership: idle is stale but within the
         configured cutoff, dark is stale beyond it, neverConnected has no activity on this deployment
@@ -1010,15 +1014,22 @@ paths:
               schema:
                 type: object
                 description: >
-                  Terse default: {generatedAt, operatorPresence, axes, summary, windows, reviewLoad, undeliverable,
+                  Terse default: {generatedAt, operatorPresence, asleep, axes, summary, windows, reviewLoad, undeliverable,
                   withdrawn, online[], idle[], dark[], neverConnected[], benched[]}. With verbose:true: {generatedAt,
-                  operatorPresence, axes, signalStatus, pools, agents[]}.
+                  operatorPresence, asleep, axes, signalStatus, pools, agents[]}.
                 properties:
                   generatedAt:
                     type: string
                     description: ISO timestamp the projection was computed at.
                   operatorPresence:
                     $ref: '#/components/schemas/OperatorPresence'
+                  asleep:
+                    type: object
+                    additionalProperties: {type: string}
+                    description: >
+                      The seats that sleep on purpose: identity → the wake time their sunset handover named, or
+                      operator when only the operator wakes them. Empty when none sleeps; omitted when the
+                      handovers are unreadable.
                   axes:
                     type: object
                     description: >
@@ -2961,6 +2972,12 @@ paths:
                 wakeSuppressed:
                   type: boolean
                   description: "Persist + deliver but emit NO wake: the recipient sees it on their next list_messages, not as an interrupt — in autonomous mode, not until they next list or boot. Omit and the server decides: every AGENT:* broadcast is quiet, as are operator-sent messages and publication requests; direct messages wake. To wake the whole fleet you must elect it with wakeSuppressed: false — reserve that for something every seat must act on now. On a direct message to a peer, true is REJECTED whatever the subject: a peer address always wakes (operator rule, 2026-10-24), because an idled-out seat reads nothing until its wake — so an ack, a lane-progress note or a PR-opened FYI either wakes the peer or goes to AGENT:* as quiet fleet awareness. The only quiet direct messages are your own sunset continuity self-DM, messages to the human operator, and system audit records."
+                wakeAt:
+                  type: string
+                  description: "On your own sunset handover only: when the plane opens your next session. A UTC ISO time with its zone (`2026-12-12T06:00:00Z`), epoch milliseconds, or `operator` when only the operator wakes you. Omit to wake at once. Until then the plane holds your wakes; an unread high-priority direct message wakes you early. Your newest handover decides, and any other message to yourself cancels it."
+                wakeEarly:
+                  type: boolean
+                  description: "With a wakeAt time: false when no message may wake you before it, for example while your budget is spent until a reset."
                 requestPublish:
                   $ref: '#/components/schemas/RequestPublishPayload'
                 task:

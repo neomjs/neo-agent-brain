@@ -1,6 +1,7 @@
 import {
     countDirectMessagesBetween,
     getActiveSessionRotateRoutes,
+    readEarlyWaker,
     readSunsetReceipt,
     writeSessionRotation
 } from '../../wake/sunsetReceipt.mjs';
@@ -8,7 +9,9 @@ import {
     buildRotationEnvelope,
     buildRotationPrompt,
     decideRotation,
+    isAsleep,
     readReceiverAnswer,
+    receiptDueAt,
     rotationEventId
 } from '../../wake/sessionRotation.mjs';
 
@@ -32,7 +35,10 @@ import {
  *   its session leaves `newSessionId` `null`),
  *   `refused`, `incomplete` (the window passed). Each one is a log line, and the record stays on the
  *   handover node's `sessionRotation`.
- * - **The hold reaches the receiver:** the envelope carries `holdUntil`, the receipt's `sentAt` plus the
+ * - **A wake time delays the request:** a handover's `wakeAt` is when its rotation is due, and the window counts
+ *   from there. An unread high-priority direct message wakes the seat earlier (`wokenBy` on the record), unless
+ *   the handover says `wakeEarly: false`.
+ * - **The hold reaches the receiver:** the envelope carries `holdUntil`, the receipt's due time plus the
  *   window, so a receiver waiting for its opening (a locked screen, a person at the keyboard) never types
  *   after the plane stopped holding the seat's wakes.
  * - **A failed rotation closes early:** the orchestrator reads the receiver's record of a delivered request
@@ -54,15 +60,17 @@ import {
  * @summary Composes the defect note for a receipt the plane recorded `incomplete`.
  * @param {Object} options
  * @param {String} options.identity The seat.
- * @param {Object} options.receipt The handover: `{id, sentAt}`.
+ * @param {Object} options.receipt The handover: `{id, sentAt, wakeAt}`.
  * @param {Object} [options.rotation] Its `sessionRotation` record, absent when nothing was requested.
  * @param {String} options.reason The verdict's reason.
  * @param {Number} options.windowMs
  * @returns {{subject: String, body: String, taggedConcepts: String[]}}
  */
 export function composeIncompleteRotationNote({identity, receipt, rotation, reason, windowMs}) {
+    const due = receipt.wakeAt ? `the wake time ${receipt.wakeAt} of its` : 'its';
+
     return {
-        subject: `defect-note: session rotation broke ${identity}: no successor marker within ${Math.round(windowMs / 60000)} min of its sunset handover ${receipt.id}`,
+        subject: `defect-note: session rotation broke ${identity}: no successor marker within ${Math.round(windowMs / 60000)} min of ${due} sunset handover ${receipt.id}`,
         body   : [
             `The plane recorded the rotation incomplete (${reason}): no successor marker answered the handover in time.`,
             'The plane cannot see whether a session opened without sending one.',
@@ -176,11 +184,12 @@ async function askReceiver({readRotationRecord, read, route, identity, writeLog}
  * @returns {Promise<{requested: Number, completed: Number, refused: Number, incomplete: Number, waiting: Number}>}
  */
 export async function runSessionRotation({db, deliver, operatorPresence, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, writeLog, publishDefectNote, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
-    const nowIso   = new Date(now).toISOString(),
-          sinceIso = new Date(now - 2 * windowMs - minIntervalMs).toISOString(),
-          outcome  = {requested: 0, completed: 0, refused: 0, incomplete: 0, waiting: 0},
-          routes   = new Map(getActiveSessionRotateRoutes(db).map(route => [route.properties.agentIdentity, route])),
-          waiting  = new Set();
+    const nowIso     = new Date(now).toISOString(),
+          lookbackMs = 2 * windowMs + minIntervalMs,
+          sinceIso   = new Date(now - lookbackMs).toISOString(),
+          outcome    = {requested: 0, completed: 0, refused: 0, incomplete: 0, waiting: 0},
+          routes     = new Map(getActiveSessionRotateRoutes(db).map(route => [route.properties.agentIdentity, route])),
+          waiting    = new Set();
 
     for (const [identity, route] of routes) {
         const asked  = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
@@ -191,7 +200,10 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
               rotation       = receipt?.sessionRotation,
               // an answer counts only for the request it was read for
               receiverAnswer = receipt?.id === asked?.receipt.id && rotation?.eventId === asked?.receipt.sessionRotation?.eventId ? answer : undefined,
-              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer});
+              earlyWaker     = isAsleep(read, now) && receipt.wakeEarly
+                  ? readEarlyWaker(db, identity, {sinceIso: new Date(Date.parse(receipt.sentAt) - lookbackMs).toISOString()})
+                  : null,
+              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker});
 
         if (verdict.action === 'none') continue;
 
@@ -268,7 +280,8 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
             eventId       : rotationEventId(receipt.id),
             subscriptionId: route.id,
             oldSessionId  : read.oldSessionId,
-            requestedAt   : nowIso
+            requestedAt   : nowIso,
+            ...(earlyWaker ? {wokenBy: earlyWaker.id} : {})
         };
 
         writeSessionRotation(db, receipt.id, record);
@@ -277,9 +290,9 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
             subscription    : route,
             receiptMessageId: receipt.id,
             oldSessionId    : record.oldSessionId,
-            prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence}),
+            prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence, wakeAt: receipt.wakeAt, wokenBy: record.wokenBy}),
             emittedAt       : nowIso,
-            holdUntil       : new Date(Date.parse(receipt.sentAt) + windowMs).toISOString()
+            holdUntil       : new Date(receiptDueAt(receipt) + windowMs).toISOString()
         }));
 
         writeSessionRotation(db, receipt.id, delivery === 'delivered'
@@ -287,7 +300,7 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
             : {...record, lastDelivery: delivery, lastAttemptAt: nowIso});
 
         writeLog(delivery === 'delivered' ? 'INFO' : 'WARN',
-            `[Orchestrator] session-rotation: requested for ${identity} (${delivery}), session ${record.oldSessionId}, receipt ${receipt.id}`);
+            `[Orchestrator] session-rotation: requested for ${identity} (${delivery}), session ${record.oldSessionId}, receipt ${receipt.id}${record.wokenBy ? `, woken early by ${record.wokenBy}` : ''}`);
         outcome.requested++
     }
 

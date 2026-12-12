@@ -3,9 +3,10 @@ import Database       from 'better-sqlite3';
 import {
     WRITER_STAMP_MAX_CHARS,
     readSunsetReceipt,
+    sunsetProperties,
     writerStamp
 } from '../../../../../../ai/daemons/wake/sunsetReceipt.mjs';
-import {decideRotation} from '../../../../../../ai/daemons/wake/sessionRotation.mjs';
+import {MAX_SLEEP_MS, decideRotation} from '../../../../../../ai/daemons/wake/sessionRotation.mjs';
 
 // The rotation slice's design histories, run through the real reader: synthetic ids,
 // an in-memory Nodes table, the stored shapes the lane reads. `ago` is minutes before NOW; a fractional one is
@@ -207,5 +208,52 @@ test.describe('ai/daemons/wake/sunsetReceipt — the writer stamp', () => {
             expect(verdictOf(db)).toBe(want);
             db.close();
         });
+    }
+});
+
+test.describe('ai/daemons/wake/sunsetReceipt — the wake time a handover stores (#1880)', () => {
+    const WAKE = '2026-11-16T13:00:00.000Z';
+
+    const store = ({route = true, ...message} = {}) => {
+        const db = graph();
+
+        route && put(db, 'WAKE_SUB:rotate', 'WAKE_SUBSCRIPTION', {agentIdentity: SEAT, trigger: 'SESSION_ROTATE', status: 'active'});
+
+        return sunsetProperties(db, {from: SEAT, to: SEAT, taggedConcepts: ['sunset-protocol-handover'], now: NOW, ...message})
+    };
+
+    for (const [label, wakeAt, stored = WAKE] of [
+        ['a UTC time',              '2026-11-16T13:00:00Z'],
+        ['a UTC time in minutes',   '2026-11-16T13:00Z'],
+        ['a time in another zone',  '2026-11-16T14:00:00+01:00'],
+        ['epoch milliseconds',      String(Date.parse(WAKE))],
+        ['the longest sleep',       String(NOW + MAX_SLEEP_MS), new Date(NOW + MAX_SLEEP_MS).toISOString()],
+        ['the operator',            'operator', 'operator']
+    ]) {
+        test(`stores ${label} as ${stored}`, () => expect(store({wakeAt})).toEqual({wakeAt: stored}))
+    }
+
+    test('keeps wakeEarly only when it says no, and a handover without a wake time exactly as before', () => {
+        expect(store({wakeAt: WAKE, wakeEarly: false})).toEqual({wakeAt: WAKE, wakeEarly: false});
+        expect(store({wakeAt: WAKE, wakeEarly: true})).toEqual({wakeAt: WAKE});
+        expect(store({serverSessionId: 'mc-1'})).toEqual({originSessionId: 'mc-1'});
+        expect(store({route: false})).toEqual({});
+        expect(store({to: '@peer', serverSessionId: 'mc-1'})).toEqual({})
+    });
+
+    for (const [label, message, reason] of [
+        ['a time without its zone',               {wakeAt: '2026-11-16T13:00:00'},                             /Invalid wakeAt .*The plane's clock reads 2026-11-16T05:00:00\.000Z/],
+        ['a date without a time',                 {wakeAt: '2026-11-17'},                                      /Invalid wakeAt/],
+        ['a time that has passed',                {wakeAt: at(0)},                                             /Invalid wakeAt/],
+        ['epoch seconds',                         {wakeAt: String(Date.parse(WAKE) / 1000)},                   /Invalid wakeAt/],
+        ['a wrong year',                          {wakeAt: '2027-11-16T13:00:00Z'},                            /Invalid wakeAt .*in the next 31 days/],
+        ['a word',                                {wakeAt: 'tomorrow'},                                        /Invalid wakeAt/],
+        ['a note to oneself',                     {wakeAt: WAKE, taggedConcepts: []},                          /belong to your own sunset handover/],
+        ['a handover to a peer',                  {wakeAt: WAKE, to: '@peer'},                                 /belong to your own sunset handover/],
+        ['wakeEarly without a time',              {wakeEarly: false},                                          /wakeEarly needs a wakeAt time/],
+        ['wakeEarly when only the operator wakes', {wakeAt: 'operator', wakeEarly: true},                      /wakeEarly needs a wakeAt time/],
+        ['a seat the plane cannot rotate',        {wakeAt: WAKE, route: false},                                /no rotation route, so nothing would wake it/]
+    ]) {
+        test(`refuses ${label}`, () => expect(() => store(message)).toThrow(reason))
     }
 });
