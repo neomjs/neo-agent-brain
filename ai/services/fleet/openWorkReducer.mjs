@@ -29,10 +29,17 @@ import {normalizeReviewRecords, retainReviewWitnesses}                        fr
 import {normalizeCiRepair, retainCiRepairClassification, retainCiRepairTouch} from './openWorkCiRepair.mjs';
 
 /**
- * The mandatory PR-body line naming the authoring seat: `Authored by <Social Name> (…)`.
+ * The mark a seat may sign with, such as `🪡` or `⚖️`.
+ * @type {String}
+ */
+const SEAT_MARK = '(?:\\p{Extended_Pictographic}[\\p{Extended_Pictographic}\\u{200D}\\u{FE0F}]*\\s*)?';
+
+/**
+ * The mandatory PR-body line naming the authoring seat: `Authored by <Social Name> (…)`, or its `@handle` in place of
+ * the name. A {@link SEAT_MARK} before the line or the name is no part of either.
  * @type {RegExp}
  */
-const AUTHOR_LINE = /^Authored by\s+([^(\n.]+?)\s*(?:\(|\.|$)/m;
+const AUTHOR_LINE = new RegExp(`^${SEAT_MARK}Authored by\\s+${SEAT_MARK}([^(\\n.]+?)\\s*(?:\\(|\\.|$)`, 'mu');
 
 /**
  * Commit status context published by the review-admission mergeability controller.
@@ -257,8 +264,8 @@ function headCiOf(commit, suites) {
 }
 
 /**
- * @summary Who owns a PR: the seat its body names, or why there is none. An org account without a
- * resolvable line is `unowned`, never silently its login; any other account is `outside`. The login only
+ * @summary Who owns a PR: the seat its body names, by name or by `@handle`, or why there is none. An org account
+ * without a resolvable line is `unowned`, never silently its login; any other account is `outside`. The login only
  * chooses among seats that share the named name.
  * @param {Object} node A search node.
  * @param {{byName: Function, byLogin: Function}} identities
@@ -276,7 +283,7 @@ function ownerOf(node, identities) {
 
     const
         name = AUTHOR_LINE.exec(node.body ?? '')?.[1]?.trim(),
-        seat = name ? identities.byName(name, login) : null;
+        seat = !name ? null : name.startsWith('@') ? identities.byLogin(name.slice(1)) : identities.byName(name, login);
 
     return seat ? {kind: 'seat', seat, login} : {kind: 'unowned', seat: null, login}
 }
