@@ -5,6 +5,13 @@ import logger          from '../../../mcp/server/memory-core/logger.mjs';
 import aiConfig        from '../../../mcp/server/memory-core/config.mjs';
 
 /**
+ * How much closer a linked record counts than it is. Two neighbouring matches lie about 0.01 apart and the first thirty
+ * spread over 0.3, so a link moves a record up a place or two and never over a clearly better match.
+ * @type {Number}
+ */
+const LINK_BONUS = 0.02;
+
+/**
  * StorageRouter acts as a transparent Proxy pattern for the underlying vector databases.
  * It reads aiConfig.engine ('chroma' or 'hybrid') and dispatches collection
  * calls (add, upsert, get, query) to the appropriate managers.
@@ -180,7 +187,7 @@ class StorageRouter extends Base {
      * no-match must remain distinguishable to the caller.
      *
      * On a successful Pass-2 re-rank, returns `compositeScores: [number[]]` (6-decimal rounded
-     * `semanticScore * topologyMultiplier` sort keys) alongside `_reRanked: true`.
+     * sort keys: the relevance of each row, with the {@link LINK_BONUS} of its links) alongside `_reRanked: true`.
      *
      * @param {CollectionProxy} proxy
      * @param {String} collectionType
@@ -246,29 +253,17 @@ class StorageRouter extends Base {
 
             // Compute composite scores
             const rankedResults = pass1Ids.map((id, index) => {
-                const vectorDist = Number(distances[index] ?? 0);
-                // Vector distance (lower is better, typically L2 in ChromaDB) -> score
-                const semanticScore = 1 / (1 + vectorDist);
-
-                let topologyMultiplier = 1.0;
-
-                // Boost for active frontend context
-                if (graphWeights.has(id)) {
-                    topologyMultiplier += graphWeights.get(id);
-                }
-
-                // General structural importance (Gravity)
-                const gravity = GraphService.getNodeGravity(id);
-                if (gravity && (gravity.in_degree > 0 || gravity.out_degree > 0)) {
-                    topologyMultiplier += Math.log10(1 + gravity.in_degree + gravity.out_degree) * 0.1;
-                }
+                const distance = Number(distances[index] ?? 0),
+                      gravity  = GraphService.getNodeGravity(id),
+                      // How well the record is linked: its weight at the frontier, and how many edges it has
+                      links    = (graphWeights.get(id) ?? 0) + Math.log10(1 + (gravity?.in_degree ?? 0) + (gravity?.out_degree ?? 0)) * 0.1;
 
                 return {
                     id,
-                    distance      : vectorDist,
+                    distance,
                     metadata      : metadatas[index],
                     document      : documents ? documents[index] : null,
-                    compositeScore: semanticScore * topologyMultiplier
+                    compositeScore: 1 / (1 + distance - LINK_BONUS * Math.min(links, 1))
                 };
             });
 
