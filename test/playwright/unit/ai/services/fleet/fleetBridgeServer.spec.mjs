@@ -96,6 +96,61 @@ test.describe('fleetBridgeServer — the authenticated Fleet ingress', () => {
         expect(server.listening).toBe(false);
     });
 
+    /** A request or a probe the plane answers only when the test says so, and the moment it was asked. */
+    const heldAnswer = () => {
+        let ask, answer;
+        const asked = new Promise(resolve => ask = resolve), held = new Promise(resolve => answer = resolve);
+        return {answer, asked, hold: () => { ask(); return held; }}
+    };
+
+    test('a quit answers a read under way instead of waiting for the plane', async () => {
+        const {answer, asked, hold} = heldAnswer();
+        await startServer({dispatch: hold});
+
+        const roster = rawRequest({headers: authHeaders(), body: '{"method":"fleetRoster"}'});
+        await asked;
+        await server.drainFleetRequests(1000);
+
+        expect(server.listening).toBe(false);
+        expect((await roster).status).toBe(503);
+        expect(JSON.parse((await roster).body).error).toBe('fleet: shutting down');
+
+        // The plane's late answer finds its request closed: writing to it again would reject unhandled and fail this test
+        answer(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {result: {rows: []}}));
+        await new Promise(resolve => setImmediate(resolve));
+    });
+
+    test('a quit answers a probe under way instead of waiting for the plane', async () => {
+        const {asked, hold} = heldAnswer();
+        await startServer({readPlaneAdmission: hold});
+
+        const probe = rawRequest({method: 'GET', path: '/fleet/probe', headers: authHeaders()});
+        await asked;
+        await server.drainFleetRequests(1000);
+
+        expect(server.listening).toBe(false);
+        expect((await probe).status).toBe(503);
+    });
+
+    test('a quit waits for a started write beside a read that never answers, and delivers its result', async () => {
+        const read = heldAnswer(), write = heldAnswer();
+        await startServer({dispatch: ({method}) => (method === 'stopAgent' ? write : read).hold()});
+
+        const stop   = rawRequest({headers: authHeaders(), body: '{"method":"stopAgent"}'}),
+              roster = rawRequest({headers: authHeaders(), body: '{"method":"fleetRoster"}'});
+        await Promise.all([read.asked, write.asked]);
+
+        let   done  = false;
+        const drain = server.drainFleetRequests(1000).then(() => { done = true; });
+        expect((await roster).status).toBe(503);
+        expect(done).toBe(false);
+
+        write.answer(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {result: {state: 'stopped'}}));
+        await drain;
+        expect((await stop).status).toBe(200);
+        expect(JSON.parse((await stop).body).result).toEqual({state: 'stopped'});
+    });
+
     test('a body completed after the drain starts never reaches dispatch', async () => {
         await startServer();
         const accepted = new Promise(resolve => server.once('request', resolve));

@@ -1,11 +1,12 @@
-import http                      from 'http';
-import {dispatchFleetRequest}    from './dispatchFleetRequest.mjs';
-import {createFleetIngressGuard} from './fleetIngressAuth.mjs';
+import http                         from 'http';
+import {dispatchFleetRequest}       from './dispatchFleetRequest.mjs';
+import {createFleetIngressGuard}    from './fleetIngressAuth.mjs';
+import {FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
 import {
     createFleetWireResponse,
     FLEET_WIRE_RESPONSE_STATES
 } from '../../../src/fleet/contract/wire.mjs';
-import {isLocalBearerToken}      from '../../mcp/server/shared/helpers/localBearer.mjs';
+import {isLocalBearerToken}         from '../../mcp/server/shared/helpers/localBearer.mjs';
 
 /**
  * @summary Start the Node end of the Option-B (dev-server) app↔fleet transport: a minimal HTTP server
@@ -143,14 +144,19 @@ export function startFleetBridgeServer({
             headers['Vary']                        = 'Origin'
         }
 
+        // A kept connection stays open for seconds after its answer, and a quit waits for every open one
+        if (!accepting) {
+            headers['Connection'] = 'close'
+        }
+
         res.writeHead(status, headers);
         res.end(JSON.stringify(payload))
     };
 
-    const pending   = new Set();
+    // A quit waits for all `pending` work, and calls each of `reads` to turn away a read under way
+    const pending   = new Set(), reads = new Set();
     let   accepting = true, drain;
     const draining  = (req, res, origin) => {
-        res.setHeader('Connection', 'close');
         respond(res, 503, createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: shutting down'}), origin);
         req.resume();
     };
@@ -225,7 +231,11 @@ export function startFleetBridgeServer({
                 .filter(secret => typeof secret === 'string' && secret.trim().length > 0)
                 .flatMap(secret => [secret, secret.trim()]);
 
-            const work = Promise.resolve().then(() => readPlaneAdmission()).then(plane => {
+            const turnAway = () => draining(req, res, decision.corsOrigin);
+
+            reads.add(turnAway);
+
+            Promise.resolve().then(() => readPlaneAdmission()).then(plane => {
                 const identity = plane?.ok === true && plane.identity && typeof plane.identity === 'object' && !Array.isArray(plane.identity)
                     && ((typeof plane.identity.ownerPrincipal === 'string' && plane.identity.ownerPrincipal.trim().length > 0)
                         || (plane.identity.ownerResolution && typeof plane.identity.ownerResolution === 'object' && !Array.isArray(plane.identity.ownerResolution)))
@@ -255,9 +265,7 @@ export function startFleetBridgeServer({
                 if (!res.writableEnded && !res.destroyed) {
                     respond(res, 200, {ok: true, result: baseResult}, decision.corsOrigin)
                 }
-            }).finally(() => pending.delete(work));
-
-            pending.add(work);
+            }).finally(() => reads.delete(turnAway));
             return
         }
 
@@ -315,8 +323,11 @@ export function startFleetBridgeServer({
             // dispatch never throws (it returns a fail-closed envelope), but guard the transport
             // anyway — and never leak a raw error / stack to the client.
             let envelope;
-            const work = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request)));
-            pending.add(work);
+            const turnAway = () => draining(req, res, decision.corsOrigin);
+            const work     = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request)));
+
+            // A request without a class may change something, so a quit waits for it
+            FLEET_METHOD_SCOPE_CLASSES[request?.method] === 'read-observe' ? reads.add(turnAway) : pending.add(work);
 
             try {
                 envelope = await work
@@ -327,14 +338,18 @@ export function startFleetBridgeServer({
                 })
             } finally {
                 pending.delete(work);
+                reads.delete(turnAway)
             }
 
-            respond(res, 200, envelope, decision.corsOrigin)
+            // A read that outlives the quit finds its answer sent
+            res.writableEnded || respond(res, 200, envelope, decision.corsOrigin)
         })
     });
 
     /**
-     * @summary Stop accepting control operations and await started dispatches, even if their clients disconnected.
+     * @summary Stop accepting control operations and await every started write, even if its client disconnected.
+     * A read under way changes nothing the caller seals next, so it is answered like a request that came too late:
+     * a slow plane then takes no time from the seats that must still prove themselves.
      * A deadline closes only this owned transport and rejects; it never certifies a clean handoff.
      * @param {Number} timeoutMs Owner-supplied positive drain budget.
      * @returns {Promise<void>}
@@ -344,6 +359,7 @@ export function startFleetBridgeServer({
         if (drain) return drain;
         accepting = false;
         eventFanout?.dispose();
+        reads.forEach(turnAway => turnAway());
         drain = new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 server.closeAllConnections();
