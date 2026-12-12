@@ -7,7 +7,8 @@ import {promisify}        from 'node:util';
 import {fileURLToPath}    from 'url';
 import {load as loadYaml} from 'js-yaml';
 
-import {buildMigrationPlan, formatPlan, parseObservedEnv, resolveCensus} from './deploymentMigrationCore.mjs';
+import {evaluateBindMountDrift, extractBindMountsFromInspect, renderComposeBindMounts} from './containerBindMounts.mjs';
+import {buildMigrationPlan, formatPlan, parseObservedEnv, resolveCensus}              from './deploymentMigrationCore.mjs';
 import {isEntryModule}                                                   from '../../services/shared/isEntryModule.mjs';
 
 /**
@@ -259,7 +260,8 @@ async function inspectPlane(project, services, revisionServices = services) {
     const deployedRevisions    = {},
           unchecked            = [],
           observedEnvByService = {},
-          observationByService = {};
+          observationByService = {},
+          observedContainers   = [];
 
     let composeIdentity = null;
 
@@ -280,16 +282,28 @@ async function inspectPlane(project, services, revisionServices = services) {
             continue
         }
 
-        const inspected = await run('docker', ['inspect', containerName, '--format', '{{json .Config}}']);
+        const inspected = await run('docker', ['inspect', containerName]);
 
-        let parsedConfig = null;
+        let parsedInspect = null,
+            parsedConfig  = null;
 
         if (inspected.ok) {
             try {
-                parsedConfig = JSON.parse(inspected.stdout)
+                const parsed = JSON.parse(inspected.stdout);
+
+                parsedInspect = Array.isArray(parsed) ? parsed[0] : parsed;
+                parsedConfig  = parsedInspect?.Config || null
             } catch (error) {
-                unchecked.push(`service '${service}': container config was not parseable JSON — ${error.message}`)
+                unchecked.push(`service '${service}': container inspect was not parseable JSON — ${error.message}`)
             }
+        }
+
+        if (parsedInspect) {
+            observedContainers.push({
+                containerName,
+                service,
+                mounts: extractBindMountsFromInspect(parsedInspect.Mounts)
+            })
         }
 
         // Env is kept PER SERVICE. A union was the earlier shape and it is fail-open, not conservative:
@@ -343,7 +357,7 @@ async function inspectPlane(project, services, revisionServices = services) {
         }
     }
 
-    return {composeIdentity, deployedRevisions, unchecked, observedEnvByService, observationByService}
+    return {composeIdentity, deployedRevisions, unchecked, observedEnvByService, observationByService, observedContainers}
 }
 
 /**
@@ -908,7 +922,7 @@ async function main() {
         console.log(`[migrate] config cohort (discovered): ${configServices.join(', ')}`)
     }
 
-    const [{composeIdentity, deployedRevisions, unchecked, observedEnvByService, observationByService}, {revision: targetRevision, error: targetError}] = await Promise.all([
+    const [{composeIdentity, deployedRevisions, unchecked, observedEnvByService, observationByService, observedContainers}, {revision: targetRevision, error: targetError}] = await Promise.all([
         inspectPlane(project, configServices, options.services),
         resolveTargetRevision(options.repoUrl, options.target)
     ]);
@@ -938,7 +952,22 @@ async function main() {
           {serviceScopes, errors: scopeErrors} = await resolveServiceScopes(
               parity, options.profile, configServices, observedEnvByService, census,
               {composeFiles}
-          );
+          ),
+          {renderedByService, error: renderBindError} = await renderComposeBindMounts({
+              composeFiles,
+              project   : composeIdentity?.project || project,
+              workingDir: composeIdentity?.workingDir || null
+          }),
+          bindMountFindings = evaluateBindMountDrift({
+              observedContainers,
+              renderedByService,
+              recreatedServices: options.services,
+              composeIdentity  : composeIdentity || {project, configFiles: composeFiles}
+          });
+
+    if (renderBindError) {
+        unchecked.push(`bind-mount drift: NOT evaluated against rendered Compose profile — ${renderBindError}`)
+    }
 
     // A scope that failed to resolve is reported, never defaulted. The plan gate blocks on the missing
     // scope itself, so this only needs to carry the reason an operator would otherwise have to guess at.
@@ -953,7 +982,8 @@ async function main() {
         composeIdentity,
         deployedRevisions,
         targetRevision,
-        uncheckedNotes: unchecked
+        uncheckedNotes: unchecked,
+        bindMountFindings
     });
 
     console.log('');
