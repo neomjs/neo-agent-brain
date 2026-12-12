@@ -758,11 +758,11 @@ export async function rewriteCollectionViaShadowPromotion({
         }
 
         // While the canonical collection has its name, the shadow is only an unfinished copy of it. Once it lost the
-        // name, everything stays: the marker is the only record of where the original is parked.
+        // name, everything stays: the marker is the only record of where the original is parked. The discard asks
+        // Chroma for the name, because a rename can land although its response is lost.
         if (!liveParked) {
             try {
-                await client.deleteCollection({name: shadowName});
-                await clearDefragState({statePath});
+                await discardAbortedShadow({client, statePath});
             } catch (shadowError) {
                 warn(`   ⚠️  Could not delete shadow collection '${shadowName}': ${shadowError.message}`);
             }

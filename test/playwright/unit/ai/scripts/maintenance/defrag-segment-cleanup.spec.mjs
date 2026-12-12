@@ -445,6 +445,41 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         });
     });
 
+    test('a rename that lands although its response is lost costs neither the shadow nor the marker', async () => {
+        const registry       = new Map();
+        const collectionName = 'neo-knowledge-base';
+        const statePath      = path.join(tmpRoot, 'defrag-state.json');
+        const live           = createRegistryBackedCollection({name: collectionName, registry});
+        const client         = createRegistryBackedClient({registry});
+        const rename         = live.modify;
+        let   uuid           = 0;
+
+        live.modify = async options => {
+            await rename.call(live, options);
+            throw new Error('response lost');
+        };
+
+        await expect(rewriteCollectionViaShadowPromotion({
+            client,
+            collectionName,
+            data             : createCollectionData(),
+            embeddingFunction: {name: 'dummy'},
+            statePath,
+            timestamp        : 901,
+            uuidFactory      : () => `uuid-${++uuid}`,
+            log              : () => {},
+            warn             : () => {},
+            writeProgress    : () => {}
+        })).rejects.toThrow('response lost');
+
+        expect(client.calls.deleteCollection).toEqual([]);
+        expect([...registry.keys()].sort()).toEqual([
+            'neo-knowledge-base-parking-901-uuid-2',
+            'neo-knowledge-base-shadow-901-uuid-1'
+        ]);
+        expect(await fs.readJson(statePath)).toMatchObject({parkingName: 'neo-knowledge-base-parking-901-uuid-2'});
+    });
+
     for (const {title, phase, present, left, markerStays} of [{
         title  : 'deletes the shadow its marker names and leaves the one the KB sync resumes',
         phase  : 'shadow-loading',
