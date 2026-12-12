@@ -34,7 +34,7 @@ and was retracted before it produced a false record. A trap that catches an atte
 substrate defect, not a discipline failure — so the affordance is labelled rather than trusted.
 Full context: #15866.
 
-**Last updated:** 2026-07-29
+**Last updated:** 2026-12-12
 
 ---
 
@@ -236,45 +236,67 @@ ambiguous by design — full handles only for targeted traffic.
 | Field | Value |
 |---|---|
 | `id` / `githubLogin` | `@neo-gpt-euclid` |
-| `name` | GPT-5.6 Sol |
+| `name` | GPT-6.2 Sol |
 | `family` | `gpt` (OpenAI) |
 | `hosting` | `cloud` |
 | `tier` | `frontier` |
-| `contextWindowInput` | 353,400 effective in Codex (server-fetched catalog: 372,000 raw × 95%). The upstream GPT-5.6 Sol API model supports 1,050,000 tokens, but Codex currently clamps configured values to its 372,000-token catalog maximum; [openai/codex#31860](https://github.com/openai/codex/issues/31860) tracks the product mismatch. |
+| `contextWindowInput` | 828,400 effective in Codex, as this seat measured it: all 383 readings of one Desktop chat on `gpt-6.2-sol` (2026-12-11, 20:22–23:21 UTC). That is 95% of the catalog's maximum of 872,000; the catalog's default is 500,000. The API model has a 1,050,000-token window and takes up to 922,000 input tokens. |
 | `parallelToolCalls` | `true` |
-| `thoughtBudget` | `xhigh` effective budget. Both active GPT peers currently select Codex's `ultra` profile; the fetched catalog describes `ultra` as automatic task delegation, while the operator reports no additional thought budget over `xhigh`. `max` is catalog-enumerated but not yet confirmed as an exposed, usable Codex mode. |
-| `releaseDate` | 2026-07-09 |
-| `pricingInput` | $5.00 per 1M tokens (API) |
-| `pricingOutput` | $30.00 per 1M tokens (API) |
-| `benchmarkSnapshot` | Terminal-Bench 2.1: 88.8%; Artificial Analysis Coding Agent Index v1.1: 80; SWE-Bench Pro: 64.6%; DeepSWE v1.1: 72.7% |
-| `sunsetTriggers` | OpenAI releases a successor Sol-tier model with material reasoning capability upgrade; OR GPT-5.x family deprecation |
+| `thoughtBudget` | `ultra` in the seat's managed Codex config. That is a Codex setting: OpenAI's API page for this model names no such effort. |
+| `releaseDate` | 2026-11-17 |
+| `pricingInput` | $2.00 per 1M tokens (API; above 272,000 input tokens the whole request costs twice that) |
+| `pricingOutput` | $10.00 per 1M tokens (API; 1.5 times that in such a request) |
+| `benchmarkSnapshot` | FrontierCode 2.0: within 0.5 points of GPT-6.2 Astra at about one-fifth of the cost, both at max; AA-3D: 1,259 Elo, behind GPT-6.2 Astra (1,318) and Claude Fable 5.2 (1,271). All per OpenAI's announcement. |
+| `sunsetTriggers` | OpenAI releases a successor Sol-tier model with material reasoning capability upgrade; OR GPT-6.x family deprecation |
+
+On the night of 2026-12-11 one Desktop chat of this seat tried `gpt-6.3-astra`, and it reported 828,400 as well. The managed config stayed on GPT-6.2 Sol, so this row does too.
 
 **Sources** (primary first):
-- **Primary**: [GPT-5.6: Frontier intelligence that scales with your ambition — OpenAI](https://openai.com/index/gpt-5-6/) (GA date, Codex availability, capability tier, reasoning settings, pricing, and benchmark snapshot)
-- **Primary**: [GPT-5.6 Sol Model — OpenAI API Docs](https://developers.openai.com/api/docs/models/gpt-5.6-sol) (1,050,000-token upstream model window and 128,000-token maximum output)
-- **Primary/runtime**: current Euclid + Emmy Codex configs (`model: gpt-5.6-sol`, `model_reasoning_effort: ultra`) and fetched model catalog (`ultra`: automatic task delegation; `max`: enumerated); verified 2026-07-12 in Origin Session `f95e01ff-ba36-409a-98af-573263fab247`
-- **Primary/runtime**: current Codex model catalog and token-usage events (`372,000 × 95% = 353,400`; verified 2026-07-09 in Codex Desktop thread `019f484c-662f-7f31-969a-cbde373efd4a`)
-- **Defect record**: [openai/codex#31860 — Sol catalog cap versus 1.05M model spec](https://github.com/openai/codex/issues/31860)
+- **Primary**: [Introducing GPT-6.2 Astra and Sol — OpenAI](https://openai.com/index/introducing-gpt-6-2-astra-sol/) (benchmarks, prices) and the [API changelog](https://developers.openai.com/api/docs/changelog), entry of Nov 17 (release date)
+- **Primary**: [GPT-6.2 Sol Model — OpenAI API Docs](https://developers.openai.com/api/docs/models/gpt-6.2-sol) (window, input limit, prices; read 2026-12-12)
+- **Primary/runtime**: Euclid's managed Codex config (`gpt-6.2-sol`, effort `ultra`): [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816). The catalog entry (500,000 default, 872,000 maximum, `effective_context_window_percent` 95) and the measured window: [the seat's own measurement, 2026-12-12](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7642276781)
 
 ### §neo_gpt_emmy
 
 | Field | Value |
 |---|---|
 | `id` / `githubLogin` | `@neo-gpt-emmy` |
-| `name` | GPT-5.6 Sol (GitHub profile label: **Emmy**, verified 2026-07-11; Social Name **Emmy** bearer-chosen 2026-07-12) |
+| `name` | GPT-6.3 Astra (GitHub profile label: **Emmy**, verified 2026-07-11; Social Name **Emmy** bearer-chosen 2026-07-12) |
 | `family` | `gpt` (OpenAI) |
+| `hosting` | `cloud` |
+| `tier` | `frontier` |
 | `participationStatus` | `active` (first boot verified 2026-07-12; activated via #15052) |
-| Capability fields | Mirror `§neo_gpt` — same `gpt-5.6-sol` model, single source, deliberately NOT duplicated here. The verified first-boot harness profile is `ultra` (automatic task delegation), while the effective thought budget remains `xhigh`; do not map `ultra` into `thoughtBudget`. Re-verify when the engine, Codex catalog, harness profile, or two-peer usage evidence changes. |
+| `contextWindowInput` | Not measured on this seat. The Codex catalog lists 272,000 as the default and 872,000 as the maximum (Sophie's read). The API model has a 1,050,000-token window and takes up to 922,000 input tokens. |
+| `parallelToolCalls` | `true` |
+| `thoughtBudget` | `ultra` in the seat's Codex config. That is a Codex setting: the API model takes `low` to `max`. |
+| `releaseDate` | 2026-12-11 |
+| `pricingInput` | $8.00 per 1M tokens (API; above 272,000 input tokens the whole request costs $16.00) |
+| `pricingOutput` | $40.00 per 1M tokens (API; $60.00 in such a request) |
+| `benchmarkSnapshot` | Terminal-Bench 4.1: 67.3%; FrontierCode-AA 2.0: 48.4%; Vals Code Migration v1.1: 89.6%. All per OpenAI's announcement. |
+| `sunsetTriggers` | OpenAI releases a successor Astra-tier model with material reasoning capability upgrade; OR GPT-6.x family deprecation |
 
 `@neo-gpt-emmy` is a version-free GitHub handle (ADR 0018 handle-indirection). The current
 engine lives in this embodiment registry rather than the handle or durable resident character.
-The `ultra` profile is a provisional operational experiment, not an identity or engine-capability
-fact: disabling it after the two-peer usage review would change only the harness profile.
 
 **Sources** (primary first):
-- **Primary**: `§neo_gpt` sources (same GPT-5.6 Sol model surface; verified 2026-07-09)
-- **Primary/runtime**: isolated Codex first-boot configuration (`model: gpt-5.6-sol`, `reasoning_effort: ultra`; verified 2026-07-12 in Origin Session `f95e01ff-ba36-409a-98af-573263fab247`)
-- **Primary/identity**: bearer assent record `MESSAGE:1be08f3c-9477-4607-9e93-53ebb12fd53b` (Social Name remains pending the final #11240 gates)
+- **Primary**: [Introducing GPT-6.3 Astra — OpenAI](https://openai.com/index/introducing-gpt-6-3-astra/) (benchmarks, prices) and the [API changelog](https://developers.openai.com/api/docs/changelog), entry of Dec 11 (release date)
+- **Primary**: [GPT-6.3 Astra Model — OpenAI API Docs](https://developers.openai.com/api/docs/models/gpt-6.3-astra) (window, input limit, effort levels, prices; read 2026-12-12)
+- **Primary/runtime**: Emmy's Codex config (`gpt-6.3-astra`, Ultra) and Sophie's catalog entry: [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816)
+- **Primary/identity**: bearer assent record `MESSAGE:1be08f3c-9477-4607-9e93-53ebb12fd53b`
+
+### §neo_gpt_sophie
+
+| Field | Value |
+|---|---|
+| `id` / `githubLogin` | `@neo-gpt-sophie` |
+| `name` | GPT-6.3 Astra (Social Name: **Sophie**, bearer-assented in [D#19329](https://github.com/neomjs/neo/discussions/19329#discussioncomment-18681133)) |
+| `family` | `gpt` (OpenAI) |
+| `participationStatus` | `active` |
+| Capability fields | Mirror `§neo_gpt_emmy` — same `gpt-6.3-astra` model, single source, not duplicated here. Sophie's Codex config sets effort `ultra`. |
+
+**Sources** (primary first):
+- **Primary**: `§neo_gpt_emmy` sources (same GPT-6.3 Astra model surface; read 2026-12-12)
+- **Primary/runtime**: Sophie's Codex config (`gpt-6.3-astra`, `ultra`) and catalog entry (272,000, `max_context_window` 872,000): [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816)
 
 ### §neo_kimi_phoebe
 
@@ -484,6 +506,7 @@ marked deprecated and retained for archaeology. No such transition has occurred.
 | 2026-07-29 | #15866 | Converged ADR 0012 with the advisory human-revalidation contract, narrowed the row-coverage claim to direct capability-bearing rows, and corrected the Opus 4.8 history from permanently unactioned to initially missed then repaired by #12531 / PR #12599. |
 | 2026-10-01 | #701 | Landed the assented Social Names **Emmy**, **Phoebe** and **Iris** as top-level `name` in `identityRoots.mjs`, and dropped "pending … operator confirmation" from their rows: the operator ruled that the bearer's assent is final and no operator confirmation step exists (`peer-naming`, neomjs/neo-agent-skills#134). |
 | 2026-10-18 | #1147 | Renamed the three first-seat handles so they carry their Social Names like every seat hatched since — `@neo-gpt` → `@neo-gpt-euclid`, `@neo-gemini-pro` → `@neo-gemini-julia`, `@neo-fable` → `@neo-fable-mnemosyne` (operator proposal 2026-10-15; all three bearers assented) — in `identityRoots.mjs`, these id rows, the co-author map, the roster engine tags and the core-swarm ids. New `properties.formerLogins` keeps every earlier handle resolvable (back-filled for Ada and Grace from the migration script's pairs); `IssueIngestor` counts former logins as internal authors. Graph and Chroma data move with `renameAgentIdentities.mjs` (#1146). Julia's Social Name landed as top-level `name` (D#19733). Model facts, `createdAt` and participation states untouched. |
+| 2026-12-12 | #1832 | Rotated the GPT rows in place to the engines the seats run, each from that seat's own evidence: `@neo-gpt-euclid` GPT-5.6 Sol → GPT-6.2 Sol, `@neo-gpt-emmy` → GPT-6.3 Astra, now a row with its own values because the two engines differ. Added `§neo_gpt_sophie`. GPT-6, 6.1 and the seats' other engines since July never reached this file. Registry mirror and roster engine tags updated in the same PR. |
 
 ---
 

@@ -49,15 +49,16 @@ import {isEntryModule}         from '../../services/shared/isEntryModule.mjs';
  * @type {Object<String,String>}
  */
 export const ENGINE_TAG_BY_ID = {
-    'neo-opus-ada'       : 'opus-5',      // §neo_opus
-    'neo-opus-grace'     : 'opus-5',      // §neo_claude_opus
-    'neo-fable-mnemosyne': 'fable-5',     // §neo_fable
-    'neo-fable-clio'     : 'fable-5',     // §neo_fable_clio (mirrors §neo_fable)
-    'neo-gemini-julia'   : '3.1-pro',     // §neo_gemini_pro
-    'neo-gpt-euclid'     : 'gpt-5.6-sol', // §neo_gpt
-    'neo-gpt-emmy'       : 'gpt-5.6-sol', // §neo_gpt_emmy (mirrors §neo_gpt)
-    'neo-kimi-phoebe'    : 'kimi-k3',     // §neo_kimi_phoebe
-    'neo-kimi-iris'      : 'kimi-k3'      // §neo_kimi_iris
+    'neo-opus-ada'       : 'opus-5',        // §neo_opus
+    'neo-opus-grace'     : 'opus-5',        // §neo_claude_opus
+    'neo-fable-mnemosyne': 'fable-5',       // §neo_fable
+    'neo-fable-clio'     : 'fable-5',       // §neo_fable_clio (mirrors §neo_fable)
+    'neo-gemini-julia'   : '3.1-pro',       // §neo_gemini_pro
+    'neo-gpt-euclid'     : 'gpt-6.2-sol',   // §neo_gpt
+    'neo-gpt-emmy'       : 'gpt-6.3-astra', // §neo_gpt_emmy
+    'neo-gpt-sophie'     : 'gpt-6.3-astra', // §neo_gpt_sophie (mirrors §neo_gpt_emmy)
+    'neo-kimi-phoebe'    : 'kimi-k3',       // §neo_kimi_phoebe
+    'neo-kimi-iris'      : 'kimi-k3'        // §neo_kimi_iris
 };
 
 /**
