@@ -220,6 +220,7 @@ operators opt into explicitly.
 | `NEO_OPENAI_COMPATIBLE_HOST` | deployment-specific | Base URL for a local or hosted OpenAI-compatible endpoint, for example `http://local-model:11434` when the compose profile is enabled. |
 | `NEO_OPENAI_COMPATIBLE_MODEL` | deployment-specific | Chat model id already resident or pullable on the selected OpenAI-compatible provider. |
 | `NEO_OPENAI_COMPATIBLE_EMBEDDING_MODEL` | deployment-specific | Embedding model id for the same provider; local deployments must keep chat + embedding roles available together. |
+| `NEO_OPENAI_COMPATIBLE_EMBEDDING_QUERY_INSTRUCTION` | Qwen3 retrieval sentence | Instruction put in front of a search question, never a stored document. `NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION` and `NEO_GEMINI_EMBEDDING_QUERY_INSTRUCTION` are the other providers' leaves (Gemini ships it empty). Empty in a config overlay embeds the bare question; an empty env variable counts as unset. |
 | `NEO_OPENAI_COMPATIBLE_API_KEY` | optional | Bearer token for OpenAI-compatible providers that require one; normally empty for the internal `local-model` service. |
 
 The request behaviour and orchestrator-readiness probe below carry

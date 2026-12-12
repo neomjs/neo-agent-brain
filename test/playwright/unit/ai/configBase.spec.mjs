@@ -156,6 +156,46 @@ test.describe('ai/configBase — delta-only subclass overlays (overlay-drift roo
         }
     });
 
+    test('the question-instruction leaves ship the Qwen3 sentence for Qwen3 providers, none for Gemini, and take their env bindings (#2337)', () => {
+        const names    = [
+                  'NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION',
+                  'NEO_OPENAI_COMPATIBLE_EMBEDDING_QUERY_INSTRUCTION',
+                  'NEO_GEMINI_EMBEDDING_QUERY_INSTRUCTION'
+              ],
+              original = names.map(name => process.env[name]),
+              sentence = 'Given a web search query, retrieve relevant passages that answer the query';
+
+        let fixture = null;
+
+        try {
+            names.forEach(name => delete process.env[name]);
+            fixture = createOverlayFixture('Neo.ai.unittest.QueryInstructionBindingFixture', null);
+
+            expect(fixture.proxy.ollama.embeddingQueryInstruction).toBe(sentence);
+            expect(fixture.proxy.openAiCompatible.embeddingQueryInstruction).toBe(sentence);
+            expect(fixture.proxy.embeddingQueryInstruction).toBe('');
+
+            process.env.NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION            = 'ollama task';
+            process.env.NEO_OPENAI_COMPATIBLE_EMBEDDING_QUERY_INSTRUCTION = 'openai task';
+            process.env.NEO_GEMINI_EMBEDDING_QUERY_INSTRUCTION            = 'gemini task';
+            fixture.instance.refreshEnv();
+
+            expect(fixture.proxy.ollama.embeddingQueryInstruction).toBe('ollama task');
+            expect(fixture.proxy.openAiCompatible.embeddingQueryInstruction).toBe('openai task');
+            expect(fixture.proxy.embeddingQueryInstruction).toBe('gemini task');
+        } finally {
+            names.forEach((name, index) => {
+                if (original[index] === undefined) {
+                    delete process.env[name];
+                } else {
+                    process.env[name] = original[index];
+                }
+            });
+
+            fixture?.instance?.destroy();
+        }
+    });
+
     test('a base leaf NOT named in the delta resolves through the subclass — zero overlay edits (AC-1)', () => {
         // Deltas are leaf() declarations exactly like the base — the data plane's invariant.
         // (A bare primitive merged over a leaf descriptor does not survive construction; the

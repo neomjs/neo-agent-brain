@@ -6,6 +6,7 @@ import Base                                     from 'neo.mjs/src/core/Base.mjs'
 import ChromaManager                            from './ChromaManager.mjs';
 import {describeRetrievalProvenance}            from './retrievalProvenance.mjs';
 import RequestContextService, {normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {withQueryInstruction}                   from '../shared/vector/embeddingQueryInstruction.mjs';
 import dotenv                                   from 'dotenv';
 import path                                     from 'path';
 import KBRecorderService                        from './KBRecorderService.mjs';
@@ -155,7 +156,8 @@ class QueryService extends Base {
         }
 
         const collection           = await ChromaManager.getKnowledgeBaseCollection();
-        const queryEmbeddingValues = await TextEmbeddingService.embedText(query, mcConfig.embeddingProvider, {
+        const instructedQuery      = withQueryInstruction(query, mcConfig.embeddingProvider);
+        const queryEmbeddingValues = await TextEmbeddingService.embedText(instructedQuery, mcConfig.embeddingProvider, {
             operationLabel          : 'knowledge base query embedding',
             operationStage          : 'kb-query-embedding',
             providerActivityRecorder: KBRecorderService,

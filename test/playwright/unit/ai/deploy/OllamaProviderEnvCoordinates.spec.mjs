@@ -219,6 +219,24 @@ const NOT_REQUIRED = [{
     env    : 'NEO_OLLAMA_REQUIRE_PARALLEL_MODELS',
     why    : 'same as kb-server: the reader is orchestrator-called only, and the module is present ' +
              'in this graph through an unrelated named import'
+}, {
+    service: 'kb-server',
+    env    : 'NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION',
+    why    : 'QueryService reads it through withQueryInstruction, but the leaf ' +
+             'already ships the sentence the default embedding model wants and the profile never ' +
+             'varies the model per service, so no env key is forwarded; a deployment that changes ' +
+             'the embedding model places the leaf in a config overlay'
+}, {
+    service: 'mc-server',
+    env    : 'NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION',
+    why    : 'the Chroma query path reads it through generateForQueries; same as kb-server: the ' +
+             'default fits the default model, and a changed model places the leaf in a config overlay'
+}, {
+    service: 'orchestrator',
+    env    : 'NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION',
+    why    : 'no code in this process issues a question query: Dream and tenant sync embed stored ' +
+             'documents, which never carry the instruction. TextEmbeddingService is in the import ' +
+             'graph, but module reachability is not consumption'
 }];
 
 /**

@@ -38,7 +38,9 @@ class NeoDummyEmbeddingFunction {
  *
  * Existing Memory Core collections serialize this name into their Chroma schema. The
  * returned object satisfies Chroma's `IEmbeddingFunction` duck-type for both live
- * collection creation and registry `buildFromConfig()` hydration.
+ * collection creation and registry `buildFromConfig()` hydration. Chroma embeds `queryTexts`
+ * through `generateForQueries`, so questions get the provider's query instruction and stored
+ * documents (`generate`) stay bare.
  *
  * @param {Object} [options]
  * @param {Function} [options.providerResolver] Returns the active embedding provider.
@@ -51,27 +53,34 @@ export function createDynamicTextEmbeddingFunction({
     operationStage   = 'unknown',
     service          = 'unknown'
 } = {}) {
-    const embeddingFunction = {
-        generate: async (texts) => {
-            const {default: TextEmbeddingService} = await import('../../memory-core/TextEmbeddingService.mjs');
-            const {default: aiConfig}             = await import('../../../mcp/server/memory-core/config.mjs');
-            const provider                        = providerResolver?.() ?? aiConfig.embeddingProvider;
-            const activity                        = getProviderActivityContext();
+    const embed = async (inputs, areQuestions = false) => {
+        const {default: TextEmbeddingService} = await import('../../memory-core/TextEmbeddingService.mjs');
+        const {default: aiConfig}             = await import('../../../mcp/server/memory-core/config.mjs');
+        const {withQueryInstruction}          = await import('./embeddingQueryInstruction.mjs');
+        const provider                        = providerResolver?.() ?? aiConfig.embeddingProvider;
+        const activity                        = getProviderActivityContext();
+        const texts                           = areQuestions
+            ? inputs.map(question => withQueryInstruction(question, provider))
+            : inputs;
 
-            // Route the whole batch through embedTexts (the batch path: 1h request timeout,
-            // sequential chunks of batchEmbeddingChunkSize) — NOT per-text embedText fan-out. The
-            // interactive embedText path applies the 15s contentionTimeoutMs, and a Promise.all over
-            // the batch storms the single local embedder into self-contention, cutting bulk adds
-            // (WAL drain / graph ingestion) short with spurious timeouts.
-            return TextEmbeddingService.embedTexts(texts, provider, {
-                operationLabel: 'Chroma dynamic text embedding',
-                operationStage: activity?.operationStage || operationStage,
-                service       : activity?.service || service
-            })
-        },
-        name       : CHROMA_DYNAMIC_TEXT_EMBEDDING_FUNCTION_NAME,
-        getConfig  : () => ({}),
-        constructor: {
+        // Route the whole batch through embedTexts (the batch path: 1h request timeout,
+        // sequential chunks of batchEmbeddingChunkSize) — NOT per-text embedText fan-out. The
+        // interactive embedText path applies the 15s contentionTimeoutMs, and a Promise.all over
+        // the batch storms the single local embedder into self-contention, cutting bulk adds
+        // (WAL drain / graph ingestion) short with spurious timeouts.
+        return TextEmbeddingService.embedTexts(texts, provider, {
+            operationLabel: 'Chroma dynamic text embedding',
+            operationStage: activity?.operationStage || operationStage,
+            service       : activity?.service || service
+        })
+    };
+
+    const embeddingFunction = {
+        generate          : texts => embed(texts),
+        generateForQueries: questions => embed(questions, true),
+        name              : CHROMA_DYNAMIC_TEXT_EMBEDDING_FUNCTION_NAME,
+        getConfig         : () => ({}),
+        constructor       : {
             buildFromConfig: () => createDynamicTextEmbeddingFunction({
                 providerResolver,
                 operationStage,
