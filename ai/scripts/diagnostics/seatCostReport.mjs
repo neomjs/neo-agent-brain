@@ -7,7 +7,7 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 /**
  * Pre-Flight (structural fast-path): authoring `ai/scripts/diagnostics/seatCostReport.mjs`
- * matches sibling pattern of `ai/scripts/diagnostics/gemini-incident-cost-ledger.mjs` in
+ * matches sibling pattern of `ai/scripts/diagnostics/review-cost-meter.mjs` in
  * `ai/scripts/diagnostics/` (local Agent OS cost-forensics CLI: argument parsing, pure exported
  * functions, main-guard execution, usage-on-error); sibling-file-lift applies; no novel
  * directory choice.
