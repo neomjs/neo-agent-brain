@@ -1,4 +1,5 @@
 import {expect, test} from '@playwright/test';
+import {createHash}   from 'node:crypto';
 import fs             from 'node:fs/promises';
 import os             from 'node:os';
 import path           from 'node:path';
@@ -6,14 +7,21 @@ import {
     CODEX_WAKE_ARTIFACT_PLIST,
     CODEX_WAKE_ARTIFACT_VERSION,
     RUNTIME_GENERATION_RECORD,
+    RUNTIME_VERIFICATION_FD_ENV,
     bindCurrentRuntime,
+    createRetainedRuntimePrefetch,
     describeCodexWakeArtifact,
+    formatRuntimeVerificationProof,
+    inventoryRuntimePayload,
     isRuntimeGenerationPin,
     readRuntimeGeneration,
     readRuntimeGenerationRecord,
+    readRuntimeVerificationProof,
+    runWithRuntimePrefetch,
     runtimeGenerationIdentity,
     runtimeGenerationArguments,
     runtimeGenerationPin,
+    seedVerifiedRuntimeMap,
     PACKAGE_SLOTS_RECORD,
     PACKAGE_RECEIPT_PATH,
     readPackageSlotRecord,
@@ -210,5 +218,160 @@ test('bindCurrentRuntime binds by the record at boot and defers full payload ver
     await expect(bound.verify()).rejects.toMatchObject({code: 'runtime-integrity-failed'});
     expect(calls).toEqual([input.directory]);
     expect(bound.failureReason).toBe('running runtime generation failed verification (runtime-integrity-failed)');
+});
+
+test('inventoryRuntimePayload hashes small and large files concurrently in deterministic pre-order', async () => {
+    const payload = path.join(root, 'payload');
+    await fs.mkdir(path.join(payload, 'a', 'nested'), {recursive: true});
+    await fs.mkdir(path.join(payload, 'b'), {recursive: true});
+    const smallBytes = Buffer.from('small-file-content');
+    const largeBytes = Buffer.alloc(300 * 1024, 0x5a); // > 256 KiB exercises the streaming path
+    await fs.writeFile(path.join(payload, 'a', 'nested', 'small.txt'), smallBytes);
+    await fs.writeFile(path.join(payload, 'b', 'large.bin'), largeBytes);
+    await fs.symlink('../a/nested/small.txt', path.join(payload, 'b', 'link.txt'));
+
+    const first  = await inventoryRuntimePayload(payload, true);
+    const second = await inventoryRuntimePayload(payload, true);
+    expect(first).toEqual(second);
+    expect(first.entries.map(entry => entry[0])).toEqual([
+        '',
+        'a',
+        'a/nested',
+        'a/nested/small.txt',
+        'b',
+        'b/large.bin',
+        'b/link.txt'
+    ]);
+    expect(first.entries[3]).toEqual(['a/nested/small.txt', 'file', 0o444, smallBytes.length, createHash('sha256').update(smallBytes).digest('hex')]);
+    expect(first.entries[5]).toEqual(['b/large.bin', 'file', 0o444, largeBytes.length, createHash('sha256').update(largeBytes).digest('hex')]);
+    expect(first.entries[6]).toEqual(['b/link.txt', 'link', '../a/nested/small.txt']);
+});
+
+test('bindCurrentRuntime accepts a matching parent pipe proof and fails closed to full hashing on any defect', async () => {
+    const input      = await fixture();
+    const generation = await readRuntimeGeneration({directory: input.directory});
+    const proofText  = JSON.stringify(formatRuntimeVerificationProof(generation));
+
+    // Valid host pipe proof: skips full payload inventory while still confirming the live sealed record.
+    const spyCalls = [];
+    const boundOk  = await bindCurrentRuntime({
+        args         : runtimeGenerationArguments(generation),
+        runtimeRoot  : input.runtimeRoot,
+        executable   : input.executable,
+        env          : {[RUNTIME_VERIFICATION_FD_ENV]: '4'},
+        readProofFd  : async fd => { expect(fd).toBe(4); return proofText },
+        verifyRuntime: options => { spyCalls.push(options.directory); return readRuntimeGeneration(options) }
+    });
+    const verified = await boundOk.verify();
+    expect(verified).toEqual(generation);
+    expect(boundOk.verifiedByHost).toBe(true);
+    expect(spyCalls).toEqual([]);
+
+    // Invalid fd numbers (< 3 or non-numeric) and malformed/mismatched proofs fail closed to full hashing.
+    for (const bad of [
+        {env: {[RUNTIME_VERIFICATION_FD_ENV]: '2'}, readProofFd: async () => proofText, parsedNull: true},
+        {env: {[RUNTIME_VERIFICATION_FD_ENV]: '4'}, readProofFd: async () => '{broken', parsedNull: true},
+        {env: {[RUNTIME_VERIFICATION_FD_ENV]: '4'}, readProofFd: async () => JSON.stringify({...formatRuntimeVerificationProof(generation), payloadDigest: 'f'.repeat(64)}), parsedNull: false}
+    ]) {
+        const parsed = await readRuntimeVerificationProof({env: bad.env, readFd: bad.readProofFd});
+        if (bad.parsedNull) expect(parsed).toBeNull();
+        else expect(parsed?.payloadDigest).toBe('f'.repeat(64));
+        const fallbackCalls = [];
+        const boundFallback = await bindCurrentRuntime({
+            args         : runtimeGenerationArguments(generation),
+            runtimeRoot  : input.runtimeRoot,
+            executable   : input.executable,
+            env          : bad.env,
+            readProofFd  : bad.readProofFd,
+            verifyRuntime: options => { fallbackCalls.push(options.directory); return readRuntimeGeneration(options) }
+        });
+        await expect(boundFallback.verify()).resolves.toEqual(generation);
+        expect(boundFallback.verifiedByHost).toBeUndefined();
+        expect(fallbackCalls).toEqual([input.directory]);
+    }
+
+    // Altered live sealed record between bind and verify forces fail-closed fallback (and fails integrity).
+    const tamperCalls = [];
+    const boundTamper = await bindCurrentRuntime({
+        args         : runtimeGenerationArguments(generation),
+        runtimeRoot  : input.runtimeRoot,
+        executable   : input.executable,
+        env          : {[RUNTIME_VERIFICATION_FD_ENV]: '4'},
+        readProofFd  : async () => proofText,
+        verifyRuntime: options => { tamperCalls.push(options.directory); return readRuntimeGeneration(options) }
+    });
+    const recordFile = path.join(input.directory, RUNTIME_GENERATION_RECORD);
+    await fs.chmod(recordFile, 0o600);
+    await fs.writeFile(recordFile, JSON.stringify({...input.record, payloadDigest: '0'.repeat(64)}));
+    await fs.chmod(recordFile, 0o400);
+    await expect(boundTamper.verify()).rejects.toMatchObject({code: 'runtime-integrity-failed'});
+    expect(tamperCalls).toEqual([input.directory]);
+});
+
+test('retained runtime prefetch overlaps distinct active runtimes under one guard and always releases it', async () => {
+    const dirA = path.join(root, 'a'.repeat(64)),
+          dirB = path.join(root, 'b'.repeat(64)),
+          dirC = path.join(root, 'c'.repeat(64)),
+          pin  = (dir, hex) => runtimeGenerationPin({id: hex.repeat(64), directory: dir, payloadDigest: hex.repeat(64),
+              runtimeRoot: path.join(dir, 'host.runtime', 'organism'), executable: path.join(dir, 'host.runtime', 'node')}),
+          pinA = pin(dirA, 'a'), pinB = pin(dirB, 'b'), pinC = pin(dirC, 'c');
+
+    let guardAcquires = 0, guardReleases = 0, guardAsserts = 0;
+    const acquireGuard = async () => { guardAcquires++; return {release: () => { guardReleases++ }} };
+    const assertGuard  = () => { guardAsserts++ };
+
+    const entered = [];
+    let releaseB, releaseC;
+    const verifyRuntime = ({directory}) => new Promise(resolve => {
+        entered.push(directory);
+        const done = () => resolve({...(directory === dirB ? pinB : pinC), compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}});
+        if (directory === dirB) releaseB = done;
+        else releaseC = done;
+    });
+
+    const previous = {
+        handoffProved: true,
+        snapshot     : {
+            generations: [
+                {state: 'active', runtime: pinA}, // current generation: skipped
+                {state: 'active', runtime: pinB},
+                {state: 'active', runtime: pinB}, // duplicate retained generation: deduplicated
+                {state: 'active', runtime: pinC},
+                {state: 'revoked', runtime: pin(path.join(root, 'd'.repeat(64)), 'd')} // non-active: skipped
+            ]
+        }
+    };
+
+    const prefetch = createRetainedRuntimePrefetch({previous, currentPin: pinA, acquireGuard, verifyRuntime});
+    expect(prefetch).not.toBeNull();
+    await expect.poll(() => entered).toEqual([dirB, dirC]);
+    expect(guardAcquires).toBe(1);
+
+    const installedRuntime = {
+        generation  : {...pinA, compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}},
+        verified    : {...pinA, compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}},
+        takePrefetch: () => prefetch
+    };
+    const resultPromise = runWithRuntimePrefetch({
+        installedRuntime,
+        acquireGuard,
+        assertGuard,
+        run: async (_guard, activePrefetch) => {
+            const seeded = seedVerifiedRuntimeMap({installedRuntime, prefetch: activePrefetch, verifyRuntime});
+            expect(seeded.size).toBe(3); // pinA + pinB + pinC
+            return Promise.all([seeded.get(JSON.stringify(pinB)), seeded.get(JSON.stringify(pinC))]);
+        }
+    });
+    releaseB();
+    releaseC();
+    const resolved = await resultPromise;
+    expect(resolved.map(item => item.directory)).toEqual([dirB, dirC]);
+    expect([guardAcquires, guardAsserts, guardReleases]).toEqual([1, 1, 1]);
+
+    // Early release (e.g. failed runtime verification before recovery) releases the guard cleanly once.
+    const early = createRetainedRuntimePrefetch({previous, currentPin: pinA, acquireGuard, verifyRuntime: async ({directory}) => ({directory})});
+    await early.release();
+    await early.release();
+    expect([guardAcquires, guardReleases]).toEqual([2, 2]);
 });
 

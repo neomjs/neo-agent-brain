@@ -492,6 +492,88 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
             expect(service.grants.size).toBe(0);
         });
     }
+
+    test('multi-seat recovery verifies retained runtimes concurrently and isolates a tampered runtime to its seat', async () => {
+        const matrix = {'memory-core': false, 'knowledge-base': false, 'neural-link': false, 'github-workflow': true, 'gitlab-workflow': false};
+        const custody = path.join(directory, 'custody-multi');
+        const makeSeat = (id, login, hex, pid) => {
+            const runtimeDir = path.join(directory, hex.repeat(64));
+            const runtime    = {id: hex.repeat(64), directory: runtimeDir, payloadDigest: hex.repeat(64),
+                runtimeRoot: `${runtimeDir}/host.runtime/organism`, executable: `${runtimeDir}/host.runtime/node`};
+            const agent  = seatDefinition({id, githubUsername: login, mcpServers: matrix});
+            const plan   = boundPlan({root: runtime.runtimeRoot, matrix}).map(row => ({...row, command: runtime.executable}));
+            const owners = {GH_TOKEN: createSeatPatOwner({
+                registry         : {getDataDir: () => directory, getDefinition: () => agent, resolveCredential: () => `pat-${id}`},
+                agent,
+                proveForgeAccount: async () => ({verdict: 'proved'})
+            })};
+            return {id, login, runtime, agent, plan, owners, pid};
+        };
+
+        const seatA = makeSeat('seat-a', 'neo-opus-ada', 'a', 101);
+        const seatB = makeSeat('seat-b', 'neo-opus-vega', 'b', 102);
+        const seats = [];
+        const registry = {
+            getDataDir       : () => directory,
+            getDefinition    : id => (id === seatA.id ? seatA.agent : id === seatB.id ? seatB.agent : null),
+            resolveCredential: id => `pat-${id}`
+        };
+
+        service.openJournal({directory: custody, readSeatStarts: () => seats});
+        const reservations = {};
+        for (const s of [seatA, seatB]) {
+            const res = await reserveWithRuntimeReferences({agent: s.agent, registry, runtimeGeneration: s.runtime});
+            reservations[s.id] = res;
+            const profile = createDesktopLaunchBinding({identity: s.login, issuer: res.issuer, rows: {
+                'neo-mjs-github-workflow': {env: {NEO_AGENT_IDENTITY: s.login, NEO_FLEET_LAUNCH_ISSUER: res.issuer,
+                    NEO_FLEET_LAUNCH_GRANT: res.grants['github-workflow']}}
+            }});
+            const start = createSeatRuntimeRecord({record: {id: s.id, harnessType: 'claude-desktop', pid: s.pid,
+                pidStartedAt       : 'Wed Oct 14 10:00:00 2026', startedAt: '2026-10-14T10:00:00Z', cwd: '/managed/repo',
+                instanceHome       : `/managed/${s.id}`, launchCommand: '/vendor/Claude', profileArg: `--user-data-dir=/managed/${s.id}`,
+                admissionGeneration: res.generation, runtimeGeneration: s.runtime,
+                bridgeAuthority    : {version: 1, source: 'registry-file', registryRoot: directory, publicKeySha256: 'c'.repeat(64)}},
+                identity           : s.login, plan: s.plan, profile, leaseRequired: true, owners: s.owners,
+                env                : {...START_ENV, NEO_AGENT_IDENTITY: s.login}});
+            seats.push({start, state: 'running', ownershipUnresolved: false, cleanupUnresolved: false});
+            await service.activate({generation: res.generation, agentId: s.id, plan: s.plan,
+                env: {...START_ENV, NEO_AGENT_IDENTITY: s.login}, owners: s.owners, probe: () => 'live'});
+        }
+        await service.handoff({verifySeats: async () => {}});
+        service.httpServer = service.listening = service.issuerOrigin = null;
+        service.journal = null;
+        service.generations.clear(); service.grants.clear();
+        service.continuityPhase = 'ready'; service.handoffPromise = null;
+        const previous = service.openJournal({directory: custody, readSeatStarts: () => seats});
+
+        // Seat A waits for seat B to enter restoreSeat before rejecting (proves concurrency + tamper isolation).
+        const seatBEntered = deferred();
+        const enteredOrder = [];
+        const dispositions = await recoverWithRuntimeReferences({
+            previous,
+            registry,
+            runtime    : seatA.runtime,
+            restoreSeat: async start => {
+                enteredOrder.push(start.agentId);
+                if (start.agentId === seatA.id) {
+                    await seatBEntered.promise;
+                    throw new Error('runtime pin unverified');
+                }
+                seatBEntered.resolve();
+                return {capabilities: reservations[seatB.id].grants, owners: seatB.owners, residentInputs: {}, probe: () => 'live'};
+            }
+        });
+
+        expect(enteredOrder).toEqual([seatA.id, seatB.id]);
+        expect(dispositions).toEqual([
+            {agentId: seatA.id, state: 'stale', reason: 'recovery-unverified', detail: 'runtime pin unverified'},
+            {agentId: seatB.id, state: 'active', reason: null, detail: null}
+        ]);
+        expect(await redeem(reservations[seatB.id].grants['github-workflow'], {server: 'github-workflow', identity: seatB.login}))
+            .toMatchObject({outcome: 'admitted', env: {GH_TOKEN: 'pat-seat-b'}});
+        expect(await redeem(reservations[seatA.id].grants['github-workflow'], {server: 'github-workflow', identity: seatA.login}))
+            .toMatchObject({outcome: 'refused'});
+    });
 });
 
 test.describe('McpLaunchAdmissionService — durable phase transitions', () => {

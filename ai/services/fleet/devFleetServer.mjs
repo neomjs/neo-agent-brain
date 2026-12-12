@@ -548,6 +548,7 @@ async function boot() {
             directory    : lifecycle.getRegistry().admissionDirectory(),
             awaitRecovery: true
         });
+        runtime.prefetchRetained?.(lifecycle.getLaunchAdmission().journal?.previous ?? null);
     }
 
     // Wire the cross-process boot-identity reader BEFORE serving: getBootIdentity() then serves the
@@ -1160,7 +1161,7 @@ async function boot() {
                 await runtime.verify();
                 runtimeVerified = true;
                 console.log(formatFleetBootPhaseLine('runtime verify', Date.now() - runtimeVerifyStartedAt,
-                    `generation ${runtime.generation.id.slice(0, 12)}`));
+                    `generation ${runtime.generation.id.slice(0, 12)}${runtime.verifiedByHost ? ' (host-verified)' : ''}`));
                 const recoveryStartedAt = Date.now();
                 const dispositions      = await lifecycle.recoverRuntimeCustody({tenantService: await FleetManager.getTenantService()});
                 const recoveryMs        = Date.now() - recoveryStartedAt;
@@ -1173,6 +1174,7 @@ async function boot() {
                 emitFleetTopic('roster')
             } catch (error) {
                 if (!runtimeVerified) {
+                    await runtime.releasePrefetch?.();
                     lifecycle.getLaunchAdmission().failRuntimeVerification();
                     emitFleetTopic('roster');
                     console.error(`[fleet] runtime verification failed; Starts remain refused: ${error?.message ?? error}`);
@@ -1219,6 +1221,7 @@ async function boot() {
         // wake-stream consumer stops on the same paths: its reconnect loop must not outlive boot.
         const ownedServer = server;
         try {
+            await runtime.releasePrefetch?.();
             await lifecycle.getLaunchAdmission().closeUnclean();
             await closeObservedWorkAndPlane();
         } finally {

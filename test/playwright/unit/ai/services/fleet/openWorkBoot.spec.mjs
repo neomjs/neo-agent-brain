@@ -367,6 +367,8 @@ test.describe('Fleet open-work boot custody (#761)', () => {
               },
               runtime   = {
                   generation: {id: 'a'.repeat(64)},
+                  prefetchRetained: previous => { events.push(['prefetch-retained', previous]) },
+                  releasePrefetch : async () => { events.push('release-prefetch') },
                   verify    : () => new Promise(resolve => {
                       events.push(['verify-start', admission.continuityPhase]);
                       releaseVerify = () => {
@@ -439,6 +441,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
 
         expect(events).toEqual([
             ['open-custody', {directory: '/tmp/custody', awaitRecovery: true}],
+            ['prefetch-retained', null],
             ['listen', false, 'pending-recovery'],
             ['verify-start', 'pending-recovery']
         ]);
@@ -453,6 +456,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
 
         expect(events).toEqual([
             ['open-custody', {directory: '/tmp/custody', awaitRecovery: true}],
+            ['prefetch-retained', null],
             ['listen', false, 'pending-recovery'],
             ['verify-start', 'pending-recovery'],
             'verify-done',
@@ -478,6 +482,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         };
         await run(...Object.values(seams));
         expect(admission.continuityPhase).toBe('unavailable');
+        expect(events).toContain('release-prefetch');
         expect(events).toContain('fail-runtime-verify');
         expect(topics).toEqual(['roster']);
         expect(logs.some(line => line.includes('[fleet] boot phase runtime verify:') && line.includes('failed: runtime-integrity-failed'))).toBe(true);

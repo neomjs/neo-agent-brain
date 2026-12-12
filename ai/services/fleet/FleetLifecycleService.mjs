@@ -39,8 +39,9 @@ import {HARNESS_GENERATION_FAMILIES, isHarnessGenerationId, listHarnessGeneratio
         recordHarnessGenerationBindingRefusal, retireHarnessGenerations}                  from './harnessGeneration.mjs';
 import {AntigravityProjectBindingRefusal, classifyBindingRefusal}                 from './antigravityProjectBinding.mjs';
 import {GIT_IDENTITY_ENV, gitIdentityEnv}                                         from './seatGitIdentity.mjs';
-import {runtimeGenerationPin, readRuntimeGeneration, readRuntimeGenerationRecord} from './runtimeGeneration.mjs';
-import {assertRuntimeGenerationReferences, waitForRuntimeGenerationReferences}    from './runtimeGenerationLease.mjs';
+import {readRuntimeGeneration, readRuntimeGenerationRecord, runWithRuntimePrefetch, runtimeGenerationPin,
+        seedVerifiedRuntimeMap}                                                    from './runtimeGeneration.mjs';
+import {assertRuntimeGenerationReferences}                                         from './runtimeGenerationLease.mjs';
 import {createSeatRuntimeRecord, isBridgeSigningAuthority, seatRuntimeSnapshot}   from './seatRuntimeRecord.mjs';
 import {writeFileAtomicSync}                                                      from '../shared/atomicFileWrite.mjs';
 
@@ -2840,8 +2841,9 @@ class FleetLifecycleService extends Base {
      * Lease adoption remains the process owner. A different or unobserved process retains an unknown pin;
      * it cannot inherit the old Start's grants. A seat whose process is gone reads `stopped`, the reason
      * naming an unsupervised exit only when it was saved running. Authority-returning recovery runs full
-     * payload verification (`verifyRuntime`, seeded from the running generation's verified read so it is
-     * inventoried at most once per boot), while retained non-restored pins check records only (`readRuntimeGenerationRecord`).
+     * payload verification (`verifyRuntime`, seeded from the running generation's verified read and any
+     * boot-time prefetch so each generation is inventoried at most once per boot), while retained
+     * non-restored pins check records only (`readRuntimeGenerationRecord`).
      * @param {Object} options
      * @param {Object} options.tenantService Original plane/tenant credential owner.
      * @param {Function} [options.verifyRuntime=readRuntimeGeneration] Isolated-test seam for payload verification.
@@ -2850,33 +2852,30 @@ class FleetLifecycleService extends Base {
      */
     async recoverRuntimeCustody(options = {}) {
         if (!this.getLaunchAdmission().journal) throw new Error('Runtime custody must be attached before recovery.');
-        const runtime = runtimeGenerationPin(this.installedRuntime?.generation);
-        const guard   = await waitForRuntimeGenerationReferences({directory: path.dirname(runtime.directory), signal: options.signal});
-        try {
-            const result = await this.recoverRuntimeCustodyUnderGuard(options, guard);
-            assertRuntimeGenerationReferences(guard, path.dirname(runtime.directory));
-            return result;
-        } finally { guard.release(); }
+        return runWithRuntimePrefetch({
+            installedRuntime: this.installedRuntime,
+            prefetch        : options.prefetch ?? null,
+            signal          : options.signal,
+            run             : (guard, activePrefetch) => this.recoverRuntimeCustodyUnderGuard(options, guard, activePrefetch)
+        });
     }
 
     /**
      * @summary Reconstructs retained references while publication and retirement share exclusion.
-     * Seeds `verified` from the running generation's verified read (`this.installedRuntime`), checks full
-     * payloads in `restoreSeat`, and uses record reads (`readRuntimeGenerationRecord`, with injected
-     * `verifyRuntime` fallback for unsealed test fixtures) on the post-recovery `runtimeUnresolved` pass.
+     * Seeds `verified` from the running generation's verified read (`this.installedRuntime`) and any
+     * matching boot-time prefetch reads, checks full payloads in parallel across `restoreSeat`, and uses
+     * record reads (`readRuntimeGenerationRecord`, with injected `verifyRuntime` fallback for unsealed test
+     * fixtures) on the post-recovery `runtimeUnresolved` pass.
      * @private
      */
-    async recoverRuntimeCustodyUnderGuard({tenantService, verifyRuntime = readRuntimeGeneration, readGrants = recoverLaunchProfileGrants}, runtimeReferenceGuard) {
+    async recoverRuntimeCustodyUnderGuard({tenantService, verifyRuntime = readRuntimeGeneration, readGrants = recoverLaunchProfileGrants}, runtimeReferenceGuard, prefetch = null) {
         const admission = this.getLaunchAdmission();
         if (!admission.journal) throw new Error('Runtime custody must be attached before recovery.');
-        const previous = admission.journal.previous, registry = this.getRegistry(), verified = new Map(),
-              current  = this.installedRuntime?.verified ??
-                  (this.installedRuntime?.generation?.compatibility?.launchProtocol === LAUNCH_ADMISSION_PROTOCOL &&
-                      typeof this.installedRuntime.verify !== 'function' ? this.installedRuntime.generation : null),
+        const previous   = admission.journal.previous, registry = this.getRegistry(),
+              verified   = seedVerifiedRuntimeMap({installedRuntime: this.installedRuntime, prefetch, verifyRuntime}),
               currentPin = this.installedRuntime?.generation ? runtimeGenerationPin(this.installedRuntime.generation) : null,
               readRecord = async options => (await readRuntimeGenerationRecord(options)) ??
                   (verifyRuntime !== readRuntimeGeneration ? verifyRuntime(options) : null);
-        if (current) verified.set(JSON.stringify(runtimeGenerationPin(current)), Promise.resolve(current));
         this.adoptLeasedSeats();
         for (const saved of previous?.snapshot.seats ?? []) {
             const start  = saved.start;
@@ -2927,7 +2926,7 @@ class FleetLifecycleService extends Base {
             if (!await verifyPin(start, verifyRuntime)) throw new Error('runtime pin unverified');
             return this.readOriginalRuntimeInputs(start, saved, {tenantService, readGrants});
         }});
-        for (const {start} of previous?.snapshot.seats ?? []) await verifyPin(start, readRecord);
+        await Promise.all((previous?.snapshot.seats ?? []).map(({start}) => verifyPin(start, readRecord)));
         admission.persistAdmission();
         return dispositions;
     }
