@@ -4,12 +4,22 @@ import path             from 'path';
 import {promisify}      from 'util';
 import Base             from 'neo.mjs/src/core/Base.mjs';
 import {
+    BLOCKER_CLASS,
+    BUDGET_BYPASS,
+    BUDGET_MANAGED,
+    BUDGET_OVERRIDE,
+    CLOSURE_PACKET_FIELDS,
+    COMMENTED_CLOSURE,
     demandedActionItems,
+    DROP_SUPERSEDE_FIELDS,
+    DROP_SUPERSEDE_KINDS,
     EFFORT_PROFILE_ANCHOR,
     EFFORT_PROFILES,
     INVISIBLE_STRUCTURE_ANCHORS,
     isMicroDelta,
+    MICRO_CLASS,
     NUMERIC_METRIC_ANCHORS,
+    ORIGIN_SESSION,
     plainWordsMissing,
     PREMISE_ANCHORS,
     REMEDIES,
@@ -18,6 +28,8 @@ import {
     ROUND_2_FINAL_METRICS_HEADING,
     ROUND_2_H1,
     ROUND_2_MICRO_EXEMPTION,
+    ROUND_2_ROW,
+    ROUND_2_VERBS,
     round2DeclaredStatus,
     round2Incoherence,
     SKELETON_ANCHORS,
@@ -65,9 +77,6 @@ const execAsync                        = promisify(exec);
 const execFileAsync                    = promisify(execFile);
 const ACKNOWLEDGED_RC_ADDRESSED_PREFIX = 'addressed-by-';
 const ACKNOWLEDGED_RC_EVIDENCE_PREFIX  = 'superior-evidence:';
-const REVIEW_BUDGET_MANAGED_MARKER     = '[review-budget-managed]';
-const REVIEW_BUDGET_OVERRIDE_MARKER    = '[review-budget-override]';
-const REVIEW_BUDGET_BYPASS_PATTERN     = /^\[review-budget-bypass\]\s+reason:\s*\S.*$/im;
 const REVIEW_BUDGET_AUDIT_FIELDS       = [
     'outcome',
     'ordinary-limit',
@@ -76,17 +85,6 @@ const REVIEW_BUDGET_AUDIT_FIELDS       = [
     'activated-at',
     'reason',
     'submitted-request-changes'
-];
-const DROP_SUPERSEDE_DISPOSITIONS = new Set([
-    'implementation-off',
-    'ticket-prescription-off',
-    'ticket-premise-dead'
-]);
-const DROP_SUPERSEDE_CONTRACT_FIELDS = [
-    'Source-coordinate falsifiers',
-    'Salvage map',
-    'Successor landing pad',
-    'Successor map citation'
 ];
 
 const MERGE_READINESS_PROJECTION             = 'merge-readiness';
@@ -1400,10 +1398,6 @@ function parsePrReviewEvaluationMetrics(body) {
     }
 }
 
-const PR_REVIEW_ORIGIN_SESSION_PATTERN = /^\s*[*-]\s+\*\*Origin Session ID:\*\*\s+[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\s*$/im;
-
-const ROUND_2_DISPOSITIONS = Object.freeze(['ADDRESSED', 'DEFENDED', 'STILL_OPEN']);
-
 /**
  * @summary Every review reference a Round 2's `**Round-1 Review ID:**` carries, in each form the shape gate accepts:
  * a node id (`PRR_…`), a database id, or a review URL (`#pullrequestreview-<databaseId>`), bare or as a link. A
@@ -1744,14 +1738,14 @@ function normalizeQuoteForComparison(text) {
  */
 function extractUnreadableDispositionCells(body) {
     return String(body || '').split('\n')
-        .filter(line => line.trim().startsWith('|') && ROUND_2_DISPOSITIONS.some(verb => line.includes(verb)))
+        .filter(line => line.trim().startsWith('|') && ROUND_2_VERBS.some(verb => line.includes(verb)))
         .map(line => {
             const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
 
             // A readable row is not a defect, even when other cells mention a verb in prose.
-            if (cells.some(cell => ROUND_2_DISPOSITIONS.includes(cell))) return null;
+            if (cells.some(cell => ROUND_2_VERBS.includes(cell))) return null;
 
-            return cells.find(cell => ROUND_2_DISPOSITIONS.some(verb => cell.includes(verb))) || null
+            return cells.find(cell => ROUND_2_VERBS.some(verb => cell.includes(verb))) || null
         })
         .filter(Boolean)
 }
@@ -1827,10 +1821,10 @@ const ROUND_2_ROW_LABEL_PATTERN = /^(?:§|#)?[ \t]*(?:RA[ _-]?)?\d+[a-z]?\.?$/i;
  */
 function extractDispositionRows(body) {
     return String(body || '').split('\n')
-        .filter(line => line.trim().startsWith('|') && ROUND_2_DISPOSITIONS.some(verb => line.includes(verb)))
+        .filter(line => line.trim().startsWith('|') && ROUND_2_VERBS.some(verb => line.includes(verb)))
         .map(line => {
             const cells = splitTableRow(line),
-                  index = cells.findIndex(cell => ROUND_2_DISPOSITIONS.includes(cell));
+                  index = cells.findIndex(cell => ROUND_2_VERBS.includes(cell));
 
             if (index === -1) return null;
 
@@ -1844,18 +1838,6 @@ function extractDispositionRows(body) {
         })
         .filter(Boolean)
 }
-
-/**
- * @summary A disposition table row: a verdict verb in a pipe-delimited cell.
- *
- * The three verbs ARE the format's vocabulary, so matching them is what separates a dispositioned row
- * from a table that happens to exist. Anchored to a cell boundary rather than searched free-text: the
- * prose defining the verbs sits directly under the table in the template, and a substring test would
- * read that legend as evidence of a disposition — a document explaining the verbs would satisfy the
- * gate for using them.
- * @type {RegExp}
- */
-const ROUND_2_DISPOSITION_ROW_PATTERN = /\|[^|\n]*\b(ADDRESSED|DEFENDED|STILL_OPEN)\b[^|\n]*\|/g;
 
 const MARKDOWN_HEADING_PATTERN = /^[ \t]{0,3}#{1,6}[ \t]/;
 
@@ -1878,32 +1860,13 @@ const ACTION_PACKET_OWNER_PATTERN = /(?:^|[\s([<])#(\d+)\b|\/issues\/(\d+)\b/;
  */
 const ACTION_PACKET_NON_OWNER_PATTERN = /\b(?:line|lines|col|column|row|page|step|item|note|comment|pr|commit|run|job|attempt|para|paragraph)[ \t]*#\d+/i;
 
-const MICRO_DELTA_REVIEW_BLOCKER_CLASS_PATTERN = /(?:^|[^\w-])(mechanical-hygiene|metadata-drift)(?:$|[^\w-])/i;
-const MICRO_DELTA_COMMENTED_CLOSURE_PATTERN    = /^\s*-\s*\[[xX]\]\s*\*\*COMMENTED CLOSURE\*\*/m;
-const MICRO_DELTA_CLOSURE_PACKET_FIELDS        = [
-    'Consumer sweep',
-    'Falsifier/property matrix',
-    'Carried-vs-new census',
-    'Truth-fold',
-    'Semantic-surface freeze'
-];
-
-// Micro-Review (Cycle-1, blast-scaled): a MICRO / CONTAINED PR — none of the intense triggers (ADR /
-// new-subsystem / consumed-contract / security / migration) and a small diff — gets a premise+correctness
-// glance, not the full gauntlet (pr-review-guide §6.4). The minimal shape stays opt-in via the
-// header so full/intense reviews keep validating heavy; the `**Class:**` token-check asserts the blast-class
-// so the light path cannot be a backdoor for an intense PR. Fail SAFE toward accept: the only enforced floor
-// is the header + class-assertion + a verdict + the glance — a wrongly-accepted-light review is recoverable
-// (human merge gate + peer review), a wrongly-rejected valid micro-review is the theater this tier removes.
-const MICRO_REVIEW_CLASS_PATTERN = /(?:^|[^\w-])(micro|contained|mechanical)(?:$|[^\w-])/i;
-
 /**
  * @summary Returns whether a review body carries a concrete Neo Memory Core origin-session UUID.
  * @param {String} body The candidate PR review body.
  * @returns {Boolean} Whether the origin-session field is present and UUID-shaped.
  */
 function hasValidPrReviewOriginSession(body) {
-    return PR_REVIEW_ORIGIN_SESSION_PATTERN.test(body);
+    return ORIGIN_SESSION.test(body);
 }
 
 /**
@@ -1929,16 +1892,16 @@ function getMicroDeltaPrReviewTemplateMisses(body) {
         .split('\n')
         .find(line => line.includes('- **Remaining Blocker Class:**')) || '';
 
-    if (!MICRO_DELTA_REVIEW_BLOCKER_CLASS_PATTERN.test(remainingBlockerLine)) {
+    if (!BLOCKER_CLASS.test(remainingBlockerLine)) {
         misses.push('Remaining Blocker Class: mechanical-hygiene | metadata-drift');
     }
 
-    if (MICRO_DELTA_COMMENTED_CLOSURE_PATTERN.test(body)) {
+    if (COMMENTED_CLOSURE.test(body)) {
         if (!body.includes('### RC2 Closure Packet')) {
             misses.push('RC2 Closure Packet');
         }
 
-        MICRO_DELTA_CLOSURE_PACKET_FIELDS.forEach(label => {
+        CLOSURE_PACKET_FIELDS.forEach(label => {
             const prefix = `- **${label}:**`;
             const line   = body.split('\n').find(candidate => candidate.trim().startsWith(prefix));
             const value  = line ? line.trim().slice(prefix.length).trim() : '';
@@ -1995,17 +1958,12 @@ function getRound2PrReviewTemplateValidationFailure(body) {
         defects.push('names no Round-1 review to disposition — `**Round-1 Review ID:**` is absent, empty, or still the template placeholder')
     }
 
-    // The SAME constant CI's Round-2 branch already used. The two copies of this contract disagreed
-    // here — CI required a valid origin line for a Round 2 and the managed service did not — so a body
-    // the service admitted could still fail the post-submit lint, which is the split that makes having
-    // two copies dangerous rather than merely redundant.
-    if (!PR_REVIEW_ORIGIN_SESSION_PATTERN.test(body)) {
+    // The policy's origin rule, so a body admitted here also passes the post-submit lint.
+    if (!ORIGIN_SESSION.test(body)) {
         defects.push('carries no `Origin Session ID:` line with a full Memory Core UUID on its own line')
     }
 
-    const dispositions = [...body.matchAll(ROUND_2_DISPOSITION_ROW_PATTERN)];
-
-    if (dispositions.length === 0) {
+    if (!ROUND_2_ROW.test(body)) {
         defects.push('dispositions nothing — the table needs one row per Round-1 required action, each marked ADDRESSED, DEFENDED, or STILL_OPEN')
     }
 
@@ -2187,7 +2145,7 @@ function getMicroReviewTemplateMisses(body) {
 
     const classLine = body.split('\n').find(line => line.includes('**Class:**')) || '';
 
-    if (!MICRO_REVIEW_CLASS_PATTERN.test(classLine)) {
+    if (!MICRO_CLASS.test(classLine)) {
         misses.push('Class: micro | contained | mechanical (the blast-class assertion)');
     }
 
@@ -2269,11 +2227,11 @@ function classifyDropSupersedeReview(body) {
         missing.push('Status + Decision: Drop+Supersede')
     }
 
-    if (!DROP_SUPERSEDE_DISPOSITIONS.has(disposition)) {
+    if (!DROP_SUPERSEDE_KINDS.includes(disposition)) {
         missing.push('Disposition: implementation-off | ticket-prescription-off | ticket-premise-dead')
     }
 
-    DROP_SUPERSEDE_CONTRACT_FIELDS.forEach(label => {
+    DROP_SUPERSEDE_FIELDS.forEach(label => {
         const value = getDropSupersedeContractField(body, label);
 
         if (!value || /^\[.*\]$/.test(value) || /^(?:todo|tbd)$/i.test(value)) {
@@ -2762,7 +2720,7 @@ function appendReviewBudgetOverrideAudit(body, audit) {
         body.trimEnd(),
         '',
         '---',
-        REVIEW_BUDGET_OVERRIDE_MARKER,
+        BUDGET_OVERRIDE,
         `- reason: ${audit.overrideReason}`,
         `- submitted-request-changes: ${audit.submittedRequestChanges}`,
         `- ordinary-limit: ${audit.ordinaryLimit}`,
@@ -2781,7 +2739,7 @@ function appendReviewBudgetManagedAudit(body, audit) {
         body.trimEnd(),
         '',
         '---',
-        REVIEW_BUDGET_MANAGED_MARKER,
+        BUDGET_MANAGED,
         `- outcome: ${audit.outcome}`,
         `- ordinary-limit: ${audit.ordinaryLimit}`,
         `- activation-issue: ${audit.activationIssueNumber}`,
@@ -2813,8 +2771,8 @@ function getReviewBudgetAuditSnapshot(body) {
 
         return indices
     }, []);
-    const managedIndices  = markerIndices(REVIEW_BUDGET_MANAGED_MARKER);
-    const overrideIndices = markerIndices(REVIEW_BUDGET_OVERRIDE_MARKER);
+    const managedIndices  = markerIndices(BUDGET_MANAGED);
+    const overrideIndices = markerIndices(BUDGET_OVERRIDE);
     const allIndices      = [...managedIndices, ...overrideIndices];
     const markersFramed   = allIndices.every(index => index > 0 && lines[index - 1].trim() === '---');
     const ordered         = overrideIndices.length === 0 ||
@@ -2912,8 +2870,8 @@ function getReviewBudgetCreateAuditValidationFailure(body) {
     const lines                          = body.replace(/\r\n/g, '\n').split('\n');
     const snapshot                       = getReviewBudgetAuditSnapshot(body);
     const reservedReviewBudgetProvenance = [
-        ...(snapshot.managedCount > 0 ? [REVIEW_BUDGET_MANAGED_MARKER] : []),
-        ...(snapshot.overrideCount > 0 ? [REVIEW_BUDGET_OVERRIDE_MARKER] : []),
+        ...(snapshot.managedCount > 0 ? [BUDGET_MANAGED] : []),
+        ...(snapshot.overrideCount > 0 ? [BUDGET_OVERRIDE] : []),
         ...getReviewBudgetAuditFields(lines)
     ];
 
@@ -2939,9 +2897,9 @@ function isSubmittedRequestChangesReview(review) {
     const body  = review?.body || '';
     const lines = body.split('\n').map(line => line.trim());
 
-    return body.includes(REVIEW_BUDGET_MANAGED_MARKER) ||
-        body.includes(REVIEW_BUDGET_OVERRIDE_MARKER) ||
-        REVIEW_BUDGET_BYPASS_PATTERN.test(body) ||
+    return body.includes(BUDGET_MANAGED) ||
+        body.includes(BUDGET_OVERRIDE) ||
+        BUDGET_BYPASS.test(body) ||
         lines.includes('**Status:** Request Changes') ||
         lines.includes('- **Decision**: Request Changes') ||
         classifyDropSupersedeReview(body).intent
@@ -3215,7 +3173,7 @@ function validatePrReviewBudget({
         // by writing a well-formed receipt each time. Prior re-entries are countable because the
         // override audit is appended durably to the review body it authorized.
         const priorReEntries = priorRequestChanges.filter(review =>
-            (review?.body || '').includes(REVIEW_BUDGET_OVERRIDE_MARKER) &&
+            (review?.body || '').includes(BUDGET_OVERRIDE) &&
             familyResolver.classifyReviewer(review).family === reviewerFamily.family
         );
 
@@ -4137,7 +4095,7 @@ class PullRequestService extends Base {
                 return reviewBudgetAuditValidationFailure
             }
 
-            if (MICRO_DELTA_COMMENTED_CLOSURE_PATTERN.test(body) && event !== 'COMMENT') {
+            if (COMMENTED_CLOSURE.test(body) && event !== 'COMMENT') {
                 return {
                     error  : 'PR Review Closure State Validation Failed',
                     message: 'COMMENTED CLOSURE must be submitted with state COMMENT so the RC2 packet cannot create another ordinary Request Changes review.',
@@ -4518,12 +4476,12 @@ class PullRequestService extends Base {
 
             if (currentAudit.managedCount !== incomingAudit.managedCount ||
                 currentAudit.managedCount > 1 || incomingAudit.managedCount > 1) {
-                markerChanges.push(REVIEW_BUDGET_MANAGED_MARKER)
+                markerChanges.push(BUDGET_MANAGED)
             }
 
             if (currentAudit.overrideCount !== incomingAudit.overrideCount ||
                 currentAudit.overrideCount > 1 || incomingAudit.overrideCount > 1) {
-                markerChanges.push(REVIEW_BUDGET_OVERRIDE_MARKER)
+                markerChanges.push(BUDGET_OVERRIDE)
             }
 
             if (!currentAudit.structureValid || !incomingAudit.structureValid) {
