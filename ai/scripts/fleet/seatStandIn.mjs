@@ -86,6 +86,37 @@ function toRows(servers) {
 }
 
 /**
+ * @summary The two calls a Codex Start on a plane makes to the CLI beside the app: which flags `mcp add` takes, and
+ * how Codex reads the config the Fleet just wrote for the checkout it stands in. Any other call throws, so a Start
+ * that asks something new fails by name.
+ * @param {Object}   options
+ * @param {String[]} options.argv
+ * @param {String}   options.cwd
+ * @param {Object}   options.env
+ * @returns {String}
+ */
+export function answerCodexCli({argv, cwd, env}) {
+    const call = argv.join(' ');
+
+    if (call === 'mcp add --help')  return '--url <URL>\n--bearer-token-env-var <ENV_VAR>\n';
+    if (call === 'mcp list --json') return JSON.stringify(resolveLaunch({argv: [`--open-project=${cwd}`], env}).rows.map(toListedRow));
+
+    throw new Error(`the Codex CLI stand-in answers no call: ${call}`)
+}
+
+/**
+ * @summary A config row in the shape `codex mcp list --json` prints it, with the fields a Start compares.
+ * @param {Object} row
+ * @returns {Object}
+ */
+function toListedRow({name, enabled = true, url, command, args = [], env = null, env_vars = [],
+    bearer_token_env_var = null, http_headers = null, env_http_headers = null}) {
+    return {name, enabled, transport: url
+        ? {type: 'streamable_http', url, bearer_token_env_var, http_headers, env_http_headers}
+        : {type: 'stdio', command, args, env, env_vars}}
+}
+
+/**
  * @summary Connect to one row as its harness would and ask `initialize`, `tools/list` and `healthcheck`.
  *
  * A stdio row runs its `command` with its `args` and its `env` over the client's default environment. A Codex `url`
@@ -213,6 +244,10 @@ export function appendRecord(instanceHome, record) {
 export async function main({argv, env}) {
     if (argv.includes('--version')) {
         process.stdout.write('seat-stand-in 1.0.0\n');
+        return
+    }
+    if (argv[0] === 'mcp') {
+        process.stdout.write(answerCodexCli({argv, cwd: process.cwd(), env}));
         return
     }
 
