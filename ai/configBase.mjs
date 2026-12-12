@@ -1051,7 +1051,10 @@ class ConfigBase extends ConfigProvider {
                 // notice it — which is why `Neo.ai.provider.Ollama` now defaults no model at all.
                 model         : leaf('gemma4:26b', 'NEO_OLLAMA_MODEL', 'string'),
                 embeddingModel: leaf('qwen3-embedding', 'NEO_OLLAMA_EMBEDDING_MODEL', 'string'),
-                keep_alive    : leaf(-1, 'NEO_OLLAMA_KEEP_ALIVE', 'keepAlive'),
+                // The one sentence Qwen3-Embedding wants in front of a QUESTION, never a stored document. An empty
+                // string embeds the bare question, for a model without instructions (an empty env var counts as unset).
+                embeddingQueryInstruction: leaf('Given a web search query, retrieve relevant passages that answer the query', 'NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION', 'string'),
+                keep_alive               : leaf(-1, 'NEO_OLLAMA_KEEP_ALIVE', 'keepAlive'),
                 // Upper bound for one native Ollama embedding HTTP request. Keeps explicit
                 // `embeddingProvider: 'ollama'` deployments from stalling the WAL drain.
                 embeddingTimeoutMs   : leaf(300000, 'NEO_OLLAMA_EMBEDDING_TIMEOUT_MS', 'number'),
@@ -1098,7 +1101,9 @@ class ConfigBase extends ConfigProvider {
                 // leaf records what an accidental divergence costs: two models resident at once.
                 model         : leaf('google/gemma-4-26b-a4b', 'NEO_OPENAI_COMPATIBLE_MODEL', 'string'),
                 embeddingModel: leaf('text-embedding-qwen3-embedding-8b', 'NEO_OPENAI_COMPATIBLE_EMBEDDING_MODEL', 'string'),
-                apiKey        : leaf('', 'NEO_OPENAI_COMPATIBLE_API_KEY', 'string'),
+                // Same instruction, same rules as `ollama.embeddingQueryInstruction`.
+                embeddingQueryInstruction: leaf('Given a web search query, retrieve relevant passages that answer the query', 'NEO_OPENAI_COMPATIBLE_EMBEDDING_QUERY_INSTRUCTION', 'string'),
+                apiKey                   : leaf('', 'NEO_OPENAI_COMPATIBLE_API_KEY', 'string'),
                 /**
                  * @summary File containing the OpenAI-compatible API key for secret-file-aware runtimes.
                  *
@@ -1308,6 +1313,8 @@ class ConfigBase extends ConfigProvider {
              * @type {String}
              */
             embeddingModel: leaf('gemini-embedding-001', 'NEO_GEMINI_EMBEDDING_MODEL', 'string'),
+            // Empty: `gemini-embedding-001` takes no instruction of this form.
+            embeddingQueryInstruction: leaf('', 'NEO_GEMINI_EMBEDDING_QUERY_INSTRUCTION', 'string'),
             /**
              * @summary Gemini API key (secret), sourced from the `GEMINI_API_KEY` env var via the leaf
              * (mirrors the OpenAI-compatible `apiKey` leaf). Read at the use site (`aiConfig.geminiApiKey`);

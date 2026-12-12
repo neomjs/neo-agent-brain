@@ -2399,6 +2399,38 @@ test.describe.serial('TextEmbeddingService #15694 — provider-neutral cancellat
     });
 });
 
+test.describe('TextEmbeddingService #2337 — stored documents carry no query instruction', () => {
+    let TextEmbeddingService;
+    let aiConfig;
+
+    test.beforeAll(async () => {
+        TextEmbeddingService = (await import('../../../../../../ai/services/memory-core/TextEmbeddingService.mjs')).default;
+        aiConfig             = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
+    });
+
+    test('documents stay bare: embedText and embedTexts pass the text as given while an instruction is set', async () => {
+        const inputs        = [],
+              restoreConfig = snapshotAiConfig(aiConfig, {'ollama.embeddingQueryInstruction': 'ollama task'});
+
+        TextEmbeddingService.ollamaProvider = {
+            async embed(input) {
+                inputs.push(input);
+                return {embeddings: [].concat(input).map(() => [0.1])};
+            }
+        };
+
+        try {
+            await TextEmbeddingService.embedText('a stored document', 'ollama');
+            await TextEmbeddingService.embedTexts(['a stored document', 'another one'], 'ollama');
+
+            expect(inputs).toEqual(['a stored document', ['a stored document', 'another one']]);
+        } finally {
+            TextEmbeddingService.ollamaProvider = null;
+            restoreConfig();
+        }
+    });
+});
+
 test.describe('TextEmbeddingService #1090 / #1150 — B4 zero-mutation gate and retired seams', () => {
     let TextEmbeddingService;
 

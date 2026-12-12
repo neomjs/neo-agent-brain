@@ -18,6 +18,7 @@ import fs             from 'fs-extra';
 import path           from 'path';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
+import {snapshotAiConfig} from '../memory-core/util.mjs';
 
 test.describe.configure({mode: 'serial'});
 
@@ -25,6 +26,7 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
     let ChromaManager;
     let QueryService;
     let TextEmbeddingService;
+    let mcConfig;
     let originalBuildCodeTermRescueIndex;
     let originalCollectFiles;
     let originalEmbedText;
@@ -38,6 +40,7 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
         ChromaManager        = (await import('../../../../../../ai/services/knowledge-base/ChromaManager.mjs')).default;
         QueryService         = (await import('../../../../../../ai/services/knowledge-base/QueryService.mjs')).default;
         TextEmbeddingService = (await import('../../../../../../ai/services/memory-core/TextEmbeddingService.mjs')).default;
+        mcConfig             = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
 
         originalBuildCodeTermRescueIndex   = QueryService.buildCodeTermRescueIndex;
         originalCollectFiles              = QueryService.collectFiles;
@@ -119,6 +122,57 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
         });
         expect(result.topResult).toBe('learn/guides/testing/UnitTesting.md');
         expect(result.results).toHaveLength(1);
+    });
+
+    // Whichever provider is active, every provider's instruction leaf carries the same text.
+    function setQueryInstruction(instruction) {
+        return snapshotAiConfig(mcConfig, {
+            embeddingQueryInstruction                   : instruction,
+            'ollama.embeddingQueryInstruction'          : instruction,
+            'openAiCompatible.embeddingQueryInstruction': instruction
+        });
+    }
+
+    test('embeds the question behind the configured query instruction (#2337)', async () => {
+        const capture       = {},
+              restoreConfig = setQueryInstruction('Find the guide');
+
+        installQueryStub([{
+            source          : 'learn/guides/testing/UnitTesting.md',
+            type            : 'guide',
+            name            : 'UnitTesting',
+            inheritanceChain: '[]'
+        }], capture);
+
+        try {
+            await QueryService.queryDocuments({query: 'unit testing', type: 'guide', limit: 5});
+
+            expect(capture.embeddingCalls).toHaveLength(1);
+            expect(capture.embeddingCalls[0][0]).toBe('Instruct: Find the guide\nQuery:unit testing');
+        } finally {
+            restoreConfig();
+        }
+    });
+
+    test('with an empty query instruction the embedded text is the bare question (#2337)', async () => {
+        const capture       = {},
+              restoreConfig = setQueryInstruction('');
+
+        installQueryStub([{
+            source          : 'learn/guides/testing/UnitTesting.md',
+            type            : 'guide',
+            name            : 'UnitTesting',
+            inheritanceChain: '[]'
+        }], capture);
+
+        try {
+            await QueryService.queryDocuments({query: 'unit testing', type: 'guide', limit: 5});
+
+            expect(capture.embeddingCalls).toHaveLength(1);
+            expect(capture.embeddingCalls[0][0]).toBe('unit testing');
+        } finally {
+            restoreConfig();
+        }
     });
 
     test('findDocBySource reapplies the caller type filter — a type:guide walk never widens to a src doc (#15071 cycle-2)', async () => {

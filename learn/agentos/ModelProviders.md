@@ -136,6 +136,10 @@ For local OpenAI-compatible servers, configure the OpenAI-compatible route:
 - `NEO_GRAPH_PROVIDER=openAiCompatible` for Dream graph extraction.
 - `NEO_OPENAI_COMPATIBLE_HOST`, `NEO_OPENAI_COMPATIBLE_MODEL`, and
   `NEO_OPENAI_COMPATIBLE_EMBEDDING_MODEL` for the actual endpoint and model ids.
+- `NEO_OPENAI_COMPATIBLE_EMBEDDING_QUERY_INSTRUCTION` for the sentence Qwen3-Embedding wants in
+  front of a search question, never a stored document (`NEO_OLLAMA_EMBEDDING_QUERY_INSTRUCTION` and
+  `NEO_GEMINI_EMBEDDING_QUERY_INSTRUCTION` likewise; Gemini ships it empty). A model without
+  instructions needs an empty string in a config overlay: an empty env variable counts as unset.
 
 For native Ollama semantics, use the Ollama route:
 
