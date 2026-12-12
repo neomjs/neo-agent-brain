@@ -432,8 +432,9 @@ function makeWritableDb() {
     const nodeMap = new Map();
     return {
         getAdjacentNodes() {},
-        nodes: nodeMap,
-        edges: {getByIndex() { return []; }},
+        getNode: id => nodeMap.get(id) ?? null,
+        nodes  : nodeMap,
+        edges  : {getByIndex() { return []; }},
         addNode(spec) { nodeMap.set(spec.id, {id: spec.id, label: spec.label, properties: spec.properties}); },
         autoSave: false,
         storage : {RequestContextService: {getAgentIdentityNodeId: () => requester.value}}
@@ -456,8 +457,9 @@ function makeTopologyDb() {
 
     return {
         getAdjacentNodes() {},
-        nodes: nodeMap,
-        edges: {
+        getNode: id => nodeMap.get(id) ?? null,
+        nodes  : nodeMap,
+        edges  : {
             get(id) { return edges.find(value => value.id === id); },
             getByIndex(field, id) { return edges.filter(value => value[field] === id); }
         },

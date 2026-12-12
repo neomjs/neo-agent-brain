@@ -47,6 +47,7 @@ function makeFakeDb(subscriptionNode) {
 
     return {
         getAdjacentNodes() {},
+        getNode: id => nodeMap.get(id) ?? null,
         nodes  : nodeMap,
         edges  : {getByIndex() { return [] }},
         storage: {
