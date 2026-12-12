@@ -2,6 +2,13 @@ import Base                  from 'neo.mjs/src/core/Base.mjs';
 import RequestContextService from './RequestContextService.mjs';
 
 /**
+ * How long a session may go without an open request or stream before it ends. A seat keeps its standalone stream open
+ * and never gets here. A client that makes one call and leaves without the closing DELETE does.
+ * @type {Number}
+ */
+const SESSION_IDLE_MS = 1800000;
+
+/**
  * @summary Orchestrates the Streamable HTTP transport layer and session lifecycle for MCP servers.
  *
  * This service manages the **Logical Transport Layer** using Express and the Streamable HTTP
@@ -225,6 +232,57 @@ class TransportService extends Base {
     }
 
     /**
+     * @summary Drops a session from both registries and tells the server that it is over.
+     * @param {String} id
+     * @param {Object} server The Neo MCP Server instance
+     */
+    endSession(id, server) {
+        const mcpServer = this.mcpServers.get(id);
+
+        this.transports.delete(id);
+        this.mcpServers.delete(id);
+        server.onSessionClosed?.(id, mcpServer)
+    }
+
+    /**
+     * @summary Creates the watcher that ends a session once none of its requests or streams has been open for `idleMs`.
+     *
+     * Without it, every one-call client stays in memory with its own McpServer until the process dies. The protocol
+     * lets a server end a session at any time: a client that does come back gets a 404 and initializes again.
+     * @param {Object} options
+     * @param {Number} options.idleMs
+     * @param {Object} options.logger
+     * @param {Object} options.server The Neo MCP Server instance
+     * @returns {Function} `(transport, res)`, called once per request: `res` keeps the session busy while it is open.
+     */
+    createIdleWatch({idleMs, logger, server}) {
+        const activity = new WeakMap();
+
+        return (transport, res) => {
+            const state = activity.get(transport) ?? {open: 0, timer: null};
+
+            activity.set(transport, state);
+            clearTimeout(state.timer);
+            state.open++;
+
+            res.once('close', () => {
+                if (--state.open > 0 || !this.transports.has(transport.sessionId)) {
+                    return
+                }
+
+                state.timer = setTimeout(async () => {
+                    try {
+                        this.endSession(transport.sessionId, server);
+                        await transport.close()
+                    } catch (error) {
+                        logger.warn(`[TransportService] Ending an idle session failed: ${error.message}`)
+                    }
+                }, idleMs).unref()
+            })
+        }
+    }
+
+    /**
      * @summary Sets up the Streamable HTTP transport for an MCP server.
      * @param {Object} options
      * @param {Object} options.server The Neo MCP Server instance
@@ -232,10 +290,11 @@ class TransportService extends Base {
      * @param {Object} options.logger The logger instance
      * @param {String} options.resourceName The name of the server resource
      * @param {Object|null} [options.identityPublication=null] Opaque MC-owned signed-publication boundary.
+     * @param {Number} [options.sessionIdleMs=SESSION_IDLE_MS]
      * @returns {Promise<void>}
      */
     async setup(options) {
-        const { server, aiConfig, logger, resourceName, identityPublication = null } = options;
+        const { server, aiConfig, logger, resourceName, identityPublication = null, sessionIdleMs = SESSION_IDLE_MS } = options;
 
         const { createMcpExpressApp }           = await import('@modelcontextprotocol/sdk/server/express.js');
         const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
@@ -284,6 +343,8 @@ class TransportService extends Base {
             identityPublication
         });
 
+        const watchIdle = this.createIdleWatch({idleMs: sessionIdleMs, logger, server});
+
         app.all('/mcp', async (req, res) => {
             const sessionId = req.headers['mcp-session-id'];
             let transport;
@@ -304,14 +365,7 @@ class TransportService extends Base {
                             this.mcpServers.set(id, mcpServerInstance);
                         }
                     },
-                    onsessionclosed: (id) => {
-                        const closedServerInstance = this.mcpServers.get(id);
-                        this.transports.delete(id);
-                        this.mcpServers.delete(id);
-                        if (typeof server.onSessionClosed === 'function') {
-                            server.onSessionClosed(id, closedServerInstance);
-                        }
-                    }
+                    onsessionclosed: (id) => this.endSession(id, server)
                 });
 
                 if (typeof server.createMcpServer === 'function') {
@@ -322,6 +376,8 @@ class TransportService extends Base {
 
                 await mcpServerInstance.connect(transport);
             }
+
+            watchIdle(transport, res);
 
             // Propagate the authenticated identity and sessionId into the async call chain so service methods
             // can tag ChromaDB writes and filter reads per tenant.
