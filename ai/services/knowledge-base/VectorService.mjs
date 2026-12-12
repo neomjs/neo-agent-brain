@@ -2384,26 +2384,36 @@ class VectorService extends Base {
     }
 
     /**
-     * @summary Reads every document id present in a Chroma collection (paginated id-only fetch).
-     * Used to compute which chunks a preserved resume-shadow already holds.
-     * @param {Object} collection Chroma collection handle.
+     * @summary Pages IDs without hydrating document bodies. Only a private resume shadow is read unscoped.
+     * @param {Object} collection Chroma collection.
+     * @param {Object} [where] Owned corpus or narrower metadata filter.
+     * @yields {String[]} One page of IDs.
+     */
+    async *readIdPages(collection, where) {
+        const limit = 2000;
+
+        for (let offset = 0; ; offset += limit) {
+            const {ids} = await collection.get({include: [], limit, offset, where});
+
+            yield ids;
+            if (ids.length < limit) return;
+        }
+    }
+
+    /**
+     * @summary Collects the unique IDs already present for live delta or shadow resume.
+     * @param {Object} collection Chroma collection.
+     * @param {Object} [where] Exact ownership filter for a shared collection.
      * @returns {Promise<Set<String>>}
      */
-    async readCollectionIds(collection) {
-        const ids    = [];
-        const limit  = 1000;
-        let   offset = 0;
+    async readCollectionIds(collection, where) {
+        const ids = new Set();
 
-        while (true) {
-            const batch    = await collection.get({include: [], limit, offset});
-            const batchIds = batch?.ids ?? [];
-
-            ids.push(...batchIds);
-            if (batchIds.length < limit) break;
-            offset += limit;
+        for await (const page of this.readIdPages(collection, where)) {
+            for (const id of page) ids.add(id);
         }
 
-        return new Set(ids);
+        return ids;
     }
 
     /**
@@ -2450,7 +2460,7 @@ class VectorService extends Base {
      * @summary Reads a JSONL file, enriches data, generates embeddings, and updates ChromaDB.
      *
      * **Work-volume gate:** when invoked via MCP (`viaMcp: true`), refuses
-     * synchronous execution if `chunksToProcess.length` exceeds `aiConfig.mcpSyncMaxChunks`
+     * synchronous execution if embeddings plus renewals, or deletions, exceed `aiConfig.mcpSyncMaxChunks`
      * (default 50, aligned with `batchSize`). Returns a structured `{error, code, ...}`
      * payload that the MCP server's `Server.mjs` converts to `isError: true` per its
      * existing `'error' in result` contract. CLI invocations (via `npm run ai:sync-kb`)
@@ -2461,6 +2471,7 @@ class VectorService extends Base {
      * @param {Boolean} [opts.viaMcp=false]        True when called via MCP tool dispatch;
      *                                             enables the work-volume gate.
      * @param {Object}  [opts.tenantContext]       Server-derived tenant stamp context.
+     * @param {Object}  [opts.tenantContext.activeProfile] Server-declared repository slug and extraction identity for trusted sync.
      * @param {Boolean} [opts.deleteStale=true]    True applies full-corpus stale-id deletion.
      *                                             Incremental ingestion pushes pass `false` and
      *                                             use explicit deletion signaling instead.
@@ -2584,63 +2595,40 @@ class VectorService extends Base {
         const collection = await ChromaManager.getKnowledgeBaseCollection();
         logger.log(`Using collection: ${collection.name}`);
 
-        // Scoped to the corpus THIS call owns. Unscoped, `existingIds` held every row in the
-        // collection, so `idsToDelete` below treated every other tenant's and repo's rows as
-        // stale and deleted them. Observed live: a sync pass over the `neo` corpus removed a
-        // tenant repo's 50 rows, and would have repeated on every sweep interval — the two
-        // could never coexist.
-        //
-        // The narrowing is exact rather than heuristic. `createTenantAwareChunkId` hashes
-        // `{tenantId, repoSlug, ...}` into the id, so an id written under one stamp cannot
-        // occur under another. The add-side delta (`chunksToProcess`) is therefore unchanged
-        // by scoping — only deletion is confined, to this corpus's own orphans. It also makes
-        // pagination cheaper on a shared collection.
-        const ownedScope = this.buildOwnedScopeFilter(tenantStamp);
+        // Tenant and repository both enter the ID. The same ownership boundary must
+        // constrain stale detection or one corpus's sweep could erase another's rows.
+        const ownedScope  = this.buildOwnedScopeFilter(tenantStamp);
+        const existingIds = await this.readCollectionIds(collection, ownedScope);
 
-        logger.log(`Fetching existing documents for ${tenantStamp.tenantId}/${tenantStamp.repoSlug}...`);
-        const existingIds = new Set();
-        let   offset      = 0;
-        const limit       = 2000;
-        let batch;
+        const replace = replaceSourceRevisions && resolvedStaleStrategy === STALE_STRATEGY_SKIP;
+        const version = tenantStamp.tenantConfigVersion, profile = tenantContext.activeProfile;
+        const renew   = replace && Number.isSafeInteger(version) && version > 0 && profile &&
+            profile.repoSlug === tenantStamp.repoSlug && /^[a-f0-9]{64}$/u.test(profile.extractionIdentity);
 
-        // ChromaDB has a default limit (usually 10) if not specified.
-        // Even with a larger limit, it's safer to paginate for large collections.
-        do {
-            batch = await collection.get({
-                include: [],
-                limit,
-                offset,
-                where  : ownedScope
-            });
+        // Partition each final ID once. Provider controls still see the full ordered input.
+        const allIds = new Set(), replayed = [], controlCandidates = [];
+        let chunksToProcess = [];
 
-            batch.ids.forEach(id => existingIds.add(id));
-            offset += limit;
-            logger.log(`Fetched ${existingIds.size} IDs so far...`);
-        } while (batch.ids.length === limit);
+        for (const chunk of expandedKnowledgeBase) {
+            const alreadyLanded = existingIds.has(chunk.id);
+            controlCandidates.push({chunk, alreadyLanded});
+            if (allIds.has(chunk.id)) continue;
+            allIds.add(chunk.id);
 
-        logger.log(`Found ${existingIds.size} existing documents in this corpus.`);
+            if (!alreadyLanded) {
+                chunksToProcess.push(chunk);
+            } else if (renew && chunk.extractionIdentity === profile.extractionIdentity) {
+                replayed.push(chunk.id);
+            }
+        }
 
-        const allIds             = new Set(expandedKnowledgeBase.map(chunk => chunk.id));
         const knownPoisonEntries = poisonState.status === 'available'
             ? poisonState.entries.filter(entry => allIds.has(entry.chunkId) && !existingIds.has(entry.chunkId))
             : [];
-        const poisonIds       = new Set(knownPoisonEntries.map(entry => entry.chunkId));
-        const chunksToProcess = [];
-        const processedIds    = new Set();
-
-        expandedKnowledgeBase.forEach(chunk => {
-            const chunkId = chunk.id;
-
-            if (!existingIds.has(chunkId) && !poisonIds.has(chunkId) && !processedIds.has(chunkId)) {
-                chunksToProcess.push(chunk);
-                processedIds.add(chunkId);
-            }
-        });
-
-        const controlCandidates = expandedKnowledgeBase.map(chunk => ({
-            chunk,
-            alreadyLanded: existingIds.has(chunk.id)
-        }));
+        if (knownPoisonEntries.length) {
+            const poisonIds = new Set(knownPoisonEntries.map(entry => entry.chunkId));
+            chunksToProcess = chunksToProcess.filter(chunk => !poisonIds.has(chunk.id));
+        }
         const persistPoisonEntries = entries => upsertEmbeddingPoisonEntries({
             dir         : poisonStateDir,
             scopeId     : poisonCoordinates.scopeId,
@@ -2648,44 +2636,46 @@ class VectorService extends Base {
             entries
         });
 
-        // Convert existingIds Set to Array for filtering, as existingDocs object is no longer available
-        const existingIdsArray = Array.from(existingIds);
-        const idsToDelete      = resolvedStaleStrategy === STALE_STRATEGY_SKIP ? [] : existingIdsArray.filter(id => !allIds.has(id));
-        const idsToReplace     = replaceSourceRevisions && resolvedStaleStrategy === STALE_STRATEGY_SKIP
+        const idsToDelete  = resolvedStaleStrategy === STALE_STRATEGY_SKIP ? [] : [...existingIds].filter(id => !allIds.has(id));
+        const idsToReplace = replace
             ? await this.getSupersededSourceIds({collection, chunks: expandedKnowledgeBase, ownedScope, allIds})
             : [];
+
+        // Only examine submitted, landed IDs. A one-file replay must not page through
+        // every stale row in the repository. Never hydrate document bodies for renewal.
+        const idsToRefresh = [], refreshLimit = 1000;
+        const matching = async (ids, tenantConfigVersion) => (await collection.get({
+            ids, include: [], limit: ids.length,
+            where: {$and: [ownedScope, {extractionIdentity: profile.extractionIdentity}, {tenantConfigVersion}]}
+        })).ids;
+
+        for (let start = 0; start < replayed.length; start += refreshLimit) {
+            idsToRefresh.push(...await matching(replayed.slice(start, start + refreshLimit), {$lt: version}));
+        }
+
         const shouldShadowSwap = resolvedStaleStrategy === 'shadow-swap' && (chunksToProcess.length > 0 || idsToDelete.length > 0);
         const workVolume       = shouldShadowSwap ? expandedKnowledgeBase.length : chunksToProcess.length;
 
         logger.log(`${workVolume} chunks to add or update.`);
         logger.log(`${idsToDelete.length} chunks to delete.`);
 
-        // Work-volume gate: refuse synchronous embedding via MCP when the
-        // post-delta queue exceeds the configured threshold. The threshold default
-        // matches `batchSize` (one batch is the floor for "small enough to run
-        // synchronously"); real latency is provider/tier/retry-state-dependent so
-        // the threshold is empirically tunable rather than timing-derived.
-        // CLI invocations pass viaMcp: false and bypass.
-        //
-        // Ordered ABOVE the no-adds branch below, and metered on deletions as well as adds.
-        // Both were required: `workVolume` counted only adds, so a call adding 3 rows and
-        // deleting 60,000 presented to the gate as "3"; and the no-adds branch deleted and
-        // returned before the gate was ever evaluated, which made the largest possible
-        // deletion the one case no guard saw. A mass delete is work.
+        // Count metadata alongside provider writes. Deletion has its own threshold, even
+        // on a pass with no new content. Only bulk callers explicitly opt out of this gate.
         const mcpThreshold = aiConfig.mcpSyncMaxChunks;
-        if (viaMcp && Math.max(workVolume, idsToDelete.length + idsToReplace.length) > mcpThreshold) {
+        if (viaMcp && Math.max(workVolume + idsToRefresh.length, idsToDelete.length + idsToReplace.length) > mcpThreshold) {
             // `logPath` is a Provider-owned leaf; read it directly so malformed config
             // shape fails loud instead of silently re-deriving a local default.
             const logDir       = aiConfig.logPath;
             const errorPayload = {
                 error  : `KB sync work volume exceeds MCP-callable threshold`,
-                message: `${workVolume} chunks need re-embedding and ${idsToDelete.length + idsToReplace.length} need deleting ` +
+                message: `${workVolume} chunks need re-embedding, ${idsToRefresh.length} need a config refresh ` +
+                         `and ${idsToDelete.length + idsToReplace.length} need deleting ` +
                          `(threshold: ${mcpThreshold}). ` +
                          `Synchronous work at this volume risks agent freeze. ` +
                          `Run via CLI: \`npm run ai:sync-kb\`. ` +
                          `Tail progress: \`tail -f ${logDir}/kb-server-$(date +%Y-%m-%d).log\`.`,
                 code           : 'KB_SYNC_VOLUME_EXCEEDED',
-                chunksToProcess: workVolume,
+                chunksToProcess: workVolume + idsToRefresh.length,
                 idsToDelete    : idsToDelete.length + idsToReplace.length,
                 threshold      : mcpThreshold
             };
@@ -2693,13 +2683,8 @@ class VectorService extends Base {
             return errorPayload;
         }
 
-        // Genuine no-op: nothing to add AND nothing to delete. Reported as such because it is
-        // such. This branch previously fired whenever there was nothing to ADD, regardless of how
-        // many rows were about to be deleted — so a mass deletion returned
-        // "No changes detected. Knowledge base is up to date." beside a large `deleted` count, a
-        // success-shaped report for the opposite of no change. A delete-bearing pass now falls
-        // through to the path below, which deletes and then states the resulting collection size.
-        if (!shouldShadowSwap && chunksToProcess.length === 0 && idsToDelete.length === 0 && idsToReplace.length === 0) {
+        // A metadata-only refresh or deletion must still clear the volume and write gates.
+        if (!shouldShadowSwap && !chunksToProcess.length && !idsToDelete.length && !idsToReplace.length && !idsToRefresh.length) {
             const message = knownPoisonEntries.length > 0
                 ? `No recoverable changes detected; ${knownPoisonEntries.length} proven poison chunk(s) remain fenced for explicit replay or changed content.`
                 : 'No changes detected. Knowledge base is up to date.';
@@ -2763,14 +2748,28 @@ class VectorService extends Base {
 
         const failedBatches  = embedResult.failedBatches || [];
         const poisonedChunks = embedResult.poisonedChunks || [];
-        const replacedIds    = embedResult.remaining === 0 && embedResult.yielded !== true
-            && failedBatches.length === 0 && poisonedChunks.length === 0 && !embedResult.skipped && knownPoisonEntries.length === 0
-            ? idsToReplace
-            : [];
+        // A durable fence can settle the checkpoint for healthy siblings. It cannot
+        // authorize retiring a previous revision. A failed or yielded slice does neither.
+        const settled     = embedResult.remaining === 0 && !embedResult.yielded && !failedBatches.length && !embedResult.skipped;
+        const replacedIds = settled && !poisonedChunks.length && !knownPoisonEntries.length ? idsToReplace : [];
 
-        // Replacement is post-write, including retries where all current IDs already landed.
-        // An incomplete run retains its prior rows; absence from a partial batch is not a tombstone.
-        if (replacedIds.length > 0) {
+        for (let start = 0; settled && start < idsToRefresh.length; start += refreshLimit) {
+            const ids = idsToRefresh.slice(start, start + refreshLimit);
+
+            await this.writeGate.runWrite('refresh-config-version', async () => {
+                const older = await matching(ids, {$lt: version});
+
+                if (older.length) {
+                    await collection.update({ids: older, metadatas: older.map(() => ({tenantConfigVersion: version}))});
+                }
+                // Chroma can silently skip a missing row. Confirm before retirement, never upsert.
+                if ((await matching(ids, {$gte: version})).length !== ids.length) {
+                    throw new Error('KB replay could not confirm the tenant config version.');
+                }
+            });
+        }
+
+        if (replacedIds.length) {
             await this.writeGate.runWrite('delete-replaced', () => collection.delete({ids: replacedIds}));
         }
 
@@ -2842,11 +2841,8 @@ class VectorService extends Base {
                 ownedScope,
                 {sourcePath: {$in: paths.slice(start, start + limit)}}
             ]};
-            let offset = 0, batch;
-
-            do {
-                batch = await collection.get({where, include: [], limit, offset});
-                const candidates = batch.ids.filter(id => !allIds.has(id));
+            for await (const page of this.readIdPages(collection, where)) {
+                const candidates = page.filter(id => !allIds.has(id));
 
                 for (let cursor = 0; cursor < candidates.length; cursor += 50) {
                     const prior = await collection.get({ids: candidates.slice(cursor, cursor + 50), include: ['metadatas'], limit: 50});
@@ -2854,8 +2850,7 @@ class VectorService extends Base {
                         if (/^[a-f0-9]{64}$/u.test(prior.metadatas[index]?.extractionIdentity)) ids.push(id);
                     });
                 }
-                offset += limit;
-            } while (batch.ids.length === limit);
+            }
         }
 
         return ids;
