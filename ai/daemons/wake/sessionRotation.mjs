@@ -373,18 +373,78 @@ export function readReceiverAnswer(record) {
 export const SUNSET_SUCCESSOR_TAG = 'sunset-successor';
 
 /**
+ * The `wakeAt` of a handover whose seat only a person wakes.
+ * @type {String}
+ */
+export const WAKE_BY_OPERATOR = 'operator';
+
+/**
+ * The longest sleep a handover may ask for. A later time is a wrong year or a wrong unit and would darken the
+ * seat unnoticed; a seat without a time to wake says {@link WAKE_BY_OPERATOR}.
+ * @type {Number}
+ */
+export const MAX_SLEEP_MS = 31 * 24 * 60 * 60 * 1000;
+
+/**
+ * @summary The wake time a sunset handover stores, from what its author wrote.
+ * @param {String} value An ISO date-time with its zone, epoch milliseconds, or {@link WAKE_BY_OPERATOR}.
+ * @param {Number} now The plane's clock.
+ * @returns {String} A UTC ISO time, or {@link WAKE_BY_OPERATOR}.
+ */
+export function parseWakeAt(value, now) {
+    const text = String(value).trim(),
+          at   = /^\d+$/.test(text) ? Number(text) : /T.*(Z|[+-]\d\d:?\d\d)$/i.test(text) ? Date.parse(text) : NaN;
+
+    if (text === WAKE_BY_OPERATOR) return text;
+
+    if (!(at > now && at <= now + MAX_SLEEP_MS)) {
+        throw new Error(
+            `Invalid wakeAt '${value}'. Give a time in the next ${MAX_SLEEP_MS / 86400000} days, as an ISO date-time with its zone ` +
+            `(2026-12-12T06:00:00Z) or in epoch milliseconds, or '${WAKE_BY_OPERATOR}'. The plane's clock reads ${new Date(now).toISOString()}.`
+        )
+    }
+
+    return new Date(at).toISOString()
+}
+
+/**
+ * @summary When a receipt's rotation is due, the time its window counts from: its wake time, else its `sentAt`.
+ * @param {Object} receipt `readSunsetReceipt`'s `receipt`.
+ * @returns {Number} Epoch ms; `Infinity` for {@link WAKE_BY_OPERATOR}, so no window ever closes that receipt.
+ */
+export function receiptDueAt({sentAt, wakeAt}) {
+    return wakeAt === WAKE_BY_OPERATOR ? Infinity : Date.parse(wakeAt ?? sentAt)
+}
+
+/**
+ * @summary Whether a seat sleeps on purpose: its receipt is open, nothing was requested for it, and its wake
+ * time lies ahead.
+ * @param {Object|null} read `readSunsetReceipt`'s answer.
+ * @param {Number} now
+ * @returns {Boolean}
+ */
+export function isAsleep(read, now) {
+    return isReceiptOpen(read) && !read.receipt.sessionRotation && now < receiptDueAt(read.receipt)
+}
+
+/**
  * @summary The first prompt the receiver types into the fresh session. It names the successor marker,
- * so the rotation completes even where the session's `context-recovery` does not send one yet.
+ * so the rotation completes even where the session's `context-recovery` does not send one yet, and says why
+ * the session starts now when its handover named a wake time.
  * @param {Object} options
  * @param {String} options.agentIdentity The seat, `@<identity>`.
  * @param {String} options.receiptMessageId The sunset handover the session continues from.
  * @param {Object} options.operatorPresence `{mode, until}` from the plane's operator record.
+ * @param {String|null} [options.wakeAt] The handover's wake time.
+ * @param {String} [options.wokenBy] The id of the message that woke the seat before it.
  * @returns {String}
  */
-export function buildRotationPrompt({agentIdentity, receiptMessageId, operatorPresence}) {
-    const until = operatorPresence.mode === 'away' && operatorPresence.until ? ` until ${operatorPresence.until}` : '';
+export function buildRotationPrompt({agentIdentity, receiptMessageId, operatorPresence, wakeAt, wokenBy}) {
+    const until = operatorPresence.mode === 'away' && operatorPresence.until ? ` until ${operatorPresence.until}` : '',
+          when  = wakeAt ? `${wokenBy ? 'before' : 'at'} the wake time (${wakeAt}) of` : 'after',
+          first = wokenBy ? `the unread high-priority ${wokenBy} woke you, so read the handover first, then that message` : 'read it first';
 
-    return `/context-recovery Fresh session for ${agentIdentity}, opened by the plane after your sunset handover ${receiptMessageId}: read it first, then send the quiet [sunset successor] self-DM tagged ${SUNSET_SUCCESSOR_TAG} with inReplyTo ${receiptMessageId}. The operator is ${operatorPresence.mode}${until}.`
+    return `/context-recovery Fresh session for ${agentIdentity}, opened by the plane ${when} your sunset handover ${receiptMessageId}: ${first}, then send the quiet [sunset successor] self-DM tagged ${SUNSET_SUCCESSOR_TAG} with inReplyTo ${receiptMessageId}. The operator is ${operatorPresence.mode}${until}.`
 }
 
 /**
@@ -428,7 +488,7 @@ export function isReceiptOpen(read) {
 
 /**
  * @summary Whether the plane holds a seat's wakes: an open receipt, a route that can rotate the seat,
- * and the receipt inside its window.
+ * and the receipt inside its window, which a wake time moves ({@link receiptDueAt}).
  *
  * Every wake delivered after a receipt starts a full-context turn in a session that has ended, and
  * that turn can only refuse. Held, the wakes stay unread and reach the fresh session, which inherits
@@ -444,7 +504,7 @@ export function isReceiptOpen(read) {
  * @returns {Boolean}
  */
 export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
-    return hasRotationRoute && isReceiptOpen(read) && now - Date.parse(read.receipt.sentAt) < windowMs
+    return hasRotationRoute && isReceiptOpen(read) && now - receiptDueAt(read.receipt) < windowMs
 }
 
 /**
@@ -459,10 +519,12 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * - `incomplete`: the receiver's record ended the rotation (`receiver-<state>`), the receiver typed it and no
  *   successor marker came within `deliveredWithoutSuccessorMs` (`no-successor-after-delivery`), or the window
  *   passed without a fresh session.
- * - `wait`: nothing to do yet: the turn that wrote the receipt is still live, the receiver has the request,
- *   or (`writer-close-pending`) a receipt after a predecessor's successor marker shows no close by the
- *   seat's newest saver. Nothing then tells the successor's own sunset from the predecessor's late writer,
- *   so the receipt stays pending until a close attributes it or its window passes; no marker age decides it.
+ * - `wait`: nothing to do yet: the seat sleeps until its wake time (`asleep`), the turn that wrote the receipt
+ *   is still live, the receiver has the request, or (`writer-close-pending`) a receipt after a predecessor's
+ *   successor marker shows no close by the seat's newest saver. Nothing then tells the successor's own sunset
+ *   from the predecessor's late writer, so the receipt stays pending until a close attributes it or its window
+ *   passes; no marker age decides it. The minimum interval delays a wake time too: it refuses only a receipt
+ *   without one, since a refusal is final and the seat would sleep through its time.
  * - `none`: no receipt, or one already settled.
  *
  * The receipt count never holds a rotation: the read always carries counts or `'missing'`, and both
@@ -471,20 +533,21 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * @param {Object} options
  * @param {Object|null} options.read `readSunsetReceipt`'s answer.
  * @param {Number} options.now
- * @param {Number} options.windowMs How long a receipt may stay open, counted from its `sentAt`.
+ * @param {Number} options.windowMs How long a receipt may stay open once it is due ({@link receiptDueAt}).
  * @param {Number} options.minIntervalMs Minimum time between two rotation requests of one seat.
  * @param {Number} options.deliveredWithoutSuccessorMs How long a typed rotation may wait for its successor
  *   marker, counted from the receiver's dispatch.
  * @param {Object} [options.receiverAnswer] {@link readReceiverAnswer} for the receipt's record; absent when
  *   the plane reads no records.
+ * @param {Object|null} [options.earlyWaker] The message that wakes a sleeping seat before its time.
  * @returns {{action: String, reason?: String}}
  */
-export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer}) {
+export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker}) {
     const rotation = read?.receipt.sessionRotation;
 
     if (!read || TERMINAL_ROTATION_STATES.includes(rotation?.state)) return {action: 'none'};
 
-    const pastWindow = now - Date.parse(read.receipt.sentAt) >= windowMs;
+    const pastWindow = now - receiptDueAt(read.receipt) >= windowMs;
 
     if (rotation) {
         if (read.successor)       return {action: 'complete'};
@@ -506,8 +569,9 @@ export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWit
     if (read.promptedTurnAt)            return {action: 'refuse', reason: 'prompted-after-receipt'};
     if (read.successor)                 return {action: 'refuse', reason: 'successor-present'};
     if (pastWindow)                     return {action: 'incomplete', reason: 'receipt-not-consumed'};
+    if (isAsleep(read, now) && !earlyWaker) return {action: 'wait', reason: 'asleep'};
     if (read.lastRequestedAt && now - Date.parse(read.lastRequestedAt) < minIntervalMs) {
-        return {action: 'refuse', reason: 'minimum-interval'}
+        return {action: read.receipt.wakeAt ? 'wait' : 'refuse', reason: 'minimum-interval'}
     }
     if (read.liveTurnUntil) return {action: 'wait', reason: 'live-turn'};
     if (read.predecessor && !read.writerClosedAt) return {action: 'wait', reason: 'writer-close-pending'};

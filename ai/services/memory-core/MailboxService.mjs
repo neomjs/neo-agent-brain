@@ -55,7 +55,7 @@ import {SQLITE_IN_CLAUSE_BATCH_SIZE}          from '../../graph/storage/constant
 import {createAdmittedIdentityFamilyResolver} from '../graph/admittedFamilyResolution.mjs';
 import {getMissingMemoryWalLeaves}            from './helpers/memoryWalStore.mjs';
 import {isSubjectSelectionActive}             from './helpers/subjectBinding.mjs';
-import {writerStamp}                          from '../../daemons/wake/sunsetReceipt.mjs';
+import {sunsetProperties, writerStamp}        from '../../daemons/wake/sunsetReceipt.mjs';
 import {
     buildUnreadMailboxSnapshotQueries,
     classifyMailboxReadState,
@@ -3512,6 +3512,9 @@ class MailboxService extends Base {
      *   state-machine transitions, RBAC, and idempotent claim-and-lock semantics. Schema follows
      *   Neo's A2A hybrid contract: an A2A subset plus `expiresAt` / `Blocked`. See
      *   {@link https://a2a-protocol.org/latest/specification/} for the canonical Task envelope.
+     * @param {String} [args.wakeAt] When the plane opens the seat's next session, on the sender's own sunset
+     *   handover only; refused before persistence when the plane could not keep it ({@link sunsetProperties}).
+     * @param {Boolean} [args.wakeEarly] `false` when no message may wake the seat before `wakeAt`.
      * @param {String} [args.writerKey] The writer key the seat's harness hook stamps: a hash of seat
      *   and harness session. Stored as given; the rotation lane compares it, never reads it back out.
      * @param {String} [args.writerTurn] The turn id the same hook stamps, which the turn's presence
@@ -3544,6 +3547,8 @@ class MailboxService extends Base {
             wakeSuppressed: rawWakeSuppressed = null,
             task          : rawTask,
             requestPublish: rawRequestPublish,
+            wakeAt,
+            wakeEarly,
             writerKey,
             writerTurn
         } = args || {};
@@ -3961,12 +3966,9 @@ class MailboxService extends Base {
             wakeSuppressed: Boolean(wakeSuppressed),
             userId        : senderUserId,
             sharedEntity  : true,
-            ...writerStamp({writerKey, writerTurn})
+            ...writerStamp({writerKey, writerTurn}),
+            ...sunsetProperties(db.storage?.db, {from: sentBy, to, taggedConcepts, serverSessionId, wakeAt, wakeEarly, now: nowMs})
         };
-
-        if (serverSessionId && to === sentBy && ['sunset-protocol-handover', 'sunset-successor'].some(tag => taggedConcepts.includes(tag))) {
-            messageProperties.originSessionId = serverSessionId
-        }
 
         if (task !== undefined) {
             // `expiredAt` is the expiry sweep's stamp alone: the recent-expiry read trusts it, so a caller's is dropped.
@@ -5942,7 +5944,7 @@ class MailboxService extends Base {
         });
 
         const
-            snapshotAt       = new Date().toISOString(),
+            snapshotAt                                    = new Date().toISOString(),
             {unreadSql, withheldSql, withheldBranchCount} = buildUnreadMailboxSnapshotQueries(
                 targetStorageVariants.length,
                 {includeUnseen, includeUnseenBroadcasts}
@@ -5962,7 +5964,7 @@ class MailboxService extends Base {
             settledIds = [],
             useBatch   = (!Object.hasOwn(db.storage, 'setRecordProperty') || Object.hasOwn(db.storage, 'setRecordPropertyBatch'))
                 && typeof db.storage.setRecordPropertyBatch === 'function';
-        let readCount  = 0;
+        let readCount = 0;
 
         // Chunk narrow SQLite writes directly without calling `db.getAdjacentNodes`: hydrating 15k+ cold
         // message subgraphs into the unbounded in-memory graph cache OOM-kills `mc-server` on returning seats.
@@ -6015,8 +6017,8 @@ class MailboxService extends Base {
         }
 
         const
-            durableCount        = readCount - nonDurable.length,
-            status              = targets.length === 0
+            durableCount = readCount - nonDurable.length,
+            status       = targets.length === 0
                 ? 'noop'
                 : failures.length === 0 && nonDurable.length === 0 && notApplied.length === 0
                     ? 'read'

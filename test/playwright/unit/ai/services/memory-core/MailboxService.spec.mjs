@@ -38,8 +38,8 @@ import {
 } from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 // Pure as well: storage constants only.
 import {SQLITE_IN_CLAUSE_BATCH_SIZE} from '../../../../../../ai/graph/storage/constants.mjs';
-import {compileFoundingFamilySeed}    from '../../../../../../ai/graph/identityFoundingSeed.mjs';
-import {familyMembershipKey}          from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {compileFoundingFamilySeed}   from '../../../../../../ai/graph/identityFoundingSeed.mjs';
+import {familyMembershipKey}         from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 function buildAdmittedFamilySource(entries = []) {
     const target      = {planeId: 'mailbox-service-fixture', dataRoot: '/fixture/mailbox-service'};
@@ -63,9 +63,9 @@ function buildAdmittedFamilySource(entries = []) {
             source            : {
                 baselineSince: 10,
                 revision,
-                memberships : [{bindingId, since: 10, until: null}],
-                declarations: [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
-                corrections : []
+                memberships  : [{bindingId, since: 10, until: null}],
+                declarations : [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
+                corrections  : []
             }
         };
     });
@@ -3512,9 +3512,9 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         );
 
         const
-            storage         = GraphService.db.storage,
-            origBatch       = storage.setRecordPropertyBatch.bind(storage),
-            origSingle      = storage.setRecordProperty.bind(storage);
+            storage    = GraphService.db.storage,
+            origBatch  = storage.setRecordPropertyBatch.bind(storage),
+            origSingle = storage.setRecordProperty.bind(storage);
         let lateMessageId,
             injectedLate = false;
 
@@ -4954,6 +4954,24 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         for (const key of ['note', 'peer', 'peerSuccessor']) {
             expect(Object.hasOwn(GraphService.db.nodes.get(ids[key]).properties, 'originSessionId'), key).toBe(false);
         }
+    });
+
+    test('#1880 a sunset handover stores its wake time in UTC, and a refused one leaves no message behind', async () => {
+        const handover = { to: '@alice', subject: 'Sunset handover', body: 'handover payload', taggedConcepts: ['sunset-protocol-handover'], wakeSuppressed: true },
+              wakeAt   = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+
+        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
+            await expect(MailboxService.addMessage({ ...handover, wakeAt })).rejects.toThrow(/no rotation route/);
+
+            GraphService.upsertNode({ id: 'WAKE_SUB:alice-rotate', type: 'WAKE_SUBSCRIPTION', properties: { agentIdentity: '@alice', trigger: 'SESSION_ROTATE', status: 'active' } });
+
+            await expect(MailboxService.addMessage({ ...handover, wakeAt: 'tomorrow' })).rejects.toThrow(/Invalid wakeAt/);
+            expect((await MailboxService.listMessages({ status: 'all' })).messages).toEqual([]);
+
+            const { messageId } = await MailboxService.addMessage({ ...handover, wakeAt: String(Date.parse(wakeAt)), wakeEarly: false });
+
+            expect(GraphService.db.nodes.get(messageId).properties).toMatchObject({ wakeAt, wakeEarly: false });
+        });
     });
 
     test('#1250 addMessage rejects every wakeSuppressed direct message to a peer — the operator rule of 2026-10-24 retires the awareness carve-out', async () => {
@@ -7179,7 +7197,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                 nodesBefore       = db.nodes.count,
                 edgesBefore       = db.edges.count,
                 origAdjacentNodes = db.getAdjacentNodes.bind(db);
-            let adjacentCalls     = 0;
+            let adjacentCalls = 0;
             db.getAdjacentNodes   = (...args) => {
                 adjacentCalls++;
                 return origAdjacentNodes(...args)

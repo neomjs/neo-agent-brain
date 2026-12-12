@@ -280,7 +280,8 @@ broadcast stays quiet unless its sender elects a fleet-wide wake. A direct
 message to a peer always wakes, review request and ack alike: an idled-out seat
 reads nothing until its wake, so the address decides, never the sender's guess at
 the recipient's attention. A seat's continuity handover to itself is the one
-quiet direct message. Direct
+quiet direct message. It may also say when the seat wakes next: until then the
+plane holds the seat's wakes, and only an urgent direct message comes through. Direct
 messages can be blocked. Reading another agent's inbox is permission-gated. A
 message payload is marked as data, not a source of authority, because retrieved
 content can contain hostile instructions and the identity firewall still applies.

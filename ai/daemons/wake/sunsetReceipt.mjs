@@ -1,5 +1,12 @@
-import {activeWakeSubscriptionStatusSql}                from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
-import {SUNSET_SUCCESSOR_TAG, TERMINAL_ROTATION_STATES} from './sessionRotation.mjs';
+import {activeWakeSubscriptionStatusSql} from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
+import {
+    SUNSET_SUCCESSOR_TAG,
+    TERMINAL_ROTATION_STATES,
+    WAKE_BY_OPERATOR,
+    holdsWakes,
+    isAsleep,
+    parseWakeAt
+} from './sessionRotation.mjs';
 
 /**
  * @module ai/daemons/wake/sunsetReceipt
@@ -13,6 +20,12 @@ import {SUNSET_SUCCESSOR_TAG, TERMINAL_ROTATION_STATES} from './sessionRotation.
  * @see ai/daemons/wake/sessionRotation.mjs
  * @see ai/daemons/orchestrator/scheduling/sessionRotation.mjs
  */
+
+/**
+ * The tag that makes a message to oneself a sunset handover.
+ * @type {String}
+ */
+export const SUNSET_HANDOVER_TAG = 'sunset-protocol-handover';
 
 /** @summary A message id without its `MESSAGE:` prefix, so a marker's `inReplyTo` matches in either form. */
 const bareMessageId = id => String(id ?? '').replace(/^MESSAGE:/, '');
@@ -71,11 +84,105 @@ export function writerStamp({writerKey, writerTurn} = {}) {
 }
 
 /**
+ * @summary What a seat's own sunset message keeps beside its text: the Memory Core session that sent it, and the wake
+ * time its handover names.
+ *
+ * Every refusal happens here, while the session that can correct it still runs: a wake time on any other message, one
+ * the clock cannot meet, and one for a seat without a rotation route, which the plane could never wake.
+ * @param {Object} db Open `better-sqlite3` handle on the graph store.
+ * @param {Object} message
+ * @param {String} message.from Canonical sender.
+ * @param {String} message.to Canonical recipient.
+ * @param {String[]} message.taggedConcepts
+ * @param {String|null} [message.serverSessionId] The request's Memory Core session.
+ * @param {String} [message.wakeAt] {@link parseWakeAt}'s `value`.
+ * @param {Boolean} [message.wakeEarly] `false` when no message may wake the seat before `wakeAt`.
+ * @param {Number} message.now The plane's clock.
+ * @returns {{originSessionId?: String, wakeAt?: String, wakeEarly?: Boolean}}
+ */
+export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId, wakeAt: requested, wakeEarly, now}) {
+    const own        = from === to,
+          isHandover = own && taggedConcepts.includes(SUNSET_HANDOVER_TAG),
+          session    = serverSessionId && (isHandover || own && taggedConcepts.includes(SUNSET_SUCCESSOR_TAG)) ? {originSessionId: serverSessionId} : {};
+
+    if (requested === undefined && wakeEarly === undefined) return session;
+
+    if (!isHandover) {
+        throw new Error(`wakeAt and wakeEarly belong to your own sunset handover: a message to yourself tagged '${SUNSET_HANDOVER_TAG}'.`)
+    }
+
+    const wakeAt = requested === undefined ? null : parseWakeAt(requested, now);
+
+    if (wakeEarly !== undefined && (!wakeAt || wakeAt === WAKE_BY_OPERATOR)) {
+        throw new Error('wakeEarly needs a wakeAt time: without one, no message can be early.')
+    }
+
+    if (!getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === from)) {
+        throw new Error(`The plane cannot open ${from}'s next session: the seat has no rotation route, so nothing would wake it. Send the handover without wakeAt.`)
+    }
+
+    return {...session, wakeAt, ...(wakeEarly === false ? {wakeEarly} : {})}
+}
+
+/**
+ * How many of a seat's newest messages {@link receiptReadStart} searches: three times the most any seat sent within one
+ * lookback (160, 30 days to 2026-12-12).
+ * @type {Number}
+ */
+const READ_START_SEARCH_LIMIT = 500;
+
+/**
+ * @summary Where a receipt read starts: the caller's lookback, counted from a handover older than it that still decides.
+ *
+ * A wake time may lie further ahead than any lookback reaches back, so two handovers can be older than the range and
+ * decide in it. One is the seat's newest self-message while its seat still sleeps: it is the receipt. The other is the
+ * last self-message before the range when its rotation was requested inside it: that request starts the minimum interval,
+ * may still be open, and makes the next handover's writer prove its close. What decides about either (the turn that
+ * wrote it, a predecessor's marker) lies before it, so the lookback counts from its `sentAt`.
+ * @param {Object} db Open `better-sqlite3` handle on the graph store.
+ * @param {String} identity Canonical `@<identity>`.
+ * @param {Object} options
+ * @param {String} options.sinceIso The caller's lookback.
+ * @param {String} options.nowIso
+ * @returns {String}
+ */
+function receiptReadStart(db, identity, {sinceIso, nowIso}) {
+    const own = db.prepare(`
+              SELECT json_extract(data, '$.properties.to')                          AS recipient,
+                     json_extract(data, '$.properties.sentAt')                      AS sentAt,
+                     json_extract(data, '$.properties.wakeAt')                      AS wakeAt,
+                     json_extract(data, '$.properties.taggedConcepts')              AS tags,
+                     json_extract(data, '$.properties.sessionRotation.state')       AS state,
+                     json_extract(data, '$.properties.sessionRotation.requestedAt') AS requestedAt
+              FROM Nodes
+              WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.from') = ?
+              ORDER BY json_extract(data, '$.properties.sentAt') DESC
+              LIMIT ${READ_START_SEARCH_LIMIT}
+          `).iterate(identity),
+          lookbackMs = Date.parse(nowIso) - Date.parse(sinceIso),
+          reachFor   = sentAt => new Date(Math.min(Date.parse(sinceIso), Date.parse(sentAt) - lookbackMs)).toISOString();
+
+    let start = null;
+
+    for (const {recipient, sentAt, wakeAt, tags, state, requestedAt} of own) {
+        if (recipient !== identity || tags?.includes(`"${SUNSET_SUCCESSOR_TAG}"`)) continue;
+
+        start ??= wakeAt && !TERMINAL_ROTATION_STATES.includes(state) ? reachFor(sentAt) : sinceIso;
+
+        if (sentAt < start) return requestedAt >= start ? reachFor(sentAt) : start
+    }
+
+    return start ?? sinceIso
+}
+
+/**
  * @summary The plane's whole read of one seat's sunset receipt, for the rotation lane and the wake hold.
  *
  * The receipt is the seat's NEWEST self-addressed message sent at or after `sinceIso`, successor markers
  * aside, and only when that message is a sunset handover: any newer self-message that is not one (a
  * rescinding note) turns the rotation off. A seat that wrote no self-message in the range has no receipt.
+ * A handover whose seat still sleeps stays the receipt however old it is, and one whose rotation was requested in the
+ * range still counts as the previous one ({@link receiptReadStart}).
  * An amendment is no new receipt: a handover sent while an earlier one's rotation was open (requested,
  * not yet settled) and before that rotation's first successor marker folds into it. An open rotation
  * is returned before any later receipt, so a later handover never strands it. The successor is the
@@ -114,14 +221,19 @@ export function writerStamp({writerKey, writerTurn} = {}) {
  * of its turn carry the hook's writer stamp, that save is the close whatever session it came under, and the
  * prompt and liveness evidence is re-read against it. Without the stamp, the reading above stands.
  *
+ * **A prompt in the writer's own session starts no sleeping seat.** Before a wake time, the old session may still
+ * answer a person ("good night"); that is no fresh session, and reading it as one would cancel the wake time with
+ * nobody told. The writer's key tells the two apart, so without a stamp any prompt counts.
+ *
  * @param {Object} db Open `better-sqlite3` handle on the graph store.
  * @param {String} identity Canonical `@<identity>`.
  * @param {Object} options
- * @param {String} options.sinceIso Oldest `sentAt` a receipt may carry.
+ * @param {String} options.sinceIso Oldest `sentAt` a receipt may carry, unless its seat still sleeps.
  * @param {String} [options.nowIso=new Date().toISOString()] The clock a live turn is read against.
  * @returns {Object|null} `{receipt, oldSessionId, successor, promptedTurnAt, liveTurnUntil, writerClosedAt,
  * lastRequestedAt, predecessor}`, or `null` without a receipt. `receipt` is `{id, sentAt, focusItemsReceipt,
- * sessionRotation}`; `successor` is the marker's `{id, sentAt}` or `null`, and names no session, since
+ * sessionRotation, wakeAt, wakeEarly}`: `wakeAt` is the handover's wake time or `null`, and `wakeEarly` whether a
+ * message may wake the seat before it; `successor` is the marker's `{id, sentAt}` or `null`, and names no session, since
  * the marker carries no sender session and a memory saved after it may be another session's;
  * `liveTurnUntil` is the latest `expiresAt` among the unexpired active intervals while the receipt's
  * turn has no close, else `null`; `writerClosedAt` is that close, else `null`; `lastRequestedAt` is the
@@ -129,8 +241,9 @@ export function writerStamp({writerKey, writerTurn} = {}) {
  * OTHER self-messages in the range; `predecessor` is `{successorAt}` for a receipt sent after a requested
  * rotation's successor marker, else `null`.
  */
-export function readSunsetReceipt(db, identity, {sinceIso, nowIso = new Date().toISOString()}) {
+export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso = new Date().toISOString()}) {
     const bare     = identity.replace(/^@/, ''),
+          sinceIso = receiptReadStart(db, identity, {sinceIso: lookbackIso, nowIso}),
           messages = db.prepare(`
               SELECT id, data FROM Nodes
               WHERE id LIKE 'MESSAGE:%'
@@ -140,7 +253,7 @@ export function readSunsetReceipt(db, identity, {sinceIso, nowIso = new Date().t
               ORDER BY json_extract(data, '$.properties.sentAt') DESC, id DESC
           `).all(sinceIso, identity, bare, identity, bare).map(row => ({id: row.id, properties: JSON.parse(row.data).properties || {}})),
           isMarker   = message => !!message.properties.taggedConcepts?.includes(SUNSET_SUCCESSOR_TAG),
-          isHandover = message => !!message.properties.taggedConcepts?.includes('sunset-protocol-handover'),
+          isHandover = message => !!message.properties.taggedConcepts?.includes(SUNSET_HANDOVER_TAG),
           notes      = messages.filter(message => !isMarker(message)),
           newest     = notes[0];
 
@@ -197,9 +310,10 @@ export function readSunsetReceipt(db, identity, {sinceIso, nowIso = new Date().t
 
     // The node id is `AGENT_TURN_PRESENCE:<identity>:<turnId>`, so a key range on the primary index
     // reads one seat's intervals without scanning every seat's.
-    const turnRange = [`AGENT_TURN_PRESENCE:${identity}:`, `AGENT_TURN_PRESENCE:${identity};`],
-          {sentAt}  = receipt.properties,
-          memory    = db.prepare(`
+    const turnRange        = [`AGENT_TURN_PRESENCE:${identity}:`, `AGENT_TURN_PRESENCE:${identity};`],
+          {sentAt, wakeAt} = receipt.properties,
+          ownKey           = wakeAt ? writerStamp(receipt.properties).writerKey : null,
+          memory           = db.prepare(`
               SELECT json_extract(data, '$.properties.sessionId') AS sessionId
               FROM Nodes
               WHERE json_extract(data, '$.label') = 'AGENT_MEMORY'
@@ -239,7 +353,7 @@ export function readSunsetReceipt(db, identity, {sinceIso, nowIso = new Date().t
                                   .map(row => row.lastProgressAt).sort()[0] || null,
           liveUntil    = closedAt ? null : intervals.filter(row => row.status === 'active' && row.expiresAt > nowIso)
                                                     .map(row => row.expiresAt).sort().at(-1) || null,
-          prompted     = intervals.filter(row => !row.nonce).flatMap(row => {
+          prompted     = intervals.filter(row => !row.nonce && !(ownKey && row.writerKey === ownKey)).flatMap(row => {
               if (!closedAt) return liveUntil || !(row.startedAt > sentAt) ? [] : [row.startedAt];
 
               const writersTail = row.status === 'terminal' && savedBy(row.lastProgressAt);
@@ -259,7 +373,9 @@ export function readSunsetReceipt(db, identity, {sinceIso, nowIso = new Date().t
             id               : receipt.id,
             sentAt,
             focusItemsReceipt: receipt.properties.focusItemsReceipt ?? parseFocusItemsReceipt(receipt.properties.subject) ?? 'missing',
-            sessionRotation  : receipt.properties.sessionRotation ?? null
+            sessionRotation  : receipt.properties.sessionRotation ?? null,
+            wakeAt           : wakeAt ?? null,
+            wakeEarly        : wakeAt !== WAKE_BY_OPERATOR && receipt.properties.wakeEarly !== false
         },
         oldSessionId,
         successor      : marker ? {id: marker.id, sentAt: marker.properties.sentAt, originSessionId: marker.properties.originSessionId ?? null} : null,
@@ -286,7 +402,8 @@ export function readSunsetReceipt(db, identity, {sinceIso, nowIso = new Date().t
  * interval of the same writer key that started at or before the writer's turn (`startedAt <= ownStart`) is
  * history whatever its last progress (covering async `PostToolUse` settlement across turns), while a
  * different-key or unstamped interval holds the release from `ownStart` onward and one last seen before the
- * writer's turn began is history.
+ * writer's turn began is history. For a handover with a wake time, the writer key's later turns are no prompts
+ * either ({@link readSunsetReceipt}); one still open at that time is live and holds the release.
  *
  * Anything short of that, a missing stamp included, returns `null` and the reading stays today's.
  * @param {Object} db Open `better-sqlite3` handle on the graph store.
@@ -335,9 +452,10 @@ export function releaseByWriterStamp(db, identity, {receipt, predecessorMarker, 
     }
 
     const wakeTurns  = new Set(intervals.filter(row => row.nonce && row.turnId).map(row => row.turnId)),
-          laterWrite = writes.filter(write => write.at > sentAt && write.writerTurn !== turn && !wakeTurns.has(write.writerTurn)).map(write => write.at),
+          startsSeat = row => !receipt.properties.wakeAt || writerStamp(row).writerKey !== key,
+          laterWrite = writes.filter(write => write.at > sentAt && write.writerTurn !== turn && !wakeTurns.has(write.writerTurn) && startsSeat(write)).map(write => write.at),
           others     = intervals.filter(row => !row.nonce && row.turnId !== turn),
-          laterTurn  = others.flatMap(row => [
+          laterTurn  = others.filter(startsSeat).flatMap(row => [
               ...(row.startedAt > sentAt ? [row.startedAt] : []),
               ...(Date.parse(row.lastProgressAt) > Date.parse(closedAt) + WRITER_CLOSE_SKEW_MS ? [row.lastProgressAt] : [])
           ]),
@@ -355,6 +473,33 @@ export function releaseByWriterStamp(db, identity, {receipt, predecessorMarker, 
             && !(writerStamp(row).writerKey === key && row.startedAt <= ownStart)
         ).map(row => row.expiresAt).sort().at(-1) || null
     }
+}
+
+/**
+ * @summary The message that wakes a sleeping seat before its time: the earliest unread high-priority direct
+ * message to it. One its sender suppressed asks for no wake, so it waits like any other.
+ * @param {Object} db
+ * @param {String} identity Canonical `@<identity>`.
+ * @param {Object} options
+ * @param {String} options.sinceIso How far back an unread message counts: one that arrived while the seat wrote
+ *   its handover has no other reader before the wake time.
+ * @returns {{id: String, sentAt: String}|null}
+ */
+export function readEarlyWaker(db, identity, {sinceIso}) {
+    return db.prepare(`
+        SELECT id, json_extract(data, '$.properties.sentAt') AS sentAt
+        FROM Nodes
+        WHERE id LIKE 'MESSAGE:%'
+          AND json_extract(data, '$.properties.sentAt') >= ?
+          AND json_extract(data, '$.properties.to') = ?
+          AND json_extract(data, '$.properties.from') <> ?
+          AND json_extract(data, '$.properties.priority') = 'high'
+          AND COALESCE(json_extract(data, '$.properties.wakeSuppressed'), 0) = 0
+          AND json_extract(data, '$.properties.readAt') IS NULL
+          AND json_extract(data, '$.properties.archivedAt') IS NULL
+        ORDER BY json_extract(data, '$.properties.sentAt') ASC
+        LIMIT 1
+    `).get(sinceIso, identity, identity) ?? null
 }
 
 /**
@@ -393,6 +538,41 @@ export function getActiveSessionRotateRoutes(db) {
           AND json_extract(data, '$.properties.trigger') = 'SESSION_ROTATE'
           AND ${activeWakeSubscriptionStatusSql()}
     `).all().map(row => ({id: row.id, properties: JSON.parse(row.data).properties || {}}))
+}
+
+/** @summary A seat's receipt inside one rotation window. */
+const readRecentReceipt = (db, identity, {now, windowMs}) =>
+    readSunsetReceipt(db, identity, {sinceIso: new Date(now - windowMs).toISOString(), nowIso: new Date(now).toISOString()});
+
+/**
+ * @summary Whether the plane holds a seat's wakes for its session rotation ({@link holdsWakes}). Every seat's
+ * listener asks on each poll, so a seat without a rotation route is answered before its receipt is read.
+ * @param {Object} db
+ * @param {String} identity Canonical `@<identity>`.
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {Boolean}
+ */
+export function holdsSeatWakes(db, identity, {now, windowMs}) {
+    const hasRotationRoute = getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === identity);
+
+    return hasRotationRoute && holdsWakes({hasRotationRoute, read: readRecentReceipt(db, identity, {now, windowMs}), now, windowMs})
+}
+
+/**
+ * @summary The seats that sleep on purpose, with their wake times.
+ * @param {Object} db
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {Object} Identity → a UTC ISO time, or {@link WAKE_BY_OPERATOR}.
+ */
+export function readSleepingSeats(db, {now, windowMs}) {
+    return Object.fromEntries(getActiveSessionRotateRoutes(db)
+        .map(route => [route.properties.agentIdentity, readRecentReceipt(db, route.properties.agentIdentity, {now, windowMs})])
+        .filter(([, read]) => isAsleep(read, now))
+        .map(([identity, read]) => [identity, read.receipt.wakeAt]))
 }
 
 /**

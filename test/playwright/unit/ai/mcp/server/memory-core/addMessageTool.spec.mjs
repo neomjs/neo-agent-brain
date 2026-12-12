@@ -47,6 +47,8 @@ test.describe('Memory Core add_message tool boundary (#1739)', () => {
                 createFacade({resolveTransport: () => transport}).callTool('add_message', {
                     to             : '@neo-rotation-seat', subject: '[sunset]', body: 'handover', wakeSuppressed: true,
                     taggedConcepts : ['sunset-protocol-handover'],
+                    wakeAt         : '2026-11-16T06:00:00Z',
+                    wakeEarly      : false,
                     serverSessionId: 'session-forged'
                 })
             )
@@ -56,6 +58,7 @@ test.describe('Memory Core add_message tool boundary (#1739)', () => {
 
         for (const {args, options} of calls) {
             expect(options).toEqual({deferProjection: true, serverSessionId: 'session-writer'});
+            expect(args).toMatchObject({wakeAt: '2026-11-16T06:00:00Z', wakeEarly: false});
             expect(Object.hasOwn(args, 'serverSessionId')).toBe(false)
         }
     });
