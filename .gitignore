@@ -45,6 +45,7 @@ sent-to-cull.jsonl
 # Unanchored on purpose: this repository grows a nested `cloud/` package, so a leading slash
 # would ignore only the root installation and track the nested one.
 node_modules
+/cloud/neo-agent-brain-head.tgz
 /dist
 /tmp
 

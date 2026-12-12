@@ -39,9 +39,13 @@ npm run agent-preflight
 ```
 
 The integration suites exercise live cross-service composition and parity contracts when a local or containerized
-service stack is available:
+service stack is available. They build their images from the Brain installed in `cloud/`, so the first three lines put
+your own commit there:
 
 ```bash
+(cd cloud && npm ci)
+git archive --format=tar.gz --prefix=package/ --output=cloud/neo-agent-brain-head.tgz HEAD
+(cd cloud && npm install --no-save --package-lock=false ./neo-agent-brain-head.tgz)
 npm run test-integration-unified   # unified service integration suite
 npm run test-integration-parity    # Host-Edge / Container-Cloud parity suite
 ```

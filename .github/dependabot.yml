@@ -49,6 +49,14 @@ updates:
         # a pattern naming an absent package reads as a governing rule while governing nothing.
         exclude-patterns: ["neo-agent-skills", "better-sqlite3", "chromadb"]
 
+  # `cloud/package.json` names this repository's `dev`. Its lock names the commit, and only this entry
+  # moves it. Weekly, because `dev` always has a newer commit and every move is a full CI run.
+  - package-ecosystem: npm
+    directory: "/cloud"
+    schedule:
+      interval: cron
+      cronjob: "30 4 * * 1"
+
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

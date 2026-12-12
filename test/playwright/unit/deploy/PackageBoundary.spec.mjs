@@ -167,17 +167,12 @@ test('the Cloud package owns its manifest, lock, dependencies, and commands inde
     expect(cloudRootLock.version).toBe(cloudManifest.version);
     expect(cloudRootLock.dependencies).toEqual(cloudManifest.dependencies);
 
-    // The cloud manifest is the Brain tier PLUS the two org packages — a superset by design, not a
-    // copy of the loader's `BRAIN_TIER_PACKAGES`. Collapsing it to the tier would shrink this guard.
-    expect(Object.keys(cloudManifest.dependencies).sort()).toEqual([
-        'better-sqlite3',
-        'chromadb',
-        'neo-agent-brain',
-        'neo-agent-skills'
-    ]);
+    // One dependency: the Brain's own manifest decides every other version, so no second copy can fall behind it
+    expect(cloudManifest.dependencies).toEqual({'neo-agent-brain': 'github:neomjs/neo-agent-brain#dev'});
 
-    for (const [name, coordinate] of Object.entries(cloudManifest.dependencies)) {
-        expect(coordinate, name).not.toMatch(/^(?:file:|link:|workspace:)|\.\.\//)
+    // The scripts rebuild the first and call the commands of the other two, so npm has to hoist them
+    for (const name of ['better-sqlite3', 'chromadb', 'neo-agent-skills']) {
+        expect(cloudLock.packages).toHaveProperty([`node_modules/${name}`])
     }
 
     expect(Object.keys(cloudManifest.scripts).sort()).toEqual(CLOUD_SCRIPT_KEYS.sort());
@@ -199,6 +194,12 @@ test('the Cloud package owns its manifest, lock, dependencies, and commands inde
         expect(command, key).not.toContain('docker compose');
         expect(command, key).not.toContain('deploy/cloud')
     }
+});
+
+test('Dependabot moves the Brain commit that the Cloud lock names (#2354)', () => {
+    const {updates} = loadYaml(fs.readFileSync(path.join(repoRoot, '.github/dependabot.yml'), 'utf8'));
+
+    expect(updates).toContainEqual(expect.objectContaining({'package-ecosystem': 'npm', directory: '/cloud'}))
 });
 
 test('every Compose build and non-dev bind resolves inside its owning deployment or test fixture', () => {
