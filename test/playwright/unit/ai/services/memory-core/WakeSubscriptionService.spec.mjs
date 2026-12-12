@@ -1970,6 +1970,37 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
     });
 
+    test('a watermark older than the kept log is answered with the unread mail, not with a silent gap (#2342)', async () => {
+        const {subscriptionId} = insertDurableSubscription({trigger: 'SENT_TO_ME', harnessTarget: 'mcp-notifications'});
+        const sqlite           = GraphService.db.storage.db;
+        const head             = () => sqlite.prepare('SELECT MAX(log_id) FROM GraphLog').pluck().get();
+        const ask              = (action, sinceLogId) => RequestContextService.run({agentIdentityNodeId: '@alice'},
+            () => WakeSubscriptionService[action]({subscriptionId, sinceLogId}));
+        const before = head();
+
+        GraphService.upsertNode({id: 'MESSAGE:below-the-tail', type: 'MESSAGE', properties: {subject: 'sent while the seat was away', author: '@bob'}});
+        GraphService.linkNodes('MESSAGE:below-the-tail', '@alice', 'SENT_TO', 1, {});
+
+        // What a compaction leaves: only rows newer than the message's.
+        const lastDeleted = head();
+        GraphService.upsertNode({id: '@bob', type: 'AGENT', name: 'Bob', properties: {}});
+        sqlite.prepare('DELETE FROM GraphLog WHERE log_id <= ?').run(lastDeleted);
+
+        const polled = await ask('pollDigest', before);
+
+        expect(polled.pending).toBe(1);
+        expect(polled.digest).toContain('sent while the seat was away');
+        expect(polled.watermark).toBe(head());
+
+        const replayed = await ask('resync', before);
+
+        expect(replayed.eventsReplayed).toBe(1);
+        expect(replayed.lastLogId).toBe(head());
+
+        // The log still follows on from the last deleted row, so a client that stopped exactly there walks and misses nothing.
+        expect((await ask('pollDigest', lastDeleted)).pending).toBe(0);
+    });
+
       // ---- walk-bound falsifiers: the walk must be bounded, and must not drop the recent end ----
       // Each arm is written to FAIL when its bound is removed. No other test here seeds a GraphLog
       // larger than one page, which is exactly why the unbounded reads survived a green suite.

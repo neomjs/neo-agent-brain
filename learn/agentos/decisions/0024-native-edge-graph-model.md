@@ -76,8 +76,8 @@ remain cache-invalidation pointers; they never prove a Task transition and wake 
 re-read a mutable `MESSAGE` snapshot to manufacture one. The typed row is neither a node class nor an
 edge class, so `PROTECTED_EDGE_TYPES` is inapplicable. Its fact identity is append-only through the
 unique `event_id`, surfaced to wake consumers as stable `sourceEventId` while ADR 0002's transport
-`eventId` remains unique per emission; physical retention/compaction remains the separate
-consumer-watermark policy of #12329 rather than Hebbian edge decay.
+`eventId` remains unique per emission; physical retention is the fixed tail of ADR 0002 §6.1.6
+(`compactGraphLog.mjs`), never Hebbian edge decay.
 
 > **Amended by ADR 0033 (the direction contract):** registers the `EVOLUTION_GOAL` node class
 > (generalizing `BUSINESS_GOAL` — shared schema family, canonical-id minted) and the

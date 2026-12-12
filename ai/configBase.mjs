@@ -2280,9 +2280,9 @@ class ConfigBase extends ConfigProvider {
                 },
                 /**
                  * GraphLog compaction policy. The scheduled lane invokes the existing
-                 * `compactGraphLog.mjs --apply` maintenance script; the script owns retention
-                 * safety and cursor handling. `vacuum` stays explicit because SQLite VACUUM is
-                 * heavier than logical GraphLog compaction and physically rewrites the DB file.
+                 * `compactGraphLog.mjs --apply` maintenance script; the script owns how many rows
+                 * stay. `vacuum` stays explicit because SQLite VACUUM is heavier than logical
+                 * GraphLog compaction and physically rewrites the DB file.
                  * @type {Object}
                  */
                 graphLogCompaction: {

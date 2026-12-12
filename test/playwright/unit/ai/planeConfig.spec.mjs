@@ -533,27 +533,6 @@ test.describe('assertPlaneCoherence — the F-invariant, both branches', () => {
     });
 });
 
-test.describe('wakeDaemon watermark formulas — reactive derivation from the resolved dataDir', () => {
-    // Pure-function tests: formulas are static config, callable with a constructed `data`
-    // snapshot — no provider instance, no singleton mutation (the B4 discipline by construction).
-    const syncIdFormula = McConfigBase.config.formulas['wakeDaemon.bridgeLastSyncIdPath'];
-    const cursorFormula = McConfigBase.config.formulas['wakeDaemon.wakeSubscriptionLiveCursorPath'];
-
-    test('derive from the RESOLVED dataDir when no override is set — relocation moves the watermarks', () => {
-        const data = {wakeDaemon: {bridgeLastSyncIdPathOverride: null, wakeSubscriptionLiveCursorPathOverride: null, dataDir: '/relocated/wake-daemon'}};
-
-        expect(syncIdFormula(data)).toBe(path.join('/relocated/wake-daemon', 'lastSyncId'));
-        expect(cursorFormula(data)).toBe(path.join('/relocated/wake-daemon', 'wakeSubscriptionLiveCursor'))
-    });
-
-    test('explicit override leaves win over the derivation', () => {
-        const data = {wakeDaemon: {bridgeLastSyncIdPathOverride: '/pins/lastSyncId', wakeSubscriptionLiveCursorPathOverride: '/pins/cursor', dataDir: '/relocated/wake-daemon'}};
-
-        expect(syncIdFormula(data)).toBe('/pins/lastSyncId');
-        expect(cursorFormula(data)).toBe('/pins/cursor')
-    });
-});
-
 test.describe('member coherence — a partially-moved plane fails closed', () => {
     const anchorRoot = '/anchor/.neo-ai-data';
 

@@ -1,6 +1,4 @@
 import crypto                                                                                   from 'crypto';
-import fs                                                                                       from 'fs-extra';
-import path                                                                                     from 'path';
 import Base                                                                                     from 'neo.mjs/src/core/Base.mjs';
 import GraphService                                                                             from './GraphService.mjs';
 import IdentityPublicationService                                                               from './IdentityPublicationService.mjs';
@@ -266,12 +264,6 @@ class WakeSubscriptionService extends Base {
     liveCursor = 0
 
     /**
-     * @member {String} liveCursorStateFile
-     * @protected
-     */
-    liveCursorStateFile = AiConfig.wakeDaemon.wakeSubscriptionLiveCursorPath
-
-    /**
      * Sets the initial live cursor to the current graph log head to prevent
      * replaying historical events on boot.
      */
@@ -439,40 +431,12 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Advances the in-process GraphLog cursor and mirrors it to an operator-readable file.
-     *
-     * The file is the durable watermark consumed by `ai:compact-graphlog`; it is intentionally
-     * outside the graph so persisting the cursor does not recursively append another GraphLog row.
-     *
+     * @summary Advances the in-process GraphLog cursor.
      * @param {Number} logId
      * @protected
      */
     _setLiveCursor(logId) {
-        const next = Number.isFinite(Number(logId)) ? Number(logId) : 0;
-
-        this.liveCursor = next;
-        this._persistLiveCursor();
-    }
-
-    /**
-     * @summary Persists the WakeSubscriptionService GraphLog cursor for maintenance compaction.
-     *
-     * Unit tests skip the default repo-local state write unless they provide an explicit
-     * `NEO_AI_WAKE_SUBSCRIPTION_CURSOR_FILE` override.
-     *
-     * @protected
-     */
-    _persistLiveCursor() {
-        if (process.env.UNIT_TEST_MODE === 'true' && !process.env.NEO_AI_WAKE_SUBSCRIPTION_CURSOR_FILE) {
-            return;
-        }
-
-        try {
-            fs.ensureDirSync(path.dirname(this.liveCursorStateFile));
-            fs.writeFileSync(this.liveCursorStateFile, String(this.liveCursor), 'utf8');
-        } catch (e) {
-            logger.warn(`[WakeSubscription] Failed to persist live cursor at ${this.liveCursorStateFile}`, e);
-        }
+        this.liveCursor = Number.isFinite(Number(logId)) ? Number(logId) : 0;
     }
 
     /**
@@ -2350,6 +2314,12 @@ class WakeSubscriptionService extends Base {
         if (!storage?.getDeltaLog) {
             logger.warn('[WakeSubscription] GraphLog storage unavailable; returning an empty event collection.');
             return {events: [], lastLogId: sinceLogId};
+        }
+
+        // GraphLog keeps only its newest rows (`compactGraphLog.mjs`). A walk from a watermark below them would skip
+        // the deleted ones without a word, so it gets the watermark-less answer: current unread mail, and the head.
+        if (sinceLogId > 0 && sinceLogId < storage.getOldestLogId() - 1) {
+            return {events: this._collectCurrentUnreadEvents(subscription), lastLogId: this._getSnapshotHead()};
         }
 
         const events = [];

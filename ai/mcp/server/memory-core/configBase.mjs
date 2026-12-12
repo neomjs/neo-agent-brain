@@ -268,18 +268,10 @@ class ConfigBase extends ConfigProvider {
                 useTestHarness : leaf(false, 'NEO_TEST_CONFIG_TEMPLATES', 'boolean')
             },
             /**
-             * Durable wake-daemon watermarks consumed by GraphLog maintenance. `dataDir` derives
-             * from the declared plane anchor; the two watermark paths consumers read
-             * (`bridgeLastSyncIdPath` / `wakeSubscriptionLiveCursorPath`) are formulas (below)
-             * deriving from the RESOLVED `dataDir` — relocating the daemon dir via
-             * `NEO_AI_DAEMON_DIR` moves the watermarks with it (children of a relocatable parent
-             * are genuinely computed values, so formulas, not static joins), while each watermark
-             * keeps its explicit override leaf.
+             * The wake daemon's state directory, derived from the declared plane anchor.
              */
             wakeDaemon: {
-                dataDir                               : leaf(path.resolve(planeDataRoot, 'wake-daemon'), 'NEO_AI_DAEMON_DIR', 'string', {planeMember: true}),
-                bridgeLastSyncIdPathOverride          : leaf(null, 'NEO_BRIDGE_LAST_SYNC_ID_PATH', 'string'),
-                wakeSubscriptionLiveCursorPathOverride: leaf(null, 'NEO_AI_WAKE_SUBSCRIPTION_CURSOR_FILE', 'string')
+                dataDir: leaf(path.resolve(planeDataRoot, 'wake-daemon'), 'NEO_AI_DAEMON_DIR', 'string', {planeMember: true})
             },
             /**
              * Turn-presence interval writer configuration.
@@ -1074,12 +1066,7 @@ class ConfigBase extends ConfigProvider {
             // The active handoff path follows the effective unit-or-Playwright storage selector.
             'handoffFilePath': data => data.storagePaths.useTestDatabase ? data.handoffFilePathTest : data.handoffFilePathProd,
             // The active route-attribution ledger dir follows the same test-storage selector.
-            'goldenPathRouteAttributionLedgerDir': data => data.storagePaths.useTestDatabase ? data.goldenPathRouteAttributionLedgerDirTest : data.goldenPathRouteAttributionLedgerDirProd,
-            // Wake-daemon watermark paths: explicit override leaf when set, else derived from the
-            // RESOLVED daemon dataDir — the cascade the prior module-scope env read provided at
-            // load time, now reactive (relocating `wakeDaemon.dataDir` moves both watermarks).
-            'wakeDaemon.bridgeLastSyncIdPath'          : data => data.wakeDaemon.bridgeLastSyncIdPathOverride ?? path.join(data.wakeDaemon.dataDir, 'lastSyncId'),
-            'wakeDaemon.wakeSubscriptionLiveCursorPath': data => data.wakeDaemon.wakeSubscriptionLiveCursorPathOverride ?? path.join(data.wakeDaemon.dataDir, 'wakeSubscriptionLiveCursor')
+            'goldenPathRouteAttributionLedgerDir': data => data.storagePaths.useTestDatabase ? data.goldenPathRouteAttributionLedgerDirTest : data.goldenPathRouteAttributionLedgerDirProd
         }
     }
 }

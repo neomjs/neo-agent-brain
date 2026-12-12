@@ -1,595 +1,147 @@
 // Bootstrap Neo namespace BEFORE importing runtime config; `ConfigProvider` consumes core utilities
 // through `Neo.gatekeep()` / `Neo.isObject()` once the config module is loaded.
-import Neo       from 'neo.mjs/src/Neo.mjs';
-import * as core from 'neo.mjs/src/core/_export.mjs';
-import {Command} from 'commander';
-import Database  from 'better-sqlite3';
-import fs        from 'fs-extra';
-import path      from 'path';
-import {
-    activeWakeSubscriptionStatusSql,
-    WAKE_SUBSCRIPTION_DEFAULT_STATUS
-} from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
-import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
+import Neo                             from 'neo.mjs/src/Neo.mjs';
+import * as core                       from 'neo.mjs/src/core/_export.mjs';
+import {Command, InvalidArgumentError} from 'commander';
+import Database                        from 'better-sqlite3';
+import path                            from 'path';
+import {setTimeout as pause}           from 'node:timers/promises';
+import {isEntryModule}                 from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @module ai.scripts.maintenance.compactGraphLog
- * @summary Dry-run-first maintenance CLI for pruning consumed SQLite GraphLog rows.
+ * @summary Keeps the newest GraphLog rows and deletes the rest. A dry run unless `--apply` is given.
  *
- * `GraphLog` is the Native Edge Graph CDC table. Consumers advance by durable watermarks
- * (`WHERE log_id > watermark`), so rows at or below the minimum known live-consumer
- * watermark are replay-dead. This script computes that cutoff, blocks on unknown active
- * consumers, and deletes only under `--apply`.
+ * `GraphLog` is the Native Edge Graph's change log. A process starts reading it at the newest row when it boots, and a
+ * client that returns with a position older than the kept tail is answered from current state
+ * (`WakeSubscriptionService#_collectSubscriptionEvents`). So no reader needs an older row. The script does not ask where
+ * the readers are, because a client keeps its position to itself.
  *
  * Usage:
  *   node ai/scripts/maintenance/compactGraphLog.mjs
- *   node ai/scripts/maintenance/compactGraphLog.mjs --apply
  *   node ai/scripts/maintenance/compactGraphLog.mjs --apply --json
  *   node ai/scripts/maintenance/compactGraphLog.mjs --apply --vacuum
- *   node ai/scripts/maintenance/compactGraphLog.mjs --consumer-watermark remote=123456
  *
  * @see ai/graph/storage/SQLite.mjs
- * @see ai/daemons/wake/queries.mjs
  */
 
-export const DEFAULT_SAFETY_MARGIN_ROWS = 1000;
-
 /**
- * @summary Loads the runtime Memory Core config for CLI execution.
- * @returns {Promise<Object>}
+ * The tail must outlast the longest time a living process goes without reading the graph, because
+ * `Database#syncCache` takes a missing row for "nothing changed". This is about eight days at the highest growth
+ * measured, 634,000 rows a day.
+ * @type {Number}
  */
-export async function loadMemoryCoreConfig() {
-    return (await import('../../mcp/server/memory-core/config.mjs')).default;
-}
+export const DEFAULT_KEEP_ROWS = 5000000;
+
+const
+    BATCH_ROWS     = 50000,
+    BATCH_PAUSE_MS = 25;
 
 /**
- * @summary Resolves default compaction paths from a Memory Core config instance.
+ * @summary Deletes every GraphLog row older than the newest `keepRows`, in short transactions.
+ *
+ * SQLite has one write lock, and a writer that waits for it only polls. The pause between two transactions is what lets
+ * the Memory Core write while a long backlog goes.
  * @param {Object} options
- * @param {Object} options.aiConfig Runtime or template Memory Core config.
- * @returns {{dbPath:String, bridgeStateFile:String, wakeStateFile:String, safetyMarginRows:Number}}
+ * @param {String} options.dbPath
+ * @param {Number} [options.keepRows=DEFAULT_KEEP_ROWS]
+ * @param {Number} [options.batchRows=BATCH_ROWS] Rows one transaction deletes.
+ * @param {Boolean} [options.apply=false] Without it nothing is deleted.
+ * @param {Boolean} [options.vacuum=false] Rewrites the file afterwards, which blocks every writer until it is done.
+ * @returns {Promise<{success:Boolean, status:String, keepRows:Number, cutoffLogId:Number, eligibleRows:Number, deletedRows:Number}>}
  */
-export function getDefaultGraphLogCompactionOptions({aiConfig}) {
-    if (!aiConfig) {
-        throw new TypeError('aiConfig is required to resolve GraphLog compaction defaults.');
-    }
-
-    return {
-        dbPath          : aiConfig.storagePaths.graph,
-        bridgeStateFile : aiConfig.wakeDaemon.bridgeLastSyncIdPath,
-        wakeStateFile   : aiConfig.wakeDaemon.wakeSubscriptionLiveCursorPath,
-        safetyMarginRows: DEFAULT_SAFETY_MARGIN_ROWS
-    };
-}
-
-/**
- * @summary Parses a non-negative integer CLI value.
- * @param {String|Number} value
- * @param {String} name
- * @returns {Number}
- */
-export function parseNonNegativeInteger(value, name) {
-    const parsed = Number(value);
-
-    if (!Number.isInteger(parsed) || parsed < 0) {
-        throw new Error(`${name} must be a non-negative integer; received ${value}`);
-    }
-
-    return parsed;
-}
-
-/**
- * @summary Parses `name=logId` consumer-watermark CLI values.
- * @param {String} value
- * @returns {{name:String, watermark:Number}}
- */
-export function parseConsumerWatermark(value) {
-    const separator = value.indexOf('=');
-
-    if (separator <= 0 || separator === value.length - 1) {
-        throw new Error(`Consumer watermark must use name=logId shape; received ${value}`);
-    }
-
-    return {
-        name     : value.slice(0, separator),
-        watermark: parseNonNegativeInteger(value.slice(separator + 1), value.slice(0, separator))
-    };
-}
-
-/**
- * @summary Reads high-level GraphLog size and boundary stats.
- * @param {Object} options
- * @param {Database} options.db
- * @param {String} [options.dbPath]
- * @param {Object} [options.fsModule=fs]
- * @returns {Object}
- */
-export function getGraphLogStats({db, dbPath = null, fsModule = fs}) {
-    const row = db.prepare(`
-        SELECT
-            COUNT(*)    AS rowCount,
-            MIN(log_id) AS minLogId,
-            MAX(log_id) AS maxLogId
-        FROM GraphLog
-    `).get();
-
-    const pageSize     = db.pragma('page_size', {simple: true});
-    const pageCount    = db.pragma('page_count', {simple: true});
-    const freelist     = db.pragma('freelist_count', {simple: true});
-    const fileSize     = dbPath && fsModule.existsSync(dbPath) ? fsModule.statSync(dbPath).size : null;
-    const graphLogSize = db.prepare(`
-        SELECT COALESCE(SUM(pgsize), 0) AS bytes
-        FROM dbstat
-        WHERE name = 'GraphLog'
-    `).get()?.bytes ?? null;
-
-    return {
-        rowCount: row.rowCount || 0,
-        minLogId: row.minLogId || 0,
-        maxLogId: row.maxLogId || 0,
-        pageSize,
-        pageCount,
-        freelist,
-        fileSize,
-        graphLogSize
-    };
-}
-
-/**
- * @summary Reads the wake daemon's durable `lastSyncId` watermark.
- * @param {Object} options
- * @param {String} options.stateFile
- * @param {Number} options.latestLogId
- * @param {Object} [options.fsModule=fs]
- * @returns {{name:String, watermark:Number, source:String}}
- */
-export function readWakeDaemonWatermark({stateFile, latestLogId, fsModule = fs}) {
-    if (fsModule.existsSync(stateFile)) {
-        const raw = fsModule.readFileSync(stateFile, 'utf8').trim();
-
-        return {
-            name     : 'bridge-daemon',
-            watermark: parseNonNegativeInteger(raw || '0', 'bridge-daemon lastSyncId'),
-            source   : stateFile
-        };
-    }
-
-    // Mirrors wake daemon boot semantics: absent state starts at current GraphLog head.
-    return {
-        name     : 'bridge-daemon',
-        watermark: latestLogId,
-        source   : 'latest-log-id fallback (state file absent)'
-    };
-}
-
-/**
- * @summary Reads an optional durable WakeSubscriptionService live cursor.
- * @param {Object} options
- * @param {String} options.stateFile
- * @param {Object} [options.fsModule=fs]
- * @returns {{name:String, watermark:Number, source:String}|null}
- */
-export function readWakeSubscriptionWatermark({stateFile, fsModule = fs}) {
-    if (!fsModule.existsSync(stateFile)) return null;
-
-    const raw = fsModule.readFileSync(stateFile, 'utf8').trim();
-
-    return {
-        name     : 'wake-subscription-live-cursor',
-        watermark: parseNonNegativeInteger(raw || '0', 'wake-subscription-live-cursor'),
-        source   : stateFile
-    };
-}
-
-/**
- * @summary Lists active graph-resident wake subscriptions from SQLite.
- * @param {Object} options
- * @param {Database} options.db
- * @returns {Object[]}
- */
-export function listActiveWakeSubscriptions({db}) {
-    const table = db.prepare(`
-        SELECT name FROM sqlite_master
-        WHERE type = 'table' AND name = 'Nodes'
-    `).get();
-
-    if (!table) return [];
-
-    return db.prepare(`
-        SELECT id, data FROM Nodes
-        WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-          AND ${activeWakeSubscriptionStatusSql()}
-    `).all()
-        .map(row => parseWakeSubscriptionRow(row))
-        .filter(Boolean);
-}
-
-/**
- * @summary Converts a durable WAKE_SUBSCRIPTION node row into a compact consumer descriptor.
- * @param {Object} row
- * @returns {Object|null}
- */
-export function parseWakeSubscriptionRow(row) {
-    try {
-        const node  = JSON.parse(row.data);
-        const props = node.properties || {};
-
-        return {
-            id           : row.id,
-            agentIdentity: props.agentIdentity || null,
-            harnessTarget: props.harnessTarget || null,
-            trigger      : props.trigger || null,
-            status       : props.status ?? WAKE_SUBSCRIPTION_DEFAULT_STATUS
-        };
-    } catch (e) {
-        return null;
-    }
-}
-
-/**
- * @summary Finds an explicit supplied watermark for a subscription.
- * @param {Object} subscription
- * @param {Object[]} extraWatermarks
- * @returns {Object|null}
- */
-export function findExplicitSubscriptionWatermark(subscription, extraWatermarks = []) {
-    const aliases = new Set([
-        subscription.id,
-        subscription.agentIdentity,
-        subscription.harnessTarget ? `harnessTarget:${subscription.harnessTarget}` : null
-    ].filter(Boolean));
-
-    return extraWatermarks.find(entry => aliases.has(entry.name)) || null;
-}
-
-/**
- * @summary Computes the safe GraphLog compaction cutoff from known consumer watermarks.
- * @param {Object} options
- * @param {Object} options.stats
- * @param {Object} options.wakeDaemonWatermark
- * @param {Object[]} [options.subscriptions=[]]
- * @param {Object[]} [options.extraWatermarks=[]]
- * @param {Number} [options.wakeLiveCursor=null]
- * @param {Number} [options.safetyMarginRows=DEFAULT_SAFETY_MARGIN_ROWS]
- * @returns {{canApply:Boolean, cutoffLogId:Number, consumers:Object[], disposition:String, minWatermark:(Number|undefined), reason:String, safetyMarginRows:Number, unknownConsumers:Object[]}}
- */
-export function computeCompactionPlan({
-    stats,
-    wakeDaemonWatermark,
-    subscriptions       = [],
-    extraWatermarks     = [],
-    wakeLiveCursor      = null,
-    wakeWatermark       = null,
-    safetyMarginRows    = DEFAULT_SAFETY_MARGIN_ROWS
+export async function runGraphLogCompaction({
+    dbPath,
+    keepRows  = DEFAULT_KEEP_ROWS,
+    batchRows = BATCH_ROWS,
+    apply     = false,
+    vacuum    = false
 }) {
-    const consumers        = [...extraWatermarks];
-    const unknownConsumers = [];
-    const bridgeNeeded     = subscriptions.some(sub => sub.harnessTarget === 'bridge-daemon');
-    const mcpNeeded        = subscriptions.some(sub => sub.harnessTarget === 'mcp-notifications');
-
-    if (bridgeNeeded) {
-        consumers.push(wakeDaemonWatermark);
-    }
-
-    if (mcpNeeded) {
-        if (Number.isInteger(wakeLiveCursor)) {
-            consumers.push({name: 'wake-subscription-live-cursor', watermark: wakeLiveCursor});
-        } else if (wakeWatermark) {
-            consumers.push(wakeWatermark);
-        } else {
-            unknownConsumers.push({
-                name  : 'wake-subscription-live-cursor',
-                reason: 'active mcp-notifications subscriptions have no durable cursor file'
-            });
-        }
-    }
-
-    for (const sub of subscriptions) {
-        if (sub.harnessTarget === 'bridge-daemon' || sub.harnessTarget === 'mcp-notifications') {
-            continue;
-        }
-
-        if (sub.harnessTarget === 'disabled' || sub.harnessTarget === 'none') {
-            continue;
-        }
-
-        const explicit = findExplicitSubscriptionWatermark(sub, extraWatermarks);
-
-        if (explicit) {
-            continue;
-        }
-
-        unknownConsumers.push({
-            name  : sub.id,
-            reason: `active ${sub.harnessTarget || 'unknown'} subscription has no supplied durable watermark`
-        });
-    }
-
-    if (unknownConsumers.length > 0) {
-        return {
-            canApply   : false,
-            cutoffLogId: 0,
-            consumers,
-            disposition: 'safety-blocked',
-            unknownConsumers,
-            reason     : 'unknown-consumer-watermark',
-            safetyMarginRows
-        };
-    }
-
-    if (consumers.length === 0) {
-        return {
-            canApply   : false,
-            cutoffLogId: 0,
-            consumers,
-            disposition: 'safety-blocked',
-            unknownConsumers,
-            reason     : 'no-known-consumer-watermark',
-            safetyMarginRows
-        };
-    }
-
-    const minWatermark = Math.min(...consumers.map(entry => entry.watermark));
-    const cutoffLogId  = Math.max(0, Math.min(stats.maxLogId, minWatermark - safetyMarginRows));
-    const canApply     = cutoffLogId > 0;
-    const upToDate     = !canApply && stats.maxLogId <= safetyMarginRows;
-
-    return {
-        canApply,
-        cutoffLogId,
-        consumers,
-        disposition: canApply ? 'ready' : upToDate ? 'up-to-date' : 'safety-blocked',
-        unknownConsumers,
-        minWatermark,
-        reason     : canApply ? 'ready' : upToDate ? 'nothing-to-compact' : 'no-safe-cutoff',
-        safetyMarginRows
-    };
-}
-
-/**
- * @summary Deletes GraphLog rows through a safe cutoff, optionally dry-run only.
- * @param {Object} options
- * @param {Database} options.db
- * @param {Number} options.cutoffLogId
- * @param {Boolean} [options.apply=false]
- * @returns {{eligibleRows:Number, deletedRows:Number}}
- */
-export function compactGraphLogRows({db, cutoffLogId, apply = false}) {
-    const eligibleRows = db.prepare('SELECT COUNT(*) AS count FROM GraphLog WHERE log_id <= ?').get(cutoffLogId).count || 0;
-
-    if (!apply || eligibleRows === 0) {
-        return {eligibleRows, deletedRows: 0};
-    }
-
-    const result = db.prepare('DELETE FROM GraphLog WHERE log_id <= ?').run(cutoffLogId);
-
-    return {eligibleRows, deletedRows: result.changes || 0};
-}
-
-/**
- * @summary Runs a WAL truncate checkpoint after compaction.
- * @param {Database} db
- * @returns {Object}
- */
-export function checkpointWal(db) {
-    return db.pragma('wal_checkpoint(TRUNCATE)');
-}
-
-/**
- * @summary Executes the full compaction planning and optional apply flow.
- * @param {Object} options
- * @returns {Object}
- */
-export function runGraphLogCompaction({
-    aiConfig          = null,
-    dbPath            = null,
-    bridgeStateFile   = null,
-    wakeStateFile     = null,
-    safetyMarginRows  = DEFAULT_SAFETY_MARGIN_ROWS,
-    extraWatermarks   = [],
-    wakeLiveCursor    = null,
-    apply             = false,
-    vacuum            = false,
-    checkpoint        = true,
-    fsModule          = fs,
-    logger            = console
-} = {}) {
-    if (aiConfig) {
-        const defaults = getDefaultGraphLogCompactionOptions({aiConfig});
-
-        dbPath          ??= defaults.dbPath;
-        bridgeStateFile ??= defaults.bridgeStateFile;
-        wakeStateFile   ??= defaults.wakeStateFile;
-    }
-
-    if (!dbPath || !bridgeStateFile || !wakeStateFile) {
-        throw new TypeError('dbPath, bridgeStateFile, and wakeStateFile are required unless aiConfig is provided.');
-    }
-
     const db = new Database(dbPath, {fileMustExist: true});
 
     try {
         db.pragma('journal_mode = WAL');
         db.pragma('busy_timeout = 5000');
 
-        const before              = getGraphLogStats({db, dbPath, fsModule});
-        const subscriptions       = listActiveWakeSubscriptions({db});
-        const wakeDaemonWatermark = readWakeDaemonWatermark({
-            stateFile  : bridgeStateFile,
-            latestLogId: before.maxLogId,
-            fsModule
-        });
-        const wakeWatermark = wakeLiveCursor === null
-            ? readWakeSubscriptionWatermark({stateFile: wakeStateFile, fsModule})
-            : null;
-        const plan = computeCompactionPlan({
-            stats: before,
-            wakeDaemonWatermark,
-            subscriptions,
-            extraWatermarks,
-            wakeLiveCursor,
-            wakeWatermark,
-            safetyMarginRows
-        });
+        const
+            // Two subqueries, because SQLite reads the whole table for MIN and MAX in one SELECT.
+            {oldest, newest} = db.prepare(`
+                SELECT (SELECT MIN(log_id) FROM GraphLog) AS oldest, (SELECT MAX(log_id) FROM GraphLog) AS newest
+            `).get(),
+            cutoffLogId  = Math.max(0, newest - keepRows),
+            eligibleRows = Math.max(0, cutoffLogId - (oldest ?? 1) + 1),
+            remove       = db.prepare('DELETE FROM GraphLog WHERE log_id <= ?');
 
-        const compaction = plan.canApply
-            ? compactGraphLogRows({db, cutoffLogId: plan.cutoffLogId, apply})
-            : {eligibleRows: 0, deletedRows: 0};
+        let deletedRows = 0;
 
-        let checkpointResult = null;
-        if (apply && checkpoint && compaction.deletedRows > 0) {
-            checkpointResult = checkpointWal(db);
+        if (apply && eligibleRows > 0) {
+            for (let upTo = oldest - 1; upTo < cutoffLogId;) {
+                upTo         = Math.min(upTo + batchRows, cutoffLogId);
+                deletedRows += remove.run(upTo).changes;
+
+                await pause(BATCH_PAUSE_MS)
+            }
+
+            db.pragma('wal_checkpoint(TRUNCATE)');
+
+            if (vacuum) {
+                db.exec('VACUUM')
+            }
         }
 
-        if (apply && vacuum && compaction.deletedRows > 0) {
-            db.exec('VACUUM');
+        return {
+            success: true,
+            status : eligibleRows === 0 ? 'up-to-date' : apply ? 'applied' : 'dry-run',
+            keepRows,
+            cutoffLogId,
+            eligibleRows,
+            deletedRows
         }
-
-        const after  = getGraphLogStats({db, dbPath, fsModule});
-        const result = {before, after, subscriptions, wakeDaemonWatermark, wakeWatermark, plan, compaction, checkpointResult};
-
-        logCompactionResult(result, {apply, vacuum, logger});
-
-        return result;
     } finally {
-        db.close();
+        db.close()
     }
 }
 
 /**
- * @summary Projects a bounded scheduler outcome from a completed GraphLog compaction result.
- * @param {Object} result Compaction result returned by `runGraphLogCompaction()`.
- * @param {Object} options
- * @param {Boolean} [options.apply=false] Whether the invocation requested deletion.
- * @returns {{success:Boolean, deferred:Boolean, status:String, reason:(String|null), beforeRows:Number, afterRows:Number, cutoffLogId:Number, eligibleRows:Number, deletedRows:Number}}
- */
-export function buildGraphLogCompactionOutcome(result, {apply = false} = {}) {
-    const {before = {}, after = {}, plan = {}, compaction = {}} = result || {};
-    const safetyBlocked = plan.disposition === 'safety-blocked';
-    const status        = safetyBlocked
-        ? 'safety-blocked'
-        : !apply
-            ? 'dry-run'
-            : compaction.deletedRows > 0
-                ? 'applied'
-                : 'up-to-date';
-
-    return {
-        success     : true,
-        deferred    : safetyBlocked,
-        status,
-        reason      : plan.reason || null,
-        beforeRows  : before.rowCount || 0,
-        afterRows   : after.rowCount || 0,
-        cutoffLogId : plan.cutoffLogId || 0,
-        eligibleRows: compaction.eligibleRows || 0,
-        deletedRows : compaction.deletedRows || 0
-    };
-}
-
-/**
- * @summary Logs a concise human-readable compaction report.
- * @param {Object} result
- * @param {Object} options
- */
-export function logCompactionResult(result, {apply = false, vacuum = false, logger = console} = {}) {
-    const {before, after, plan, compaction, subscriptions, wakeDaemonWatermark, wakeWatermark} = result;
-
-    logger.log(`GraphLog compaction ${apply ? 'APPLY' : 'DRY-RUN'}`);
-    logger.log(`  rows: ${before.rowCount} before -> ${after.rowCount} after`);
-    logger.log(`  max log_id: ${before.maxLogId}; cutoff: ${plan.cutoffLogId}; safety margin: ${plan.safetyMarginRows}`);
-    logger.log(`  active wake subscriptions: ${subscriptions.length}`);
-    logger.log(`  wake-daemon watermark: ${wakeDaemonWatermark.watermark} (${wakeDaemonWatermark.source})`);
-    logger.log(`  wake subscription watermark: ${wakeWatermark ? `${wakeWatermark.watermark} (${wakeWatermark.source})` : '(missing)'}`);
-
-    if (!plan.canApply) {
-        logger.log(`  blocked: ${plan.reason}`);
-        for (const consumer of plan.unknownConsumers) {
-            logger.log(`    unknown ${consumer.name}: ${consumer.reason}`);
-        }
-        return;
-    }
-
-    logger.log(`  eligible rows: ${compaction.eligibleRows}`);
-
-    if (!apply) {
-        logger.log('  dry-run only; re-run with --apply to delete eligible rows.');
-        return;
-    }
-
-    logger.log(`  deleted rows: ${compaction.deletedRows}`);
-    logger.log(`  wal checkpoint: ${compaction.deletedRows > 0 ? 'complete' : 'skipped'}`);
-    logger.log(`  vacuum: ${vacuum && compaction.deletedRows > 0 ? 'complete' : 'skipped'}`);
-}
-
-/**
- * @summary Creates the CLI command object.
- * @param {Object} options
- * @param {Object} options.aiConfig Runtime or template Memory Core config.
- * @returns {Command}
- */
-export function createCommand({aiConfig} = {}) {
-    const defaults = getDefaultGraphLogCompactionOptions({aiConfig});
-
-    return new Command()
-        .name('compactGraphLog')
-        .description('Dry-run-first GraphLog CDC compaction past known consumer watermarks.')
-        .option('--apply', 'Actually delete eligible GraphLog rows. Without this flag the script is dry-run only.', false)
-        .option('--db <path>', 'SQLite graph db path.', defaults.dbPath)
-        .option('--bridge-state-file <path>', 'Wake daemon lastSyncId file.', defaults.bridgeStateFile)
-        .option('--wake-state-file <path>', 'WakeSubscriptionService live cursor file.', defaults.wakeStateFile)
-        .option('--safety-margin <rows>', 'Rows to retain below the minimum known consumer watermark.', String(defaults.safetyMarginRows))
-        .option('--consumer-watermark <name=logId>', 'Additional durable consumer watermark. May be repeated.', collect, [])
-        .option('--wake-live-cursor <logId>', 'Current WakeSubscriptionService liveCursor when active mcp-notifications consumers exist.')
-        .option('--json', 'Emit one bounded machine-readable outcome on stdout instead of the human report.', false)
-        .option('--vacuum', 'Run VACUUM after deletion to physically shrink the SQLite db. Operator-gated heavy maintenance.', false);
-}
-
-/**
- * @summary Commander collector for repeatable options.
+ * @summary Parses the `--keep-rows` value.
  * @param {String} value
- * @param {String[]} previous
- * @returns {String[]}
+ * @returns {Number}
  */
-function collect(value, previous) {
-    previous.push(value);
-    return previous;
+function parseKeepRows(value) {
+    const rows = Number(value);
+
+    if (!Number.isSafeInteger(rows) || rows < 1) {
+        throw new InvalidArgumentError('It must be a positive integer.')
+    }
+
+    return rows
 }
 
 /**
  * @summary Runs the CLI from process argv.
  * @param {String[]} argv
- * @param {Object} options
- * @param {Object} [options.aiConfig] Runtime or template Memory Core config.
- * @returns {Promise<Object>}
+ * @returns {Promise<void>}
  */
-export async function runCli(argv = process.argv, {aiConfig = null} = {}) {
-    aiConfig ??= await loadMemoryCoreConfig();
+export async function runCli(argv = process.argv) {
+    const
+        {default: aiConfig}                 = await import('../../mcp/server/memory-core/config.mjs'),
+        {apply, db, json, keepRows, vacuum} = new Command()
+            .name('compactGraphLog')
+            .description('Keeps the newest GraphLog rows and deletes the rest.')
+            .option('--apply', 'Delete the rows. Without this flag the script only reports them.', false)
+            .option('--db <path>', 'SQLite graph db path.', aiConfig.storagePaths.graph)
+            .option('--keep-rows <rows>', 'Newest rows to keep.', parseKeepRows, DEFAULT_KEEP_ROWS)
+            .option('--json', 'Emit one machine-readable outcome on stdout instead of the report.', false)
+            .option('--vacuum', 'Run VACUUM after the deletion to shrink the file. Blocks every writer meanwhile.', false)
+            .parse(argv)
+            .opts(),
+        outcome = await runGraphLogCompaction({apply, dbPath: path.resolve(db), keepRows, vacuum});
 
-    const command = createCommand({aiConfig});
-
-    command.parse(argv);
-
-    const options = command.opts();
-
-    const result = runGraphLogCompaction({
-        dbPath          : path.resolve(options.db),
-        bridgeStateFile : path.resolve(options.bridgeStateFile),
-        wakeStateFile   : path.resolve(options.wakeStateFile),
-        safetyMarginRows: parseNonNegativeInteger(options.safetyMargin, 'safety-margin'),
-        extraWatermarks : options.consumerWatermark.map(parseConsumerWatermark),
-        wakeLiveCursor  : options.wakeLiveCursor === undefined
-            ? null
-            : parseNonNegativeInteger(options.wakeLiveCursor, 'wake-live-cursor'),
-        apply : options.apply,
-        vacuum: options.vacuum,
-        logger: options.json ? {log() {}} : console
-    });
-
-    if (options.json) {
-        console.log(JSON.stringify(buildGraphLogCompactionOutcome(result, {apply: options.apply})));
-    }
-
-    return result;
+    console.log(json ? JSON.stringify(outcome) : [
+        `GraphLog compaction: ${outcome.status}`,
+        `  keeps the newest ${keepRows} rows; ${outcome.eligibleRows} older rows up to log_id ${outcome.cutoffLogId}`,
+        `  deleted: ${outcome.deletedRows}`
+    ].join('\n'))
 }
 
 if (isEntryModule(import.meta.url)) {
