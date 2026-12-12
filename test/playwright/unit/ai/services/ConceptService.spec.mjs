@@ -532,32 +532,6 @@ test.describe('Neo.ai.services.ConceptService', () => {
         fs.rmSync(tmpDir2, {recursive: true});
     });
 
-    // ── getAnalogousConcepts ──────────────────────────────────
-
-    test('getAnalogousConcepts should return ANALOGOUS_TO edges with notes', () => {
-        const tmpDir = createMinimalFixture();
-
-        ConceptService.defaultConceptsDir = tmpDir;
-        ConceptService.loadGraph();
-
-        const analogues = ConceptService.getAnalogousConcepts('vdom');
-
-        expect(analogues.length).toBe(1);
-        expect(analogues[0].target).toBe('ext:react-jsx');
-        expect(analogues[0].type).toBe('ANALOGOUS_TO');
-        expect(analogues[0].note).toContain('JSX');
-
-        // Threading has one analogue
-        const threadAnalogues = ConceptService.getAnalogousConcepts('threading');
-        expect(threadAnalogues.length).toBe(1);
-        expect(threadAnalogues[0].target).toBe('ext:react-concurrent');
-
-        // No analogues for reactivity
-        expect(ConceptService.getAnalogousConcepts('reactivity').length).toBe(0);
-
-        fs.rmSync(tmpDir, {recursive: true});
-    });
-
     // ── Tier 1-2 coverage completeness ───────────────────────
 
     test('serializeForLLM Tier 1-2 from production graph should produce non-empty output and report current size', () => {
@@ -625,7 +599,7 @@ test.describe('Neo.ai.services.ConceptService', () => {
         expect(omt.id).toBe('off-main-thread');
 
         // ANALOGOUS_TO edges should exist in the production graph
-        const stateAnalogues = ConceptService.getAnalogousConcepts('state-provider');
+        const stateAnalogues = ConceptService.getEdges('state-provider', 'ANALOGOUS_TO');
         expect(stateAnalogues.length).toBeGreaterThan(0);
 
         // All ANALOGOUS_TO targets should use the ext: prefix

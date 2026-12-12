@@ -650,26 +650,6 @@ class ConceptService extends Base {
     }
 
     /**
-     * @summary Returns all `ANALOGOUS_TO` edges for a concept — cross-framework mappings
-     * that relate Neo.mjs concepts to their nearest equivalents in other frameworks.
-     *
-     * External concept targets use the `ext:` prefix (e.g., `ext:react-context`) to prevent
-     * collision with internal concept IDs.
-     *
-     * Each edge includes an optional `note` field explaining the architectural distinction.
-     *
-     * Documents the boundary for internal orchestration.
-     * @param {String} conceptId The concept ID to look up analogues for.
-     * @returns {Array<Object>} ANALOGOUS_TO edges with `{source, target, type, note}`.
-     * @protected
-     */
-    getAnalogousConcepts(conceptId) {
-        this.ensureLoaded();
-
-        return this.getEdges(conceptId, 'ANALOGOUS_TO');
-    }
-
-    /**
      * @summary Serializes the concept tree into a compact text format suitable for
      * LLM context priming. Produces a hierarchical, indented tree under 100 lines.
      *
