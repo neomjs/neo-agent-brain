@@ -68,11 +68,6 @@ import {
     renderConsolidationGapsSection as renderConsolidationGaps
 } from './frontierConsolidation.mjs';
 import {
-    buildConceptSlice                as buildGraphConceptSlice,
-    renderConceptSliceHandoffSection as renderGraphConceptSliceHandoffSection,
-    renderConceptSliceSection        as renderGraphConceptSliceSection
-} from './conceptSliceBuilder.mjs';
-import {
     STRUCTURAL_COLD_START_EPSILON,
     classifyFrontierEmptyCause,
     inheritParentStructuralWeight,
@@ -991,33 +986,6 @@ class GoldenPathSynthesizer extends Base {
     }
 
     /**
-     * @summary Delegates Sandman-v2 concept-slice construction to `conceptSliceBuilder.mjs`.
-     * @param {Object} options See `conceptSliceBuilder.buildConceptSlice`.
-     * @returns {Object}
-     */
-    static buildConceptSlice(options = {}) {
-        return buildGraphConceptSlice(options)
-    }
-
-    /**
-     * @summary Delegates concept-slice markdown rendering to `conceptSliceBuilder.mjs`.
-     * @param {Object} slice Concept-slice render tree.
-     * @returns {String}
-     */
-    static renderConceptSliceSection(slice = {}) {
-        return renderGraphConceptSliceSection(slice)
-    }
-
-    /**
-     * @summary Builds and renders the concept slice while preserving handoff generation on failure.
-     * @param {Object} options See `conceptSliceBuilder.renderConceptSliceHandoffSection`.
-     * @returns {String}
-     */
-    static renderConceptSliceHandoffSection(options = {}) {
-        return renderGraphConceptSliceHandoffSection(options)
-    }
-
-    /**
      * @summary Delegates Focus (v1) host-edge reader construction to `focusV1Section.mjs`.
      * @param {Object} [options={}] See `focusV1Section.createFocusV1HostEdgeReader`.
      * @returns {{readFocusV1Inputs: Function}}
@@ -1736,13 +1704,6 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         // TTL pruning and centralized overwrite happen in the same render pass.
         let handoffContent = `# Autonomous Handoff (Dream Pipeline & Golden Path)\n\n`;
         handoffContent += `The Native Edge Graph has audited the codebase structurally. The following architectural coverage gaps currently exist natively within the SQLite matrix.\n\n`;
-        // The Concept Slice is Native-Edge-Graph analytics, not strategic handoff — capture it here and
-        // write it to a sibling companion file below; it is never appended to the handoff itself.
-        const conceptSliceSection = this.constructor.renderConceptSliceHandoffSection({
-            capturedAt  : handoffTimestamp,
-            graphService: GraphService,
-            logger
-        });
 
         const TTL_MS           = 7 * 24 * 60 * 60 * 1000; // 7 days TTL (Time-to-Live)
         const gapNow           = Date.now();
@@ -2094,16 +2055,6 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         fs.mkdirSync(path.dirname(handoffFile), {recursive: true});
         fs.writeFileSync(handoffFile, handoffContent.trim() + '\n', 'utf-8');
         logger.info(`[GoldenPathSynthesizer] sandman_handoff.md freshly generated via Centralized Pipeline. Golden Path integrated.`);
-
-        // Graph-analytics companion — kept OUT of the strategic handoff, in a sibling file derived from
-        // the resolved handoff path so the debug tables never bloat sandman_handoff.md.
-        // Idempotent like the handoff itself: ALWAYS overwrite, so a prior run's analytics can never
-        // survive as fresh output. On the renderer's empty-string degradation path, write an explicit
-        // current-run degraded marker rather than leaving the stale companion behind.
-        const conceptSliceFile = path.join(path.dirname(handoffFile), 'sandman_concept_slice.md');
-        const conceptSliceBody = conceptSliceSection.trim() ||
-            '_No Concept Slice generated this run (renderer degraded or no graph data)._';
-        fs.writeFileSync(conceptSliceFile, `# Concept Slice — Native Edge Graph analytics (companion to sandman_handoff.md)\n${conceptSliceBody}\n`, 'utf-8');
 
         logger.info(`[GoldenPathSynthesizer] Mathematical Golden Path established. Anchored ${topNodes.length} strategic nodes to frontier.`);
 
