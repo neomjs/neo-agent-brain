@@ -3572,9 +3572,11 @@ class PullRequestService extends Base {
             // Applied before selector filtering so all return paths inherit projected nodes.
             const pullRequest = projectConversationTrust(data.repository.pullRequest, {trustByLogin: await dependencies?.readTrustByLogin?.() ?? dependencies?.trustByLogin});
             const allComments = pullRequest.comments?.nodes || [];
+            const allReviews  = pullRequest.reviews?.nodes || [];
 
             // Selector precedence: comment_id > since_comment_id > last_n > full.
-            let filtered;
+            let filteredComments;
+            let hasSelector = false;
 
             if (isSelectorPresent(comment_id)) {
                 // Malformed → error, never an empty list. The two spellings a peer actually holds —
@@ -3585,7 +3587,8 @@ class PullRequestService extends Base {
                     return malformedCommentIdError('comment_id', comment_id);
                 }
 
-                filtered = allComments.filter(comment => commentMatches(comment, selector));
+                filteredComments = allComments.filter(comment => commentMatches(comment, selector));
+                hasSelector = true;
             } else if (isSelectorPresent(since_comment_id)) {
                 const selector = parseCommentId(since_comment_id);
 
@@ -3597,23 +3600,31 @@ class PullRequestService extends Base {
                 // Well-formed but absent → empty result set. The ambiguity the old comment described
                 // ("nothing after" vs "invalid id") is now resolved one level up: invalid errors, so
                 // reaching here means the id was a real shape that this thread does not carry.
-                filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
+                filteredComments = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
+                hasSelector = true;
             } else if (typeof last_n === 'number' && last_n > 0) {
-                filtered = allComments.slice(-last_n);
-            } else {
-                // No selector — return full conversation shape unchanged (backward compat).
-                return pullRequest;
+                filteredComments = allComments.slice(-last_n);
+                hasSelector = true;
             }
 
-            // Scoped paths narrow the comments AND drop the parent body: asking for one comment out
-            // of a long thread previously cost the whole head. Unscoped calls above are unchanged.
-            return omitScopedBody({
-                ...pullRequest,
-                comments: {
-                    ...pullRequest.comments,
-                    nodes: filtered
-                }
-            });
+            if (hasSelector) {
+                // Scoped paths narrow the comments AND drop the parent body: asking for one comment out
+                // of a long thread previously cost the whole head. Unscoped calls above are unchanged.
+                // Reviews are omitted when a comment selector is used, matching prior behavior.
+                const base = omitScopedBody({
+                    ...pullRequest,
+                    comments: {
+                        ...pullRequest.comments,
+                        nodes: filteredComments
+                    }
+                });
+                // Remove reviews from the scoped response so it matches pre-change behavior.
+                delete base.reviews;
+                return base;
+            }
+
+            // No selector — return full conversation shape (now includes reviews via trust projection).
+            return pullRequest;
         } catch (error) {
             logger.error(`Error getting conversation for ${target.fullName} PR #${pr_number} via GraphQL:`, error);
             return {

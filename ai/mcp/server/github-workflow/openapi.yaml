@@ -398,9 +398,15 @@ paths:
       x-annotations:
         readOnlyHint: true
       description: |
-        Retrieves the conversation (title, body, comments) for a pull request OR an issue.
+        Retrieves the conversation (title, body, comments, reviews) for a pull request OR an issue.
         Supply exactly one of `pr_number` or `issue_number`. The default
         `projection: conversation` preserves the existing response shape.
+
+        **Reviews:** When no comment selector is used, returns up to 5 submitted reviews with their
+        `url`, `state`, `submittedAt`, `body`, author, and reviewed commit. Each review's body is
+        projected through the content-trust policy (authorTrust, defanged URLs for outside authors).
+        A request with a `comment_id`, `since_comment_id`, or `last_n` selector omits reviews entirely,
+        matching prior behavior.
 
         `projection: merge-readiness` is PR-only and accepts no caller-composed readiness
         fields. GitHub Workflow binds the current AgentIdentity/GitHub principals, reads the PR
