@@ -353,6 +353,15 @@ class IngestionService extends Base {
                 tenantContext.configVersion = 0;
             }
 
+            const expected = trustBoundary.materializationAttempt?.tenantConfigVersion;
+
+            if (expected != null && (expected !== tenantContext.configVersion ||
+                !activeProfiles?.has(tenantContext.repoSlug))) {
+                throw Object.assign(new Error('Tenant sync no longer matches the active configuration.'), {
+                    code: 'KB_INGEST_ENVELOPE_CONFIG_MISMATCH'
+                });
+            }
+
             if (!Array.isArray(payload.files)) {
                 summary.errors.push(this.createError({
                     code   : 'KB_INGEST_FILES_INVALID',
@@ -1584,35 +1593,18 @@ class IngestionService extends Base {
 
             priorReceiptPresent = Boolean(existing?.materializationReceipt);
 
-            if (hasEffect) {
-                receipt = {
-                    attemptId            : attempt.attemptId,
-                    ingestContractVersion: attempt.ingestContractVersion,
-                    envelopeDigest,
-                    recordedAt           : Date.now()
-                };
-            } else if (
-                receiptReuseCompatible
+            if (
+                !hasEffect && receiptReuseCompatible
                 && existing.materializationReceipt?.ingestContractVersion === attempt.ingestContractVersion
                 && existing.materializationReceipt.envelopeDigest === envelopeDigest
+                && (!attempt.tenantConfigVersion || existing.materializationReceipt.tenantConfigVersion === attempt.tenantConfigVersion)
             ) {
-                // Preserve a prior positive receipt so a crash or checkpoint-write
-                // failure after KB mutation can settle idempotently on the retry.
+                // A crash after KB commit can settle once. An earlier config's matching content
+                // digest alone cannot attest to the metadata update.
                 receipt = existing.materializationReceipt;
-            } else if (
-                snapshotAdvanceCompatible
-                && candidate.yieldedSourcePaths.length === 0
-            ) {
-                // A profile-observed empty YIELD set is a completed materialization even when Git
-                // still carries files. Explicit yields plus extraction identity distinguish that
-                // authoritative exclusion from a legacy zero-chunk silent drop. Prior matching
-                // proof deliberately wins above for settle-once recovery.
-                receipt = {
-                    attemptId            : attempt.attemptId,
-                    ingestContractVersion: attempt.ingestContractVersion,
-                    envelopeDigest,
-                    recordedAt           : Date.now()
-                };
+            } else if (hasEffect || (snapshotAdvanceCompatible && candidate.yieldedSourcePaths.length === 0)) {
+                // An explicitly empty yield is complete even when Git still carries files.
+                receipt = {...attempt, envelopeDigest, recordedAt: Date.now()};
             }
         }
 
@@ -1686,7 +1678,7 @@ class IngestionService extends Base {
     /**
      * @summary Normalizes the opaque identity assigned by the pull orchestrator to one full attempt.
      * @param {*} attempt Candidate attempt.
-     * @returns {{attemptId: String, ingestContractVersion: Number}|null}
+     * @returns {{attemptId: String, ingestContractVersion: Number, tenantConfigVersion?: Number}|null}
      * @protected
      */
     normalizeMaterializationAttempt(attempt) {
@@ -1703,37 +1695,27 @@ class IngestionService extends Base {
 
         return {
             attemptId            : attempt.attemptId,
-            ingestContractVersion: attempt.ingestContractVersion
+            ingestContractVersion: attempt.ingestContractVersion,
+            ...(Number.isSafeInteger(attempt.tenantConfigVersion) && attempt.tenantConfigVersion > 0
+                ? {tenantConfigVersion: attempt.tenantConfigVersion} : {})
         };
     }
 
     /**
      * @summary Normalizes one durable positive-effect receipt from the tenant manifest graph.
      * @param {*} receipt Candidate receipt.
-     * @returns {{attemptId: String, ingestContractVersion: Number, envelopeDigest: String, recordedAt: Number}|null}
+     * @returns {{attemptId: String, ingestContractVersion: Number, tenantConfigVersion?: Number, envelopeDigest: String, recordedAt: Number}|null}
      * @protected
      */
     normalizeMaterializationReceipt(receipt) {
-        if (
-            !receipt
-            || typeof receipt !== 'object'
-            || Array.isArray(receipt)
-            || !MATERIALIZATION_ATTEMPT_ID_PATTERN.test(receipt.attemptId)
-            || !Number.isSafeInteger(receipt.ingestContractVersion)
-            || receipt.ingestContractVersion <= 0
-            || !MATERIALIZATION_DIGEST_PATTERN.test(receipt.envelopeDigest)
-            || !Number.isSafeInteger(receipt.recordedAt)
-            || receipt.recordedAt <= 0
-        ) {
+        const attempt = this.normalizeMaterializationAttempt(receipt);
+
+        if (!attempt || !MATERIALIZATION_DIGEST_PATTERN.test(receipt.envelopeDigest)
+            || !Number.isSafeInteger(receipt.recordedAt) || receipt.recordedAt <= 0) {
             return null;
         }
 
-        return {
-            attemptId            : receipt.attemptId,
-            ingestContractVersion: receipt.ingestContractVersion,
-            envelopeDigest       : receipt.envelopeDigest,
-            recordedAt           : receipt.recordedAt
-        };
+        return {...attempt, envelopeDigest: receipt.envelopeDigest, recordedAt: receipt.recordedAt};
     }
 
     /**
@@ -2598,7 +2580,9 @@ class IngestionService extends Base {
             declarations: customExtractors
         });
         const sourcePaths = normalizedConfig.sourcePaths || {};
-        const tenantRepos = (normalizedConfig.tenantRepos || []).map(repo => {
+        // Per-repository input cannot assert config currency. Derive it from the winning
+        // graph node only. The write-side projection has no version and stores no such field.
+        const tenantRepos = (normalizedConfig.tenantRepos || []).map(({tenantConfigVersion, ...repo}) => {
             const extractionProfile = normalizeExtractionProfile(
                 repo.extractionProfile || this.synthesizeLegacyExtractionProfile({
                     sourcePaths,
@@ -2610,6 +2594,7 @@ class IngestionService extends Base {
 
             return {
                 ...repo,
+                ...(Number.isSafeInteger(version) && version > 0 ? {tenantConfigVersion: version} : {}),
                 extractionProfile,
                 extractionIdentity: createExtractionProfileIdentity({
                     profile          : extractionProfile,
@@ -2875,8 +2860,9 @@ class IngestionService extends Base {
 
             const projected = await this.projectTenantConfig({
                 tenantId,
-                source: configTier,
-                config: rawConfig
+                source : configTier,
+                version: graphRecord?.properties?.version,
+                config : rawConfig
             });
 
             projected.tenantRepos.forEach(repo => effective.push({

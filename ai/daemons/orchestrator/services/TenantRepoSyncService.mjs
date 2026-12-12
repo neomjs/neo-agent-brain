@@ -598,16 +598,30 @@ function buildContentPoisonCensus(summary) {
 }
 
 /**
+ * @summary Only an explicit empty yield (or empty physical inventory on legacy manifests)
+ * proves there is no content to replay. An incremental envelope proves neither.
+ * @param {Object} [manifest] Full materialization manifest.
+ * @returns {Boolean}
+ */
+function declaresEmptyManifest(manifest) {
+    const paths = Array.isArray(manifest?.yieldedSourcePaths) ? manifest.yieldedSourcePaths : manifest?.pathsAfterPush;
+
+    return Array.isArray(paths) && paths.length === 0;
+}
+
+/**
  * @summary Verifies a graph receipt against the current full-materialization identity.
  * @param {*} receipt Candidate graph receipt.
  * @param {String} expectedDigest Digest of the current manifest-bearing envelope.
+ * @param {Number} [configVersion] A matching tree alone cannot prove config renewal.
  * @returns {Boolean}
  */
-function isMatchingMaterializationReceipt(receipt, expectedDigest) {
+function isMatchingMaterializationReceipt(receipt, expectedDigest, configVersion) {
     return Boolean(
         receipt
         && receipt.ingestContractVersion === TENANT_REPO_INGEST_CONTRACT_VERSION
         && receipt.envelopeDigest === expectedDigest
+        && (!configVersion || receipt.tenantConfigVersion === configVersion)
         && /^[a-f0-9]{32}$/u.test(receipt.attemptId)
         && Number.isSafeInteger(receipt.recordedAt)
         && receipt.recordedAt > 0
@@ -640,7 +654,7 @@ function isMatchingExtractionSnapshot(snapshot, envelope, receipt) {
         currentYields = [...new Set(envelope.manifestSnapshot.yieldedSourcePaths)].sort();
 
     return JSON.stringify(storedYields) === JSON.stringify(currentYields)
-        && isMatchingMaterializationReceipt(snapshot.proof, receipt.envelopeDigest)
+        && isMatchingMaterializationReceipt(snapshot.proof, receipt.envelopeDigest, receipt.tenantConfigVersion)
         && snapshot.proof.attemptId === receipt.attemptId
 }
 
@@ -674,20 +688,11 @@ function assertFullMaterializationEffect(envelope, summary, priorState, material
     const
         expectedDigest = createTenantRepoMaterializationDigest(envelope),
         receipt        = summary.materializationReceipt,
-        validReceipt   = isMatchingMaterializationReceipt(receipt, expectedDigest),
+        validReceipt   = isMatchingMaterializationReceipt(receipt, expectedDigest, materializationAttempt?.tenantConfigVersion),
         hasEffect      = [summary.ingested, summary.deleted]
             .some(value => Number.isSafeInteger(value) && value > 0),
-        // The envelope's own manifest, not a proxy for it: `pathsAfterPush` is what the repo carries
-        // after the push, so an EMPTY array is a positive statement that there is nothing to ingest —
-        // and a non-empty one is what makes zero effect a finding.
-        declaredPaths      = envelope.manifestSnapshot.pathsAfterPush,
-        declaredYieldPaths = envelope.manifestSnapshot.yieldedSourcePaths,
-        // Profile-era proof names what the extractor yielded, not merely what Git carries. The
-        // physical-path fallback preserves pre-profile test/legacy envelopes without making them
-        // eligible to publish an extraction snapshot.
-        declaresNoContent  = Array.isArray(declaredYieldPaths)
-            ? declaredYieldPaths.length === 0
-            : Array.isArray(declaredPaths) && declaredPaths.length === 0,
+        declaredPaths     = envelope.manifestSnapshot.pathsAfterPush,
+        declaresNoContent = declaresEmptyManifest(envelope.manifestSnapshot),
         // Chunks that reached the pipeline and were refused before the provider. Disjoint from
         // `ingested`, which counts embeddable chunks only.
         skippedOversized  = Number.isSafeInteger(summary.skippedOversized) ? summary.skippedOversized : 0,
@@ -2458,42 +2463,32 @@ class TenantRepoSyncService extends Base {
         // per sweep. Oldest attempts go first; label ordering makes ties stable across
         // restarts. Manual selectors remain an explicit operator bypass.
         const revalidationAdmissionLabels = new Set();
+        const needsReplay = (repo, state) =>
+            requiresTenantRepoCheckpointRevalidation(state, repo.extractionIdentity, repo.tenantConfigVersion);
+
         if (!onlyRepoSlugs) {
             const admissionObservedAt = Date.now();
-            const dueLegacyRepos      = repos
+            const dueReplays = repos
                 .map(repo => {
-                    const
-                        repoLabel  = tenantRepoKey(repo),
-                        priorState = persistedRevisions[repoLabel] || null,
-                        dueState   = isRepoDue({
-                            repo,
-                            persistedRepoState: priorState,
-                            now               : admissionObservedAt,
-                            globalCadenceMs,
-                            jitterRatio,
-                            backoffCapMs
-                        });
+                    const repoLabel = tenantRepoKey(repo);
 
-                    return {
-                        repoLabel,
-                        priorState,
-                        dueState,
-                        currentExtractionIdentity: repo.extractionIdentity
-                    };
+                    return {repo, repoLabel, priorState: persistedRevisions[repoLabel]};
                 })
-                .filter(({priorState, dueState, currentExtractionIdentity}) =>
-                    dueState.due && requiresTenantRepoCheckpointRevalidation(
-                        priorState,
-                        currentExtractionIdentity
-                    )
-                )
+                .filter(({repo, priorState}) => needsReplay(repo, priorState) && isRepoDue({
+                    repo,
+                    persistedRepoState: priorState,
+                    now               : admissionObservedAt,
+                    globalCadenceMs,
+                    jitterRatio,
+                    backoffCapMs
+                }).due)
                 .sort((a, b) =>
                     (a.priorState?.lastRunAttemptAt ?? 0) - (b.priorState?.lastRunAttemptAt ?? 0)
                     || a.repoLabel.localeCompare(b.repoLabel)
                 )
                 .slice(0, concurrencyLimit);
 
-            for (const {repoLabel} of dueLegacyRepos) {
+            for (const {repoLabel} of dueReplays) {
                 revalidationAdmissionLabels.add(repoLabel);
             }
         }
@@ -2503,10 +2498,7 @@ class TenantRepoSyncService extends Base {
                 repoLabel            = tenantRepoKey(repo),
                 priorState           = persistedRevisions[repoLabel] || null,
                 checkpointStatus     = classifyTenantRepoCheckpoint(priorState),
-                revalidationRequired = requiresTenantRepoCheckpointRevalidation(
-                    priorState,
-                    repo.extractionIdentity
-                );
+                revalidationRequired = needsReplay(repo, priorState);
             let startedMs = Date.now();
 
             // Per-repo due check applies deterministic jitter + exponential backoff on
@@ -2618,7 +2610,7 @@ class TenantRepoSyncService extends Base {
                 && !revalidationAdmissionLabels.has(repoLabel)
             ) {
                 revalidationDeferredCount++;
-                writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} legacy checkpoint replay deferred by the per-sweep admission cap.`);
+                writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} checkpoint replay deferred by the per-sweep admission cap.`);
                 repoStates.push({
                     tenantId: repo.tenantId,
                     repoSlug: repo.repoSlug,
@@ -2801,11 +2793,23 @@ class TenantRepoSyncService extends Base {
                 // lane protects (the manifest commit being the first).
                 await leaseGuard();
 
+                // An incremental summary can retain a prior stamp, never establish a new one.
+                const {tenantConfigVersion} = repo;
+                if (tenantConfigVersion && tenantConfigVersion !== priorState?.tenantConfigVersion &&
+                    (!envelope.manifestSnapshot || !envelope.extractionIdentity)) {
+                    throw new TenantRepoSyncError(
+                        KB_TENANT_REPO_SYNC_MATERIALIZATION_UNPROVEN,
+                        'Tenant config renewal requires a full extraction snapshot.',
+                        {phase: 'config-renewal'}
+                    );
+                }
+
                 const materializationAttempt = envelope.manifestSnapshot == null
                     ? null
                     : {
                         attemptId            : randomBytes(16).toString('hex'),
-                        ingestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION
+                        ingestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION,
+                        ...(tenantConfigVersion ? {tenantConfigVersion} : {})
                     };
                 const
                     envelopeDigest = materializationAttempt
@@ -2818,19 +2822,15 @@ class TenantRepoSyncService extends Base {
                             repoSlug: repo.repoSlug
                         })
                         : null,
-                    declaredYieldPaths = envelope.manifestSnapshot?.yieldedSourcePaths,
-                    declaresNoContent = Array.isArray(declaredYieldPaths)
-                        ? declaredYieldPaths.length === 0
-                        : Array.isArray(envelope.manifestSnapshot?.pathsAfterPush)
-                            && envelope.manifestSnapshot.pathsAfterPush.length === 0,
                     // A content-bearing full replay must reach VectorService so its explicit replay
                     // control can clear and re-offer same-generation poison. An authoritative empty
                     // manifest has no embedding work to suppress, so its uncommitted receipt remains
                     // the exactly-once recovery proof for a post-ingest checkpoint-write failure.
-                    mustReplayEmbeddingCorpus = fullReplay && !declaresNoContent,
+                    mustReplayEmbeddingCorpus = fullReplay && !declaresEmptyManifest(envelope.manifestSnapshot),
                     retryReceipt = !mustReplayEmbeddingCorpus && isMatchingMaterializationReceipt(
                         existingManifest?.materializationReceipt,
-                        envelopeDigest
+                        envelopeDigest,
+                        tenantConfigVersion
                     ) && existingManifest.materializationReceipt.attemptId
                         !== priorState?.lastCommittedMaterializationAttemptId
                         ? existingManifest.materializationReceipt
@@ -3048,7 +3048,7 @@ class TenantRepoSyncService extends Base {
                         lastIngestedRev    : priorState?.lastIngestedRev ?? null,
                         lastSyncAt         : new Date().toISOString(),
                         status             : 'deferred',
-                        checkpointStatus   : priorState?.checkpointStatus ?? TenantRepoCheckpointStatus.UNINITIALIZED,
+                        checkpointStatus,
                         lastSourceErrorCode: deferredCauseCode,
                         // Same recovery projection the failure path publishes. A deferred repo is
                         // recovery-eligible, so omitting this would make the one state that is
@@ -3184,7 +3184,7 @@ class TenantRepoSyncService extends Base {
                         lastIngestedRev : priorState?.lastIngestedRev ?? null,
                         lastSyncAt      : new Date().toISOString(),
                         status          : 'partial-progress',
-                        checkpointStatus: priorState?.checkpointStatus ?? TenantRepoCheckpointStatus.UNINITIALIZED,
+                        checkpointStatus,
                         // The operator-facing point of this row: a plane owner must be able to see
                         // every repo advancing rather than infer it from a total. Without the
                         // outstanding stamp, a rotating repo is indistinguishable from a stuck one.
@@ -3267,6 +3267,7 @@ class TenantRepoSyncService extends Base {
                         || priorState?.lastCommittedMaterializationAttemptId
                         || null,
                     extractionIdentity                   : committedExtractionIdentity,
+                    ...(tenantConfigVersion ? {tenantConfigVersion} : {}),
                     // The corpus is whole, so the clean-partial resume marker is spent.
                     partialProgressAt                    : null,
                     // Cleared explicitly, not merely omitted. The retained cause is now durable, so a
@@ -3448,6 +3449,7 @@ class TenantRepoSyncService extends Base {
                     lastAttemptedIngestContractVersion   : TENANT_REPO_INGEST_CONTRACT_VERSION,
                     lastCommittedMaterializationAttemptId: priorState?.lastCommittedMaterializationAttemptId || null,
                     extractionIdentity                   : priorState?.extractionIdentity || null,
+                    ...(priorState?.tenantConfigVersion ? {tenantConfigVersion: priorState.tenantConfigVersion} : {}),
                     // A failed slice ends the clean-partial resume; the backoff below paces the retry.
                     partialProgressAt                    : null,
                     // PERSIST the cause, not just the count. Before this, `lastErrorCode` existed only
@@ -3742,6 +3744,7 @@ class TenantRepoSyncService extends Base {
      *   consecutiveFailures                : <int>,
      *   ingestContractVersion              : <int|null>,
      *   lastAttemptedIngestContractVersion : <int|null>,
+     *   tenantConfigVersion                : <positive integer, graph tier only>,
      *   lastCommittedMaterializationAttemptId: <hex|null>
      * }
      * ```
