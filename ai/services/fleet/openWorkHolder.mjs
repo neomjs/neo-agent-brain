@@ -34,6 +34,12 @@
  *
  * A head that reports no CI (`ci: null`) never turns green, so its merge chip reads GitHub's `CLEAN`
  * instead, still beside the approval on the head: a repository that requires no review is CLEAN without one.
+ * A member's head is settled the same way before its approval, for its review and its routing; `DIRTY`, where
+ * only a conflict is left, settles it for the rebase. An outside head also reports none while its runs wait for
+ * approval, so its review still waits for green.
+ *
+ * A draft hides from reviewers and from the merge, so a settled one is its author's, approved or not: to mark it
+ * ready, or to say on it what is missing.
  *
  * A merge waits for the issues the PR closes: while one has an open blocker (a native `blocked_by`, often another
  * PR's ticket), the approved head is its author's to see through, never the operator's merge. A row without a complete
@@ -229,11 +235,14 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
     reviews = Array.isArray(reviews) ? reviews : [];
     opinions = Array.isArray(opinions) ? opinions : [];
     const
-        classification     = activeCiRepairClassification({repo, number, head, ciRepairEvidence, ciRepairClassification}),
-        admittedTouch      = ciRepairTouchOf({repo, number, head, ciRepairRead}),
-        onHead             = state => (opinions ?? []).some(opinion => opinion.onHead && opinion.state === state),
-        finished           = ci === 'red' || ci === 'green',
-        reviewedHere       = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
+        classification = activeCiRepairClassification({repo, number, head, ciRepairEvidence, ciRepairClassification}),
+        admittedTouch  = ciRepairTouchOf({repo, number, head, ciRepairRead}),
+        onHead         = state => (opinions ?? []).some(opinion => opinion.onHead && opinion.state === state),
+        finished       = ci === 'red' || ci === 'green',
+        member         = owner?.kind === 'seat' && owner.seat || owner?.kind === 'unowned',
+        clean          = ci === 'green' || ci === null && mergeState === 'CLEAN',
+        settled        = ci === 'green' || member && ci === null && ['CLEAN', 'DIRTY'].includes(mergeState),
+        reviewedHere   = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
         // The seats that judged or reviewed an earlier head and have not reviewed this one, in their list order
         earlier            = list => [...new Set(list.filter(item => !item.onHead && !item.bot && isSeat(item.reviewer) &&
             !reviewedHere.has(item.reviewer)).map(item => item.reviewer))],
@@ -279,7 +288,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         const independentApproval = opinion => approvesHead(opinion) && !opinion.bot && isSeat(opinion.reviewer) && opinion.reviewer !== owner?.seat;
         const integratesRed       = ci === 'red' && !draft && (eligible || owner?.kind === 'unowned' || owner?.kind === 'seat' && isSeat(owner.seat)) &&
             opinions.some(independentApproval);
-        if (ci === 'green' || integratesRed) {
+        if (settled || integratesRed) {
             const
                 rebase = eligible ? {role: 'rotation', kind: 'rebase', ids: []} : {role: 'author', kind: 'rebase', ids: owner?.seat ? [owner.seat] : []},
                 ahead  = line?.get(prKey({repo, number}));
@@ -300,7 +309,11 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return {role: 'unknown', kind: null, ids: []}
     }
 
-    if (!draft && !approved && ci === 'green' && requested.length) {
+    if (draft && settled && owner?.kind === 'seat' && owner.seat) {
+        return {role: 'author', kind: 'route-review', ids: [owner.seat]}
+    }
+
+    if (!draft && !approved && settled && requested.length) {
         if (mergeable === 'CONFLICTING') {
             return eligible
                 ? {role: 'rotation', kind: 'rebase', ids: []}
@@ -326,7 +339,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
 
     // When plane-wide seatFamilies has zero known families (unbound/unreadable family source), hold ownerless
     // rotation as unknown instead of looping wakes while preserving explicit requests and standing Round-2 reviews above.
-    if (named && (ci === 'green' || ci === null && mergeState === 'CLEAN') && !approved && !requested.length &&
+    if (named && clean && !approved && !requested.length &&
         outsideEligibility.unverifiableApproval && !hasKnownSeatFamilies(seatFamilies)) {
         return {role: 'unknown', kind: null, ids: []}
     }
@@ -336,25 +349,20 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return {role: 'rotation', kind: 'review', ids: []}
     }
 
-    if (ci === 'green' && requested.length) {
+    if (settled && requested.length) {
         return {role: 'reviewer', kind: 'review', ids: [...requested]}
     }
 
     // An unowned org PR owes the same routing; with no seat to hold it, the wake path escalates it. A seat that reviewed
     // this head and kept its change request (a Round-2 comment) leaves the action with the author instead.
-    if (ci === 'green' && (owner?.kind === 'seat' && owner.seat || owner?.kind === 'unowned') && !draft &&
-        !opinions.some(opinion => opinion.onHead)) {
+    if (settled && member && !draft && !opinions.some(opinion => opinion.onHead)) {
         const kept = opinions.some(opinion => opinion.state === 'CHANGES_REQUESTED' && !opinion.bot && isSeat(opinion.reviewer) &&
             reviewedHere.has(opinion.reviewer));
 
         return {role: 'author', kind: kept ? 'address-changes' : 'route-review', ids: owner.seat ? [owner.seat] : []}
     }
 
-    if (ci === 'green' && approved && mergeable === 'MERGEABLE' && !draft) {
-        return merge
-    }
-
-    if (ci === null && mergeState === 'CLEAN' && approved && !requested.length && mergeable === 'MERGEABLE' && !draft) {
+    if (clean && approved && !requested.length && mergeable === 'MERGEABLE' && !draft) {
         return merge
     }
 

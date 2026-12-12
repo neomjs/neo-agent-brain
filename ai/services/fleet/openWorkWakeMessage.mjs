@@ -19,7 +19,7 @@ export const OPEN_WORK_WAKE_REASONS = Object.freeze({
     'address-changes'     : 'changes are requested on your head',
     rebase                : 'your approved head has conflicts to rebase',
     review                : 'your review is due on the current head',
-    'route-review'        : 'CI is green; request a reviewer for your head',
+    'route-review'        : 'your head is ready for review; mark a draft ready, then request a reviewer',
     'await-prerequisite'  : 'your approved head closes an issue that is still blocked, so it waits off the merge',
     'triage-outside'      : 'an untouched outside contributor pull request has finished CI',
     'approve-runs'        : 'an outside contributor pull request has workflow runs awaiting approval',

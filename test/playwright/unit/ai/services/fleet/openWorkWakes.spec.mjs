@@ -366,7 +366,7 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
             [{ci: 'pending', ...judged('CHANGES_REQUESTED')}, 'address-changes', 'changes are requested on your head'],
             [{ci: 'red', ...judged('APPROVED'), mergeable: 'CONFLICTING'}, 'rebase', 'your approved head has conflicts to rebase'],
             [{ci: 'green', requested: [GPT]}, 'review', 'your review is due on the current head'],
-            [{ci: 'green'}, 'route-review', 'CI is green; request a reviewer for your head'],
+            [{ci: 'green'}, 'route-review', 'your head is ready for review; mark a draft ready, then request a reviewer'],
             [{ci: 'green', ...judged('APPROVED'), blockedTargets: ['acme/app#9']}, 'await-prerequisite',
                 'your approved head closes an issue that is still blocked, so it waits off the merge']
         ];
@@ -1470,6 +1470,22 @@ test.describe('openWorkWakes — a holder silent after a delivered wake escalate
         // the holder acts: its slot closes, and the escalation's slot with it
         const acted = run.step(2 + 6 * HOURS, [{ci: 'green', ...{reviews: [opinion('APPROVED')], opinions: [opinion('APPROVED')]}}], {}, options);
         expect(Object.values(acted.ledger.holding).map(entry => entry.wake.kind)).not.toContain('holder-silent')
+    });
+
+    test('a settled draft wakes its author once, and nobody else when they keep it back or cannot be reached (#2326)', () => {
+        for (const draft of [true, false]) {
+            const run = journey(), ready = {ci: 'green', draft}, options = {rotationSeats: roster, deliveries: delivered(2)};
+
+            run.step(0, [{ci: 'pending', draft}], {}, {rotationSeats: roster});
+            expect(summary(run.step(1, [ready], {}, {rotationSeats: roster}))).toEqual([{to: ADA, role: 'author', kind: 'route-review', holder: null}]);
+            Object.values(run.ledger().holding).find(entry => entry.wake.to === ADA).messageId = 'MESSAGE:review';
+            expect(run.step(2 + 4 * HOURS, [ready], {}, options).wakes.map(wake => wake.kind)).toEqual(draft ? [] : ['holder-silent']);
+
+            const away = journey(), unreachable = {rotationSeats: roster, routeOf: seat => seat === ADA ? 'unreachable' : 'reachable'};
+
+            away.step(0, [{ci: 'pending', draft}], {}, unreachable);
+            expect(away.step(1, [ready], {}, unreachable).wakes.map(wake => wake.kind)).toEqual(draft ? [] : ['holder-unreachable'])
+        }
     });
 
     test('a failed, skipped, undelivered or unknown wake, an unread verdict or a slot without a receipt never escalates (AC-2)', () => {

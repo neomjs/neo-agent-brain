@@ -313,16 +313,17 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
      * episode moves, the same seat owes the same kind again, and when only the head moves, the new head's slot keeps
      * what the episode already settled. A pending wake waits for its seat's route, and meanwhile the rotation hears
      * that it waits; it hears the same of an admitted wake the seat left unanswered {@link HOLDER_SILENT_MS} after
-     * delivery.
+     * delivery. A notice asks nothing the rotation could take over, and neither does a draft its author keeps back.
      */
     const holdSeat = (row, seat, role, kind, rowBaseline, episode = null) => {
         const
-            slot    = JSON.stringify([row.repo, row.number, row.head, seat, kind]),
-            prior   = episode && holding[slot]?.wake?.episode !== episode ? undefined : holding[slot],
-            settled = episode && Object.values(holding).find(({wake}) =>
+            escalates = !NOTICE_KINDS.has(kind) && !(row.draft && kind === 'route-review'),
+            slot      = JSON.stringify([row.repo, row.number, row.head, seat, kind]),
+            prior     = episode && holding[slot]?.wake?.episode !== episode ? undefined : holding[slot],
+            settled   = episode && Object.values(holding).find(({wake}) =>
                 wake.pr === row.key && wake.to === seat && wake.kind === kind && wake.episode === episode),
             // A settled wake's receipt moves with it, or its delivered silence could never be read on the new head
-            entry   = prior ?? {wake: wakeOf(row, seat, role, kind, episode ?? state.observedAt),
+            entry     = prior ?? {wake: wakeOf(row, seat, role, kind, episode ?? state.observedAt),
                 status: settled?.status ?? (rowBaseline ? 'baseline' : 'pending'),
                 ...(settled?.status === 'admitted' && settled.messageId ? {messageId: settled.messageId} : {})};
 
@@ -333,10 +334,10 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             if (routeOf(seat) !== 'unreachable') {
                 holding[slot] = {...entry, status: 'admitted'};
                 wakes.push(entry.wake)
-            } else if (!NOTICE_KINDS.has(kind)) {
+            } else if (escalates) {
                 rotate(row, 'holder-unreachable', seat)
             }
-        } else if (entry.status === 'admitted' && !NOTICE_KINDS.has(kind) &&
+        } else if (entry.status === 'admitted' && escalates &&
             (silent(entry) || holding[rotationSlot(row, 'holder-silent', seat)]?.status === 'admitted')) {
             // The seat's wake arrived, and the action it asked for is still open. A sent escalation stays held
             // while it is, even through a round that could not read the delivery, so it is never sent twice.
