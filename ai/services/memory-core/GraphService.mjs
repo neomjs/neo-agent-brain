@@ -735,10 +735,7 @@ class GraphService extends Base {
 
             // Directly commit delta to SQLite since Store.update does not exist
             if (this.db.autoSave && this.db.storage) {
-                this.db.storage.addNodes([node]);
-                if (typeof this.db.acknowledgeLocalMutations === 'function') {
-                    this.db.acknowledgeLocalMutations();
-                }
+                this.db.withStorageWriter(() => this.db.storage.addNodes([node]));
             }
         } else {
             const initialLabel = type || 'NODE';
@@ -1236,13 +1233,10 @@ class GraphService extends Base {
             }
         });
         const executeLink = () => {
-            const reinforced = persistLink.immediate();
+            const reinforced = this.db.withStorageWriter(() => persistLink.immediate());
 
             if (reinforced) {
                 syncCachedEdgeProperties(this.db, {id: reinforced.id, source, target}, reinforced.properties);
-                if (typeof this.db.acknowledgeLocalMutations === 'function') {
-                    this.db.acknowledgeLocalMutations();
-                }
             }
         };
 
@@ -2493,15 +2487,12 @@ class GraphService extends Base {
      */
     #persistFrontierEdges(edges) {
         try {
-            this.db.storage.addEdges(edges);
+            this.db.withStorageWriter(() => this.db.storage.addEdges(edges));
         } catch (error) {
             if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
                 this.db.invalidateRejectedMutations([{type: 'edges', mutation: {addedItems: edges}}]);
             }
             throw error;
-        }
-        if (typeof this.db.acknowledgeLocalMutations === 'function') {
-            this.db.acknowledgeLocalMutations();
         }
     }
 

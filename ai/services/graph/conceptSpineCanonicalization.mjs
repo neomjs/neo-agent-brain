@@ -318,7 +318,6 @@ export function executeConceptSpineMergePlan({graphService, plan} = {}) {
         }
     });
 
-    acknowledgeGraphMutations(db);
     return applied;
 }
 
@@ -464,13 +463,7 @@ function removeEdgeRecord(db, id) {
 
 function persistEdges(db, edges) {
     if (db?.autoSave !== false && db?.storage?.addEdges) {
-        db.storage.addEdges(edges);
-    }
-}
-
-function acknowledgeGraphMutations(db) {
-    if (typeof db?.acknowledgeLocalMutations === 'function') {
-        db.acknowledgeLocalMutations();
+        db.withStorageWriter(() => db.storage.addEdges(edges));
     }
 }
 

@@ -413,8 +413,7 @@ class IssueIngestor extends Base {
                             (e.properties ||= {}).weight = 1.0;
                         });
                         if (GraphService.db.autoSave && GraphService.db.storage) {
-                            GraphService.db.storage.addEdges(anchoredEdges);
-                            GraphService.db.acknowledgeLocalMutations?.();
+                            GraphService.db.withStorageWriter(() => GraphService.db.storage.addEdges(anchoredEdges));
                         }
                     }
 

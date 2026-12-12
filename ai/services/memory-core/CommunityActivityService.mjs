@@ -11,9 +11,9 @@ import {
     TASK_STATE_CHANGED_ENTITY_TYPE,
     TASK_STATE_CHANGED_SCHEMA_VERSION
 } from './taskAssignmentContract.mjs';
-import {resolveTemporalWindow}            from './helpers/temporalWindowResolver.mjs';
-import {buildTemporalBirdViewEnvelope}    from './helpers/temporalBirdViewEnvelope.mjs';
-import {SUPPORTED_GITHUB_COMMUNITY_KINDS} from '../github-workflow/community/communityContentKinds.mjs';
+import {resolveTemporalWindow}                                  from './helpers/temporalWindowResolver.mjs';
+import {buildTemporalBirdViewEnvelope}                          from './helpers/temporalBirdViewEnvelope.mjs';
+import {SUPPORTED_GITHUB_COMMUNITY_KINDS}                       from '../github-workflow/community/communityContentKinds.mjs';
 import {COMMUNITY_RESOURCE_FAMILIES, validateCommunityCoverage} from './communityCoverageContract.mjs';
 import {
     acquireStewardWakeLease,
@@ -388,12 +388,12 @@ class CommunityActivityService extends Base {
             const degradedReasons = [],
                   supported       = row.provider === 'github' && row.canonical_provider_host === 'github.com' && row.resource_kind === 'repository',
                   families        = supported ? COMMUNITY_RESOURCE_FAMILIES.map(resourceFamily => {
-                      const receipt  = this.db.prepare(`SELECT receipt_id, registration_epoch, coverage FROM mc_community_batch_receipt WHERE tenant_id = ? AND source_instance_id = ? AND resource_family = ? AND admitted_sequence <= ? ORDER BY admitted_sequence DESC LIMIT 1`).get(tenantId, row.source_instance_id, resourceFamily, snapshot),
-                            evidence = parseEvidence(receipt?.coverage),
-                            complete = evidence?.complete === true && (!evidence.gaps || Array.isArray(evidence.gaps) && evidence.gaps.length === 0),
-                            validation = validateCommunityCoverage(evidence, {resourceFamily}),
+                      const receipt      = this.db.prepare(`SELECT receipt_id, registration_epoch, coverage FROM mc_community_batch_receipt WHERE tenant_id = ? AND source_instance_id = ? AND resource_family = ? AND admitted_sequence <= ? ORDER BY admitted_sequence DESC LIMIT 1`).get(tenantId, row.source_instance_id, resourceFamily, snapshot),
+                            evidence     = parseEvidence(receipt?.coverage),
+                            complete     = evidence?.complete === true && (!evidence.gaps || Array.isArray(evidence.gaps) && evidence.gaps.length === 0),
+                            validation   = validateCommunityCoverage(evidence, {resourceFamily}),
                             currentEpoch = receipt?.registration_epoch === row.registration_epoch,
-                            qualified = validation.qualified && currentEpoch;
+                            qualified    = validation.qualified && currentEpoch;
 
                       if (!complete) degradedReasons.push(receipt ? 'source-coverage-incomplete' : 'source-coverage-unknown');
                       if (receipt && !validation.qualified) degradedReasons.push(validation.reason);
@@ -403,7 +403,7 @@ class CommunityActivityService extends Base {
                           gapCount: Array.isArray(evidence?.gaps) ? evidence.gaps.length : validation.valid ? 0 : null,
                           qualified, qualificationReason: qualified ? null : !receipt ? 'source-coverage-unknown'
                               : !currentEpoch ? 'source-coverage-epoch-stale' : validation.reason,
-                          contract: validation.valid ? {...evidence.contract} : null,
+                          contract           : validation.valid ? {...evidence.contract} : null,
                           providerLimitations: validation.valid ? evidence.providerLimitations.map(value => ({...value})) : null}
                   }) : [];
 
@@ -565,8 +565,6 @@ class CommunityActivityService extends Base {
                 const parsedEdge = parseEvidence(edgeRow.data);
                 if (parsedEdge) graphDb.addEdge(parsedEdge)
             }
-
-            graphDb.acknowledgeLocalMutations?.()
         } finally {
             graphDb.autoSave = wasAutoSave
         }
@@ -799,7 +797,9 @@ class CommunityActivityService extends Base {
             }
         });
 
-        const result = executeClaim.immediate();
+        const result = GraphService.db
+            ? GraphService.db.withStorageWriter(() => executeClaim.immediate())
+            : executeClaim.immediate();
 
         if (result.taskId) {
             this.syncClaimedTaskToGraphCache(result.taskId, result.claimedBy)
@@ -892,19 +892,19 @@ class CommunityActivityService extends Base {
               sourceCoverage = this.readCoverage({tenantId, ids, snapshot: latest}),
               checkJulian    = db.prepare('SELECT julianday(?) AS jd');
 
-        let totalCount              = 0,
-            oldestCandidate         = null,
-            invalidTimes            = 0,
-            claimedExcludedCount    = 0,
-            ineligibleExcludedCount = 0,
+        let totalCount                   = 0,
+            oldestCandidate              = null,
+            invalidTimes                 = 0,
+            claimedExcludedCount         = 0,
+            ineligibleExcludedCount      = 0,
             unreviewedActorExcludedCount = 0,
-            historicalSliceCount    = 0,
-            invalidClosureTimes     = 0,
-            totalAdmitted           = 0,
-            maxClaimRowId           = 0,
-            totalClaimCount         = 0,
-            maxRegUpdatedAt         = 0,
-            totalRegStateRank       = 0;
+            historicalSliceCount         = 0,
+            invalidClosureTimes          = 0,
+            totalAdmitted                = 0,
+            maxClaimRowId                = 0,
+            totalClaimCount              = 0,
+            maxRegUpdatedAt              = 0,
+            totalRegStateRank            = 0;
 
         const sources = sourceCoverage.map(cov => {
             const reg              = scopedRegs.find(row => row.source_instance_id === cov.sourceInstanceId),
@@ -1051,13 +1051,13 @@ class CommunityActivityService extends Base {
             },
             sources,
             measurement: {
-                population               : 'eligible-admitted',
-                eligibleUnclaimedCount   : totalCount,
+                population                                 : 'eligible-admitted',
+                eligibleUnclaimedCount                     : totalCount,
                 claimedExcludedCount,
                 ineligibleExcludedCount,
                 unreviewedActorExcludedCount,
                 responseBearingUnreviewedActorExcludedCount: null,
-                historicalSlice: {
+                historicalSlice                            : {
                     basis: 'eligible-unclaimed-discussion-items-at-latest-unattributed-closure',
                     label: 'latest admitted closure; reopen not observable',
                     count: invalidClosureTimes > 0 ? null : historicalSliceCount,

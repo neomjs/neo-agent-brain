@@ -150,9 +150,17 @@ class Database extends Base {
 
         // Fresh boot (`lastSyncId === 0`) is a legitimate "catch me up" signal, not a
         // short-circuit; replay the delta log so cold caches observe prior writes.
-        const delta        = this.storage.getDeltaLog(this.lastSyncId),
-            wasTransacting = this.isExecutingTransaction,
-            wasAutoSave    = this.autoSave;
+        // Supplying our storage connection's writerId skips only self-authored rows committed
+        // in lockstep with RAM cache updates while still advancing lastSyncId past every row
+        // and invalidating concurrent peer or raw-handle mutations.
+        const writerId = typeof this.storage.writerId === 'string' && this.storage.writerId.length > 0
+                ? this.storage.writerId
+                : null,
+              delta        = writerId
+                ? this.storage.getDeltaLog(this.lastSyncId, {excludeWriterId: writerId})
+                : this.storage.getDeltaLog(this.lastSyncId),
+              wasTransacting = this.isExecutingTransaction,
+              wasAutoSave    = this.autoSave;
 
         try {
             if (delta.invalidNodes.length > 0 || delta.invalidEdges.length > 0) {
@@ -208,12 +216,15 @@ class Database extends Base {
     }
 
     /**
-     * Skips executing destructive cache invalidation algorithms for mutations strictly generated natively by this Node.js process safely avoiding destructive loops cleanly.
+     * @summary Runs a synchronous cache-synchronized persistence write under this database's storage
+     * writer identity so `GraphLog.writer_id` identifies self-authored rows on subsequent `syncCache()`.
+     * @param {Function} fn Synchronous callback performing a cache-synchronized storage write.
+     * @returns {*} Return value of `fn`.
      */
-    acknowledgeLocalMutations() {
-        if (this.storage && typeof this.storage.getLatestLogId === 'function') {
-            this.lastSyncId = this.storage.getLatestLogId();
-        }
+    withStorageWriter(fn) {
+        return typeof this.storage?.withWriterIdentity === 'function'
+            ? this.storage.withWriterIdentity(fn)
+            : fn()
     }
 
     /**
@@ -541,19 +552,20 @@ class Database extends Base {
         }
         if (this.autoSave && this.storage) {
             try {
-                if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
-                    this.storage.executeTransaction([{type: 'edges', mutation}]);
-                } else {
-                    if (mutation.addedItems?.length > 0) this.storage.addEdges(mutation.addedItems);
-                    if (mutation.removedItems?.length > 0) this.storage.removeEdges(mutation.removedItems);
-                }
+                this.withStorageWriter(() => {
+                    if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
+                        this.storage.executeTransaction([{type: 'edges', mutation}]);
+                    } else {
+                        if (mutation.addedItems?.length > 0) this.storage.addEdges(mutation.addedItems);
+                        if (mutation.removedItems?.length > 0) this.storage.removeEdges(mutation.removedItems);
+                    }
+                });
             } catch (error) {
                 if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
                     this.invalidateRejectedMutations([{type: 'edges', mutation}]);
                 }
                 throw error;
             }
-            this.acknowledgeLocalMutations();
         }
     }
 
@@ -574,19 +586,20 @@ class Database extends Base {
         }
         if (this.autoSave && this.storage) {
             try {
-                if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
-                    this.storage.executeTransaction([{type: 'nodes', mutation}]);
-                } else {
-                    if (mutation.addedItems?.length > 0) this.storage.addNodes(mutation.addedItems);
-                    if (mutation.removedItems?.length > 0) this.storage.removeNodes(mutation.removedItems);
-                }
+                this.withStorageWriter(() => {
+                    if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
+                        this.storage.executeTransaction([{type: 'nodes', mutation}]);
+                    } else {
+                        if (mutation.addedItems?.length > 0) this.storage.addNodes(mutation.addedItems);
+                        if (mutation.removedItems?.length > 0) this.storage.removeNodes(mutation.removedItems);
+                    }
+                });
             } catch (error) {
                 if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
                     this.invalidateRejectedMutations([{type: 'nodes', mutation}]);
                 }
                 throw error;
             }
-            this.acknowledgeLocalMutations();
         }
     }
 
@@ -624,14 +637,13 @@ class Database extends Base {
                 me.transactionDiff.push({type: 'nodes', mutation: {removedItems: [{id: nodeId}], storageOnly: true}});
             } else if (me.autoSave) {
                 try {
-                    me.storage.removeNodes([nodeId]);
+                    me.withStorageWriter(() => me.storage.removeNodes([nodeId]));
                 } catch (error) {
                     if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
                         me.invalidateRejectedMutations([{type: 'nodes', mutation: {removedItems: [{id: nodeId}]}}]);
                     }
                     throw error;
                 }
-                me.acknowledgeLocalMutations();
             }
         }
 
@@ -827,8 +839,7 @@ class Database extends Base {
             fn(); // Synchronous array splices apply isolating memory mappings instantaneously internally
 
             if (this.storage && this.transactionDiff.length > 0) {
-                stats = this.storage.executeTransaction(this.transactionDiff) || stats;
-                this.acknowledgeLocalMutations();
+                stats = this.withStorageWriter(() => this.storage.executeTransaction(this.transactionDiff)) || stats;
             } else if (!this.storage) {
                 for (const {type, mutation} of this.transactionDiff) {
                     if (type === 'nodes' && mutation.removedItems?.length > 0) {

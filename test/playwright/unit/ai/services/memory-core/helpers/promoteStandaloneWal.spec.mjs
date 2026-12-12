@@ -177,6 +177,7 @@ function makeTopologyDb(requester) {
             else edges[index] = record;
         },
         transaction(fn) { return fn(); },
+        withStorageWriter(fn) { return fn(); },
         close() { sqliteDb.close(); },
         autoSave: false,
         storage : {

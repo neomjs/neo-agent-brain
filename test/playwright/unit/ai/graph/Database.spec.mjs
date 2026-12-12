@@ -845,6 +845,7 @@ test.describe('Neo.ai.graph.Database', () => {
                     graph.addNode({id: 'target', label: 'ORDINARY'});
                     graph.addEdge({id: 'edge', source: 'source', target: 'target', type: 'RELATED_TO'});
                 });
+                graph.syncCache();
 
                 if (hydrated) {
                     graph.edges.get('edge');
@@ -890,6 +891,9 @@ test.describe('Neo.ai.graph.Database', () => {
                 expect(graph.edges.getByIndex('source', 'source')).toEqual([]);
                 expect(graph.edges.getByIndex('target', 'target')).toEqual([]);
                 expect(storage.db.prepare('SELECT COUNT(*) AS count FROM Edges').get().count).toBe(0);
+                // Commit stamps its own GraphLog row without max-acking past the unread external writer.
+                expect(graph.lastSyncId).toBe(before.cursor);
+                graph.syncCache();
                 expect(graph.lastSyncId).toBeGreaterThan(before.cursor);
             } finally {
                 graph.destroy();
@@ -1141,6 +1145,186 @@ test.describe('Neo.ai.graph.Database', () => {
         } finally {
             graph.destroy();
             storage.destroy();
+        }
+    });
+
+    test('GraphLog writer_id stamps A / unregistered raw B / C / A cleanly and legacy NULL rows fail closed', async () => {
+        const filePath = path.join(tmpDir, `writer-id-aba-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`);
+        const rawSeed  = new BetterSqlite(filePath);
+        let storageA, storageC, rawB, dbA, dbC;
+
+        try {
+            // Seed a legacy pre-writer_id GraphLog table with one pre-existing row.
+            rawSeed.exec(`
+                CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+                CREATE TABLE GraphLog (
+                    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_id TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    event_id TEXT,
+                    event_payload TEXT
+                );
+                INSERT INTO GraphLog (entity_id, entity_type) VALUES ('legacy-node', 'nodes');
+            `);
+            rawSeed.close();
+
+            storageA = Neo.create(SQLite, {dbPath: filePath});
+            storageC = Neo.create(SQLite, {dbPath: filePath});
+            await storageA.initAsync();
+            await storageC.initAsync();
+            expect(storageA.writerId).toBeTruthy();
+            expect(storageC.writerId).toBeTruthy();
+            expect(storageA.writerId).not.toBe(storageC.writerId);
+
+            dbA = Neo.create(Database, {storage: storageA});
+            dbC = Neo.create(Database, {storage: storageC});
+            expect(typeof dbA.acknowledgeLocalMutations).toBe('undefined');
+
+            // Unregistered raw better-sqlite3 handle must succeed without throwing and stamp NULL.
+            rawB = new BetterSqlite(filePath);
+
+            dbA.addNode({id: 'n-a1', label: 'TEST', properties: {}});
+            rawB.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run('n-raw', JSON.stringify({id: 'n-raw', label: 'TEST', properties: {}}));
+            dbC.addNode({id: 'n-c1', label: 'TEST', properties: {}});
+            dbA.addNode({id: 'n-a2', label: 'TEST', properties: {}});
+
+            // Same-connection raw SQL outside withWriterIdentity (e.g. bulk SQL decay/publication) also stamps NULL.
+            storageA.db.prepare('UPDATE Nodes SET data = ? WHERE id = ?').run(
+                JSON.stringify({id: 'n-a1', label: 'TEST', properties: {rawBypass: true}}),
+                'n-a1'
+            );
+
+            // A connection whose writerId is cleared to null fails closed by stamping NULL.
+            const savedWriterId = storageC.writerId;
+            storageC.writerId   = null;
+            dbC.addNode({id: 'n-c-null', label: 'TEST', properties: {}});
+            storageC.writerId   = savedWriterId;
+
+            const rows = storageA.db.prepare('SELECT entity_id, writer_id FROM GraphLog ORDER BY log_id').all();
+            expect(rows).toEqual([
+                {entity_id: 'legacy-node', writer_id: null},
+                {entity_id: 'n-a1',        writer_id: storageA.writerId},
+                {entity_id: 'n-raw',       writer_id: null},
+                {entity_id: 'n-c1',        writer_id: storageC.writerId},
+                {entity_id: 'n-a2',        writer_id: storageA.writerId},
+                {entity_id: 'n-a1',        writer_id: null},
+                {entity_id: 'n-c-null',    writer_id: null}
+            ]);
+
+            // Unfiltered getDeltaLog sees every row; excludeWriterId skips only matching writer_id invalidations
+            // while still advancing lastLogId, preserving paging (hasMore), and never filtering NULL or typed events.
+            const typed = storageA.withWriterIdentity(() => storageA.appendGraphLogEvent({
+                entityId : 'MESSAGE:ev-1',
+                eventId  : 'ev-1',
+                eventType: 'task_state_changed',
+                payload  : {taskId: 'MESSAGE:ev-1', newState: 'Working'}
+            }));
+            expect(typed.logId).toBeGreaterThan(0);
+
+            const unfiltered = storageA.getDeltaLog(0);
+            expect(unfiltered.invalidNodes).toEqual(expect.arrayContaining(['legacy-node', 'n-a1', 'n-raw', 'n-c1', 'n-a2', 'n-c-null']));
+            expect(unfiltered.events).toHaveLength(1);
+
+            const filteredPage1 = storageA.getDeltaLog(0, {excludeWriterId: storageA.writerId, limit: 3});
+            expect(filteredPage1.lastLogId).toBe(3);
+            expect(filteredPage1.hasMore).toBe(true);
+            expect(filteredPage1.invalidNodes).toEqual(['legacy-node', 'n-raw']);
+
+            const filteredRest = storageA.getDeltaLog(filteredPage1.lastLogId, {excludeWriterId: storageA.writerId});
+            expect(filteredRest.lastLogId).toBe(typed.logId);
+            expect(filteredRest.hasMore).toBe(false);
+            // n-a2 (only written by storageA) is excluded; n-a1 re-appears because its raw-SQL update stamped NULL.
+            expect(filteredRest.invalidNodes).not.toContain('n-a2');
+            expect(filteredRest.invalidNodes).toEqual(expect.arrayContaining(['n-c1', 'n-a1', 'n-c-null']));
+            expect(filteredRest.events).toHaveLength(1);
+
+            expect(() => storageA.getDeltaLog(0, {excludeWriterId: ''})).toThrow(/non-empty string/);
+            expect(() => storageA.getDeltaLog(0, {excludeWriterId: 42})).toThrow(/non-empty string/);
+        } finally {
+            if (rawB?.open) rawB.close();
+            dbA?.destroy();
+            dbC?.destroy();
+            storageA?.destroy();
+            storageC?.destroy();
+            await fs.remove(filePath);
+        }
+    });
+
+    test('concurrent peer narrow writes on MESSAGE node and DELIVERED_TO edge replay cleanly while self writes keep cache identity', async () => {
+        const filePath = path.join(tmpDir, `writer-id-replay-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`);
+        let storageA, storageB, dbA, dbB;
+
+        try {
+            storageA = Neo.create(SQLite, {dbPath: filePath});
+            storageB = Neo.create(SQLite, {dbPath: filePath});
+            await storageA.initAsync();
+            await storageB.initAsync();
+
+            dbA = Neo.create(Database, {storage: storageA});
+            dbB = Neo.create(Database, {storage: storageB});
+
+            const msgId  = 'MESSAGE:concurrent-carrier',
+                  userId = '@peer-recipient',
+                  edgeId = 'DELIVERED_TO:concurrent-carrier';
+
+            dbA.transaction(() => {
+                dbA.addNode({id: userId, label: 'AgentIdentity', properties: {name: 'recipient'}});
+                dbA.addNode({id: msgId, label: 'MESSAGE', properties: {subject: 'carrier', readAt: null, seenAt: null}});
+                dbA.addEdge({id: edgeId, source: msgId, target: userId, type: 'DELIVERED_TO', properties: {readAt: null, seenAt: null}});
+            });
+            dbA.syncCache();
+            dbB.syncCache();
+
+            // 1. Self-authored narrow writes with no peer interference preserve exact cached object identity across syncCache().
+            const cachedMsgBefore  = dbA.nodes.get(msgId),
+                  cachedEdgeBefore = dbA.edges.get(edgeId);
+
+            expect(dbA.withStorageWriter(() => storageA.setRecordProperty('Nodes', msgId, 'readAt', '2026-12-12T10:00:00Z'))).toBe(true);
+            cachedMsgBefore.properties.readAt = '2026-12-12T10:00:00Z';
+
+            expect(dbA.withStorageWriter(() => storageA.setRecordProperty('Edges', edgeId, 'readAt', '2026-12-12T10:00:00Z'))).toBe(true);
+            cachedEdgeBefore.properties.readAt = '2026-12-12T10:00:00Z';
+
+            dbA.syncCache();
+            expect(dbA.nodes.get(msgId)).toBe(cachedMsgBefore);
+            expect(dbA.edges.get(edgeId)).toBe(cachedEdgeBefore);
+            expect(dbA.lastSyncId).toBe(storageA.getLatestLogId());
+
+            // 2. Interposed peer narrow writes from connection B on BOTH carriers (MESSAGE node + DELIVERED_TO edge)
+            //    must NOT be swallowed when connection A performs its own narrow writes before syncCache().
+            expect(dbA.withStorageWriter(() => storageA.setRecordProperty('Nodes', msgId, 'archivedAt', '2026-12-12T10:05:00Z'))).toBe(true);
+            cachedMsgBefore.properties.archivedAt = '2026-12-12T10:05:00Z';
+
+            expect(dbB.withStorageWriter(() => storageB.setRecordPropertyIfAbsent('Nodes', msgId, 'seenAt', '2026-12-12T10:06:00Z'))).toBe(true);
+
+            expect(dbA.withStorageWriter(() => storageA.setRecordProperty('Edges', edgeId, 'archivedAt', '2026-12-12T10:05:00Z'))).toBe(true);
+            cachedEdgeBefore.properties.archivedAt = '2026-12-12T10:05:00Z';
+
+            expect(dbB.withStorageWriter(() => storageB.setRecordPropertyIfAbsent('Edges', edgeId, 'seenAt', '2026-12-12T10:06:00Z'))).toBe(true);
+
+            // Sync + lazy-reload vicinity on connection A: both carriers must invalidate stale RAM and reload merged truth.
+            dbA.getAdjacentNodes(msgId, 'outbound');
+
+            const reloadedMsg  = dbA.nodes.get(msgId),
+                  reloadedEdge = dbA.edges.get(edgeId);
+
+            expect(reloadedMsg.properties).toMatchObject({
+                readAt    : '2026-12-12T10:00:00Z',
+                archivedAt: '2026-12-12T10:05:00Z',
+                seenAt    : '2026-12-12T10:06:00Z'
+            });
+            expect(reloadedEdge.properties).toMatchObject({
+                readAt    : '2026-12-12T10:00:00Z',
+                archivedAt: '2026-12-12T10:05:00Z',
+                seenAt    : '2026-12-12T10:06:00Z'
+            });
+            expect(dbA.lastSyncId).toBe(storageA.getLatestLogId());
+        } finally {
+            dbA?.destroy();
+            dbB?.destroy();
+            storageA?.destroy();
+            storageB?.destroy();
+            await fs.remove(filePath);
         }
     });
 });

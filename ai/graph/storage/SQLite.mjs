@@ -57,7 +57,9 @@ class SQLite extends Base {
         dbPath: null
     }
 
-    db = null;
+    activeWriterId   = null;
+    db               = null;
+    writerIdColumnDb = null;
 
     /**
      * Evaluates backend file dependencies dynamically resolving database driver configurations.
@@ -179,7 +181,8 @@ class SQLite extends Base {
                 entity_id TEXT NOT NULL,
                 entity_type TEXT NOT NULL,
                 event_id TEXT,
-                event_payload TEXT
+                event_payload TEXT,
+                writer_id TEXT
             );
         `);
 
@@ -199,6 +202,8 @@ class SQLite extends Base {
         this.db.exec(`CREATE TRIGGER IF NOT EXISTS edge_insert AFTER INSERT ON Edges BEGIN INSERT INTO GraphLog(entity_id, entity_type) VALUES (NEW.id, 'edges'); END;`);
         this.db.exec(`CREATE TRIGGER IF NOT EXISTS edge_update AFTER UPDATE ON Edges BEGIN INSERT INTO GraphLog(entity_id, entity_type) VALUES (NEW.id, 'edges'); END;`);
         this.db.exec(`CREATE TRIGGER IF NOT EXISTS edge_delete AFTER DELETE ON Edges BEGIN INSERT INTO GraphLog(entity_id, entity_type) VALUES (OLD.id, 'edges'); END;`);
+
+        this.registerWriterTrigger();
 
         // Summarization coordinator job lease + bounded replay receipt. One compressed envelope
         // is retained per session (overwritten by newer synthesis, removed by purgeSession with
@@ -286,7 +291,8 @@ class SQLite extends Base {
     }
 
     /**
-     * @summary Adds nullable typed-event columns to legacy GraphLog tables without rewriting rows.
+     * @summary Adds nullable typed-event and writer-identity columns to legacy GraphLog tables without rewriting rows.
+     * Legacy NULL `writer_id` values are treated as external writers (fail closed) by {@link getDeltaLog}.
      * @protected
      */
     migrateLegacyGraphLogColumns() {
@@ -296,6 +302,61 @@ class SQLite extends Base {
 
         if (!this.hasColumn('GraphLog', 'event_payload')) {
             this.db.exec('ALTER TABLE GraphLog ADD COLUMN event_payload TEXT');
+        }
+
+        if (!this.hasColumn('GraphLog', 'writer_id')) {
+            this.db.exec('ALTER TABLE GraphLog ADD COLUMN writer_id TEXT');
+        }
+
+        this.writerIdColumnDb = this.db;
+    }
+
+    /**
+     * @summary Registers the connection-private `TEMP` trigger that stamps `GraphLog.writer_id` for
+     * cache-synchronized writes running inside {@link withWriterIdentity}.
+     *
+     * Persisted `main` triggers remain pure SQL and leave `writer_id` NULL, so raw SQLite handles
+     * (and same-connection SQL writes that bypass RAM cache) never throw and always fail closed as
+     * external writers on `syncCache()`.
+     * @protected
+     */
+    registerWriterTrigger() {
+        if (!this.db?.open) return;
+
+        if (this.writerId === null || this.writerId === undefined) {
+            this.writerId = globalThis.crypto.randomUUID();
+        }
+
+        this.db.function('neo_active_writer_id', () => this.activeWriterId);
+        this.db.exec(`
+            DROP TRIGGER IF EXISTS temp.neo_tag_graph_log_writer;
+            CREATE TEMP TRIGGER neo_tag_graph_log_writer
+            AFTER INSERT ON main.GraphLog
+            WHEN NEW.writer_id IS NULL AND neo_active_writer_id() IS NOT NULL
+            BEGIN
+                UPDATE main.GraphLog SET writer_id = neo_active_writer_id() WHERE log_id = NEW.log_id;
+            END;
+        `);
+    }
+
+    /**
+     * @summary Runs synchronous persistence work under this connection's `writerId` so the
+     * connection-private `TEMP` trigger stamps `GraphLog.writer_id` on rows committed in lockstep
+     * with in-memory cache updates. Nested calls restore the prior scope in `finally`.
+     * A connection with no non-empty `writerId` stamps NULL (fail closed as external).
+     * @param {Function} fn
+     * @returns {*}
+     */
+    withWriterIdentity(fn) {
+        let me   = this,
+            prev = me.activeWriterId;
+
+        me.activeWriterId = typeof me.writerId === 'string' && me.writerId.length > 0 ? me.writerId : null;
+
+        try {
+            return fn()
+        } finally {
+            me.activeWriterId = prev
         }
     }
 
@@ -885,11 +946,13 @@ class SQLite extends Base {
      * @param {Object} [options]
      * @param {Number|null} [options.limit=null] Positive maximum raw GraphLog rows to materialize.
      * @param {Number|null} [options.untilId=null] Inclusive upper log-id boundary for a frozen page sequence.
+     * @param {String|null} [options.excludeWriterId=null] Opt-in writer identity whose node/edge invalidations are skipped; raw rows still advance `lastLogId` and `hasMore`, typed `events` are never filtered, and NULL `writer_id` rows (legacy or raw connections) are never excluded.
      * @returns {Object} { lastLogId, invalidNodes, invalidEdges, events, entityLogIds, hasMore }
      */
-    getDeltaLog(sinceId = 0, {limit = null, untilId = null} = {}) {
-        const isBounded     = limit !== null && limit !== undefined;
-        const hasUpperBound = untilId !== null && untilId !== undefined;
+    getDeltaLog(sinceId = 0, {limit = null, untilId = null, excludeWriterId = null} = {}) {
+        const isBounded      = limit !== null && limit !== undefined;
+        const hasUpperBound  = untilId !== null && untilId !== undefined;
+        const excludedWriter = excludeWriterId === undefined ? null : excludeWriterId;
 
         if (isBounded && (!Number.isInteger(limit) || limit <= 0)) {
             throw new TypeError('GraphLog delta limit must be a positive integer.');
@@ -897,13 +960,25 @@ class SQLite extends Base {
         if (hasUpperBound && (!Number.isInteger(untilId) || untilId < 0)) {
             throw new TypeError('GraphLog delta upper bound must be a non-negative integer.');
         }
+        if (excludedWriter !== null && (typeof excludedWriter !== 'string' || excludedWriter.length === 0)) {
+            throw new TypeError('GraphLog delta excludeWriterId must be null or a non-empty string.');
+        }
 
         if (!this.db) return {
             lastLogId: sinceId, invalidNodes: [], invalidEdges: [], events: [], entityLogIds: new Map(), hasMore: false
         };
         if (!this.db.open) throw new Error('SQLite connection is closed (lifecycle violation).');
 
-        let query = `
+        const filterWriter = excludedWriter !== null
+            && (this.writerIdColumnDb === this.db || (this.hasColumn('GraphLog', 'writer_id') && Boolean(this.writerIdColumnDb = this.db)));
+
+        let query = filterWriter
+            ? `
+            SELECT log_id, entity_id, entity_type, event_id, event_payload, writer_id
+            FROM GraphLog
+            WHERE log_id > ?
+        `
+            : `
             SELECT log_id, entity_id, entity_type, event_id, event_payload
             FROM GraphLog
             WHERE log_id > ?
@@ -935,14 +1010,24 @@ class SQLite extends Base {
         for (let trace of logs) {
             maxId = trace.log_id > maxId ? trace.log_id : maxId;
             if (trace.entity_type === 'nodes') {
+                if (filterWriter && trace.writer_id === excludedWriter) continue;
                 invalidNodes.add(trace.entity_id);
                 entityLogIds.set(trace.entity_id, trace.log_id);
             }
             else if (trace.entity_type === 'edges') {
+                if (filterWriter && trace.writer_id === excludedWriter) continue;
                 invalidEdgesMap.set(trace.entity_id, {id: trace.entity_id, logId: trace.log_id});
                 entityLogIds.set(trace.entity_id, trace.log_id);
             }
-            else if (trace.event_id && trace.event_payload) events.push(trace);
+            else if (trace.event_id && trace.event_payload) {
+                events.push({
+                    log_id       : trace.log_id,
+                    entity_id    : trace.entity_id,
+                    entity_type  : trace.entity_type,
+                    event_id     : trace.event_id,
+                    event_payload: trace.event_payload
+                });
+            }
         }
 
         if (invalidEdgesMap.size > 0) {

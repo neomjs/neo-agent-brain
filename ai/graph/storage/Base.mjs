@@ -19,7 +19,23 @@ class Base extends NeoBase {
          * Database instance reference
          * @member {Neo.ai.graph.Database|null} database=null
          */
-        database: null
+        database: null,
+        /**
+         * Connection-scoped writer identity stamped onto `GraphLog.writer_id` for cache-synchronized
+         * writes so `syncCache()` can skip self-authored invalidations without hiding peer rows.
+         * @member {String|null} writerId=null
+         */
+        writerId: null
+    }
+
+    /**
+     * @summary Runs a synchronous cache-synchronized write under this storage connection's writer identity.
+     * Adapters without cross-process change-log tagging invoke `fn` directly.
+     * @param {Function} fn
+     * @returns {*}
+     */
+    withWriterIdentity(fn) {
+        return fn()
     }
 
     /**
@@ -146,6 +162,7 @@ class Base extends NeoBase {
      * @param {Object} [options]
      * @param {Number|null} [options.limit=null] Maximum raw GraphLog rows to materialize.
      * @param {Number|null} [options.untilId=null] Inclusive upper log-id boundary for a frozen page sequence.
+     * @param {String|null} [options.excludeWriterId=null] Optional writer identity whose node/edge invalidations are skipped; never filters `lastLogId`, `hasMore`, or typed `events`, and never excludes NULL (`legacy`/raw-handle) rows.
      * @returns {Object} { lastLogId, invalidNodes, invalidEdges, events, entityLogIds, hasMore }
      */
     getDeltaLog(sinceId, options) {}
