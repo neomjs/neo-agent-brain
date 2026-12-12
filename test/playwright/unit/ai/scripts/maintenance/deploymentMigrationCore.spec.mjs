@@ -1001,3 +1001,54 @@ test.describe('resolveServiceScopes — per-service consumption attribution (#21
             .toEqual(['kb-server', 'mc-server', 'orchestrator'])
     });
 });
+
+test.describe('buildMigrationPlan — live bind-mount integrity and non-recreated service drift (#2104)', () => {
+    test('blocks plan and formats targeted recreate step when a non-recreated service drifts or misses a host bind path', () => {
+        const recreateCmd = 'docker compose -p neo-local-agent-os -f /x/base.yml -f /x/overlay.yml up -d --no-deps --force-recreate ingress',
+              plan        = buildMigrationPlan(createPlanInput({
+                  bindMountFindings: {
+                      checkedContainers: 6,
+                      checkedBindMounts: 4,
+                      clean            : false,
+                      missing          : [{
+                          containerName  : 'neo-local-agent-os-ingress-1',
+                          service        : 'ingress',
+                          source         : '/brain/deploy/cloud/Caddyfile.local-agent-os',
+                          destination    : '/etc/caddy/Caddyfile',
+                          readOnly       : true,
+                          recreateCommand: recreateCmd
+                      }],
+                      drift: [{
+                          containerName  : 'neo-local-agent-os-ingress-1',
+                          service        : 'ingress',
+                          summary        : 'live has unexpected [/brain/deploy/cloud/Caddyfile.local-agent-os:/etc/caddy/Caddyfile:ro]; profile expects [/brain/deploy/cloud/ingress-local:/etc/caddy:ro]',
+                          recreateCommand: recreateCmd
+                      }]
+                  }
+              }));
+
+        expect(plan.clean).toBe(false);
+        expect(plan.blockers.map(entry => entry.kind)).toEqual(['bind-mount-source-missing', 'bind-mount-spec-drift']);
+
+        const rendered = formatPlan(plan);
+
+        expect(rendered).toContain('bind-mount-source-missing: ingress:/etc/caddy/Caddyfile');
+        expect(rendered).toContain('bind-mount-spec-drift: ingress');
+        expect(rendered).toContain(recreateCmd)
+    });
+
+    test('records clean bind-mount note when all checked containers match the rendered profile', () => {
+        const plan = buildMigrationPlan(createPlanInput({
+            bindMountFindings: {
+                checkedContainers: 6,
+                checkedBindMounts: 4,
+                clean            : true,
+                missing          : [],
+                drift            : []
+            }
+        }));
+
+        expect(plan.clean).toBe(true);
+        expect(plan.notes).toContain('bind mounts: 4 bind(s) across 6 container(s) verified clean')
+    })
+});

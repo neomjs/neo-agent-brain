@@ -9,6 +9,10 @@ import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 import AiConfig        from '../../config.mjs';
 
+import {
+    BIND_MOUNT_PROBE_STATE,
+    observeProjectContainerBindMounts
+} from './containerBindMounts.mjs';
 import {verifyLatestBackupRestorable} from './restore.mjs';
 import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
 import {
@@ -56,7 +60,13 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 
-export {observePrimaryStoreVolume, PRIMARY_STORE_VOLUME_NAME, PRIMARY_VOLUME_STATE};
+export {
+    BIND_MOUNT_PROBE_STATE,
+    observePrimaryStoreVolume,
+    observeProjectContainerBindMounts,
+    PRIMARY_STORE_VOLUME_NAME,
+    PRIMARY_VOLUME_STATE
+};
 
 /**
  * Marker filename. A dotfile beside the bundles: same surviving mount, invisible to bundle
@@ -78,6 +88,7 @@ export const REDEPLOY_PREFLIGHT_DECISION = Object.freeze({
     PROCEED_VERIFIED                 : 'PROCEED_VERIFIED',
     REFUSE_ALREADY_INITIALIZED       : 'REFUSE_ALREADY_INITIALIZED',
     REFUSE_INCOMPLETE_RECOVERY_SOURCE: 'REFUSE_INCOMPLETE_RECOVERY_SOURCE',
+    REFUSE_MISSING_BIND_MOUNT_SOURCE : 'REFUSE_MISSING_BIND_MOUNT_SOURCE',
     REFUSE_NO_VERIFIED_BUNDLE        : 'REFUSE_NO_VERIFIED_BUNDLE',
     REFUSE_PLANE_STATE_UNKNOWN       : 'REFUSE_PLANE_STATE_UNKNOWN'
 });
@@ -96,6 +107,7 @@ export const REDEPLOY_PREFLIGHT_DECISION = Object.freeze({
  * @param {Boolean} options.priorStateEvidence Whether the bundle proves a plane existed.
  * @param {Boolean} options.recoverySourceAuthorized Whether the bundle is complete enough to restore.
  * @param {String[]|null} [options.emptySubsystems=null] Named empty recovery substrates, when measured.
+ * @param {Object[]} [options.missingBindMounts=[]] Live container bind mounts whose host source path is absent on disk.
  * @param {String} options.verdictCode A `verifyLatestBackupRestorable` code.
  * @returns {{decision: String, proceed: Boolean, writeMarker: Boolean, reason: String}}
  */
@@ -106,8 +118,23 @@ export function evaluateRedeployPreconditions({
     priorStateEvidence,
     recoverySourceAuthorized,
     emptySubsystems = null,
+    missingBindMounts = [],
     verdictCode
 }) {
+    const missingBindList = Array.isArray(missingBindMounts) ? missingBindMounts : [],
+          refuseMissingBinds = () => {
+              const details = missingBindList
+                  .map(item => `${item.containerName || item.service || 'container'} (${item.source} -> ${item.destination})`)
+                  .join(', ');
+
+              return {
+                  decision   : REDEPLOY_PREFLIGHT_DECISION.REFUSE_MISSING_BIND_MOUNT_SOURCE,
+                  proceed    : false,
+                  writeMarker: false,
+                  reason     : `Live project container(s) hold bind mount(s) whose host source path is absent on disk: ${details}. Recreate the affected service(s) against the current Compose profile before redeploying.`
+              }
+          };
+
     // Authorization cannot coherently exist without prior state. A malformed caller presenting
     // that cross-product cell is refused on both paths: the claim blocks initialization, while the
     // missing corroborating fact prevents an ordinary deploy.
@@ -150,6 +177,10 @@ export function evaluateRedeployPreconditions({
             }
         }
 
+        if (missingBindList.length > 0) {
+            return refuseMissingBinds()
+        }
+
         // Declared first deployment: no marker, no restorable bundle, and the independent Docker
         // plane observer positively measured that the primary-store volume does not exist.
         return {
@@ -162,6 +193,10 @@ export function evaluateRedeployPreconditions({
 
     // Row 4 — the ordinary verified redeploy.
     if (markerPresent && bundleAuthorizesRecovery) {
+        if (missingBindList.length > 0) {
+            return refuseMissingBinds()
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_VERIFIED,
             proceed    : true,
@@ -174,6 +209,10 @@ export function evaluateRedeployPreconditions({
     // is the anomaly rather than the deployment. Recorded rather than refused, otherwise a host that
     // lost its marker independently of its bundles could never deploy again.
     if (bundleAuthorizesRecovery) {
+        if (missingBindList.length > 0) {
+            return refuseMissingBinds()
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_MARKER_RECOVERED,
             proceed    : true,
@@ -253,6 +292,7 @@ export async function writeInitializationMarker({backupRoot, decision, fsModule 
  * @param {Object} [options.logger=console] Log sink.
  * @param {Function} [options.probeFn=verifyLatestBackupRestorable] Probe seam.
  * @param {Function} [options.primaryVolumeProbeFn=observePrimaryStoreVolume] Docker observer seam.
+ * @param {Function} [options.bindMountProbeFn=observeProjectContainerBindMounts] Read-only bind-mount observer seam.
  * @param {Object} [options.fsModule=fs] Filesystem seam.
  * @returns {Promise<Object>}
  */
@@ -263,6 +303,7 @@ export async function runRedeployPreflight({
     logger               = console,
     probeFn              = verifyLatestBackupRestorable,
     primaryVolumeProbeFn = observePrimaryStoreVolume,
+    bindMountProbeFn     = observeProjectContainerBindMounts,
     fsModule             = fs
 } = {}) {
     const resolvedRoot  = backupRoot ?? AiConfig.backupPath,
@@ -271,7 +312,7 @@ export async function runRedeployPreflight({
           primaryVolume = initializeRequested
               ? await primaryVolumeProbeFn({composeProject})
               : {reason: 'not-required-for-ordinary-redeploy', state: null},
-          outcome       = evaluateRedeployPreconditions({
+          baseOutcome   = evaluateRedeployPreconditions({
               emptySubsystems         : verdict.emptySubsystems ?? null,
               initializeRequested,
               markerPresent,
@@ -279,7 +320,31 @@ export async function runRedeployPreflight({
               priorStateEvidence      : verdict.priorStateEvidence === true,
               recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
               verdictCode             : verdict.code
-          });
+          }),
+          // Only query live container bind mounts when the bundle/initialization preconditions would
+          // otherwise allow the deploy to proceed, keeping refused runs strictly pre-Docker.
+          bindMounts    = baseOutcome.proceed && composeProject
+              ? await bindMountProbeFn({composeProject})
+              : {
+                  checkedBindMounts: 0,
+                  checkedContainers: 0,
+                  containers       : [],
+                  missing          : [],
+                  reason           : baseOutcome.proceed ? 'compose-project-unavailable' : 'skipped-after-prior-refusal',
+                  state            : BIND_MOUNT_PROBE_STATE.SKIPPED
+              },
+          outcome       = bindMounts.missing?.length > 0
+              ? evaluateRedeployPreconditions({
+                  emptySubsystems         : verdict.emptySubsystems ?? null,
+                  initializeRequested,
+                  markerPresent,
+                  missingBindMounts       : bindMounts.missing,
+                  primaryVolumeState      : primaryVolume.state,
+                  priorStateEvidence      : verdict.priorStateEvidence === true,
+                  recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
+                  verdictCode             : verdict.code
+              })
+              : baseOutcome;
 
     if (outcome.proceed && outcome.writeMarker) {
         await writeInitializationMarker({backupRoot: resolvedRoot, decision: outcome.decision, fsModule});
@@ -287,15 +352,20 @@ export async function runRedeployPreflight({
 
     return {
         ...outcome,
-        backupRoot             : resolvedRoot,
-        bundleRoot             : verdict.bundleRoot ?? null,
-        composeProject         : composeProject ?? null,
+        backupRoot                : resolvedRoot,
+        bindMountCheckedContainers: bindMounts.checkedContainers ?? 0,
+        bindMountCheckedMounts    : bindMounts.checkedBindMounts ?? 0,
+        bindMountReason           : bindMounts.reason ?? null,
+        bindMountState            : bindMounts.state ?? BIND_MOUNT_PROBE_STATE.SKIPPED,
+        bundleRoot                : verdict.bundleRoot ?? null,
+        composeProject            : composeProject ?? null,
         markerPresent,
-        primaryVolumeErrorCode : primaryVolume.errorCode ?? null,
-        primaryVolumeMatchCount: primaryVolume.matchCount ?? null,
-        primaryVolumeName      : primaryVolume.volumeName ?? null,
-        primaryVolumeReason    : primaryVolume.reason,
-        primaryVolumeState     : primaryVolume.state,
+        missingBindMounts         : bindMounts.missing ?? [],
+        primaryVolumeErrorCode    : primaryVolume.errorCode ?? null,
+        primaryVolumeMatchCount   : primaryVolume.matchCount ?? null,
+        primaryVolumeName         : primaryVolume.volumeName ?? null,
+        primaryVolumeReason       : primaryVolume.reason,
+        primaryVolumeState        : primaryVolume.state,
         // The probe's own split facts travel with the decision so a deploy log records WHY, not just
         // whether. Vector rows plus the integrity census prove prior state; the integrity-derived
         // authorization is separate.
@@ -340,6 +410,12 @@ async function main() {
         console.log(`[preflight] bundle root: ${result.backupRoot} (marker ${result.markerPresent ? 'present' : 'absent'}, probe ${result.verdictCode}${result.rowTotal === null ? '' : `, ${result.rowTotal} rows`})`);
         if (result.primaryVolumeState !== null) {
             console.log(`[preflight] primary volume: ${result.primaryVolumeState} (${result.primaryVolumeReason}${result.primaryVolumeName === null ? '' : `, ${result.primaryVolumeName}`})`);
+        }
+        if (result.bindMountState !== BIND_MOUNT_PROBE_STATE.SKIPPED) {
+            console.log(`[preflight] bind mounts: ${result.bindMountState} (${result.bindMountCheckedMounts} bind(s) across ${result.bindMountCheckedContainers} container(s), ${result.bindMountReason})`);
+            for (const entry of result.missingBindMounts) {
+                console.log(`[preflight]   missing host bind source on ${entry.containerName} (${entry.service || 'unknown'}): ${entry.source} -> ${entry.destination}${entry.recreateCommand ? ` | recreate: ${entry.recreateCommand}` : ''}`)
+            }
         }
     }
 

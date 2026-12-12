@@ -249,11 +249,12 @@ function normalizeFinding(finding) {
  * @param {Object}   config.deployedRevisions    Service name → revision string, or `null` for unreadable.
  * @param {String|null} config.targetRevision    The resolved 40-hex target, or `null` when resolution failed.
  * @param {String[]} [config.uncheckedNotes]     Entrypoint-supplied items it could not evaluate.
- * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition}`
+ * @param {Object|null} [config.bindMountFindings] Optional output of `evaluateBindMountDrift`.
+ * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition, bindMountFindings}`
  */
 export function buildMigrationPlan({
     observedEnvByService, serviceScopes, census, desiredEnv = {}, composeIdentity, deployedRevisions,
-    targetRevision, uncheckedNotes = [], observationByService = null
+    targetRevision, uncheckedNotes = [], observationByService = null, bindMountFindings = null
 }) {
     const blockers         = [],
           unchecked        = [...uncheckedNotes],
@@ -502,11 +503,38 @@ export function buildMigrationPlan({
         `declared config transition on '${service}': ${entries.map(({key, from}) => `${key} (${from} -> declared)`).join(', ')}`
     ));
 
+    // 6. Live bind-mount integrity and non-recreated service drift.
+    if (bindMountFindings && typeof bindMountFindings === 'object') {
+        (bindMountFindings.missing || []).forEach(entry => blockers.push({
+            kind  : 'bind-mount-source-missing',
+            key   : `${entry.service || entry.containerName}:${entry.destination}`,
+            reason: `container '${entry.containerName}' binds missing host path '${entry.source}' -> '${entry.destination}'` +
+                    (entry.recreateCommand ? ` — recreate with: ${entry.recreateCommand}` : '')
+        }));
+
+        (bindMountFindings.drift || []).forEach(entry => blockers.push({
+            kind  : 'bind-mount-spec-drift',
+            key   : entry.service,
+            reason: `non-recreated service '${entry.service}' (${entry.containerName}) live bind mounts diverge from the ` +
+                    `rendered Compose profile (${entry.summary}) — recreate with: ${entry.recreateCommand}`
+        }));
+
+        if ((bindMountFindings.missing?.length || 0) === 0 &&
+            (bindMountFindings.drift?.length || 0) === 0 &&
+            bindMountFindings.checkedContainers > 0) {
+            notes.push(
+                `bind mounts: ${bindMountFindings.checkedBindMounts} bind(s) across ` +
+                `${bindMountFindings.checkedContainers} container(s) verified clean`
+            )
+        }
+    }
+
     return {
         clean        : blockers.length === 0,
         blockers,
         unchecked,
         notes,
+        bindMountFindings,
         revisionDelta: {from: singleRunning, to: targetRevision, alreadyTarget},
         configTransition,
         contractDelta: {

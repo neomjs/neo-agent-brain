@@ -5,6 +5,7 @@ import os             from 'os';
 import path           from 'path';
 
 import {
+    BIND_MOUNT_PROBE_STATE,
     evaluateRedeployPreconditions as evaluateRawRedeployPreconditions,
     INITIALIZATION_MARKER_FILENAME,
     observePrimaryStoreVolume,
@@ -279,9 +280,42 @@ test.describe('redeploy preflight — the truth table (#16055 AC2/AC3/AC4)', () 
             verdictCode             : 'BUNDLE_INCOMPLETE'
         }).decision);
 
+        decisions.add(evaluateRedeployPreconditions({
+            initializeRequested: false,
+            markerPresent      : true,
+            missingBindMounts  : [{
+                containerName: 'neo-local-agent-os-ingress-1',
+                service      : 'ingress',
+                source       : '/brain/deploy/cloud/Caddyfile.local-agent-os',
+                destination  : '/etc/caddy/Caddyfile'
+            }],
+            verdictCode        : 'RESTORABLE'
+        }).decision);
+
         // All decisions reachable — otherwise the table has dead rows and the coverage above is
         // measuring less than it appears to.
         expect(decisions.size).toBe(Object.keys(REDEPLOY_PREFLIGHT_DECISION).length);
+    });
+
+    test('#2104 refuses an otherwise verified redeploy when a project container binds a missing host path', () => {
+        const outcome = evaluateRedeployPreconditions({
+            initializeRequested: false,
+            markerPresent      : true,
+            missingBindMounts  : [{
+                containerName: 'neo-local-agent-os-ingress-1',
+                service      : 'ingress',
+                source       : '/brain/deploy/cloud/Caddyfile.local-agent-os',
+                destination  : '/etc/caddy/Caddyfile'
+            }],
+            verdictCode        : 'RESTORABLE'
+        });
+
+        expect(outcome.proceed).toBe(false);
+        expect(outcome.writeMarker).toBe(false);
+        expect(outcome.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_MISSING_BIND_MOUNT_SOURCE);
+        expect(outcome.reason).toContain('neo-local-agent-os-ingress-1');
+        expect(outcome.reason).toContain('Caddyfile.local-agent-os');
+        expect(outcome.reason).toContain('/etc/caddy/Caddyfile')
     });
 });
 
@@ -520,6 +554,47 @@ test.describe('redeploy preflight — wiring and marker durability (#16055 AC2)'
         // filename keeps that true rather than trusting it.
         expect(INITIALIZATION_MARKER_FILENAME.startsWith('.')).toBe(true);
         expect(INITIALIZATION_MARKER_FILENAME.startsWith('backup-')).toBe(false);
+    });
+
+    test('#2104 runRedeployPreflight inspects live project bind mounts read-only and refuses on missing host path without writing a marker', async () => {
+        const backupRoot = path.join(workRoot, 'backups'),
+              result     = await runRedeployPreflight({
+                  backupRoot,
+                  composeProject     : 'neo-local-agent-os',
+                  initializeRequested: false,
+                  logger             : silent,
+                  bindMountProbeFn   : async () => ({
+                      checkedBindMounts: 2,
+                      checkedContainers: 6,
+                      containers       : [],
+                      missing          : [{
+                          containerName  : 'neo-local-agent-os-ingress-1',
+                          service        : 'ingress',
+                          source         : '/brain/deploy/cloud/Caddyfile.local-agent-os',
+                          destination    : '/etc/caddy/Caddyfile',
+                          readOnly       : true,
+                          recreateCommand: 'docker compose -p neo-local-agent-os up -d --no-deps --force-recreate ingress'
+                      }],
+                      reason: 'missing-bind-mount-host-paths',
+                      state : BIND_MOUNT_PROBE_STATE.MISSING_HOST_PATHS
+                  }),
+                  probeFn: async () => ({
+                      bundleRoot              : path.join(backupRoot, 'backup-ok'),
+                      code                    : 'RESTORABLE',
+                      emptySubsystems         : [],
+                      priorStateEvidence      : true,
+                      recoverySourceAuthorized: true,
+                      restorable              : true,
+                      rowTotal                : 100
+                  })
+              });
+
+        expect(result.proceed).toBe(false);
+        expect(result.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_MISSING_BIND_MOUNT_SOURCE);
+        expect(result.bindMountState).toBe(BIND_MOUNT_PROBE_STATE.MISSING_HOST_PATHS);
+        expect(result.bindMountCheckedContainers).toBe(6);
+        expect(result.missingBindMounts).toHaveLength(1);
+        expect(await readInitializationMarker({backupRoot})).toBe(false)
     });
 
     test('the reference deploy script gates BEFORE it touches containers', () => {
