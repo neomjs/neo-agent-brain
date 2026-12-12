@@ -1,6 +1,6 @@
 import {expect, test}                       from '@playwright/test';
 import {holderOf, mergeLineOf, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
-import {completeOutsideRepair}                from '../../helpers/outsideRepairFixtures.mjs';
+import {completeOutsideRepair}              from '../../helpers/outsideRepairFixtures.mjs';
 
 const CI_HEAD          = 'a'.repeat(40), CI_KEY = '1'.repeat(64);
 const ciEvidence       = (extra = {}) => ({head: CI_HEAD, key: CI_KEY, failedChecks: ['unit'], ...extra});
@@ -129,12 +129,9 @@ test.describe('openWorkHolder — the shared holder and next-action kind, first 
             expect(holderOf(row({verdict: state, ...judged(state, false)}))).toEqual(routing)
         }
 
-        expect(holderOf(row({draft: true}))).toEqual({role: 'none', kind: null, ids: []});
         // an unowned org PR owes the same routing, with nobody to hold it: the wake path escalates it
         expect(holderOf(row({owner: {kind: 'unowned', seat: null, login: 'neo-gpt'}})))
             .toEqual({role: 'author', kind: 'route-review', ids: []});
-        expect(holderOf(row({owner: {kind: 'unowned', seat: null, login: 'neo-gpt'}, draft: true})))
-            .toEqual({role: 'none', kind: null, ids: []});
         expect(holderOf(row({owner: {kind: 'seat', seat: null, login: 'neo-opus-ada'}})))
             .toEqual({role: 'none', kind: null, ids: []});
         expect(holderOf(row({ci: 'pending'}))).toEqual({role: 'none', kind: null, ids: []});
@@ -158,11 +155,6 @@ test.describe('openWorkHolder — the shared holder and next-action kind, first 
             expect(holderOf(row({...approved, mergeState}))).toEqual(none)
         }
 
-        // CLEAN where the repository requires no review is not readiness without an approval on the head
-        expect(holderOf(row({ci: null, mergeState: 'CLEAN'}))).toEqual(none);
-        expect(holderOf(row({ci: null, mergeState: 'CLEAN', ...judged('APPROVED', false)}))).toEqual(none);
-        expect(holderOf(row({...approved, mergeState: 'CLEAN', requested: ['@neo-gpt']}))).toEqual(none);
-        expect(holderOf(row({...approved, mergeState: 'CLEAN', draft: true}))).toEqual(none);
         expect(holderOf(row({...approved, mergeState: 'CLEAN', mergeable: 'UNKNOWN'}))).toEqual(none);
         expect(holderOf(row({...approved, mergeState: 'CLEAN', partial: true}))).toEqual({role: 'unknown', kind: null, ids: []});
 
@@ -171,6 +163,66 @@ test.describe('openWorkHolder — the shared holder and next-action kind, first 
             .toEqual({role: 'author', kind: 'address-changes', ids: ['@neo-opus-ada']});
         expect(holderOf(row({...approved, ci: 'pending', mergeState: 'CLEAN'}))).toEqual(none);
         expect(holderOf(row({...approved, ci: 'green', mergeState: 'BLOCKED'}))).toEqual(merge)
+    });
+
+    test('a member\'s head that reports no CI has its next holder before the approval too, once GitHub has nothing in the way (#2326)', () => {
+        const
+            quiet    = {ci: null, mergeState: 'CLEAN'},
+            conflict = {ci: null, mergeState: 'DIRTY', mergeable: 'CONFLICTING'},
+            none     = {role: 'none', kind: null, ids: []},
+            author   = kind => ({role: 'author', kind, ids: ['@neo-opus-ada']}),
+            reviewer = {role: 'reviewer', kind: 'review', ids: ['@neo-gpt']};
+
+        // CLEAN where the repository requires no review is not readiness to merge: the author asks for one first
+        expect(holderOf(row(quiet))).toEqual(author('route-review'));
+        expect(holderOf(row({...quiet, ...judged('APPROVED', false)}))).toEqual(author('route-review'));
+        expect(holderOf(row({...quiet, requested: ['@neo-gpt']}))).toEqual(reviewer);
+        expect(holderOf(row({...quiet, ...judged('APPROVED'), requested: ['@neo-gpt']}))).toEqual(reviewer);
+        expect(holderOf(row({...quiet, owner: {kind: 'unowned', seat: null, login: 'neo-gpt'}})))
+            .toEqual({role: 'author', kind: 'route-review', ids: []});
+        expect(holderOf(row({...quiet, requested: ['@neo-gpt'], reviewAdmission: 'failure'}))).toEqual({role: 'unknown', kind: null, ids: []});
+
+        // no CI ever starts on a conflicting head, so the conflict itself is the author's
+        expect(holderOf(row({...conflict, requested: ['@neo-gpt']}))).toEqual(author('rebase'));
+        expect(holderOf(row({...conflict, ...judged('APPROVED')}))).toEqual(author('rebase'));
+        expect(holderOf(row(conflict))).toEqual(author('rebase'));
+        expect(holderOf(row({...conflict, mergeable: 'UNKNOWN'}))).toEqual({role: 'unknown', kind: null, ids: []});
+        for (const asked of [{}, {requested: ['@neo-gpt']}]) {
+            expect(holderOf(row({...conflict, ...asked, draft: true}))).toEqual(none);
+            expect(holderOf(row({...conflict, ...asked, owner: outside}))).toEqual(none)
+        }
+
+        // checks that have not registered yet, and an outside head whose runs may wait for approval, still name nobody
+        for (const mergeState of ['BLOCKED', 'UNSTABLE', 'BEHIND', 'UNKNOWN', null, undefined]) {
+            for (const asked of [{}, {requested: ['@neo-gpt']}, {draft: true}]) {
+                expect(holderOf(row({ci: null, mergeState, ...asked}))).toEqual(none)
+            }
+        }
+        for (const asked of [{}, {requested: ['@neo-gpt']}, {draft: true}]) {
+            expect(holderOf(row({...quiet, owner: outside, ...asked}))).toEqual(none)
+        }
+    });
+
+    test('a settled draft is its author\'s, approved or not, and never a reviewer\'s or the merge (#2326)', () => {
+        const author = kind => ({role: 'author', kind, ids: ['@neo-opus-ada']});
+
+        for (const head of [{}, {ci: null, mergeState: 'CLEAN'}]) {
+            for (const state of [{}, {requested: ['@neo-gpt']}, judged('APPROVED'), judged('APPROVED', false)]) {
+                expect(holderOf(row({...head, ...state, draft: true}))).toEqual(author('route-review'))
+            }
+            expect(holderOf(row({...head, ...judged('CHANGES_REQUESTED'), draft: true}))).toEqual(author('address-changes'))
+        }
+
+        expect(holderOf(row({ci: 'red', draft: true}))).toEqual(author('repair-ci'));
+        expect(holderOf(row({ci: 'pending', draft: true}))).toEqual({role: 'none', kind: null, ids: []});
+        // an author without a seat keeps a draft to themselves, even one with a requested reviewer: nobody is woken into it
+        for (const owner of [{kind: 'unowned', seat: null, login: 'neo-gpt'}, outside]) {
+            for (const head of [{}, {ci: null, mergeState: 'CLEAN'}]) {
+                for (const asked of [{}, {requested: ['@neo-gpt']}]) {
+                    expect(holderOf(row({...head, ...asked, owner, draft: true}))).toEqual({role: 'none', kind: null, ids: []})
+                }
+            }
+        }
     });
 
     test('an opinion survives the reviewer\'s later comment: the opinion list decides, not the latest review', () => {
@@ -182,10 +234,9 @@ test.describe('openWorkHolder — the shared holder and next-action kind, first 
         expect(holderOf(row({...judged('APPROVED'), opinions: undefined}))).toEqual({role: 'unknown', kind: null, ids: []})
     });
 
-    test('a draft or unknown mergeability does not offer an approved head for merge or review routing', () => {
+    test('unknown mergeability does not offer an approved head for merge or review routing', () => {
         const approved = {verdict: 'APPROVED', ...judged('APPROVED')};
 
-        expect(holderOf(row({...approved, draft: true}))).toEqual({role: 'none', kind: null, ids: []});
         expect(holderOf(row({...approved, mergeable: 'UNKNOWN'}))).toEqual({role: 'none', kind: null, ids: []});
         expect(holderOf(row({ci: 'pending', ...approved}))).toEqual({role: 'none', kind: null, ids: []})
     });
@@ -396,7 +447,7 @@ test.describe('openWorkHolder — a close target still blocked holds the merge f
     test('the hold replaces only the merge: a red head, a conflict and a draft keep their holders', () => {
         expect(holderOf(approved({...blocked, ci: 'red'}))).toEqual({role: 'author', kind: 'repair-ci', ids: ['@neo-opus-ada']});
         expect(holderOf(approved({...blocked, mergeable: 'CONFLICTING'}))).toEqual({role: 'author', kind: 'rebase', ids: ['@neo-opus-ada']});
-        expect(holderOf(approved({...blocked, draft: true}))).toEqual({role: 'none', kind: null, ids: []})
+        expect(holderOf(approved({...blocked, draft: true}))).toEqual({role: 'author', kind: 'route-review', ids: ['@neo-opus-ada']})
     })
 });
 
@@ -727,7 +778,7 @@ test.describe('openWorkHolder — an already-requested review on an unapproved h
         expect(holderOf(row({owner: outside, requested, ...judged('CHANGES_REQUESTED'), mergeable: 'CONFLICTING'})))
             .toEqual({role: 'author', kind: 'address-changes', ids: []});
         expect(holderOf(row({requested, partial: true, mergeable: 'CONFLICTING'}))).toEqual({role: 'unknown', kind: null, ids: []});
-        expect(holderOf(row({requested, draft: true, mergeable: 'CONFLICTING'}))).toEqual({role: 'reviewer', kind: 'review', ids: [C]});
+        expect(holderOf(row({requested, draft: true, mergeable: 'CONFLICTING'}))).toEqual({role: 'author', kind: 'route-review', ids: ['@neo-opus-ada']});
         expect(holderOf(row({mergeable: 'CONFLICTING'}))).toEqual({role: 'author', kind: 'route-review', ids: ['@neo-opus-ada']});
         expect(responderOf(row({requested, mergeable: 'CONFLICTING', turns: [{at: '2026-11-22T10:00:00Z', by: 'login:contributor', member: false}]})))
             .toEqual({role: 'author', kind: 'respond-comment', ids: ['@neo-opus-ada'], episode: '2026-11-22T10:00:00Z'})
