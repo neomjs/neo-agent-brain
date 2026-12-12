@@ -5,7 +5,6 @@ import {
     diffTenantChunks,
     diffTenantExtractionIdentity,
     diffTenantManifest,
-    diffTenantParserIdentity,
     formatReconciliationDetail,
     resolveOrphanVersionGap
 } from '../../../../../../ai/services/knowledge-base/helpers/kbReconciliationEngine.mjs';
@@ -286,152 +285,6 @@ test.describe('KbReconciliationEngine — formatReconciliationDetail (#11640)', 
 });
 
 
-test.describe('diffTenantParserIdentity — parser-identity orphans', () => {
-    const DECLARED = {parserId: 'docker-mcp-source', parserVersion: '1.1.0'},
-          SUPERSED = {parserId: 'docker-mcp-source', parserVersion: '1.0.0'},
-          REPO     = 'org/repo';
-
-    /**
-     * @param {Object} overrides
-     * @returns {Object}
-     */
-    function row({id, path, parser = SUPERSED, tenantId = 't1', repoSlug = REPO, configVersion = 7}) {
-        return {
-            id,
-            metadata: {
-                tenantId,
-                repoSlug,
-                sourcePath         : path,
-                parserId           : parser.parserId,
-                parserVersion      : parser.parserVersion,
-                tenantConfigVersion: configVersion
-            }
-        }
-    }
-
-    test('RED-PROOF: a superseded generation surviving beside its replacement is classified — the state the defect leaves behind', () => {
-        // Advancing parserVersion changes every chunk id (`hashInputs`), so the new generation ADDS
-        // rows. Both live in the collection; only the old one is an orphan. If this arm passes with
-        // an empty result, the classifier is not exercising the defect at all.
-        const rows = [
-            row({id: 'old', path: 'a.md'}),
-            row({id: 'new', path: 'a.md', parser: DECLARED})
-        ];
-
-        const out = diffTenantParserIdentity({
-            rows, tenantId: 't1',
-            declaredByRepo    : {[REPO]: DECLARED},
-            yieldedPathsByRepo: {[REPO]: ['a.md']}
-        });
-
-        expect(out.parserOrphanCount, 'the superseded row must be seen').toBe(1);
-        expect(out.parserOrphans[0].id).toBe('old');
-        expect(out.parserOrphans[0].tier).toBe('superseded');
-        expect(out.actionableIds, 'its replacement exists, so it is reclaimable').toEqual(['old']);
-    });
-
-    test('CONTROL: an unchanged declared pair classifies nothing — without this, firing indiscriminately is equally green', () => {
-        const rows = [row({id: 'a', path: 'a.md', parser: DECLARED}), row({id: 'b', path: 'b.md', parser: DECLARED})];
-
-        const out = diffTenantParserIdentity({
-            rows, tenantId: 't1',
-            declaredByRepo    : {[REPO]: DECLARED},
-            yieldedPathsByRepo: {[REPO]: ['a.md', 'b.md']}
-        });
-
-        expect(out.parserOrphanCount).toBe(0);
-        expect(out.actionableCount).toBe(0);
-    });
-
-    test('NO-HOLE: a still-yielded path with no replacement yet is seen but NOT actionable', () => {
-        // The delete-before-embed window made concrete: at partial embedding progress the
-        // superseded row is the only copy of that path, so reclaiming it opens a retrieval hole.
-        const out = diffTenantParserIdentity({
-            rows              : [row({id: 'old', path: 'pending.md'})],
-            tenantId          : 't1',
-            declaredByRepo    : {[REPO]: DECLARED},
-            yieldedPathsByRepo: {[REPO]: ['pending.md']}
-        });
-
-        expect(out.parserOrphanCount, 'it is classified').toBe(1);
-        expect(out.parserOrphans[0].tier).toBe('superseded');
-        expect(out.actionableIds, 'but not reclaimable until its replacement lands').toEqual([]);
-    });
-
-    test('UNYIELDED: a path the declared parser no longer yields is immediately actionable — no replacement is ever coming', () => {
-        const out = diffTenantParserIdentity({
-            rows              : [row({id: 'gone', path: 'vendor/x.md'})],
-            tenantId          : 't1',
-            declaredByRepo    : {[REPO]: DECLARED},
-            yieldedPathsByRepo: {[REPO]: ['a.md']}
-        });
-
-        expect(out.parserOrphans[0].tier).toBe('unyielded');
-        expect(out.actionableIds).toEqual(['gone']);
-    });
-
-    test('tenantConfigVersion INDEPENDENCE: fires with the config version identical across both generations', () => {
-        // The signal that already exists cannot see this: `diffTenantChunks` keys on
-        // tenantConfigVersion, and a parser change never moves it. Both rows carry 7.
-        const rows = [row({id: 'old', path: 'a.md', configVersion: 7}), row({id: 'new', path: 'a.md', parser: DECLARED, configVersion: 7})];
-
-        expect(diffTenantChunks({rows, currentVersion: 7}).staleCount, 'the existing signal is blind here').toBe(0);
-
-        const out = diffTenantParserIdentity({
-            rows, tenantId: 't1',
-            declaredByRepo    : {[REPO]: DECLARED},
-            yieldedPathsByRepo: {[REPO]: ['a.md']}
-        });
-
-        expect(out.actionableIds).toEqual(['old']);
-    });
-
-    test('TENANT CONTAINMENT: with both tenants resident in the shared collection, classifying A yields no row carrying B', () => {
-        // One shared collection, metadata-scoped isolation. Asserted by per-tenantId count over
-        // the returned ids, not by the classifier reporting its own scope.
-        const rows = [
-            row({id: 'a-old', path: 'a.md', tenantId: 't1'}),
-            row({id: 'a-new', path: 'a.md', tenantId: 't1', parser: DECLARED}),
-            row({id: 'b-old', path: 'a.md', tenantId: 't2'}),
-            row({id: 'b-new', path: 'a.md', tenantId: 't2', parser: DECLARED})
-        ];
-
-        const out     = diffTenantParserIdentity({rows, tenantId: 't1', declaredByRepo: {[REPO]: DECLARED}, yieldedPathsByRepo: {[REPO]: ['a.md']}}),
-              byId    = new Map(rows.map(r => [r.id, r.metadata.tenantId])),
-              foreign = out.parserOrphans.filter(o => byId.get(o.id) !== 't1');
-
-        expect(out.actionableIds).toEqual(['a-old']);
-        expect(foreign, 'no row carrying tenant B may appear in tenant A classification').toEqual([]);
-    });
-
-    test('a row missing its parser stamp is SKIPPED, not classified — matching the garbage-collection engine precedent', () => {
-        const rows = [{id: 'legacy', metadata: {tenantId: 't1', repoSlug: REPO, sourcePath: 'a.md', tenantConfigVersion: 7}}];
-
-        const out = diffTenantParserIdentity({rows, tenantId: 't1', declaredByRepo: {[REPO]: DECLARED}, yieldedPathsByRepo: {[REPO]: ['a.md']}});
-
-        expect(out.parserOrphanCount).toBe(0);
-    });
-
-    test('an unresolvable declared pair classifies NOTHING — never guess a generation', () => {
-        const rows = [row({id: 'old', path: 'a.md'})];
-
-        expect(diffTenantParserIdentity({rows, tenantId: 't1', declaredByRepo: {}, yieldedPathsByRepo: {[REPO]: ['a.md']}}).parserOrphanCount).toBe(0);
-        expect(diffTenantParserIdentity({rows, tenantId: 't1', declaredByRepo: {[REPO]: {parserId: 'p'}}}).parserOrphanCount).toBe(0);
-    });
-
-    test('an absent yielded-path set means UNKNOWN, not empty — tier 1 does not run and the row stays replacement-gated', () => {
-        // Treating a missing envelope as "yields nothing" would classify an entire repo actionable.
-        const out = diffTenantParserIdentity({
-            rows          : [row({id: 'old', path: 'a.md'})],
-            tenantId      : 't1',
-            declaredByRepo: {[REPO]: DECLARED}
-        });
-
-        expect(out.parserOrphans[0].tier, 'never unyielded on a missing envelope').toBe('superseded');
-        expect(out.actionableIds, 'and not reclaimable without a replacement').toEqual([]);
-    });
-});
-
 test.describe('diffTenantExtractionIdentity — proof-bound profile currency', () => {
     const
         REPO        = 'org/repo',
@@ -460,6 +313,53 @@ test.describe('diffTenantExtractionIdentity — proof-bound profile currency', (
             extractionSnapshotsByRepo: snapshot === undefined ? {} : {[REPO]: snapshot}
         });
     }
+
+    test('only stale rows in a covered repository read its yielded paths, once per comparison', () => {
+        let scans = 0;
+
+        const paths    = ['a.md'],
+              snapshot = {extractionIdentity: CURRENT_ID, updatedAt: SNAPSHOT_AT, yieldedSourcePaths: paths},
+              current  = row({id: 'current', path: 'a.md', identity: CURRENT_ID}),
+              stale    = row({id: 'stale', path: 'a.md'}),
+              excluded = row({id: 'excluded', path: 'b.md'});
+
+        // Count actual path iterations, independent of clock speed and native Set implementation.
+        paths[Symbol.iterator] = function() {
+            ++scans;
+            return Array.prototype[Symbol.iterator].call(this);
+        };
+
+        expect(diff([current], snapshot).extractionOrphans).toEqual([]);
+        expect(scans).toBe(0);
+        expect(diff([stale, excluded, current], snapshot).actionableIds).toEqual(['stale', 'excluded']);
+        expect(scans).toBe(1);
+
+        paths.push('b.md');
+        expect(diff([stale, excluded], snapshot).actionableIds).toEqual([]);
+        expect(scans).toBe(2);
+    });
+
+    test('a current row for another tenant, repository or path cannot release a prior row', () => {
+        const other   = 'org/other',
+              current = row({id: 'new', path: 'a.md', identity: CURRENT_ID}),
+              prior   = row({id: 'old', path: 'a.md'}),
+              proof   = {extractionIdentity: CURRENT_ID, updatedAt: SNAPSHOT_AT, yieldedSourcePaths: ['a.md']},
+              out     = diffTenantExtractionIdentity({
+                  tenantId                 : 't1',
+                  declaredByRepo           : {[REPO]: proof, [other]: proof},
+                  extractionSnapshotsByRepo: {[REPO]: proof},
+                  rows                     : [
+                      prior,
+                      {id: 'foreign', metadata: {...current.metadata, tenantId: 't2'}},
+                      {id: 'sibling', metadata: {...current.metadata, repoSlug: other}},
+                      {id: 'other', metadata: {...current.metadata, sourcePath: 'b.md'}},
+                      {id: 'foreign-old', metadata: {...prior.metadata, tenantId: 't2'}}
+                  ]
+              });
+
+        expect(out.extractionOrphans.map(row => row.id)).toEqual(['old']);
+        expect(out.actionableIds).toEqual([]);
+    });
 
     test('completed exclusion retires an old row while the physical path can remain tracked', () => {
         const out = diff([row({id: 'excluded', path: 'src/still-tracked.mjs'})], {
@@ -521,6 +421,47 @@ test.describe('diffTenantExtractionIdentity — proof-bound profile currency', (
         expect(out.actionableIds).toEqual(['legacy-old']);
     });
 
+    test('unaddressable rows neither retire nor stand in for a current replacement', () => {
+        const held = row({id: 'waiting', path: 'live.md'}),
+              bad  = row({id: 'coerced', path: 'old.md'});
+
+        bad.metadata.repoSlug = [REPO];
+
+        const out = diff([
+            bad,
+            row({id: '', path: 'old.md'}),
+            row({id: 'empty', path: ''}),
+            row({path: 'old.md'}),
+            row({path: 'live.md', identity: CURRENT_ID}),
+            held
+        ], {extractionIdentity: CURRENT_ID, updatedAt: SNAPSHOT_AT, yieldedSourcePaths: ['live.md']});
+
+        expect(out.extractionOrphans.map(row => row.id)).toEqual(['waiting']);
+        expect(out.actionableIds).toEqual([]);
+    });
+
+    test('the same profile can yield a path in one repository and exclude it in another', () => {
+        const other   = 'org/other',
+              current = {extractionIdentity: CURRENT_ID, updatedAt: SNAPSHOT_AT},
+              prior   = row({id: 'old', path: 'shared.md'}),
+              out     = diffTenantExtractionIdentity({
+                  tenantId                 : 't1',
+                  declaredByRepo           : {[REPO]: current, [other]: current},
+                  extractionSnapshotsByRepo: {
+                      [REPO] : {...current, yieldedSourcePaths: ['shared.md']},
+                      [other]: {...current, yieldedSourcePaths: []}
+                  },
+                  rows: [
+                      prior,
+                      {id: 'excluded', metadata: {...prior.metadata, repoSlug: other}},
+                      {id: 'undeclared', metadata: {...prior.metadata, repoSlug: 'org/missing'}}
+                  ]
+              });
+
+        expect(out.extractionOrphans.map(row => row.id)).toEqual(['old', 'excluded']);
+        expect(out.actionableIds).toEqual(['excluded']);
+    });
+
     test('a malformed extraction stamp is unclassifiable and never actionable', () => {
         const out = diff([
             row({id: 'malformed', path: 'src/bad.mjs', identity: 'not-a-digest'})
@@ -535,19 +476,18 @@ test.describe('diffTenantExtractionIdentity — proof-bound profile currency', (
     });
 });
 
-test.describe('formatReconciliationDetail — the three signals stay distinguishable', () => {
-    test('parser-identity orphans are reported on their own key, never folded into the other two', () => {
+test.describe('formatReconciliationDetail — preserve the historical parser count', () => {
+    test('historical parser orphans are reported independently of extraction and the other signals', () => {
         const detail = formatReconciliationDetail({
-            diff          : {staleCount: 3, manifestOrphanCount: 5, parserOrphanCount: 7, actionableCount: 2, totalOrphanCount: 15},
+            diff          : {staleCount: 3, manifestOrphanCount: 5, parserOrphanCount: 7, extractionOrphanCount: 1, actionableCount: 2, totalOrphanCount: 16},
             currentVersion: 7,
             autoTombstone : false
         });
 
-        // Three signals answer three different questions. A reader who cannot tell which one fired
-        // cannot tell whether a reclaim followed a config change or a parser bump.
         expect(detail.staleCount).toBe(3);
         expect(detail.manifestOrphanCount).toBe(5);
         expect(detail.parserOrphanCount).toBe(7);
+        expect(detail.extractionOrphanCount).toBe(1);
     });
 
     test('a diff carrying no parser count reports 0 rather than undefined — the daemon predates this signal', () => {

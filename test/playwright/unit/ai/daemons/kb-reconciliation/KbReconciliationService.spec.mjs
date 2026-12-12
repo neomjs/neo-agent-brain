@@ -541,6 +541,53 @@ test.describe('Neo.ai.daemons.KbReconciliationService (#11640)', () => {
             }
         });
 
+        test('a partial replacement waits for the nested proof, which covers each prior row separately', async () => {
+            const declaredByRepo = {[REPO]: {extractionIdentity: CURRENT_ID}},
+                  current        = extractionRow({id: 'body', path: 'a.md', identity: CURRENT_ID, ingestedAt: 2_100}),
+                  rows           = [
+                      current,
+                      extractionRow({id: 'prior',   path: 'a.md', ingestedAt: 2_000}),
+                      extractionRow({id: 'legacy',  path: 'a.md', ingestedAt: 2_000, identity: null}),
+                      extractionRow({id: 'newer',   path: 'a.md', ingestedAt: 2_001}),
+                      extractionRow({id: 'undated', path: 'a.md', ingestedAt: null}),
+                      extractionRow({id: 'unknown', path: 'a.md', ingestedAt: 2_001, identity: null}),
+                      extractionRow({id: 'invalid', path: 'a.md', identity: 'bad'})
+                  ],
+                  physical = {pathsAfterPush: ['a.md'], updatedAt: 3_000},
+                  snapshot = manifest(['a.md']).extractionSnapshot;
+
+            // The physical manifest can advance on a yield while the extraction proof stays old.
+            for (const extractionSnapshot of [null, {...snapshot, extractionIdentity: PRIOR_ID}]) {
+                const waiting = await run({rows, declaredByRepo, manifestsByRepo: {[REPO]: {...physical, extractionSnapshot}}});
+
+                expect(waiting.metrics[0].diff.extractionOrphanCount).toBe(3);
+                expect(waiting.tombstonedIds).toEqual([]);
+            }
+
+            const manifestsByRepo = {[REPO]: {...physical, extractionSnapshot: snapshot}},
+                  covered         = await run({rows, declaredByRepo, manifestsByRepo});
+
+            expect(covered.metrics[0].diff.extractionOrphans.map(row => row.id)).toEqual(['prior', 'legacy', 'newer', 'undated']);
+            expect(covered.tombstonedIds).toEqual(['prior', 'legacy']);
+        });
+
+        test('holding extraction cleanup leaves config expiry and physical deletion independent', async () => {
+            const expired = extractionRow({id: 'expired', path: 'a.md'});
+
+            expired.metadata.tenantConfigVersion = 3;
+
+            const {tombstonedIds, metrics} = await run({
+                rows           : [expired, extractionRow({id: 'gone', path: 'gone.md'})],
+                declaredByRepo : {[REPO]: {extractionIdentity: CURRENT_ID}},
+                manifestsByRepo: {[REPO]: {pathsAfterPush: ['a.md'], updatedAt: 2_000}}
+            });
+
+            expect(tombstonedIds).toEqual(['expired', 'gone']);
+            expect(metrics[0].diff).toMatchObject({
+                staleCount: 1, manifestOrphanCount: 1, extractionOrphanCount: 2, totalOrphanCount: 2
+            });
+        });
+
         test('a superseded generation reaches the daemon delete path only after replacement', async () => {
             const {tombstonedIds, metrics} = await run({
                 rows: [

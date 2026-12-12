@@ -194,165 +194,13 @@ export function diffTenantManifest({rows, manifestsByRepo} = {}) {
 }
 
 /**
- * @summary Classifies one tenant's Chroma rows into parser-identity orphans.
+ * @summary Classifies stale extraction generations for one tenant, in collection order.
  *
- * Pure — no I/O, no clock, matching its two siblings. A row is a **parser-identity orphan** when its
- * stamped `parserId` / `parserVersion` pair differs from the pair its repo currently declares. That
- * pair is part of `hashInputs`, so advancing a parser version changes every chunk id: the new
- * generation adds rows beside its predecessor rather than overwriting it, and the superseded rows
- * persist until something reclaims them.
- *
- * Two tiers, neither of which deletes ahead of its replacement:
- *
- * 1. `unyielded` — the row's `sourcePath` is no longer among the paths the declared parser yields,
- *    so no replacement is coming and the row is immediately actionable.
- * 2. `superseded` — the path is still yielded, so the row becomes actionable only once a row
- *    carrying the declared pair exists for that same path.
- *
- * A repo absent from `yieldedPathsByRepo` is *unknown*, never *empty*: it skips tier 1 entirely and
- * every one of its rows falls to the replacement-gated tier, so a missing envelope cannot mark a
- * whole repo actionable.
- *
- * Unlike its siblings, this function filters by `tenantId` itself — the rows it reads come from the
- * metadata-scoped shared collection rather than from a caller-scoped fetch.
- *
- * @param {Object}   params
- * @param {Object[]} params.rows                Chroma rows for the shared collection; each `{id, metadata}`.
- * @param {String}   params.tenantId            Only rows whose `metadata.tenantId` matches are considered.
- * @param {Object}   params.declaredByRepo      `{[repoSlug]: {parserId, parserVersion}}` — the currently declared pair per repo.
- * @param {Object}  [params.yieldedPathsByRepo] `{[repoSlug]: string[]|Set}` — paths the declared parser yields. A repo absent here skips tier 1.
- * @returns {{parserOrphans: Object[], parserOrphanCount: Number, actionableIds: String[], actionableCount: Number}}
- */
-function diffTenantGenerationIdentity({
-    rows,
-    tenantId,
-    declaredByRepo,
-    resolveDeclaredIdentity,
-    resolveRowIdentity,
-    resolveAuthority,
-    isMissingRowClassifiable = () => false,
-    buildOrphan
-} = {}) {
-    const orphans       = [];
-    const actionableIds = [];
-
-    if (
-        !Array.isArray(rows)
-        || typeof tenantId !== 'string'
-        || !tenantId
-        || !declaredByRepo
-        || typeof resolveDeclaredIdentity !== 'function'
-        || typeof resolveRowIdentity !== 'function'
-        || typeof resolveAuthority !== 'function'
-        || typeof buildOrphan !== 'function'
-    ) {
-        return {orphans, actionableIds};
-    }
-
-    // Which paths already carry a row at the declared generation, read from the same snapshot the
-    // classification runs on so the superseded tier cannot gate on a replacement this view cannot see.
-    const replacedPaths = new Set();
-
-    for (const row of rows) {
-        const meta = row?.metadata;
-
-        if (!meta || meta.tenantId !== tenantId || typeof meta.sourcePath !== 'string') continue;
-
-        const declaredIdentity = resolveDeclaredIdentity(declaredByRepo[meta.repoSlug]);
-
-        if (declaredIdentity && resolveRowIdentity(meta) === declaredIdentity) {
-            replacedPaths.add(`${meta.repoSlug}\u0000${meta.sourcePath}`);
-        }
-    }
-
-    for (const row of rows) {
-        const meta = row?.metadata;
-
-        if (!meta || meta.tenantId !== tenantId || typeof meta.sourcePath !== 'string') continue;
-
-        const declaredIdentity = resolveDeclaredIdentity(declaredByRepo[meta.repoSlug]);
-
-        // Never guess a generation: a repo with no current declaration is unresolvable, not stale.
-        if (!declaredIdentity) continue;
-
-        const
-            authority       = resolveAuthority({repoSlug: meta.repoSlug, declaredIdentity}) || {},
-            rowIdentity     = resolveRowIdentity(meta),
-            identityMissing = rowIdentity === undefined;
-
-        if (identityMissing && !isMissingRowClassifiable({metadata: meta, authority})) continue;
-        if (!identityMissing && typeof rowIdentity !== 'string') continue;
-        if (rowIdentity === declaredIdentity) continue;
-
-        const insideAuthorityWindow = authority.hasYieldSet === true
-            && (
-                !Number.isFinite(authority.updatedAt)
-                || (Number.isFinite(meta.ingestedAt) && meta.ingestedAt <= authority.updatedAt)
-            );
-        const tier = insideAuthorityWindow && !authority.yieldSet.has(meta.sourcePath)
-            ? 'unyielded'
-            : 'superseded';
-
-        orphans.push(buildOrphan({row, metadata: meta, rowIdentity, tier}));
-
-        if (tier === 'unyielded' || replacedPaths.has(`${meta.repoSlug}\u0000${meta.sourcePath}`)) {
-            actionableIds.push(row.id);
-        }
-    }
-
-    return {orphans, actionableIds};
-}
-
-export function diffTenantParserIdentity({rows, tenantId, declaredByRepo, yieldedPathsByRepo} = {}) {
-    const {orphans: parserOrphans, actionableIds} = diffTenantGenerationIdentity({
-        rows,
-        tenantId,
-        declaredByRepo,
-        resolveDeclaredIdentity(declared) {
-            return typeof declared?.parserId === 'string' && typeof declared?.parserVersion === 'string'
-                ? `${declared.parserId}\u0000${declared.parserVersion}`
-                : null;
-        },
-        resolveRowIdentity(metadata) {
-            return typeof metadata.parserId === 'string' && typeof metadata.parserVersion === 'string'
-                ? `${metadata.parserId}\u0000${metadata.parserVersion}`
-                : null;
-        },
-        resolveAuthority({repoSlug}) {
-            const yielded = yieldedPathsByRepo?.[repoSlug];
-            const hasSet  = yielded instanceof Set || Array.isArray(yielded);
-
-            return {
-                hasYieldSet: hasSet,
-                yieldSet   : new Set(hasSet ? yielded : [])
-            };
-        },
-        buildOrphan({row, metadata, tier}) {
-            return {
-                id           : row.id,
-                repoSlug     : metadata.repoSlug,
-                sourcePath   : metadata.sourcePath,
-                parserId     : metadata.parserId,
-                parserVersion: metadata.parserVersion,
-                tier
-            };
-        }
-    });
-
-    return {
-        parserOrphans,
-        parserOrphanCount: parserOrphans.length,
-        actionableIds,
-        actionableCount  : actionableIds.length
-    };
-}
-
-/**
- * @summary Classifies profile-generation rows through proof-bound extraction currency.
- *
- * The replacement gate is shared with parser reconciliation. A current proof snapshot authorizes
- * the `unyielded` tier only when its identity matches the current declared profile and the row is
- * not newer than that snapshot. Missing or prior-identity snapshots are unknown, never empty.
+ * A completed snapshot may retire a path the current profile no longer yields, up to its own
+ * timestamp. Only that proof can classify an unstamped legacy row. A valid prior digest still
+ * reports drift outside that window, but cannot authorize removal. A single new chunk may be
+ * all that landed before a yield. A path still yielded by a completed profile also needs a
+ * current replacement in this same tenant and repository.
  *
  * @param {Object} params
  * @param {Object[]} params.rows Tenant rows from the shared collection.
@@ -361,60 +209,93 @@ export function diffTenantParserIdentity({rows, tenantId, declaredByRepo, yielde
  * @param {Object} params.extractionSnapshotsByRepo Proof-bound snapshots keyed by repo.
  * @returns {{extractionOrphans: Object[], extractionOrphanCount: Number, actionableIds: String[], actionableCount: Number}}
  */
-export function diffTenantExtractionIdentity({
-    rows,
-    tenantId,
-    declaredByRepo,
-    extractionSnapshotsByRepo
-} = {}) {
-    const {orphans: extractionOrphans, actionableIds} = diffTenantGenerationIdentity({
-        rows,
-        tenantId,
-        declaredByRepo,
-        resolveDeclaredIdentity(declared) {
-            return typeof declared?.extractionIdentity === 'string'
-                && /^[a-f0-9]{64}$/u.test(declared.extractionIdentity)
-                ? declared.extractionIdentity
-                : null;
-        },
-        resolveRowIdentity(metadata) {
-            if (!Object.hasOwn(metadata, 'extractionIdentity') || metadata.extractionIdentity == null) {
-                return undefined;
-            }
+export function diffTenantExtractionIdentity({rows, tenantId, declaredByRepo, extractionSnapshotsByRepo} = {}) {
+    const extractionOrphans = [],
+          actionableIds     = [];
 
-            return typeof metadata.extractionIdentity === 'string'
-                && /^[a-f0-9]{64}$/u.test(metadata.extractionIdentity)
-                    ? metadata.extractionIdentity
-                    : null;
-        },
-        resolveAuthority({repoSlug, declaredIdentity}) {
-            const snapshot = extractionSnapshotsByRepo?.[repoSlug];
-            const valid    = snapshot?.extractionIdentity === declaredIdentity
-                && Array.isArray(snapshot?.yieldedSourcePaths)
-                && Number.isFinite(snapshot?.updatedAt);
+    if (!Array.isArray(rows) || typeof tenantId !== 'string' || !tenantId || !declaredByRepo) {
+        return {extractionOrphans, extractionOrphanCount: 0, actionableIds, actionableCount: 0};
+    }
 
-            return {
-                hasYieldSet: valid,
-                yieldSet   : new Set(valid ? snapshot.yieldedSourcePaths : []),
-                updatedAt  : valid ? snapshot.updatedAt : null
-            };
-        },
-        isMissingRowClassifiable({metadata, authority}) {
-            return authority.hasYieldSet === true
-                && Number.isFinite(metadata.ingestedAt)
-                && metadata.ingestedAt <= authority.updatedAt;
-        },
-        buildOrphan({row, metadata, rowIdentity, tier}) {
-            return {
-                id                : row.id,
-                repoSlug          : metadata.repoSlug,
-                sourcePath        : metadata.sourcePath,
-                extractionIdentity: rowIdentity,
-                tier,
-                reason            : 'extraction-currency-mismatch'
-            };
+    const candidates   = [],
+          digest       = /^[a-f0-9]{64}$/u,
+          isKey        = value => typeof value === 'string' && value.length > 0,
+          yieldedPaths = new Map(),
+          replacements = new Map();
+
+    // Both sides of a replacement need an address. In particular, never coerce a malformed
+    // repository slug into a matching object key when reading the declaration or its proof.
+    function tenantMetadata(row) {
+        const meta = row?.metadata;
+
+        return meta?.tenantId === tenantId && isKey(row.id) && isKey(meta.repoSlug) && isKey(meta.sourcePath) ? meta : null;
+    }
+
+    for (const row of rows) {
+        const meta = tenantMetadata(row);
+
+        if (!meta) continue;
+
+        const {repoSlug, sourcePath, ingestedAt} = meta;
+
+        const declared = declaredByRepo[repoSlug]?.extractionIdentity,
+              stamp    = Object.hasOwn(meta, 'extractionIdentity') ? meta.extractionIdentity : undefined;
+
+        if (stamp === declared || typeof declared !== 'string' || !digest.test(declared)) continue;
+        if (stamp != null && (typeof stamp !== 'string' || !digest.test(stamp))) continue;
+
+        const snapshot = extractionSnapshotsByRepo?.[repoSlug],
+              covered  = snapshot?.extractionIdentity === declared && Array.isArray(snapshot.yieldedSourcePaths) &&
+                  Number.isFinite(snapshot.updatedAt) && Number.isFinite(ingestedAt) && ingestedAt <= snapshot.updatedAt;
+
+        if (stamp == null && !covered) continue;
+
+        // A clean repository never needs a path index. Rebuild on the next tick, even for the
+        // same profile digest: the repository's contents may have changed.
+        if (covered && !yieldedPaths.has(repoSlug)) {
+            yieldedPaths.set(repoSlug, new Set(snapshot.yieldedSourcePaths));
         }
-    });
+
+        const orphan = {
+            id                : row.id,
+            repoSlug,
+            sourcePath,
+            extractionIdentity: stamp ?? undefined,
+            tier              : covered && !yieldedPaths.get(repoSlug).has(sourcePath) ? 'unyielded' : 'superseded',
+            reason            : 'extraction-currency-mismatch'
+        };
+
+        extractionOrphans.push(orphan);
+        if (!covered) continue;
+
+        // A covered row and a newer, uncovered row can share the same replacement path.
+        candidates.push(orphan);
+        if (orphan.tier === 'superseded') {
+            if (!replacements.has(repoSlug)) replacements.set(repoSlug, new Map());
+            replacements.get(repoSlug).set(sourcePath, false);
+        }
+    }
+
+    // A current row may precede or follow its predecessor. Keep only the paths waiting for one.
+    if (replacements.size) {
+        for (const row of rows) {
+            const meta = tenantMetadata(row);
+
+            if (!meta || !Object.hasOwn(meta, 'extractionIdentity')) continue;
+
+            const waiting = replacements.get(meta.repoSlug);
+
+            if (waiting?.has(meta.sourcePath) && meta.extractionIdentity === declaredByRepo[meta.repoSlug].extractionIdentity) {
+                waiting.set(meta.sourcePath, true);
+            }
+        }
+    }
+
+    for (const orphan of candidates) {
+        if (orphan.tier === 'unyielded' || replacements.get(orphan.repoSlug).get(orphan.sourcePath)) {
+            actionableIds.push(orphan.id);
+        }
+    }
 
     return {
         extractionOrphans,
@@ -438,8 +319,7 @@ export function diffTenantExtractionIdentity({
  * @returns {{staleCount: Number, manifestOrphanCount: Number, parserOrphanCount: Number, extractionOrphanCount: Number, totalOrphanCount: Number, actionableCount: Number, tombstonedCount: Number, currentVersion: Number, autoTombstone: Boolean}}
  */
 export function formatReconciliationDetail({diff, currentVersion, autoTombstone, tombstonedCount = 0} = {}) {
-    // The three counts stay separate: folding them would leave a reader unable to tell whether a
-    // reclaim followed a config change, a path drop, or a parser bump.
+    // Keep historical parser counts distinct from the current extraction signal.
     return {
         staleCount           : diff?.staleCount          ?? 0,
         manifestOrphanCount  : diff?.manifestOrphanCount ?? 0,
