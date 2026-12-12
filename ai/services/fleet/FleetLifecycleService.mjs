@@ -39,9 +39,9 @@ import {HARNESS_GENERATION_FAMILIES, isHarnessGenerationId, listHarnessGeneratio
         recordHarnessGenerationBindingRefusal, retireHarnessGenerations}                  from './harnessGeneration.mjs';
 import {AntigravityProjectBindingRefusal, classifyBindingRefusal}                 from './antigravityProjectBinding.mjs';
 import {GIT_IDENTITY_ENV, gitIdentityEnv}                                         from './seatGitIdentity.mjs';
-import {readRuntimeGeneration, readRuntimeGenerationRecord, runWithRuntimePrefetch, runtimeGenerationPin,
-        seedVerifiedRuntimeMap}                                                    from './runtimeGeneration.mjs';
-import {assertRuntimeGenerationReferences}                                         from './runtimeGenerationLease.mjs';
+import {readRuntimeGeneration, readRuntimeGenerationRecord, runtimeGenerationPin} from './runtimeGeneration.mjs';
+import {runWithRuntimePrefetch, seedVerifiedRuntimeMap}                           from './runtimeGenerationRecovery.mjs';
+import {assertRuntimeGenerationReferences}                                        from './runtimeGenerationLease.mjs';
 import {createSeatRuntimeRecord, isBridgeSigningAuthority, seatRuntimeSnapshot}   from './seatRuntimeRecord.mjs';
 import {writeFileAtomicSync}                                                      from '../shared/atomicFileWrite.mjs';
 

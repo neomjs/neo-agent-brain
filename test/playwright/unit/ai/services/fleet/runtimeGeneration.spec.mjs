@@ -7,9 +7,7 @@ import {
     CODEX_WAKE_ARTIFACT_PLIST,
     CODEX_WAKE_ARTIFACT_VERSION,
     RUNTIME_GENERATION_RECORD,
-    RUNTIME_VERIFICATION_FD_ENV,
     bindCurrentRuntime,
-    createRetainedRuntimePrefetch,
     describeCodexWakeArtifact,
     formatRuntimeVerificationProof,
     inventoryRuntimePayload,
@@ -17,17 +15,20 @@ import {
     readRuntimeGeneration,
     readRuntimeGenerationRecord,
     readRuntimeVerificationProof,
-    runWithRuntimePrefetch,
     runtimeGenerationIdentity,
     runtimeGenerationArguments,
     runtimeGenerationPin,
-    seedVerifiedRuntimeMap,
     PACKAGE_SLOTS_RECORD,
     PACKAGE_RECEIPT_PATH,
     readPackageSlotRecord,
     readInstalledRuntimeGeneration,
     validatePackageSlotRecord
 } from '../../../../../../ai/services/fleet/runtimeGeneration.mjs';
+import {
+    createRetainedRuntimePrefetch,
+    runWithRuntimePrefetch,
+    seedVerifiedRuntimeMap
+} from '../../../../../../ai/services/fleet/runtimeGenerationRecovery.mjs';
 import {changePayloadBytes, removeSealed, sealRuntimeGeneration} from './fixtures/sealedRuntimeGeneration.mjs';
 
 let root;
@@ -255,12 +256,12 @@ test('bindCurrentRuntime accepts a matching parent pipe proof and fails closed t
     // Valid host pipe proof: skips full payload inventory while still confirming the live sealed record.
     const spyCalls = [];
     const boundOk  = await bindCurrentRuntime({
-        args         : runtimeGenerationArguments(generation),
-        runtimeRoot  : input.runtimeRoot,
-        executable   : input.executable,
-        env          : {[RUNTIME_VERIFICATION_FD_ENV]: '4'},
-        readProofFd  : async fd => { expect(fd).toBe(4); return proofText },
-        verifyRuntime: options => { spyCalls.push(options.directory); return readRuntimeGeneration(options) }
+        args          : runtimeGenerationArguments(generation),
+        runtimeRoot   : input.runtimeRoot,
+        executable    : input.executable,
+        verificationFd: 4,
+        readProofFd   : async fd => { expect(fd).toBe(4); return proofText },
+        verifyRuntime : options => { spyCalls.push(options.directory); return readRuntimeGeneration(options) }
     });
     const verified = await boundOk.verify();
     expect(verified).toEqual(generation);
@@ -269,21 +270,22 @@ test('bindCurrentRuntime accepts a matching parent pipe proof and fails closed t
 
     // Invalid fd numbers (< 3 or non-numeric) and malformed/mismatched proofs fail closed to full hashing.
     for (const bad of [
-        {env: {[RUNTIME_VERIFICATION_FD_ENV]: '2'}, readProofFd: async () => proofText, parsedNull: true},
-        {env: {[RUNTIME_VERIFICATION_FD_ENV]: '4'}, readProofFd: async () => '{broken', parsedNull: true},
-        {env: {[RUNTIME_VERIFICATION_FD_ENV]: '4'}, readProofFd: async () => JSON.stringify({...formatRuntimeVerificationProof(generation), payloadDigest: 'f'.repeat(64)}), parsedNull: false}
+        {fd: null, readProofFd: async () => proofText, parsedNull: true},
+        {fd: 2,    readProofFd: async () => proofText, parsedNull: true},
+        {fd: 4,    readProofFd: async () => '{broken', parsedNull: true},
+        {fd: 4,    readProofFd: async () => JSON.stringify({...formatRuntimeVerificationProof(generation), payloadDigest: 'f'.repeat(64)}), parsedNull: false}
     ]) {
-        const parsed = await readRuntimeVerificationProof({env: bad.env, readFd: bad.readProofFd});
+        const parsed = await readRuntimeVerificationProof({fd: bad.fd, readFd: bad.readProofFd});
         if (bad.parsedNull) expect(parsed).toBeNull();
         else expect(parsed?.payloadDigest).toBe('f'.repeat(64));
         const fallbackCalls = [];
         const boundFallback = await bindCurrentRuntime({
-            args         : runtimeGenerationArguments(generation),
-            runtimeRoot  : input.runtimeRoot,
-            executable   : input.executable,
-            env          : bad.env,
-            readProofFd  : bad.readProofFd,
-            verifyRuntime: options => { fallbackCalls.push(options.directory); return readRuntimeGeneration(options) }
+            args          : runtimeGenerationArguments(generation),
+            runtimeRoot   : input.runtimeRoot,
+            executable    : input.executable,
+            verificationFd: bad.fd,
+            readProofFd   : bad.readProofFd,
+            verifyRuntime : options => { fallbackCalls.push(options.directory); return readRuntimeGeneration(options) }
         });
         await expect(boundFallback.verify()).resolves.toEqual(generation);
         expect(boundFallback.verifiedByHost).toBeUndefined();
@@ -293,12 +295,12 @@ test('bindCurrentRuntime accepts a matching parent pipe proof and fails closed t
     // Altered live sealed record between bind and verify forces fail-closed fallback (and fails integrity).
     const tamperCalls = [];
     const boundTamper = await bindCurrentRuntime({
-        args         : runtimeGenerationArguments(generation),
-        runtimeRoot  : input.runtimeRoot,
-        executable   : input.executable,
-        env          : {[RUNTIME_VERIFICATION_FD_ENV]: '4'},
-        readProofFd  : async () => proofText,
-        verifyRuntime: options => { tamperCalls.push(options.directory); return readRuntimeGeneration(options) }
+        args          : runtimeGenerationArguments(generation),
+        runtimeRoot   : input.runtimeRoot,
+        executable    : input.executable,
+        verificationFd: 4,
+        readProofFd   : async () => proofText,
+        verifyRuntime : options => { tamperCalls.push(options.directory); return readRuntimeGeneration(options) }
     });
     const recordFile = path.join(input.directory, RUNTIME_GENERATION_RECORD);
     await fs.chmod(recordFile, 0o600);
@@ -348,12 +350,12 @@ test('retained runtime prefetch overlaps distinct active runtimes under one guar
     expect(guardAcquires).toBe(1);
 
     const installedRuntime = {
-        generation  : {...pinA, compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}},
-        verified    : {...pinA, compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}},
-        takePrefetch: () => prefetch
+        generation: {...pinA, compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}},
+        verified  : {...pinA, compatibility: {launchProtocol: 'neo-fleet-mcp-launch/v1'}}
     };
     const resultPromise = runWithRuntimePrefetch({
         installedRuntime,
+        prefetch,
         acquireGuard,
         assertGuard,
         run: async (_guard, activePrefetch) => {

@@ -90,7 +90,7 @@ function shutdownSlice(seams) {
     const begin = source.indexOf('        let shutdown;'),
         end     = source.indexOf("\n        process.on('SIGTERM'", begin);
     if (begin < 0 || end < 0) throw new Error('Fleet cleanShutdown function anchor changed');
-    return new Function(...Object.keys(seams), `${source.slice(begin, end)}; return cleanShutdown;`)(...Object.values(seams))
+    return new Function(...Object.keys(seams), `let retainedPrefetch = null; ${source.slice(begin, end)}; return cleanShutdown;`)(...Object.values(seams))
 }
 
 test.describe('Fleet open-work boot custody (#761)', () => {
@@ -367,8 +367,6 @@ test.describe('Fleet open-work boot custody (#761)', () => {
               },
               runtime   = {
                   generation: {id: 'a'.repeat(64)},
-                  prefetchRetained: previous => { events.push(['prefetch-retained', previous]) },
-                  releasePrefetch : async () => { events.push('release-prefetch') },
                   verify    : () => new Promise(resolve => {
                       events.push(['verify-start', admission.continuityPhase]);
                       releaseVerify = () => {
@@ -397,6 +395,11 @@ test.describe('Fleet open-work boot custody (#761)', () => {
               seams = {
                   runtime,
                   lifecycle,
+                  runtimeGenerationPin         : gen => gen,
+                  createRetainedRuntimePrefetch: ({previous}) => {
+                      events.push(['prefetch-retained', previous]);
+                      return {release: async () => { events.push('release-prefetch') }}
+                  },
                   startFleetBridgeServer: async () => {
                       events.push(['listen', Boolean(runtime.verified), admission.continuityPhase]);
                       return {address: () => ({port: 8083}), drainFleetRequests: async () => {}};
@@ -431,7 +434,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                   viewer                               : {agentIdentityNodeId: 'AGENT:tobiu'},
                   origins                              : []
               },
-              run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, nativeWakePump; ${source.slice(preBegin, preEnd)}\n${source.slice(postBegin, postEnd)} })()`);
+              run = new Function(...Object.keys(seams), `return (async () => { let retainedPrefetch = null, server, wakeRound, openWork, harnessAcquisition, nativeWakePump; ${source.slice(preBegin, preEnd)}\n${source.slice(postBegin, postEnd)} })()`);
 
         const
             topics  = [],

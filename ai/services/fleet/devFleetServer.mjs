@@ -110,7 +110,8 @@ import {wireFleetRecentTurnsSource}                                      from '.
 import {wireFleetSessionMemoriesSource}                                  from './wireFleetSessionMemoriesSource.mjs';
 import {wireFleetWakeRoutesSource}                                       from './wireFleetWakeRoutesSource.mjs';
 import {wireOperatorComposeWriter}                                       from './wireOperatorComposeWriter.mjs';
-import {bindCurrentRuntime}                                              from './runtimeGeneration.mjs';
+import {bindCurrentRuntime, runtimeGenerationPin}                         from './runtimeGeneration.mjs';
+import {createRetainedRuntimePrefetch}                                     from './runtimeGenerationRecovery.mjs';
 import {createHash}                                                      from 'node:crypto';
 import net                                                               from 'node:net';
 import path                                                              from 'node:path';
@@ -307,9 +308,10 @@ async function boot() {
 
     const runtimeBindStartedAt = Date.now();
     const runtime              = await bindCurrentRuntime({
-        args       : process.argv.slice(2),
-        runtimeRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
-        executable : process.execPath
+        args          : process.argv.slice(2),
+        runtimeRoot   : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
+        executable    : process.execPath,
+        verificationFd: AiConfig.fleet.runtimeVerificationFd
     });
     console.log(formatFleetBootPhaseLine('runtime bind', Date.now() - runtimeBindStartedAt,
         runtime.generation ? `generation ${runtime.generation.id.slice(0, 12)}` : 'checkout'));
@@ -538,6 +540,8 @@ async function boot() {
         console.log('[fleet] fleet.planeBase is empty — mailbox/compose/catch-up seams stay in-process (host plane; viewer verified against the host graph).')
     }
 
+    let retainedPrefetch = null;
+
     // From here on, EVERY exit — wiring throws included — closes the proven plane session awaited:
     // the try below spans the whole post-admission life (wiring + serve + occupied-port handling),
     // so the ALL-exits close guarantee is structural, not prose.
@@ -548,7 +552,10 @@ async function boot() {
             directory    : lifecycle.getRegistry().admissionDirectory(),
             awaitRecovery: true
         });
-        runtime.prefetchRetained?.(lifecycle.getLaunchAdmission().journal?.previous ?? null);
+        retainedPrefetch = createRetainedRuntimePrefetch({
+            previous  : lifecycle.getLaunchAdmission().journal?.previous ?? null,
+            currentPin: runtimeGenerationPin(runtime.generation)
+        });
     }
 
     // Wire the cross-process boot-identity reader BEFORE serving: getBootIdentity() then serves the
@@ -1132,6 +1139,9 @@ async function boot() {
                 console.error(`[fleet] continuity handoff was not completed after ${elapsed()} ms: ${error?.message ?? error} (budget ${budgetMs} ms); a package update must refuse surviving-seat continuity.`);
             } finally {
                 try {
+                    const prefetch = retainedPrefetch;
+                    retainedPrefetch = null;
+                    await prefetch?.release();
                     await lifecycle.getLaunchAdmission().closeUnclean();
                     await closeObservedWorkAndPlane();
                 } finally {
@@ -1163,7 +1173,12 @@ async function boot() {
                 console.log(formatFleetBootPhaseLine('runtime verify', Date.now() - runtimeVerifyStartedAt,
                     `generation ${runtime.generation.id.slice(0, 12)}${runtime.verifiedByHost ? ' (host-verified)' : ''}`));
                 const recoveryStartedAt = Date.now();
-                const dispositions      = await lifecycle.recoverRuntimeCustody({tenantService: await FleetManager.getTenantService()});
+                const prefetch          = retainedPrefetch;
+                retainedPrefetch        = null;
+                const dispositions      = await lifecycle.recoverRuntimeCustody({
+                    tenantService: await FleetManager.getTenantService(),
+                    prefetch
+                });
                 const recoveryMs        = Date.now() - recoveryStartedAt;
                 const record            = lifecycle.getLaunchAdmission().continuityRecord;
                 // The successor says what it inherited: a lost handoff is the one fact the roster line cannot name by itself.
@@ -1174,7 +1189,9 @@ async function boot() {
                 emitFleetTopic('roster')
             } catch (error) {
                 if (!runtimeVerified) {
-                    await runtime.releasePrefetch?.();
+                    const prefetch = retainedPrefetch;
+                    retainedPrefetch = null;
+                    await prefetch?.release();
                     lifecycle.getLaunchAdmission().failRuntimeVerification();
                     emitFleetTopic('roster');
                     console.error(`[fleet] runtime verification failed; Starts remain refused: ${error?.message ?? error}`);
@@ -1221,7 +1238,9 @@ async function boot() {
         // wake-stream consumer stops on the same paths: its reconnect loop must not outlive boot.
         const ownedServer = server;
         try {
-            await runtime.releasePrefetch?.();
+            const prefetch = retainedPrefetch;
+            retainedPrefetch = null;
+            await prefetch?.release();
             await lifecycle.getLaunchAdmission().closeUnclean();
             await closeObservedWorkAndPlane();
         } finally {

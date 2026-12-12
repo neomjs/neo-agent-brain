@@ -449,6 +449,15 @@ class ConfigBase extends ConfigProvider {
                  */
                 planeCredentialFd: leaf(null, 'NEO_FLEET_PLANE_CREDENTIAL_FD', 'nonNegativeInt'),
                 /**
+                 * Inherited fd of the launcher's runtime-verification proof pipe: when set by the
+                 * packaged Fleet Manager shell, `devFleetServer.mjs` reads one closed JSON proof
+                 * frame from this private pipe and passes it into `bindCurrentRuntime()` so the
+                 * Fleet child skips redundant payload re-hashing while still re-checking the live
+                 * sealed record. `null` runs full payload inventory.
+                 * @type {Number|null}
+                 */
+                runtimeVerificationFd: leaf(null, 'NEO_FLEET_RUNTIME_VERIFICATION_FD', 'nonNegativeInt'),
+                /**
                  * Bearer credential for the PLANE'S FLEET SURFACE (`/fleet`, `/fleet/probe`,
                  * `/fleet/events`) when this process consumes a containerized plane as a fleet
                  * client — a DIFFERENT MINT from `planeBearer`, which serves the plane's MCP

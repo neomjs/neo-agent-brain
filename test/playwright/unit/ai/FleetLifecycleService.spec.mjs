@@ -26,7 +26,8 @@ import {AntigravityProjectBindingRefusal}                                       
 import {createBridgeVerifierPayload}                                                                 from '../../../../ai/mcp/server/neural-link/BridgeProtocol.mjs';
 import {holdRuntimeGenerationReferences}                                                             from '../../../../ai/services/fleet/runtimeGenerationLease.mjs';
 import {LISTENER_STATE_RELATIVE}                                                                     from '../../../../ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
-import {RUNTIME_VERIFICATION_FD_ENV, bindCurrentRuntime, formatRuntimeVerificationProof, readRuntimeGeneration, runtimeGenerationArguments, runtimeGenerationPin} from '../../../../ai/services/fleet/runtimeGeneration.mjs';
+import {bindCurrentRuntime, formatRuntimeVerificationProof, readRuntimeGeneration, runtimeGenerationArguments, runtimeGenerationPin} from '../../../../ai/services/fleet/runtimeGeneration.mjs';
+import {createRetainedRuntimePrefetch} from '../../../../ai/services/fleet/runtimeGenerationRecovery.mjs';
 import {addEscapingLink, changePayloadBytes, removeSealed, sealRuntimeGeneration}                    from './services/fleet/fixtures/sealedRuntimeGeneration.mjs';
 
 
@@ -3726,6 +3727,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
 
     test('host-verified boot skips re-hashing current runtime while parallel prefetch isolates a tampered retained runtime', async () => {
         const fixture = await admittedDesktopSeats(['seat', 'peer', 'third'], {sealed: true}), fullReads = [];
+        let   prefetch = null;
         try {
             expect(await FleetLifecycleService.handoffRuntimeCustody()).toEqual({state: 'handed-off'});
             await changePayloadBytes(fixture.sealedGenerations.peer);
@@ -3737,11 +3739,11 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             const verifiedSeat = await readRuntimeGeneration({directory: fixture.sealedGenerations.seat.directory});
             const proofText    = JSON.stringify(formatRuntimeVerificationProof(verifiedSeat));
             FleetLifecycleService.installedRuntime = await bindCurrentRuntime({
-                args       : runtimeGenerationArguments(fixture.sealedGenerations.seat),
-                runtimeRoot: fixture.sealedGenerations.seat.runtimeRoot,
-                executable : fixture.sealedGenerations.seat.executable,
-                env        : {[RUNTIME_VERIFICATION_FD_ENV]: '4'},
-                readProofFd: async () => proofText,
+                args          : runtimeGenerationArguments(fixture.sealedGenerations.seat),
+                runtimeRoot   : fixture.sealedGenerations.seat.runtimeRoot,
+                executable    : fixture.sealedGenerations.seat.executable,
+                verificationFd: 4,
+                readProofFd   : async () => proofText,
                 verifyRuntime
             });
 
@@ -3753,16 +3755,17 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             FleetLifecycleService.leasesAdopted = false;
             FleetLifecycleService.openRuntimeCustody({directory: fixture.directory, awaitRecovery: true});
 
-            const prefetch = FleetLifecycleService.installedRuntime.prefetchRetained(
-                McpLaunchAdmissionService.journal.previous,
-                {verifyRuntime}
-            );
+            prefetch = createRetainedRuntimePrefetch({
+                previous  : McpLaunchAdmissionService.journal.previous,
+                currentPin: runtimeGenerationPin(FleetLifecycleService.installedRuntime.generation),
+                verifyRuntime
+            });
             expect(prefetch).not.toBeNull();
 
             await FleetLifecycleService.installedRuntime.verify();
             expect(FleetLifecycleService.installedRuntime.verifiedByHost).toBe(true);
 
-            const recovered = await FleetLifecycleService.recoverRuntimeCustody({verifyRuntime});
+            const recovered = await FleetLifecycleService.recoverRuntimeCustody({prefetch, verifyRuntime});
             expect(recovered).toEqual([
                 {agentId: 'seat',  state: 'active', reason: null,                  detail: null},
                 {agentId: 'peer',  state: 'stale',  reason: 'recovery-unverified', detail: 'runtime pin unverified'},
@@ -3775,7 +3778,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
                 fixture.sealedGenerations.third.directory
             ].sort());
         } finally {
-            await FleetLifecycleService.installedRuntime?.releasePrefetch?.();
+            await prefetch?.release?.();
             await fixture.teardown()
         }
     });

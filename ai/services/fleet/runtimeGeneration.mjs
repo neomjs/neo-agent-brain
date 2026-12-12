@@ -4,7 +4,6 @@ import {createRequire}             from 'node:module';
 import path                        from 'node:path';
 import {isDeepStrictEqual}         from 'node:util';
 import {LAUNCH_ADMISSION_PROTOCOL} from './mcpLaunchAdmission.mjs';
-import {assertRuntimeGenerationReferences, waitForRuntimeGenerationReferences} from './runtimeGenerationLease.mjs';
 
 export {LAUNCH_ADMISSION_PROTOCOL};
 export {CODEX_WAKE_ARTIFACT_PLIST, CODEX_WAKE_ARTIFACT_VERSION, describeCodexWakeArtifact} from './codexWakeArtifact.mjs';
@@ -20,7 +19,6 @@ export const RUNTIME_GENERATION_PAYLOAD = 'host.runtime';
 export const PACKAGE_SLOTS_RECORD = '.package-slots.json';
 export const PACKAGE_RECEIPT_PATH = path.join('Contents', 'Resources', 'organism', 'organism-build-info.json');
 export const MAX_PACKAGE_SLOT_BYTES = 262144;
-export const RUNTIME_VERIFICATION_FD_ENV = 'NEO_FLEET_RUNTIME_VERIFICATION_FD';
 const RUNTIME_ARGUMENT = '--neo-runtime-generation=';
 const INVENTORY_CONCURRENCY = 16;
 const INLINE_HASH_BYTES = 256 * 1024;
@@ -351,17 +349,17 @@ async function readPipeFd(fd) {
 }
 
 /**
- * @summary Consumes an optional parent-supplied verification proof from `NEO_FLEET_RUNTIME_VERIFICATION_FD`.
- * Returns `null` on absence, malformed JSON, or schema mismatch so callers fail closed to full hashing.
+ * @summary Consumes an optional parent-supplied verification proof from an inherited private pipe fd.
+ * Returns `null` on absence, invalid fd (`< 3`), malformed JSON, or schema mismatch so callers fail
+ * closed to full payload hashing. Callers resolve the fd number from `AiConfig.fleet.runtimeVerificationFd`.
  * @param {Object} [options]
- * @param {Object} [options.env=process.env] Process environment carrying the inherited fd number.
+ * @param {Number|null} [options.fd=null] Inherited readable pipe fd (`>= 3`), or `null` when absent.
  * @param {Function} [options.readFd=readPipeFd] Injectable fd reader for isolated unit tests.
  * @returns {Promise<Object|null>} Validated proof record or `null`.
  */
-export async function readRuntimeVerificationProof({env = process.env, readFd = readPipeFd} = {}) {
-    const raw = typeof env?.[RUNTIME_VERIFICATION_FD_ENV] === 'string' ? env[RUNTIME_VERIFICATION_FD_ENV].trim() : '';
-    if (!/^[3-9]\d*$/u.test(raw)) return null;
-    const text = await readFd(Number(raw)).catch(() => null);
+export async function readRuntimeVerificationProof({fd = null, readFd = readPipeFd} = {}) {
+    if (!Number.isInteger(fd) || fd < 3) return null;
+    const text = await readFd(fd).catch(() => null);
     if (typeof text !== 'string' || !text.trim()) return null;
     try {
         const parsed = JSON.parse(text);
@@ -373,119 +371,23 @@ export async function readRuntimeVerificationProof({env = process.env, readFd = 
 }
 
 /**
- * @summary Starts concurrent verification of distinct retained runtime directories under a single
- * reference-exclusion guard so recovery overlaps Fleet boot rather than running serially afterwards.
- * @param {Object} options
- * @param {Object|null} options.previous Previous admission journal record.
- * @param {Object} options.currentPin Running generation pin (verified separately via `installedRuntime`).
- * @param {Function} options.acquireGuard Reference-exclusion guard acquirer.
- * @param {Function} [options.verifyRuntime=readRuntimeGeneration] Payload verification seam.
- * @param {AbortSignal} [options.signal] Optional abort signal while waiting for exclusion.
- * @returns {Object|null} Active prefetch handle `{guardPromise, reads, release}`, or `null` when nothing retained needs verification.
- */
-export function createRetainedRuntimePrefetch({previous, currentPin, acquireGuard, verifyRuntime = readRuntimeGeneration, signal}) {
-    if (!previous?.handoffProved || !currentPin?.directory) return null;
-    const retained = new Map();
-    for (const saved of previous.snapshot?.generations ?? []) {
-        if (saved?.state !== 'active' || !saved.runtime?.directory) continue;
-        let retainedPin;
-        try { retainedPin = runtimeGenerationPin(saved.runtime) } catch { continue }
-        if (isDeepStrictEqual(retainedPin, currentPin)) continue;
-        const key = JSON.stringify(retainedPin);
-        if (!retained.has(key)) retained.set(key, retainedPin.directory);
-    }
-    if (!retained.size) return null;
-    let   guard        = null, released = false;
-    const guardPromise = acquireGuard({directory: path.dirname(currentPin.directory), signal}).then(held => { guard = held; return held });
-    const reads        = new Map([...retained.entries()].map(([key, dir]) => [key, guardPromise.then(() => verifyRuntime({directory: dir}))]));
-    guardPromise.catch(() => {});
-    reads.forEach(promise => promise.catch(() => {}));
-    return {
-        guardPromise,
-        reads,
-        verifyRuntime,
-        async release() {
-            if (released) return;
-            released = true;
-            const held = guard ?? await guardPromise.catch(() => null);
-            if (held) held.release();
-        }
-    }
-}
-
-/**
- * @summary Builds the per-recovery verified runtime map seeded from matching boot-time prefetch reads
- * and the already verified running generation so each generation is inventoried at most once per boot.
- * @param {Object} options
- * @param {Object|null} [options.installedRuntime] Bound current runtime from {@link bindCurrentRuntime}.
- * @param {Object|null} [options.prefetch] Active handle from {@link createRetainedRuntimePrefetch}.
- * @param {Function} [options.verifyRuntime=readRuntimeGeneration] Payload verification seam for this recovery.
- * @returns {Map<String, Promise<Object>>} Seeded map keyed by canonical pin JSON.
- */
-export function seedVerifiedRuntimeMap({installedRuntime = null, prefetch = null, verifyRuntime = readRuntimeGeneration} = {}) {
-    const verified = new Map(),
-          current  = installedRuntime?.verified ??
-              (installedRuntime?.generation?.compatibility?.launchProtocol === LAUNCH_ADMISSION_PROTOCOL &&
-                  typeof installedRuntime.verify !== 'function' ? installedRuntime.generation : null);
-    if (prefetch?.reads && prefetch.verifyRuntime === verifyRuntime) {
-        for (const [key, promise] of prefetch.reads) verified.set(key, promise);
-    }
-    if (current) verified.set(JSON.stringify(runtimeGenerationPin(current)), Promise.resolve(current));
-    return verified
-}
-
-/**
- * @summary Executes a guarded runtime recovery callback using an active boot prefetch guard when present,
- * or acquiring a fresh reference-exclusion guard otherwise, asserting exclusion and releasing in `finally`.
- * @param {Object} options
- * @param {Object|null} [options.installedRuntime] Bound current runtime owning optional boot prefetch.
- * @param {Object|null} [options.prefetch] Explicit handle from {@link createRetainedRuntimePrefetch}.
- * @param {String} [options.directory] Canonical parent directory of the running runtime generation.
- * @param {Function} [options.acquireGuard=waitForRuntimeGenerationReferences] Reference-exclusion guard acquirer.
- * @param {Function} [options.assertGuard=assertRuntimeGenerationReferences] Reference-exclusion assertion check.
- * @param {AbortSignal} [options.signal] Optional abort signal.
- * @param {Function} options.run Async callback receiving `(guard, activePrefetch)`.
- * @returns {Promise<*>} Result of `run`.
- */
-export async function runWithRuntimePrefetch({
-    installedRuntime = null,
-    prefetch         = null,
-    directory        = null,
-    acquireGuard     = waitForRuntimeGenerationReferences,
-    assertGuard      = assertRuntimeGenerationReferences,
-    signal,
-    run
-}) {
-    const activePrefetch = installedRuntime?.takePrefetch?.() ?? prefetch ?? null;
-    const runtimeDir     = directory ?? path.dirname(runtimeGenerationPin(installedRuntime?.generation).directory);
-    const guard          = activePrefetch ? await activePrefetch.guardPromise : await acquireGuard({directory: runtimeDir, signal});
-    try {
-        const result = await run(guard, activePrefetch);
-        assertGuard(guard, runtimeDir);
-        return result;
-    } finally {
-        if (activePrefetch) await activePrefetch.release();
-        else guard.release();
-    }
-}
-
-/**
  * @summary Binds Fleet boot to the runtime it actually executes, refusing a missing packaged binding.
  * A checkout without a package receipt remains explicit checkout mode. No ancestor search or bundle
  * fallback discovers authority; the host supplies exactly one directory and the verifier checks it.
  * Boot reads the sealed record and bindings immediately; `result.verify()` accepts a matching
- * parent-shell pipe proof (`NEO_FLEET_RUNTIME_VERIFICATION_FD`) after re-checking the live sealed
- * record, or runs full payload inventory before any Start or survivor restoration trusts the bytes.
+ * parent-shell pipe proof (`verificationFd`, resolved by the entrypoint from `AiConfig.fleet.runtimeVerificationFd`)
+ * after re-checking the live sealed record, or runs full payload inventory before any Start or survivor
+ * restoration trusts the bytes.
  * @param {Object} options
  * @param {String[]} options.args Script arguments, after Node's own options.
  * @param {String} options.runtimeRoot This entrypoint's own code root.
  * @param {String} options.executable The actual process executable.
  * @param {Function} [options.verifyRuntime=readRuntimeGeneration] Isolated-test seam for payload verification.
- * @param {Object} [options.env=process.env] Environment carrying optional `NEO_FLEET_RUNTIME_VERIFICATION_FD`.
+ * @param {Number|null} [options.verificationFd=null] Inherited proof pipe fd resolved by the entrypoint from AiConfig.
  * @param {Function} [options.readProofFd] Injectable fd reader seam for isolated unit tests.
  * @returns {Promise<{runtimeRoot:String, executable:String, generation:Object|null}>}
  */
-export async function bindCurrentRuntime({args, runtimeRoot, executable, verifyRuntime = readRuntimeGeneration, env = process.env, readProofFd}) {
+export async function bindCurrentRuntime({args, runtimeRoot, executable, verifyRuntime = readRuntimeGeneration, verificationFd = null, readProofFd}) {
     if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string') ||
         !path.isAbsolute(runtimeRoot || '') || !path.isAbsolute(executable || '')) {
         throw refusal('runtime-binding-invalid', 'explicit arguments, code root and executable are required')
@@ -513,29 +415,9 @@ export async function bindCurrentRuntime({args, runtimeRoot, executable, verifyR
         throw refusal('runtime-binding-invalid', 'the generation does not bind this code root and executable')
     }
     const bound = {runtimeRoot: root, executable: binary, generation}, pin = runtimeGenerationPin(generation);
-    const hostProof = await readRuntimeVerificationProof({env, ...(readProofFd ? {readFd: readProofFd} : {})});
+    const hostProof = await readRuntimeVerificationProof({fd: verificationFd, ...(readProofFd ? {readFd: readProofFd} : {})});
     const hostProofMatches = Boolean(hostProof && isDeepStrictEqual(runtimeGenerationPin(hostProof), pin));
-    let verification, prefetch = null;
-    Object.defineProperty(bound, 'prefetchRetained', {
-        value: (previous, {acquireGuard = waitForRuntimeGenerationReferences, verifyRuntime: read = verifyRuntime, signal} = {}) => {
-            prefetch ??= createRetainedRuntimePrefetch({previous, currentPin: pin, acquireGuard, verifyRuntime: read, signal});
-            return prefetch
-        }
-    });
-    Object.defineProperty(bound, 'takePrefetch', {
-        value: () => {
-            const active = prefetch;
-            prefetch = null;
-            return active
-        }
-    });
-    Object.defineProperty(bound, 'releasePrefetch', {
-        value: async () => {
-            const active = prefetch;
-            prefetch = null;
-            if (active) await active.release();
-        }
-    });
+    let verification;
     Object.defineProperty(bound, 'verify', {
         value: (read = verifyRuntime) => verification ??= Promise.resolve().then(async () => {
             try {
