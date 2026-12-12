@@ -2,6 +2,13 @@ import Base                  from 'neo.mjs/src/core/Base.mjs';
 import RequestContextService from './RequestContextService.mjs';
 
 /**
+ * Outlasts any block of the event loop (131 s is the longest on record). Once this limit has run out, Node closes the
+ * connection before it reads the request that came in during the block, and the client gets a reset.
+ * @type {Number}
+ */
+const KEEP_ALIVE_MS = 600000;
+
+/**
  * How long a session may go without an open request or stream before it ends. A seat keeps its standalone stream open
  * and never gets here. A client that makes one call and leaves without the closing DELETE does.
  * @type {Number}
@@ -266,7 +273,8 @@ class TransportService extends Base {
             state.open++;
 
             res.once('close', () => {
-                if (--state.open > 0 || !this.transports.has(transport.sessionId)) {
+                // A response can outlive this service, and destroy() removes its maps
+                if (--state.open > 0 || !this.transports?.has(transport.sessionId)) {
                     return
                 }
 
@@ -431,6 +439,7 @@ class TransportService extends Base {
             this.httpServer = aiConfig.mcpListenHost
                 ? app.listen(port, aiConfig.mcpListenHost, onListening)
                 : app.listen(port, onListening);
+            this.httpServer.keepAliveTimeout = KEEP_ALIVE_MS;
             this.httpServer.on('error', reject);
             this.httpServer.on('request', this.statusLogger({logger, resourceName}));
         });

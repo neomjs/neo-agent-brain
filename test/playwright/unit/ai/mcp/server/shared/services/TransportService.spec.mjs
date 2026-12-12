@@ -655,8 +655,8 @@ test.describe('Neo.ai.mcp.server.shared.services.TransportService', () => {
 
             TransportService.app        = null;
             TransportService.httpServer = null;
-            TransportService.transports.clear();
-            TransportService.mcpServers.clear()
+            TransportService.transports?.clear();
+            TransportService.mcpServers?.clear()
         });
 
         test('valid bearer + conflicting proxy identity uses OIDC', async () => {
@@ -763,6 +763,15 @@ test.describe('Neo.ai.mcp.server.shared.services.TransportService', () => {
             })
         });
 
+        test('the limit for an idle connection outlasts the longest block of the event loop', async () => {
+            const
+                {port}    = await setupProxyOnly(),
+                {headers} = await initialize(port, {'X-Preferred-Username': 'proxy-only-user', 'mcp-session-id': 'unknown'});
+
+            // Node advertises the limit it enforces, on every answer that is not a stream
+            expect(Number(headers.get('keep-alive').split('timeout=')[1])).toBeGreaterThan(131)
+        });
+
         test.describe('idle sessions (#2276)', () => {
             const headers = {'X-Preferred-Username': 'one-call-client'};
 
@@ -786,6 +795,16 @@ test.describe('Neo.ai.mcp.server.shared.services.TransportService', () => {
                 return {closed, port: TransportService.httpServer.address().port}
             }
 
+            /**
+             * Opens the standalone stream a seat holds, until `signal` aborts it.
+             */
+            function openStream(port, id, signal) {
+                return originalFetch(`http://127.0.0.1:${port}/mcp`, {
+                    headers: {...headers, Accept: 'text/event-stream', 'mcp-session-id': id, 'mcp-protocol-version': '2024-11-05'},
+                    signal
+                })
+            }
+
             test('a client that leaves without closing its session does not stay in memory', async () => {
                 const
                     {closed, port} = await setupPerSession(50),
@@ -804,10 +823,7 @@ test.describe('Neo.ai.mcp.server.shared.services.TransportService', () => {
                     {closed, port} = await setupPerSession(300),
                     id             = (await initialize(port, headers)).headers.get('mcp-session-id'),
                     stream         = new AbortController(),
-                    response       = await originalFetch(`http://127.0.0.1:${port}/mcp`, {
-                        headers: {...headers, Accept: 'text/event-stream', 'mcp-session-id': id, 'mcp-protocol-version': '2024-11-05'},
-                        signal : stream.signal
-                    });
+                    response       = await openStream(port, id, stream.signal);
 
                 expect(response.status).toBe(200);
 
@@ -817,6 +833,22 @@ test.describe('Neo.ai.mcp.server.shared.services.TransportService', () => {
 
                 stream.abort();
                 await expect.poll(() => closed.map(session => session.id)).toEqual([id])
+            });
+
+            test('a stream that closes after the service is destroyed throws nothing', async () => {
+                const
+                    {port}       = await setupPerSession(50),
+                    id           = (await initialize(port, headers)).headers.get('mcp-session-id'),
+                    stream       = new AbortController(),
+                    streamClosed = new Promise(resolve => {
+                        TransportService.httpServer.once('request', (req, res) => res.once('close', resolve))
+                    });
+
+                await openStream(port, id, stream.signal);
+
+                TransportService.destroy();
+                stream.abort();
+                await streamClosed
             })
         })
     });
