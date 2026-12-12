@@ -431,57 +431,6 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
             fs.rmSync(isolatedTmpDir, {recursive: true, force: true});
         }
     });
-    test('should extract concepts from message bodies', async () => {
-        const baseGenerate = OpenAiCompatible.prototype.generate;
-
-        try {
-            OpenAiCompatible.prototype.generate = async function(messages) {
-                return {
-                    content: JSON.stringify({
-                        concepts: [
-                            "CONCEPT:mailbox-service",
-                            "CLASS:Neo.ai.services.memory-core.MailboxService",
-                            "invalid-concept", // should be filtered out
-                            "CONCEPT:auto-emit"
-                        ]
-                    })
-                };
-            };
-
-            const result = await SemanticGraphExtractor.extractMessageConcepts("Let's add auto-emit to MailboxService");
-
-            expect(result).not.toBeNull();
-            expect(Array.isArray(result)).toBe(true);
-            expect(result.length).toBe(3);
-            expect(result).toContain("mailbox-service");
-            expect(result).toContain("neo-ai-services-memory-core-mailbox-service");
-            expect(result).toContain("auto-emit");
-            expect(result).not.toContain("invalid-concept"); // properly filtered
-        } finally {
-            // Restore global function
-            OpenAiCompatible.prototype.generate = baseGenerate;
-        }
-    });
-
-    test('should handle API failure gracefully during message concept extraction', async () => {
-        const baseGenerate = OpenAiCompatible.prototype.generate;
-
-        try {
-            OpenAiCompatible.prototype.generate = async function(messages) {
-                throw new Error("fetch failed");
-            };
-
-            const result = await SemanticGraphExtractor.extractMessageConcepts("Test body");
-
-            expect(result).not.toBeNull();
-            expect(Array.isArray(result)).toBe(true);
-            expect(result.length).toBe(0);
-        } finally {
-            // Restore global function
-            OpenAiCompatible.prototype.generate = baseGenerate;
-        }
-    });
-
     test('should handle missing or malformed graph nodes/edges gracefully', async () => {
         const baseGenerate = OpenAiCompatible.prototype.generate;
 

@@ -17,10 +17,7 @@ import {
 import {resolveSessionTimestamp} from '../memory-core/helpers/resolveRowTimestamp.mjs';
 import Json                      from 'neo.mjs/src/util/Json.mjs';
 import logger                    from '../../mcp/server/memory-core/logger.mjs';
-import {
-    canonicalizeSemanticGraphNodeId,
-    canonicalizeTaggedConceptIds
-} from './conceptSpineCanonicalization.mjs';
+import {canonicalizeSemanticGraphNodeId} from './conceptSpineCanonicalization.mjs';
 import {buildGraphProvider, resolveGraphModelProvider} from './providerDispatch.mjs';
 import {chunkSession}                                  from './sessionChunker.mjs';
 import MemoryCoreRecorderService                       from '../memory-core/MemoryCoreRecorderService.mjs';
@@ -1169,91 +1166,6 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         }
     }
 
-    /**
-     * Extracts and canonicalizes semantic concept IDs from one message body.
-     *
-     * This is a retained direct/test helper, not the production message-discovery path.
-     * It performs no graph upsert and writes no `TAGGED_CONCEPT` edge; no runtime caller
-     * invokes it. Current discovery is the orchestrator-scheduled, bounded
-     * `ConceptDiscoveryService.runMessageConceptHarvest()` flow, while MailboxService
-     * projects only explicit curated `taggedConcepts` in its hot path.
-     *
-     * Historical graph rows may still carry `properties.auto_extracted: true` and a
-     * `TAGGED_CONCEPT` edge at weight `0.8`; those are legacy provenance, not evidence
-     * that inline extraction remains active.
-     *
-     * @param {String} bodyText The message content to analyze
-     * @returns {Promise<String[]>} Array of extracted Concept Node IDs
-     * @see learn/agentos/ConceptOntology.md § Curated Tags, Historical Extraction, and Scheduled Discovery
-     * @see Neo.ai.daemons.services.ConceptDiscoveryService#runMessageConceptHarvest
-     */
-    async extractMessageConcepts(bodyText) {
-        if (!bodyText || typeof bodyText !== 'string' || bodyText.trim().length === 0) {
-            return [];
-        }
-
-        logger.info(`[SemanticGraphExtractor] Extracting concepts from message body...`);
-
-        const systemInstruction = `You are a concept extraction agent for the Neo.mjs Native Edge Graph.
-Your task is to analyze the following message body and extract the top 1-5 architectural concepts, classes, or patterns it discusses.
-
-Enforce this STRICT JSON schema:
-{
-  "concepts": [
-    "String (must be in the exact format CONCEPT:name or CLASS:name, e.g. CONCEPT:multi-threading, CLASS:Neo.component.Base)"
-  ]
-}
-
-DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide purely the JSON object.`;
-
-        try {
-            const graphProvider = resolveGraphModelProvider(AiConfig);
-            const provider      = this.buildConfiguredGraphProvider(graphProvider);
-
-            const messages = [
-                { role: 'system', content: systemInstruction },
-                { role: 'user', content: `--- Message Body ---\n${bodyText}` }
-            ];
-
-            let maxRetries = 2;
-            let attempt    = 0;
-            let payload    = null;
-
-            while (attempt < maxRetries && !payload) {
-                attempt++;
-                const result = await provider.generate(messages);
-                payload = Json.extract(result.content);
-
-                if (!payload || !Array.isArray(payload.concepts)) {
-                    logger.warn(`[SemanticGraphExtractor] Attempt ${attempt}: Failed to validate extracted concepts schema for message.`);
-                    if (attempt < maxRetries) {
-                        messages.push({ role: 'assistant', content: result.content });
-                        messages.push({
-                            role   : 'user',
-                            content: `Your previous response failed internal schema validation. You are either missing the 'concepts' array or provided malformed JSON. Please correct your output and provide ONLY the exact JSON shape requested.`
-                        });
-                        payload = null;
-                    }
-                }
-            }
-
-            if (!payload || !Array.isArray(payload.concepts)) {
-                return [];
-            }
-
-            const validConcepts = canonicalizeTaggedConceptIds(payload.concepts.filter(c => typeof c === 'string' && c.includes(':')));
-            logger.info(`[SemanticGraphExtractor] Extracted ${validConcepts.length} concepts from message.`);
-            return validConcepts;
-
-        } catch (error) {
-            if (error.message && error.message.includes('fetch failed')) {
-                logger.debug(`[SemanticGraphExtractor] Skipping message concept extraction (API provider offline).`);
-            } else {
-                logger.error('[SemanticGraphExtractor] Error during message concept extraction:', error);
-            }
-            return [];
-        }
-    }
 }
 
 export default Neo.setupClass(SemanticGraphExtractor);
