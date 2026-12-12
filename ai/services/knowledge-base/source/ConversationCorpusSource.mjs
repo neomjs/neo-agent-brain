@@ -1,7 +1,4 @@
-import Base                              from './Base.mjs';
-import {splitDiscussionArchiveMarkdown}  from './discussionArchiveElementSplitter.mjs';
-import {splitPullRequestArchiveMarkdown} from './pullRequestArchiveElementSplitter.mjs';
-import {splitTicketArchiveMarkdown}      from './ticketArchiveElementSplitter.mjs';
+import Base from './Base.mjs';
 
 /**
  * @summary Stable refusal codes for the conversation corpus extractor.
@@ -20,20 +17,68 @@ export const CONVERSATION_CORPUS_ERROR_CODES = Object.freeze({
  */
 export const CONVERSATION_CORPUS_INDEX_PATH = '_index.json';
 
-/**
- * Per index `type`: the public chunk type, the legacy name prefix, the parser id and the splitter.
- * The three splitters are the unchanged chunking implementations of the retired per-facet Sources.
- * @type {Object<String,{type: String, prefix: String, parserId: String, split: Function}>}
- */
+// Match only the author/timestamp headings in github-workflow/sync/CONTENT_GRAMMAR.md.
+// Discussions and pulls share their comment spelling. Only pulls can have reviews.
+const
+    COMMENT       = /^### `@[A-Za-z0-9_-]+` commented on \d{4}-\d{2}-\d{2}T[0-9:.Z+-]+\s*$/,
+    ISSUE_COMMENT = /^### @[A-Za-z0-9_-]+ - \d{4}-\d{2}-\d{2}T[0-9:.Z+-]+\s*$/,
+    REVIEW        = /^### `@[A-Za-z0-9_-]+` \(.+\) reviewed on \d{4}-\d{2}-\d{2}T[0-9:.Z+-]+\s*$/;
+
 const FACETS = Object.freeze({
-    discussions: Object.freeze({type: 'discussion', prefix: 'discussion', parserId: 'discussion-archive',   split: splitDiscussionArchiveMarkdown}),
-    issues     : Object.freeze({type: 'ticket',     prefix: 'issue',      parserId: 'ticket-archive',       split: splitTicketArchiveMarkdown}),
-    pulls      : Object.freeze({type: 'pull',       prefix: 'pr',         parserId: 'pull-request-archive', split: splitPullRequestArchiveMarkdown})
+    discussions: Object.freeze({type: 'discussion', prefix: 'discussion', parserId: 'discussion-archive',   comment: COMMENT}),
+    issues     : Object.freeze({type: 'ticket',     prefix: 'issue',      parserId: 'ticket-archive',       comment: ISSUE_COMMENT}),
+    pulls      : Object.freeze({type: 'pull',       prefix: 'pr',         parserId: 'pull-request-archive', comment: COMMENT, review: REVIEW})
 });
 
 const
     HASH_INPUTS    = Object.freeze(['kind', 'name', 'content', 'sourcePath', 'parserId', 'parserVersion']),
     PARSER_VERSION = '1.0.0';
+
+/**
+ * @summary Yields the body, then each comment or review as a separately retrievable chunk.
+ *
+ * Walk offsets in the original text so a long conversation can emit its body without first
+ * allocating every line and block. Only LF begins a new line in these archives. Bare section
+ * headings, timeline events and threaded replies stay with the preceding element. The two
+ * ordinal sequences are independent because they form part of the persisted chunk names.
+ *
+ * @param {String} content Archive markdown.
+ * @param {{comment: RegExp, review?: RegExp}} facet Delimiters for the indexed type.
+ * @yields {{kind: String, ordinal: Number, content: String}}
+ * @private
+ */
+function* conversationElements(content, facet) {
+    if (typeof content !== 'string') {
+        throw new TypeError('ConversationCorpusSource: content must be a string')
+    }
+
+    const
+        marker   = '### ',
+        ordinals = {body: 0, comment: 0, review: 0};
+
+    let kind = 'body', start = 0;
+
+    for (let offset = content.indexOf(marker); offset !== -1; offset = content.indexOf(marker, offset + marker.length)) {
+        if (offset && content[offset - 1] !== '\n') {
+            continue
+        }
+
+        const
+            end     = content.indexOf('\n', offset),
+            heading = content.slice(offset, end === -1 ? undefined : end),
+            next    = facet.review?.test(heading) ? 'review' : facet.comment.test(heading) ? 'comment' : null;
+
+        if (next) {
+            yield {kind, ordinal: ordinals[kind], content: content.slice(start, offset).trimEnd()};
+
+            start = offset;
+            kind  = next;
+            ordinals[kind]++
+        }
+    }
+
+    yield {kind, ordinal: ordinals[kind], content: content.slice(start).trimEnd()}
+}
 
 /**
  * @summary Creates a coded extractor refusal.
@@ -60,13 +105,13 @@ function refuse(code, message, cause) {
  * ingests that repository as its **own** tenant: the ownership tuple `{tenantId, repoSlug}` is the
  * corpus repository's and is stamped by the server, never written here. The row's `repoSlug` is the
  * conversation's **origin** — a separate, display-grade fact that rides `customMeta`
- * and the chunk name, so `neo#86` and `neo-agent-brain#86` are two chunks.
+ * and the chunk name, so two repositories can have distinct issues with the same number.
  *
  * Every identity comes from the index. A file the index does not name yields nothing — the retired
  * Sources minted an id from the filename, which is how an unqualified id would re-enter once the
  * index is authoritative. An index row without an origin refuses the whole invocation: a corpus that
  * has lost its origin column cannot be told apart from a single-origin one, and ingesting it would
- * publish every origin's `#86` as one conversation.
+ * collapse unrelated conversations that share a number.
  *
  * The extractor reads only through the route-bound revision reader. Because every chunk's identity
  * depends on `_index.json` — a file that does not change when a conversation file does — the built-in
@@ -175,7 +220,7 @@ class ConversationCorpusSource extends Base {
 
             const facet = FACETS[row.type];
 
-            for (const element of facet.split(content)) {
+            for (const element of conversationElements(content, facet)) {
                 const chunk = this.createChunk({element, facet, row, sourcePath});
 
                 chunk.hash = createHashFn(chunk);
@@ -230,7 +275,8 @@ class ConversationCorpusSource extends Base {
                 )
             }
 
-            if (!FACETS[row.type] || !Number.isSafeInteger(row.id) || row.id < 1 || !path) {
+            if (typeof row.type !== 'string' || !Object.hasOwn(FACETS, row.type) ||
+                !Number.isSafeInteger(row.id) || row.id < 1 || !path) {
                 throw refuse(
                     CONVERSATION_CORPUS_ERROR_CODES.indexInvalid,
                     `Corpus index row ${position} needs a known type, a positive integer id and a path`
