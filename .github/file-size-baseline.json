@@ -9,7 +9,7 @@
     "ai/daemons/wake/receiver.mjs": 1148,
     "ai/scripts/benchmark/provider-lane-election.mjs": 2055,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1841,
-    "ai/scripts/maintenance/defragChromaDB.mjs": 1196,
+    "ai/scripts/maintenance/defragChromaDB.mjs": 1195,
     "ai/scripts/maintenance/restore.mjs": 1024,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1756,
     "ai/scripts/setup/revisionConfigDiff.mjs": 1017,
