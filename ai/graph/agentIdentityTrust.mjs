@@ -124,30 +124,6 @@ export function trustByLogin(nodes = []) {
 }
 
 /**
- * @summary Maps normalized node ids and `githubLogin` keys to conservatively merged trust tiers.
- *
- * Keys are normalized via {@link normalizeTrustLogin} so mixed-case or `@`-prefixed claims for the
- * same identity merge under the same conservative (more-restrictive wins) policy as {@link trustByLogin}.
- *
- * @param {Object[]} [nodes=[]] Parsed `AgentIdentity` node records.
- * @returns {Map<String, String>} Normalized lowercase bare keys → trust tier.
- */
-export function trustByNodeKeys(nodes = []) {
-    const map = new Map();
-
-    for (const node of nodes || []) {
-        const tier  = trustTierOf(node);
-        const idKey = normalizeTrustLogin(node?.id);
-        const lgKey = normalizeTrustLogin(node?.properties?.githubLogin);
-
-        if (idKey) mergeConservativeTrust(map, idKey, tier);
-        if (lgKey) mergeConservativeTrust(map, lgKey, tier);
-    }
-
-    return map
-}
-
-/**
  * @summary Reads current `githubLogin` → `trustTier` mappings directly from a graph SQLite handle.
  * @param {Object|null|undefined} db better-sqlite3 handle.
  * @returns {Map<String, String>|null} Normalized login → tier map, or `null` when `db` is absent/unreadable.
