@@ -15,6 +15,7 @@ import {
     REMEDIES,
     ROUND_2_FINAL_METRICS_HEADING,
     ROUND_2_MICRO_EXEMPTION,
+    round2DeclaredStatus,
     round2Incoherence,
     SKELETON_ANCHORS
 } from 'neo-agent-skills/pr-review-policy';
@@ -1904,14 +1905,6 @@ function isRound2PrReview(body) {
  */
 const ROUND_2_DISPOSITION_ROW_PATTERN = /\|[^|\n]*\b(ADDRESSED|DEFENDED|STILL_OPEN)\b[^|\n]*\|/g;
 
-/**
- * The body's OWN declared verdict, which is what makes state coherence decidable without a PR.
- * Anchored to line start so a Status quoted inside prose or a fenced block cannot be read as the
- * declaration — the same reason the Post-Merge Validation heading check is anchored.
- * @type {RegExp}
- */
-const ROUND_2_STATUS_PATTERN = /^\*\*Status:\*\*[ \t]*(.+?)[ \t]*$/m;
-
 const MARKDOWN_FENCE_PATTERN = /^[ \t]{0,3}(`{3,}|~{3,})/;
 const MARKDOWN_HEADING_PATTERN = /^[ \t]{0,3}#{1,6}[ \t]/;
 
@@ -2128,8 +2121,7 @@ function getRound2PrReviewTemplateValidationFailure(body) {
         defects.push('mints a new action checklist — an ordinary Round 2 carries prior actions in the disposition table and never opens a fresh packet. A STILL_OPEN row keeps the original review authoritative instead')
     }
 
-    const statusMatch = String(body || '').match(ROUND_2_STATUS_PATTERN),
-          declared    = statusMatch ? statusMatch[1].replace(/[*_`]/g, '').trim().toLowerCase() : null;
+    const declared = round2DeclaredStatus(String(body || ''));
 
     if (declared === 'approved' || declared === 'approve+follow-up') {
         if (!body.includes(ROUND_2_FINAL_METRICS_HEADING)) {
@@ -4131,11 +4123,11 @@ class PullRequestService extends Base {
      * @returns {Promise<Object>}
      */
     async #validateRound2PrReviewCarry({body, pr_number, success, target}) {
-        const declared = String(body).match(ROUND_2_STATUS_PATTERN)?.[1]?.replace(/[*_`]/g, '').trim().toLowerCase(),
+        const declared = round2DeclaredStatus(String(body)),
               state    = declared === 'comment' ? 'COMMENT' : 'APPROVED';
 
         try {
-            const idData      = await GraphqlService.query(GET_PULL_REQUEST_ID, {
+            const idData = await GraphqlService.query(GET_PULL_REQUEST_ID, {
                       activationIssueNumber: this.reviewBudgetActivationIssueNumber,
                       homeOwner            : aiConfig.owner,
                       homeRepo             : aiConfig.repo,
@@ -4312,7 +4304,7 @@ class PullRequestService extends Base {
 
             try {
                 const operation = await acquireReviewOperation(dependencies);
-                const idData = await operation.query(GET_PULL_REQUEST_ID, {
+                const idData    = await operation.query(GET_PULL_REQUEST_ID, {
                     activationIssueNumber: this.reviewBudgetActivationIssueNumber,
                     homeOwner            : aiConfig.owner,
                     homeRepo             : aiConfig.repo,
@@ -4449,8 +4441,8 @@ class PullRequestService extends Base {
                         }
                     } else {
                         const observedValue = dependencies.now ? dependencies.now() : new Date();
-                        const observedAt = new Date(observedValue).toISOString();
-                        let familySource = {state: 'unavailable', code: 'family-source-unconfigured'};
+                        const observedAt    = new Date(observedValue).toISOString();
+                        let   familySource  = {state: 'unavailable', code: 'family-source-unconfigured'};
                         try {
                             if (typeof dependencies.readFamilySource === 'function') {
                                 familySource = await dependencies.readFamilySource(viewer);
@@ -4528,9 +4520,9 @@ class PullRequestService extends Base {
                     } catch (mergeabilityError) {
                         logger.warn(`Approval mergeability read failed on ${target.fullName} PR #${pr_number}: ${mergeabilityError.message}`);
                         return {
-                            error               : 'Pull request mergeability unavailable',
-                            message             : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read failed after ${Math.max(1, observedReads)} source read(s) (${mergeabilityError.message}; separate pre-submit source read, reviewer requests unchanged). Retry after GitHub REST mergeability is reachable.`,
-                            code                : 'PR_MERGEABILITY_UNAVAILABLE',
+                            error  : 'Pull request mergeability unavailable',
+                            message: `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read failed after ${Math.max(1, observedReads)} source read(s) (${mergeabilityError.message}; separate pre-submit source read, reviewer requests unchanged). Retry after GitHub REST mergeability is reachable.`,
+                            code   : 'PR_MERGEABILITY_UNAVAILABLE',
                             pr_number,
                             ...(lastObservation ? {
                                 headSha: lastObservation.headSha,
@@ -4571,9 +4563,9 @@ class PullRequestService extends Base {
                     if (admission.kind !== 'mergeable') {
                         logger.warn(`Approval mergeability unavailable on ${target.fullName} PR #${pr_number}: ${admission.reason}`);
                         return {
-                            error               : 'Pull request mergeability unavailable',
-                            message             : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read did not produce a usable mergeability verdict after ${admission.attempts} source read(s) (${admission.reason}; separate pre-submit source read, reviewer requests unchanged, and unavailable is not evidence of either a conflict or a clean head). Retry after GitHub finishes computing the test merge.`,
-                            code                : 'PR_MERGEABILITY_UNAVAILABLE',
+                            error  : 'Pull request mergeability unavailable',
+                            message: `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read did not produce a usable mergeability verdict after ${admission.attempts} source read(s) (${admission.reason}; separate pre-submit source read, reviewer requests unchanged, and unavailable is not evidence of either a conflict or a clean head). Retry after GitHub finishes computing the test merge.`,
+                            code   : 'PR_MERGEABILITY_UNAVAILABLE',
                             pr_number,
                             ...(coordinate.headSha ? {headSha: coordinate.headSha} : {}),
                             ...(coordinate.baseSha ? {baseSha: coordinate.baseSha} : {}),

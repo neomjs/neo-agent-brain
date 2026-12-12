@@ -3018,6 +3018,16 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         }
     });
 
+    test('the gate reads a Round 2 Status in linear time: 40,000 spaces before an unterminated tail', () => {
+        const
+            body    = VALID_ROUND_2_REVIEW_BODY.replace('**Status:** Approved', `**Status:**a${' '.repeat(40000)}\u0001`),
+            started = process.hrtime.bigint(),
+            result  = PullRequestService.validatePrReviewBody({body});
+
+        expect(Number(process.hrtime.bigint() - started) / 1e6, 'one validation of the whole body').toBeLessThan(250);
+        expect(result.valid, 'a Status outside the legal set').toBe(false)
+    });
+
     test('#17354: a body missing a silent anchor is refused SILENTLY, even when it also contradicts itself', () => {
         // The ordering is the anti-Goodhart guard, and making refusals friendlier is exactly what
         // would sand it off. A body that trips BOTH layers must return the silent one: the named
