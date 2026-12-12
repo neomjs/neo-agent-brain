@@ -74,9 +74,9 @@ export function writeStandInLauncher({directory, runtime = process.execPath}) {
  * @summary Wraps the stand-in in the app-bundle shape Codex Desktop's capability probe requires
  * (`probeCodexDesktopCapabilities`): the launcher as `Contents/MacOS/Codex`, an `app.asar` and a Chromium framework
  * carrying the contract markers the probe scans for, and an executable Crashpad helper. The bundle also carries the
- * Codex CLI a Codex Desktop Start requires as its auth command. A resident Start never runs it, so the stand-in
- * refuses any call. Should the probe's contract move, the Start refuses with the probe's named reason, and the
- * journey reports that row.
+ * Codex CLI a Codex Desktop Start requires as its auth command. A Start on a plane asks it one thing, which flags
+ * `mcp add` takes (`resolveRemoteMcpCapabilityProbe`), so the stand-in answers that call and refuses any other.
+ * Should a probe's contract move, the Start refuses with the probe's named reason, and the journey reports that row.
  * @param {Object} options
  * @param {String} options.directory Where `Codex.app` goes.
  * @param {String} [options.runtime=process.execPath]
@@ -94,7 +94,13 @@ export function writeCodexStandInBundle({directory, runtime = process.execPath})
     fs.mkdirSync(path.join(contents, 'Resources'), {recursive: true});
     fs.writeFileSync(path.join(contents, 'Resources', 'app.asar'),
         'CODEX_ELECTRON_USER_DATA_PATH --open-project shouldIncludeSparkle enableUpdater CODEX_SPARKLE_ENABLED==="false"\n');
-    fs.writeFileSync(cli, '#!/bin/sh\necho "seat journey: the Codex CLI stand-in answers no call: $*" >&2\nexit 1\n', {mode: 0o755});
+    fs.writeFileSync(cli, [
+        '#!/bin/sh',
+        '[ "$*" = "mcp add --help" ] && echo "--url <URL> --bearer-token-env-var <ENV_VAR>" && exit 0',
+        'echo "seat journey: the Codex CLI stand-in answers no call: $*" >&2',
+        'exit 1',
+        ''
+    ].join('\n'), {mode: 0o755});
     fs.mkdirSync(path.join(framework, 'Helpers'), {recursive: true});
     fs.writeFileSync(path.join(framework, 'Codex Framework'), 'user-data-dir\n');
     fs.writeFileSync(path.join(framework, 'Helpers', 'browser_crashpad_handler'), '#!/bin/sh\n', {mode: 0o755});

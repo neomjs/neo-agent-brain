@@ -1,12 +1,13 @@
-import {test, expect}                from '@playwright/test';
-import {spawn, spawnSync}            from 'node:child_process';
-import crypto                        from 'node:crypto';
-import fs                            from 'node:fs';
-import net                           from 'node:net';
-import os                            from 'node:os';
-import path                          from 'node:path';
-import {fileURLToPath}               from 'node:url';
-import {createOnboardingFleetBridge} from '../../../../../../ai/scripts/fleet/onboardPeer.mjs';
+import {test, expect}                    from '@playwright/test';
+import {spawn, spawnSync}                from 'node:child_process';
+import crypto                            from 'node:crypto';
+import fs                                from 'node:fs';
+import net                               from 'node:net';
+import os                                from 'node:os';
+import path                              from 'node:path';
+import {fileURLToPath}                   from 'node:url';
+import {createOnboardingFleetBridge}     from '../../../../../../ai/scripts/fleet/onboardPeer.mjs';
+import {resolveRemoteMcpCapabilityProbe} from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
 import {
     compareOperatorContent,
     expectedRows,
@@ -238,6 +239,24 @@ test.describe('ai/services/fleet/seatJourney — judgements', () => {
         try {
             expect(fs.statSync(launcher).mode & 0o111).not.toBe(0);
             expect(version.stdout.trim()).toBe('seat-stand-in 1.0.0')
+        } finally {
+            fs.rmSync(directory, {recursive: true, force: true})
+        }
+    });
+
+    test("the Codex stand-in's CLI passes the probe a Start with remote servers asks, and refuses any other call", () => {
+        const
+            directory       = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-journey-codex-')),
+            {cli}           = writeCodexStandInBundle({directory}),
+            {args, accepts} = resolveRemoteMcpCapabilityProbe('codex-desktop'),
+            probed          = spawnSync(cli, args, {encoding: 'utf8'}),
+            other           = spawnSync(cli, ['mcp', 'list'], {encoding: 'utf8'});
+
+        try {
+            expect(probed.status).toBe(0);
+            expect(accepts(probed.stdout)).toBe(true);
+            expect(other.status).toBe(1);
+            expect(other.stderr).toContain('answers no call: mcp list')
         } finally {
             fs.rmSync(directory, {recursive: true, force: true})
         }
