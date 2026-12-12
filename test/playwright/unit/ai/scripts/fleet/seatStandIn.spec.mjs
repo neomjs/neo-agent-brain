@@ -1,11 +1,11 @@
-import {test, expect}                        from '@playwright/test';
-import {spawn}                               from 'node:child_process';
-import crypto                                from 'node:crypto';
-import fs                                    from 'node:fs';
-import os                                    from 'node:os';
-import path                                  from 'node:path';
-import {fileURLToPath}                       from 'node:url';
-import {STAND_IN_RECORD_FILE, resolveLaunch} from '../../../../../../ai/scripts/fleet/seatStandIn.mjs';
+import {test, expect}                                        from '@playwright/test';
+import {spawn}                                               from 'node:child_process';
+import crypto                                                from 'node:crypto';
+import fs                                                    from 'node:fs';
+import os                                                    from 'node:os';
+import path                                                  from 'node:path';
+import {fileURLToPath}                                       from 'node:url';
+import {STAND_IN_RECORD_FILE, answerCodexCli, resolveLaunch} from '../../../../../../ai/scripts/fleet/seatStandIn.mjs';
 
 const
     __dirname   = path.dirname(fileURLToPath(import.meta.url)),
@@ -138,6 +138,40 @@ test.describe('ai/scripts/fleet/seatStandIn', () => {
         });
 
         expect(output.trim()).toBe('seat-stand-in 1.0.0')
+    });
+
+    test('the Codex CLI lists both configs the way Codex itself prints them, and refuses a call it does not know', () => {
+        const codexHome = path.join(root, 'codex-home'), project = path.join(root, 'repo');
+
+        fs.mkdirSync(codexHome);
+        fs.mkdirSync(path.join(project, '.codex'), {recursive: true});
+        fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+            '[mcp_servers."neo-mjs-neural-link"]',
+            'command = "/runtime/node"',
+            'args = ["/brain/fleetMcpLauncher.mjs","--server","neural-link"]',
+            'env = { NEO_AGENT_IDENTITY = "neo-seat" }',
+            'env_vars = []'
+        ].join('\n'));
+        fs.writeFileSync(path.join(project, '.codex', 'config.toml'), [
+            '[mcp_servers."neo-mjs-memory-core"]',
+            'url = "http://127.0.0.1:8084/mc/mcp"',
+            'bearer_token_env_var = "NEO_MCP_REMOTE_TOKEN"',
+            'enabled = false'
+        ].join('\n'));
+
+        const ask = (...argv) => answerCodexCli({argv, cwd: project, env: {CODEX_HOME: codexHome}});
+
+        // The fields a Start compares, as `codex mcp list --json` printed them for a config the Fleet had written
+        expect(JSON.parse(ask('mcp', 'list', '--json'))).toEqual([{
+            name     : 'neo-mjs-neural-link',
+            enabled  : true,
+            transport: {type: 'stdio', command: '/runtime/node', args: ['/brain/fleetMcpLauncher.mjs', '--server', 'neural-link'], env: {NEO_AGENT_IDENTITY: 'neo-seat'}, env_vars: []}
+        }, {
+            name     : 'neo-mjs-memory-core',
+            enabled  : false,
+            transport: {type: 'streamable_http', url: 'http://127.0.0.1:8084/mc/mcp', bearer_token_env_var: 'NEO_MCP_REMOTE_TOKEN', http_headers: null, env_http_headers: null}
+        }]);
+        expect(() => ask('mcp', 'login')).toThrow('the Codex CLI stand-in answers no call: mcp login')
     });
 
     test('a launch without a family environment is refused by name', () => {
