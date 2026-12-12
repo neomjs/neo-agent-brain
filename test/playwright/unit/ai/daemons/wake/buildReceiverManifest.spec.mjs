@@ -969,5 +969,17 @@ test.describe('buildWakeReceiverManifest — session rotation routes', () => {
         expect(manifest.routes[rotation.id].harnessTargetMetadata.instanceAddress).toBe(INSTANCE.address);
         // Every manifest published before rotation existed must read unchanged.
         expect(manifest.routes[webhookSubscription.id]).not.toHaveProperty('admits')
+    });
+
+    test('a rotation route gets at least 30 s to type, a wake route keeps its own budget (#2334)', () => {
+        const rotation = {...webhookSubscription, id: 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000c1', trigger: 'SESSION_ROTATE'},
+              budgets  = config => {
+                  const {routes} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE, ...config}).manifest;
+                  return [webhookSubscription, rotation].map(({id}) => routes[id].adapterConfig.attemptTimeoutMs)
+              };
+
+        expect(budgets()).toEqual([10_000, 30_000]);
+        expect(budgets({attemptTimeoutMs: 45_000})).toEqual([45_000, 45_000]);
+        expect(budgets({adapterConfigById: {[rotation.id]: {attemptTimeoutMs: 60_000}}}), 'a budget supplied for the route itself wins').toEqual([10_000, 60_000])
     })
 });

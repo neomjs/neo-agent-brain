@@ -60,7 +60,10 @@ import {
     DEFAULT_CONTEXT_GATE_MAX_TOKENS,
     DEFAULT_CONTEXT_GATE_WARN_TOKENS
 } from './contextGatePolicy.mjs';
-import {admittedEventType} from './sessionRotation.mjs';
+import {
+    SESSION_ROTATE_EVENT_TYPE,
+    admittedEventType
+} from './sessionRotation.mjs';
 
 import {
     isActiveWakeSubscriptionStatus,
@@ -76,6 +79,14 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  * @type {Number}
  */
 export const DEFAULT_ATTEMPT_TIMEOUT_MS = 10000;
+
+/**
+ * The least a route that admits `session/rotate` gets. Opening a session, waiting for its composer and setting
+ * its model took 7.6 to 10.1 s over 57 rotations, and one that outlives its budget reads `unknown`: the plane
+ * then wakes the old session beside the new one.
+ * @type {Number}
+ */
+export const DEFAULT_ROTATION_TIMEOUT_MS = 30000;
 
 /**
  * The per-route context-gate policy stamped on every generated route. The receiver
@@ -349,8 +360,8 @@ export function buildWakeReceiverManifest({
             ...(admits ? {admits} : {}),
             harnessTargetMetadata: receiverMetadata,
             adapterConfig        : {
-                attemptTimeoutMs,
-                contextGate: {...DEFAULT_CONTEXT_GATE, ...(contextGateOverride || {})},
+                attemptTimeoutMs: admits === SESSION_ROTATE_EVENT_TYPE ? Math.max(attemptTimeoutMs, DEFAULT_ROTATION_TIMEOUT_MS) : attemptTimeoutMs,
+                contextGate     : {...DEFAULT_CONTEXT_GATE, ...(contextGateOverride || {})},
                 ...adapterConfigExtra
             }
         };
@@ -643,7 +654,7 @@ export function parseManifestBuilderArgs(argv = process.argv.slice(2)) {
  * @param {String} config.manifestPath      Absolute manifest destination.
  * @param {String} [config.identity]        The caller's `@handle`; derived from unanimous input records when omitted. Required for absence-based route withdrawal.
  * @param {String} [config.adapterConfigPath] JSON file mapping `{subscriptionId: {…}}` — per-route adapter config (e.g. `codexBinary`).
- * @param {Number} [config.attemptTimeoutMs] Per-route dispatch budget override (default 10000).
+ * @param {Number} [config.attemptTimeoutMs] Per-route dispatch budget override (default 10000; a rotation route gets at least 30000).
  * @param {String} [config.instanceType]     `pid` | `userDataDir` — the caller's GUI instance tuple type (required to emit osascript routes; `userDataDir` is the durable choice).
  * @param {String} [config.instanceAddress]  The tuple's address (pid value or userDataDir path).
  * @param {Object} [config.lockOptions]      Spec seam: forwarded to `withOutboxLock` (`pid`, `isAlive`, `sleep`, `now`, `fs`, `acquireTimeoutMs`, `retryIntervalMs`).
