@@ -7,13 +7,16 @@ import {
     demandedActionItems,
     EFFORT_PROFILE_ANCHOR,
     EFFORT_PROFILES,
-    FOLLOW_UP_HINTS,
     INVISIBLE_STRUCTURE_ANCHORS,
+    isMicroDelta,
     NUMERIC_METRIC_ANCHORS,
     plainWordsMissing,
     PREMISE_ANCHORS,
     REMEDIES,
+    REVIEW_TEMPLATES,
+    reviewShape,
     ROUND_2_FINAL_METRICS_HEADING,
+    ROUND_2_H1,
     ROUND_2_MICRO_EXEMPTION,
     round2DeclaredStatus,
     round2Incoherence,
@@ -58,19 +61,14 @@ import {projectConversationTrust} from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}  from './shared/repositoryTarget.mjs';
 import nullIfNotFound             from './shared/nullIfNotFound.mjs';
 
-const execAsync                           = promisify(exec);
-const execFileAsync                       = promisify(execFile);
-const PR_REVIEW_TEMPLATE_PATH             = '.agents/skills/pr-review/assets/pr-review-template.md';
-const PR_REVIEW_FOLLOWUP_TEMPLATE_PATH    = '.agents/skills/pr-review/assets/pr-review-followup-template.md';
-const PR_REVIEW_ROUND_2_TEMPLATE_PATH     = '.agents/skills/pr-review/assets/pr-review-round-2-template.md';
-const PR_REVIEW_MICRO_DELTA_TEMPLATE_PATH = '.agents/skills/pr-review/assets/pr-review-micro-delta-template.md';
-const PR_REVIEW_MICRO_TEMPLATE_PATH       = '.agents/skills/pr-review/assets/pr-review-micro-review-template.md';
-const ACKNOWLEDGED_RC_ADDRESSED_PREFIX    = 'addressed-by-';
-const ACKNOWLEDGED_RC_EVIDENCE_PREFIX     = 'superior-evidence:';
-const REVIEW_BUDGET_MANAGED_MARKER        = '[review-budget-managed]';
-const REVIEW_BUDGET_OVERRIDE_MARKER       = '[review-budget-override]';
-const REVIEW_BUDGET_BYPASS_PATTERN        = /^\[review-budget-bypass\]\s+reason:\s*\S.*$/im;
-const REVIEW_BUDGET_AUDIT_FIELDS          = [
+const execAsync                        = promisify(exec);
+const execFileAsync                    = promisify(execFile);
+const ACKNOWLEDGED_RC_ADDRESSED_PREFIX = 'addressed-by-';
+const ACKNOWLEDGED_RC_EVIDENCE_PREFIX  = 'superior-evidence:';
+const REVIEW_BUDGET_MANAGED_MARKER     = '[review-budget-managed]';
+const REVIEW_BUDGET_OVERRIDE_MARKER    = '[review-budget-override]';
+const REVIEW_BUDGET_BYPASS_PATTERN     = /^\[review-budget-bypass\]\s+reason:\s*\S.*$/im;
+const REVIEW_BUDGET_AUDIT_FIELDS       = [
     'outcome',
     'ordinary-limit',
     'activation-issue',
@@ -1404,33 +1402,7 @@ function parsePrReviewEvaluationMetrics(body) {
 
 const PR_REVIEW_ORIGIN_SESSION_PATTERN = /^\s*[*-]\s+\*\*Origin Session ID:\*\*\s+[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\s*$/im;
 
-// Detects an ordinary Round 2. Kept to the H1 and its two structural sections: broadening this to
-// shared vocabulary (`Anchor`, `Verdict`) would swallow bodies that belong to other shapes, and the
-// misclassification is silent — a body validated against the wrong template reports missing anchors
-// the author never owed.
 const ROUND_2_DISPOSITIONS = Object.freeze(['ADDRESSED', 'DEFENDED', 'STILL_OPEN']);
-
-/**
- * @summary The template path a body actually selected, for honest read-only reporting.
- *
- * Mirrors the dispatch order in `getPrReviewTemplateValidationFailure` rather than restating it as a
- * second set of conditions — the two must not be able to disagree, because the whole point is telling
- * an author which contract was applied to their body.
- * @param {String} body
- * @returns {String} Repo-relative asset path.
- */
-function selectedPrReviewTemplatePath(body) {
-    // Micro-review first, mirroring `getPrReviewTemplateValidationFailure`'s dispatch exactly.
-    if (isMicroReview(body))        return PR_REVIEW_MICRO_TEMPLATE_PATH;
-    if (isRound2PrReview(body))     return PR_REVIEW_ROUND_2_TEMPLATE_PATH;
-    if (isMicroDeltaPrReview(body)) return PR_REVIEW_MICRO_DELTA_TEMPLATE_PATH;
-
-    if (FOLLOW_UP_HINTS.some(anchor => body.includes(anchor))) {
-        return PR_REVIEW_FOLLOWUP_TEMPLATE_PATH
-    }
-
-    return PR_REVIEW_TEMPLATE_PATH
-}
 
 /**
  * @summary Every review reference a Round 2's `**Round-1 Review ID:**` carries, in each form the shape gate accepts:
@@ -1602,7 +1574,7 @@ function getRound2DispositionRelationFailure({body, reviews, state}) {
         defects.push(`"${row.action}" appears in the table but not in the prior round — an ordinary Round 2 raises nothing new`)
     });
 
-    if (hasRound2MicroReviewMetricsExemption(body) && !isMicroReview(prior.body)) {
+    if (hasRound2MicroReviewMetricsExemption(body) && reviewShape(prior.body || '') !== 'micro') {
         defects.push(`claims \`N/A — Cycle 1 was Micro-Review\`, but the cited Round-1 review (${prior.url || prior.id}) did not use \`# PR Micro-Review\` — record final \`0-100\` scores and \`[EFFORT_PROFILE]\` under \`${ROUND_2_FINAL_METRICS_HEADING}\``)
     }
 
@@ -1630,7 +1602,7 @@ function round2RelationFailure(lines) {
         message: [
             'Round 2 is a disposition over the prior round, and this body does not match it.',
             '',
-            '**Required action**: read `.agents/skills/pr-review/assets/pr-review-round-2-template.md`,',
+            `**Required action**: read \`${REVIEW_TEMPLATES['round-2']}\`,`,
             'then quote each prior Required Action verbatim, in order, with its disposition.',
             '',
             ...lines
@@ -1650,7 +1622,7 @@ function round2RelationFailure(lines) {
  * @returns {Object|null} A structured refusal, or `null` when the body is coherent or out of scope.
  */
 function getRound2StateCoherenceFailure(body) {
-    const incoherence = isRound2PrReview(body) && round2Incoherence(body);
+    const incoherence = ROUND_2_H1.test(body) && round2Incoherence(body);
 
     return incoherence ? round2StateCoherenceFailure([
         `- This Round 2 carries ${incoherence}.`, '', REMEDIES.ROUND_2_STATE_INCOHERENT
@@ -1691,7 +1663,7 @@ function round2StateCoherenceFailure(lines) {
  * @returns {Object|null} A structured refusal, or `null` when the body routes what it names or is out of scope.
  */
 function getRound2UnroutedDefectFailure(body, state='APPROVED') {
-    const unrouted = state === 'APPROVED' && isRound2PrReview(body) && round2DeclaredStatus(body) === 'approved' && unroutedDefect(body);
+    const unrouted = state === 'APPROVED' && ROUND_2_H1.test(body) && round2DeclaredStatus(body) === 'approved' && unroutedDefect(body);
 
     return unrouted ? {
         error  : 'PR Review Template Validation Failed',
@@ -1874,21 +1846,6 @@ function extractDispositionRows(body) {
 }
 
 /**
- * @summary Whether a body DECLARES itself an ordinary Round 2 — its own H1, at line start.
- *
- * Selection is the first half of a format gate and it has to be exact. Matching any of the shape
- * hints meant a canonical review that merely contained `### 🔚 Verdict` was routed to the Round-2
- * tier and never premise-validated — a heading choice silently downgrading which rules apply, which
- * is a wider hole than the tier's own leniency because it opens the CANONICAL path. The H1 is the
- * format declaration; the section headings are its contents, and contents are shared vocabulary.
- * @param {String} body
- * @returns {Boolean}
- */
-function isRound2PrReview(body) {
-    return /^#[ \t]+PR Review — Round 2\b/m.test(body);
-}
-
-/**
  * @summary A disposition table row: a verdict verb in a pipe-delimited cell.
  *
  * The three verbs ARE the format's vocabulary, so matching them is what separates a dispositioned row
@@ -1921,13 +1878,6 @@ const ACTION_PACKET_OWNER_PATTERN = /(?:^|[\s([<])#(\d+)\b|\/issues\/(\d+)\b/;
  */
 const ACTION_PACKET_NON_OWNER_PATTERN = /\b(?:line|lines|col|column|row|page|step|item|note|comment|pr|commit|run|job|attempt|para|paragraph)[ \t]*#\d+/i;
 
-const MICRO_DELTA_PR_REVIEW_SHAPE_HINTS = [
-    '# Pull Request Micro-Delta Review',
-    '### State Vector',
-    '### Micro-Delta Focus',
-    '### Verdict'
-];
-
 const MICRO_DELTA_REVIEW_BLOCKER_CLASS_PATTERN = /(?:^|[^\w-])(mechanical-hygiene|metadata-drift)(?:$|[^\w-])/i;
 const MICRO_DELTA_COMMENTED_CLOSURE_PATTERN    = /^\s*-\s*\[[xX]\]\s*\*\*COMMENTED CLOSURE\*\*/m;
 const MICRO_DELTA_CLOSURE_PACKET_FIELDS        = [
@@ -1945,10 +1895,6 @@ const MICRO_DELTA_CLOSURE_PACKET_FIELDS        = [
 // so the light path cannot be a backdoor for an intense PR. Fail SAFE toward accept: the only enforced floor
 // is the header + class-assertion + a verdict + the glance — a wrongly-accepted-light review is recoverable
 // (human merge gate + peer review), a wrongly-rejected valid micro-review is the theater this tier removes.
-const MICRO_REVIEW_PR_REVIEW_SHAPE_HINTS = [
-    '# PR Micro-Review'
-];
-
 const MICRO_REVIEW_CLASS_PATTERN = /(?:^|[^\w-])(micro|contained|mechanical)(?:$|[^\w-])/i;
 
 /**
@@ -1958,51 +1904,6 @@ const MICRO_REVIEW_CLASS_PATTERN = /(?:^|[^\w-])(micro|contained|mechanical)(?:$
  */
 function hasValidPrReviewOriginSession(body) {
     return PR_REVIEW_ORIGIN_SESSION_PATTERN.test(body);
-}
-
-/**
- * @summary Returns missing cycle-template skeleton anchors for review-body validation.
- *
- * The broad visible/invisible anchor layers catch metric and structural omissions. This
- * layer catches skeleton-fidelity regressions: review bodies that carry semantic anchors,
- * but rename/drop the selected template's canonical icon-bearing scaffold.
- *
- * @param {String} body The candidate PR review body.
- * @returns {String[]} Missing skeleton anchors, intentionally never exposed to callers.
- */
-function getPrReviewTemplateSkeletonMisses(body) {
-    // Round 2 is tested FIRST and on its own H1. It shares `### ⚓ Anchor`-adjacent vocabulary with the
-    // follow-up shape, so a hint-order that checked follow-up first would validate every disposition
-    // round against the exceptional template and demand sections it deliberately omits — the guard
-    // would then refuse exactly the shape the terminal-round decision introduced.
-    if (isRound2PrReview(body)) {
-        return SKELETON_ANCHORS['round-2'].filter(anchor => !body.includes(anchor));
-    }
-
-    const hasFollowupShape = FOLLOW_UP_HINTS.some(anchor => body.includes(anchor));
-
-    if (hasFollowupShape) {
-        return SKELETON_ANCHORS['follow-up'].filter(anchor => !body.includes(anchor));
-    }
-
-    return SKELETON_ANCHORS.canonical.filter(anchor => !body.includes(anchor));
-}
-
-/**
- * @summary Returns `true` when a review body selects the Micro-Delta template.
- *
- * The Micro-Delta path is intentionally separate from full/follow-up review shapes: it is
- * documented by the review-loop cost circuit breaker, not the normal pr-review templates,
- * and carries a narrower state-vector contract instead of the full graph metric block.
- *
- * @param {String} body The candidate PR review body.
- * @returns {Boolean} Whether the body appears to be a Micro-Delta review.
- */
-function isMicroDeltaPrReview(body) {
-    return body.includes(MICRO_DELTA_PR_REVIEW_SHAPE_HINTS[0]) || (
-        body.includes('### State Vector') &&
-        body.includes('### Micro-Delta Focus')
-    );
 }
 
 /**
@@ -2136,7 +2037,7 @@ function getRound2PrReviewTemplateValidationFailure(body) {
         message: [
             'Review body selects the Round-2 disposition format but does not satisfy it.',
             '',
-            `**Required action**: read \`.agents/skills/pr-review/assets/pr-review-round-2-template.md\` before retrying.`,
+            `**Required action**: read \`${REVIEW_TEMPLATES['round-2']}\` before retrying.`,
             '',
             'Round 2 is a disposition over the Round-1 required actions, quoted verbatim — an anchor block,',
             'the disposition table, and a verdict. If this round needs a premise snapshot or an audit rerun,',
@@ -2164,7 +2065,7 @@ function getMicroDeltaPrReviewTemplateValidationFailure(body) {
 
     const skillPath      = '.agents/skills/pr-review/SKILL.md';
     const circuitPath    = '.agents/skills/pr-review/audits/review-cost-circuit-breaker.md';
-    const microDeltaPath = '.agents/skills/pr-review/assets/pr-review-micro-delta-template.md';
+    const microDeltaPath = REVIEW_TEMPLATES['micro-delta'];
 
     const message = [
         `Review body attempts the Micro-Delta Review format but does not match the documented circuit-breaker structure.`,
@@ -2203,7 +2104,7 @@ function getMicroDeltaPrReviewTemplateValidationFailure(body) {
 function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDiagnostics = false} = {}) {
     const {missingVisible}        = parsePrReviewEvaluationMetrics(body);
     const missingInvisible        = INVISIBLE_STRUCTURE_ANCHORS.filter(anchor => !body.includes(anchor));
-    const missingTemplateSkeleton = getPrReviewTemplateSkeletonMisses(body);
+    const missingTemplateSkeleton = SKELETON_ANCHORS[reviewShape(body)].filter(anchor => !body.includes(anchor));
     const missingPremiseSnapshot  = PREMISE_ANCHORS
         .filter(anchor => !body.includes(anchor.token))
         .map(anchor => anchor.label);
@@ -2226,16 +2127,14 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
     // full list — to reduce the "stuff just these tags" attack surface further.
     const diagnosticAnchor = missingVisible[0] ?? missingPremiseSnapshot[0] ?? missingOriginSession[0] ?? null;
 
-    const skillPath    = '.agents/skills/pr-review/SKILL.md';
-    const templatePath = PR_REVIEW_TEMPLATE_PATH;
-    const followupPath = PR_REVIEW_FOLLOWUP_TEMPLATE_PATH;
+    const skillPath = '.agents/skills/pr-review/SKILL.md';
 
     const message = [
         `Review body does not match the pr-review template structure.`,
         ``,
         `**Required action**: read \`${skillPath}\` BEFORE retrying. The skill points at:`,
-        `  - Cycle 1 (full template): \`${templatePath}\``,
-        `  - Cycle N (follow-up template): \`${followupPath}\``,
+        `  - Cycle 1 (full template): \`${REVIEW_TEMPLATES.canonical}\``,
+        `  - Cycle N (follow-up template): \`${REVIEW_TEMPLATES['follow-up']}\``,
         ``,
         `Do NOT compose a substitute template or hallucinate section headings. The validator`,
         `checks more structural anchors than this error names. The only reliable path to`,
@@ -2262,7 +2161,7 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
         missing_origin_session  : missingOriginSession,
         missing_premise_snapshot: missingPremiseSnapshot,
         skill                   : skillPath,
-        template                : templatePath
+        template                : REVIEW_TEMPLATES.canonical
     };
 
     if (includeTemplateDiagnostics) {
@@ -2270,18 +2169,6 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
     }
 
     return failure;
-}
-
-/**
- * @summary Returns `true` when a review body opts into the Micro-Review (Cycle-1 blast-scaled) shape.
- * @param {String} body The candidate PR review body.
- * @returns {Boolean} Whether the body selects the Micro-Review light path.
- */
-function isMicroReview(body) {
-    // A REAL H1 outside fenced blocks, never a substring: a full review that merely DISCUSSES the
-    // light form (quotes its header in prose or an example fence) must not be validated against the
-    // micro floor — the misclassification would silently waive every canonical anchor the body owes.
-    return unfencedLines(String(body || '')).some(line => /^#[ \t]+PR Micro-Review\b/.test(line))
 }
 
 /**
@@ -2331,7 +2218,7 @@ function getMicroReviewTemplateValidationFailure(body) {
         `fed). It needs only: the header, **Class:** (asserting micro | contained | mechanical), **Verdict:**,`,
         `**Glance:** (the premise + correctness check), and the canonical \`- **Origin Session ID:** <uuid>\``,
         `line. A concept-bearing PR — touches an ADR / new abstraction / consumed contract / security /`,
-        `migration — uses the full template instead, regardless of size. Template: ${PR_REVIEW_MICRO_TEMPLATE_PATH}`
+        `migration — uses the full template instead, regardless of size. Template: ${REVIEW_TEMPLATES.micro}`
     ].join('\n');
 
     return {
@@ -2394,7 +2281,7 @@ function classifyDropSupersedeReview(body) {
         }
     });
 
-    if (isMicroDeltaPrReview(body)) {
+    if (isMicroDelta(body)) {
         missing.push('Drop+Supersede requires the full or follow-up review template')
     }
 
@@ -2422,19 +2309,16 @@ function getDropSupersedeValidationFailure(body) {
         code                  : 'DROP_SUPERSEDE_CONTRACT_VALIDATION_FAILED',
         missing_drop_supersede: classification.missing,
         skill                 : '.agents/skills/pr-review/SKILL.md',
-        template              : isMicroDeltaPrReview(body)
-            ? '.agents/skills/pr-review/assets/pr-review-micro-delta-template.md'
-            : PR_REVIEW_FOLLOWUP_TEMPLATE_PATH
+        template              : REVIEW_TEMPLATES[isMicroDelta(body) ? 'micro-delta' : 'follow-up']
     }
 }
 
 /**
  * @summary Returns the selected review-template validation failure, if any.
  *
- * Tier dispatch (most-specific first): an opt-in Micro-Review (Cycle-1 blast-scaled light shape) → a
- * Micro-Delta (Cycle-N cost-compression) → else the canonical full/follow-up template. The blast-scaled
- * tiers fail SAFE toward accept (a minimal floor); the canonical path keeps validating heavy for
- * full/intense reviews.
+ * Dispatches on the policy's `reviewShape`: each light shape has its own validator, and follow-up and
+ * canonical bodies share the full one. The blast-scaled tiers (micro, Micro-Delta) fail SAFE toward
+ * accept with a minimal floor; the full validator keeps validating heavy.
  *
  * @param {String} body The candidate PR review body.
  * @param {Object}  [options]
@@ -2442,19 +2326,13 @@ function getDropSupersedeValidationFailure(body) {
  * @returns {Object|null} Validation failure payload or `null` when valid.
  */
 function getPrReviewTemplateValidationFailure(body, options) {
-    let failure;
+    const validate = {
+        micro        : getMicroReviewTemplateValidationFailure,
+        'micro-delta': getMicroDeltaPrReviewTemplateValidationFailure,
+        'round-2'    : getRound2PrReviewTemplateValidationFailure
+    }[reviewShape(body)] || getCanonicalPrReviewTemplateValidationFailure;
 
-    if (isMicroReview(body)) {
-        failure = getMicroReviewTemplateValidationFailure(body)
-    } else if (isRound2PrReview(body)) {
-        failure = getRound2PrReviewTemplateValidationFailure(body)
-    } else {
-        failure = isMicroDeltaPrReview(body)
-            ? getMicroDeltaPrReviewTemplateValidationFailure(body)
-            : getCanonicalPrReviewTemplateValidationFailure(body, options)
-    }
-
-    return failure || getDropSupersedeValidationFailure(body)
+    return validate(body, options) || getDropSupersedeValidationFailure(body)
 }
 
 function isPlainObject(value) {
@@ -4060,15 +3938,12 @@ class PullRequestService extends Base {
             };
         }
 
-        // The selected asset, not a constant. This returned `PR_REVIEW_TEMPLATE_PATH` unconditionally,
-        // so a Round-2 or micro-delta body was told it matched the canonical template — sending an
-        // author who then hit a rejection to the wrong file to find out why. A validator that
-        // misreports which contract it applied is worse than one that reports nothing.
+        // The asset the body selected: misreporting the applied contract is worse than reporting none.
         const success = {
             valid   : true,
             message : 'Review body matches the pr-review template structure.',
             skill   : '.agents/skills/pr-review/SKILL.md',
-            template: selectedPrReviewTemplatePath(body)
+            template: REVIEW_TEMPLATES[reviewShape(body)]
         };
 
         if (pr_number === undefined || pr_number === null) {
@@ -4084,7 +3959,7 @@ class PullRequestService extends Base {
             };
         }
 
-        if (!isRound2PrReview(body)) {
+        if (!ROUND_2_H1.test(body)) {
             return success;
         }
 
@@ -4460,7 +4335,7 @@ class PullRequestService extends Base {
                 // matrix forbids REQUEST_CHANGES for a disposition, so the guard existed only in the
                 // one state its own rule excludes. @neo-gpt caught that one round after catching the
                 // defect it was fixing.
-                if (isRound2PrReview(body)) {
+                if (ROUND_2_H1.test(body)) {
                     const relationFailure = getRound2DispositionRelationFailure({
                         body,
                         reviews: pullRequest?.reviews?.nodes,
@@ -4709,7 +4584,7 @@ class PullRequestService extends Base {
             }
 
             // The Round-2 relation, as on create; the edited review is no candidate, it would cite itself
-            if (isRound2PrReview(body)) {
+            if (ROUND_2_H1.test(body)) {
                 const relationFailure = getRound2DispositionRelationFailure({
                     body,
                     reviews: (currentReview.pullRequest?.reviews?.nodes || []).filter(review => review?.id !== currentReview.id),

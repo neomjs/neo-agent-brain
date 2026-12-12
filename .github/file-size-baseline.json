@@ -21,7 +21,7 @@
     "ai/services/fleet/publishExecutor.mjs": 1358,
     "ai/services/github-workflow/IssueService.mjs": 1365,
     "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
-    "ai/services/github-workflow/PullRequestService.mjs": 3183,
+    "ai/services/github-workflow/PullRequestService.mjs": 3132,
     "ai/services/graph/focusV1Section.mjs": 1365,
     "ai/services/graph/GoldenPathSynthesizer.mjs": 1304,
     "ai/services/graph/providerReadinessHelper.mjs": 2900,
