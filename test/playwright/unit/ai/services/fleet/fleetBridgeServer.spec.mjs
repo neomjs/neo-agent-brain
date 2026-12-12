@@ -15,6 +15,7 @@ setup({
 
 import {test, expect}           from '@playwright/test';
 import http                     from 'node:http';
+import net                      from 'node:net';
 import {AsyncLocalStorage}      from 'node:async_hooks';
 import Neo                      from 'neo.mjs/src/Neo.mjs';
 import * as core                from 'neo.mjs/src/core/_export.mjs';
@@ -95,6 +96,108 @@ test.describe('fleetBridgeServer — the authenticated Fleet ingress', () => {
         await drain;
         expect(server.listening).toBe(false);
     });
+
+    /** A request or a probe the plane answers only when the test says so, and the moment it was asked. */
+    const heldAnswer = () => {
+        let ask, answer;
+        const asked = new Promise(resolve => ask = resolve), held = new Promise(resolve => answer = resolve);
+        return {answer, asked, hold: () => { ask(); return held; }}
+    };
+
+    test('a quit answers a read under way instead of waiting for the plane', async () => {
+        const {answer, asked, hold} = heldAnswer();
+        await startServer({dispatch: hold});
+
+        const roster = rawRequest({headers: authHeaders(), body: '{"method":"fleetRoster"}'});
+        await asked;
+        await server.drainFleetRequests(1000);
+
+        expect(server.listening).toBe(false);
+        expect((await roster).status).toBe(503);
+        expect(JSON.parse((await roster).body).error).toBe('fleet: shutting down');
+
+        // The plane's late answer finds its request closed: writing to it again would reject unhandled and fail this test
+        answer(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {result: {rows: []}}));
+        await new Promise(resolve => setImmediate(resolve));
+    });
+
+    test('a quit answers a probe under way instead of waiting for the plane', async () => {
+        const {asked, hold} = heldAnswer();
+        await startServer({readPlaneAdmission: hold});
+
+        const probe = rawRequest({method: 'GET', path: '/fleet/probe', headers: authHeaders()});
+        await asked;
+        await server.drainFleetRequests(1000);
+
+        expect(server.listening).toBe(false);
+        expect((await probe).status).toBe(503);
+    });
+
+    for (const method of ['stopAgent', ['fleetRoster']]) {
+        test(`a quit waits for a started ${JSON.stringify(method)} beside a read that never answers, and delivers its result`, async () => {
+            const read = heldAnswer(), write = heldAnswer();
+            await startServer({dispatch: request => (request.method === 'fleetRoster' ? read : write).hold()});
+
+            const stop   = rawRequest({headers: authHeaders(), body: JSON.stringify({method})}),
+                  roster = rawRequest({headers: authHeaders(), body: '{"method":"fleetRoster"}'});
+            await Promise.all([read.asked, write.asked]);
+
+            let   done  = false;
+            const drain = server.drainFleetRequests(1000).then(() => { done = true; });
+            expect((await roster).status).toBe(503);
+            expect(done).toBe(false);
+
+            write.answer(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {result: {state: 'stopped'}}));
+            await drain;
+            expect((await stop).status).toBe(200);
+            expect(JSON.parse((await stop).body).result).toEqual({state: 'stopped'});
+        });
+    }
+
+    /** Sends every request at once on one connection, and resolves with the answers' status codes when the server closes it. */
+    const pipeline = methods => new Promise((resolve, reject) => {
+        const socket = net.connect(server.address().port, '127.0.0.1');
+        let text = '';
+        socket.on('error', reject);
+        socket.on('data', chunk => text += chunk);
+        socket.on('end', () => resolve(Array.from(text.matchAll(/HTTP\/1\.1 (\d+)/g), ([, status]) => Number(status))));
+
+        methods.forEach(method => {
+            const body = JSON.stringify({method});
+            socket.write([
+                'POST /fleet HTTP/1.1', `Host: ${new URL(url).host}`, `Authorization: Bearer ${bearer}`,
+                'Content-Type: application/json', `Content-Length: ${body.length}`, '', body
+            ].join('\r\n'))
+        })
+    });
+
+    for (const {methods, early = [], statuses} of [
+        {methods: ['stopAgent',   'startAgent'],  statuses: [200, 200]},
+        {methods: ['fleetRoster', 'startAgent'],  statuses: [503, 200]},
+        {methods: ['startAgent',  'fleetRoster'], statuses: [200, 503]},
+        {methods: ['startAgent',  'fleetRoster'], statuses: [200, 200], early: ['fleetRoster']}
+    ]) {
+        test(`a quit sends both answers of a connection that asked ${methods.join(' and ')}${early.length ? ', the second one ready before' : ''}`, async () => {
+            const held = Object.fromEntries(methods.map(method => [method, heldAnswer()])),
+                  ok   = createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {result: true});
+            await startServer({dispatch: ({method}) => held[method].hold()});
+
+            const answers = pipeline(methods);
+            await Promise.all(methods.map(method => held[method].asked));
+            early.forEach(method => held[method].answer(ok));
+            await new Promise(resolve => setTimeout(resolve, 20));
+
+            // The deadline is far below the seconds Node keeps an idle connection open
+            const drain = server.drainFleetRequests(1000);
+            for (const method of methods) {
+                held[method].answer(ok);
+                await new Promise(resolve => setTimeout(resolve, 60))
+            }
+
+            await drain;
+            expect(await answers).toEqual(statuses);
+        });
+    }
 
     test('a body completed after the drain starts never reaches dispatch', async () => {
         await startServer();
