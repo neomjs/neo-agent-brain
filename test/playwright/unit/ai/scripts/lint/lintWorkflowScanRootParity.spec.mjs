@@ -8,6 +8,7 @@ import {SCAN_SURFACE as CONFIG_TEMPLATE_SURFACE} from '../../../../../../ai/scri
 import {SCAN_SURFACE as MCP_LOCATION_SURFACE}    from '../../../../../../ai/scripts/lint/lint-mcp-test-locations.mjs';
 import {SCAN_SURFACE as NPM_ENTRYPOINTS_SURFACE} from '../../../../../../ai/scripts/lint/lint-npm-script-entrypoints.mjs';
 import {SCAN_SURFACE as PUBLIC_DOCS_SURFACE}     from '../../../../../../ai/scripts/lint/lint-public-docs.mjs';
+import {SCAN_SURFACE as REM_FILENAME_SURFACE}    from '../../../../../../ai/scripts/lint/lint-rem-filenames.mjs';
 import {SCAN_SURFACE as RETRY_BOUNDS_SURFACE}    from '../../../../../../ai/scripts/lint/lint-retry-bounds.mjs';
 import {SCAN_SURFACE as SCRIPT_PLANE_SURFACE}    from '../../../../../../ai/scripts/lint/lint-script-plane.mjs';
 
@@ -136,6 +137,12 @@ const REGISTRY = Object.freeze({
             'ai/graph/identityRoots.mjs',
             'learn/agentos/ModelStats.md'
         ]
+    },
+    'REM Filename Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-rem-filenames.mjs',
+        source   : 'imported',
+        surface  : REM_FILENAME_SURFACE
     },
     'Retry Bounds Lint': {
         workflow : 'brain-lint.yml',

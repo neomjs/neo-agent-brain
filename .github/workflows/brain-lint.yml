@@ -111,6 +111,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: node ai/scripts/lint/lint-identity-engine-coherence.mjs
 
+      - name: REM Filename Lint
+        if: ${{ !cancelled() }}
+        run: node ai/scripts/lint/lint-rem-filenames.mjs
+
       - name: Retry Bounds Lint
         if: ${{ !cancelled() }}
         run: npm run ai:lint-retry-bounds
