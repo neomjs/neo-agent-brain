@@ -139,7 +139,6 @@ test.describe('MCP Server OIDC/OAuth 2.1 Authorization (Functional)', () => {
         // is not provisioned, so the bearer token validation path can't complete. TODO: investigate
         // whether this needs a mock issuer fixture or a fully-skipped substrate-data bucket — for
         // now, skip with rationale to unblock the `unit` matrix re-add.
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: token-issuing substrate not provisioned — bucket E (#10903)');
 
         const response = await request.post(`http://localhost:${MCP_HTTP_PORT}/mcp`, {
             headers: {

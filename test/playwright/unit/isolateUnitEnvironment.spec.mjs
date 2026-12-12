@@ -19,7 +19,7 @@ test.describe('test/playwright/isolateUnitEnvironment', () => {
             NEO_MCP_REMOTE_TOKEN_DIR  : '/live/plane/tokens',
             GIT_AUTHOR_NAME           : 'seat',
             GIT_COMMITTER_EMAIL       : 'seat@example.com',
-            NEO_TEST_SKIP_CI          : 'true',
+            NEO_TEST_LIVE_MODELS      : 'true',
             NEO_TEST_STORAGE_ROOT     : '/tmp/neo-playwright-x',
             NEO_MCP_REMOTE_TOKEN      : 'fixture-token',
             NEO_OPENAI_COMPATIBLE_HOST: 'http://model-host.test',
@@ -34,7 +34,7 @@ test.describe('test/playwright/isolateUnitEnvironment', () => {
             'NEO_SEAT_PLANE_BASE', 'NEO_SEAT_PLANE_TARGET'
         ]);
         expect(env).toEqual({
-            NEO_TEST_SKIP_CI          : 'true',
+            NEO_TEST_LIVE_MODELS      : 'true',
             NEO_TEST_STORAGE_ROOT     : '/tmp/neo-playwright-x',
             NEO_MCP_REMOTE_TOKEN      : 'fixture-token',
             NEO_OPENAI_COMPATIBLE_HOST: 'http://model-host.test',

@@ -5,7 +5,6 @@ import {mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairF
 import {REMEDIES}                             from 'neo-agent-skills/pr-review-policy';
 
 const appName                    = 'PullRequestServiceTest';
-const skipCiGitHubAuth           = !!process.env.NEO_TEST_SKIP_CI;
 const predecessorListQuerySha256 = '68b60ee57194252d68f3b50f2e174f25ff3859d3ba89bd2a66d7e2d873e1914f';
 
 setup({
@@ -2089,8 +2088,6 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — getConvers
 });
 
 test.describe('Neo.ai.services.github-workflow.PullRequestService — getPullRequestDiff (#10748)', () => {
-    test.skip(skipCiGitHubAuth, 'CI-skip: gh CLI auth not configured - bucket C (#10903)');
-
     let PullRequestService;
     let fs;
     let path;

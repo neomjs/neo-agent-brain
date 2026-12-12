@@ -38,8 +38,7 @@ const __dirname  = path.dirname(__filename);
 // non-throwing on a Pass-1 query failure (preserving the Pass-2 resilience the catch exists for) but
 // stamp a _degraded marker instead of a silent clean-empty, so a corrupt/unqueryable collection is
 // distinguishable from a genuine no-match. No Chroma substrate needed — a mock proxy whose query()
-// throws (or returns a real empty) exercises the catch and early-return branches directly, so this
-// runs in CI rather than the bucket-C substrate gate that the sibling re-ranker spec sits behind.
+// throws (or returns a real empty) exercises the catch and early-return branches directly.
 test.describe('StorageRouter degraded-query observability', () => {
     const makeRerankedProxy = (collectionType, queryImpl) => {
         const proxy = {query: queryImpl};
