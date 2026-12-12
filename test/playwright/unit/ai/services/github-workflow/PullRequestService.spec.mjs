@@ -2,6 +2,7 @@ import {setup}                                from '../../../../setup.mjs';
 import {createHash}                           from 'node:crypto';
 import {compileFoundingFamilySeed}            from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
+import {REMEDIES}                             from 'neo-agent-skills/pr-review-policy';
 
 const appName                    = 'PullRequestServiceTest';
 const skipCiGitHubAuth           = !!process.env.NEO_TEST_SKIP_CI;
@@ -3016,6 +3017,55 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         } finally {
             GraphqlService.query = originalQuery;
         }
+    });
+
+    test('an approving Round 2 that defers a defect it names is refused by the dry-run and by submit, before any GitHub call', async () => {
+        let githubCalls = 0;
+
+        const
+            originalQuery = GraphqlService.query,
+            deferred      = VALID_ROUND_2_REVIEW_BODY.replace('keeps canonical headings |', 'keeps canonical headings; the wording nit goes to a follow-up |'),
+            framed        = VALID_ROUND_2_REVIEW_BODY.replace('### 📊 Final', 'Frame critique: the legend overlap is left for later.\n\n### 📊 Final'),
+            dryRun        = PullRequestService.validatePrReviewBody({body: deferred}),
+            countingRest  = async () => {githubCalls++; return null};
+
+        expect(dryRun.valid, 'an ADDRESSED row that defers').toBe(false);
+        expect(dryRun.message).toMatch(/an ADDRESSED row defers a defect it names/);
+        expect(dryRun.message, 'the policy remedy').toContain(REMEDIES.NAMED_DEFECT_UNROUTED);
+        expect(PullRequestService.validatePrReviewBody({body: framed}).message ?? '').toMatch(/`Frame critique:` line defers/);
+
+        GraphqlService.query = async (...args) => {githubCalls++; return originalQuery(...args)};
+
+        try {
+            for (const args of [{action: 'create', pr_number: 11273, state: 'APPROVED'}, {action: 'update', review_id: 'PRR_kwDOunrouted'}]) {
+                const result = await manageReview({...args, body: deferred}, {rest: countingRest});
+
+                expect(result.message, `${args.action} refuses as the dry-run does`).toBe(dryRun.message)
+            }
+
+            expect(githubCalls, 'the refusal precedes every GitHub call').toBe(0)
+        } finally {
+            GraphqlService.query = originalQuery
+        }
+    });
+
+    test('a deferral that is routed, retracted, or not a plain approval passes the unrouted-defect rule', async () => {
+        const
+            deferred = VALID_ROUND_2_REVIEW_BODY.replace('keeps canonical headings |', 'keeps canonical headings; the wording nit goes to a follow-up |'),
+            accepted = {
+                'routed through a filed #N': deferred.replace('a follow-up |', 'a follow-up, #11999 |'),
+                'retracted'                : deferred.replace('a follow-up |', 'a follow-up, now retracted |'),
+                'under Approve+Follow-Up'  : deferred.replace('**Status:** Approved', '**Status:** Approve+Follow-Up'),
+                'under Comment'            : deferred.replace('**Status:** Approved', '**Status:** Comment')
+            };
+
+        for (const [label, body] of Object.entries(accepted)) {
+            expect(PullRequestService.validatePrReviewBody({body}).valid, label).toBe(true)
+        }
+
+        const commented = await manageReview({action: 'create', pr_number: 11273, state: 'COMMENT', body: deferred}, {rest: async () => null});
+
+        expect(commented.message ?? '', 'a create submitting COMMENT is not held to the approval rule').not.toMatch(/defers a defect it names/)
     });
 
     test('the gate reads a Round 2 Status in linear time: 40,000 spaces before an unterminated tail', () => {

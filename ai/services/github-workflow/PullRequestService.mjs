@@ -17,7 +17,8 @@ import {
     ROUND_2_MICRO_EXEMPTION,
     round2DeclaredStatus,
     round2Incoherence,
-    SKELETON_ANCHORS
+    SKELETON_ANCHORS,
+    unroutedDefect
 } from 'neo-agent-skills/pr-review-policy';
 import GraphqlService                     from './GraphqlService.mjs';
 import aiConfig                           from '../../mcp/server/github-workflow/config.mjs';
@@ -1703,6 +1704,25 @@ function round2StateCoherenceFailure(lines) {
         ].join('\n'),
         code: 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
     }
+}
+
+/**
+ * @summary Refuses an approving Round 2 that defers a defect it names, by the policy's `unroutedDefect`.
+ *
+ * As in the policy, only a plain approval is held to it: its declared `**Status:**` is Approved and a create submits
+ * `APPROVED`. The dry-run and an update carry no state, so the declared Status decides alone.
+ * @param {String} body             The candidate PR review body.
+ * @param {String} [state=APPROVED] The state a create submits.
+ * @returns {Object|null} A structured refusal, or `null` when the body routes what it names or is out of scope.
+ */
+function getRound2UnroutedDefectFailure(body, state='APPROVED') {
+    const unrouted = state === 'APPROVED' && isRound2PrReview(body) && round2DeclaredStatus(body) === 'approved' && unroutedDefect(body);
+
+    return unrouted ? {
+        error  : 'PR Review Template Validation Failed',
+        message: `This approving Round 2 is refused: ${unrouted}.\n\n${REMEDIES.NAMED_DEFECT_UNROUTED}`,
+        code   : 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
+    } : null
 }
 
 /**
@@ -4073,12 +4093,12 @@ class PullRequestService extends Base {
         // Status its own disposition table refuses, which the submit gate then rejects on a comparison
         // the dry-run was never given the inputs for. This closes the half of that divergence that is
         // decidable from the body, so the two surfaces disagree on strictly less.
-        const stateCoherenceFailure = getRound2StateCoherenceFailure(body);
+        const round2BodyFailure = getRound2StateCoherenceFailure(body) || getRound2UnroutedDefectFailure(body);
 
-        if (stateCoherenceFailure) {
+        if (round2BodyFailure) {
             return {
                 valid: false,
-                ...stateCoherenceFailure
+                ...round2BodyFailure
             };
         }
 
@@ -4247,10 +4267,10 @@ class PullRequestService extends Base {
         }
 
         // Every check decidable from the body alone runs here too, so the dry-run is optional.
-        const stateCoherenceFailure = getRound2StateCoherenceFailure(body);
+        const round2BodyFailure = getRound2StateCoherenceFailure(body) || getRound2UnroutedDefectFailure(body, state);
 
-        if (stateCoherenceFailure) {
-            return stateCoherenceFailure;
+        if (round2BodyFailure) {
+            return round2BodyFailure;
         }
 
         if (action === 'create') {
