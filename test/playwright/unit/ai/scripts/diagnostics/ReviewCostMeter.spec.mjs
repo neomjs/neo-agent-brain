@@ -305,6 +305,27 @@ test.describe('review-cost-meter (#15257)', () => {
         expect(complete.ordinaryRequestChanges).toBe(0);
     });
 
+    test('a post-cutover Drop+Supersede needs a known Disposition and every contract field; a disclosed bypass stands in for the validator', () => {
+        const base         = {author: {login: 'neo-opus-grace'}, createdAt: '2026-07-16T12:00:01Z', reviewBudgetActivationMergedAt: '2026-07-16T12:00:00Z'},
+              meter        = (body, commit) => analyzeReviewCost({...base, reviews: [review({body, commit, submittedAt: '2026-07-16T12:10:00Z'})]}),
+              managed      = '\n[review-budget-managed]\noutcome: terminal-drop-supersede',
+              unknownKind  = meter(COMPLETE_DROP_SUPERSEDE_BODY.replace('implementation-off', 'implementation-of') + managed, 'ccc3333'),
+              missingField = meter(COMPLETE_DROP_SUPERSEDE_BODY.replace('\n- **Salvage map:** reuse the parser', '') + managed, 'ddd4444'),
+              bypassed     = meter(`${COMPLETE_DROP_SUPERSEDE_BODY}\n[review-budget-bypass] reason: the validator was unreachable`, 'eee5555');
+
+        expect(unknownKind.terminalDropSupersede).toBe(0);
+        expect(missingField.terminalDropSupersede).toBe(0);
+        expect(missingField.dropSupersedeClassifications[0].missingFields).toEqual(['Salvage map']);
+        expect(bypassed.terminalDropSupersede).toBe(1);
+        expect(bypassed.dropSupersedeClassifications[0].basis).toBe('disclosed-bypass')
+    });
+
+    test('a dismissed review that carries a budget override still counts as a submitted RC', () => {
+        const report = analyzeReviewCost({reviews: [review({body: '[review-budget-override]', commit: 'fff6666', state: 'DISMISSED', submittedAt: '2026-07-16T12:00:00Z'})]});
+
+        expect(report.raw.submittedRequestChanges).toBe(1)
+    });
+
     test('classifies either one-sided Drop+Supersede anchor as invalid terminal intent', () => {
         const base = {
             createdAt                     : '2026-07-16T12:00:01Z',

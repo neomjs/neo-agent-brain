@@ -4119,7 +4119,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             activationIssue: activationIssueNode([
                 activationPullRequest({number: 15312, mergedAt: null})
             ]),
-            message: 'without a valid mergedAt'
+            message: 'complete closing-PR history'
         }];
 
         for (const item of cases) {

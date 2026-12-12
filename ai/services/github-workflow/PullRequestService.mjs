@@ -23,6 +23,7 @@ import {
     plainWordsMissing,
     PREMISE_ANCHORS,
     REMEDIES,
+    resolveActivation,
     REVIEW_TEMPLATES,
     reviewShape,
     ROUND_2_FINAL_METRICS_HEADING,
@@ -2910,7 +2911,8 @@ function isSubmittedRequestChangesReview(review) {
  *
  * Issue and pull-request numbers share one GitHub namespace, so the policy ticket cannot also
  * be its activation PR. The issue relationship is the stable source anchor; its earliest valid
- * merged closer remains authoritative even if the issue is later reopened.
+ * merged closer remains authoritative even if the issue is later reopened. The policy's
+ * `resolveActivation` decides the closer; the gate owns only the issue lookup and the refusals.
  *
  * @param {Object} options Resolution inputs.
  * @param {String} options.activationBaseRefName Required activation PR base branch.
@@ -2927,7 +2929,6 @@ function resolveReviewBudgetActivation({
 }) {
     const audit      = {activationBaseRefName, activationIssueNumber};
     const references = activationIssue?.closedByPullRequestsReferences;
-    const nodes      = references?.nodes;
 
     if (!activationIssue?.id) {
         return {
@@ -2940,8 +2941,12 @@ function resolveReviewBudgetActivation({
         }
     }
 
-    if (!Array.isArray(nodes) || references?.pageInfo?.hasNextPage !== false ||
-        !Number.isInteger(references?.totalCount) || references.totalCount !== nodes.length) {
+    const resolved = resolveActivation({
+        base               : activationBaseRefName,
+        closingPullRequests: {hasNextPage: references?.pageInfo?.hasNextPage, nodes: references?.nodes, totalCount: references?.totalCount}
+    });
+
+    if (resolved.code) {
         return {
             activationPullRequest: null,
             failure              : getReviewBudgetFailure(
@@ -2952,27 +2957,7 @@ function resolveReviewBudgetActivation({
         }
     }
 
-    const malformedMerged = nodes.filter(reference =>
-        reference?.state === 'MERGED' && reference?.baseRefName === activationBaseRefName &&
-        !Number.isFinite(Date.parse(reference?.mergedAt || ''))
-    );
-
-    if (malformedMerged.length > 0) {
-        return {
-            activationPullRequest: null,
-            failure              : getReviewBudgetFailure(
-                pr_number,
-                `Review-budget activation issue #${activationIssueNumber} has a merged ${activationBaseRefName} closer without a valid mergedAt; refusing REQUEST_CHANGES.`,
-                {...audit, malformedActivationPullRequests: malformedMerged.map(reference => reference?.number)}
-            )
-        }
-    }
-
-    const candidates = nodes
-        .filter(reference => reference?.state === 'MERGED' && reference?.baseRefName === activationBaseRefName)
-        .sort((left, right) => Date.parse(left.mergedAt) - Date.parse(right.mergedAt) || left.number - right.number);
-
-    return {activationPullRequest: candidates[0] || null, failure: null}
+    return {activationPullRequest: resolved.pullRequest, failure: null}
 }
 
 /**

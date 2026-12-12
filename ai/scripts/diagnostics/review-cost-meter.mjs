@@ -1,4 +1,12 @@
 import {execFileSync}  from 'child_process';
+import {
+    BUDGET_BYPASS,
+    BUDGET_MANAGED,
+    BUDGET_OVERRIDE,
+    DROP_SUPERSEDE_FIELDS,
+    DROP_SUPERSEDE_KINDS,
+    resolveActivation
+} from 'neo-agent-skills/pr-review-policy';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 const GH_PR_FIELDS = [
@@ -45,12 +53,6 @@ const IGNORED_SURFACE_PATTERNS = [
     /\.md$/
 ];
 
-const DROP_SUPERSEDE_DISPOSITIONS = new Set([
-    'implementation-off',
-    'ticket-prescription-off',
-    'ticket-premise-dead'
-]);
-
 export const REVIEW_COST_METER_HELP = `Usage: node ai/scripts/diagnostics/review-cost-meter.mjs [--json] <PR_NUMBER...>
 
 Emits the budgeted-review OQ5 metrics for one PR or a corpus:
@@ -91,20 +93,15 @@ function classifyDropSupersede(review, postCutover) {
     const modernCompleteIntent = modernStatusIntent && modernDecisionIntent;
     const legacyIntent = lines.some(line => /\[DROP(?:_|\+)AND_SUPERSEDE\]/i.test(line));
     const disposition  = reviewField(body, 'Disposition');
-    const requiredFields = [
-        'Source-coordinate falsifiers',
-        'Salvage map',
-        'Successor landing pad',
-        'Successor map citation'
-    ];
-    const missingFields = requiredFields.filter(label => !reviewField(body, label));
+
+    const missingFields = DROP_SUPERSEDE_FIELDS.filter(label => !reviewField(body, label));
 
     if (modernIntent && !modernCompleteIntent) missingFields.unshift('Status + Decision');
 
-    const contractComplete = modernCompleteIntent && DROP_SUPERSEDE_DISPOSITIONS.has(disposition) && missingFields.length === 0;
-    const managed = body.includes('[review-budget-managed]') &&
+    const contractComplete = modernCompleteIntent && DROP_SUPERSEDE_KINDS.includes(disposition) && missingFields.length === 0;
+    const managed = body.includes(BUDGET_MANAGED) &&
         /outcome\s*:\s*terminal-drop-supersede/i.test(body);
-    const bypass = /^\[review-budget-bypass\]\s+reason:\s*\S.*$/im.test(body);
+    const bypass = BUDGET_BYPASS.test(body);
     const eligibleTerminal = isSubmittedRequestChangesReview(review) && (
         postCutover ? contractComplete && (managed || bypass) : legacyIntent || contractComplete
     );
@@ -127,9 +124,9 @@ function isSubmittedRequestChangesReview(review) {
     const body  = review?.body || '';
     const lines = body.split('\n').map(line => line.trim());
 
-    return body.includes('[review-budget-managed]') ||
-        body.includes('[review-budget-override]') ||
-        /^\[review-budget-bypass\]\s+reason:\s*\S.*$/im.test(body) ||
+    return body.includes(BUDGET_MANAGED) ||
+        body.includes(BUDGET_OVERRIDE) ||
+        BUDGET_BYPASS.test(body) ||
         lines.includes('**Status:** Request Changes') ||
         lines.includes('- **Decision**: Request Changes') ||
         hasDropSupersedeIntent(body)
@@ -508,27 +505,16 @@ function readPullRequest(prNumber) {
         ], {encoding: 'utf8'});
         const activationIssue = JSON.parse(activationRaw)?.data?.repository?.activationIssue;
         const references      = activationIssue?.closedByPullRequestsReferences;
-        const nodes           = references?.nodes;
+        const activation      = resolveActivation({
+            base               : reviewBudgetActivationBaseRefName,
+            closingPullRequests: {hasNextPage: references?.pageInfo?.hasNextPage, nodes: references?.nodes, totalCount: references?.totalCount}
+        });
 
-        if (!activationIssue?.id || !Array.isArray(nodes) || references?.pageInfo?.hasNextPage !== false ||
-            !Number.isInteger(references?.totalCount) || references.totalCount !== nodes.length) {
+        if (!activationIssue?.id || activation.code) {
             throw new Error(`Cannot prove the complete closing-PR history for review-budget activation issue #${reviewBudgetActivationIssueNumber}.`)
         }
 
-        const malformedMerged = nodes.filter(reference =>
-            reference?.state === 'MERGED' && reference?.baseRefName === reviewBudgetActivationBaseRefName &&
-            !Number.isFinite(Date.parse(reference?.mergedAt || ''))
-        );
-
-        if (malformedMerged.length > 0) {
-            throw new Error(`Review-budget activation issue #${reviewBudgetActivationIssueNumber} has a merged ${reviewBudgetActivationBaseRefName} closer without a valid mergedAt.`)
-        }
-
-        const activationPr = nodes
-            .filter(reference => reference?.state === 'MERGED' && reference?.baseRefName === reviewBudgetActivationBaseRefName)
-            .sort((left, right) => Date.parse(left.mergedAt) - Date.parse(right.mergedAt) || left.number - right.number)[0];
-
-        reviewBudgetActivationMergedAt = activationPr?.mergedAt || null
+        reviewBudgetActivationMergedAt = activation.pullRequest?.mergedAt || null
     }
 
     pr.reviewBudgetActivationMergedAt = reviewBudgetActivationMergedAt;
