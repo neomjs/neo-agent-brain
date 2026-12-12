@@ -10,6 +10,8 @@ This matrix establishes the definitive criteria that MUST be proven before wake 
 
 Each peer has one Fleet harness instance. A wake belongs to its latest genuinely started main conversation, including while that conversation is idle. Resuming an older chat, inspecting history or starting a helper does not transfer ownership. The ordinary wake transports never start a new conversation. Session rotation after sunset is a separate signed operation.
 
+Codex Desktop can open a standalone chat from the user interface (`user`) or by a requested handoff (`agent_created_thread`). The index and session header must agree on the source. A handoff also needs the workspace in its header. Both kinds compete by start time. A fork, attached chat or helper cannot take the seat. Conflicting proof or an archived latest main keeps the wake pending.
+
 The native receiver uses a host-owned enrollment for one registry agent and family. On opted-in seats an unresolved binding keeps the signed event pending. The queue or sidecar receives an opaque marker. A recipient hook checks the current launch, main session and outstanding event before placing the digest in model context. Private recipient evidence settles the event. Inspect the pending reason when evidence is missing. Sending the same event again by hand can duplicate work.
 
 ### Verifying a native wake

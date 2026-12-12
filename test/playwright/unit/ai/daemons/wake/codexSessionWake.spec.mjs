@@ -184,6 +184,10 @@ test.describe('Codex session wake', () => {
         type            : 'task_started', turn_id: turn, root_turn_id: turn,
         turn_attribution: {turn_trigger: 'queue', parent_turn_id: null, ...overrides}
     }});
+    const context = turnId => ({type: 'response_item', payload: {type: 'message', role: 'developer',
+        content                                   : [{type: 'input_text', text: `digest\n[NEO_WAKE_RECEIVED:${id}]`}],
+        internal_chat_message_metadata_passthrough: {turn_id: turnId, content_item_kinds: ['hooks.additional_context'],
+            content_item_metadata: [{provenance: {type: 'harness', hook: true}}]}}});
     const message = (text, turnId = turn) => ({type: 'response_item', payload: {
         type                                      : 'message', role: 'user', content: [{type: 'input_text', text}],
         internal_chat_message_metadata_passthrough: {turn_id: turnId}
@@ -254,11 +258,87 @@ test.describe('Codex session wake', () => {
         const rollout = path.join(path.dirname(file), `rollout-2026-11-14-${threadId}.jsonl`);
         const db      = new Database(path.join(home, 'state_5.sqlite'));
         try {
-            db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, 0, ?, ?, ?, NULL)').run(threadId, rollout, home, indexedAt, 'vscode', 'user', 'Codex Desktop')
+            db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, 0, ?, ?, ?, NULL)').run(threadId, rollout, home, indexedAt, 'vscode', metadata.thread_source ?? 'user', 'Codex Desktop')
         } finally { db.close() }
         await fs.writeFile(rollout, line(meta({id:threadId, session_id:threadId, cwd:home, ...metadata})));
         return rollout
     }
+
+    test('a standalone Desktop handoff owns selection, queue and receipt until the next user root', async () => {
+        const next   = '01a1da8b-d4eb-76c0-9d88-f413805c5389',
+              latest = async () => (await listCodexWakeTargets({home, workspaceRoot: home}))[0].threadId,
+              text   = `[NEO_WAKE_V1:${queueId}] [WAKE]`,
+              queued = [],
+              send   = threadId => sendCodexSessionWake({home, threadId, binary: '/bin/codex', text,
+                  verifyAdmission: async () => ({verified: true}),
+                  execute        : async (_, args) => {
+                      queued.push(args[2]);
+                      return {stdout: `Queued message ${queueId} for thread ${args[2]}.\n`}
+                  }});
+
+        expect(await latest()).toBe(id);
+        const rollout = await addCandidate(next, 2, {thread_source: 'agent_created_thread'});
+        expect(await latest()).toBe(next);
+        await expect(send(id)).rejects.toThrow('no longer latest');
+        const db = new Database(path.join(home, 'state_5.sqlite'));
+        try { db.prepare('UPDATE threads SET archived=1 WHERE id=?').run(id) } finally { db.close() }
+        await fs.rename(file, file + '.archived');
+        expect(await latest()).toBe(next);
+        await fs.appendFile(rollout, line({type: 'event_msg', payload: {type: 'task_complete', turn_id: id, root_turn_id: id}}));
+        const {receiptOffset} = await send(next);
+        expect(queued).toEqual([next]);
+        await fs.appendFile(rollout, line(start()) + line(message(text)) + line(context(turn)));
+        expect(await readCodexWakeReceipt({home, threadId: next, text, receiptOffset, receiptToken: id}))
+            .toEqual({state: 'turn-started', threadId: next, turnId: turn});
+        await addCandidate(turn, 3);
+        expect(await latest()).toBe(turn);
+        await expect(send(next)).rejects.toThrow('no longer latest');
+        expect(queued).toEqual([next])
+    });
+
+    test('a Desktop handoff needs consistent source, workspace and independent root evidence', async () => {
+        const next   = '01a1da8b-d4eb-76c0-9d88-f413805c5389',
+              latest = () => listCodexWakeTargets({home, workspaceRoot: home}),
+              direct = () => readCodexWakeTarget({home, threadId: next}),
+              header = {thread_source: 'agent_created_thread', id: next, session_id: next, cwd: home},
+              pathTo = await addCandidate(next, 2, header),
+              write  = extra => fs.writeFile(pathTo, line(meta({...header, ...extra})));
+
+        for (const bad of [{thread_source: 'user'}, {thread_source: 'subagent'}, {cwd: undefined}, {cwd: path.dirname(home)}]) {
+            await write(bad);
+            await expect(latest()).rejects.toThrow(/not a proven|workspace/);
+            await expect(direct()).rejects.toThrow(/not a proven|workspace/)
+        }
+        for (const child of [{parent_thread_id: id}, {forked_from_id: id}, {attached_thread: true}]) {
+            await write(child);
+            expect((await latest())[0].threadId).toBe(id);
+            await expect(direct()).rejects.toThrow('fork')
+        }
+        const db = new Database(path.join(home, 'state_5.sqlite'));
+        try {
+            const update = db.prepare('UPDATE threads SET thread_source=?, cwd=? WHERE id=?');
+            update.run('agent_created_thread', 'relative', next);
+            await write({cwd: 'relative'});
+            await expect(direct()).rejects.toThrow('workspace');
+            update.run('subagent', home, next);
+            await write({thread_source: 'subagent'});
+            expect((await latest())[0].threadId).toBe(id);
+            await expect(direct()).rejects.toThrow('not a proven');
+            update.run('user', home, next);
+            await write({});
+            await expect(latest()).rejects.toThrow('not a proven');
+            await expect(direct()).rejects.toThrow('not a proven');
+            update.run('agent_created_thread', home, next);
+            db.prepare('UPDATE threads SET attached_thread_parent_id=? WHERE id=?').run(id, next);
+            expect((await latest())[0].threadId).toBe(id);
+            await expect(direct()).rejects.toThrow('not a proven');
+            db.prepare('UPDATE threads SET attached_thread_parent_id=NULL, created_at_ms=1 WHERE id=?').run(next);
+            await expect(latest()).rejects.toThrow('ambiguous');
+            db.prepare('UPDATE threads SET created_at_ms=2, archived=1 WHERE id=?').run(next);
+            await expect(latest()).rejects.toThrow('not a proven');
+            await expect(direct()).rejects.toThrow('not a proven')
+        } finally { db.close() }
+    });
 
     test('the same eligible root retains its allocation witness through the observed 13 ms index change', async () => {
         const threadId  = '01a1f979-7d2d-7000-8000-000000000001';
@@ -380,10 +460,6 @@ test.describe('Codex session wake', () => {
         const receiptOffset = (await readCodexWakeTarget({home, threadId: id})).receiptOffset;
         await fs.appendFile(file, line(start()) + line(message(text)));
         expect(await readCodexWakeReceipt({home, threadId: id, text, receiptOffset, receiptToken: id})).toEqual({state: 'unknown'});
-        const context = turnId => ({type: 'response_item', payload: {type: 'message', role: 'developer',
-            content                                   : [{type: 'input_text', text: `digest\n[NEO_WAKE_RECEIVED:${id}]`}],
-            internal_chat_message_metadata_passthrough: {turn_id: turnId, content_item_kinds: ['hooks.additional_context'],
-                content_item_metadata: [{provenance: {type: 'harness', hook: true}}]}}});
         await fs.appendFile(file, line(context('other')));
         expect(await readCodexWakeReceipt({home, threadId: id, text, receiptOffset, receiptToken: id})).toEqual({state: 'unknown'});
         await fs.appendFile(file, line(context(turn)));
