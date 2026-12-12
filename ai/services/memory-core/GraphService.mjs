@@ -440,9 +440,7 @@ class GraphService extends Base {
             edgesCreated = 0;
 
         for (const node of manifest.nodes) {
-            this.db.getAdjacentNodes(node.id, 'both');
-
-            if (!this.db.nodes.has(node.id)) {
+            if (!this.db.getNode(node.id)) {
                 this.upsertGlobalNode(node);
                 nodesCreated++;
             }
@@ -630,12 +628,9 @@ class GraphService extends Base {
             table: 'Nodes', id, record: {id, label: type}, current: this.db?.nodes.get(id)
         });
 
-        // Lazy-load from SQLite before in-memory check — prevents cold-cache stubs from
-        // overwriting rich SQLite rows via addNodes' ON CONFLICT DO UPDATE semantics.
-        // Mirrors the read path's cache-warm discipline before mutating cached records.
-        this.db.getAdjacentNodes(id, 'both');
-
-        let node = this.db.nodes.get(id);
+        // Storage answers a cold miss, so a stub never overwrites a rich SQLite row via addNodes'
+        // ON CONFLICT DO UPDATE semantics.
+        let node = this.db.getNode(id);
 
         // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
         let currentUserId = resolveRlsUserId(this.db.storage?.RequestContextService) ?? undefined;
@@ -861,10 +856,7 @@ class GraphService extends Base {
         // unknown id must not let the caller skip the fail-loud unknown-id contract.
         const record = createGraphBootSeedNodeRecord(getGraphBootSeedNodeSpec(id));
 
-        // Lazy-load from SQLite before inspecting, for the reason upsertNode states.
-        this.db.getAdjacentNodes(id, 'both');
-
-        const existing  = this.db.nodes.get(id),
+        const existing  = this.db.getNode(id),
               divergent = existing ? this.#bootSeedDivergence(existing, record) : null;
 
         if (existing && !divergent) {
@@ -1315,13 +1307,10 @@ class GraphService extends Base {
 
         const normalized = this.normalizeGraphNodeId(graphNodeId);
 
-        // Match upsertNode's cold-cache discipline before classifying a prefixed node as missing.
-        // A semantic MEMORY row may exist only in SQLite after LRU eviction; Chroma absence is not
-        // authority to cull it.
-        this.db.getAdjacentNodes(normalized, 'both');
-
+        // Storage answers a cold miss before a prefixed node counts as missing: a semantic MEMORY row
+        // may exist only in SQLite after LRU eviction, and Chroma absence is no authority to cull it.
         const
-            existing   = this.db.nodes.get(normalized),
+            existing   = this.db.getNode(normalized),
             label      = existing?.isRecord ? existing.get('label') : existing?.label,
             properties = existing?.isRecord ? existing.get('properties') : existing?.properties,
             legacyRaw  = label === LEGACY_RAW_MEMORY_NODE_LABEL && Boolean(properties?.chromaId);
@@ -1490,10 +1479,7 @@ class GraphService extends Base {
      * @returns {Object|null}
      */
     getNode({id, projection = 'lean'}) {
-        // Guarantee lazy-loading from SQLite triggers if not cached
-        this.db.getAdjacentNodes(id, 'both');
-
-        let node = this.db.nodes.get(id);
+        let node = this.db.getNode(id);
         if (!node) {
             return null;
         }
@@ -1525,10 +1511,7 @@ class GraphService extends Base {
      * @returns {Object|null} `{id, type, properties}`, or `null` when the node is absent or RLS-invisible.
      */
     getNodeRecord({id}) {
-        // Guarantee lazy-loading from SQLite triggers if not cached (mirrors getNode).
-        this.db.getAdjacentNodes(id, 'both');
-
-        const node = this.db.nodes.get(id);
+        const node = this.db.getNode(id);
         if (!node) {
             return null;
         }
@@ -1576,10 +1559,7 @@ class GraphService extends Base {
             throw new Error('[GraphService] getUnscopedNodeRecord requires a `writer` name identifying the background writer.');
         }
 
-        // Guarantee lazy-loading from SQLite triggers if not cached (mirrors the RLS-scoped reads).
-        this.db.getAdjacentNodes(id, 'both');
-
-        const node = this.db.nodes.get(id);
+        const node = this.db.getNode(id);
         if (!node) {
             return null;
         }

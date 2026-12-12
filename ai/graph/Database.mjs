@@ -453,6 +453,58 @@ class Database extends Base {
     }
 
     /**
+     * @summary Puts rows that came from storage into the cache, without writing them back.
+     * @param {Object} rows
+     * @param {Object[]} [rows.edges=[]]
+     * @param {Object[]} [rows.nodes=[]]
+     * @protected
+     */
+    cacheStoredRows({edges = [], nodes = []}) {
+        const
+            me                                 = this,
+            {autoSave, isExecutingTransaction} = me;
+
+        me.autoSave               = false;
+        me.isExecutingTransaction = false;
+
+        try {
+            nodes.length > 0 && me.nodes.add(nodes);
+            edges.length > 0 && me.edges.add(edges)
+        } finally {
+            me.autoSave               = autoSave;
+            me.isExecutingTransaction = isExecutingTransaction
+        }
+    }
+
+    /**
+     * @summary One node without its edges, from the cache or from storage.
+     *
+     * {@link Neo.ai.graph.Database#getAdjacentNodes} loads a whole neighbourhood. For an identity that is every message
+     * it ever sent or got: tens of thousands of edges, and seconds in which the process answers nobody. Whoever needs
+     * a property of a node, or whether it exists, asks here.
+     * @param {String} nodeId
+     * @returns {Object|null} The cached record. The cache is shared, so a request path checks its visibility.
+     */
+    getNode(nodeId) {
+        const me = this;
+
+        me.syncCache();
+
+        if (!me.nodes.has(nodeId)) {
+            const stored = me.storage?.loadNodeSync(nodeId);
+
+            if (!stored) return null;
+
+            me.cacheStoredRows({nodes: [stored]});
+            me.requestGarbageCollection()
+        }
+
+        me.touchNode(nodeId);
+
+        return me.nodes.get(nodeId)
+    }
+
+    /**
      * Extracts adjacent nodes based on semantic relationship topologies for GraphRAG evaluation smoothly dynamically loading Cache Misses synchronously!
      * Ensures strict Multi-Worker Coherence identically verifying Delta bounds, and lazily injecting requested Vicinity networks securely executing isolated.
      * @see Neo.ai.graph.Database#syncCache
@@ -476,20 +528,7 @@ class Database extends Base {
         if (me.storage && !me.vicinityLoadedNodes.has(nodeId)) {
             let vicinity = me.storage.loadNodeVicinitySync(nodeId);
 
-            let wasTransacting = me.isExecutingTransaction;
-            let wasAutoSave    = me.autoSave;
-            me.isExecutingTransaction = false;
-            me.autoSave               = false;
-
-            if (vicinity.nodes.length > 0) {
-                me.nodes.add(vicinity.nodes);
-            }
-            if (vicinity.edges.length > 0) {
-                me.edges.add(vicinity.edges);
-            }
-
-            me.autoSave               = wasAutoSave;
-            me.isExecutingTransaction = wasTransacting;
+            me.cacheStoredRows(vicinity);
 
             // Empty vicinity must not mark loaded; otherwise future adjacency updates would be
             // cached out silently for this node.

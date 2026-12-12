@@ -175,6 +175,16 @@ class Base extends NeoBase {
     appendGraphLogEvent(event) {}
 
     /**
+     * @summary Reads one node the bound requester may see, and none of its edges.
+     * @see Neo.ai.graph.Database#getNode
+     * @param {String} nodeId
+     * @returns {Object|null}
+     */
+    loadNodeSync(nodeId) {
+        return null
+    }
+
+    /**
      * Retrieves specific isolated Graph chunks mapping immediate adjacency cleanly back resolving cache misses.
      * Fetches adjacent Node and Edge mappings bypassing massive initialization loops exclusively targeting specifically isolated Memory bounds limits natively.
      * @see Neo.ai.graph.Database#getAdjacentNodes

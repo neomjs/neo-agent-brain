@@ -687,12 +687,7 @@ function sameMailboxIdentity(left, right) {
  * @private
  */
 function getMailboxIdentityAccountType(canonical, db) {
-    let node = db?.nodes?.get(canonical);
-
-    if (!node && db?.getAdjacentNodes) {
-        db.getAdjacentNodes(canonical, 'both');
-        node = db.nodes.get(canonical);
-    }
+    const node = db?.nodes?.get(canonical) ?? db?.getNode?.(canonical);
 
     return getRecordField(node, 'label') === 'AgentIdentity'
         ? getRecordProperties(node).accountType ?? null
@@ -772,12 +767,7 @@ function getMailboxIdentityStorageVariants(identity, {nodes = null} = {}) {
  * @private
  */
 function hasGraphNode(db, id) {
-    let exists = db?.nodes?.has(id);
-    if (!exists && db?.getAdjacentNodes) {
-        db.getAdjacentNodes(id, 'both');
-        exists = db.nodes.has(id);
-    }
-    return Boolean(exists);
+    return Boolean(db?.nodes?.has(id) || db?.getNode?.(id));
 }
 
 /**
@@ -970,7 +960,7 @@ function expiredTaskSql(column) {
  * @summary Resolves an identity's server-stamped principal class from its graph node — the
  * write-time authority for the `senderPrincipalClass` stamp, the operator-steering delivery-class
  * derivation and the recipient arm of the wake guard. Reads `properties.accountType` off the
- * AgentIdentity node (hydrating the vicinity first so a fresh process sees peer-seeded identities);
+ * AgentIdentity node, from storage if need be, so a fresh process sees peer-seeded identities;
  * an unknown or absent class resolves to `'unclassified'` — the class is never caller-supplied and
  * never inferred from message content, so it cannot be forged through the compose path.
  * @param {Object} db The graph database (GraphService.requireDb result).
@@ -978,9 +968,7 @@ function expiredTaskSql(column) {
  * @returns {String} One of `'agent' | 'human' | 'system' | 'unclassified'`.
  */
 export function resolvePrincipalClass(db, identityId) {
-    db.getAdjacentNodes(identityId, 'outbound');
-
-    const accountType = db.nodes.get(identityId)?.properties?.accountType;
+    const accountType = db.getNode(identityId)?.properties?.accountType;
 
     return KNOWN_PRINCIPAL_CLASSES.has(accountType) ? accountType : 'unclassified'
 }
@@ -993,10 +981,8 @@ export function resolvePrincipalClass(db, identityId) {
  * @returns {Boolean}
  */
 export function isHumanOperatorIdentity(db, identityId) {
-    db.getAdjacentNodes(identityId, 'both');
-
     const
-        node       = db.nodes.get(identityId),
+        node       = db.getNode(identityId),
         properties = getRecordProperties(node);
 
     return !!node && getRecordField(node, 'label') === 'AgentIdentity' && properties.accountType === 'human' &&
@@ -1438,13 +1424,7 @@ function getMailboxProjectionEndpointRestorePlan(id, endpointFacts = null) {
         throw new Error(`[MailboxService] WAL projection refuses unsupported endpoint ${JSON.stringify(id)}`);
     }
 
-    const db = GraphService.requireDb('MailboxService.getMailboxProjectionEndpointRestorePlan');
-
-    // Only a miss needs the vicinity load; each reload of a cached hub rebuilds its whole adjacency.
-    db.syncCache();
-    db.nodes.get(id) || db.getAdjacentNodes(id, 'both');
-
-    const existing = db.nodes.get(id);
+    const existing = GraphService.requireDb('MailboxService.getMailboxProjectionEndpointRestorePlan').getNode(id);
     if (!existing) return spec;
 
     const actualType = getRecordField(existing, 'label');
@@ -1459,11 +1439,8 @@ function ensureTaggedConceptNode(id) {
     if (typeof id !== 'string' || id.length === 0) return;
 
     try {
-        const db = GraphService.requireDb('MailboxService.ensureTaggedConceptNode');
-        // Cache-warm before checking existence so persisted rich nodes are not
-        // overwritten by a cold in-memory miss; mirrors GraphService.upsertNode.
-        db.getAdjacentNodes(id, 'both');
-        if (db.nodes.has(id)) return;
+        // Storage answers a cold miss, so a persisted rich node is not overwritten by a stub
+        if (GraphService.requireDb('MailboxService.ensureTaggedConceptNode').getNode(id)) return;
 
         GraphService.upsertGlobalNode({
             id,

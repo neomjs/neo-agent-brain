@@ -5,7 +5,6 @@ import {tmpdir}              from 'node:os';
 import {join}                from 'node:path';
 import {
     assertIdentityPublicationAbsent,
-    ensureIdentityPublicationCensusIndexes,
     IDENTITY_PUBLICATION_CENSUS_INDEXES,
     IDENTITY_PUBLICATION_CENSUS_INDEX_SQL,
     IDENTITY_PUBLICATION_NODE_CENSUS_SQL,
@@ -15,6 +14,7 @@ import {
     readIdentityPublicationPreservation,
     runWithIdentityPublicationPreserved
 } from '../../../../../ai/graph/identityPublicationProtection.mjs';
+import {ensureIndexes} from '../../../../../ai/graph/storage/ensureIndexes.mjs';
 import {FAMILY_RECORD_KIND_PREFIXES} from '../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 let db;
@@ -124,22 +124,22 @@ test('publication reads use sparse candidate indexes and reverse physical adjace
     expect(nodePlans).toEqual([expect.stringContaining('USING INDEX idx_nodes_publication_census')]);
 });
 
-test('ensureIdentityPublicationCensusIndexes rebuilds only stale or missing indexes and skips unchanged ones (#2151)', () => {
+test('ensureIndexes rebuilds only stale or missing census indexes and skips unchanged ones (#2151)', () => {
     const before = physical();
 
-    expect(ensureIdentityPublicationCensusIndexes(db)).toEqual({
+    expect(ensureIndexes(db, IDENTITY_PUBLICATION_CENSUS_INDEXES)).toEqual({
         rebuilt: ['idx_nodes_publication_census', 'idx_edges_publication_census']
     });
     const versionAfterInstall = db.pragma('schema_version', {simple: true});
 
-    expect(ensureIdentityPublicationCensusIndexes(db)).toEqual({rebuilt: []});
+    expect(ensureIndexes(db, IDENTITY_PUBLICATION_CENSUS_INDEXES)).toEqual({rebuilt: []});
     expect(db.pragma('schema_version', {simple: true})).toBe(versionAfterInstall);
 
     db.exec(`
         DROP INDEX idx_edges_publication_census;
         CREATE INDEX idx_edges_publication_census ON Edges(id) WHERE id LIKE 'identity-family-%';
     `);
-    expect(ensureIdentityPublicationCensusIndexes(db)).toEqual({
+    expect(ensureIndexes(db, IDENTITY_PUBLICATION_CENSUS_INDEXES)).toEqual({
         rebuilt: ['idx_edges_publication_census']
     });
 

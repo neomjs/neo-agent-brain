@@ -183,6 +183,38 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
         expect(page.vicinityLoads, `vicinity loads for a recordSeen page of ${LIMIT} (bound ${READ_BOUND})`).toBeLessThanOrEqual(READ_BOUND)
     });
 
+    test('the checks before a message leaves read the identities alone, not every message they ever got (#2355)', async () => {
+        const {isHumanOperatorIdentity, resolvePrincipalClass} = await import('../../../../../../ai/services/memory-core/MailboxService.mjs'),
+              db                                               = GraphService.db,
+              edgeCount                                        = db.storage.db.prepare('SELECT count(*) AS count FROM Edges WHERE target = ?').get(RECIPIENT).count;
+
+        expect(edgeCount, 'the recipient is a hub').toBeGreaterThan(SEEDED_DIRECT);
+
+        // As after an eviction, or in a fresh process: neither the node nor its neighbourhood is cached
+        for (const id of [SENDER, RECIPIENT]) {
+            const cached = db.edges.items.filter(edge => edge.source === id || edge.target === id);
+
+            db.cacheStoredRows({});
+            db.autoSave = false;
+            db.edges.remove(cached.map(edge => edge.id));
+            db.nodes.remove(id);
+            db.vicinityLoadedNodes.delete(id);
+            db.autoSave = true
+        }
+
+        const observed = await observeStorage(() => [
+            resolvePrincipalClass(db, SENDER), resolvePrincipalClass(db, RECIPIENT), resolvePrincipalClass(db, '@nobody'),
+            isHumanOperatorIdentity(db, RECIPIENT)
+        ]);
+
+        expect(observed.result).toEqual(['agent', 'agent', 'unclassified', false]);
+        expect(observed.vicinityLoads).toBe(0);
+
+        // And the edges are still there for whoever asks for the neighbours
+        db.getAdjacentNodes(RECIPIENT, 'inbound');
+        expect(db.edges.getByIndex('target', RECIPIENT)).toHaveLength(edgeCount)
+    });
+
     test('drives candidate selection from idx_edges_target and primary-key Nodes lookup without scanning idx_nodes_label (#1954)', async () => {
         const {buildMailboxMatchQuery} = await import('../../../../../../ai/services/memory-core/MailboxService.mjs'),
               sqlite                   = GraphService.db.storage.db;
@@ -212,9 +244,9 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
             expect(details.some(d => d.includes('sqlite_autoindex_Nodes_1')), `Nodes PK lookup missing in ${JSON.stringify(view)}`).toBe(true);
 
             if (view.fromIdentity) {
-                expect(details.some(d => d.startsWith('SEARCH sb ') && d.includes('USING INDEX idx_edges_source'))).toBe(true);
-                expect(details.some(d => d.startsWith('SEARCH th ') && d.includes('USING INDEX idx_edges_source'))).toBe(true);
-                expect(details.some(d => d.startsWith('SEARCH tc ') && d.includes('USING INDEX idx_edges_source'))).toBe(true);
+                expect(details.some(d => d.startsWith('SEARCH sb ') && d.includes('USING COVERING INDEX idx_edges_source'))).toBe(true);
+                expect(details.some(d => d.startsWith('SEARCH th ') && d.includes('USING COVERING INDEX idx_edges_source'))).toBe(true);
+                expect(details.some(d => d.startsWith('SEARCH tc ') && d.includes('USING COVERING INDEX idx_edges_source'))).toBe(true);
             }
         }
     });

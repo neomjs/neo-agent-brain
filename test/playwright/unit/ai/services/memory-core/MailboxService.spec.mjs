@@ -1754,8 +1754,8 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
               stampSql  = executed.find(sql => sql.includes('AS cohort FROM Edges'));
 
         expect(seriesSql).toHaveLength(2);
-        for (const sql of seriesSql) expect(planOf(sql)).toContain('SEARCH s USING INDEX idx_edges_source (source=?)');
-        expect(planOf(stampSql, res.messageId)).toContain('USING INDEX idx_edges_source (source=?)');
+        for (const sql of seriesSql) expect(planOf(sql)).toContain('SEARCH s USING COVERING INDEX idx_edges_source (source=? AND type=? AND target=?)');
+        expect(planOf(stampSql, res.messageId)).toContain('USING INDEX idx_edges_source (source=? AND type=? AND target=?)');
     });
 
     test('#1958: a repair pass finds each projected id\'s MESSAGE node by its key, never by walking idx_nodes_label', async () => {
@@ -8849,7 +8849,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService — A2A_TASK (#10338)'
     }
 
     const
-        stored     = id => GraphService.db.nodes.get(id).properties,
+        stored     = id => GraphService.db.getNode(id).properties,
         fromSystem = identity => actAs(identity, async () => (await MailboxService.listMessages({})).messages.filter(row => row.from === '@system'));
 
     test('#1677 AC-1: an ask to a human without a deadline is stored with the default one; a stated deadline, other recipients and a terminal Task are stored as sent', async () => {

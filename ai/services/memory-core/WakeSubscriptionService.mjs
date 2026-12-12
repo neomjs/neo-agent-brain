@@ -2053,12 +2053,12 @@ class WakeSubscriptionService extends Base {
      * WATERMARK-LESS poll, derived from state rather than from log history.
      *
      * Enumerates the owner's inbound `SENT_TO` (direct message) and `DELIVERED_TO` (receipt-backed
-     * broadcast) edges through the edge store's target index and hands
-     * each to {@link WakeSubscriptionService#_evaluateEdgeAgainstSubscription}, so the unread gate
-     * stays the shared `match()` predicate this service and the standalone daemon already share. The
-     * index is used rather than a mailbox query so the delivery-shape logic is not re-implemented
-     * here: a second copy of "what counts as unread for this recipient" is how the two shapes
-     * (per-recipient `DELIVERED_TO` edge vs `readAt` on the MESSAGE) drifted before.
+     * broadcast) edges in STORAGE. The graph cache is no source for them: it holds an owner's edges only
+     * while somebody happens to read that neighbourhood, and none after a start. The query leaves out what
+     * carries a read receipt already, and every row it returns goes through the `match()` predicate this
+     * service and the standalone daemon share, so `match()` stays the one judge of what is unread: a second
+     * copy of that rule is how the two shapes (per-recipient `DELIVERED_TO` edge vs `readAt` on the MESSAGE)
+     * drifted before.
      *
      * Every surfaced message is anchored at the snapshot head, because from current state there is
      * no per-message log position that means anything to a caller holding no watermark.
@@ -2068,25 +2068,25 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _collectCurrentUnreadEvents(subscription) {
-        const identity = subscription?.agentIdentity;
-        const node     = identity ? GraphService.db?.nodes?.get(identity) : null;
+        const owner  = subscription?.agentIdentity,
+              sqlite = GraphService.db?.storage?.db;
 
-        // No identity node means no addressable inbox, and an empty answer is the honest reading —
-        // never a guess at a route.
-        if (!node) return [];
+        // Without an owner there is no addressable inbox, and an empty answer is the honest reading
+        if (!owner || !sqlite) return [];
 
-        const inbound = GraphService.db.edges.getByIndex('target', node.id) || [];
-        const head    = this._getSnapshotHead();
-        const events  = [];
+        const head = this._getSnapshotHead();
 
-        for (const edge of inbound) {
-            if (edge?.type !== 'SENT_TO' && edge?.type !== 'DELIVERED_TO') continue;
-
-            const matched = this._evaluateEdgeAgainstSubscription({id: edge.id}, subscription, head);
-            if (matched) events.push(matched);
-        }
-
-        return events;
+        return sqlite.prepare(`
+            SELECT e.data AS edge, m.data AS message
+            FROM Edges e INDEXED BY idx_edges_target
+            JOIN Nodes m ON m.id = e.source
+            WHERE e.target = ?
+              AND e.type IN ('SENT_TO', 'DELIVERED_TO')
+              AND json_extract(CASE e.type WHEN 'DELIVERED_TO' THEN e.data ELSE m.data END, '$.properties.readAt') IS NULL
+            ORDER BY json_extract(m.data, '$.properties.sentAt'), e.id
+        `).all(owner)
+            .map(({edge, message}) => this._matchEdge(JSON.parse(edge), subscription, head, JSON.parse(message)))
+            .filter(Boolean);
     }
 
     /**
@@ -2433,6 +2433,10 @@ class WakeSubscriptionService extends Base {
     /**
      * Evaluates a GraphLog edge entry against a subscription's trigger+filter spec.
      * Returns the wake-event payload if matched, null otherwise.
+     *
+     * An edge this process did not write, or has evicted since, is read from storage: skipping it would let the
+     * watermark pass a message nobody was woken for. Every trigger on edges wants one that points at the owner or at
+     * everybody, so only those are read.
      * @protected
      * @param {Object} edgeRef GraphLog edge reference: `{id, source, target}`
      * @param {Object} subscription The cached WAKE_SUBSCRIPTION entry (id + properties)
@@ -2440,16 +2444,43 @@ class WakeSubscriptionService extends Base {
      * @returns {Object|null} Wrapped wake-event payload (per §6.1.1 / §6.1.3 envelope) or null when no match
      */
     _evaluateEdgeAgainstSubscription(edgeRef, subscription, logIdAnchor) {
-        const edge = GraphService.db.edges.get(edgeRef.id);
-        if (!edge) return null;
+        const edge = GraphService.db.edges.get(edgeRef.id)
+            ?? ([subscription.agentIdentity, 'AGENT:*'].includes(edgeRef.target) ? this._readStoredRow('Edges', edgeRef.id) : null);
 
+        return edge ? this._matchEdge(edge, subscription, logIdAnchor) : null;
+    }
+
+    /**
+     * @summary Reads one stored row past the cache, as the standalone wake daemon does. Delivery runs outside any
+     * request, so no requester's row filter applies here, and `match()` compares the owner itself.
+     * @protected
+     * @param {'Edges'|'Nodes'} table
+     * @param {String} id
+     * @returns {Object|null}
+     */
+    _readStoredRow(table, id) {
+        const data = GraphService.db?.storage?.db?.prepare(`SELECT data FROM ${table} WHERE id = ?`).pluck().get(id);
+
+        return data ? JSON.parse(data) : null;
+    }
+
+    /**
+     * @summary Judges one edge by the shared `match()` evaluator and wraps what it accepts.
+     * @protected
+     * @param {Object} edge The edge, cached or as stored.
+     * @param {Object} subscription The cached WAKE_SUBSCRIPTION entry (id + properties)
+     * @param {Number} logIdAnchor The log position for the notification watermark
+     * @param {Object} [message=null] The edge's MESSAGE node, when the caller read it already.
+     * @returns {Object|null} Wrapped wake-event payload or null when no match
+     */
+    _matchEdge(edge, subscription, logIdAnchor, message = null) {
         // Delegate all edge triggers (SENT_TO_ME / PERMISSION_GRANTED) to the shared `match()`
         // evaluator — the single source of truth also consumed by the standalone wake-daemon, so the
         // two call-sites cannot drift. This service owns only its GraphService-backed data accessors
         // and the notification envelope (`_wrapEvent`).
         const result = match(subscription, {
             entity             : edge,
-            getNode            : id    => GraphService.db.nodes.get(id),
+            getNode            : id    => message ?? GraphService.db.nodes.get(id) ?? this._readStoredRow('Nodes', id),
             hasDeliveryReceipts: msgId => this._messageHasDeliveryReceipts(msgId)
         }, {entity_type: 'edges', entity_id: edge.id, log_id: logIdAnchor});
 
@@ -2476,9 +2507,9 @@ class WakeSubscriptionService extends Base {
      * @returns {Boolean}
      */
     _messageHasDeliveryReceipts(messageId) {
-        return (GraphService.db?.edges?.items || []).some(edge =>
-            edge.source === messageId && edge.type === 'DELIVERED_TO'
-        );
+        return Boolean(GraphService.db?.storage?.db?.prepare(
+            `SELECT 1 FROM Edges INDEXED BY idx_edges_source WHERE source = ? AND type = 'DELIVERED_TO' LIMIT 1`
+        ).get(messageId));
     }
 
     /**
