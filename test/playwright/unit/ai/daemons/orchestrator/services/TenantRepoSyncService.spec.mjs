@@ -156,17 +156,13 @@ test.describe('TenantRepoSyncService (#11790)', () => {
     }
 
     function makeFakeIngestionService({captureCalls = [], summaryFactory} = {}) {
-        const materializationReceipts = new Map();
-        const extractionSnapshots     = new Map();
+        const extractionSnapshots = new Map();
 
         return {
             async getTenantManifest({tenantId, repoSlug}) {
-                return {
-                    tenantId,
-                    repoSlug,
-                    materializationReceipt: materializationReceipts.get(`${tenantId}/${repoSlug}`) || null,
-                    extractionSnapshot    : extractionSnapshots.get(`${tenantId}/${repoSlug}`) || null
-                }
+                const extractionSnapshot = extractionSnapshots.get(`${tenantId}/${repoSlug}`) || null;
+
+                return {tenantId, repoSlug, extractionSnapshot, materializationReceipt: extractionSnapshot?.proof || null}
             },
             async ingestSourceFiles(payload, controls) {
                 captureCalls.push({op: 'ingestSourceFiles', payload});
@@ -184,57 +180,29 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                     const
                         key            = `${payload.tenantId}/${payload.repoSlug}`,
                         envelopeDigest = createTenantRepoMaterializationDigest(payload),
-                        existing       = materializationReceipts.get(key),
-                        hasEffect      = Array.isArray(summary.errors)
-                            && summary.errors.length === 0
-                            && [summary.ingested, summary.deleted]
-                                .some(value => Number.isSafeInteger(value) && value > 0);
+                        existing       = extractionSnapshots.get(key)?.proof,
+                        attempt        = payload.materializationAttempt,
+                        clean          = summary.errors?.length === 0 && !summary.yielded,
+                        hasEffect      = clean && [summary.ingested, summary.deleted]
+                            .some(value => Number.isSafeInteger(value) && value > 0),
+                        yieldedSourcePaths = payload.manifestSnapshot.yieldedSourcePaths;
 
-                    if (payload.materializationAttempt && hasEffect) {
-                        const receipt = {
-                            ...payload.materializationAttempt,
-                            envelopeDigest,
-                            recordedAt: Date.now()
-                        };
-
-                        materializationReceipts.set(key, receipt);
-                        extractionSnapshots.set(key, {
-                            yieldedSourcePaths: payload.manifestSnapshot.yieldedSourcePaths,
-                            extractionIdentity: payload.extractionIdentity,
-                            proof             : receipt,
-                            updatedAt         : Date.now()
-                        });
-                        summary.materializationReceipt = receipt;
-                    } else if (
-                        payload.materializationAttempt
-                        && existing?.ingestContractVersion === payload.materializationAttempt.ingestContractVersion
-                        && existing.envelopeDigest === envelopeDigest
-                    ) {
-                        summary.materializationReceipt = existing;
-                    } else if (
-                        payload.materializationAttempt
-                        && Array.isArray(summary.errors)
-                        && summary.errors.length === 0
-                        && Array.isArray(payload.manifestSnapshot.yieldedSourcePaths)
-                        && payload.manifestSnapshot.yieldedSourcePaths.length === 0
-                    ) {
-                        const receipt = {
-                            ...payload.materializationAttempt,
-                            envelopeDigest,
-                            recordedAt: Date.now()
-                        };
-
-                        materializationReceipts.set(key, receipt);
-                        extractionSnapshots.set(key, {
-                            yieldedSourcePaths: [],
-                            extractionIdentity: payload.extractionIdentity,
-                            proof             : receipt,
-                            updatedAt         : Date.now()
-                        });
-                        summary.materializationReceipt = receipt;
-                    } else if (!payload.materializationAttempt) {
-                        materializationReceipts.delete(key);
+                    if (!attempt) {
                         extractionSnapshots.delete(key);
+                    } else if (!hasEffect && existing?.ingestContractVersion === attempt.ingestContractVersion
+                        && existing.tenantConfigVersion === attempt.tenantConfigVersion
+                        && existing.envelopeDigest === envelopeDigest) {
+                        summary.materializationReceipt = existing;
+                    } else if (hasEffect || (clean && Array.isArray(yieldedSourcePaths) && !yieldedSourcePaths.length)) {
+                        const proof = {...attempt, envelopeDigest, recordedAt: Date.now()};
+
+                        extractionSnapshots.set(key, {
+                            yieldedSourcePaths,
+                            extractionIdentity: payload.extractionIdentity,
+                            proof,
+                            updatedAt: Date.now()
+                        });
+                        summary.materializationReceipt = proof;
                     }
                 }
 
@@ -3220,6 +3188,11 @@ test.describe('TenantRepoSyncService (#11790)', () => {
         expect(normalizeTenantRepoCheckpointState(completeState).extractionIdentity).toBe(currentIdentity);
         expect(requiresTenantRepoCheckpointRevalidation(completeState, currentIdentity)).toBe(false);
         expect(requiresTenantRepoCheckpointRevalidation(completeState, changedIdentity)).toBe(true);
+        expect(requiresTenantRepoCheckpointRevalidation(completeState, currentIdentity, 2)).toBe(true);
+        for (const version of [0, 2]) {
+            expect(requiresTenantRepoCheckpointRevalidation({...completeState, tenantConfigVersion: 2},
+                currentIdentity, version)).toBe(false);
+        }
         expect(requiresTenantRepoCheckpointRevalidation({
             ...completeState,
             extractionIdentity: undefined
@@ -3228,6 +3201,71 @@ test.describe('TenantRepoSyncService (#11790)', () => {
             ...completeState,
             extractionIdentity: 'not-a-digest'
         })).toBe('invalid');
+    });
+
+    test('config renewal retries an unproved epoch, then returns to empty deltas without replaying poison', async () => {
+        const repo = {
+            tenantId: 't1', repoSlug: 'org/config', mirrorRoot, cloneUrl: 'https://example.invalid/config.git',
+            extractionIdentity: TEST_EXTRACTION_IDENTITY, tenantConfigVersion: 1
+        };
+        const bases = [], replay = [], build = makeFakeEnvelopeBuilder({includeManifest: true});
+        const checkpoint = async () => (await fs.readJson(revisionsFile)).revisions['t1/org/config'];
+        const service = makeFakeIngestionService({
+            summaryFactory(payload, controls) {
+                replay.push(controls.replayEmbeddingPoison === true);
+                return {ingested: payload.files.length, deleted: 0, errors: []};
+            }
+        });
+        const run = () => TenantRepoSyncService.runTask({
+            reason                       : 'periodic-sweep:60000',
+            taskStateService             : createTaskStateService(),
+            tenantReposConfig            : {tenantRepos: [repo]},
+            gitMirror                    : makeFakeGitMirror(),
+            knowledgeBaseIngestionService: service,
+            revisionsFilePath            : revisionsFile,
+            seedBootstrap                : false,
+            globalCadenceMs              : 0,
+            jitterRatio                  : 0,
+            envelopeBuilder              : async args => {
+                bases.push(args.lastIngestedRev);
+                const full = await build(args);
+                return args.lastIngestedRev ? {...full, files: [], manifestSnapshot: null} : full;
+            }
+        });
+
+        await provisionMirrorDir(repo);
+        expect((await run()).status).toBe('completed');
+        const prior = await checkpoint();
+        expect((await run()).status).toBe('completed');
+
+        // Crash after graph commit. The recovered receipt has the right digest but an older config.
+        const write = TenantRepoSyncService.writePersistedRevisions;
+        repo.tenantConfigVersion = 2;
+        try {
+            TenantRepoSyncService.writePersistedRevisions = async () => { throw Error('checkpoint unavailable'); };
+            expect((await run()).status).toBe('failed');
+        } finally {
+            TenantRepoSyncService.writePersistedRevisions = write;
+        }
+        expect((await checkpoint()).tenantConfigVersion).toBe(1);
+        const interrupted = (await service.getTenantManifest(repo)).materializationReceipt;
+        expect(interrupted.tenantConfigVersion).toBe(2);
+
+        repo.tenantConfigVersion = 3;
+        expect((await run()).status).toBe('completed');
+        const repaired = await checkpoint();
+        expect(repaired.tenantConfigVersion).toBe(3);
+        expect(repaired.lastCommittedMaterializationAttemptId).not.toBe(interrupted.attemptId);
+        expect(repaired.lastCommittedMaterializationAttemptId).not.toBe(prior.lastCommittedMaterializationAttemptId);
+        expect((await run()).status).toBe('completed');
+        expect(bases).toEqual([null, prior.lastIngestedRev, null, null, prior.lastIngestedRev]);
+        expect(replay).toEqual([false, false, false, false, false]);
+
+        // A held checkpoint describes the previous successful pass while this run is deferred.
+        repo.tenantConfigVersion = 4;
+        service.ingestSourceFiles = async () => ({errors: [{code: 'KB_VECTOR_EMBED_PROVIDER_TIMEOUT'}]});
+        expect((await run()).details.repos[0]).toMatchObject({status: 'deferred', checkpointStatus: 'complete'});
+        expect((await checkpoint()).tenantConfigVersion).toBe(3);
     });
 
     test('same-SHA hierarchy-resolver version change forces full replay and commits matching proof', async () => {
@@ -3260,7 +3298,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                 }
             }),
             envelopeCalls   = [];
-        let extractionSnapshot = null;
+        const service = makeFakeIngestionService();
 
         await provisionMirrorDir({tenantId: 't1', repoSlug});
         await fs.writeJson(revisionsFile, {revisions: {
@@ -3303,27 +3341,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                     }
                 };
             },
-            knowledgeBaseIngestionService: {
-                async getTenantManifest() {
-                    return {materializationReceipt: extractionSnapshot?.proof || null, extractionSnapshot}
-                },
-                async ingestSourceFilesForTenantSync(payload) {
-                    const proof = {
-                        ...payload.materializationAttempt,
-                        envelopeDigest: createTenantRepoMaterializationDigest(payload),
-                        recordedAt    : Date.now()
-                    };
-
-                    extractionSnapshot = {
-                        yieldedSourcePaths: payload.manifestSnapshot.yieldedSourcePaths,
-                        extractionIdentity: payload.extractionIdentity,
-                        proof,
-                        updatedAt         : Date.now()
-                    };
-
-                    return {ingested: 1, deleted: 0, errors: [], materializationReceipt: proof}
-                }
-            },
+            knowledgeBaseIngestionService: service,
             onlyRepoSlugs    : [repoSlug],
             revisionsFilePath: revisionsFile
         });
@@ -3337,6 +3355,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
 
         expect(persisted.lastIngestedRev).toBe('same-sha');
         expect(persisted.extractionIdentity).toBe(currentIdentity);
+        const {extractionSnapshot} = await service.getTenantManifest({tenantId: 't1', repoSlug});
         expect(persisted.lastCommittedMaterializationAttemptId).toBe(extractionSnapshot.proof.attemptId);
 
         const currency = diffTenantExtractionIdentity({
@@ -3561,108 +3580,39 @@ test.describe('TenantRepoSyncService (#11790)', () => {
             .not.toBe(retryAttemptId);
     });
 
-    test('POSITIVE CONTROL — declared paths with NO effect and NO explanation still fails', async () => {
-        // The defect the guard exists for, and the arm that makes the case above meaningful: paths were
-        // declared, nothing landed, and nothing reported why. Without this assertion, "an empty
-        // materialization completes" is indistinguishable from having disabled the guard.
-        const
-            taskStateService = createTaskStateService(),
-            repoSlug         = 'org/silent-drop';
+    // A silent drop and a refusal of every oversized chunk both report zero effect. Only
+    // the latter has a known explanation. Persist the distinction through the same fixture.
+    for (const [label, skippedOversized, expectedCode] of [
+        ['silent drop', 0, 'KB_TENANT_REPO_SYNC_EMPTY_MATERIALIZATION'],
+        ['all chunks oversized', 1, 'KB_TENANT_REPO_SYNC_CONTENT_NOT_EMBEDDABLE']
+    ]) {
+        test(`declared content with no effect fails with the right cause: ${label}`, async () => {
+            const repoSlug = 'org/no-effect';
 
-        await fs.writeJson(revisionsFile, {revisions: {}});
-        await provisionMirrorDir({tenantId: 't1', repoSlug});
-
-        const result = await TenantRepoSyncService.runTask({
-            reason           : 'manual',
-            taskStateService,
-            tenantReposConfig: {tenantRepos: [{
-                tenantId          : 't1', repoSlug, mirrorRoot,
-                cloneUrl          : 'https://example.invalid/silent.git',
-                extractionIdentity: TEST_EXTRACTION_IDENTITY
-            }]},
-            gitMirror      : makeFakeGitMirror(),
-            envelopeBuilder: async args => ({
-                tenantId          : args.tenantId,
-                repoSlug          : args.repoSlug,
-                files             : [{sourcePath: 'a.txt'}],
-                headRevision      : 'sha-silent-head',
-                extractionIdentity: TEST_EXTRACTION_IDENTITY,
-                manifestSnapshot  : {
-                    repoSlug          : args.repoSlug,
-                    pathsAfterPush    : ['a.txt'],
-                    yieldedSourcePaths: ['a.txt'],
+            await provisionMirrorDir({tenantId: 't1', repoSlug});
+            const result = await TenantRepoSyncService.runTask({
+                reason           : 'manual',
+                taskStateService : createTaskStateService(),
+                tenantReposConfig: {tenantRepos: [{
+                    tenantId: 't1', repoSlug, mirrorRoot, cloneUrl: 'https://example.invalid/no-effect.git',
                     extractionIdentity: TEST_EXTRACTION_IDENTITY
-                }
-            }),
-            knowledgeBaseIngestionService: makeFakeIngestionService({
-                summaryFactory: () => ({ingested: 0, deleted: 0, errors: []})
-            }),
-            onlyRepoSlugs    : [repoSlug],
-            fullReplay       : true,
-            revisionsFilePath: revisionsFile
+                }]},
+                gitMirror                    : makeFakeGitMirror(),
+                envelopeBuilder              : makeFakeEnvelopeBuilder({includeManifest: true}),
+                knowledgeBaseIngestionService: makeFakeIngestionService({
+                    summaryFactory: () => ({ingested: 0, deleted: 0, skippedOversized, errors: []})
+                }),
+                onlyRepoSlugs    : [repoSlug],
+                fullReplay       : true,
+                revisionsFilePath: revisionsFile
+            });
+
+            expect(result.status).toBe('failed');
+            expect(result.details.repos[0].lastErrorCode).toBe(expectedCode);
+            expect(TENANT_REPO_SYNC_ERROR_CODES).toContain(expectedCode);
+            expect((await fs.readJson(revisionsFile)).revisions[`t1/${repoSlug}`].lastErrorCode).toBe(expectedCode);
         });
-
-        expect(result.status).toBe('failed');
-        expect(result.details.repos[0].lastErrorCode).toBe('KB_TENANT_REPO_SYNC_EMPTY_MATERIALIZATION');
-    });
-
-    test('every chunk OVERSIZED is not an empty materialization — the code must not say nothing arrived', async () => {
-        // `summary.ingested = embeddableChunks.length` and an oversized chunk increments
-        // `skippedOversized` instead of joining that array, so a repo whose every chunk exceeds the
-        // embedding safe band reports `ingested: 0, skippedOversized: N`. `hasEffect` is false, so the
-        // guard raises EMPTY_MATERIALIZATION — telling the operator that nothing arrived and the embed
-        // stage is where to look, when everything arrived and was refused before the provider for a
-        // reason already logged per chunk. Re-ingesting cannot help: the chunks are the same size.
-        //
-        // This asserts only what the code must NOT say. Which code it SHOULD carry, and whether this
-        // case commits or fails, is the open decision on the ticket.
-        const
-            taskStateService = createTaskStateService(),
-            repoSlug         = 'org/all-oversized';
-
-        await fs.writeJson(revisionsFile, {revisions: {}});
-        await provisionMirrorDir({tenantId: 't1', repoSlug});
-
-        const result = await TenantRepoSyncService.runTask({
-            reason           : 'manual',
-            taskStateService,
-            tenantReposConfig: {tenantRepos: [{
-                tenantId          : 't1', repoSlug, mirrorRoot,
-                cloneUrl          : 'https://example.invalid/oversized.git',
-                extractionIdentity: TEST_EXTRACTION_IDENTITY
-            }]},
-            gitMirror      : makeFakeGitMirror(),
-            envelopeBuilder: async args => ({
-                tenantId          : args.tenantId,
-                repoSlug          : args.repoSlug,
-                files             : [{sourcePath: 'huge.txt'}],
-                headRevision      : 'sha-oversized-head',
-                extractionIdentity: TEST_EXTRACTION_IDENTITY,
-                manifestSnapshot  : {
-                    repoSlug          : args.repoSlug,
-                    pathsAfterPush    : ['huge.txt'],
-                    yieldedSourcePaths: ['huge.txt'],
-                    extractionIdentity: TEST_EXTRACTION_IDENTITY
-                }
-            }),
-            knowledgeBaseIngestionService: makeFakeIngestionService({
-                summaryFactory: () => ({ingested: 0, deleted: 0, skippedOversized: 1, errors: []})
-            }),
-            onlyRepoSlugs    : [repoSlug],
-            fullReplay       : true,
-            revisionsFilePath: revisionsFile
-        });
-
-        // Both halves. The negative alone would pass against any code at all, including one produced by
-        // an unrelated crash upstream of the guard.
-        expect(result.details.repos[0].lastErrorCode)
-            .not.toBe('KB_TENANT_REPO_SYNC_EMPTY_MATERIALIZATION');
-        expect(result.details.repos[0].lastErrorCode)
-            .toBe('KB_TENANT_REPO_SYNC_CONTENT_NOT_EMBEDDABLE');
-        // The code has to survive the persistence boundary, which is the entire reason it is a code
-        // rather than a field on the existing one.
-        expect(TENANT_REPO_SYNC_ERROR_CODES).toContain('KB_TENANT_REPO_SYNC_CONTENT_NOT_EMBEDDABLE');
-    });
+    }
 
     test('delete-only full replay settles an unacknowledged receipt after checkpoint-write failure exactly once (#16045)', async () => {
         const
@@ -5052,26 +5002,8 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                 cloneUrl          : `https://github.com/neomjs/${repoSlug}.git`,
                 extractionIdentity: TEST_EXTRACTION_IDENTITY
             }))},
-            gitMirror      : makeFakeGitMirror(),
-            envelopeBuilder: async args => {
-                envelopeCalls.push({op: 'buildIngestEnvelope', args});
-
-                return {
-                    tenantId          : args.tenantId,
-                    repoSlug          : args.repoSlug,
-                    files             : [{sourcePath: 'fake.txt', repoSlug: args.repoSlug, content: 'x'}],
-                    deleted           : [],
-                    headRevision      : `sha-head-${args.repoSlug}`,
-                    extractionIdentity: TEST_EXTRACTION_IDENTITY,
-                    manifestSnapshot  : {
-                        repoSlug          : args.repoSlug,
-                        pathsAfterPush    : ['fake.txt'],
-                        yieldedSourcePaths: ['fake.txt'],
-                        extractionIdentity: TEST_EXTRACTION_IDENTITY
-                    },
-                    ...(args.lastIngestedRev ? {baseRevision: args.lastIngestedRev} : {})
-                };
-            },
+            gitMirror                    : makeFakeGitMirror(),
+            envelopeBuilder              : makeFakeEnvelopeBuilder({captureCalls: envelopeCalls, includeManifest: true}),
             knowledgeBaseIngestionService: makeFakeIngestionService(),
             revisionsFilePath            : revisionsFile,
             globalCadenceMs              : 0,
@@ -5114,6 +5046,18 @@ test.describe('TenantRepoSyncService (#11790)', () => {
 
         persisted = await fs.readJson(revisionsFile);
         expect(persisted.revisions['t1/org/legacy-c'].ingestContractVersion).toBe(TENANT_REPO_INGEST_CONTRACT_VERSION);
+
+        // A graph upgrade must share the same two-slot cap. The next sweep gives the two
+        // deferred siblings their turn while the renewed pair go back to incremental work.
+        for (const repo of options.tenantReposConfig.tenantRepos) repo.tenantConfigVersion = 2;
+        for (const deferred of [2, 0]) {
+            envelopeCalls.length = 0;
+            const renewal = await TenantRepoSyncService.runTask(options);
+            expect(renewal.details.revalidationDeferredCount).toBe(deferred);
+            expect(envelopeCalls.filter(call => call.args.lastIngestedRev === null)).toHaveLength(2);
+        }
+        const {revisions} = await fs.readJson(revisionsFile);
+        expect(Object.values(revisions).map(state => state.tenantConfigVersion)).toEqual([2, 2, 2, 2]);
     });
 
     test('admitted legacy replay gets the semaphore before a slow current repo across repeated sweeps (#15761)', async () => {

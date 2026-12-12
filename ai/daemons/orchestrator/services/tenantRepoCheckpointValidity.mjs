@@ -151,6 +151,8 @@ export function normalizeTenantRepoCheckpointState(value) {
         // the caller compares that null against the current executable identity before selecting
         // an incremental base.
         extractionIdentity: normalizeExtractionIdentity(value.extractionIdentity),
+        ...(Number.isSafeInteger(value.tenantConfigVersion) && value.tenantConfigVersion > 0
+            ? {tenantConfigVersion: value.tenantConfigVersion} : {}),
         // The retained failure cause. Absent on records written before it existed, which normalizes to
         // null rather than dropping the record — a missing reason is not a malformed checkpoint.
         // `lastAccessCode` carries the DISCRIMINATING cause (under-scoped credential vs rejected
@@ -492,9 +494,10 @@ export function classifyTenantRepoCheckpoint(state) {
  *
  * @param {Object|null} state Normalized persisted checkpoint state.
  * @param {String|null} [currentExtractionIdentity] Current server-derived profile identity.
+ * @param {Number} [configVersion] Graph version whose active rows need a current stamp.
  * @returns {Boolean}
  */
-export function requiresTenantRepoCheckpointRevalidation(state, currentExtractionIdentity = null) {
+export function requiresTenantRepoCheckpointRevalidation(state, currentExtractionIdentity = null, configVersion = 0) {
     const status = classifyTenantRepoCheckpoint(state);
 
     if (
@@ -506,9 +509,12 @@ export function requiresTenantRepoCheckpointRevalidation(state, currentExtractio
 
     const current = normalizeExtractionIdentity(currentExtractionIdentity);
 
-    return status === TenantRepoCheckpointStatus.COMPLETE
-        && Boolean(current)
-        && normalizeTenantRepoCheckpointState(state)?.extractionIdentity !== current;
+    // A positive version also covers older checkpoints without a stamp. YAML and defaults
+    // have no config-expiry signal and keep their incremental base.
+    return status === TenantRepoCheckpointStatus.COMPLETE && (
+        (current && state.extractionIdentity !== current)
+        || (Number.isSafeInteger(configVersion) && configVersion > 0 && state.tenantConfigVersion !== configVersion)
+    );
 }
 
 /**

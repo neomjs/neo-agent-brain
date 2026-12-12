@@ -1756,6 +1756,15 @@ test.describe('IngestionService.ingestSourceFiles', () => {
         const result = await Service.ingestSourceFilesForTenantSync({...payload, files: [{parsedChunks: [stale]}]});
 
         expect(result.errors[0]?.code).toBe('KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH');
+        // Same profile, newer config. A delayed versioned attempt must stop before any writes,
+        // including if the second config lookup fails and would otherwise fall back to zero.
+        const attempt = {...payload, extractionIdentity: profile.extractionIdentity,
+            materializationAttempt: {attemptId: 'a'.repeat(32), ingestContractVersion: 2, tenantConfigVersion: 6}};
+        for (const resolve of [Service.getTenantConfig, async () => { throw Error('graph unavailable'); }]) {
+            Service.getTenantConfig = resolve;
+            const rejected = await Service.ingestSourceFilesForTenantSync(attempt);
+            expect(rejected.errors[0]?.code).toBe('KB_INGEST_ENVELOPE_CONFIG_MISMATCH');
+        }
         expect(vectorCalls).toHaveLength(3);
     });
 
@@ -2776,18 +2785,18 @@ test.describe('IngestionService.listConfiguredTenantRepos (#12145)', () => {
         });
     }
 
-    function seedGraphConfig(tenantId, tenantRepos) {
+    function seedGraphConfig(tenantId, tenantRepos, version = 0) {
         graphStub.store.set(`kb-config:${tenantId}`, {
             id        : `kb-config:${tenantId}`,
             type      : 'KnowledgeBaseTenantConfig',
-            properties: {tenantId, tenantRepos, visibility: 'team'}
+            properties: {tenantId, tenantRepos, version, visibility: 'team'}
         });
     }
 
     test('flattens per-tenant yaml-tier tenantRepos across tenants and stamps tenantId', async () => {
         setBootstrapDocument({
             tenants: {
-                'tenant-a': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/a.git', credentialRef: 'env:A'}]},
+                'tenant-a': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/a.git', credentialRef: 'env:A', tenantConfigVersion: 99}]},
                 'tenant-b': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/b.git', credentialRef: 'env:B'}]}
             }
         });
@@ -2795,6 +2804,7 @@ test.describe('IngestionService.listConfiguredTenantRepos (#12145)', () => {
         const {tenantRepos, configDiagnostics} = await Service.listConfiguredTenantRepos();
 
         expect(tenantRepos).toHaveLength(2);
+        expect(tenantRepos.find(repo => repo.tenantId === 'tenant-a')).not.toHaveProperty('tenantConfigVersion');
         expect(tenantRepos.find(r => r.tenantId === 'tenant-a')).toMatchObject({
             cloneUrl: 'https://github.com/neomjs/a.git', credentialRef: 'env:A', repoSlug: 'github.com/neomjs/a', configTier: 'yaml'
         });
@@ -2813,7 +2823,7 @@ test.describe('IngestionService.listConfiguredTenantRepos (#12145)', () => {
     });
 
     test('graph-node tier wins WHOLESALE over yaml for the same tenant (no within-tenant merge)', async () => {
-        seedGraphConfig('tenant-a', [{cloneUrl: 'https://github.com/neomjs/graph.git', credentialRef: 'env:G'}]);
+        seedGraphConfig('tenant-a', [{cloneUrl: 'https://github.com/neomjs/graph.git', credentialRef: 'env:G', tenantConfigVersion: 99}], 7);
         setBootstrapDocument({
             tenants: {'tenant-a': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/yaml.git', credentialRef: 'env:Y'}]}}
         });
@@ -2822,7 +2832,7 @@ test.describe('IngestionService.listConfiguredTenantRepos (#12145)', () => {
 
         expect(tenantRepos).toHaveLength(1);
         expect(tenantRepos[0]).toMatchObject({
-            tenantId: 'tenant-a', cloneUrl: 'https://github.com/neomjs/graph.git', credentialRef: 'env:G', configTier: 'graph'
+            tenantId: 'tenant-a', cloneUrl: 'https://github.com/neomjs/graph.git', credentialRef: 'env:G', configTier: 'graph', tenantConfigVersion: 7
         });
     });
 
