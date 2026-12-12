@@ -21,7 +21,6 @@ import {
     SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
     buildRotationEnvelope,
     isPreActivationSystemEventsFailure,
-    isPreKeystrokeFailure,
     isPreSessionFailure
 } from '../../../../../../ai/daemons/wake/sessionRotation.mjs';
 
@@ -140,7 +139,6 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
             .toBeLessThan(bundleScript.indexOf('set savedClipboard'));
 
         expect(isPreActivationSystemEventsFailure(PRE_ACTIVATION_600)).toBe(true);
-        expect(isPreKeystrokeFailure(PRE_ACTIVATION_600)).toBe(true);
         expect(isPreSessionFailure(PRE_ACTIVATION_600)).toBe(true);
 
         const logs         = [];

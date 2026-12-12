@@ -21,7 +21,6 @@ import {
     evaluateHumanInput,
     hasReceiptIdentity,
     isHumanInputDefer,
-    isPreKeystrokeFailure,
     isPreSessionFailure,
     isRotationExpired,
     isSessionRotation,
@@ -113,9 +112,9 @@ test.describe('ai/daemons/wake/sessionRotation — the contract', () => {
         expect(rotationPrompt(rotationEnvelope({payload: {}}))).toBeNull()
     });
 
-    test('a rotation types at a 3 s pause, not a quiet minute, and an unreadable clock defers', () => {
-        expect(evaluateHumanInput(3_000)).toEqual({action: 'type'});
-        expect(evaluateHumanInput(2_999)).toEqual({action: 'defer', reason: HUMAN_INPUT_ACTIVE});
+    test('a rotation types at a 15 s pause, longer than its own typing, and an unreadable clock defers', () => {
+        expect(evaluateHumanInput(15_000)).toEqual({action: 'type'});
+        expect(evaluateHumanInput(14_999)).toEqual({action: 'defer', reason: HUMAN_INPUT_ACTIVE});
         expect(evaluateHumanInput(null)).toEqual({action: 'defer', reason: HUMAN_INPUT_UNKNOWN});
         expect(isHumanInputDefer(HUMAN_INPUT_ACTIVE)).toBe(true);
         expect(isHumanInputDefer(HUMAN_INPUT_UNKNOWN)).toBe(true);
@@ -192,20 +191,32 @@ test.describe('ai/daemons/wake/sessionRotation — the contract', () => {
         expect(buildRotationEnvelope(base).payload).not.toHaveProperty('holdUntil')
     });
 
-    test('#1770 (Emmy\'s Round 1): a lost front before Cmd+N opened nothing; the holder and cutoff refusals stay final', () => {
-        expect(isPreSessionFailure('4154:4160: execution error: Target app lost frontmost status after activation (-2700)')).toBe(true);
-        expect(isPreSessionFailure('execution error: Target app lost frontmost status before fresh session (-2700)')).toBe(true);
+    test('a front lost at any check before the prompt\'s Return started no session; the checks after it and every refusal stay final', () => {
+        // The phases come from the script itself, so a check added later is classified here too.
+        const lines = buildOsascriptArgs({
+            appName             : 'Claude', digest: 'boot', instancePid: 4242, tabShortcut: '3', focusSeedSequence: 'r-undo',
+            freshSessionShortcut: 'n', freshSessionCutoffSec: 1763247600, freshSessionModel: 'claude-opus-5-5'
+        }).map(String);
+
+        const submit = lines.lastIndexOf('      key code 36'),
+              checks = lines.flatMap((line, index) => {
+                  const phase = line.match(/my assertTargetFrontmost\(.*"([^"]+)"\)$/)?.[1];
+                  return phase ? [{phase, early: index < submit}] : []
+              });
+
+        expect([...new Set(checks.filter(check => check.early).map(check => check.phase))]).toEqual([
+            'after activation', 'before fresh session', 'after fresh session', 'before prompt clear',
+            'before wake clipboard set', 'before wake paste', 'before model command', 'after model command'
+        ]);
+
+        for (const {phase, early} of checks) {
+            expect(isPreSessionFailure(`5129:5135: execution error: Target app lost frontmost status ${phase} (-2700)`), phase).toBe(early)
+        }
+
         expect(isPreSessionFailure('execution error: Seat holder changed before the fresh session (-2700)')).toBe(false);
         expect(isPreSessionFailure('execution error: Rotation deadline passed before the fresh session (-2700)')).toBe(false);
-        expect(isPreSessionFailure('execution error: Target app lost frontmost status before prompt clear (-2700)')).toBe(false);
+        expect(isPreSessionFailure('execution error: Exact target process changed before prompt clear (-2700)')).toBe(false);
         expect(isPreSessionFailure(undefined)).toBe(false)
-    });
-
-    test('only a failure in the activation phase typed nothing', () => {
-        // Grace's 21:04Z rotation, verbatim from the receiver's record.
-        expect(isPreKeystrokeFailure('4154:4160: execution error: Target app lost frontmost status after activation (-2700)')).toBe(true);
-        expect(isPreKeystrokeFailure('execution error: Target app lost frontmost status before prompt clear (-2700)')).toBe(false);
-        expect(isPreKeystrokeFailure(undefined)).toBe(false)
     });
 
     test('the idle clock is read from IOHIDSystem without a grant', () => {
@@ -273,18 +284,31 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
         expect(typedPaste(calls)).toHaveLength(0)
     });
 
-    test('a window that loses the front before the first keystroke defers the rotation; a later loss fails it', async () => {
-        const run = message => dispatchLocalWake(rotationRecord(), quietEffects({
-            spawnAsync: async (command, args) => {
-                if (args.some(arg => String(arg).includes('keystroke "v"'))) throw new Error(message);
-                return ''
-            }
-        }));
+    test('a window that loses the front before the prompt\'s Return defers the rotation, as a lock when one took it; a refusal fails it', async () => {
+        let   locked = false;
+        const run    = (message, lockInScript) => {
+            locked = false;
 
-        expect(await run('4154:4160: execution error: Target app lost frontmost status after activation (-2700)'))
-            .toEqual({outcome: 'deferred', outcomeReason: ROTATION_ACTIVATION_LOST});
-        expect(await run('execution error: Target app lost frontmost status before wake paste (-2700)'))
-            .toMatchObject({outcome: 'failed'})
+            return dispatchLocalWake(rotationRecord(), quietEffects({
+                readScreenLocked: () => locked,
+                spawnAsync      : async (command, args) => {
+                    if (args.some(arg => String(arg).includes('keystroke "v"'))) {
+                        locked = lockInScript;
+                        throw new Error(`5129:5135: execution error: ${message} (-2700)`)
+                    }
+                    return ''
+                }
+            }))
+        };
+
+        for (const phase of ['after activation', 'before fresh session', 'before prompt clear', 'before wake paste']) {
+            const lost = `Target app lost frontmost status ${phase}`;
+
+            expect(await run(lost, false), phase).toEqual({outcome: 'deferred', outcomeReason: ROTATION_ACTIVATION_LOST});
+            expect(await run(lost, true),  phase).toEqual({outcome: 'deferred', outcomeReason: ROTATION_SCREEN_LOCKED})
+        }
+
+        expect(await run('Seat holder changed before the fresh session', false)).toMatchObject({outcome: 'failed'})
     });
 
     test('#1770 (Emmy\'s Round 1): a lock that engages while the pid is resolved defers the rotation without a keystroke', async () => {
@@ -298,47 +322,6 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
 
         expect(result).toEqual({outcome: 'deferred', outcomeReason: ROTATION_SCREEN_LOCKED});
         expect(typedPaste(calls)).toHaveLength(0)
-    });
-
-    test('#1770 (Emmy\'s Round 1): a lock seen after a failed activation defers as a lock; after a keystroke the failure stands', async () => {
-        let   locked = false;
-        const run    = message => dispatchLocalWake(rotationRecord(), quietEffects({
-            readScreenLocked: () => locked,
-            spawnAsync      : async (command, args) => {
-                if (args.some(arg => String(arg).includes('keystroke "v"'))) { locked = true; throw new Error(message) }
-                return ''
-            }
-        }));
-
-        expect(await run('4154:4160: execution error: Target app lost frontmost status after activation (-2700)'))
-            .toEqual({outcome: 'deferred', outcomeReason: ROTATION_SCREEN_LOCKED});
-
-        locked = false;
-
-        // Past the activation a key may already be out, so the failure is not turned into a retry.
-        expect(await run('execution error: Target app lost frontmost status before wake paste (-2700)'))
-            .toMatchObject({outcome: 'failed'})
-    });
-
-    test('#1770 (Emmy\'s Round 1): a front lost right before Cmd+N defers the rotation, as a lock when the script ran into one', async () => {
-        let   locked = false, lockInScript = false;
-        const run    = () => dispatchLocalWake(rotationRecord(), quietEffects({
-            readScreenLocked: () => locked,
-            spawnAsync      : async (command, args) => {
-                if (args.some(arg => String(arg).includes('keystroke "v"'))) {
-                    locked = lockInScript;
-                    throw new Error('5120:5126: execution error: Target app lost frontmost status before fresh session (-2700)')
-                }
-                return ''
-            }
-        }));
-
-        // Only the tab shortcut preceded the check, and it opens no session, so asking again is safe.
-        expect(await run()).toEqual({outcome: 'deferred', outcomeReason: ROTATION_ACTIVATION_LOST});
-
-        lockInScript = true;
-
-        expect(await run()).toEqual({outcome: 'deferred', outcomeReason: ROTATION_SCREEN_LOCKED})
     });
 
     test('#1770 (Emmy\'s Round 1): the adapter hands the script the record\'s own deadline, not the time left', async () => {
@@ -547,13 +530,14 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
             .toEqual({outcome: 'failed', outcomeReason: 'session-rotate-unsupported-adapter:tmux'})
     });
 
-    test('a wake keeps its keystrokes: the fresh-session step adds exactly two lines', () => {
+    test('a wake keeps its keystrokes: the fresh-session step adds exactly Cmd+N, its wait and a front check before the next key', () => {
         const wake     = buildOsascriptArgs({appName: 'Claude', digest: 'wake', instancePid: 4242, tabShortcut: '3'}),
               rotation = buildOsascriptArgs({appName: 'Claude', digest: 'wake', instancePid: 4242, tabShortcut: '3', freshSessionShortcut: 'n'}),
               fresh    = rotation.indexOf('      keystroke "n" using command down');
 
         expect(wake.some(arg => String(arg).includes('keystroke "n"'))).toBe(false);
-        expect([...rotation.slice(0, fresh - 1), ...rotation.slice(fresh + 3)]).toEqual(wake)
+        expect(rotation[fresh + 4]).toContain('"after fresh session"');
+        expect([...rotation.slice(0, fresh - 1), ...rotation.slice(fresh + 5)]).toEqual(wake)
     });
 
     test('a rotation with a recorded model types /model <id> after the draft is cut and before the prompt is pasted, and nothing else changes', () => {
@@ -569,7 +553,10 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
         expect(model).toBeLessThan(lines.indexOf('      keystroke "v" using command down'));
         expect(lines[model - 2]).toBe('      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before model command")');
         expect(lines[model + 4]).toBe('      key code 36');
-        expect([...lines.slice(0, model - 3), ...lines.slice(model + 7)]).toEqual(plain)
+        // The prompt is pasted right after a front check, never blind behind the command's own wait.
+        expect(lines[model + 8]).toBe('      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "after model command")');
+        expect(lines[model + 10]).toBe('      keystroke "v" using command down');
+        expect([...lines.slice(0, model - 3), ...lines.slice(model + 9)]).toEqual(plain)
     });
 
     test('the adapter reads the last-run model from the seat\'s own instance home, for a Claude rotation addressed by it', async () => {
@@ -824,14 +811,41 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
         }
     });
 
-    test('a lost activation is asked again, like a person at the keyboard', async () => {
-        const quick = rotationReceiver([{outcome: 'deferred', outcomeReason: ROTATION_ACTIVATION_LOST}], {rotationRetryMs: 20});
+    test('a front lost after Cmd+N is asked again through the real adapter, and the next attempt delivers; a window that keeps losing it fails', async () => {
+        const attempt = async losses => {
+            let typed = 0;
 
-        await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: rotationEnvelope()});
-        await quick.drain();
+            const eventId = `session-rotate:MESSAGE:lost-${losses}`,
+                  key     = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId}),
+                  quick   = rotationReceiver([], {
+                      rotationRetryMs: 20,
+                      dispatch       : record => dispatchLocalWake(record, quietEffects({
+                          spawnAsync: async (command, args) => {
+                              if (args.some(arg => String(arg).includes('keystroke "v"')) && ++typed <= losses) {
+                                  throw new Error('5129:5135: execution error: Target app lost frontmost status before prompt clear (-2700)')
+                              }
+                              return ''
+                          }
+                      }))
+                  });
 
-        await expect.poll(async () => (await state.read(rotationKey)).state, {timeout: 2_000}).toBe('delivered');
-        expect(dispatched).toHaveLength(2)
+            await state.accept({
+                subscriptionId: 'WAKE_SUB:rotate',
+                eventId,
+                envelope      : rotationEnvelope({eventId, payload: {...rotationEnvelope().payload, receiptMessageId: `MESSAGE:lost-${losses}`}}),
+                route         : manifest.routes['WAKE_SUB:rotate']
+            });
+            await quick.drain();
+            await expect.poll(async () => (await state.read(key)).state, {timeout: 2_000}).toMatch(/^(delivered|failed)$/);
+
+            return {record: await state.read(key), typed}
+        };
+
+        expect(await attempt(1)).toMatchObject({typed: 2, record: {state: 'delivered', frontLostCount: 1}});
+        expect(await attempt(ROTATION_MAX_ACTIVATION_LOSSES)).toMatchObject({
+            typed : ROTATION_MAX_ACTIVATION_LOSSES,
+            record: {state: 'failed', outcomeReason: ROTATION_FRONT_LOST, frontLostCount: ROTATION_MAX_ACTIVATION_LOSSES}
+        })
     });
 
     const heldEnvelope = () => rotationEnvelope({

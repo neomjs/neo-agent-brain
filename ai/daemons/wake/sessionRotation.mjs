@@ -16,9 +16,10 @@
  * plane's signed hold it waits for that opening until the hold ends ({@link rotationDeadline}), because
  * nothing a shorter bound guards is left: the plane holds the seat's wakes, so none reach the session that
  * ended, and a session someone starts by hand claims the seat on its first prompt, which the holder fence
- * reads right before Cmd+N. A shorter bound only loses the rotation to a host that stays busy past it. Lost
- * activations are capped instead ({@link ROTATION_MAX_ACTIVATION_LOSSES}): each one took the front from
- * whatever a person had open. An envelope without a valid hold keeps {@link ROTATION_MAX_AGE_MS}.
+ * reads right before Cmd+N. A shorter bound only loses the rotation to a host that stays busy past it. A lost
+ * front is asked again too, since no session exists yet ({@link isPreSessionFailure}), but only
+ * {@link ROTATION_MAX_ACTIVATION_LOSSES} times: each attempt takes the front from whatever a person has open.
+ * An envelope without a valid hold keeps {@link ROTATION_MAX_AGE_MS}.
  *
  * Pure (no fs, spawn or timers), so Memory Core, the manifest builder, the receiver and its adapters
  * share one fact set without widening any of their dependency closures. The rotation lane and the wake
@@ -50,11 +51,12 @@ export const SESSION_ROTATE_EVENT_TYPE = 'session/rotate';
 export const WAKE_DIGEST_EVENT_TYPE = 'wake/digest';
 
 /**
- * How long the host's keyboard and pointer must be untouched before a rotation types: a pause between
- * bursts, so the activation never takes focus from a person mid-keystroke.
+ * How long the host's keyboard and pointer must be untouched before a rotation types. It outlasts the typing,
+ * about six seconds from the activation to the prompt's Return, so a person pausing at work rarely takes the
+ * front back halfway.
  * @type {Number}
  */
-export const HUMAN_INPUT_QUIET_MS = 3 * 1000;
+export const HUMAN_INPUT_QUIET_MS = 15 * 1000;
 
 /**
  * How long after its accept the receiver may type a rotation whose envelope carries no valid hold, as from an
@@ -65,8 +67,8 @@ export const HUMAN_INPUT_QUIET_MS = 3 * 1000;
 export const ROTATION_MAX_AGE_MS = 60 * 1000;
 
 /**
- * How many activations may lose the front before a rotation fails ({@link ROTATION_FRONT_LOST}). Each one
- * took the front from whatever a person had open, so a window that cannot keep it is not asked for hours.
+ * How many attempts may lose the front before a rotation fails ({@link ROTATION_FRONT_LOST}). Each one took
+ * the front from whatever a person had open, so a window that cannot keep it is not asked for hours.
  * @type {Number}
  */
 export const ROTATION_MAX_ACTIVATION_LOSSES = 5;
@@ -106,15 +108,15 @@ export const SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION = 'System Events unavai
 export const ROTATION_RETRY_MS = 1000;
 
 /**
- * Defer reason: the seat's window lost the front before its fresh-session keystroke, so nothing opened, and
- * the rotation may ask again up to {@link ROTATION_MAX_ACTIVATION_LOSSES} times.
+ * Defer reason: the seat's window lost the front before the prompt's Return, so no session started, and the
+ * rotation may ask again up to {@link ROTATION_MAX_ACTIVATION_LOSSES} times.
  * @type {String}
  */
 export const ROTATION_ACTIVATION_LOST = 'activation-lost';
 
 /**
  * Failure reason: the seat's window lost the front {@link ROTATION_MAX_ACTIVATION_LOSSES} times, each before
- * its fresh-session keystroke, so nothing opened.
+ * the prompt's Return, so no session started.
  * @type {String}
  */
 export const ROTATION_FRONT_LOST = 'session-rotate-front-lost';
@@ -293,28 +295,16 @@ export function isPreActivationSystemEventsFailure(reason) {
 }
 
 /**
- * @summary Whether a failed delivery script stopped before its first keystroke. Both the pre-activation
- * `System Events` resolution block (`"System Events unavailable before activation"`) and the activation
- * phase (`"after activation"`) precede every keystroke, so such a failure typed nothing.
- * @param {String} [reason] The adapter's `outcomeReason`: the script's error text.
- * @returns {Boolean}
- */
-export function isPreKeystrokeFailure(reason) {
-    const text = String(reason ?? '');
-
-    return /after activation/.test(text) || isPreActivationSystemEventsFailure(text)
-}
-
-/**
- * @summary Whether a failed rotation script stopped before its fresh-session keystroke, so no session opened
- * and asking again opens at most one. Two phases come before Cmd+N: the activation, and the front check right
- * before it (`"before fresh session"`), which only a tab shortcut precedes, and a tab shortcut opens nothing.
- * The holder and cutoff refusals say `"before the fresh session"` and stay final.
+ * @summary Whether a failed rotation script stopped before its prompt's Return, so no session started and
+ * asking again starts at most one. Cmd+N only shows an empty composer: Claude creates a session with its first
+ * prompt. Every front check precedes that Return except the two that restore a person's draft. The holder and
+ * cutoff refusals, and a seat process that changed, stay final.
  * @param {String} [reason] The adapter's `outcomeReason`: the script's error text.
  * @returns {Boolean}
  */
 export function isPreSessionFailure(reason) {
-    return isPreKeystrokeFailure(reason) || /before fresh session/.test(String(reason ?? ''))
+    return isPreActivationSystemEventsFailure(reason) ||
+        /lost frontmost status (?!before user input restore)/.test(String(reason ?? ''))
 }
 
 /**
@@ -330,10 +320,9 @@ export const SESSION_ROTATION_REASON = 'sunset_restart';
 export const TERMINAL_ROTATION_STATES = Object.freeze(['completed', 'incomplete', 'refused']);
 
 /**
- * The receiver record states that end a rotation without typing its prompt: `failed` (a script error;
- * past Cmd+N it is never retried, since a retry would open a second session), `skipped` (the seat's
- * window was not resolvable) and `unknown` (the receiver stopped mid-dispatch, or an attempt outlived
- * its timeout and may still have finished).
+ * The receiver record states that end a rotation without typing its prompt: `failed` (a refusal, a script
+ * error, or a front lost too often), `skipped` (the seat's window was not resolvable) and `unknown` (the
+ * receiver stopped mid-dispatch, or an attempt outlived its timeout and may still have finished).
  * @type {String[]}
  */
 export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknown']);
