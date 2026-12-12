@@ -53,15 +53,16 @@ function edge(id, source, target, weight = 1.0, props = {}, type = 'REL') {
 /**
  * Builds a fake `GraphService.db`: a pre-warmed in-memory node/edge Store plus a stubbed
  * `storage.RequestContextService` whose `getAgentIdentityNodeId()` returns `requester.value`.
- * `getAdjacentNodes` is a no-op — every node under test is pre-warmed, simulating the
- * process-wide cache already holding a cross-tenant node.
+ * `getAdjacentNodes` is a no-op and `getNode` reads the map — every node under test is pre-warmed,
+ * simulating the process-wide cache already holding a cross-tenant node.
  */
 function makeFakeDb(nodes, edges = []) {
     const nodeMap = new Map(nodes.map(n => [n.id, n]));
     return {
         getAdjacentNodes() {},
-        nodes: nodeMap,
-        edges: {
+        getNode: id => nodeMap.get(id) ?? null,
+        nodes  : nodeMap,
+        edges  : {
             getByIndex(field, id) {
                 return edges.filter(e => e[field] === id);
             }

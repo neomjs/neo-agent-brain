@@ -2316,7 +2316,7 @@ class GraphService extends Base {
      * @returns {Object|null}
      */
     queryNodeTopology({nodeId, maxDepth = 2} = {}) {
-        const rootNode = this.db.nodes.get(nodeId);
+        const rootNode = this.db.getNode(nodeId);
         if (!rootNode) {
             logger.info(`[GraphService] Node ${nodeId} not found in graph.`);
             return null;
@@ -2447,7 +2447,7 @@ class GraphService extends Base {
         }
 
         // Upsert target node placeholder if it doesn't exist, to prevent getContextFrontier filtering it out
-        if (!this.db.nodes.get(targetNodeId)) {
+        if (!this.db.getNode(targetNodeId)) {
             this.upsertNode({
                 id         : targetNodeId,
                 type       : 'CONTEXT_NODE',

@@ -1179,6 +1179,29 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
         expect(link.source).toBe('RootT');
     });
 
+    test('a node stored before this process started is found by queryNodeTopology and keeps its name in mutateFrontier (#2355)', async () => {
+        const {db}       = GraphService,
+              emptyCache = () => {
+                  db.autoSave = false;
+                  db.edges.clear();
+                  db.nodes.clear();
+                  db.vicinityLoadedNodes.clear();
+                  db.autoSave = true
+              };
+
+        await GraphService.upsertNode({id: 'StoredT', type: 'ISSUE', name: 'Stored title'});
+        await GraphService.upsertNode({id: 'StoredN', name: 'Neighbour'});
+        await GraphService.linkNodes('StoredT', 'StoredN', 'REFERENCES');
+
+        emptyCache();
+        const topology = await GraphService.queryNodeTopology({nodeId: 'StoredT', maxDepth: 1});
+        expect(topology?.nodes.map(({id}) => id)).toEqual(['StoredT', 'StoredN']);
+
+        emptyCache();
+        await GraphService.mutateFrontier({targetNodeId: 'StoredT'});
+        expect(await GraphService.getNode({id: 'StoredT'})).toMatchObject({name: 'Stored title', type: 'ISSUE'})
+    });
+
     test('linkNodes handles WAL-snapshot lag via cache-warm retry mechanism', async () => {
         // We simulate WAL snapshot lag by ensuring the node is NOT in SQLite during the first FK check,
         // but appears in SQLite exactly when the cache-warm mechanism is triggered.
