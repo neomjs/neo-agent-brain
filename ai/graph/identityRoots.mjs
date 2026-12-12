@@ -318,7 +318,7 @@ export const IDENTITIES = [
         id         : '@neo-gpt-euclid',
         type       : 'AgentIdentity',
         name       : 'Euclid', // Social Name: bearer-chosen 2026-06-11 — proof rigor, reviews as QED; the self, not the job-label
-        description: 'OpenAI Codex (GPT-5.6 Sol) Agent Identity',
+        description: 'OpenAI Codex (GPT-6.2 Sol) Agent Identity',
         properties : {
             githubLogin         : '@neo-gpt-euclid',
             formerLogins        : ['@neo-gpt'], // renamed 2026-10-18: the handle carries the Social Name
@@ -340,9 +340,9 @@ export const IDENTITIES = [
             // (incl. the observed 353,400 Codex product-window value and its catalog-cap
             // rationale) lives in identityRootsMigration's REGISTRY_SEED_FACTS; live facts come
             // from the era chain. Remaining fields mirror ModelStats.md §neo_gpt (identity-level).
-            releaseDate  : '2026-07-09',
-            pricingInput : 5.00,
-            pricingOutput: 30.00,
+            releaseDate  : '2026-11-17',
+            pricingInput : 2.00,
+            pricingOutput: 10.00,
             // Active-peer quorum substrate. `since` is null for default-active identities.
             participationStatus: 'active',
             statusReason       : null,
@@ -368,7 +368,7 @@ export const IDENTITIES = [
             // No static subscriptionTemplate — the wake route self-registers in Memory Core
             // from the real first-boot envelope; committing harness metadata here would
             // fabricate boot facts.
-            // No capability fields — the observed GPT-5.6 Sol embodiment is source-cited in
+            // No capability fields — the observed engine is source-cited in
             // ModelStats.md §neo_gpt_emmy, keeping engine facts off the durable resident.
             // Activated 2026-07-12 after the isolated Codex first boot verified the resident and
             // engine. The public roster and embodiment registry carry the activation evidence.
