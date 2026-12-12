@@ -28,6 +28,8 @@ import {
 } from '../../../../../../ai/services/knowledge-base/helpers/embedFailureClassification.mjs';
 import {createTenantRepoMaterializationDigest}
     from '../../../../../../ai/services/knowledge-base/helpers/tenantRepoIngestEnvelopeBuilder.mjs';
+import {diffTenantExtractionIdentity}
+    from '../../../../../../ai/services/knowledge-base/helpers/kbReconciliationEngine.mjs';
 import {
     closeBundlePayload,
     openBundlePayload
@@ -287,6 +289,20 @@ test.describe('IngestionService.ingestSourceFiles', () => {
             expect(partial).toMatchObject({yielded: true, deleted: 0, embeddingsGenerated: 1});
             expect(collection.state.size).toBe(priorIds.length + 1);
             for (const id of priorIds) expect(collection.state.has(id)).toBe(true);
+
+            // The reconciliation pulse can see B's body before either comment. It must preserve
+            // the same rows the writer just kept until a completed profile covers that path.
+            const pathRows = [...collection.state.values()].filter(({metadata: m}) =>
+                m.tenantId === 'tenant-a' && m.repoSlug === 'repo-a' && m.sourcePath === sourcePath
+            );
+            const interrupted = diffTenantExtractionIdentity({
+                tenantId      : 'tenant-a',
+                rows          : pathRows,
+                declaredByRepo: {'repo-a': {extractionIdentity: 'f'.repeat(64)}}
+            });
+
+            expect(interrupted.extractionOrphanCount).toBe(3);
+            expect(interrupted.actionableIds).toEqual([]);
 
             vector.embedChunks = async () => ({
                 embedded: 0, remaining: 0, poisonedChunks: [{chunkId: 'blocked', reasonCode: 'KB_VECTOR_EMBED_UNCLASSIFIED'}]
