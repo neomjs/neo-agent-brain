@@ -576,6 +576,11 @@ by Shape C wake daemon.
      both cursor and source-fact anchors while making the new transport emission distinguishable
 - After resync completes, live notifications resume on the persistent
   session handle.
+- `GraphLog` keeps its newest 5,000,000 rows (`compactGraphLog.mjs`, #2342). The
+  server never learns a client's watermark, so it cannot wait for one. A
+  watermark older than the oldest row gets the answer a watermark-less poll
+  gets: the current unread messages, and the head as the next watermark. Task
+  transitions and heartbeat pulses from the deleted rows are not replayed.
 
 **Why client-driven (rather than server-queue):**
 

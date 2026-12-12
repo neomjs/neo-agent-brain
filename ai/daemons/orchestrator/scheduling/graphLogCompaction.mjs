@@ -1,8 +1,8 @@
 /**
  * @summary Projects task state + config into a due trigger for GraphLog compaction.
  *
- * The orchestrator owns cadence only. Compaction safety, cursor handling, batching,
- * WAL checkpointing, and optional VACUUM behavior remain inside
+ * The orchestrator owns cadence only. The kept tail, batching, WAL checkpointing,
+ * and optional VACUUM behavior remain inside
  * `ai/scripts/maintenance/compactGraphLog.mjs`.
  *
  * @param {Object} options

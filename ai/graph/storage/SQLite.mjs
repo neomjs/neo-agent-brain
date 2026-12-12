@@ -845,6 +845,14 @@ class SQLite extends Base {
     }
 
     /**
+     * @summary The oldest GraphLog ID the retained tail still holds, or 0 for an empty log.
+     * @returns {Number}
+     */
+    getOldestLogId() {
+        return this.db.prepare('SELECT MIN(log_id) FROM GraphLog').pluck().get() ?? 0
+    }
+
+    /**
      * @summary Appends one immutable typed event to GraphLog.
      *
      * This method deliberately does not open its own transaction. Callers that couple an event to
