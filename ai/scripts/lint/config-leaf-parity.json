@@ -258,6 +258,7 @@
         "fleet.questionsRetainedMaxAgeMs",
         "fleet.rosterAxisTimeoutMs",
         "fleet.rosterRetainedMaxAgeMs",
+        "fleet.runtimeVerificationFd",
         "fleet.shutdownBudgetMs",
         "fleet.signingKey",
         "fleet.tenantProbeTimeoutMs",

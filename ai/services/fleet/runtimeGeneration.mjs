@@ -20,6 +20,9 @@ export const PACKAGE_SLOTS_RECORD = '.package-slots.json';
 export const PACKAGE_RECEIPT_PATH = path.join('Contents', 'Resources', 'organism', 'organism-build-info.json');
 export const MAX_PACKAGE_SLOT_BYTES = 262144;
 const RUNTIME_ARGUMENT = '--neo-runtime-generation=';
+const INVENTORY_CONCURRENCY = 16;
+const INLINE_HASH_BYTES = 256 * 1024;
+const MAX_PROOF_BYTES = 65536;
 
 const RECORD = RUNTIME_GENERATION_RECORD, PAYLOAD = RUNTIME_GENERATION_PAYLOAD;
 
@@ -81,14 +84,16 @@ async function readJson(file) {
 
 /**
  * @summary Inventories bytes, permission modes and verbatim internal links in deterministic order.
+ * Walks the tree in sorted pre-order DFS and hashes regular files with bounded concurrency into their
+ * pre-order slots so `entries` and `digest` remain bit-identical to a serial walk.
  * @param {String} root Payload root, never followed through a symlink.
  * @param {Boolean} readonlyMode Compare a source tree as it will be sealed.
  * @returns {Promise<{entries: Array, digest: String}>}
  */
 export async function inventoryRuntimePayload(root, readonlyMode = false) {
-    const entries = [];
+    const entries = [], files = [];
 
-    /** @summary Visits one entry without following directory symlinks. */
+    /** @summary Visits one entry without following directory symlinks, queueing files for bounded concurrent hashing. */
     async function visit(relative) {
         const file = path.join(root, relative), stat = await fs.lstat(file);
         if (stat.isSymbolicLink()) {
@@ -105,20 +110,38 @@ export async function inventoryRuntimePayload(root, readonlyMode = false) {
             entries.push([relative, 'directory', mode]);
             for (const name of (await fs.readdir(file)).sort()) await visit(path.join(relative, name));
         } else if (stat.isFile()) {
-            const digest = createHash('sha256');
-            for await (const chunk of createReadStream(file)) digest.update(chunk);
-            const after = await fs.lstat(file);
-            if (after.ino !== stat.ino || after.size !== stat.size || after.mode !== stat.mode || after.mtimeMs !== stat.mtimeMs) {
-                throw refusal('runtime-payload-changed', relative + ' changed while being read')
-            }
-            entries.push([relative, 'file', mode, stat.size, digest.digest('hex')]);
+            const index = entries.length;
+            entries.push(null);
+            files.push({index, relative, file, stat, mode});
         } else {
             throw refusal('runtime-payload-invalid', relative + ' is neither a file, directory nor internal link')
         }
     }
 
+    /** @summary Hashes one file and re-checks its inode, size, mode and mtime against concurrent modification. */
+    async function hashFile({index, relative, file, stat, mode}) {
+        const digest = createHash('sha256');
+        if (stat.size <= INLINE_HASH_BYTES) {
+            digest.update(await fs.readFile(file));
+        } else {
+            for await (const chunk of createReadStream(file)) digest.update(chunk);
+        }
+        const after = await fs.lstat(file);
+        if (after.ino !== stat.ino || after.size !== stat.size || after.mode !== stat.mode || after.mtimeMs !== stat.mtimeMs) {
+            throw refusal('runtime-payload-changed', relative + ' changed while being read')
+        }
+        entries[index] = [relative, 'file', mode, stat.size, digest.digest('hex')];
+    }
+
     try {
         await visit('');
+        if (files.length) {
+            let next = 0;
+            const workers = Array.from({length: Math.min(INVENTORY_CONCURRENCY, files.length)}, async () => {
+                while (next < files.length) await hashFile(files[next++]);
+            });
+            await Promise.all(workers);
+        }
     } catch (cause) {
         if (cause.code?.startsWith('runtime-')) throw cause;
         throw refusal('runtime-payload-invalid', 'payload cannot be fully inventoried', cause)
@@ -293,19 +316,78 @@ export function runtimeGenerationArguments(generation) {
 }
 
 /**
+ * @summary Projects the closed, non-secret proof record a verified host shell sends to its Fleet child
+ * over an inherited private pipe fd (`NEO_FLEET_RUNTIME_VERIFICATION_FD`) so boot verifies the running
+ * generation once per start without trusting forgeable env values or CLI flags.
+ * @param {Object} generation Verified generation descriptor from the host shell.
+ * @returns {Object} Closed frozen proof record.
+ */
+export function formatRuntimeVerificationProof(generation) {
+    const pin = runtimeGenerationPin(generation);
+    if (generation?.compatibility?.launchProtocol !== LAUNCH_ADMISSION_PROTOCOL) {
+        throw refusal('runtime-compatibility-failed', 'a compatible verified generation is required for host proof handoff')
+    }
+    return Object.freeze({version: 1, ...pin, compatibility: Object.freeze({...generation.compatibility})})
+}
+
+/** @summary Reads and closes an inherited pipe fd up to `MAX_PROOF_BYTES`, returning UTF-8 text or null on failure. */
+async function readPipeFd(fd) {
+    return new Promise(resolve => {
+        const chunks = [];
+        let   total  = 0, settled = false;
+        const finish = value => { if (!settled) { settled = true; resolve(value) } };
+        let   stream;
+        try { stream = createReadStream(null, {fd, autoClose: true}) } catch { return finish(null) }
+        stream.on('data', chunk => {
+            total += chunk.length;
+            if (total > MAX_PROOF_BYTES) { stream.destroy(); return finish(null) }
+            chunks.push(chunk);
+        });
+        stream.on('end', () => finish(Buffer.concat(chunks).toString('utf8')));
+        stream.on('error', () => finish(null));
+    });
+}
+
+/**
+ * @summary Consumes an optional parent-supplied verification proof from an inherited private pipe fd.
+ * Returns `null` on absence, invalid fd (`< 3`), malformed JSON, or schema mismatch so callers fail
+ * closed to full payload hashing. Callers resolve the fd number from `AiConfig.fleet.runtimeVerificationFd`.
+ * @param {Object} [options]
+ * @param {Number|null} [options.fd=null] Inherited readable pipe fd (`>= 3`), or `null` when absent.
+ * @param {Function} [options.readFd=readPipeFd] Injectable fd reader for isolated unit tests.
+ * @returns {Promise<Object|null>} Validated proof record or `null`.
+ */
+export async function readRuntimeVerificationProof({fd = null, readFd = readPipeFd} = {}) {
+    if (!Number.isInteger(fd) || fd < 3) return null;
+    const text = await readFd(fd).catch(() => null);
+    if (typeof text !== 'string' || !text.trim()) return null;
+    try {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1 ||
+            parsed.compatibility?.launchProtocol !== LAUNCH_ADMISSION_PROTOCOL) return null;
+        const pin = runtimeGenerationPin(parsed);
+        return Object.freeze({version: 1, ...pin, compatibility: Object.freeze({...parsed.compatibility})})
+    } catch { return null }
+}
+
+/**
  * @summary Binds Fleet boot to the runtime it actually executes, refusing a missing packaged binding.
  * A checkout without a package receipt remains explicit checkout mode. No ancestor search or bundle
  * fallback discovers authority; the host supplies exactly one directory and the verifier checks it.
- * Boot reads the sealed record and bindings immediately; `result.verify()` runs the full payload
- * inventory before any Start or survivor restoration trusts the running generation's bytes.
+ * Boot reads the sealed record and bindings immediately; `result.verify()` accepts a matching
+ * parent-shell pipe proof (`verificationFd`, resolved by the entrypoint from `AiConfig.fleet.runtimeVerificationFd`)
+ * after re-checking the live sealed record, or runs full payload inventory before any Start or survivor
+ * restoration trusts the bytes.
  * @param {Object} options
  * @param {String[]} options.args Script arguments, after Node's own options.
  * @param {String} options.runtimeRoot This entrypoint's own code root.
  * @param {String} options.executable The actual process executable.
  * @param {Function} [options.verifyRuntime=readRuntimeGeneration] Isolated-test seam for payload verification.
+ * @param {Number|null} [options.verificationFd=null] Inherited proof pipe fd resolved by the entrypoint from AiConfig.
+ * @param {Function} [options.readProofFd] Injectable fd reader seam for isolated unit tests.
  * @returns {Promise<{runtimeRoot:String, executable:String, generation:Object|null}>}
  */
-export async function bindCurrentRuntime({args, runtimeRoot, executable, verifyRuntime = readRuntimeGeneration}) {
+export async function bindCurrentRuntime({args, runtimeRoot, executable, verifyRuntime = readRuntimeGeneration, verificationFd = null, readProofFd}) {
     if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string') ||
         !path.isAbsolute(runtimeRoot || '') || !path.isAbsolute(executable || '')) {
         throw refusal('runtime-binding-invalid', 'explicit arguments, code root and executable are required')
@@ -333,16 +415,28 @@ export async function bindCurrentRuntime({args, runtimeRoot, executable, verifyR
         throw refusal('runtime-binding-invalid', 'the generation does not bind this code root and executable')
     }
     const bound = {runtimeRoot: root, executable: binary, generation}, pin = runtimeGenerationPin(generation);
+    const hostProof = await readRuntimeVerificationProof({fd: verificationFd, ...(readProofFd ? {readFd: readProofFd} : {})});
+    const hostProofMatches = Boolean(hostProof && isDeepStrictEqual(runtimeGenerationPin(hostProof), pin));
     let verification;
     Object.defineProperty(bound, 'verify', {
         value: (read = verifyRuntime) => verification ??= Promise.resolve().then(async () => {
             try {
-                const verified = await read({directory: generation.directory});
+                let verified = null, byHost = false;
+                if (hostProofMatches) {
+                    const current = await readRuntimeGenerationRecord({directory: generation.directory}).catch(() => null);
+                    if (current && isDeepStrictEqual(runtimeGenerationPin(current), pin) &&
+                        current.compatibility?.launchProtocol === LAUNCH_ADMISSION_PROTOCOL) {
+                        verified = current;
+                        byHost   = true;
+                    }
+                }
+                if (!verified) verified = await read({directory: generation.directory});
                 if (!verified || !isDeepStrictEqual(runtimeGenerationPin(verified), pin) ||
                     verified.compatibility?.launchProtocol !== LAUNCH_ADMISSION_PROTOCOL) {
                     throw refusal('runtime-integrity-failed', 'verified generation does not match the bound runtime record')
                 }
                 Object.defineProperty(bound, 'verified', {value: verified, configurable: true});
+                if (byHost) Object.defineProperty(bound, 'verifiedByHost', {value: true, configurable: true});
                 return verified
             } catch (error) {
                 Object.defineProperty(bound, 'failureReason', {

@@ -287,9 +287,9 @@ class McpLaunchAdmissionService extends Base {
                 if (previous.origin === null && previous.snapshot.generations.some(row => row.state === STATES.ACTIVE)) {
                     throw new Error('Active launch authority has no original issuer origin.');
                 }
-                for (const saved of previous.snapshot.generations) {
+                const restored = await Promise.all(previous.snapshot.generations.map(async saved => {
                     const generation = this.generations.get(saved.agentId);
-                    if (saved.state !== STATES.ACTIVE) continue;
+                    if (saved.state !== STATES.ACTIVE) return null;
                     const seat = previous.snapshot.seats.find(row => row.start.agentId === saved.agentId);
                     try {
                         if (this.requireAdmittedBinding && !generation.admittedBinding) throw admittedBindingError('missing');
@@ -302,7 +302,7 @@ class McpLaunchAdmissionService extends Base {
                             : !isDeepStrictEqual(seat.start.runtime, saved.runtime) ? 'runtime pin mismatch' : null;
                         if (unproved) throw new Error(unproved);
                         const recovered = await restoreSeat(seat.start, saved);
-                        if (generation.state === STATES.REVOKED) continue;
+                        if (generation.state === STATES.REVOKED) return null;
                         const agent      = registry.getDefinition(saved.agentId);
                         const definition = agent && projectDefinition(agent);
                         const changed    = !definition ? 'definition missing' : loginOf(agent) !== saved.identity ? 'identity changed'
@@ -314,12 +314,14 @@ class McpLaunchAdmissionService extends Base {
                         const servers = this.recoverServers({saved: effective, start: seat.start, recovered});
                         Object.assign(generation, {definition, servers, owners: recovered.owners,
                             residentInputs: recovered.residentInputs, probe: recovered.probe});
-                        recoveredGenerations.push(generation);
+                        return generation;
                     } catch (error) {
                         // One unproved survivor cannot authorize itself or discard another seat's evidence; it says which check failed.
                         generation.detail = error?.message || 'the original Start, its runtime pin or its inputs did not verify';
+                        return null;
                     }
-                }
+                }));
+                recoveredGenerations.push(...restored.filter(Boolean));
                 if (previous.origin !== null) await this.listen({origin: previous.origin});
             }
             const bindingObservations = await Promise.all(recoveredGenerations.map(generation => generation.admittedBinding
