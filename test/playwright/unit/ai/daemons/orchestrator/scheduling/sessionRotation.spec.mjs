@@ -521,7 +521,7 @@ test.describe('session-rotation lane (#1383)', () => {
         expect(notes[0].subject).toBe(`defect-note: session rotation broke ${SEAT}: the receiver recorded it failed for its sunset handover MESSAGE:receipt`);
         expect(parseDefectNote(notes[0].subject)).toMatchObject({parseable: true, surface: 'session rotation'});
         expect(notes[0].body).toContain('before prompt clear (-2700)');
-        expect(notes[0].body).toContain('the receiver never retries one, since a retry would open a second');
+        expect(notes[0].body).toContain('the seat\'s wakes reach its old session again.');
         expect(notes[0].body).not.toMatch(/opened by the plane/);
 
         const next = await runLane(db, {now: NOW + MIN, readRotationRecord: async () => { throw new Error('asked after the close') }});
@@ -905,7 +905,7 @@ test.describe('session-rotation lane (#1383)', () => {
         }
     });
 
-    test('#1871 AC-1 (Emmy\'s Round 1): the live receiver records a failure before the prompt clear, and the next pass closes the receipt and ends the hold', async () => {
+    test('#1871 AC-1 (Emmy\'s Round 1): the live receiver records a failed rotation, and the next pass closes the receipt and ends the hold', async () => {
         await GraphService.ready();
 
         const signingKey = 'd'.repeat(64),
@@ -916,7 +916,7 @@ test.describe('session-rotation lane (#1383)', () => {
               sqlite     = GraphService.db.storage.db,
               ids        = ['WAKE_SUB:rotation-failure', 'MESSAGE:rotation-failure-receipt'],
               eventId    = rotationEventId('MESSAGE:rotation-failure-receipt'),
-              reason     = 'execution error: Target app lost frontmost status before prompt clear (-2700)',
+              reason     = 'execution error: Seat holder changed before the fresh session (-2700)',
               notes      = [];
 
         await state.init();
@@ -930,7 +930,6 @@ test.describe('session-rotation lane (#1383)', () => {
                 adapterConfig        : {attemptTimeoutMs: 100}
             }}},
             state,
-            // the adapter's verdict for a front lost after Cmd+N: terminal, never retried
             dispatch        : async () => ({outcome: 'failed', outcomeReason: reason}),
             logger          : {error() {}, warn() {}, log() {}},
             readScreenLocked: () => false

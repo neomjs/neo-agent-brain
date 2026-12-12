@@ -52,8 +52,8 @@ import {
  * - **`incomplete` is told:** an ERROR line alone reaches nobody, so one `defect-note:` per receipt reports
  *   what the plane knows (the receiver's end state and reason, or that no successor marker arrived) and
  *   asks for the seat's window to be checked before anyone starts a session by hand: a session may have
- *   opened empty or without sending its marker, or the released wakes may have resumed the old one. Its
- *   hand-start prompt says the session was started by hand, never that the plane opened it.
+ *   started without sending its marker, or the released wakes may have resumed the old one. Its hand-start
+ *   prompt says the session was started by hand, never that the plane opened it.
  */
 
 /**
@@ -99,7 +99,7 @@ export function composeReceiverEndedRotationNote({identity, receipt, rotation, a
         subject: `defect-note: session rotation broke ${identity}: the receiver recorded it ${answer.state} for its sunset handover ${receipt.id}`,
         body   : [
             `The receiver recorded the rotation ${answer.state}${answer.at ? ` at ${answer.at}` : ''}${answer.reason ? `: ${answer.reason}` : ''}.`,
-            'The plane closed the receipt, so the seat\'s wakes reach its old session again. A failure after the fresh-session keystroke may have left an empty session; the receiver never retries one, since a retry would open a second.',
+            'The plane closed the receipt, so the seat\'s wakes reach its old session again.',
             `- handover: ${receipt.id}, sent ${receipt.sentAt}`,
             `- rotation: requested ${rotation.requestedAt ?? 'never'}, delivered ${rotation.deliveredAt}`,
             '',

@@ -747,7 +747,7 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
 
     // A rotation opens a session in one seat's window and submits a prompt there. It needs the app's
     // fresh-session shortcut and the seat's own instance, never the app-name default target, and it
-    // types only after a quiet minute of keyboard and pointer, read at the typing boundary below.
+    // types only at a pause in keyboard and pointer, read at the typing boundary below.
     if (rotation) {
         if (!resolvedMeta.freshSessionShortcut) {
             return {outcome: 'failed', outcomeReason: `session-rotate-without-fresh-session-shortcut:${appName}`}
@@ -870,10 +870,8 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
         return recovery.outcome;
     }
 
-    // A rotation whose window lost the front before its fresh-session keystroke opened nothing, so it may try
-    // again (`ROTATION_MAX_ACTIVATION_LOSSES`); past that point Cmd+N may have opened a session, and a retry
-    // would open two.
-    // A lock that engaged during the activation or before Cmd+N took the front, and waits as a lock does.
+    // A rotation whose window lost the front before the prompt's Return started no session, so it may try again
+    // from the top (`ROTATION_MAX_ACTIVATION_LOSSES`). A lock that took the front waits as a lock does.
     if (rotation && outcome?.outcome === 'failed' && isPreSessionFailure(outcome.outcomeReason)) {
         return {outcome: 'deferred', outcomeReason: effects.readScreenLocked?.() === true ? ROTATION_SCREEN_LOCKED : ROTATION_ACTIVATION_LOST}
     }
@@ -1069,8 +1067,11 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
             );
         }
         args.push('-e', `      keystroke "${escapeAppleScript(freshSessionShortcut)}" using command down`);
-        // The new session's composer renders before it takes input.
-        args.push('-e', '      delay 1.5');
+        // The new session's composer renders before it takes input. A click during the wait moves the front.
+        args.push(
+            '-e', '      delay 1.5',
+            '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "after fresh session")'
+        );
     }
     if (focusSeedSequence === 'r-undo') {
         args.push('-e', '      keystroke "r"', '-e', '      delay 0.2', '-e', '      keystroke "z" using command down', '-e', '      delay 0.2');
@@ -1090,7 +1091,8 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
         '-e', `      keystroke "/model ${escapeAppleScript(freshSessionModel)}"`,
         '-e', '      delay 0.3',
         '-e', '      key code 36',
-        '-e', '      delay 1.5'
+        '-e', '      delay 1.5',
+        '-e', '      my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "after model command")'
     ] : [];
 
     args.push(

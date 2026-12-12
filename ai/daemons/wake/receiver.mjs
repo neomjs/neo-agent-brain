@@ -993,7 +993,7 @@ export function createWakeReceiver({
                             });
                             logger.error?.(
                                 `[Wake Receiver] rotation FRONT-LOST ${record.subscriptionId}: the seat's window lost ` +
-                                `the front ${frontLost} times before the fresh session; failed without opening one`
+                                `the front ${frontLost} times before its prompt was sent; no session started`
                             );
                             continue;
                         }
