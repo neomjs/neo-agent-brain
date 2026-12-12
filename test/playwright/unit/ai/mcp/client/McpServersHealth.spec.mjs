@@ -33,7 +33,8 @@ test.describe('Neo.ai.mcp.client.Client MCP Servers Health', () => {
             let mcpClient = Neo.create(Client, {
                 clientName: 'Neo.ai.MCP.Playwright',
                 serverName,
-                env       : process.env
+                // The client refuses to start the GitHub server without a token. Booting needs none that works
+                env       : {...process.env, GH_TOKEN: 'unit'}
             });
 
             try {

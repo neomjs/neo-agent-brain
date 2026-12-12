@@ -2088,97 +2088,97 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — getConvers
 });
 
 test.describe('Neo.ai.services.github-workflow.PullRequestService — getPullRequestDiff (#10748)', () => {
-    let PullRequestService;
-    let fs;
-    let path;
-    let aiConfig;
+    const FILE      = 'docs/a.md',
+          pr_number = 1,
+          saved     = {};
 
+    let PullRequestService, root, sha;
+
+    // A repository that holds one pull request, and a `gh` that answers for it
     test.beforeAll(async () => {
         PullRequestService = (await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs')).default;
-        aiConfig           = (await import('../../../../../../ai/mcp/server/github-workflow/config.template.mjs')).default;
-        fs                 = await import('fs/promises');
-        path               = await import('path');
-    });
+        root               = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-diff-'));
 
-    test('files_only parameter returns structured JSON without diff body', async () => {
-        const result = await PullRequestService.getPullRequestDiff({
-            pr_number : 10747,
-            files_only: true
-        });
+        const git    = (...args) => execFileSync('git', ['-c', 'user.name=unit', '-c', 'user.email=unit@example.com', ...args], {cwd: root, encoding: 'utf8'}),
+              commit = text => {
+                  fs.writeFileSync(path.join(root, FILE), `${text}\n`);
+                  fs.writeFileSync(path.join(root, 'docs/b.md'), `${text}\n`);
+                  git('add', 'docs');
+                  git('commit', '-qm', text);
+                  return git('rev-parse', 'HEAD').trim()
+              };
 
-        expect(Array.isArray(result.files)).toBe(true);
-        expect(result.files.some(f => f.path.includes('cognitive-load-baseline'))).toBe(true);
-    });
+        fs.mkdirSync(path.join(root, 'docs'));
+        fs.mkdirSync(path.join(root, 'bin'));
+        git('init', '-q');
 
-    test('file parameter filters the diff output', async () => {
-        const result = await PullRequestService.getPullRequestDiff({
-            pr_number: 10747,
-            file     : 'learn/agentos/measurements/cognitive-load-baseline-2026-05.md'
-        });
+        const base = commit('base');
+        sha        = commit('head');
 
-        expect(typeof result.result).toBe('string');
-        expect(result.result).toContain('Sub 4 Payload Audit Results');
-    });
+        fs.writeFileSync(path.join(root, 'pr.diff'), git('diff', base, sha));
+        fs.writeFileSync(path.join(root, 'bin/gh'), [
+            '#!/bin/sh',
+            'case "$*" in',
+            `    *"--json files"*)      echo '{"files":[{"path":"${FILE}"},{"path":"docs/b.md"}]}';;`,
+            `    *"--json baseRefOid"*) echo '{"baseRefOid":"${base}"}';;`,
+            `    "pr diff "*)           cat "${root}/pr.diff";;`,
+            '    *)                     exit 1;;',
+            'esac',
+            ''
+        ].join('\n'), {mode: 0o755});
 
-    test('AC3 Empirical Guard: sha-pinned diff is immune to local working tree mutations', async () => {
-        const params = {
-            pr_number: 10747,
-            file     : 'learn/agentos/measurements/cognitive-load-baseline-2026-05.md',
-            sha      : 'd8913f1fa89f585a237a5e54992b2d12865e4fb6'
-        };
-
-        // 1. Capture baseline output
-        const baseline = await PullRequestService.getPullRequestDiff(params);
-
-        // 2. Mutate local working tree
-        const targetFilePath  = path.join(aiConfig.projectRoot, params.file);
-        const originalContent = await fs.readFile(targetFilePath, 'utf-8');
-        const mutatedContent  = originalContent + '\n\n# MUTATED WORKING TREE\n';
-        await fs.writeFile(targetFilePath, mutatedContent);
-
-        try {
-            // 3. Re-run
-            const rerunning = await PullRequestService.getPullRequestDiff(params);
-
-            // 4. Assert byte-identical output
-            expect(rerunning.result).toBe(baseline.result);
-        } finally {
-            // Restore
-            await fs.writeFile(targetFilePath, originalContent);
+        for (const [key, value] of Object.entries({
+            GIT_DIR      : path.join(root, '.git'),
+            GIT_WORK_TREE: root,
+            PATH         : `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`
+        })) {
+            saved[key]       = process.env[key];
+            process.env[key] = value
         }
     });
 
-    test('rejects invalid sha format', async () => {
-        const result = await PullRequestService.getPullRequestDiff({
-            pr_number: 10747,
-            file     : 'some/file.md',
-            sha      : 'invalid-sha-xyz; touch /tmp/pwned'
-        });
+    test.afterAll(() => {
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) {
+                delete process.env[key]
+            } else {
+                process.env[key] = value
+            }
+        }
 
-        expect(result.error).toBe('Bad Request');
-        expect(result.code).toBe('INVALID_ARGUMENTS');
+        fs.rmSync(root, {recursive: true, force: true})
     });
 
-    test('rejects sha without file parameter', async () => {
-        const result = await PullRequestService.getPullRequestDiff({
-            pr_number: 10747,
-            sha      : 'd8913f1fa89f585a237a5e54992b2d12865e4fb6'
-        });
-
-        expect(result.error).toBe('Bad Request');
-        expect(result.code).toBe('INVALID_ARGUMENTS');
+    test('files_only returns the file list without a diff', async () => {
+        expect(await PullRequestService.getPullRequestDiff({pr_number, files_only: true})).toEqual({files: [{path: FILE}, {path: 'docs/b.md'}]})
     });
 
-    test('returns SHA_NOT_FOUND for non-existent commit', async () => {
-        const result = await PullRequestService.getPullRequestDiff({
-            pr_number: 10747,
-            file     : 'some/file.md',
-            sha      : '0000000000000000000000000000000000000000'
-        });
+    test('file keeps only that file of the diff', async () => {
+        const {result} = await PullRequestService.getPullRequestDiff({pr_number, file: FILE});
 
-        expect(result.error).toBe('SHA not found');
-        expect(result.code).toBe('SHA_NOT_FOUND');
+        expect(result).toContain(`diff --git a/${FILE} b/${FILE}`);
+        expect(result).toContain('+head');
+        expect(result).not.toContain('docs/b.md')
     });
+
+    test('a diff pinned to a commit does not see the working tree', async () => {
+        fs.writeFileSync(path.join(root, FILE), 'uncommitted\n');
+
+        const {result} = await PullRequestService.getPullRequestDiff({pr_number, file: FILE, sha});
+
+        expect(result).toContain('+head');
+        expect(result).not.toContain('uncommitted')
+    });
+
+    for (const [title, options, code] of [
+        ['rejects an invalid sha format',            {file: FILE, sha: 'invalid-sha-xyz; touch /tmp/pwned'}, 'INVALID_ARGUMENTS'],
+        ['rejects a sha without a file',             {sha: 'd8913f1fa89f585a237a5e54992b2d12865e4fb6'},      'INVALID_ARGUMENTS'],
+        ['returns SHA_NOT_FOUND for a missing sha',  {file: FILE, sha: '0'.repeat(40)},                      'SHA_NOT_FOUND']
+    ]) {
+        test(title, async () => {
+            expect(await PullRequestService.getPullRequestDiff({pr_number, ...options})).toMatchObject({code})
+        })
+    }
 });
 
 /**
