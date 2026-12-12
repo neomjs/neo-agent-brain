@@ -1202,6 +1202,40 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
         expect(await GraphService.getNode({id: 'StoredT'})).toMatchObject({name: 'Stored title', type: 'ISSUE'})
     });
 
+    test('a pivot after a read of the anchor alone still finds the frontier edges (#2355)', async () => {
+        const {db}   = GraphService,
+              stored = () => db.storage.db.prepare(`
+                  SELECT target, json_extract(data, '$.properties.weight') AS weight FROM Edges WHERE source = 'frontier' AND type = 'STRATEGIC_PIVOT' ORDER BY target
+              `).all(),
+              read   = async () => (await GraphService.getContextFrontier()).strategicNeighbors
+                  .filter(({relationship}) => relationship === 'STRATEGIC_PIVOT')
+                  .map(({id, weight}) => ({target: id, weight}))
+                  .sort((a, b) => a.target.localeCompare(b.target)),
+              pivot  = async targetNodeId => {
+                  db.autoSave = false;
+                  db.edges.clear();
+                  db.nodes.clear();
+                  db.vicinityLoadedNodes.clear();
+                  db.autoSave = true;
+
+                  // Caches the anchor without its edges
+                  await GraphService.queryNodeTopology({nodeId: 'frontier', maxDepth: 0});
+                  await GraphService.mutateFrontier({targetNodeId, weight: 4})
+              };
+
+        await GraphService.upsertNode({id: 'PivotA', name: 'A'});
+        await GraphService.upsertNode({id: 'PivotB', name: 'B'});
+        await GraphService.mutateFrontier({targetNodeId: 'PivotA', weight: 4});
+
+        await pivot('PivotA');
+        expect(stored(), 'one edge after A is chosen again').toEqual([{target: 'PivotA', weight: 4}]);
+        expect(await read()).toEqual([{target: 'PivotA', weight: 4}]);
+
+        await pivot('PivotB');
+        expect(stored(), 'A halved, B active').toEqual([{target: 'PivotA', weight: 2}, {target: 'PivotB', weight: 4}]);
+        expect(await read()).toEqual([{target: 'PivotA', weight: 2}, {target: 'PivotB', weight: 4}])
+    });
+
     test('linkNodes handles WAL-snapshot lag via cache-warm retry mechanism', async () => {
         // We simulate WAL snapshot lag by ensuring the node is NOT in SQLite during the first FK check,
         // but appears in SQLite exactly when the cache-warm mechanism is triggered.

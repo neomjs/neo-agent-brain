@@ -2412,6 +2412,9 @@ class GraphService extends Base {
      * @param {String} [args.relationship='STRATEGIC_PIVOT'] The semantic edge type.
      */
     mutateFrontier({targetNodeId, weight = 1.0, relationship = 'STRATEGIC_PIVOT'}) {
+        // Every step below reads the edges of `frontier` from the cache, which can hold the anchor without them
+        this.db.getAdjacentNodes('frontier', 'outbound');
+
         assertOrdinaryGraphMutation(this.db.storage?.db, {
             table: 'Nodes', id: targetNodeId, current: this.db.nodes.get(targetNodeId)
         });
