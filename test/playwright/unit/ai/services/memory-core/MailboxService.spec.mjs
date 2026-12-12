@@ -3525,6 +3525,8 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             }
             return origBatch(table, recordIds, property, value)
         };
+        // Also verify a message arriving concurrently after snapshot selection is excluded:
+        let lateArrivalPromise;
         storage.setRecordProperty = function(table, recordId, property, value) {
             if (recordId === ids[1]) {
                 throw new Error('simulated per-id failure');
@@ -3532,20 +3534,14 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             if (recordId === ids[2]) {
                 return false
             }
-            return origSingle(table, recordId, property, value)
-        };
-
-        // Also verify a message arriving concurrently after snapshot selection is excluded:
-        const origAck = GraphService.db.acknowledgeLocalMutations?.bind(GraphService.db);
-        let lateArrivalPromise;
-        GraphService.db.acknowledgeLocalMutations = function() {
+            const res = origSingle(table, recordId, property, value);
             if (!lateArrivalPromise) {
                 lateArrivalPromise = RequestContextService.run(
                     {agentIdentityNodeId: '@alice'},
                     () => MailboxService.addMessage({to: '@bob', subject: 'post-snapshot', body: 'late'})
-                ).then(res => { lateMessageId = res.messageId });
+                ).then(added => { lateMessageId = added.messageId });
             }
-            return origAck?.()
+            return res
         };
 
         let receipt;
@@ -3557,7 +3553,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         } finally {
             delete storage.setRecordPropertyBatch;
             delete storage.setRecordProperty;
-            if (origAck) GraphService.db.acknowledgeLocalMutations = origAck;
         }
 
         expect(receipt).toMatchObject({
@@ -4662,7 +4657,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         db.getAdjacentNodes('AGENT:*', 'inbound');
         db.getAdjacentNodes(directId, 'outbound');
         db.getAdjacentNodes(broadcastId, 'outbound');
-        db.acknowledgeLocalMutations();
+        db.syncCache();
 
         const
             originalItems  = db.edges._items,

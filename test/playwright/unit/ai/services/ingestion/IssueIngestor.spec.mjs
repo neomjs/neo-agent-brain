@@ -343,7 +343,7 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
               ],
               weightOf = id => edges.find(edge => edge.id === id).properties.weight;
 
-        let acknowledged = 0;
+        let writerScoped = 0;
 
         fs.mkdirSync(path.join(root, 'issues'), {recursive: true});
         fs.writeFileSync(path.join(root, 'issues/issue-2001.md'), [
@@ -368,12 +368,12 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
         ].join('\n'));
 
         GraphService.db = {
-            autoSave                 : true,
-            nodes                    : {get: () => null},
-            edges                    : {items: edges},
-            getAdjacentNodes         : () => {},
-            acknowledgeLocalMutations: () => { acknowledged++; },
-            storage                  : {
+            autoSave         : true,
+            nodes            : {get: () => null},
+            edges            : {items: edges},
+            getAdjacentNodes : () => {},
+            withStorageWriter: fn => { writerScoped++; return fn(); },
+            storage          : {
                 addEdges: batch => persistedBatches.push(batch.map(e => ({...e, properties: {...e.properties}})))
             }
         };
@@ -394,7 +394,7 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
             expect(weightOf('e-blocks')).toBe(1.0);
             expect(persistedBatches).toHaveLength(1);
             expect(persistedBatches[0].map(e => e.type)).toEqual(['PARENT_OF', 'BLOCKS']);
-            expect(acknowledged).toBe(1);
+            expect(writerScoped).toBe(1);
 
             edges.find(e => e.id === 'e-parent').properties.weight = 0.35;
             edges.find(e => e.id === 'e-blocks').properties.weight = 0.3;

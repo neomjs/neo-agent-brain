@@ -178,6 +178,8 @@ test('committed existing-edge reinforcement synchronizes cached references and a
     expect(cached.get('properties')).toMatchObject({weight: 0.7, retained: true, marker: 'committed'});
     expect(graph.edges.getByIndex('source', 'source').map(value => value.properties.weight)).toEqual([0.7]);
     expect(storage.db.prepare('SELECT count(*) AS count FROM GraphLog').get().count).toBe(before.log.length + 1);
+    graph.syncCache();
+    expect(graph.edges.get('reinforced')).toBe(cached);
     expect(graph.lastSyncId).toBe(before.cursor + 1);
     expect(graph.lastSyncId).toBe(storage.getLatestLogId());
 });

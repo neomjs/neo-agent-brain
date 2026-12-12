@@ -198,7 +198,7 @@ test.describe('conceptSpineCanonicalization', () => {
 
         const aliasNode = graphService.db.nodes.get('CONCEPT:GoldenPath');
         expect(aliasNode.properties.aliasOf).toBe('golden-path');
-        expect(graphService.acknowledged).toBe(true);
+        expect(graphService.writerScopedCalls).toBeGreaterThan(0);
     });
 });
 
@@ -208,8 +208,8 @@ function createFakeGraphService({nodes, edges}) {
         edgeMap = new Map(edges.map(edge => [edge.id, cloneFixtureRecord(edge)]));
 
     const graphService = {
-        acknowledged: false,
-        db          : null,
+        writerScopedCalls: 0,
+        db               : null,
         upsertNode(node) {
             const existing = nodeMap.get(node.id) || {
                 id        : node.id,
@@ -252,8 +252,9 @@ function createFakeGraphService({nodes, edges}) {
         transaction(fn) {
             return fn();
         },
-        acknowledgeLocalMutations() {
-            graphService.acknowledged = true;
+        withStorageWriter(fn) {
+            graphService.writerScopedCalls++;
+            return fn();
         }
     };
 

@@ -430,6 +430,17 @@ function validateAndNormalizeRequestPublishPayload(rawPayload, {requireHypothesi
 }
 
 /**
+ * @summary Runs a synchronous cache-synchronized storage write under `db`'s writer identity when available.
+ * @param {Object} db
+ * @param {Function} fn
+ * @returns {*}
+ * @private
+ */
+function runWithStorageWriter(db, fn) {
+    return typeof db?.withStorageWriter === 'function' ? db.withStorageWriter(fn) : fn()
+}
+
+/**
  * @summary Validates and resolves a cross-family review attestation against the graph.
  * Server-derives reviewer sender and model family from `reviewerMessageId`.
  * @param {Object} args
@@ -548,7 +559,7 @@ function resolveAndVerifyPublishAttestation({
     reviewerProps.attestedRevisionDigest = expectedRevisionDigest;
     setRecordProperties(reviewerMessageNode, reviewerProps);
     if (db.storage?.db) {
-        db.storage.db.prepare(`
+        runWithStorageWriter(db, () => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -556,8 +567,7 @@ function resolveAndVerifyPublishAttestation({
                 '$.properties.attestedRevisionDigest', ?
             )
             WHERE id = ?
-        `).run(expectedRevisionDigest, expectedRevisionDigest, reviewerMessageId);
-        db.acknowledgeLocalMutations?.();
+        `).run(expectedRevisionDigest, expectedRevisionDigest, reviewerMessageId));
     }
 
     return {
@@ -3201,10 +3211,12 @@ async function writeReceiptField(record, table, field, value, {writeOnce = false
     }
 
     // `written`: whether the statement updated a row — the one fact a narrow write can report.
+    // Running under `withStorageWriter` stamps `GraphLog.writer_id` so subsequent `syncCache()`
+    // skips this self-authored row without swallowing concurrent peer writes.
     const
         id      = getRecordField(record, 'id'),
         method  = writeOnce ? 'setRecordPropertyIfAbsent' : 'setRecordProperty',
-        written = db.storage[method](table, id, field, value);
+        written = runWithStorageWriter(db, () => db.storage[method](table, id, field, value));
 
     if (!written) {
         // The statement matched nothing. For a write-once field that means the value was already
@@ -3216,22 +3228,6 @@ async function writeReceiptField(record, table, field, value, {writeOnce = false
     }
 
     getRecordProperties(record)[field] = value;
-
-    // KNOWN GAP, tracked separately — do not read this ack as endorsed.
-    //
-    // `acknowledgeLocalMutations()` sets `lastSyncId = getLatestLogId()`: the global MAX, not this
-    // write's position. For a whole-record write that was harmless, because it had already
-    // overwritten whatever a peer put there. A narrow write PRESERVES the peer's field in SQLite,
-    // and then max-acking marks the peer's log row seen — so the local cache never replays it.
-    // Durable and invisible, which is not an improvement on durable and clobbered.
-    //
-    // Two narrower acks were built and measured, and neither is shippable as-is: dropping the ack
-    // entirely makes every receipt write invalidate its own cache entry (correct by the
-    // invalidate-then-lazy-load design, but it changes a contract this suite relies on in 65
-    // places), and acknowledging only our own row by log id cannot be built on `lastInsertRowid`
-    // (SQLite restores it at trigger exit). The real fix is writer identity on the row, so the
-    // Database can skip replay of self-authored rows — a shared-primitive change, tracked separately.
-    db.acknowledgeLocalMutations?.();
 
     return RECEIPT_WRITE.written
 }
@@ -5976,9 +5972,12 @@ class MailboxService extends Base {
                 if (entries.length === 0) continue;
 
                 let updated = null;
+
                 if (useBatch) {
                     try {
-                        updated = new Set(db.storage.setRecordPropertyBatch(table, entries.map(row => row.recordId), 'readAt', snapshotAt));
+                        updated = new Set(runWithStorageWriter(db, () =>
+                            db.storage.setRecordPropertyBatch(table, entries.map(row => row.recordId), 'readAt', snapshotAt)
+                        ));
                     } catch {
                         // A single failing row rolls back the batch transaction; isolate per-row so healthy siblings commit.
                         updated = null;
@@ -5989,7 +5988,7 @@ class MailboxService extends Base {
                     try {
                         const applied = updated !== null
                             ? updated.has(entry.recordId)
-                            : Boolean(db.storage.setRecordProperty(table, entry.recordId, 'readAt', snapshotAt));
+                            : Boolean(runWithStorageWriter(db, () => db.storage.setRecordProperty(table, entry.recordId, 'readAt', snapshotAt)));
 
                         if (applied) {
                             const cached = cache.get(entry.recordId);
@@ -6005,7 +6004,6 @@ class MailboxService extends Base {
                 }
             }
 
-            db.acknowledgeLocalMutations?.();
             if (offset + MESSAGE_GRAPH_REPAIR_LIMIT < targets.length) {
                 await new Promise(resolve => setImmediate(resolve));
             }
@@ -6412,7 +6410,7 @@ class MailboxService extends Base {
             publication   : nextPublication
         };
 
-        db.storage.db.prepare(`
+        runWithStorageWriter(db, () => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6434,9 +6432,8 @@ class MailboxService extends Base {
             JSON.stringify(nextTask),
             timestamp,
             targetId
-        );
+        ));
 
-        db.acknowledgeLocalMutations?.();
         const fresh = getStorageTaskMutableState(targetId);
         applyStorageTaskMutableState(messageNode, fresh);
         messageNode.properties.bodyText = publishFields.text;
@@ -6540,7 +6537,7 @@ class MailboxService extends Base {
             }
         };
 
-        db.storage.db.prepare(`
+        runWithStorageWriter(db, () => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6556,9 +6553,8 @@ class MailboxService extends Base {
             JSON.stringify(updatedTask),
             timestamp,
             targetId
-        );
+        ));
 
-        db.acknowledgeLocalMutations?.();
         const fresh = getStorageTaskMutableState(targetId);
         applyStorageTaskMutableState(messageNode, fresh);
 
@@ -6645,7 +6641,7 @@ class MailboxService extends Base {
             }
         };
 
-        db.storage.db.prepare(`
+        runWithStorageWriter(db, () => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6661,9 +6657,8 @@ class MailboxService extends Base {
             JSON.stringify(updatedTask),
             timestamp,
             targetId
-        );
+        ));
 
-        db.acknowledgeLocalMutations?.();
         const fresh = getStorageTaskMutableState(targetId);
         applyStorageTaskMutableState(messageNode, fresh);
 
@@ -6857,7 +6852,7 @@ class MailboxService extends Base {
             ...(nextPublication.providerId ? {providerId: nextPublication.providerId} : {})
         };
 
-        db.storage.db.prepare(`
+        runWithStorageWriter(db, () => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6871,9 +6866,8 @@ class MailboxService extends Base {
             JSON.stringify(nextTask),
             timestamp,
             targetId
-        );
+        ));
 
-        db.acknowledgeLocalMutations?.();
         const fresh = getStorageTaskMutableState(targetId);
         applyStorageTaskMutableState(messageNode, fresh);
 
@@ -6953,7 +6947,6 @@ class MailboxService extends Base {
                         if (targetRow) db.addNode(JSON.parse(targetRow.data));
                         db.addEdge(JSON.parse(edgeRow.data));
                     }
-                    db.acknowledgeLocalMutations?.();
                 } finally {
                     db.autoSave = wasAutoSave;
                 }
@@ -7139,7 +7132,7 @@ class MailboxService extends Base {
 
             return info
         });
-        const info = commitTransition();
+        const info = runWithStorageWriter(db, () => commitTransition());
 
         if (info.changes === 0) {
             const fresh = getStorageTaskMutableState(taskId);
@@ -7153,8 +7146,6 @@ class MailboxService extends Base {
                 task        : fresh.task || storedState.task
             };
         }
-
-        db.acknowledgeLocalMutations?.();
 
         const fresh = getStorageTaskMutableState(taskId);
         applyStorageTaskMutableState(messageNode, fresh);
@@ -7295,18 +7286,9 @@ class MailboxService extends Base {
 
             return {candidates, info}
         });
-        const {candidates, info} = sweepTransaction.immediate();
+        const {candidates, info} = runWithStorageWriter(db, () => sweepTransaction.immediate());
 
         if (info.changes > 0) {
-            // Fast-forward `lastSyncId` so subsequent `syncCache()` calls won't treat our
-            // own UPDATE-triggered GraphLog entries as external invalidation events. SQLite
-            // `node_update` triggers append to GraphLog automatically (see SQLite.mjs); without
-            // this fast-forward, the next `getAdjacentNodes` (e.g. via downstream
-            // `transitionTask` or `upsertNode`) would invalidate the just-written cache entries
-            // and break consumers that read via `db.nodes.get(id)`. Mirrors the discipline used
-            // by `GraphService.upsertNode` after `storage.addNodes`.
-            db.acknowledgeLocalMutations?.();
-
             // Sync cached MESSAGE nodes that the sweep touched. The unique sweep timestamp
             // discriminates this cycle's writes from any concurrent `transitionTask` writes,
             // since ISO millisecond precision plus single-process JS ordering guarantee
