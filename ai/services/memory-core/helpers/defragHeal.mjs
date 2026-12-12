@@ -20,6 +20,7 @@ import {
  *    or at/below `gcDefragThreshold`.
  * 3. Acquires the `kbWriteExclusive` heavy-maintenance lease and waits for `kb-server`'s healthcheck
  *    drain acknowledgement (`gate === 'closed'`, matching `leaseId`, `inFlightWrites === 0`).
+ *    Then deletes the shadow an earlier attempt could not remove, before the disk is measured.
  * 4. Captures a JSONL backup bundle, gates strictly on `isBundleRestorable(meta.integrity) === true`
  *    plus passing `kb` parity, records a streaming SHA-256 digest (`bundleSha`), and extracts the
  *    canonical ID list plus one sampled vector without materializing the corpus in V8 memory.
@@ -54,14 +55,6 @@ export const UNVERIFIED_DEFRAG_ATTEMPT_PHASES = Object.freeze([
     'chroma-restarting',
     'post-promotion-unverified',
     'kb-server-refresh-pending'
-]);
-
-const PRE_PROMOTION_ABORTED_PHASES = Object.freeze([
-    'creating-shadow',
-    'shadow-loading',
-    'shadow-loaded',
-    'live-rollback-complete',
-    'shadow-parked-after-failure'
 ]);
 
 /**
@@ -730,6 +723,7 @@ export async function waitForKbWriteDrainAck({
  * @param {Function} [collaborators.readAttemptState=async()=>null] Reads persisted defrag attempt state when present.
  * @param {Function} [collaborators.writeAttemptState=async()=>{}] Persists durable post-promotion attempt state.
  * @param {Function} [collaborators.clearAttemptState=async()=>{}] Clears durable attempt state after verified completion.
+ * @param {Function} [collaborators.discardAbortedShadow=async()=>{}] Deletes the shadow an earlier attempt's marker still names.
  * @param {Number} [collaborators.drainTimeoutMs=DEFAULT_DRAIN_ACK_TIMEOUT_MS] Maximum wait for `kb-server` drain acknowledgement.
  * @param {Number} [collaborators.drainPollIntervalMs=DEFAULT_DRAIN_ACK_POLL_INTERVAL_MS] Poll interval for `kb-server` drain check.
  * @param {Function} [collaborators.clock=Date.now] Clock seam.
@@ -742,20 +736,21 @@ export function createDefragHealOperation({
     withWriterFence,
     probeKbWriteGate,
     writeBackupBundle,
-    inspectBundle       = inspectAndHashKbBundle,
+    inspectBundle        = inspectAndHashKbBundle,
     checkFreeDisk,
     promoteShadow,
     restartService,
-    waitForChromaReady  = async () => {},
+    waitForChromaReady   = async () => {},
     revalidateCanonical,
     restoreFromBundle,
-    readAttemptState    = async () => null,
-    writeAttemptState   = async () => {},
-    clearAttemptState   = async () => {},
-    drainTimeoutMs      = DEFAULT_DRAIN_ACK_TIMEOUT_MS,
-    drainPollIntervalMs = DEFAULT_DRAIN_ACK_POLL_INTERVAL_MS,
-    clock               = Date.now,
-    sleep               = defaultSleep
+    readAttemptState     = async () => null,
+    writeAttemptState    = async () => {},
+    clearAttemptState    = async () => {},
+    discardAbortedShadow = async () => {},
+    drainTimeoutMs       = DEFAULT_DRAIN_ACK_TIMEOUT_MS,
+    drainPollIntervalMs  = DEFAULT_DRAIN_ACK_POLL_INTERVAL_MS,
+    clock                = Date.now,
+    sleep                = defaultSleep
 } = {}) {
     const required = {
         getExpectedCollection,
@@ -773,6 +768,7 @@ export function createDefragHealOperation({
         readAttemptState,
         writeAttemptState,
         clearAttemptState,
+        discardAbortedShadow,
         clock,
         sleep
     };
@@ -1156,10 +1152,7 @@ export function createDefragHealOperation({
                 return deferred;
             }
 
-            const existingState = await readAttemptStateSafely();
-            if (existingState && PRE_PROMOTION_ABORTED_PHASES.includes(existingState.phase)) {
-                await clearAttemptState();
-            }
+            await discardAbortedShadow();
 
             const backupResult = await writeBackupBundle(),
                   bundleInfo   = await inspectBundle({
@@ -1252,7 +1245,10 @@ export function createDefragHealOperation({
                     };
                 }
 
-                await clearAttemptState();
+                // A marker that can still be read names a shadow Chroma refused to delete: the next run needs it.
+                if (!stateAfterPromoFailure) {
+                    await clearAttemptState();
+                }
                 return {
                     status: 'failed',
                     detail: {

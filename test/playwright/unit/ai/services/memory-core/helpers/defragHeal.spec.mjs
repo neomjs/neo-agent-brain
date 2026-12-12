@@ -17,6 +17,7 @@ import {
 import {dispatchHeal} from '../../../../../../../ai/services/memory-core/helpers/healActionDispatch.mjs';
 import {
     clearDefragState,
+    discardAbortedShadow,
     listCollectionIds,
     rewriteCollectionViaShadowPromotion,
     writeDefragState
@@ -76,7 +77,7 @@ async function createTempKbBundle({rootDir, rows, integrityOverride = null}) {
 
 /**
  * @summary In-memory Chroma client double supporting `createCollection`, `getCollection`, `deleteCollection`,
- * `modify({name})`, `add`, `upsert`, `delete`, `get`, and `count` across a simulated restart boundary.
+ * `listCollections`, `modify({name})`, `add`, `upsert`, `delete`, `get`, and `count` across a simulated restart boundary.
  * @param {Object} [initialRowsByName={}] Initial collection map `name -> Array<{id, embedding, metadata, document}>`.
  * @returns {Object}
  */
@@ -175,6 +176,9 @@ function createMockChroma(initialRowsByName = {}) {
                 throw new Error(`Collection ${name} does not exist.`);
             }
             store.delete(name);
+        },
+        async listCollections() {
+            return Array.from(store.keys(), name => ({name}));
         }
     };
 }
@@ -682,6 +686,76 @@ test.describe('Neo.ai.services.memory-core.helpers.defragHeal', () => {
 
         const collection = await chroma.getCollection({name: KB_COLLECTION});
         expect((await listCollectionIds({collection})).sort()).toEqual(['kb-1', 'kb-2', 'kb-3']);
+    });
+
+    test('a shadow Chroma refused to delete goes with the next run, a shadow of the KB sync stays', async () => {
+        const rows       = sampleRows(),
+              syncShadow = `${KB_COLLECTION}-shadow-1-sync`,
+              chroma     = createMockChroma({[KB_COLLECTION]: rows, [syncShadow]: rows.slice(0, 1)}),
+              statePath  = path.join(tempRoot, 'defrag-state', 'kb-aborted.json'),
+              writeGate  = {gate: 'closed', leaseId: 'lease-aborted', inFlightWrites: 0},
+              remove     = chroma.deleteCollection;
+
+        let chromaFails = true;
+
+        chroma.deleteCollection = async options => {
+            if (chromaFails) {
+                throw new Error('Chroma is unreachable');
+            }
+            return remove(options);
+        };
+
+        const op = createDefragHealOperation({
+            getExpectedCollection: () => KB_COLLECTION,
+            readDeadElements     : async () => ({observation: bloatedObservation(), gcDefragThreshold: 0.2}),
+            withWriterFence      : task => task({lease: {leaseId: writeGate.leaseId}}),
+            probeKbWriteGate     : async () => writeGate,
+            writeBackupBundle    : () => createTempKbBundle({rootDir: tempRoot, rows}),
+            checkFreeDisk        : async () => ({ok: true, freeBytes: 10_000_000, requiredBytes: 10_000}),
+            promoteShadow        : ({collectionName, kbDir, sourceIds, now}) => rewriteCollectionViaShadowPromotion({
+                client      : chroma,
+                collectionName,
+                sourceIds,
+                loadShadowFn: async ({collection}) => {
+                    await streamKbBundleIntoCollection({kbDir, collection, expectedDimension: DIM});
+                    if (chromaFails) {
+                        throw new Error('Chroma is unreachable');
+                    }
+                },
+                embeddingFunction: {},
+                statePath,
+                timestamp        : now,
+                log              : () => {},
+                warn             : () => {}
+            }),
+            readAttemptState    : async () => (await fs.pathExists(statePath)) ? fs.readJson(statePath) : null,
+            writeAttemptState   : state => writeDefragState({statePath, state}),
+            clearAttemptState   : () => clearDefragState({statePath}),
+            discardAbortedShadow: () => discardAbortedShadow({client: chroma, statePath}),
+            restartService      : async () => {},
+            revalidateCanonical : async ({collectionName, expectedIds, sampleRow}) => validateCanonicalCollectionAgainstBundle({
+                collection: await chroma.getCollection({name: collectionName}),
+                expectedIds,
+                sampleRow,
+                listIdsFn : listCollectionIds
+            }),
+            restoreFromBundle: async () => {}
+        });
+
+        expect(await op({collection: KB_COLLECTION, now: NOW})).toMatchObject({
+            status: 'failed',
+            detail: {reason: 'shadow-promotion-failed'}
+        });
+
+        const leftover = [...chroma.store.keys()].filter(name => ![KB_COLLECTION, syncShadow].includes(name));
+        expect(leftover).toHaveLength(1);
+        expect(await fs.readJson(statePath)).toMatchObject({phase: 'shadow-loading', shadowName: leftover[0]});
+
+        chromaFails = false;
+
+        expect((await op({collection: KB_COLLECTION, now: NOW + 1})).status).toBe('healed');
+        expect([...chroma.store.keys()].sort()).toEqual([KB_COLLECTION, syncShadow]);
+        expect(await fs.pathExists(statePath)).toBe(false);
     });
 
     test('measureChromaDiskHeadroom and waitForChromaHeartbeat honor disk bounds and readiness polling', async () => {

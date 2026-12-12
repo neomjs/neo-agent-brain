@@ -788,6 +788,9 @@ export class Orchestrator extends OrchestratorBase {
         const restoreLedgerDir   = path.join(this.dataDir, 'restore-empty-target-ledger');
         const restoreStagingRoot = path.join(this.dataDir, 'restore-empty-target-staging');
 
+        // Imported at first use: only a defrag heal needs the maintenance script.
+        const loadDefragScript = () => import('../../scripts/maintenance/defragChromaDB.mjs');
+
         let restoreStoragePromise = null;
 
         const getRestoreStorage = () => {
@@ -1019,7 +1022,7 @@ export class Orchestrator extends OrchestratorBase {
                         const {
                                   assertNoIncompleteDefragState,
                                   rewriteCollectionViaShadowPromotion
-                              }               = await import('../../scripts/maintenance/defragChromaDB.mjs'),
+                              }               = await loadDefragScript(),
                               defragStatePath = this.kbDefragHealStatePath;
 
                         await assertNoIncompleteDefragState({statePath: defragStatePath});
@@ -1048,14 +1051,12 @@ export class Orchestrator extends OrchestratorBase {
                         KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
                         return result;
                     },
-                    readAttemptState : () => this.readKbDefragHealState(),
-                    writeAttemptState: async state => {
-                        const {writeDefragState} = await import('../../scripts/maintenance/defragChromaDB.mjs');
-                        await writeDefragState({statePath: this.kbDefragHealStatePath, state});
-                    },
-                    clearAttemptState: async () => {
-                        const {clearDefragState} = await import('../../scripts/maintenance/defragChromaDB.mjs');
-                        await clearDefragState({statePath: this.kbDefragHealStatePath});
+                    readAttemptState    : () => this.readKbDefragHealState(),
+                    writeAttemptState   : async state => (await loadDefragScript()).writeDefragState({statePath: this.kbDefragHealStatePath, state}),
+                    clearAttemptState   : async () => (await loadDefragScript()).clearDefragState({statePath: this.kbDefragHealStatePath}),
+                    discardAbortedShadow: async () => {
+                        await KB_LifecycleService.ready();
+                        return (await loadDefragScript()).discardAbortedShadow({client: KB_ChromaManager.client, statePath: this.kbDefragHealStatePath});
                     },
                     restartService: serviceKey => this.deploymentRuntimeAccessService.applyLifecycle({
                         serviceKey,
@@ -1069,7 +1070,7 @@ export class Orchestrator extends OrchestratorBase {
                     },
                     revalidateCanonical: async ({collectionName, expectedIds, sampleRow}) => {
                         KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
-                        const {listCollectionIds} = await import('../../scripts/maintenance/defragChromaDB.mjs');
+                        const {listCollectionIds} = await loadDefragScript();
                         let   collection          = null;
 
                         try {

@@ -46,6 +46,7 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
     let assertNoIncompleteDefragState;
     let clearDefragState;
     let createSwapCollectionName;
+    let discardAbortedShadow;
     let resolveLiveSegmentIds;
     let rewriteCollectionViaShadowPromotion;
     let cleanOrphanedSegmentDirs;
@@ -61,6 +62,7 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         assertNoIncompleteDefragState       = mod.assertNoIncompleteDefragState;
         clearDefragState                    = mod.clearDefragState;
         createSwapCollectionName            = mod.createSwapCollectionName;
+        discardAbortedShadow                = mod.discardAbortedShadow;
         resolveLiveSegmentIds               = mod.resolveLiveSegmentIds;
         rewriteCollectionViaShadowPromotion = mod.rewriteCollectionViaShadowPromotion;
         cleanOrphanedSegmentDirs            = mod.cleanOrphanedSegmentDirs;
@@ -170,6 +172,9 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
                     throw new Error(`Collection ${name} not found`);
                 }
                 return collection;
+            },
+            async listCollections() {
+                return [...registry.values()];
             }
         };
     }
@@ -381,10 +386,6 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
             timestamp: 456,
             uuid     : 'uuid-2'
         });
-        const failedName = createSwapCollectionName(collectionName, 'failed-shadow', {
-            timestamp: 456,
-            uuid     : 'uuid-3'
-        });
         const live   = createRegistryBackedCollection({name: collectionName, registry});
         const client = createRegistryBackedClient({
             registry,
@@ -410,13 +411,76 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
             {name: parkingName},
             {name: collectionName}
         ]);
-        expect(client.calls.deleteCollection).toEqual([]);
-        expect(registry.has(failedName)).toBe(true);
-
-        const state = await fs.readJson(statePath);
-        expect(state.phase).toBe('shadow-parked-after-failure');
-        expect(state.failedShadowName).toBe(failedName);
+        // Nothing of the attempt is left: no shadow, and no marker that would block the next run.
+        expect([...registry.keys()]).toEqual([collectionName]);
+        expect(await fs.pathExists(statePath)).toBe(false);
     });
+
+    test('a failed rollback keeps the shadow and the marker that names the parked original', async () => {
+        const registry       = new Map();
+        const collectionName = 'neo-knowledge-base';
+        const statePath      = path.join(tmpRoot, 'defrag-state.json');
+        const live           = createRegistryBackedCollection({name: collectionName, registry, failModifyTo: collectionName});
+        const client         = createRegistryBackedClient({registry, shadowFailModifyTo: collectionName});
+        let   uuid           = 0;
+
+        await expect(rewriteCollectionViaShadowPromotion({
+            client,
+            collectionName,
+            data             : createCollectionData(),
+            embeddingFunction: {name: 'dummy'},
+            statePath,
+            timestamp        : 789,
+            uuidFactory      : () => `uuid-${++uuid}`,
+            log              : () => {},
+            warn             : () => {},
+            writeProgress    : () => {}
+        })).rejects.toThrow(`forced modify failure for ${collectionName}`);
+
+        expect(client.calls.deleteCollection).toEqual([]);
+        expect(registry.get('neo-knowledge-base-parking-789-uuid-2')).toBe(live);
+        expect(await fs.readJson(statePath)).toMatchObject({
+            phase      : 'live-parked',
+            parkingName: 'neo-knowledge-base-parking-789-uuid-2'
+        });
+    });
+
+    for (const {title, phase, present, left, markerStays} of [{
+        title  : 'deletes the shadow its marker names and leaves the one the KB sync resumes',
+        phase  : 'shadow-loading',
+        present: ['kb', 'kb-shadow-1-own', 'kb-shadow-1-sync'],
+        left   : ['kb', 'kb-shadow-1-sync']
+    }, {
+        title  : 'clears the marker of a shadow that is already gone',
+        phase  : 'creating-shadow',
+        present: ['kb'],
+        left   : ['kb']
+    }, {
+        title      : 'keeps everything when a crash during the rename took the canonical name',
+        phase      : 'shadow-loaded',
+        present    : ['kb-parking-1', 'kb-shadow-1-own'],
+        left       : ['kb-parking-1', 'kb-shadow-1-own'],
+        markerStays: true
+    }, {
+        title      : 'keeps everything after the rename',
+        phase      : 'live-parked',
+        present    : ['kb', 'kb-shadow-1-own'],
+        left       : ['kb', 'kb-shadow-1-own'],
+        markerStays: true
+    }]) {
+        test(`discarding an aborted attempt ${title}`, async () => {
+            const registry  = new Map();
+            const statePath = path.join(tmpRoot, 'defrag-state.json');
+
+            present.forEach(name => createRegistryBackedCollection({name, registry}));
+            await writeDefragState({statePath, state: {collectionName: 'kb', phase, shadowName: 'kb-shadow-1-own'}});
+
+            await discardAbortedShadow({client: createRegistryBackedClient({registry}), statePath});
+
+            expect([...registry.keys()]).toEqual(left);
+            expect(await fs.pathExists(statePath)).toBe(Boolean(markerStays));
+        });
+    }
 
     test('registers Neo Chroma embedding functions before defrag collection hydration', async () => {
         const {default: AiConfig} = await import('../../../../../../ai/config.template.mjs');
