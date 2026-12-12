@@ -1111,10 +1111,9 @@ class WakeSubscriptionService extends Base {
      * served envelope names the trail's blind class — a review that never pinged is invisible here.
      *
      * The read is BOUND at the SQL layer to the projection's own horizon (`deriveReviewLoad` drops
-     * older rows before any loop state exists, so nothing it derives changes), and it rides the
-     * partial `sentAt` index over `MESSAGE:` rows (`SQLite.mjs`): one `json_extract` per row
-     * projects the four fields the derivation reads, so no blob is parsed in JS and rows outside
-     * the horizon are never touched. Availability is tri-state by construction: a missing
+     * older rows before any loop state exists, so nothing it derives changes), and it reads the four
+     * fields the derivation needs from `idx_nodes_review_trail` (`SQLite.mjs`) alone, without opening
+     * a message. Availability is tri-state by construction: a missing
      * store handle or a thrown read returns `{available: false, reason}` rather than an empty
      * derivation, because absence of observation must never render as a counted zero — and a
      * failed trail read never takes the roster answer down with it.
@@ -1129,33 +1128,22 @@ class WakeSubscriptionService extends Base {
         const sqlite = GraphService.db?.storage?.db;
         if (!sqlite) return unavailable('the review-lifecycle trail store is not readable on this deployment');
 
-        let rows;
+        let messages;
 
         try {
-            // The two predicates are exactly the partial index's shape; a label predicate here is
-            // redundant (MailboxService alone writes `MESSAGE:` ids) and steered the planner onto
-            // the label index, a scan of every message instead of the horizon's range.
-            rows = sqlite.prepare(`
-                SELECT json_extract(data, '$.properties.from', '$.properties.sentAt', '$.properties.subject', '$.properties.to') AS fields
-                FROM Nodes
+            // A label predicate here is redundant: MailboxService alone writes `MESSAGE:` ids
+            messages = sqlite.prepare(`
+                SELECT json_extract(data, '$.properties.from')    AS "from",
+                       json_extract(data, '$.properties.sentAt')  AS sentAt,
+                       json_extract(data, '$.properties.subject') AS subject,
+                       json_extract(data, '$.properties.to')      AS "to"
+                FROM Nodes INDEXED BY idx_nodes_review_trail
                 WHERE id LIKE 'MESSAGE:%'
                   AND json_extract(data, '$.properties.sentAt') >= ?
             `).all(new Date(nowMs - REVIEW_LOAD_TRAIL_HORIZON_MS).toISOString());
         } catch (error) {
             logger.warn(`[WakeSubscription] who_is_online: review-lifecycle trail read failed: ${error?.message ?? error}`);
             return unavailable(`the review-lifecycle trail read failed: ${error?.message ?? error}`)
-        }
-
-        const messages = [];
-
-        for (const row of rows) {
-            try {
-                const [from, sentAt, subject, to] = JSON.parse(row.fields);
-
-                messages.push({from, sentAt, subject, to});
-            } catch (error) {
-                logger.warn(`[WakeSubscription] who_is_online: skipped unparseable MESSAGE row: ${error.message}`);
-            }
         }
 
         return {available: true, byReviewer: deriveReviewLoad(messages, {now: nowMs})}

@@ -20,6 +20,7 @@ const COMPOSITE_MESSAGE_SENT_AT_INDEX_SQL_RE = /ON\s+Nodes\s*\(\s*json_extract\(
  * - `idx_edges_direct_message`, `idx_edges_unread_receipt`, `idx_edges_legacy_broadcast` and `idx_nodes_unread_message`
  *   answer the inbox query (`buildMailboxMatchQuery()` in `MailboxService.mjs`) with the rows it wants. A seat has a
  *   handful of unread messages among tens of thousands.
+ * - `idx_nodes_review_trail` holds the four fields of a message that `who_is_online` derives the review load from.
  * @type {Object[]}
  */
 const GRAPH_INDEXES = [{
@@ -37,6 +38,9 @@ const GRAPH_INDEXES = [{
 }, {
     name: 'idx_nodes_unread_message',
     sql : `CREATE INDEX idx_nodes_unread_message ON Nodes(id) WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.readAt') IS NULL`
+}, {
+    name: 'idx_nodes_review_trail',
+    sql : `CREATE INDEX idx_nodes_review_trail ON Nodes(json_extract(data, '$.properties.sentAt'), json_extract(data, '$.properties.from'), json_extract(data, '$.properties.to'), json_extract(data, '$.properties.subject')) WHERE id LIKE 'MESSAGE:%'`
 }, {
     name: 'idx_nodes_turn_presence_expiry',
     sql : `CREATE INDEX idx_nodes_turn_presence_expiry ON Nodes(json_extract(data, '$.properties.agentIdentity'), COALESCE(json_extract(data, '$.properties.expiresAt'), '9')) WHERE json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'`

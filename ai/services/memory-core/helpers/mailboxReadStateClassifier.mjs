@@ -382,11 +382,11 @@ export function classifyMailboxReadState({
  */
 export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen = false, includeUnseenBroadcasts = false} = {}) {
     const
-        placeholders    = Array.from({length: variantCount}, () => '?').join(', '),
-        directBranch    = seenFilter => `
+        placeholders = Array.from({length: variantCount}, () => '?').join(', '),
+        directBranch = seenFilter => `
             SELECT n.id AS messageId, 'Nodes' AS carrier, n.id AS recordId, 1 AS priority
-            FROM Edges e INDEXED BY idx_edges_target
-            CROSS JOIN Nodes n ON n.id = e.source
+            FROM Edges e INDEXED BY idx_edges_direct_message
+            CROSS JOIN Nodes n INDEXED BY idx_nodes_unread_message ON n.id = e.source AND n.id LIKE 'MESSAGE:%'
             WHERE e.type = 'SENT_TO'
               AND e.target IN (${placeholders})
               AND +json_extract(n.data, '$.label') = 'MESSAGE'
@@ -395,7 +395,7 @@ export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen =
               ${seenFilter}`,
         broadcastBranch = seenFilter => `
             SELECT n.id AS messageId, 'Edges' AS carrier, e.id AS recordId, 0 AS priority
-            FROM Edges e INDEXED BY idx_edges_target
+            FROM Edges e INDEXED BY idx_edges_unread_receipt
             CROSS JOIN Nodes n ON n.id = e.source
             WHERE e.type = 'DELIVERED_TO'
               AND e.target IN (${placeholders})
