@@ -144,24 +144,24 @@ export function startFleetBridgeServer({
             headers['Vary']                        = 'Origin'
         }
 
-        // A kept connection stays open for seconds after its answer, and a quit waits for every open one
-        if (!accepting) {
-            headers['Connection'] = 'close'
-        }
-
         res.writeHead(status, headers);
         res.end(JSON.stringify(payload))
     };
 
     // A quit waits for all `pending` work, and calls each of `reads` to turn away a read under way
-    const pending   = new Set(), reads = new Set();
+    const pending   = new Set(), reads = new Set(), newest = new WeakMap();
     let   accepting = true, drain;
     const draining  = (req, res, origin) => {
         respond(res, 503, createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: shutting down'}), origin);
         req.resume();
     };
     const server = http.createServer((req, res) => {
-        const decision = admit(req);
+        const {socket} = req, decision = admit(req);
+
+        // Answers leave in the order of their requests, so the `newest` one is a connection's last.
+        // Once that is out, a quit closes the connection: a kept one would stay open for seconds.
+        newest.set(socket, req);
+        res.once('close', () => accepting || newest.get(socket) !== req || socket.destroySoon());
 
         // Refusal path: the body is never parsed or accumulated — the data listeners below are
         // never attached; `resume()` discards the stream at the socket layer so the refusal
@@ -326,8 +326,10 @@ export function startFleetBridgeServer({
             const turnAway = () => draining(req, res, decision.corsOrigin);
             const work     = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request)));
 
-            // A request without a class may change something, so a quit waits for it
-            FLEET_METHOD_SCOPE_CLASSES[request?.method] === 'read-observe' ? reads.add(turnAway) : pending.add(work);
+            // A request without a class may change something, so a quit waits for it. A key lookup alone would take
+            // `['fleetRoster']` for the read of that name.
+            typeof request?.method === 'string' && FLEET_METHOD_SCOPE_CLASSES[request.method] === 'read-observe' ?
+                reads.add(turnAway) : pending.add(work);
 
             try {
                 envelope = await work
@@ -359,7 +361,6 @@ export function startFleetBridgeServer({
         if (drain) return drain;
         accepting = false;
         eventFanout?.dispose();
-        reads.forEach(turnAway => turnAway());
         drain = new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 server.closeAllConnections();
@@ -372,6 +373,8 @@ export function startFleetBridgeServer({
                 resolve();
             });
         });
+        // Only now: `close()` cuts a connection whose current answer is written, with every later answer behind it
+        reads.forEach(turnAway => turnAway());
         return drain;
     };
 
