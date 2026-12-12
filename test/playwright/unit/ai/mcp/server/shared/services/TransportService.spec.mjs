@@ -762,6 +762,63 @@ test.describe('Neo.ai.mcp.server.shared.services.TransportService', () => {
                 source: 'proxy-header'
             })
         });
+
+        test.describe('idle sessions (#2276)', () => {
+            const headers = {'X-Preferred-Username': 'one-call-client'};
+
+            /**
+             * Starts a server with one McpServer per session, as the Memory Core has, and records what it ends.
+             */
+            async function setupPerSession(sessionIdleMs) {
+                const closed = [];
+
+                await TransportService.setup({
+                    server: {
+                        createMcpServer: () => new McpServer({name: 'idle-session-test', version: '1.0.0'}),
+                        onSessionClosed: (id, mcpServer) => closed.push({id, mcpServer})
+                    },
+                    aiConfig    : oidcProxyConfig(),
+                    logger,
+                    resourceName: 'IdleSessionTest',
+                    sessionIdleMs
+                });
+
+                return {closed, port: TransportService.httpServer.address().port}
+            }
+
+            test('a client that leaves without closing its session does not stay in memory', async () => {
+                const
+                    {closed, port} = await setupPerSession(50),
+                    id             = (await initialize(port, headers)).headers.get('mcp-session-id');
+
+                await expect.poll(() => closed).toEqual([{id, mcpServer: expect.any(McpServer)}]);
+                expect(TransportService.transports.size).toBe(0);
+                expect(TransportService.mcpServers.size).toBe(0);
+
+                // A client that does come back is told to initialize again.
+                expect((await initialize(port, {...headers, 'mcp-session-id': id})).status).toBe(404)
+            });
+
+            test('an open stream keeps a silent session, and closing it lets the session end', async () => {
+                const
+                    {closed, port} = await setupPerSession(300),
+                    id             = (await initialize(port, headers)).headers.get('mcp-session-id'),
+                    stream         = new AbortController(),
+                    response       = await originalFetch(`http://127.0.0.1:${port}/mcp`, {
+                        headers: {...headers, Accept: 'text/event-stream', 'mcp-session-id': id, 'mcp-protocol-version': '2024-11-05'},
+                        signal : stream.signal
+                    });
+
+                expect(response.status).toBe(200);
+
+                await new Promise(resolve => setTimeout(resolve, 900));
+                expect(closed).toEqual([]);
+                expect(TransportService.transports.has(id)).toBe(true);
+
+                stream.abort();
+                await expect.poll(() => closed.map(session => session.id)).toEqual([id])
+            })
+        })
     });
 
     /**
