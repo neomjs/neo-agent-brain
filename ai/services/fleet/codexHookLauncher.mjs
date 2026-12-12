@@ -91,6 +91,20 @@ export function buildCodexHelperGuardCommand({launcherPath, codexHome}) {
     return `${shellQuote(launcherPath)} helper-guard --home ${shellQuote(codexHome)} || { echo 'Neo helper policy unavailable; refusing helper call.' >&2; exit 2; }`
 }
 
+/** @summary The launcher knows the Fleet id. It need not infer a mailbox principal from that id. */
+export function codexWakePullPath(stateDir, agentId) {
+    if (!isCanonicalPath(stateDir) || typeof agentId !== 'string' || !AGENT_ID_PATTERN.test(agentId)) {
+        throw new Error('Invalid Codex wake pull address')
+    }
+    return path.join(stateDir, 'primary-sessions', agentId + '.codex-pull.json')
+}
+
+/** @summary Skip the sealed launcher and all Brain imports on tool completions without an outstanding pull. */
+export function buildCodexWakePullCommand(binding) {
+    const file = codexWakePullPath(binding.stateDir, binding.agentId);
+    return `if [ -f ${shellQuote(file)} ]; then ${buildCodexWakeHookCommand(binding)}; fi`
+}
+
 /**
  * @summary Proves fail-closed owner-only, non-symlink, non-writable custody (and optional package SHA-256 identity)
  * of the host launcher and its parent directory on the same open descriptor without TOCTOU drift.

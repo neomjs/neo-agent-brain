@@ -3,7 +3,7 @@ import fs                                                                       
 import os                                                                                                                             from 'node:os';
 import path                                                                                                                           from 'node:path';
 import {randomUUID}                                                                                                                   from 'node:crypto';
-import {RECORD_RETENTION_MS, WakeReceiverState}                                                                                        from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {RECORD_RETENTION_MS, WakeReceiverState}                                                                                       from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, enrollNativeWake, readNativeWakeOptIn, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {
     ACTIVE_TURN_UNAVAILABLE_REASON,
@@ -274,24 +274,27 @@ test('withdrawal of enrollment while a recipient is proving its root prevents co
     await expect(fs.stat(path.join(directory,'fixture.json.claim.json'))).rejects.toMatchObject({code:'ENOENT'})
 });
 
-test('urgent wake follows main-session handoff and steers an active turn when the active-turn adapter seam is present', async () => {
-    const seat      = '@fixture', oldRoot = randomUUID(), newRoot = randomUUID();
-    const sub       = 'WAKE_SUB:urgent-handoff', generation = '301:birth', family = 'codex-desktop';
-    let   latest    = oldRoot, activity = 'idle', steered = [], idleSent = [], admittedNonce = null;
-    const transport = {
-        listCodexWakeTargets      : async () => [{root: true, threadId: latest, startedAt: latest === oldRoot ? 1 : 2, receiptOffset: 0}],
-        readCodexWakeActivity     : async () => ({state: activity, turnId: activity === 'busy' ? 'active-turn-1' : null}),
-        verifyCodexWakeAdmission  : async () => ({verified: true}),
-        sendCodexSessionWake      : async req => { idleSent.push(req); return {state: 'enqueued'} },
-        readCodexWakeReceipt      : async () => ({state: 'unknown'}),
-        sendCodexActiveTurnWake   : async req => { steered.push(req); return {state: 'steered'} },
-        readCodexActiveTurnReceipt: async ({threadId, text}) => {
-            const nonce = text.match(/^\[NEO_WAKE_V1:([^\]]+)\]/)[1];
-            return admittedNonce === nonce ? {state: 'turn-steered', threadId, turnId: 'active-turn-1', observedAt: '2026-11-15T09:12:00.000Z'} : {state: 'unknown'}
-        }
+test('urgent pull follows a handoff, checks the exact turn and preserves an ambiguous normal send', async () => {
+    const seat   = '@fixture', oldRoot = randomUUID(), newRoot = randomUUID();
+    const sub    = 'WAKE_SUB:urgent-handoff', generation = '301:birth', family = 'codex-desktop', agentId = 'fixture';
+    const config = {agentId, family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app'),
+        hookLauncherPath: path.join(tempDir, 'codex-hook-launcher')};
+    const home       = path.join(config.instanceHome, 'codex-home'), transcriptPath = path.join(home, 'sessions', 'root.jsonl');
+    const configHash = '1'.repeat(64), moduleHash = '2'.repeat(64), idleSent = [];
+    const pull       = {home, transcriptPath, configHash, moduleHash, ancestors: [{pid: 301, startedAt: 'birth'}]};
+    const read       = suffix => fs.readFile(path.join(stateDir, 'primary-sessions', 'fixture' + suffix + '.json'), 'utf8').then(JSON.parse);
+    const request    = () => read('.codex-pull');
+    let   latest     = oldRoot, busy = false, turnId = randomUUID(), proof;
+    const transport  = {
+        listCodexWakeTargets: async () => [{root: true, threadId: latest, startedAt: latest === oldRoot ? 1 : 2,
+            workspaceRoot: tempDir, rolloutPath: transcriptPath, receiptOffset: {offset: 124}}],
+        readCodexWakeActivity   : async () => busy ? {state: 'busy', turnId} : {state: 'idle'},
+        verifyCodexWakeAdmission: async ({activeTurn}) => activeTurn ? {verified: true, configHash, moduleHash} : {verified: true},
+        sendCodexSessionWake    : async req => { idleSent.push(req); return {state: 'enqueued'} },
+        readCodexWakeReceipt    : async ({activeTurnId, receiptOffset}) =>
+            activeTurnId === turnId && receiptOffset.offset === 124 ? proof : {state: 'unknown'}
     };
-    const config = {agentId: 'fixture', family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app')};
-    const route  = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
+    const route = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
     await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const nowIso   = new Date().toISOString();
@@ -302,35 +305,87 @@ test('urgent wake follows main-session handoff and steers an active turn when th
         payload       : {
             totalEvents: 1,
             urgent     : true,
-            breakdown  : {sent_to_me: {count: 1, highestPriority: 'high', latest: {priority: 'high', sentAt: nowIso, subject: 'urgent handoff + steer'}}}
+            breakdown  : {sent_to_me: {count: 1, highestPriority: 'high', latest: {priority: 'high', sentAt: nowIso, subject: 'urgent handoff'}}}
         }
     };
     const {record} = await state.accept({subscriptionId: sub, eventId: 'urgent-handoff', envelope, route, metadata: {urgent: true}});
-    const options  = {state, stateDir, manifestPath, codexTransport: transport, inspectResident: async () => ({generation, workspaceRoot: tempDir})};
+    const options  = {state, stateDir, manifestPath, codexTransport: transport, verifyCodexRoute: async () => true,
+        inspectResident: async () => ({generation, pid: 301, startedAt: 'birth', workspaceRoot: tempDir})};
+    const dispatch = (extra = {}) => dispatchFleetPrimarySessionWake(record, {...options, ...extra});
+    const redeem   = (nonce, extra = {}) => consumeNativeWakePrompt({...options, agentId, family,
+        threadId: latest, turnId, nonce, pull, ...extra});
 
-    expect((await dispatchFleetPrimarySessionWake(record, options)).status).toBe('unknown');
+    const normal = (await state.accept({subscriptionId: sub, eventId: 'normal', route,
+        envelope: {...envelope, payload: {totalEvents: 1}}, metadata: {urgent: false}})).record;
+    expect((await dispatchFleetPrimarySessionWake(normal, options)).status).toBe('unknown');
+    const original = (await read('')).inflight;
+    busy = true;
+    expect((await dispatch({verifyCodexRoute: async () => false})).status).toBe('pending');
+    expect((await dispatch({verifyCodexRoute: async () => { busy = false; return true }})).status).toBe('pending');
+    busy = true;
+    for (const blocked of [
+        {...record, deferReason: 'context-gate:operator-dialogue'},
+        {...record, expectedRecipient: {threadId: oldRoot}},
+        {...record, envelope: {...envelope, payload: {totalEvents: 1, urgent: true}}},
+        {...record, envelope: {...envelope, payload: {...envelope.payload, urgent: false}}}
+    ]) {
+        expect((await dispatchFleetPrimarySessionWake(blocked, options)).status).toBe('pending')
+    }
+    await expect(request()).rejects.toMatchObject({code: 'ENOENT'});
+    expect((await dispatch()).status).toBe('unknown');
+    const interrupted = await request();
+    // Crash window after persisting the attempt but before publishing its unclaimed hint.
+    await fs.unlink(path.join(stateDir, 'primary-sessions', agentId + '.codex-pull.json'));
+    expect((await dispatch({state: new WakeReceiverState({stateDir})})).status).toBe('unknown');
+    const first = await request();
+    expect(first.nonce).not.toBe(interrupted.nonce);
+    expect(await redeem(interrupted.nonce)).toEqual({admitted: false});
+    expect(first).toMatchObject({threadId: oldRoot, turnId});
+    expect(JSON.stringify(first)).not.toContain('urgent handoff');
+    expect((await dispatch()).status).toBe('unknown');
+    expect(await request()).toEqual(first);
+    for (const invalid of [{threadId: randomUUID()}, {turnId: randomUUID()}, {pull: undefined}, {agentId: 'other'},
+        {pull: {...pull, home: tempDir}}, {pull: {...pull, transcriptPath: tempDir}}, {pull: {...pull, moduleHash: configHash}},
+        {pull: {...pull, configHash: moduleHash}}, {pull: {...pull, ancestors: [{pid: 301, startedAt: 'old'}]}},
+        {inspectResident: async () => ({generation: 'different'})}]) {
+        expect(await redeem(first.nonce, invalid)).toEqual({admitted: false})
+    }
+    const previous = turnId;
+    turnId = randomUUID();
+    expect(await redeem(first.nonce, {turnId: previous})).toEqual({admitted: false});
+    expect((await dispatch()).status).toBe('unknown');
+    const second = await request();
+    expect(second.nonce).not.toBe(first.nonce);
+    expect((await read('')).inflight).toEqual(original);
     expect(idleSent).toHaveLength(1);
-    const staleNonce = idleSent[0].text.match(/^\[NEO_WAKE_V1:([^\]]+)\]/)[1];
+    latest = newRoot;
+    expect(await redeem(second.nonce, {threadId: oldRoot})).toEqual({admitted: false});
+    expect((await dispatch()).status).toBe('unknown');
+    const third = await request();
+    expect(third).toMatchObject({threadId: newRoot, turnId});
+    expect(third.nonce).not.toBe(second.nonce);
+    expect(await redeem(original.nonce, {threadId: oldRoot, pull: undefined})).toEqual({admitted: false});
 
-    latest   = newRoot;
-    activity = 'busy';
-    expect(await consumeNativeWakePrompt({...options, agentId: config.agentId, family, threadId: oldRoot, turnId: 'active-turn-1', nonce: staleNonce})).toEqual({admitted: false});
-    expect((await dispatchFleetPrimarySessionWake(record, options)).status).toBe('unknown');
-    expect(steered).toHaveLength(1);
-    expect(steered[0]).toMatchObject({threadId: newRoot, turnId: 'active-turn-1'});
-
-    const newNonce   = steered[0].text.match(/^\[NEO_WAKE_V1:([^\]]+)\]/)[1];
-    const redemption = await consumeNativeWakePrompt({...options, agentId: config.agentId, family, threadId: newRoot, turnId: 'active-turn-1', nonce: newNonce});
-    expect(redemption.admitted).toBe(true);
-    expect(redemption.digest).toContain('urgent handoff + steer');
-    admittedNonce = newNonce;
-
-    const settled = await dispatchFleetPrimarySessionWake(record, options);
-    expect(settled).toMatchObject({
-        status             : 'delivered',
-        recipientObservedAt: '2026-11-15T09:12:00.000Z',
-        recipient          : {seat, generation, threadId: newRoot, recordKey: record.recordKey, nonce: newNonce}
-    });
+    const grants = await Promise.all([redeem(third.nonce), redeem(third.nonce)]);
+    expect(grants.filter(r => r.admitted)).toEqual([{admitted: true, digest: expect.stringContaining('urgent handoff')}]);
+    const restarted = {state: new WakeReceiverState({stateDir})};
+    await expect(request()).rejects.toMatchObject({code: 'ENOENT'});
+    busy = false;
+    expect((await dispatch(restarted)).status).toBe('unknown');
+    expect(await redeem(third.nonce)).toEqual({admitted: false});
+    const observedAt = new Date().toISOString();
+    for (const invalid of [{state: 'turn-started'}, {turnId: previous}, {threadId: oldRoot}, {observedAt: undefined}]) {
+        proof = {state: 'turn-sampled', threadId: newRoot, turnId, observedAt, ...invalid};
+        expect((await dispatch(restarted)).status).toBe('unknown')
+    }
+    proof = {state: 'turn-sampled', threadId: newRoot, turnId, observedAt};
+    expect(await dispatch(restarted)).toMatchObject({status: 'delivered', recipientObservedAt: observedAt,
+        recipient: {seat, generation, threadId: newRoot, recordKey: record.recordKey, nonce: third.nonce}});
+    const {urgentInflight} = await read('');
+    expect(urgentInflight).toMatchObject({activeTurnId: turnId, recipientObservedAt: observedAt});
+    expect(Date.parse(urgentInflight.attemptedAt)).toBeGreaterThanOrEqual(Date.parse(record.acceptedAt));
+    expect(Date.parse(urgentInflight.attemptedAt)).toBeLessThanOrEqual(Date.parse(observedAt));
+    expect(idleSent).toHaveLength(1)
 });
 
 test('RA-5 — consumeNativeWakePrompt records non-root refusal onto .urgent.claim.json without touching normal .claim.json', async () => {
@@ -347,8 +402,9 @@ test('RA-5 — consumeNativeWakePrompt records non-root refusal onto .urgent.cla
         },
         readCodexWakeReceipt    : async () => ({state: 'unknown'})
     };
-    const config = {agentId: 'fixture', family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app')};
-    const route  = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
+    const config = {agentId: 'fixture', family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app'),
+        hookLauncherPath: path.join(tempDir, 'codex-hook-launcher')};
+    const route = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
     await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const options = {state, stateDir, manifestPath, codexTransport: transport, inspectResident: async () => ({generation, workspaceRoot: tempDir})};
@@ -367,7 +423,16 @@ test('RA-5 — consumeNativeWakePrompt records non-root refusal onto .urgent.cla
     expect((await dispatchFleetPrimarySessionWake(urgentRecord, options)).status).toBe('unknown');
     expect(nonces).toHaveLength(1);
 
-    const stateFile           = path.join(stateDir, 'primary-sessions', 'fixture.json');
+    const stateFile = path.join(stateDir, 'primary-sessions', 'fixture.json');
+    // The same high event already has a queued nonce. A newly busy owner cannot also pull it.
+    const activeId = randomUUID();
+    const busy     = {...transport, readCodexWakeActivity: async () => ({state: 'busy', turnId: activeId}),
+        verifyCodexWakeAdmission: async () => ({verified: true, configHash: 'a'.repeat(64), moduleHash: 'b'.repeat(64)})};
+    const retry = await dispatchFleetPrimarySessionWake(urgentRecord, {...options, codexTransport: busy, verifyCodexRoute: async () => true});
+    expect(retry).toMatchObject({status: 'unknown', nonce: nonces[0]});
+    expect(JSON.parse(await fs.readFile(stateFile, 'utf8')).urgentInflight).toMatchObject({deliveryMode: 'idle', nonce: nonces[0]});
+    await expect(fs.stat(path.join(stateDir, 'primary-sessions', 'fixture.codex-pull.json'))).rejects.toMatchObject({code: 'ENOENT'});
+    expect(nonces).toHaveLength(1);
     const sentinelNormalClaim = {nonce: randomUUID(), recordKey: 'a'.repeat(64), admitted: true};
     await fs.writeFile(`${stateFile}.claim.json`, JSON.stringify(sentinelNormalClaim), {mode: 0o600});
 
@@ -1035,8 +1100,8 @@ test('drainFleetPrimaryWakeRecord drains ordinary wakes past archived urgent poi
         sourceEventIds: [`MESSAGE:${eventId}`],
         acceptedAt,
         route,
-        metadata: {urgent},
-        envelope: {
+        metadata      : {urgent},
+        envelope      : {
             eventType     : 'wake/digest',
             agentIdentity : seat,
             subscriptionId: sub,

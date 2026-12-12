@@ -18,12 +18,12 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                        from './seatGitIdentity.mjs';
-import {readSeatModelCatalog, unofferedDeclaration}                   from './seatModelCatalog.mjs';
-import {bindAntigravityProject}                                       from './antigravityProjectBinding.mjs';
-import {probeAntigravityRuntime, verifyAntigravityProfileListener}    from './probeAntigravityRuntime.mjs';
-import {excludeManagedWorkspaceFiles}                                 from './excludeManagedWorkspaceFiles.mjs';
-import {readCodexWakeArtifact}                                        from './readCodexWakeArtifact.mjs';
-import {buildCodexWakeHookCommand, resolveInstalledCodexHookLauncher} from './codexHookLauncher.mjs';
+import {readSeatModelCatalog, unofferedDeclaration}                                              from './seatModelCatalog.mjs';
+import {bindAntigravityProject}                                                                  from './antigravityProjectBinding.mjs';
+import {probeAntigravityRuntime, verifyAntigravityProfileListener}                               from './probeAntigravityRuntime.mjs';
+import {excludeManagedWorkspaceFiles}                                                            from './excludeManagedWorkspaceFiles.mjs';
+import {readCodexWakeArtifact}                                                                   from './readCodexWakeArtifact.mjs';
+import {buildCodexWakeHookCommand, buildCodexWakePullCommand, resolveInstalledCodexHookLauncher} from './codexHookLauncher.mjs';
 import {assertRuntimeGenerationReferences, RUNTIME_REFERENCE_START_WAIT_MS,
         waitForRuntimeGenerationReferences}                                    from './runtimeGenerationLease.mjs';
 import path            from 'node:path';
@@ -994,12 +994,13 @@ async function provisionAgent({
                 if (!nativeWakePreparation || typeof nativeWakePreparation !== 'object') {
                     nativeWakePreparation = {state:'refused', reason:'invalid-preparation-result'}
                 } else if (nativeWakePreparation.state === 'prepared' && codexSelection?.launcherPath && wakeBinding) {
-                    preparedCodexWakeCommand = buildCodexWakeHookCommand({
+                    const binding = {
                         launcherPath: codexSelection.launcherPath,
                         manifestPath: wakeBinding.manifestPath,
                         stateDir    : wakeBinding.stateDir,
                         agentId     : agent.id
-                    })
+                    };
+                    preparedCodexWakeCommand = {submit: buildCodexWakeHookCommand(binding), pull: buildCodexWakePullCommand(binding)}
                 }
             } catch {
                 nativeWakePreparation = {state:'refused', reason:'preparation-failed'}

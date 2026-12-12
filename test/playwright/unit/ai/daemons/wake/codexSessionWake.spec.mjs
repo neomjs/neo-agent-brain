@@ -435,7 +435,7 @@ test.describe('Codex session wake', () => {
     test('holds busy and unknown activity instead of queueing', async () => {
         expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'idle'});
         await fs.appendFile(file, line(start()));
-        expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'busy'});
+        expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'busy', turnId: turn});
         await expect(sendCodexSessionWake({binary: '/bin/codex', home, threadId: id, text: `[NEO_WAKE_V1:${queueId}] [WAKE]`, execute: async () => ({})})).rejects.toThrow('busy');
         await fs.writeFile(file, line(meta()));
         expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'unknown'});
@@ -444,7 +444,7 @@ test.describe('Codex session wake', () => {
 
     test('reverse lifecycle scan handles long rows and refuses an incomplete tail', async () => {
         await fs.writeFile(file, line(meta()) + line(start()) + line({type: 'padding', payload: 'x'.repeat(5 * 1024 * 1024)}));
-        expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'busy'});
+        expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'busy', turnId: turn});
         await fs.appendFile(file, line({type: 'event_msg', payload: {type: 'task_complete', turn_id: turn, root_turn_id: turn}}));
         expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'idle'});
         await fs.appendFile(file, line({type: 'event_msg', payload: {type: 'task_started', turn_id: 'child', root_turn_id: turn}}));
@@ -453,6 +453,32 @@ test.describe('Codex session wake', () => {
         expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'unknown'});
         await fs.writeFile(file, line(meta()) + line({type: 'event_msg', payload: {type: 'task_complete', turn_id: turn, root_turn_id: turn}}));
         expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'idle'})
+    });
+
+    test('active receipt needs the exact trusted context sampled by this turn before it ends', async () => {
+        await fs.appendFile(file, line(start({turn_trigger: null})));
+        const {receiptOffset} = await readCodexWakeTarget({home, threadId: id});
+        const read            = () => readCodexWakeReceipt({home, threadId: id, text: `[NEO_WAKE_V1:${queueId}] [WAKE]`,
+            receiptOffset, receiptToken: id, activeTurnId: turn});
+        const ack    = {...context(turn), metadata: {history_sequence: 5, client_authored: false}};
+        const sample = {timestamp: '2026-12-12T00:00:00.010Z', type: 'response_item', payload: {
+            type: 'message', role: 'assistant', internal_chat_message_metadata_passthrough: {turn_id: turn}
+        }, metadata: {history_sequence: 7, sampled_through_sequence: 6, client_authored: false}};
+        const end = {type: 'event_msg', payload: {type: 'task_complete', turn_id: turn, root_turn_id: turn}};
+        for (const rows of [
+            [ack], [sample], [ack, end, sample], [ack, start(), sample],
+            [{...ack, payload: context(queueId).payload}, sample],
+            [ack, {...sample, payload: {...sample.payload, internal_chat_message_metadata_passthrough: {turn_id: queueId}}}],
+            [ack, {...sample, metadata: {...sample.metadata, sampled_through_sequence: 4}}],
+            [ack, {...sample, metadata: {...sample.metadata, client_authored: true}}],
+            [ack, {...sample, payload: {...sample.payload, type: 'function_call_output'}}]
+        ]) {
+            await fs.appendFile(file, rows.map(line).join(''));
+            expect(await read()).toEqual({state: 'unknown'});
+            await fs.truncate(file, receiptOffset.offset)
+        }
+        await fs.appendFile(file, line(ack) + line(sample) + line(end));
+        expect(await read()).toEqual({state: 'turn-sampled', turnId: turn, threadId: id, observedAt: sample.timestamp})
     });
 
     test('receipt requires the exact text and a matching queued root turn, not a substring or another turn', async () => {
@@ -596,8 +622,8 @@ test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
         expect(processStart(readerZone)).not.toBe(utcStart);
 
         execFileSync(process.execPath, [modulePath, '--state-dir', stateDir, '--agent-id', '@euclid'], {
-            env: {...process.env, CODEX_HOME: home, TZ: writerZone},
-            input: JSON.stringify({prompt: 'fixture', hook_event_name: 'UserPromptSubmit', session_id: threadId, turn_id: 'fixture-turn'}),
+            env    : {...process.env, CODEX_HOME: home, TZ: writerZone},
+            input  : JSON.stringify({prompt: 'fixture', hook_event_name: 'UserPromptSubmit', session_id: threadId, turn_id: 'fixture-turn'}),
             timeout: 10000
         });
 
@@ -712,10 +738,20 @@ test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
 
         const launcherHome = path.join(root, 'launcher-home');
         await fs.mkdir(launcherHome);
-        const materialized = await materializeCodexWakeAdmission({
-            home: launcherHome, workspaceRoot: root, launcherPath,
+        const binding = {
+            home    : launcherHome, workspaceRoot: root, launcherPath,
             nodePath: process.execPath, modulePath, manifestPath, stateDir, agentId
-        });
+        };
+        const materialized = await materializeCodexWakeAdmission(binding);
+        const original     = await fs.readFile(materialized.sourcePath, 'utf8');
+        await materializeCodexWakeAdmission(binding);
+        expect(await fs.readFile(materialized.sourcePath, 'utf8')).toBe(original);
+        const changed = JSON.parse(original);
+        changed.hooks.PostToolUse[0].hooks[0].async = true;
+        await fs.writeFile(materialized.sourcePath, JSON.stringify(changed));
+        await expect(materializeCodexWakeAdmission(binding)).rejects.toThrow('Conflicting or ambiguous');
+        expect(await fs.readFile(materialized.sourcePath, 'utf8')).toBe(JSON.stringify(changed));
+        await fs.writeFile(materialized.sourcePath, original);
         const launcherHook = () => ({
             sourcePath : materialized.sourcePath,
             eventName  : 'userPromptSubmit',
@@ -747,6 +783,18 @@ test.describe('Codex wake hook admission refusal taxonomy (#2108)', () => {
 
         await writeLauncherPresence();
         expect(await verifyCodexWakeAdmission(check())).toEqual({verified: true, hookHash: 'sha256:launcher-stable'});
+
+        const groups = JSON.parse(await fs.readFile(materialized.sourcePath, 'utf8')).hooks.PostToolUse;
+        expect(groups).toHaveLength(1);
+        const pull = {...launcherHook(), eventName: 'postToolUse', async: false, matcher: null, command: groups[0].hooks[0].command};
+        expect(pull.command).toContain(materialized.command);
+        const verify = hooks => verifyCodexWakeAdmission(check({activeTurn: true,
+            readInventory: async () => ({data: [{cwd: root, hooks: [launcherHook(), ...hooks]}]})}));
+        for (const bad of [[], [pull, pull], [{...pull, async: true}], [{...pull, matcher: 'Bash'}],
+            [{...pull, enabled: false}], [{...pull, trustStatus: 'untrusted'}]]) {
+            expect((await verify(bad)).verified).toBe(false)
+        }
+        expect((await verify([pull])).verified).toBe(true);
 
         // Mismatched pinned moduleHash fails closed.
         const nextModule = path.join(root, 'codexWakeHook-v2.mjs');

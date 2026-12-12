@@ -11,6 +11,8 @@ import os                               from 'node:os';
 import path                             from 'node:path';
 import {isDeepStrictEqual, promisify}   from 'node:util';
 import {deriveCodexHome, guiProfileDir} from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
+import {codexWakePullPath}              from '../../services/fleet/codexHookLauncher.mjs';
+import {isUrgentWakeEnvelope}           from '../../services/memory-core/wakeCoalescePolicy.mjs';
 import {writeFileAtomic}                from '../../services/shared/atomicFileWrite.mjs';
 import * as antigravity                 from './antigravitySessionWake.mjs';
 import * as codex                       from './codexSessionWake.mjs';
@@ -107,6 +109,12 @@ function eligibleBatchRecord(record, subscriptionId, publicRoute, urgent = false
         isDeepStrictEqual(record.route.adapterConfig, publicRoute.adapterConfig)
 }
 
+/** @summary Revalidate the receiver's signed high-priority decision at its original acceptance time. */
+function eligiblePull(record, subscriptionId, route) {
+    return eligibleBatchRecord(record, subscriptionId, route, true) && !record.deferReason?.startsWith('context-gate:') &&
+        !record.expectedRecipient && isUrgentWakeEnvelope(record.envelope, Date.parse(record.acceptedAt))
+}
+
 function wakeText(nonce) {
     return '[NEO_WAKE_V1:' + nonce + '] [WAKE]'
 }
@@ -154,7 +162,7 @@ async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTr
  * newest main session before revealing any mailbox data. A refusing old owner leaves the event
  * available for its successor. The private claim is also required alongside the native turn receipt.
  */
-export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,family,threadId,nonce,turnId,
+export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,family,threadId,nonce,turnId,pull,
     inspectResident = observePrimaryWakeResident,codexTransport = codex,antigravityTransport = antigravity,
     appDataDir = path.join(os.homedir(),'.gemini','antigravity'), denyOnly = false, expectedGeneration = null}) {
     const denied = {admitted:false};
@@ -177,6 +185,17 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
             binding.seat !== route.agentIdentity || binding.family !== family) return denied;
         const state = new WakeReceiverState({stateDir}), record = await state.read(activeAttempt.recordKey);
         if (!validReceiverRecord(record, subscriptionId, binding.seat) || !['pending','dispatching'].includes(record.state)) return denied;
+        const active = family === 'codex-desktop' && activeAttempt.deliveryMode === 'active-turn';
+        if (Boolean(pull) !== active) return denied;
+        if (active) {
+            if (!isUrgentMatch || !config.hookLauncherPath || !UUID.test(turnId) || turnId !== activeAttempt.activeTurnId ||
+                pull.home !== deriveCodexHome({harnessType:family, instanceHome:config.instanceHome}) ||
+                !eligiblePull(record, subscriptionId, route)) return denied;
+            const request = await readPrivate(codexWakePullPath(stateDir, agentId));
+            if (request?.nonce !== nonce || request.threadId !== threadId || request.turnId !== turnId ||
+                !isKey(request.configHash) || request.configHash !== pull.configHash ||
+                !isKey(request.moduleHash) || request.moduleHash !== pull.moduleHash) return denied
+        }
         let records;
         if (activeAttempt.members) {
             const publicRoute = {agentIdentity:route.agentIdentity,harnessTargetMetadata:route.harnessTargetMetadata,adapterConfig:route.adapterConfig};
@@ -199,7 +218,7 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
         // A correlated hook has spent this marker. Only this exact bound attempt may certify its
         // refusal; a missing Codex turn ID cannot establish a native hook invocation.
         const refuseSpent = async reason => {
-            if (family === 'codex-desktop' && !UUID.test(turnId ?? '')) return denied;
+            if (active || family === 'codex-desktop' && !UUID.test(turnId ?? '')) return denied;
             return withOutboxLock(manifestPath,async () => {
                 const liveRoute = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
                 if (!isDeepStrictEqual(liveRoute,route) ||
@@ -216,19 +235,28 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
         const live = await Promise.resolve().then(() => inspectResident(config)).catch(() => null);
         if (!live) return refuseSpent('resident-unavailable');
         if (live.generation !== binding.generation) return denied;
+        if (active && !pull.ancestors?.some(item => item.pid === live.pid && item.startedAt.replace(/\s+/g, ' ') === live.startedAt)) return denied;
         let selected;
         try { selected = await latestRoot(config,live,statePath,stateDir,appDataDir,codexTransport,antigravityTransport,binding.seat,inspectResident) }
         catch { return refuseSpent('selection-unavailable') }
         const matches = selected?.root === true && selected.threadId === threadId;
         if (selected?.root !== true) return refuseSpent(selected?.reason || 'selection-unavailable');
+        if (active) {
+            if (!matches || selected.rolloutPath !== pull.transcriptPath || selected.workspaceRoot !== live.workspaceRoot) return denied;
+            const activity = await codexTransport.readCodexWakeActivity({home: pull.home, threadId});
+            if (activity.state !== 'busy' || activity.turnId !== turnId) return denied
+        }
         // Serialize only the grant of mailbox contents with a manifest change. No native
         // command or inventory scan runs under this global publication lock.
         return withOutboxLock(manifestPath,async () => {
             const liveRoute = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
             if (!isDeepStrictEqual(liveRoute,route) ||
                 (await readNativeWakeOptIn({manifestPath,agentId,family}))?.stateDir !== stateDir) return denied;
+            // Withdraw before committing. A crash here leaves no claim and no returned content.
+            if (active) await fs.unlink(codexWakePullPath(stateDir, agentId));
             const receiptToken = randomUUID(), observedAt = new Date().toISOString();
             await writeFileAtomic(claimPath, JSON.stringify({nonce,receiptToken,recordKey:activeAttempt.recordKey,threadId,generation:binding.generation,
+                ...(active ? {cursor:selected.receiptOffset} : {}),
                 turnId: typeof turnId === 'string' ? turnId : null, admitted:matches, ...(matches ? {observedAt} : {})}), {mode:0o600,fsync:true});
             return matches ? {admitted:true,digest:(records ? formatPrimaryWakeBatch(records) : formatLocalWakeDigest(record.envelope))+
                 '\n[NEO_WAKE_RECEIVED:'+receiptToken+']'} : denied
@@ -362,11 +390,22 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
             const canWithdrawUrgent = current.urgentInflight?.status === 'unknown' && current.urgentInflight.nonce === before.urgentInflight?.nonce &&
                 !await readPrivate(statePath + '.urgent.claim.json').then(c => c?.nonce === current.urgentInflight.nonce && c.admitted === true);
             if (!canWithdrawNormal && !canWithdrawUrgent) return;
-            const next = await select().catch(() => null);
-            if (next?.root && (current.binding.generation !== generation || current.binding.threadId !== next.threadId)) {
+            const next        = await select().catch(() => null);
+            const handoff     = next?.root && (current.binding.generation !== generation || current.binding.threadId !== next.threadId);
+            let   expiredPull = false;
+            if (isCodex && canWithdrawUrgent && current.urgentInflight.deliveryMode === 'active-turn') {
+                // A missing hint after a sender crash is safe to restage only while the same
+                // recipient lock proves that no hook has claimed this nonce.
+                const file     = codexWakePullPath(stateDir, config.agentId), request = await readPrivate(file);
+                const activity = !handoff && next?.root && await codexTransport.readCodexWakeActivity({home, threadId:next.threadId});
+                expiredPull = request?.nonce !== current.urgentInflight.nonce || activity?.state === 'idle' ||
+                    activity?.state === 'busy' && activity.turnId !== current.urgentInflight.activeTurnId;
+                if ((handoff || expiredPull) && request?.nonce === current.urgentInflight.nonce) await fs.rm(file, {force:true})
+            }
+            if (handoff || expiredPull) {
                 await writeFileAtomic(statePath, JSON.stringify({
                     ...current,
-                    ...(canWithdrawNormal ? {inflight:null} : {}),
+                    ...(handoff && canWithdrawNormal ? {inflight:null} : {}),
                     ...(canWithdrawUrgent ? {urgentInflight:null} : {})
                 }), {mode:0o600,fsync:true})
             }
@@ -396,8 +435,8 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     }
     const deliveryGeneration = prior.binding.generation;
     const binary             = path.join(appBundle, 'Contents/Resources/codex-cli/bin/codex');
-    const verifyCodex        = ({threadId}) => codexTransport.verifyCodexWakeAdmission({
-        home, binary, threadId, workspaceRoot:live.workspaceRoot, generation, manifestPath, stateDir, agentId:config.agentId,
+    const verifyCodex        = ({threadId}, activeTurn = false) => codexTransport.verifyCodexWakeAdmission({
+        home, binary, threadId, activeTurn, workspaceRoot:live.workspaceRoot, generation, manifestPath, stateDir, agentId:config.agentId,
         runtimePid:live.pid, nodePath:config.hookNodePath, modulePath:config.hookModulePath,
         ...(config.hookLauncherPath ? {launcherPath: config.hookLauncherPath} : {})
     });
@@ -431,14 +470,14 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                     const admission = await verifyCodex(root);
                     return admission?.verified === true ? {...root, deliveryMode: 'idle'} : codexAdmissionDenial(admission)
                 }
-                const hasActiveTurnAdapter = typeof codexTransport.sendCodexActiveTurnWake === 'function' &&
-                    typeof codexTransport.readCodexActiveTurnReceipt === 'function';
-                if (!hasActiveTurnAdapter) {
+                if (activity.state !== 'busy') return null;
+                if (!config.hookLauncherPath || !verifyCodexRoute) {
                     return {root: false, reason: ACTIVE_TURN_UNAVAILABLE_REASON, dependency: ACTIVE_TURN_ADAPTER_DEPENDENCY}
                 }
-                const admission = await verifyCodex(root);
+                if (!UUID.test(activity.turnId) || !eligiblePull(record, record.subscriptionId, route)) return null;
+                const admission = await verifyCodex(root, true);
                 return admission?.verified === true
-                    ? {...root, deliveryMode: 'active-turn', activeTurnId: activity?.turnId ?? root.activeTurnId ?? null}
+                    ? {...root, deliveryMode: 'active-turn', activeTurnId: activity.turnId, admission}
                     : codexAdmissionDenial(admission)
             }
             if (!slotUrgent) {
@@ -523,14 +562,22 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                 return {status:'not-sent'}
             }
             if (isCodex && verifyCodexRoute && !await verifyCodexRoute(config, live).catch(() => false)) return {status:'not-sent'};
+            const activeTurn = attempt.deliveryMode === 'active-turn';
+            if (isCodex && activeTurn) {
+                return withOutboxLock(statePath, async () => {
+                    const activity                 = await codexTransport.readCodexWakeActivity({home, threadId});
+                    const {configHash, moduleHash} = target.admission;
+                    if ((await readBinding()).urgentInflight?.nonce !== nonce || !isKey(configHash) || !isKey(moduleHash) ||
+                        activity.state !== 'busy' || activity.turnId !== attempt.activeTurnId) return {status:'not-sent'};
+                    await writeFileAtomic(codexWakePullPath(stateDir, config.agentId), JSON.stringify({
+                        nonce, threadId, turnId:activity.turnId, configHash, moduleHash
+                    }), {mode:0o600,fsync:true});
+                    return {status:'pending'}
+                })
+            }
             const cursor = isCodex ? root.receiptOffset : antigravityTransport.captureAntigravityWakeCursor({appDataDir,threadId});
             await writeFileAtomic(cursorPathFor(slotUrgent), JSON.stringify({nonce,cursor}), {mode:0o600,fsync:true});
-            const activeTurn = (attempt?.deliveryMode || target?.deliveryMode) === 'active-turn';
-            if (isCodex) {
-                return activeTurn
-                    ? codexTransport.sendCodexActiveTurnWake({binary,home,threadId,turnId:target?.activeTurnId ?? null,text,verifyAdmission:verifyCodex})
-                    : codexTransport.sendCodexSessionWake({binary,home,threadId,text,verifyAdmission:verifyCodex})
-            }
+            if (isCodex) return codexTransport.sendCodexSessionWake({binary,home,threadId,text,verifyAdmission:verifyCodex});
             return activeTurn
                 ? antigravityTransport.sendAntigravityActiveTurnWake({threadId,turnId:target?.activeTurnId ?? null,message:text,
                     agentapiExecutable:sidecar.environment.ANTIGRAVITY_AGENTAPI_EXE, environment:sidecar.environment})
@@ -539,7 +586,8 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
         },
         readReceipt: async ({binding,nonce,recordKey,urgent:slotUrgent,attempt}) => {
             const {threadId}     = binding, text = wakeText(nonce), activeTurn = attempt?.deliveryMode === 'active-turn';
-            const saved          = await readPrivate(cursorPathFor(slotUrgent)), claim = await readPrivate(claimPathFor(slotUrgent));
+            const claim          = await readPrivate(claimPathFor(slotUrgent));
+            const saved          = isCodex && activeTurn ? claim : await readPrivate(cursorPathFor(slotUrgent));
             const readAgySummary = async () => {
                 const databasePath = path.join(appDataDir,'conversation_summaries.db');
                 const summary      = await Promise.resolve()
@@ -567,19 +615,24 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                 return {...binding,recordKey,nonce,status:'not-sent'}
             }
             if (claim.admitted !== true) return null;
+            if (isCodex && activeTurn && (!UUID.test(attempt.activeTurnId) || claim.turnId !== attempt.activeTurnId)) return null;
             const agySummary      = !isCodex && !activeTurn ? await readAgySummary() : null;
             const ownerTerminated = Boolean(agySummary && (binding.generation !== generation || agySummary.threadTerminated));
             if (saved?.nonce !== nonce) {
                 return ownerTerminated ? {...binding,recordKey,nonce,status:'unacknowledged'} : null;
             }
             const proof = isCodex
-                ? (activeTurn && typeof codexTransport.readCodexActiveTurnReceipt === 'function'
-                    ? await codexTransport.readCodexActiveTurnReceipt({home,threadId,text,receiptToken:claim.receiptToken,receiptOffset:saved.cursor})
-                    : await codexTransport.readCodexWakeReceipt({home,threadId,text,receiptToken:claim.receiptToken,receiptOffset:saved.cursor}))
+                ? await codexTransport.readCodexWakeReceipt({home,threadId,text,receiptToken:claim.receiptToken,receiptOffset:saved.cursor,
+                    ...(activeTurn ? {activeTurnId:attempt.activeTurnId} : {})})
                 : (activeTurn && typeof antigravityTransport.readAntigravityActiveTurnReceipt === 'function'
                     ? antigravityTransport.readAntigravityActiveTurnReceipt({appDataDir,threadId,text,receiptToken:claim.receiptToken,cursor:saved.cursor})
                     : antigravityTransport.readAntigravityWakeReceipt({appDataDir,threadId,text,receiptToken:claim.receiptToken,cursor:saved.cursor,
                         targetStatus:agySummary?.targetStatus ?? null,settleUnacknowledged:true,ownerTerminated}));
+            if (isCodex && activeTurn) {
+                if (proof?.state !== 'turn-sampled' || proof.threadId !== threadId || proof.turnId !== attempt.activeTurnId ||
+                    typeof proof.observedAt !== 'string' || !(Date.parse(proof.observedAt) >= Date.parse(attempt.attemptedAt))) return null;
+                return {...binding,recordKey,nonce,status:'consumed',observedAt:proof.observedAt}
+            }
             if (['turn-started', 'turn-steered'].includes(proof?.state) || proof?.outcome === 'observed') {
                 if (isCodex && claim.turnId && claim.turnId !== proof.turnId) return null;
                 const observedAt = typeof proof?.observedAt === 'string' ? proof.observedAt : (typeof claim.observedAt === 'string' ? claim.observedAt : null);
