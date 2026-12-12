@@ -1057,6 +1057,11 @@ export class Orchestrator extends OrchestratorBase {
                         const {clearDefragState} = await import('../../scripts/maintenance/defragChromaDB.mjs');
                         await clearDefragState({statePath: this.kbDefragHealStatePath});
                     },
+                    discardAbortedShadow: async () => {
+                        await KB_LifecycleService.ready();
+                        const {discardAbortedShadow} = await import('../../scripts/maintenance/defragChromaDB.mjs');
+                        await discardAbortedShadow({client: KB_ChromaManager.client, statePath: this.kbDefragHealStatePath});
+                    },
                     restartService: serviceKey => this.deploymentRuntimeAccessService.applyLifecycle({
                         serviceKey,
                         operation: 'restart'

@@ -11,7 +11,10 @@ import {
     resolveHeavyMaintenanceLeasePath,
     withHeavyMaintenanceLease
 } from '../../daemons/orchestrator/services/HeavyMaintenanceLeaseService.mjs';
-import {registerNeoChromaEmbeddingFunctions}                         from '../../services/shared/vector/chromaClientPrimitives.mjs';
+import {
+    chromaListCollectionNames,
+    registerNeoChromaEmbeddingFunctions
+} from '../../services/shared/vector/chromaClientPrimitives.mjs';
 import {auditChromaVectorCoverage}                                   from './checkChromaIntegrity.mjs';
 import {extractMemoryCoreCollectionData, truncateToEmbedTokenBudget} from './repairMemoryCoreStoredEmbeddings.mjs';
 import {toChromaRecordSets}                                          from '../../services/memory-core/helpers/turnDocumentText.mjs';
@@ -290,6 +293,39 @@ export async function writeDefragState({statePath, state, fsModule = fs} = {}) {
  */
 export async function clearDefragState({statePath, fsModule = fs} = {}) {
     await fsModule.remove(statePath)
+}
+
+/**
+ * @summary Deletes the shadow of an attempt that stopped before its rename, then clears the marker that named it.
+ *
+ * Only the marker tells this shadow from one the Knowledge Base sync keeps to resume: both have the same name
+ * pattern. A crash during the rename leaves the same phase, so without a canonical collection everything stays.
+ *
+ * @param {Object} options
+ * @param {Object} options.client Chroma client.
+ * @param {String} options.statePath State marker path.
+ * @param {Object} [options.fsModule=fs] Filesystem seam.
+ * @returns {Promise<void>}
+ */
+export async function discardAbortedShadow({client, statePath, fsModule = fs} = {}) {
+    // A missing or unreadable marker names nothing.
+    const state = await fsModule.readJson(statePath).catch(() => null);
+
+    if (!['creating-shadow', 'shadow-loading', 'shadow-loaded', 'live-rollback-complete'].includes(state?.phase)) {
+        return
+    }
+
+    const names = await chromaListCollectionNames({client});
+
+    if (!names.includes(state.collectionName)) {
+        return
+    }
+
+    if (names.includes(state.shadowName)) {
+        await client.deleteCollection({name: state.shadowName})
+    }
+
+    await clearDefragState({statePath, fsModule})
 }
 
 /**
@@ -602,6 +638,9 @@ export async function validateLoadedCollectionByIds({collection, ids = [], colle
  * active `shadow` / `parking` names make KB healthcheck fail closed instead of
  * creating an empty canonical collection.
  *
+ * A failure before the rename deletes the shadow and the marker. If Chroma refuses the delete, the marker
+ * stays for {@link discardAbortedShadow}.
+ *
  * @param {Object} options
  * @param {Object} options.client Chroma client.
  * @param {String} options.collectionName Canonical collection name.
@@ -718,32 +757,24 @@ export async function rewriteCollectionViaShadowPromotion({
             parkingDeleted
         }
     } catch (error) {
-        if (liveParked && !shadowPromoted && liveCollection) {
+        if (liveParked && !shadowPromoted) {
             try {
                 await liveCollection.modify({name: collectionName});
+                liveParked = false;
                 await writeDefragState({statePath, state: {...baseState, phase: 'live-rollback-complete'}});
             } catch (rollbackError) {
                 warn(`   ⚠️  Failed to roll back parked collection '${parkingName}': ${rollbackError.message}`);
             }
         }
 
-        if (!shadowPromoted && shadowCollection?.modify) {
+        // While the canonical collection has its name, the shadow is only an unfinished copy of it. Once it lost the
+        // name, everything stays: the marker is the only record of where the original is parked.
+        if (!liveParked) {
             try {
-                const failedShadowName = createSwapCollectionName(collectionName, 'failed-shadow', {
-                    timestamp,
-                    uuid: uuidFactory()
-                });
-                await shadowCollection.modify({name: failedShadowName});
-                await writeDefragState({
-                    statePath,
-                    state: {
-                        ...baseState,
-                        phase           : 'shadow-parked-after-failure',
-                        failedShadowName
-                    }
-                });
+                await client.deleteCollection({name: shadowName});
+                await clearDefragState({statePath});
             } catch (shadowError) {
-                warn(`   ⚠️  Failed to park shadow collection '${shadowName}': ${shadowError.message}`);
+                warn(`   ⚠️  Could not delete shadow collection '${shadowName}': ${shadowError.message}`);
             }
         }
 
