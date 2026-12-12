@@ -284,10 +284,10 @@ test('urgent pull follows a handoff, checks the exact turn and preserves an ambi
     const pull       = {home, transcriptPath, configHash, moduleHash, ancestors: [{pid: 301, startedAt: 'birth'}]};
     const read       = suffix => fs.readFile(path.join(stateDir, 'primary-sessions', 'fixture' + suffix + '.json'), 'utf8').then(JSON.parse);
     const request    = () => read('.codex-pull');
-    let   latest     = oldRoot, busy = false, turnId = randomUUID(), proof;
+    let   latest     = oldRoot, busy = false, turnId = randomUUID(), proof, offset = 124;
     const transport  = {
         listCodexWakeTargets: async () => [{root: true, threadId: latest, startedAt: latest === oldRoot ? 1 : 2,
-            workspaceRoot: tempDir, rolloutPath: transcriptPath, receiptOffset: {offset: 124}}],
+            workspaceRoot: tempDir, rolloutPath: transcriptPath, receiptOffset: {offset}}],
         readCodexWakeActivity   : async () => busy ? {state: 'busy', turnId} : {state: 'idle'},
         verifyCodexWakeAdmission: async ({activeTurn}) => activeTurn ? {verified: true, configHash, moduleHash} : {verified: true},
         sendCodexSessionWake    : async req => { idleSent.push(req); return {state: 'enqueued'} },
@@ -344,7 +344,33 @@ test('urgent pull follows a handoff, checks the exact turn and preserves an ambi
     expect(JSON.stringify(first)).not.toContain('urgent handoff');
     expect((await dispatch()).status).toBe('unknown');
     expect(await request()).toEqual(first);
+    let replaced = false;
+    expect(await redeem(first.nonce, {
+        inspectResident: async () => replaced ? null : options.inspectResident(),
+        codexTransport : {...transport, readCodexWakeActivity: async () => {
+            replaced = true;
+            return {state: 'busy', turnId}
+        }}
+    })).toEqual({admitted: false});
+    // Both the main and its rollout may change between the lifecycle scan and the manifest grant.
+    for (const change of [() => { latest = newRoot }, () => { offset++ }]) {
+        const checked = Promise.withResolvers();
+        let redemption;
+        await withOutboxLock(manifestPath, async () => {
+            redemption = redeem(first.nonce, {codexTransport: {...transport, readCodexWakeActivity: async () => {
+                checked.resolve();
+                return {state: 'busy', turnId}
+            }}});
+            await checked.promise;
+            change()
+        });
+        expect(await redemption).toEqual({admitted: false});
+        expect(await request()).toEqual(first);
+        latest = oldRoot;
+        offset = 124
+    }
     for (const invalid of [{threadId: randomUUID()}, {turnId: randomUUID()}, {pull: undefined}, {agentId: 'other'},
+        {pull: {...pull, deadline: 0}},
         {pull: {...pull, home: tempDir}}, {pull: {...pull, transcriptPath: tempDir}}, {pull: {...pull, moduleHash: configHash}},
         {pull: {...pull, configHash: moduleHash}}, {pull: {...pull, ancestors: [{pid: 301, startedAt: 'old'}]}},
         {inspectResident: async () => ({generation: 'different'})}]) {
@@ -370,6 +396,11 @@ test('urgent pull follows a handoff, checks the exact turn and preserves an ambi
     expect(grants.filter(r => r.admitted)).toEqual([{admitted: true, digest: expect.stringContaining('urgent handoff')}]);
     const restarted = {state: new WakeReceiverState({stateDir})};
     await expect(request()).rejects.toMatchObject({code: 'ENOENT'});
+    // A crash after granting content cannot certify that the recipient never saw it.
+    latest = randomUUID();
+    expect((await dispatch(restarted)).status).toBe('unknown');
+    await expect(request()).rejects.toMatchObject({code: 'ENOENT'});
+    latest = newRoot;
     busy = false;
     expect((await dispatch(restarted)).status).toBe('unknown');
     expect(await redeem(third.nonce)).toEqual({admitted: false});

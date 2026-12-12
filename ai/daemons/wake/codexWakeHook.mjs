@@ -34,7 +34,8 @@ export async function decidePrimaryWakeAdmission(payload, {manifestPath, stateDi
             const request = await readPrivateWakeJson(codexWakePullPath(stateDir, agentId));
             if (request?.threadId !== threadId || request.turnId !== turnId) return {};
             nonce = request.nonce;
-            pull = {home, transcriptPath: payload.transcript_path, ...await hookEvidence(home)}
+            // Reserve half the ten-second hook window for the durable claim and return to Codex.
+            pull = {home, transcriptPath: payload.transcript_path, deadline: performance.now() + 5000, ...await hookEvidence(home)}
         } else {
             nonce = TOKEN.exec(prompt)?.[1];
             if (!nonce || hookEventName !== 'UserPromptSubmit') return refuse

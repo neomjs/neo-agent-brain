@@ -455,6 +455,15 @@ test.describe('Codex session wake', () => {
         expect(await readCodexWakeActivity({home, threadId: id})).toEqual({state: 'idle'})
     });
 
+    test('a completed partial line cannot retroactively qualify a stale pull cursor', async () => {
+        await fs.appendFile(file, line(start()) + '{"type":');
+        const {receiptOffset} = await readCodexWakeTarget({home, threadId: id});
+        await fs.appendFile(file, '"event_msg"}\n');
+        expect(await readCodexWakeActivity({home, threadId: id, receiptOffset})).toEqual({state: 'unknown'});
+        const fresh = await readCodexWakeTarget({home, threadId: id});
+        expect(await readCodexWakeActivity({home, threadId: id, receiptOffset: fresh.receiptOffset})).toEqual({state: 'busy', turnId: turn})
+    });
+
     test('active receipt needs the exact trusted context sampled by this turn before it ends', async () => {
         await fs.appendFile(file, line(start({turn_trigger: null})));
         const {receiptOffset} = await readCodexWakeTarget({home, threadId: id});

@@ -288,11 +288,11 @@ export async function verifyCodexWakeAdmission(options) {
 const DESKTOP_ROOT = `source = 'vscode' AND originator = 'Codex Desktop' AND attached_thread_parent_id IS NULL
     AND thread_source IN ('user', 'agent_created_thread')`;
 
-function readIndex(home, query, ...params) {
-    const db = new Database(path.join(home, 'state_5.sqlite'), {readonly: true, fileMustExist: true});
+function readIndex(home, query, value, timeout = 5000) {
+    const db = new Database(path.join(home, 'state_5.sqlite'), {readonly: true, fileMustExist: true, timeout});
     try {
         db.function('thread_start_ms', {deterministic: true}, codexThreadStartMs);
-        return db.prepare(query).all(...params)
+        return db.prepare(query).all(value)
     } finally { db.close() }
 }
 
@@ -334,9 +334,10 @@ async function newestCodexRoot(rows, order, read) {
  * @param {Object} options
  * @param {String} options.home Absolute seat home.
  * @param {String} options.workspaceRoot Absolute exact workspace path.
+ * @param {Number} [options.indexTimeoutMs] Set to zero when contention must defer a grant.
  * @returns {Promise<Object[]>} At most one root. Its optional threadStartMs requires both native orders and the rollout workspace to agree.
  */
-export async function listCodexWakeTargets({home, workspaceRoot}) {
+export async function listCodexWakeTargets({home, workspaceRoot, indexTimeoutMs}) {
     if (!path.isAbsolute(home || '') || !path.isAbsolute(workspaceRoot || '')) throw new Error('Absolute paths required');
     // Both rankings and the unrankable-ID check see the same index snapshot. Only competitive roots need rollout I/O.
     const rows = readIndex(home, `
@@ -354,7 +355,7 @@ export async function listCodexWakeTargets({home, workspaceRoot}) {
         SELECT ranked.*, threads.rollout_path, threads.cwd, threads.archived, threads.thread_source,
             NOT EXISTS (SELECT 1 FROM candidates WHERE threadStartMs IS NULL) AS allRanked
         FROM ranked JOIN threads USING (id)
-        ORDER BY ordering, CASE ordering WHEN 'created_at_ms' THEN ranked.created_at_ms ELSE threadStartMs END DESC`, workspaceRoot);
+        ORDER BY ordering, CASE ordering WHEN 'created_at_ms' THEN ranked.created_at_ms ELSE threadStartMs END DESC`, workspaceRoot, indexTimeoutMs);
     const roots = new Map();
     const read  = async row => {
         if (!roots.has(row.id)) {
@@ -432,12 +433,16 @@ async function readCodexRolloutRoot(home, threadId, row) {
 /**
  * @summary Reads the latest observed root turn lifecycle; incomplete or oversized evidence is unknown.
  * @param {Object} options Codex home and thread UUID.
+ * @param {Object} [options.receiptOffset] A pull must prove the lifecycle at this exact JSONL boundary.
  * @returns {Promise<Object>} Idle, busy, or unknown; not a lock against a new turn.
  */
-export async function readCodexWakeActivity({home, threadId}) {
-    const target = await readCodexWakeTarget({home, threadId}), {handle, size} = await openRollout(home, target.rolloutPath, threadId);
+export async function readCodexWakeActivity({home, threadId, receiptOffset}) {
+    const target = await readCodexWakeTarget({home, threadId});
+    if (receiptOffset && !isDeepStrictEqual(target.receiptOffset, receiptOffset)) return {state: 'unknown'};
+    const {handle, size, device, inode} = await openRollout(home, target.rolloutPath, threadId);
     try {
-        if (!size) return {state: 'unknown'};
+        if (!size || receiptOffset && (receiptOffset.offset !== size || receiptOffset.device !== device ||
+            receiptOffset.inode !== inode)) return {state: 'unknown'};
         const initial = await handle.stat();
         const stable  = async (state, turnId) => {
             const after = await handle.stat();

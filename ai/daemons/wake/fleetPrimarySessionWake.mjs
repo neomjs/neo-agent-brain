@@ -243,25 +243,34 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
         if (selected?.root !== true) return refuseSpent(selected?.reason || 'selection-unavailable');
         if (active) {
             if (!matches || selected.rolloutPath !== pull.transcriptPath || selected.workspaceRoot !== live.workspaceRoot) return denied;
-            const activity = await codexTransport.readCodexWakeActivity({home: pull.home, threadId});
-            if (activity.state !== 'busy' || activity.turnId !== turnId) return denied
+            const activity = await codexTransport.readCodexWakeActivity({home: pull.home, threadId, receiptOffset: selected.receiptOffset});
+            if (activity.state !== 'busy' || activity.turnId !== turnId) return denied;
+            const current = await inspectResident(config);
+            if (current?.generation !== live.generation || current.workspaceRoot !== live.workspaceRoot) return denied
         }
-        // Serialize only the grant of mailbox contents with a manifest change. No native
-        // command or inventory scan runs under this global publication lock.
+        // Keep process checks, hook inventory and the reverse lifecycle scan outside the publication lock.
         return withOutboxLock(manifestPath,async () => {
             const liveRoute = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
             if (!isDeepStrictEqual(liveRoute,route) ||
                 (await readNativeWakeOptIn({manifestPath,agentId,family}))?.stateDir !== stateDir) return denied;
             // Withdraw before committing. A crash here leaves no claim and no returned content.
-            if (active) await fs.unlink(codexWakePullPath(stateDir, agentId));
+            if (active) {
+                // A main may have started while scanning or waiting for the lock. Recheck both
+                // orderings and the cursor without waiting on SQLite. Defer on any change.
+                const [confirmed] = await codexTransport.listCodexWakeTargets({
+                    home: pull.home, workspaceRoot: live.workspaceRoot, indexTimeoutMs: 0
+                });
+                if (!isDeepStrictEqual(confirmed, selected) || performance.now() >= pull.deadline) return denied;
+                await fs.unlink(codexWakePullPath(stateDir, agentId))
+            }
             const receiptToken = randomUUID(), observedAt = new Date().toISOString();
             await writeFileAtomic(claimPath, JSON.stringify({nonce,receiptToken,recordKey:activeAttempt.recordKey,threadId,generation:binding.generation,
                 ...(active ? {cursor:selected.receiptOffset} : {}),
                 turnId: typeof turnId === 'string' ? turnId : null, admitted:matches, ...(matches ? {observedAt} : {})}), {mode:0o600,fsync:true});
             return matches ? {admitted:true,digest:(records ? formatPrimaryWakeBatch(records) : formatLocalWakeDigest(record.envelope))+
                 '\n[NEO_WAKE_RECEIVED:'+receiptToken+']'} : denied
-        })
-    })
+        }, active ? {acquireTimeoutMs: 250} : {})
+    }, pull ? {acquireTimeoutMs: 250} : {})
 }
 
 function resolveClockMs(now) {
