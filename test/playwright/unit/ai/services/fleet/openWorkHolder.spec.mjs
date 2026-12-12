@@ -185,6 +185,12 @@ test.describe('openWorkHolder — the shared holder and next-action kind, first 
         // no CI ever starts on a conflicting head, so the conflict itself is the author's
         expect(holderOf(row({...conflict, requested: ['@neo-gpt']}))).toEqual(author('rebase'));
         expect(holderOf(row({...conflict, ...judged('APPROVED')}))).toEqual(author('rebase'));
+        expect(holderOf(row(conflict))).toEqual(author('rebase'));
+        expect(holderOf(row({...conflict, mergeable: 'UNKNOWN'}))).toEqual({role: 'unknown', kind: null, ids: []});
+        for (const asked of [{}, {requested: ['@neo-gpt']}]) {
+            expect(holderOf(row({...conflict, ...asked, draft: true}))).toEqual(none);
+            expect(holderOf(row({...conflict, ...asked, owner: outside}))).toEqual(none)
+        }
 
         // checks that have not registered yet, and an outside head whose runs may wait for approval, still name nobody
         for (const mergeState of ['BLOCKED', 'UNSTABLE', 'BEHIND', 'UNKNOWN', null, undefined]) {
@@ -209,9 +215,14 @@ test.describe('openWorkHolder — the shared holder and next-action kind, first 
 
         expect(holderOf(row({ci: 'red', draft: true}))).toEqual(author('repair-ci'));
         expect(holderOf(row({ci: 'pending', draft: true}))).toEqual({role: 'none', kind: null, ids: []});
-        // a member without a seat keeps a draft to themselves: there is no seat to wake, and nothing to escalate
-        expect(holderOf(row({owner: {kind: 'unowned', seat: null, login: 'neo-gpt'}, draft: true})))
-            .toEqual({role: 'none', kind: null, ids: []})
+        // an author without a seat keeps a draft to themselves, even one with a requested reviewer: nobody is woken into it
+        for (const owner of [{kind: 'unowned', seat: null, login: 'neo-gpt'}, outside]) {
+            for (const head of [{}, {ci: null, mergeState: 'CLEAN'}]) {
+                for (const asked of [{}, {requested: ['@neo-gpt']}]) {
+                    expect(holderOf(row({...head, ...asked, owner, draft: true}))).toEqual({role: 'none', kind: null, ids: []})
+                }
+            }
+        }
     });
 
     test('an opinion survives the reviewer\'s later comment: the opinion list decides, not the latest review', () => {

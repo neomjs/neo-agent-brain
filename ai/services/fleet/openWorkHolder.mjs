@@ -35,11 +35,11 @@
  * A head that reports no CI (`ci: null`) never turns green, so its merge chip reads GitHub's `CLEAN`
  * instead, still beside the approval on the head: a repository that requires no review is CLEAN without one.
  * A member's head is settled the same way before its approval, for its review and its routing; `DIRTY`, where
- * only a conflict is left, settles it for the rebase. An outside head also reports none while its runs wait for
- * approval, so its review still waits for green.
+ * a conflict keeps CI from starting, asks for the rebase and nothing else. An outside head also reports none while
+ * its runs wait for approval, so its review still waits for green.
  *
  * A draft hides from reviewers and from the merge, so a settled one is its author's, approved or not: to mark it
- * ready, or to say on it what is missing.
+ * ready, or to say on it what is missing. No draft wakes a reviewer, requested or not.
  *
  * A merge waits for the issues the PR closes: while one has an open blocker (a native `blocked_by`, often another
  * PR's ticket), the approved head is its author's to see through, never the operator's merge. A row without a complete
@@ -241,7 +241,9 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         finished       = ci === 'red' || ci === 'green',
         member         = owner?.kind === 'seat' && owner.seat || owner?.kind === 'unowned',
         clean          = ci === 'green' || ci === null && mergeState === 'CLEAN',
-        settled        = ci === 'green' || member && ci === null && ['CLEAN', 'DIRTY'].includes(mergeState),
+        settled        = ci === 'green' || member && ci === null && mergeState === 'CLEAN',
+        // No CI starts on a conflicting head: its author owes the rebase, and nothing else is settled yet
+        stuck          = member && ci === null && mergeState === 'DIRTY',
         reviewedHere   = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
         // The seats that judged or reviewed an earlier head and have not reviewed this one, in their list order
         earlier            = list => [...new Set(list.filter(item => !item.onHead && !item.bot && isSeat(item.reviewer) &&
@@ -288,7 +290,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         const independentApproval = opinion => approvesHead(opinion) && !opinion.bot && isSeat(opinion.reviewer) && opinion.reviewer !== owner?.seat;
         const integratesRed       = ci === 'red' && !draft && (eligible || owner?.kind === 'unowned' || owner?.kind === 'seat' && isSeat(owner.seat)) &&
             opinions.some(independentApproval);
-        if (settled || integratesRed) {
+        if (settled || stuck || integratesRed) {
             const
                 rebase = eligible ? {role: 'rotation', kind: 'rebase', ids: []} : {role: 'author', kind: 'rebase', ids: owner?.seat ? [owner.seat] : []},
                 ahead  = line?.get(prKey({repo, number}));
@@ -313,7 +315,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return {role: 'author', kind: 'route-review', ids: [owner.seat]}
     }
 
-    if (!draft && !approved && settled && requested.length) {
+    if (!draft && !approved && (stuck || settled && requested.length)) {
         if (mergeable === 'CONFLICTING') {
             return eligible
                 ? {role: 'rotation', kind: 'rebase', ids: []}
@@ -349,7 +351,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return {role: 'rotation', kind: 'review', ids: []}
     }
 
-    if (settled && requested.length) {
+    if (settled && requested.length && !draft) {
         return {role: 'reviewer', kind: 'review', ids: [...requested]}
     }
 
