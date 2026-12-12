@@ -57,8 +57,9 @@ class SQLite extends Base {
         dbPath: null
     }
 
-    activeWriterId = null;
-    db             = null;
+    activeWriterId   = null;
+    db               = null;
+    writerIdColumnDb = null;
 
     /**
      * Evaluates backend file dependencies dynamically resolving database driver configurations.
@@ -306,6 +307,8 @@ class SQLite extends Base {
         if (!this.hasColumn('GraphLog', 'writer_id')) {
             this.db.exec('ALTER TABLE GraphLog ADD COLUMN writer_id TEXT');
         }
+
+        this.writerIdColumnDb = this.db;
     }
 
     /**
@@ -966,7 +969,8 @@ class SQLite extends Base {
         };
         if (!this.db.open) throw new Error('SQLite connection is closed (lifecycle violation).');
 
-        const filterWriter = excludedWriter !== null && this.hasColumn('GraphLog', 'writer_id');
+        const filterWriter = excludedWriter !== null
+            && (this.writerIdColumnDb === this.db || (this.hasColumn('GraphLog', 'writer_id') && Boolean(this.writerIdColumnDb = this.db)));
 
         let query = filterWriter
             ? `

@@ -430,17 +430,6 @@ function validateAndNormalizeRequestPublishPayload(rawPayload, {requireHypothesi
 }
 
 /**
- * @summary Runs a synchronous cache-synchronized storage write under `db`'s writer identity when available.
- * @param {Object} db
- * @param {Function} fn
- * @returns {*}
- * @private
- */
-function runWithStorageWriter(db, fn) {
-    return typeof db?.withStorageWriter === 'function' ? db.withStorageWriter(fn) : fn()
-}
-
-/**
  * @summary Validates and resolves a cross-family review attestation against the graph.
  * Server-derives reviewer sender and model family from `reviewerMessageId`.
  * @param {Object} args
@@ -559,7 +548,7 @@ function resolveAndVerifyPublishAttestation({
     reviewerProps.attestedRevisionDigest = expectedRevisionDigest;
     setRecordProperties(reviewerMessageNode, reviewerProps);
     if (db.storage?.db) {
-        runWithStorageWriter(db, () => db.storage.db.prepare(`
+        db.withStorageWriter(() => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -3216,7 +3205,7 @@ async function writeReceiptField(record, table, field, value, {writeOnce = false
     const
         id      = getRecordField(record, 'id'),
         method  = writeOnce ? 'setRecordPropertyIfAbsent' : 'setRecordProperty',
-        written = runWithStorageWriter(db, () => db.storage[method](table, id, field, value));
+        written = db.withStorageWriter(() => db.storage[method](table, id, field, value));
 
     if (!written) {
         // The statement matched nothing. For a write-once field that means the value was already
@@ -5975,7 +5964,7 @@ class MailboxService extends Base {
 
                 if (useBatch) {
                     try {
-                        updated = new Set(runWithStorageWriter(db, () =>
+                        updated = new Set(db.withStorageWriter(() =>
                             db.storage.setRecordPropertyBatch(table, entries.map(row => row.recordId), 'readAt', snapshotAt)
                         ));
                     } catch {
@@ -5988,7 +5977,7 @@ class MailboxService extends Base {
                     try {
                         const applied = updated !== null
                             ? updated.has(entry.recordId)
-                            : Boolean(runWithStorageWriter(db, () => db.storage.setRecordProperty(table, entry.recordId, 'readAt', snapshotAt)));
+                            : Boolean(db.withStorageWriter(() => db.storage.setRecordProperty(table, entry.recordId, 'readAt', snapshotAt)));
 
                         if (applied) {
                             const cached = cache.get(entry.recordId);
@@ -6410,7 +6399,7 @@ class MailboxService extends Base {
             publication   : nextPublication
         };
 
-        runWithStorageWriter(db, () => db.storage.db.prepare(`
+        db.withStorageWriter(() => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6537,7 +6526,7 @@ class MailboxService extends Base {
             }
         };
 
-        runWithStorageWriter(db, () => db.storage.db.prepare(`
+        db.withStorageWriter(() => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6641,7 +6630,7 @@ class MailboxService extends Base {
             }
         };
 
-        runWithStorageWriter(db, () => db.storage.db.prepare(`
+        db.withStorageWriter(() => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -6852,7 +6841,7 @@ class MailboxService extends Base {
             ...(nextPublication.providerId ? {providerId: nextPublication.providerId} : {})
         };
 
-        runWithStorageWriter(db, () => db.storage.db.prepare(`
+        db.withStorageWriter(() => db.storage.db.prepare(`
             UPDATE Nodes
             SET data = json_set(
                 data,
@@ -7132,7 +7121,7 @@ class MailboxService extends Base {
 
             return info
         });
-        const info = runWithStorageWriter(db, () => commitTransition());
+        const info = db.withStorageWriter(() => commitTransition());
 
         if (info.changes === 0) {
             const fresh = getStorageTaskMutableState(taskId);
@@ -7286,7 +7275,7 @@ class MailboxService extends Base {
 
             return {candidates, info}
         });
-        const {candidates, info} = runWithStorageWriter(db, () => sweepTransaction.immediate());
+        const {candidates, info} = db.withStorageWriter(() => sweepTransaction.immediate());
 
         if (info.changes > 0) {
             // Sync cached MESSAGE nodes that the sweep touched. The unique sweep timestamp

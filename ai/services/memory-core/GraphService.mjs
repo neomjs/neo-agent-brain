@@ -735,7 +735,7 @@ class GraphService extends Base {
 
             // Directly commit delta to SQLite since Store.update does not exist
             if (this.db.autoSave && this.db.storage) {
-                this.#withStorageWriter(() => this.db.storage.addNodes([node]));
+                this.db.withStorageWriter(() => this.db.storage.addNodes([node]));
             }
         } else {
             const initialLabel = type || 'NODE';
@@ -1233,7 +1233,7 @@ class GraphService extends Base {
             }
         });
         const executeLink = () => {
-            const reinforced = this.#withStorageWriter(() => persistLink.immediate());
+            const reinforced = this.db.withStorageWriter(() => persistLink.immediate());
 
             if (reinforced) {
                 syncCachedEdgeProperties(this.db, {id: reinforced.id, source, target}, reinforced.properties);
@@ -2481,25 +2481,13 @@ class GraphService extends Base {
     }
 
     /**
-     * @summary Runs a synchronous cache-synchronized persistence write under `this.db`'s writer identity when available.
-     * @param {Function} fn
-     * @returns {*}
-     * @private
-     */
-    #withStorageWriter(fn) {
-        return typeof this.db?.withStorageWriter === 'function'
-            ? this.db.withStorageWriter(fn)
-            : fn()
-    }
-
-    /**
      * @summary Persists frontier weights and evicts speculative cache state if physical protection refuses.
      * @param {Object[]} edges Updated cached edges; SQLite rechecks persisted protection under its lock.
      * @private
      */
     #persistFrontierEdges(edges) {
         try {
-            this.#withStorageWriter(() => this.db.storage.addEdges(edges));
+            this.db.withStorageWriter(() => this.db.storage.addEdges(edges));
         } catch (error) {
             if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
                 this.db.invalidateRejectedMutations([{type: 'edges', mutation: {addedItems: edges}}]);

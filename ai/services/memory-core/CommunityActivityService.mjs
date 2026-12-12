@@ -797,10 +797,9 @@ class CommunityActivityService extends Base {
             }
         });
 
-        const runClaim = () => executeClaim.immediate(),
-              result   = typeof GraphService.db?.withStorageWriter === 'function'
-                  ? GraphService.db.withStorageWriter(runClaim)
-                  : runClaim();
+        const result = GraphService.db
+            ? GraphService.db.withStorageWriter(() => executeClaim.immediate())
+            : executeClaim.immediate();
 
         if (result.taskId) {
             this.syncClaimedTaskToGraphCache(result.taskId, result.claimedBy)

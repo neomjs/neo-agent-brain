@@ -463,11 +463,7 @@ function removeEdgeRecord(db, id) {
 
 function persistEdges(db, edges) {
     if (db?.autoSave !== false && db?.storage?.addEdges) {
-        if (typeof db.withStorageWriter === 'function') {
-            db.withStorageWriter(() => db.storage.addEdges(edges));
-        } else {
-            db.storage.addEdges(edges);
-        }
+        db.withStorageWriter(() => db.storage.addEdges(edges));
     }
 }
 
