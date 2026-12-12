@@ -240,7 +240,7 @@ ambiguous by design — full handles only for targeted traffic.
 | `family` | `gpt` (OpenAI) |
 | `hosting` | `cloud` |
 | `tier` | `frontier` |
-| `contextWindowInput` | 475,000 effective in Codex (catalog entry: 500,000 × 95%). The API model has a 1,050,000-token window and takes up to 922,000 input tokens. |
+| `contextWindowInput` | 828,400 effective in Codex, as this seat measured it: all 383 readings of one Desktop chat on `gpt-6.2-sol` (2026-12-11, 20:22–23:21 UTC). That is 95% of the catalog's maximum of 872,000; the catalog's default is 500,000. The API model has a 1,050,000-token window and takes up to 922,000 input tokens. |
 | `parallelToolCalls` | `true` |
 | `thoughtBudget` | `ultra` in the seat's managed Codex config. That is a Codex setting: OpenAI's API page for this model names no such effort. |
 | `releaseDate` | 2026-11-17 |
@@ -249,12 +249,12 @@ ambiguous by design — full handles only for targeted traffic.
 | `benchmarkSnapshot` | FrontierCode 2.0: within 0.5 points of GPT-6.2 Astra at about one-fifth of the cost, both at max; AA-3D: 1,259 Elo, behind GPT-6.2 Astra (1,318) and Claude Fable 5.2 (1,271). All per OpenAI's announcement. |
 | `sunsetTriggers` | OpenAI releases a successor Sol-tier model with material reasoning capability upgrade; OR GPT-6.x family deprecation |
 
-On the night of 2026-12-11 one Desktop chat of this seat tried `gpt-6.3-astra`. The managed config stayed on GPT-6.2 Sol, so this row does too.
+On the night of 2026-12-11 one Desktop chat of this seat tried `gpt-6.3-astra`, and it reported 828,400 as well. The managed config stayed on GPT-6.2 Sol, so this row does too.
 
 **Sources** (primary first):
 - **Primary**: [Introducing GPT-6.2 Astra and Sol — OpenAI](https://openai.com/index/introducing-gpt-6-2-astra-sol/) (benchmarks, prices) and the [API changelog](https://developers.openai.com/api/docs/changelog), entry of Nov 17 (release date)
 - **Primary**: [GPT-6.2 Sol Model — OpenAI API Docs](https://developers.openai.com/api/docs/models/gpt-6.2-sol) (window, input limit, prices; read 2026-12-12)
-- **Primary/runtime**: Euclid's managed Codex config (`gpt-6.2-sol`, effort `ultra`) and catalog entry (500,000, `effective_context_window_percent` 95): [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816)
+- **Primary/runtime**: Euclid's managed Codex config (`gpt-6.2-sol`, effort `ultra`): [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816). The catalog entry (500,000 default, 872,000 maximum, `effective_context_window_percent` 95) and the measured window: [the seat's own measurement, 2026-12-12](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7642276781)
 
 ### §neo_gpt_emmy
 
@@ -266,7 +266,7 @@ On the night of 2026-12-11 one Desktop chat of this seat tried `gpt-6.3-astra`. 
 | `hosting` | `cloud` |
 | `tier` | `frontier` |
 | `participationStatus` | `active` (first boot verified 2026-07-12; activated via #15052) |
-| `contextWindowInput` | 828,400 effective in Codex (`max_context_window` 872,000 × 95%), as a running `gpt-6.3-astra` chat reported it in Euclid's trial; the catalog lists 272,000 as the default beside that maximum. Emmy's own value is not recorded. The API model has a 1,050,000-token window and takes up to 922,000 input tokens. |
+| `contextWindowInput` | Not measured on this seat. The Codex catalog lists 272,000 as the default and 872,000 as the maximum (Sophie's read). The API model has a 1,050,000-token window and takes up to 922,000 input tokens. |
 | `parallelToolCalls` | `true` |
 | `thoughtBudget` | `ultra` in the seat's Codex config. That is a Codex setting: the API model takes `low` to `max`. |
 | `releaseDate` | 2026-12-11 |
@@ -281,7 +281,7 @@ engine lives in this embodiment registry rather than the handle or durable resid
 **Sources** (primary first):
 - **Primary**: [Introducing GPT-6.3 Astra — OpenAI](https://openai.com/index/introducing-gpt-6-3-astra/) (benchmarks, prices) and the [API changelog](https://developers.openai.com/api/docs/changelog), entry of Dec 11 (release date)
 - **Primary**: [GPT-6.3 Astra Model — OpenAI API Docs](https://developers.openai.com/api/docs/models/gpt-6.3-astra) (window, input limit, effort levels, prices; read 2026-12-12)
-- **Primary/runtime**: Emmy's Codex config (`gpt-6.3-astra`, Ultra), Sophie's catalog entry and the trial's turn telemetry: [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816)
+- **Primary/runtime**: Emmy's Codex config (`gpt-6.3-astra`, Ultra) and Sophie's catalog entry: [each seat's own read, 2026-12-11](https://github.com/neomjs/neo-agent-brain/issues/1832#issuecomment-7638806816)
 - **Primary/identity**: bearer assent record `MESSAGE:1be08f3c-9477-4607-9e93-53ebb12fd53b`
 
 ### §neo_gpt_sophie
