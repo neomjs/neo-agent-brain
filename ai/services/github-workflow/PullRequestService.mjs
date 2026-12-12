@@ -18,6 +18,7 @@ import {
     round2DeclaredStatus,
     round2Incoherence,
     SKELETON_ANCHORS,
+    unfencedLines,
     unroutedDefect
 } from 'neo-agent-skills/pr-review-policy';
 import GraphqlService                     from './GraphqlService.mjs';
@@ -1326,38 +1327,12 @@ const NUMERIC_PR_REVIEW_VALUE_AFTER_TAG_PATTERN = /^[\s*_`]*:[\s*_`]*(\d{1,3})(?
 const EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN    = new RegExp(`^[\\s*_\`]*:[\\s*_\`]*(${EFFORT_PROFILES.join('|')})(?=$|[^0-9A-Za-z_])`);
 
 /**
- * @summary Returns a review body's lines outside fenced code blocks, split on CR/LF.
- * @param {String} body
- * @returns {String[]}
- */
-function unfencedPrReviewLines(body) {
-    const lines = [];
-    let   fence = null;
-
-    for (const line of String(body || '').split(/\r\n|[\n\r]/)) {
-        const fenceMatch = MARKDOWN_FENCE_PATTERN.exec(line);
-
-        if (fenceMatch) {
-            if      (fence === null)             fence = fenceMatch[1][0];
-            else if (fenceMatch[1][0] === fence) fence = null;
-            continue
-        }
-
-        if (fence === null) {
-            lines.push(line)
-        }
-    }
-
-    return lines
-}
-
-/**
  * @summary Whether a Round-2 body declares `N/A — Cycle 1 was Micro-Review` outside fenced blocks.
  * @param {String} body
  * @returns {Boolean}
  */
 function hasRound2MicroReviewMetricsExemption(body) {
-    return unfencedPrReviewLines(body).some(line => ROUND_2_MICRO_EXEMPTION.test(line))
+    return unfencedLines(String(body || '')).some(line => ROUND_2_MICRO_EXEMPTION.test(line))
 }
 
 /**
@@ -1366,7 +1341,7 @@ function hasRound2MicroReviewMetricsExemption(body) {
  * @returns {{metrics: Object|null, missingVisible: String[]}}
  */
 function parsePrReviewEvaluationMetrics(body) {
-    const lines          = unfencedPrReviewLines(body),
+    const lines          = unfencedLines(String(body || '')),
           missingVisible = [],
           parsed         = {};
 
@@ -1925,7 +1900,6 @@ function isRound2PrReview(body) {
  */
 const ROUND_2_DISPOSITION_ROW_PATTERN = /\|[^|\n]*\b(ADDRESSED|DEFENDED|STILL_OPEN)\b[^|\n]*\|/g;
 
-const MARKDOWN_FENCE_PATTERN = /^[ \t]{0,3}(`{3,}|~{3,})/;
 const MARKDOWN_HEADING_PATTERN = /^[ \t]{0,3}#{1,6}[ \t]/;
 
 /**
@@ -2307,23 +2281,7 @@ function isMicroReview(body) {
     // A REAL H1 outside fenced blocks, never a substring: a full review that merely DISCUSSES the
     // light form (quotes its header in prose or an example fence) must not be validated against the
     // micro floor — the misclassification would silently waive every canonical anchor the body owes.
-    let fence = null;
-
-    for (const line of String(body || '').split(/\r\n|[\n\r]/)) {
-        const fenceMatch = MARKDOWN_FENCE_PATTERN.exec(line);
-
-        if (fenceMatch) {
-            if      (fence === null)             fence = fenceMatch[1][0];
-            else if (fenceMatch[1][0] === fence) fence = null;
-            continue
-        }
-
-        if (fence === null && /^#[ \t]+PR Micro-Review\b/.test(line)) {
-            return true
-        }
-    }
-
-    return false
+    return unfencedLines(String(body || '')).some(line => /^#[ \t]+PR Micro-Review\b/.test(line))
 }
 
 /**
