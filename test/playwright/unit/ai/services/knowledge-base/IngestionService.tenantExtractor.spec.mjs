@@ -331,6 +331,80 @@ export default {
         expect(chunks[0]).not.toHaveProperty('hash');
     });
 
+    test('editing one archived comment replaces only its own tenant chunk ID', async () => {
+        const
+            {buildIngestEnvelope}        = await import('../../../../../../ai/services/knowledge-base/helpers/tenantRepoIngestEnvelopeBuilder.mjs'),
+            {deriveTenantRepoMirrorPath} = await import('../../../../../../ai/services/knowledge-base/helpers/tenantRepoAccessContract.mjs');
+
+        const
+            tenantContext = {tenantId: 'tenant-a', repoSlug: 'github-content-sync'},
+            mirror        = {...tenantContext, mirrorRoot: tmpRoot},
+            origins       = ['alpha', 'beta'],
+            prefixes      = {issues: 'issue', pulls: 'pr', discussions: 'discussion'},
+            rows          = origins.flatMap(repoSlug => Object.entries(prefixes).map(([type, prefix]) => ({
+                repoSlug, type, id: 86, path: `${repoSlug}/${type}/chunk-1/${prefix}-86.md`
+            }))),
+            // Same number and identical bytes everywhere. Each facet alone decides which
+            // headings split, and origins must stay distinct inside the shared tenant.
+            text = [
+                'Body',
+                '### @dev - 2026-01-01T03:04:05Z',
+                'Issue comment.',
+                '### `@dev` commented on 2026-01-02T02:00:00Z',
+                'First comment.',
+                '### `@dev` (APPROVED) reviewed on 2026-01-02T03:04:05Z',
+                'Reviewed.',
+                '### `@dev` commented on 2026-01-03T03:04:05Z',
+                'Comment.'
+            ].join('\r\n'),
+            contents  = {'_index.json': JSON.stringify(rows), ...Object.fromEntries(rows.map(row => [row.path, text]))},
+            gitMirror = {
+                resolveHead          : async ({ref}) => ref,
+                listRevisionEntries  : async () => Object.keys(contents).map(sourcePath => ({sourcePath, mode: '100644', type: 'blob', oid: 'a'.repeat(40)})),
+                prefetchRevisionBlobs: async () => ({status: 'local'}),
+                readRevisionBlob     : async ({sourcePath}) => Buffer.from(contents[sourcePath])
+            },
+            extractionProfile = {
+                profileSchemaVersion: 1,
+                routes              : [{
+                    extractorId: 'ConversationCorpusSource',
+                    territory  : {roots: ['.'], include: ['_index.json', '*/pulls/**/*.md', '*/issues/**/*.md', '*/discussions/**/*.md']}
+                }],
+                fallback: {action: 'exclude'}
+            };
+
+        fs.mkdirSync(deriveTenantRepoMirrorPath(mirror), {recursive: true});
+
+        async function read(newHead) {
+            const
+                {files} = await buildIngestEnvelope({...mirror, gitMirror, extractionProfile, newHead}),
+                summary = {errors: []},
+                chunks  = await Service.collectParsedChunks({files, tenantContext, summary, trustedProfileEnvelope: true});
+
+            expect(summary.errors).toEqual([]);
+            expect(chunks.map(chunk => chunk.name)).toEqual(origins.flatMap(origin => [
+                'discussion-86#body', 'discussion-86#comment-1', 'discussion-86#comment-2',
+                'issue-86#body', 'issue-86#comment-1',
+                'pr-86#body', 'pr-86#comment-1', 'pr-86#review-1', 'pr-86#comment-2'
+            ].map(name => origin + '/' + name)));
+            expect(new Set(chunks.map(chunk => chunk.id)).size).toBe(18);
+
+            for (const chunk of chunks) {
+                expect(chunk).toMatchObject({...tenantContext, id: chunk.hash});
+            }
+
+            return chunks
+        }
+
+        const before = await read('b'.repeat(40));
+
+        contents['alpha/pulls/chunk-1/pr-86.md'] += ' Edited.';
+
+        const after = await read('c'.repeat(40));
+
+        expect(after.filter((chunk, i) => chunk.id !== before[i].id).map(chunk => chunk.name)).toEqual(['alpha/pr-86#comment-2']);
+    });
+
     test('same content under a changed profile produces a replacement chunk id', () => {
         const
             tenantContext = {tenantId: 'tenant-a', repoSlug: 'org/repo'},

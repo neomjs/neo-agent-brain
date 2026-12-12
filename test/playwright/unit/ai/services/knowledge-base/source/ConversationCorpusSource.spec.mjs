@@ -25,10 +25,10 @@ import {runExtractionProfile}            from '../../../../../../../ai/services/
 import {diffTenantManifest}              from '../../../../../../../ai/services/knowledge-base/helpers/kbReconciliationEngine.mjs';
 
 /**
- * @summary The Knowledge Base ingests the org conversation corpus as its own tenant (neo-agent-brain#402).
+ * @summary The Knowledge Base ingests the org conversation corpus as its own tenant.
  *
- * Every arm runs the real profile runner over a real revision reader bound to a fixture Git mirror,
- * so what is asserted is the route contract the deployed tenant executes — not the extractor alone.
+ * Valid archives go through the profile runner and a revision reader bound to a fixture Git mirror.
+ * Only the broken-reader control injects values outside that reader's contract.
  */
 
 const
@@ -116,11 +116,10 @@ function reader({entries, contents}) {
  * @param {Object} [overrides]
  * @param {String[]} [overrides.include] Territory include patterns.
  * @param {Object} [overrides.options] Route options.
+ * @param {Object[]} [overrides.chunks] Observe writes even when the invocation rejects.
  * @returns {Promise<{execution: Object, chunks: Object[]}>}
  */
-async function run(fixture, {include = CORPUS_INCLUDE, options} = {}) {
-    const chunks = [];
-
+async function run(fixture, {include = CORPUS_INCLUDE, options, chunks = []} = {}) {
     const execution = await runExtractionProfile({
         profile: {
             profileSchemaVersion: 1,
@@ -163,7 +162,8 @@ test.describe('Neo.ai.services.knowledge-base.source.ConversationCorpusSource (#
             expect(Object.hasOwn(chunk, 'tenantId')).toBe(false);
             expect(chunk.customMeta.origin).toBe(chunk.sourcePath.split('/')[0]);
             expect(chunk.name.startsWith(`${chunk.customMeta.origin}/`)).toBe(true);
-            expect(chunk.hashInputs).toContain('name');
+            expect(chunk.hashInputs).toEqual(['kind', 'name', 'content', 'sourcePath', 'parserId', 'parserVersion']);
+            expect(chunk.parserVersion).toBe('1.0.0');
         }
 
         const byName = Object.fromEntries(chunks.map(chunk => [chunk.name, chunk]));
@@ -186,6 +186,101 @@ test.describe('Neo.ai.services.knowledge-base.source.ConversationCorpusSource (#
             {sourcePath: 'neo/issues/chunk-1/issue-999.md',  reason: 'unindexed'}
         ]);
         expect(execution.count).toBe(10);
+    });
+
+    test.describe('Archive element boundaries', () => {
+        const
+            time    = '2026-06-20T05:13:58Z',
+            issue   = '### @dev_1 - ' + time,
+            comment = '### `@dev-2` commented on ' + time,
+            review  = '### `@dev` (APPROVED) reviewed on ' + time,
+            changes = '### `@dev` (CHANGES_REQUESTED) reviewed on ' + time,
+            nested  = '## Detail\nText.\n### Another sub-heading\nMore.',
+            reply   = '#### Reply depth=1 by `@dev` on ' + time + '\n> **Reply by `@dev`** on ' + time;
+
+        // Use the real route with one indexed artifact and compare entire elements in write order.
+        async function elements(type, content) {
+            const
+                [path, {row}] = Object.entries(CONVERSATIONS).find(([, item]) => item.row.type === type),
+                fixture       = corpus({rows: [{...row, path}]});
+
+            fixture.contents[path] = content;
+
+            const {chunks} = await run(fixture);
+
+            return chunks.map(({customMeta, content}) => [customMeta.element, customMeta.ordinal, content])
+        }
+
+        for (const [type, section, delimiter, foreign] of [
+            ['issues',      '## Timeline\n- referenced in commit abc1234\n- @dev added the bug label', issue,   comment],
+            ['discussions', '## Converged Model\nAgreed.\n## Unresolved Dissent\n- @x disagrees.',     comment, review],
+            ['pulls',       '## Test Evidence\nPassed.\n## Reviews\n(no formal reviews yet)',          comment, issue]
+        ]) {
+            test(type + ' keeps sections, non-boundaries and nested headings with their owners', async () => {
+                const
+                    body  = '# Title\n' + section + '\n' + foreign + '\nProse\r' + delimiter + '\u2028' + delimiter,
+                    first = delimiter + '\n' + nested + '\n' + reply;
+
+                for (const text of ['', '# Title', body]) {
+                    expect(await elements(type, text + ' \t\n')).toEqual([['body', 0, text]]);
+                }
+
+                expect(await elements(type, [body, first, delimiter].join('\n\n'))).toEqual([
+                    ['body', 0, body], ['comment', 1, first], ['comment', 2, delimiter]
+                ]);
+                expect(await elements(type, delimiter + '\r\nText.  \r\n')).toEqual([
+                    ['body', 0, ''], ['comment', 1, delimiter + '\r\nText.']
+                ]);
+            });
+
+            test(type + ' refuses non-text input from the revision reader', async () => {
+                const
+                    path      = 'entry.md',
+                    index     = JSON.stringify([{path, type, repoSlug: 'neo', id: 1}]),
+                    territory = {assignments: [{entry: {sourcePath: path}}]},
+                    writes    = [];
+
+                // The normal revision reader only returns text. Inject its broken result directly.
+                for (const value of [undefined, null, 42, {}, []]) {
+                    const repositoryReader = {readText: async key => key === '_index.json' ? index : value};
+
+                    await expect(ExtractorCatalogue.get('ConversationCorpusSource').extract({
+                        context     : {repositoryReader, territory},
+                        createHashFn: () => 'hash',
+                        writeStream : {write: line => writes.push(line)}
+                    })).rejects.toThrow('content must be a string');
+                }
+
+                expect(writes).toEqual([]);
+            });
+        }
+
+        test('pull reviews and comments keep separate ordinals in document order', async () => {
+            const
+                body      = '## Test Evidence\nPassed.\n## Reviews',
+                first     = comment + '\nA comment.\n## Reviews',
+                commented = '### `@dev` (COMMENTED) reviewed on ' + time + '\n' + nested;
+
+            expect(await elements('pulls', [body, review, changes].join('\n'))).toEqual([
+                ['body', 0, body], ['review', 1, review], ['review', 2, changes]
+            ]);
+            expect(await elements('pulls', [first, review, comment, commented].join('\n'))).toEqual([
+                ['body', 0, ''], ['comment', 1, first], ['review', 1, review],
+                ['comment', 2, comment], ['review', 2, commented]
+            ]);
+        });
+
+        test('only a declared facet string can select an archive grammar, before any writes', async () => {
+            const rows = Object.entries(CONVERSATIONS).map(([path, {row}]) => ({...row, path}));
+
+            for (const type of ['constructor', 'toString', '__proto__', ['issues']]) {
+                const chunks = [];
+
+                rows.at(-1).type = type;
+                await expect(run(corpus({rows}), {chunks})).rejects.toMatchObject({code: CONVERSATION_CORPUS_ERROR_CODES.indexInvalid});
+                expect(chunks).toEqual([]);
+            }
+        });
     });
 
     test('origins narrows the selection, and the option is canonical (trimmed, deduplicated, sorted)', async () => {
@@ -212,7 +307,7 @@ test.describe('Neo.ai.services.knowledge-base.source.ConversationCorpusSource (#
 
         const chunks = [];
 
-        await expect(run(corpus({rows}), {}).then(result => chunks.push(...result.chunks)))
+        await expect(run(corpus({rows}), {chunks}))
             .rejects.toMatchObject({code: CONVERSATION_CORPUS_ERROR_CODES.indexRowUnqualified});
         expect(chunks).toEqual([]);
     });
