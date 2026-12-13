@@ -156,6 +156,32 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         expect(heard).toEqual([[], ['repair-ci'], [], ['repair-ci'], [], ['route-review'], [], ['route-review']])
     });
 
+    // GitHub answers the two fields independently, so a recompute may leave `mergeable` as it was
+    for (const mergeable of ['UNKNOWN', 'MERGEABLE']) {
+        test(`a merge elsewhere does not ask for a head without CI again, mergeable ${mergeable} meanwhile (#2404)`, () => {
+            const
+                clean     = {mergeable: 'MERGEABLE', mergeState: 'CLEAN'},
+                recompute = {mergeable, mergeState: 'UNKNOWN'},
+                run       = journey(),
+                asked     = (minute, row) => run.step(minute, [{ci: null, ...row}]).wakes.map(({kind, to}) => [kind, to]);
+
+            run.step(0, [{ci: null, ...recompute}]);
+            expect(asked(1, {...clean, draft: true})).toEqual([['route-review', ADA]]);
+            expect(asked(2, {...recompute, draft: true})).toEqual([]);
+            expect(asked(3, clean)).toEqual([]);
+            expect(asked(4, recompute)).toEqual([]);
+            expect(asked(5, clean)).toEqual([]);
+            // a change request came, and its seat took it back: the author's turn again
+            expect(asked(6, {...clean, ...judged('CHANGES_REQUESTED')})).toEqual([['address-changes', ADA]]);
+            expect(asked(7, clean)).toEqual([['route-review', ADA]]);
+            // the author requests a reviewer, who is asked once as well
+            expect(asked(8, {...clean, requested: [GPT]})).toEqual([['review', GPT]]);
+            expect(asked(9, {...recompute, requested: [GPT]})).toEqual([]);
+            expect(asked(10, {...clean, requested: [GPT]})).toEqual([]);
+            expect(asked(11, {...clean, head: 'b'.repeat(40)})).toEqual([['route-review', ADA]])
+        })
+    }
+
     test('a row absent from a partial pulse retains its holding, while a complete absence ends it', () => {
         const run = journey();
         run.step(0);
@@ -366,7 +392,7 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
             [{ci: 'pending', ...judged('CHANGES_REQUESTED')}, 'address-changes', 'changes are requested on your head'],
             [{ci: 'red', ...judged('APPROVED'), mergeable: 'CONFLICTING'}, 'rebase', 'your approved head has conflicts to rebase'],
             [{ci: 'green', requested: [GPT]}, 'review', 'your review is due on the current head'],
-            [{ci: 'green'}, 'route-review', 'your head is ready for review; mark a draft ready, then request a reviewer'],
+            [{ci: 'green'}, 'route-review', 'no check holds your head: settle what its reviewers left open, then mark a draft ready and request a reviewer'],
             [{ci: 'green', ...judged('APPROVED'), blockedTargets: ['acme/app#9']}, 'await-prerequisite',
                 'your approved head closes an issue that is still blocked, so it waits off the merge']
         ];
