@@ -259,7 +259,7 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
         sqlite.exec('DELETE FROM Nodes');
         clearGraphCacheWithoutStorageMutation();
 
-        const repair = await MailboxService.repairMessageGraphIntegrity({box: 'all'});
+        const repair = await MailboxService.repairMessageGraphIntegrity();
         expect(repair).toMatchObject({repaired: 1, failed: 0});
 
         const restoredOrion = readStoredNode('@orion');
@@ -475,7 +475,7 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
         sqlite.exec('DELETE FROM Nodes');
         clearGraphCacheWithoutStorageMutation();
 
-        const repair = await MailboxService.repairMessageGraphIntegrity({box: 'all'});
+        const repair = await MailboxService.repairMessageGraphIntegrity();
         expect(repair).toMatchObject({repaired: 1, failed: 0});
 
         const restoredBenched = readStoredNode('@benched-peer');

@@ -63,7 +63,7 @@ test.describe('Neo.ai.daemons.message.drainCycle', () => {
 
         expect(hook({drained: 0}), 'a run in flight is joined, never doubled').toBe(first);
         expect(await first, 'the first cycle runs it at once').toBe(summary);
-        expect(calls).toEqual([{box: 'all'}]);
+        expect(calls).toEqual([undefined]);
         expect(hook.getLastSummary()).toBe(summary);
         expect(logs, 'a pass that repaired something is logged with its counters').toEqual([`INFO Message graph integrity repair: ${JSON.stringify(summary)}`]);
 
