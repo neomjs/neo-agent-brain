@@ -1,5 +1,10 @@
 import {activeWakeSubscriptionStatusSql} from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
 import {
+    readActiveSeatSleep,
+    readActiveVoluntarySleeps,
+    readSeatSleepStatus
+} from './seatSleep.mjs';
+import {
     SUNSET_SUCCESSOR_TAG,
     TERMINAL_ROTATION_STATES,
     WAKE_BY_OPERATOR,
@@ -124,7 +129,7 @@ export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId,
         throw new Error('wakeEarly needs a wakeAt time: without one, no message can be early.')
     }
 
-    if (!getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === from)) {
+    if (wakeAt !== WAKE_BY_OPERATOR && !getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === from)) {
         throw new Error(`The plane cannot open ${from}'s next session: the seat has no rotation route, so nothing would wake it. Send the handover without wakeAt.`)
     }
 
@@ -550,13 +555,75 @@ export function getActiveSessionRotateRoutes(db) {
     `).all().map(row => ({id: row.id, properties: JSON.parse(row.data).properties || {}}))
 }
 
-/** @summary A seat's receipt inside one rotation window. */
-const readRecentReceipt = (db, identity, {now, windowMs}) =>
-    readSunsetReceipt(db, identity, {sinceIso: new Date(now - windowMs).toISOString(), nowIso: new Date(now).toISOString()});
+/** @summary A seat's receipt inside one rotation window (widened when a sleep just ended). */
+const readRecentReceipt = (db, identity, {now, windowMs, sinceMs = null}) => {
+    const startMs = sinceMs && sinceMs < now - windowMs ? sinceMs : now - windowMs;
+
+    return readSunsetReceipt(db, identity, {sinceIso: new Date(startMs).toISOString(), nowIso: new Date(now).toISOString()})
+};
+
+/** @summary Distinct identities holding an open `wakeAt: 'operator'` sunset handover (even without a rotation route). */
+function readOperatorSunsetIdentities(db) {
+    return db.prepare(`
+        SELECT DISTINCT json_extract(data, '$.properties.from') AS identity
+        FROM Nodes
+        WHERE id LIKE 'MESSAGE:%'
+          AND json_extract(data, '$.properties.wakeAt') = ?
+          AND json_extract(data, '$.properties.from') = json_extract(data, '$.properties.to')
+          AND json_extract(data, '$.properties.sessionRotation.state') IS NULL
+    `).all(WAKE_BY_OPERATOR).map(row => row.identity).filter(Boolean)
+}
+
+/** @summary Whether a non-rotatable seat holds an active `wakeAt: 'operator'` sunset handover. */
+export function isOperatorSunsetHandoverAsleep(db, identity, {now, windowMs, manualWokenAt, heldUntil}) {
+    const hasOpHandover = db.prepare(`
+        SELECT 1
+        FROM Nodes
+        WHERE id LIKE 'MESSAGE:%'
+          AND json_extract(data, '$.properties.from') = ?
+          AND json_extract(data, '$.properties.to') = ?
+          AND json_extract(data, '$.properties.wakeAt') = ?
+          AND json_extract(data, '$.properties.sessionRotation.state') IS NULL
+        LIMIT 1
+    `).get(identity, identity, WAKE_BY_OPERATOR);
+
+    if (!hasOpHandover) return false;
+
+    const read = readRecentReceipt(db, identity, {now, windowMs});
+
+    return read?.receipt.wakeAt === WAKE_BY_OPERATOR && isAsleep(read, now, {manualWokenAt, heldUntil})
+}
 
 /**
- * @summary Whether the plane holds a seat's wakes for its session rotation ({@link holdsWakes}). Every seat's
- * listener asks on each poll, so a seat without a rotation route is answered before its receipt is read.
+ * @summary Whether a seat is currently asleep via an open sunset handover (ignoring voluntary `SEAT_SLEEP`).
+ * @param {Object} db
+ * @param {String} identity Canonical `@<identity>`.
+ * @param {Number} now Epoch ms.
+ * @param {Number} [windowMs=3600000] Fallback lookback window (handovers with `wakeAt` widen automatically).
+ * @returns {Boolean}
+ */
+export function hasActiveSunsetSleep(db, identity, now, windowMs = 60 * 60 * 1000) {
+    const status           = readSeatSleepStatus(db, identity, now),
+          hasRotationRoute = getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === identity);
+
+    if (hasRotationRoute) {
+        return isAsleep(readRecentReceipt(db, identity, {now, windowMs}), now, {
+            manualWokenAt: status.manualWokenAt,
+            heldUntil    : status.heldUntil
+        })
+    }
+
+    return isOperatorSunsetHandoverAsleep(db, identity, {
+        now,
+        windowMs,
+        manualWokenAt: status.manualWokenAt,
+        heldUntil    : status.heldUntil
+    })
+}
+
+/**
+ * @summary Whether the plane holds a seat's wakes — either for voluntary seat sleep (`SEAT_SLEEP`) or for
+ * its session rotation / operator-only sunset handover ({@link holdsWakes}).
  * @param {Object} db
  * @param {String} identity Canonical `@<identity>`.
  * @param {Object} options
@@ -565,13 +632,117 @@ const readRecentReceipt = (db, identity, {now, windowMs}) =>
  * @returns {Boolean}
  */
 export function holdsSeatWakes(db, identity, {now, windowMs}) {
+    const status = readSeatSleepStatus(db, identity, now);
+
+    if (status.asleep) return true;
+
     const hasRotationRoute = getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === identity);
 
-    return hasRotationRoute && holdsWakes({hasRotationRoute, read: readRecentReceipt(db, identity, {now, windowMs}), now, windowMs})
+    if (hasRotationRoute) {
+        const sinceMs = status.lastSleepSince ? Date.parse(status.lastSleepSince) : null,
+              read    = readRecentReceipt(db, identity, {now, windowMs, sinceMs});
+
+        return holdsWakes({
+            hasRotationRoute,
+            read,
+            now,
+            windowMs,
+            manualWokenAt: status.manualWokenAt,
+            heldUntil    : status.heldUntil
+        })
+    }
+
+    return isOperatorSunsetHandoverAsleep(db, identity, {
+        now,
+        windowMs,
+        manualWokenAt: status.manualWokenAt,
+        heldUntil    : status.heldUntil
+    })
 }
 
 /**
- * @summary The seats that sleep on purpose, with their wake times.
+ * @summary Detailed sleeping-seat records across all harnesses and families, merging voluntary `SEAT_SLEEP`
+ * records with open sunset handovers that named a wake time.
+ * @param {Object} db
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {Map<String, {wakeAt: String, wakeEarly: Boolean, since: String|null, reason: String|null, source: String}>}
+ */
+export function readSleepingSeatDetails(db, {now, windowMs}) {
+    const details    = new Map(),
+          voluntary  = readActiveVoluntarySleeps(db, now),
+          candidates = new Set([
+              ...getActiveSessionRotateRoutes(db).map(route => route.properties.agentIdentity),
+              ...readOperatorSunsetIdentities(db)
+          ]);
+
+    for (const [identity, sleep] of voluntary) {
+        details.set(identity, {
+            wakeAt   : sleep.wakeAt,
+            wakeEarly: sleep.wakeEarly,
+            since    : sleep.since,
+            reason   : sleep.reason,
+            source   : sleep.source
+        })
+    }
+
+    for (const identity of candidates) {
+        const status = readSeatSleepStatus(db, identity, now),
+              read   = readRecentReceipt(db, identity, {now, windowMs});
+
+        if (!isAsleep(read, now, {manualWokenAt: status.manualWokenAt, heldUntil: status.heldUntil})) continue;
+
+        const existing = details.get(identity);
+        if (!existing) {
+            details.set(identity, {
+                wakeAt   : read.receipt.wakeAt,
+                wakeEarly: read.receipt.wakeAt === WAKE_BY_OPERATOR ? false : read.receipt.wakeEarly !== false,
+                since    : read.receipt.sentAt,
+                reason   : null,
+                source   : 'sunset_handover'
+            });
+            continue
+        }
+
+        const pickSunset = read.receipt.wakeAt === WAKE_BY_OPERATOR
+            || (existing.wakeAt !== WAKE_BY_OPERATOR && Date.parse(read.receipt.wakeAt) > Date.parse(existing.wakeAt));
+
+        if (pickSunset) {
+            details.set(identity, {
+                ...existing,
+                wakeAt: read.receipt.wakeAt
+            })
+        }
+    }
+
+    return details
+}
+
+/**
+ * @summary Reason string explaining why a seat's wakes are currently held, or `null` when wakes may deliver.
+ * @param {Object} db
+ * @param {String} identity Canonical `@<identity>`.
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {String|null}
+ */
+export function describeSeatWakeHold(db, identity, {now, windowMs}) {
+    const activeSleep = readActiveSeatSleep(db, identity, now);
+
+    if (activeSleep) {
+        return `held while the seat sleeps until ${activeSleep.wakeAt}`
+    }
+
+    return holdsSeatWakes(db, identity, {now, windowMs})
+        ? 'held for the seat\'s session rotation: its newest self-message is a sunset handover'
+        : null
+}
+
+/**
+ * @summary The seats that sleep on purpose (voluntary `set_seat_sleep` or sunset handover `wakeAt`),
+ * with their wake times.
  * @param {Object} db
  * @param {Object} options
  * @param {Number} options.now
@@ -579,10 +750,26 @@ export function holdsSeatWakes(db, identity, {now, windowMs}) {
  * @returns {Object} Identity → a UTC ISO time, or {@link WAKE_BY_OPERATOR}.
  */
 export function readSleepingSeats(db, {now, windowMs}) {
-    return Object.fromEntries(getActiveSessionRotateRoutes(db)
-        .map(route => [route.properties.agentIdentity, readRecentReceipt(db, route.properties.agentIdentity, {now, windowMs})])
-        .filter(([, read]) => isAsleep(read, now))
-        .map(([identity, read]) => [identity, read.receipt.wakeAt]))
+    const details = readSleepingSeatDetails(db, {now, windowMs});
+
+    return Object.fromEntries([...details.entries()].map(([identity, entry]) => [identity, entry.wakeAt]))
+}
+
+/**
+ * @summary Both the terse `{[identity]: wakeAt}` map and verbose per-seat details in one pass.
+ * @param {Object} db
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {{asleep: Object, details: Map<String, Object>}}
+ */
+export function readSleepingSeatsProjection(db, {now, windowMs}) {
+    const details = readSleepingSeatDetails(db, {now, windowMs});
+
+    return {
+        asleep : Object.fromEntries([...details.entries()].map(([identity, entry]) => [identity, entry.wakeAt])),
+        details
+    }
 }
 
 /**

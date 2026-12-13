@@ -975,8 +975,9 @@ paths:
         ask (org admin, credentials, merges) waits for the return.
 
 
-        Sleeping seats: both answers carry asleep, the seats whose sunset handover named a wake time that
-        still lies ahead. Such a seat reads idle or dark on purpose: route around it until then.
+        Sleeping seats: both answers carry asleep, the seats sleeping on purpose via set_seat_sleep
+        or a sunset handover whose wake time still lies ahead. Such a seat reads idle or dark on
+        purpose: route around it until then. Verbose rows also carry sleep metadata.
 
 
         Terse by default: {summary, windows, online[], idle[], dark[], neverConnected[], benched[]}
@@ -1027,9 +1028,9 @@ paths:
                     type: object
                     additionalProperties: {type: string}
                     description: >
-                      The seats that sleep on purpose: identity → the wake time their sunset handover named, or
-                      operator when only the operator wakes them. Empty when none sleeps; omitted when the
-                      handovers are unreadable.
+                      The seats that sleep on purpose (voluntary set_seat_sleep or sunset handover wakeAt):
+                      identity → UTC ISO wake time, or operator when only the operator wakes them. Empty
+                      when none sleeps; omitted when sleep records are unreadable.
                   axes:
                     type: object
                     description: >
@@ -1211,6 +1212,18 @@ paths:
                             windows:
                               type: array
                               items: {type: object}
+                        sleep:
+                          type: object
+                          nullable: true
+                          description: >
+                            verbose:true only — active sleep metadata ({wakeAt, wakeEarly, since, reason, source})
+                            when this seat is sleeping via set_seat_sleep or a sunset handover, else null.
+                          properties:
+                            wakeAt: {type: string}
+                            wakeEarly: {type: boolean}
+                            since: {type: string, nullable: true}
+                            reason: {type: string, nullable: true}
+                            source: {type: string}
         '500':
           description: Operation failed.
           content:
@@ -2974,7 +2987,7 @@ paths:
                   description: "Persist + deliver but emit NO wake: the recipient sees it on their next list_messages, not as an interrupt — in autonomous mode, not until they next list or boot. Omit and the server decides: every AGENT:* broadcast is quiet, as are operator-sent messages and publication requests; direct messages wake. To wake the whole fleet you must elect it with wakeSuppressed: false — reserve that for something every seat must act on now. On a direct message to a peer, true is REJECTED whatever the subject: a peer address always wakes (operator rule, 2026-10-24), because an idled-out seat reads nothing until its wake — so an ack, a lane-progress note or a PR-opened FYI either wakes the peer or goes to AGENT:* as quiet fleet awareness. The only quiet direct messages are your own sunset continuity self-DM, messages to the human operator, and system audit records."
                 wakeAt:
                   type: string
-                  description: "On your own sunset handover only: when the plane opens your next session. A UTC ISO time with its zone (`2026-12-12T06:00:00Z`), epoch milliseconds, or `operator` when only the operator wakes you. Omit to wake at once. Until then the plane holds your wakes; an unread high-priority direct message wakes you early. Your newest handover decides, and any other message to yourself cancels it."
+                  description: "On your own sunset handover only: when the plane opens your next session. A UTC ISO time with its zone (`2026-12-12T06:00:00Z`), epoch milliseconds, or `operator` when only the operator wakes you (`operator` is accepted even without a rotation route). Omit to wake at once. Until then the plane holds your wakes; an unread high-priority direct message wakes you early. Your newest handover decides, and any other message to yourself cancels it. For pausing a healthy session without sunsetting, prefer set_seat_sleep."
                 wakeEarly:
                   type: boolean
                   description: "With a wakeAt time: false when no message may wake you before it, for example while your budget is spent until a reset."
@@ -4046,6 +4059,49 @@ paths:
                 $ref: '#/components/schemas/OperatorPresenceSetResponse'
         '400':
           description: Refused (the caller is not a human principal), or an invalid mode or until.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /seat-sleep/set:
+    post:
+      summary: "Put a seat to sleep until a wake time or wake it now; use when pausing wakes without sunsetting."
+      operationId: set_seat_sleep
+      x-neo-tool-tier: write
+      x-pass-as-object: true
+      description: |
+        Sets or clears a seat's durable voluntary sleep window across any harness without requiring
+        /session-sunset or a SESSION_ROTATE route. While asleep, normal/low wakes and open-work wakes
+        are held; a non-suppressed priority: 'high' 1:1 DM wakes early unless wakeEarly is false or
+        wakeAt is 'operator'. When a timed wakeAt elapses for a non-sunsetted seat, the plane wakes
+        the existing open session over its normal wake route without triggering session rotation.
+
+        Caller identity is server-derived: omit targetIdentity to sleep or wake your own seat. Only
+        a human operator principal may pass a targetIdentity for another seat. Timed auto-wake
+        requires an active push or pull wake route; wakeAt: 'operator' is always permitted.
+      tags: [Presence]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SeatSleepSetRequest'
+      responses:
+        '200':
+          description: The seat's updated sleep record, and whether readers now see a different sleep state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeatSleepSetResponse'
+        '400':
+          description: Refused (cross-seat mutation by non-human principal, invalid wakeAt/wakeEarly/reason, or missing wake route for timed auto-wake).
           content:
             application/json:
               schema:
@@ -6063,6 +6119,76 @@ components:
         changed:
           type: boolean
           description: True when readers now see a different mode or until.
+
+    SeatSleep:
+      type: object
+      properties:
+        identity:
+          type: string
+          example: "@neo-fable-mnemosyne"
+        state:
+          type: string
+          enum: [asleep, awake]
+        since:
+          type: string
+          format: date-time
+          nullable: true
+        wakeAt:
+          type: string
+          nullable: true
+          description: UTC ISO date-time, 'operator', or null when awake.
+        wakeEarly:
+          type: boolean
+          nullable: true
+          description: Whether high-priority 1:1 DMs wake the seat early; false for 'operator', null when awake.
+        reason:
+          type: string
+          nullable: true
+        setBy:
+          type: string
+          nullable: true
+        wokenAt:
+          type: string
+          format: date-time
+        wakeReason:
+          type: string
+          enum: [manual, scheduled, early_waker, sunset_rotation]
+        wokenBy:
+          type: string
+        expired:
+          type: boolean
+          description: Present, and true, only when a timed sleep passed its wakeAt.
+
+    SeatSleepSetRequest:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [sleep, wake]
+          description: "'sleep' holds wakes until wakeAt (or 'operator'); 'wake' clears sleep immediately."
+        wakeAt:
+          type: string
+          description: "Required for action 'sleep'. UTC ISO date-time with zone (e.g. '2026-12-14T06:30:00Z'), epoch milliseconds, or 'operator'."
+        wakeEarly:
+          type: boolean
+          description: "Optional for timed 'sleep' (default true). Set false to hold even priority: 'high' 1:1 DMs until wakeAt. Refused with wakeAt: 'operator'."
+        reason:
+          type: string
+          maxLength: 240
+          description: "Optional short reason for sleeping (e.g. 'weekly budget reset')."
+        targetIdentity:
+          type: string
+          description: "Optional target seat (@<identity>). Omit to act on your own seat; only a human operator may target another seat."
+
+    SeatSleepSetResponse:
+      type: object
+      properties:
+        seatSleep:
+          $ref: '#/components/schemas/SeatSleep'
+        changed:
+          type: boolean
+          description: True when readers now see a different sleep state, wakeAt, wakeEarly, or reason.
 
     MemoryResponse:
       type: object

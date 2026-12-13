@@ -330,6 +330,7 @@ const expectedMemoryCoreToolTiers = {
     transition_task                        : 'extended',
     record_turn_presence                   : 'write',
     set_operator_presence                  : 'admin',
+    set_seat_sleep                         : 'write',
     manage_wake_subscription               : 'extended'
 };
 
@@ -344,6 +345,7 @@ const memoryCoreDangerousReadForbidden = [
     'mark_read',
     'record_turn_presence',
     'set_operator_presence',
+    'set_seat_sleep',
     'mutate_frontier',
     'resume_session',
     'set_session_id',

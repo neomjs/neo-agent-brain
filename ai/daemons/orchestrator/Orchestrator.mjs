@@ -404,17 +404,17 @@ export class Orchestrator extends OrchestratorBase {
     async rotateSunsetSessions() {
         await GraphService.ready();
         GraphService.requireDb('Orchestrator.rotateSunsetSessions');
+        const {windowMs, minIntervalMs, deliveredWithoutSuccessorMs} = AiConfig.orchestrator.sessionRotation;
         return runSessionRotation({
-            db                         : GraphService.db.storage.db,
-            deliver                    : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
-            operatorPresence           : OperatorPresenceService.getOperatorPresence(),
-            windowMs                   : AiConfig.orchestrator.sessionRotation.windowMs,
-            minIntervalMs              : AiConfig.orchestrator.sessionRotation.minIntervalMs,
-            deliveredWithoutSuccessorMs: AiConfig.orchestrator.sessionRotation.deliveredWithoutSuccessorMs,
-            writeLog                   : this.writeLog.bind(this),
-            publishDefectNote          : note => this.publishDefectNote(note),
-            readRotationRecord         : readWakeRecord,
-            waitsLogged                : this.rotationWaitsLogged
+            db              : GraphService.db.storage.db,
+            deliver         : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
+            emitWakePulse   : opts => WakeSubscriptionService.emitHeartbeatPulse(opts),
+            operatorPresence: OperatorPresenceService.getOperatorPresence(),
+            windowMs, minIntervalMs, deliveredWithoutSuccessorMs,
+            writeLog          : this.writeLog.bind(this),
+            publishDefectNote : note => this.publishDefectNote(note),
+            readRotationRecord: readWakeRecord,
+            waitsLogged       : this.rotationWaitsLogged
         })
     }
 

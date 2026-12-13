@@ -23,6 +23,7 @@ import PermissionService            from '../../../services/memory-core/Permissi
 import WakeSubscriptionService      from '../../../services/memory-core/WakeSubscriptionService.mjs';
 import TurnPresenceService          from '../../../services/memory-core/TurnPresenceService.mjs';
 import OperatorPresenceService      from '../../../services/memory-core/OperatorPresenceService.mjs';
+import SeatSleepService             from '../../../services/memory-core/SeatSleepService.mjs';
 import MemoryCoreRecorderService    from '../../../services/memory-core/MemoryCoreRecorderService.mjs';
 import {
     readDeploymentStateSnapshot,
@@ -723,6 +724,7 @@ const serviceMapping = {
     mark_community_activity_seen     : markCommunityActivitySeen,
     record_turn_presence             : TurnPresenceService    .recordTurnPresence      .bind(TurnPresenceService),
     set_operator_presence            : OperatorPresenceService.setOperatorPresence     .bind(OperatorPresenceService),
+    set_seat_sleep                   : SeatSleepService       .setSeatSleep            .bind(SeatSleepService),
     admit_community_batch            : admitCommunityBatch,
     who_is_online                    : WakeSubscriptionService.whoIsOnline             .bind(WakeSubscriptionService),
     purge_session                    : SessionService         .purgeSession            .bind(SessionService),

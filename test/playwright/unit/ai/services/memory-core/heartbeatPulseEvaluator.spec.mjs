@@ -61,8 +61,10 @@ test.describe('Neo.ai.services.memory-core.heartbeatPulseEvaluator', () => {
         expect(matchHeartbeatPulse({trace: {...pulseTrace, entity_type: 'edges'}, harnessTarget: 'bridge-daemon', agentIdentity: '@neo-opus-vega'})).toBe(null);
     });
 
-    test('matches the signed Shape-B route and rejects non-interrupt Shape A (#16180)', () => {
+    test('matches the signed Shape-B route and pull route, and rejects non-interrupt Shape A (#16180)', () => {
         expect(matchHeartbeatPulse({trace: pulseTrace, harnessTarget: 'a2a-webhook', agentIdentity: '@neo-opus-vega'}))
+            .toEqual({targetIdentity: '@neo-opus-vega', pulseId: 'p1', logId: 42});
+        expect(matchHeartbeatPulse({trace: pulseTrace, harnessTarget: 'none', agentIdentity: '@neo-opus-vega'}))
             .toEqual({targetIdentity: '@neo-opus-vega', pulseId: 'p1', logId: 42});
         expect(matchHeartbeatPulse({trace: pulseTrace, harnessTarget: 'mcp-notifications', agentIdentity: '@neo-opus-vega'})).toBe(null);
     });

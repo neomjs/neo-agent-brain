@@ -25,7 +25,11 @@ import GraphService           from '../../../../../../../ai/services/memory-core
 import WebhookDeliveryService from '../../../../../../../ai/services/memory-core/WebhookDeliveryService.mjs';
 import {Orchestrator}         from '../../../../../../../ai/daemons/orchestrator/Orchestrator.mjs';
 import {TASK_REGISTRY}        from '../../../../../../../ai/daemons/orchestrator/scheduling/registry.mjs';
-import {runSessionRotation}   from '../../../../../../../ai/daemons/orchestrator/scheduling/sessionRotation.mjs';
+import {
+    runSeatSleepWakes,
+    runSessionRotation
+} from '../../../../../../../ai/daemons/orchestrator/scheduling/sessionRotation.mjs';
+import {readSeatSleepRecord} from '../../../../../../../ai/daemons/wake/seatSleep.mjs';
 import {executeCandidate}     from '../../../../../../../ai/daemons/orchestrator/scheduling/pipeline.mjs';
 import {
     holdsSeatWakes,
@@ -1768,4 +1772,241 @@ test.describe('session-rotation lane: a handover names its wake time (#1880)', (
         expect(parseDefectNote(notes[0].subject)).toMatchObject({parseable: true, surface: 'session rotation'});
         expect(holds(db, 9 * HOUR + WINDOW_MS)).toBe(false)
     });
+});
+
+test.describe('session-rotation lane — voluntary seat sleep composition, CAS generation guard, and retryable wakes (#2398)', () => {
+    const HOUR   = 60 * MIN,
+          T0_MS  = Date.parse('2026-12-13T09:00:00.000Z'),
+          isoAt  = offsetMs => new Date(T0_MS + offsetMs).toISOString();
+
+    function createGraphWithLog() {
+        const db = createGraph();
+
+        db.exec(`
+            CREATE TABLE GraphLog (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL
+            );
+        `);
+
+        return db
+    }
+
+    function insertVoluntarySleep(db, identity, props) {
+        insertNode(db, `SEAT_SLEEP:${identity}`, 'SEAT_SLEEP', {
+            identity,
+            state             : 'asleep',
+            sleepId           : `sleep-${identity}`,
+            since             : isoAt(0),
+            wakeAt            : isoAt(HOUR),
+            wakeEarly         : true,
+            reason            : 'budget',
+            setBy             : identity,
+            source            : 'seat_sleep',
+            wokenAt           : null,
+            manualWokenAt     : null,
+            heldUntil         : null,
+            wakeReason        : null,
+            wokenBy           : null,
+            preSleepMessageIds: [],
+            wakeDelivery      : null,
+            updatedAt         : isoAt(0),
+            ...props
+        })
+    }
+
+    function insertHandover(db, id, identity, sentAt, extra = {}) {
+        insertNode(db, id, 'MESSAGE', {
+            from             : identity,
+            to               : identity,
+            subject          : '[sunset]',
+            sentAt,
+            taggedConcepts   : ['sunset-protocol-handover'],
+            focusItemsReceipt: {named: 1, placed: 1},
+            ...extra
+        })
+    }
+
+    test('automatic elapsed and early voluntary-sleep settlement preserves later and operator sunset deadlines while rotating due receipts and explicit manual wakes', async () => {
+        const db       = createGraphWithLog(),
+              dueSeat  = '@neo-seat-due',
+              lateSeat = '@neo-seat-late',
+              opSeat   = '@neo-seat-op',
+              earlyLate = '@neo-seat-early-late',
+              earlyOp   = '@neo-seat-early-op';
+
+        for (const [idx, seat] of [dueSeat, lateSeat, opSeat, earlyLate, earlyOp].entries()) {
+            insertRoute(db, {identity: seat, id: `WAKE_SUB:rot-${idx}`});
+            insertNode(db, `WAKE_SUB:push-${idx}`, 'WAKE_SUBSCRIPTION', {
+                agentIdentity: seat, trigger: 'SENT_TO_ME', status: 'active', harnessTarget: 'a2a-webhook'
+            })
+        }
+
+        // Three elapsed-sleep seats: voluntary sleep 09:00 -> 10:00, sunset handovers at 09:10.
+        insertVoluntarySleep(db, dueSeat,  {wakeAt: isoAt(HOUR), wakeEarly: false});
+        insertVoluntarySleep(db, lateSeat, {wakeAt: isoAt(HOUR), wakeEarly: false});
+        insertVoluntarySleep(db, opSeat,   {wakeAt: isoAt(HOUR), wakeEarly: false});
+
+        insertHandover(db, 'MESSAGE:h-due',  dueSeat,  isoAt(10 * MIN));
+        insertHandover(db, 'MESSAGE:h-late', lateSeat, isoAt(10 * MIN), {wakeAt: isoAt(2 * HOUR)});
+        insertHandover(db, 'MESSAGE:h-op',   opSeat,   isoAt(10 * MIN), {wakeAt: 'operator'});
+
+        // Two early-DM seats: voluntary sleep allows wakeEarly, but sunset handovers forbid early wake / hold for operator.
+        insertVoluntarySleep(db, earlyLate, {wakeAt: isoAt(3 * HOUR), wakeEarly: true});
+        insertVoluntarySleep(db, earlyOp,   {wakeAt: isoAt(3 * HOUR), wakeEarly: true});
+        insertHandover(db, 'MESSAGE:h-elate', earlyLate, isoAt(10 * MIN), {wakeAt: isoAt(2 * HOUR), wakeEarly: false});
+        insertHandover(db, 'MESSAGE:h-eop',   earlyOp,   isoAt(10 * MIN), {wakeAt: 'operator'});
+
+        insertNode(db, 'MESSAGE:hi-elate', 'MESSAGE', {
+            from: '@tobiu', to: earlyLate, sentAt: isoAt(30 * MIN), priority: 'high', wakeSuppressed: false
+        });
+        insertNode(db, 'MESSAGE:hi-eop', 'MESSAGE', {
+            from: '@tobiu', to: earlyOp, sentAt: isoAt(30 * MIN), priority: 'high', wakeSuppressed: false
+        });
+
+        const delivered = [], pulses = [];
+        const res = await runSessionRotation({
+            db,
+            deliver                    : async (_sub, env) => { delivered.push(env.agentIdentity); return 'delivered' },
+            emitWakePulse              : async opts => { pulses.push(opts); return {status: 'emitted', logId: 1} },
+            operatorPresence           : {mode: 'away', until: null},
+            windowMs                   : 30 * MIN,
+            minIntervalMs              : MIN_GAP_MS,
+            deliveredWithoutSuccessorMs: TYPED_MS,
+            writeLog                   : () => {},
+            now                        : T0_MS + HOUR
+        });
+
+        // ONLY dueSeat (no independent sunset deadline) rotates; all four protected seats wait with zero early rotations!
+        expect(res).toMatchObject({requested: 1, waiting: 4, incomplete: 0});
+        expect(delivered).toEqual([dueSeat]);
+        expect(pulses).toEqual([]);
+
+        // Independent sunset holds remain active on holdsSeatWakes and readSleepingSeats after voluntary sleep settled.
+        expect(holdsSeatWakes(db, lateSeat,  {now: T0_MS + HOUR, windowMs: 30 * MIN})).toBe(true);
+        expect(holdsSeatWakes(db, opSeat,    {now: T0_MS + HOUR, windowMs: 30 * MIN})).toBe(true);
+        expect(holdsSeatWakes(db, earlyLate, {now: T0_MS + HOUR, windowMs: 30 * MIN})).toBe(true);
+        expect(holdsSeatWakes(db, earlyOp,   {now: T0_MS + HOUR, windowMs: 30 * MIN})).toBe(true);
+        expect(readSleepingSeats(db, {now: T0_MS + HOUR, windowMs: 30 * MIN})).toMatchObject({
+            [lateSeat] : isoAt(2 * HOUR),
+            [opSeat]   : 'operator',
+            [earlyLate]: isoAt(2 * HOUR),
+            [earlyOp]  : 'operator'
+        });
+
+        // Positive control: explicit manual wake (manualWokenAt) overrides both later (11:00) and operator sunset deadlines immediately.
+        const manualWakeIso = isoAt(HOUR + 5 * MIN);
+        for (const seat of [lateSeat, opSeat]) {
+            db.prepare("UPDATE Nodes SET data = json_set(data, '$.properties', json(?)) WHERE id = ?").run(JSON.stringify({
+                identity     : seat,
+                state        : 'awake',
+                wokenAt      : manualWakeIso,
+                manualWokenAt: manualWakeIso,
+                wakeReason   : 'manual',
+                updatedAt    : manualWakeIso
+            }), `SEAT_SLEEP:${seat}`)
+        }
+
+        const afterManual = await runSessionRotation({
+            db,
+            deliver                    : async (_sub, env) => { delivered.push(env.agentIdentity); return 'delivered' },
+            emitWakePulse              : async opts => { pulses.push(opts); return {status: 'emitted', logId: 2} },
+            operatorPresence           : {mode: 'away', until: null},
+            windowMs                   : 30 * MIN,
+            minIntervalMs              : MIN_GAP_MS,
+            deliveredWithoutSuccessorMs: TYPED_MS,
+            writeLog                   : () => {},
+            now                        : T0_MS + HOUR + 5 * MIN
+        });
+
+        expect(afterManual).toMatchObject({requested: 2});
+        expect(delivered).toEqual([dueSeat, lateSeat, opSeat])
+    });
+
+    test('interleaved sleep replacement or cancellation during another seat emit sends no stale write or signal', async () => {
+        const db    = createGraphWithLog(),
+              seat1 = '@neo-seat-1',
+              seat2 = '@neo-seat-2',
+              seat3 = '@neo-seat-3';
+
+        insertVoluntarySleep(db, seat1, {sleepId: 'gen-1', wakeAt: isoAt(HOUR), wakeEarly: false});
+        insertVoluntarySleep(db, seat2, {sleepId: 'gen-2', wakeAt: isoAt(HOUR), wakeEarly: false});
+        insertVoluntarySleep(db, seat3, {sleepId: 'gen-3', wakeAt: isoAt(2 * HOUR), wakeEarly: true});
+
+        // seat3 has an eligible early waker queued in the same snapshot.
+        insertNode(db, 'MESSAGE:hi-3', 'MESSAGE', {
+            from: '@tobiu', to: seat3, sentAt: isoAt(30 * MIN), priority: 'high', wakeSuppressed: false
+        });
+
+        const emitted = [];
+        const outcome = await runSeatSleepWakes({
+            db,
+            emitWakePulse: async ({targetIdentity, pulseId}) => {
+                emitted.push({targetIdentity, pulseId});
+                if (targetIdentity === seat1) {
+                    // Replace seat2 with a new operator sleep AND cancel seat3 while seat1 is emitting.
+                    db.prepare("UPDATE Nodes SET data = json_set(data, '$.properties', json(?)) WHERE id = ?").run(JSON.stringify({
+                        identity  : seat2,
+                        state     : 'asleep',
+                        sleepId   : 'gen-2-replaced',
+                        since     : isoAt(HOUR),
+                        wakeAt    : 'operator',
+                        wakeEarly : false,
+                        reason    : 'new operator hold',
+                        updatedAt : isoAt(HOUR)
+                    }), `SEAT_SLEEP:${seat2}`);
+
+                    db.prepare("UPDATE Nodes SET data = json_set(data, '$.properties', json(?)) WHERE id = ?").run(JSON.stringify({
+                        identity     : seat3,
+                        state        : 'awake',
+                        sleepId      : null,
+                        wokenAt      : isoAt(HOUR),
+                        manualWokenAt: isoAt(HOUR),
+                        wakeReason   : 'manual',
+                        updatedAt    : isoAt(HOUR)
+                    }), `SEAT_SLEEP:${seat3}`)
+                }
+                return {status: 'emitted', logId: 10}
+            },
+            windowMs: 30 * MIN,
+            now     : T0_MS + HOUR
+        });
+
+        expect(outcome).toEqual({woken: 1, settledEarly: 0, handedToRotation: 0, deferred: 0});
+        expect(emitted).toEqual([{targetIdentity: seat1, pulseId: 'seat-sleep-gen-1'}]);
+        expect(readSeatSleepRecord(db, seat1)).toMatchObject({state: 'awake', wakeReason: 'scheduled'});
+        expect(readSeatSleepRecord(db, seat2)).toMatchObject({state: 'asleep', sleepId: 'gen-2-replaced', wakeAt: 'operator'});
+        expect(readSeatSleepRecord(db, seat3)).toMatchObject({state: 'awake', wakeReason: 'manual'})
+    });
+
+    test('crash-recovery finalization sees an existing GraphLog pulse and avoids emitting a duplicate', async () => {
+        const db   = createGraphWithLog(),
+              seat = '@neo-seat-crash';
+
+        insertVoluntarySleep(db, seat, {
+            sleepId     : 'gen-crash',
+            wakeAt      : isoAt(HOUR),
+            wakeEarly   : false,
+            wakeDelivery: {state: 'pending', pulseId: 'seat-sleep-gen-crash', attempts: 1}
+        });
+        db.prepare("INSERT INTO GraphLog(entity_id, entity_type) VALUES (?, 'heartbeat_pulse')")
+            .run(`HEARTBEAT_PULSE:${seat}:seat-sleep-gen-crash`);
+
+        const emitted = [];
+        const outcome = await runSeatSleepWakes({
+            db,
+            emitWakePulse: async opts => { emitted.push(opts); return {status: 'emitted', logId: 99} },
+            windowMs     : 30 * MIN,
+            now          : T0_MS + HOUR
+        });
+
+        expect(outcome).toEqual({woken: 1, settledEarly: 0, handedToRotation: 0, deferred: 0});
+        expect(emitted).toEqual([]);
+        expect(readSeatSleepRecord(db, seat)).toMatchObject({
+            state       : 'awake',
+            wakeReason  : 'scheduled',
+            wakeDelivery: {state: 'emitted', pulseId: 'seat-sleep-gen-crash', logId: 1}
+        })
+    })
 });

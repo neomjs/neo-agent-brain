@@ -255,8 +255,9 @@ class Server extends BaseServer {
             'get_identity_publication_lineage',
             'manage_wake_subscription',
             'record_turn_presence',
-            // a one-node graph write: the operator can still say they are away during an embedder outage
+            // one-node graph writes: operator away and voluntary seat sleep must still work during embedder outages
             'set_operator_presence',
+            'set_seat_sleep',
             'get_session_memories',
             'query_recent_turns',
             'who_is_online',
