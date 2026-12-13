@@ -2413,6 +2413,10 @@ components:
           properties:
             connected:
               type: boolean
+            state:
+              type: string
+              enum: [connected, starting, spawn_failed, unreachable]
+              description: Distinct Bridge readiness stage (starting while connecting/spawning, spawn_failed on recorded child failure, unreachable when no listener answered, connected when attached)
             agentId:
               type: string
             port:
@@ -2423,6 +2427,19 @@ components:
             cwdFinding:
               type: string
               description: Present only when the assigned --cwd cannot run the Bridge script (BRIDGE_CWD_MISSING_SCRIPT). Known before any spawn - --cwd names the Agent OS runtime root, never the target workspace
+        readiness:
+          type: object
+          description: Distinct readiness stages for Bridge, MCP agent attachment, and connected App Worker sessions
+          properties:
+            bridge:
+              type: string
+              enum: [connected, starting, spawn_failed, unreachable]
+            agent:
+              type: string
+              enum: [connected, disconnected]
+            appWorker:
+              type: string
+              enum: [connected, waiting]
         sessions:
           type: array
           items:

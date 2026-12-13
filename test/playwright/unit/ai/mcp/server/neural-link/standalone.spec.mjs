@@ -7,7 +7,7 @@ import path                                          from 'node:path';
 import {fileURLToPath}                               from 'node:url';
 import {WebSocketServer}                             from 'ws';
 import {createBridgeInfoPayload}                     from '../../../../../../../ai/mcp/server/neural-link/BridgeProtocol.mjs';
-import {launch, standalonePlacement, superviseChild} from '../../../../../../../ai/mcp/server/neural-link/standalone.mjs';
+import {launch, parseStandaloneArgs, standalonePlacement, superviseChild} from '../../../../../../../ai/mcp/server/neural-link/standalone.mjs';
 
 const
     STANDALONE_BIN = fileURLToPath(new URL('../../../../../../../ai/mcp/server/neural-link/standalone.mjs', import.meta.url)),
@@ -81,6 +81,88 @@ test.describe('ai/mcp/server/neural-link/standalone', () => {
         // Everything else passes through, the Bridge port included.
         expect(options.env.NEO_NL_PORT).toBe('18181');
         expect(options.env.PATH).toBe('/usr/bin');
+    });
+
+    test('parseStandaloneArgs and launch relocate placement via --data-root or NEO_NL_DATA_ROOT while still ignoring NEO_PLANE_DATA_ROOT (#2428)', () => {
+        expect(parseStandaloneArgs(['--data-root', '/var/tmp/nl', '--debug'])).toEqual({
+            dataRoot     : '/var/tmp/nl',
+            forwardedArgv: ['--debug']
+        });
+        expect(parseStandaloneArgs(['--data-root=/var/tmp/nl-eq', '--debug'])).toEqual({
+            dataRoot     : '/var/tmp/nl-eq',
+            forwardedArgv: ['--debug']
+        });
+        expect(() => parseStandaloneArgs(['--data-root'])).toThrow(/--data-root/);
+        expect(() => parseStandaloneArgs(['--data-root='])).toThrow(/--data-root/);
+
+        const calls = [];
+
+        // CLI --data-root wins over NEO_NL_DATA_ROOT and inherited NEO_PLANE_DATA_ROOT, and is stripped from mcp-server argv.
+        launch({
+            argv   : ['--data-root', '/writable/cli-root', '--debug'],
+            env    : {NEO_NL_DATA_ROOT: '/writable/env-root', NEO_PLANE_DATA_ROOT: '/other/plane'},
+            homedir: '/ro-home',
+            root   : '/pkg',
+            spawnFn: (command, args, options) => {calls.push({args, command, options}); return {}}
+        });
+
+        expect(calls[0].args).toEqual([path.join('/pkg', 'ai/mcp/server/neural-link/mcp-server.mjs'), '--cwd', '/pkg', '--debug']);
+        expect(calls[0].options.env.NEO_PLANE_DATA_ROOT).toBe(path.resolve('/writable/cli-root'));
+        expect(calls[0].options.env.NEO_NL_LOG_PATH).toBe(path.join(path.resolve('/writable/cli-root'), 'logs'));
+
+        // Env NEO_NL_DATA_ROOT applies when --data-root is omitted; inherited NEO_PLANE_DATA_ROOT still cannot redirect standalone.
+        launch({
+            argv   : [],
+            env    : {NEO_NL_DATA_ROOT: '/writable/env-root', NEO_PLANE_DATA_ROOT: '/other/plane'},
+            homedir: '/ro-home',
+            root   : '/pkg',
+            spawnFn: (command, args, options) => {calls.push({args, command, options}); return {}}
+        });
+
+        expect(calls[1].options.env.NEO_PLANE_DATA_ROOT).toBe(path.resolve('/writable/env-root'));
+        expect(calls[1].options.env.NEO_NL_LOG_PATH).toBe(path.join(path.resolve('/writable/env-root'), 'logs'));
+    });
+
+    test('standalone launcher starts cleanly with a read-only HOME when --data-root points at a writable directory (#2428)', async () => {
+        const
+            bridge       = await startLoopbackBridge(),
+            readOnlyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nl-ro-home-')),
+            writableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nl-data-root-'));
+
+        fs.chmodSync(readOnlyHome, 0o555);
+
+        const child = spawn(process.execPath, [STANDALONE_BIN, '--data-root', writableRoot], {
+            env: {
+                ...process.env,
+                HOME               : readOnlyHome,
+                NEO_NL_AUTO_CONNECT: 'true',
+                NEO_NL_PORT        : String(bridge.port),
+                NEO_PLANE_DATA_ROOT: '/should-be-ignored',
+                UNIT_TEST_MODE     : 'true'
+            },
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+
+        try {
+            await expect.poll(() => bridge.connections.size, {timeout: 10000}).toBe(1);
+            expect(fs.existsSync(path.join(writableRoot, 'logs'))).toBe(true);
+            expect(fs.existsSync(path.join(readOnlyHome, '.neo-ai'))).toBe(false);
+
+            const exitPromise = once(child, 'exit');
+            child.stdin.end();
+
+            const [code] = await Promise.race([
+                exitPromise,
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Standalone server did not exit on stdin EOF')), 5000))
+            ]);
+            expect(code).toBe(0);
+        } finally {
+            try { child.kill('SIGKILL') } catch {}
+            await bridge.close();
+            try { fs.chmodSync(readOnlyHome, 0o755) } catch {}
+            fs.rmSync(readOnlyHome, {force: true, recursive: true});
+            fs.rmSync(writableRoot, {force: true, recursive: true})
+        }
     });
 
     test('superviseChild forwards termination signals and kills the child when its parent process disappears (#1302)', async () => {

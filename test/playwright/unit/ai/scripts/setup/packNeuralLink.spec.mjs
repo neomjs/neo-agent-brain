@@ -93,8 +93,11 @@ test.describe('ai/scripts/setup/packNeuralLink', () => {
                 .toBe(fs.readFileSync(path.join(brainRoot, 'ai/config.template.mjs'), 'utf8'));
             expect(fs.readFileSync(path.join(out, serverDir, 'config.mjs'), 'utf8')).toContain("import '../../../config.mjs'");
 
-            // Runtime assets read by path, and every relative import resolves inside the package.
+            // Runtime assets read by path, README documents --data-root relocation, and every relative import resolves inside the package.
             expect(fs.existsSync(path.join(out, serverDir, 'openapi.yaml'))).toBe(true);
+            const readme = fs.readFileSync(path.join(out, 'README.md'), 'utf8');
+            expect(readme).toContain('--data-root');
+            expect(readme).toContain('NEO_NL_DATA_ROOT');
             expect(() => collectClosure({root: out})).not.toThrow();
         } finally {
             fs.rmSync(out, {force: true, recursive: true});

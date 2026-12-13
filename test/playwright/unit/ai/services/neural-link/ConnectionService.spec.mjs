@@ -771,7 +771,73 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
         ConnectionService.connectToBridge  = async () => { throw refused };
         ConnectionService.spawnBridge      = async () => {};
 
-        await expect(ConnectionService.ensureBridgeAndConnect()).rejects.toBe(refused)
+        await expect(ConnectionService.ensureBridgeAndConnect({connectRetryTimeoutMs: 0})).rejects.toBe(refused)
+    });
+
+    test('ensureBridgeAndConnect polls across cold-start ECONNREFUSED until the spawned Bridge listens and exposes bridgeConnecting (#2428)', async () => {
+        const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8081'), {code: 'ECONNREFUSED'});
+        let   attempts              = 0,
+              sawConnectingInFlight = false;
+
+        ConnectionService.lastSpawnFailure = null;
+        ConnectionService.spawnBridge      = async () => {
+            sawConnectingInFlight = ConnectionService.getStatus().bridgeConnecting
+        };
+        ConnectionService.connectToBridge  = async () => {
+            attempts++;
+
+            // Attempt 1 (pre-spawn probe) + attempts 2-3 (cold-start Bridge still booting) refuse;
+            // attempt 4 connects once the Bridge listens.
+            if (attempts < 4) {
+                throw refused
+            }
+
+            ConnectionService.bridgeSocket = {readyState: 1, close() {}};
+        };
+
+        try {
+            await ConnectionService.ensureBridgeAndConnect({
+                connectRetryIntervalMs: 25,
+                connectRetryTimeoutMs : 2000
+            });
+
+            expect(sawConnectingInFlight).toBe(true);
+            expect(attempts).toBe(4);
+            expect(ConnectionService.getStatus().bridgeConnecting).toBe(false);
+        } finally {
+            ConnectionService.bridgeSocket = null
+        }
+    });
+
+    test('ensureBridgeAndConnect aborts readiness retries immediately when a spawned Bridge records exit failure (#2428)', async () => {
+        const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8081'), {code: 'ECONNREFUSED'});
+        let   attempts = 0;
+
+        ConnectionService.cwd              = '/some/workspace';
+        ConnectionService.lastSpawnFailure = null;
+        ConnectionService.spawnBridge      = async () => {};
+        ConnectionService.connectToBridge  = async () => {
+            attempts++;
+            if (attempts === 2) {
+                ConnectionService.lastSpawnFailure = 'BRIDGE_EXIT_1'
+            }
+            throw refused
+        };
+
+        const startedAt = Date.now();
+
+        try {
+            const error = await ConnectionService.ensureBridgeAndConnect({
+                connectRetryIntervalMs: 50,
+                connectRetryTimeoutMs : 5000
+            }).catch(caught => caught);
+
+            expect(error.code).toBe('BRIDGE_EXIT_1');
+            expect(attempts).toBe(2);
+            expect(Date.now() - startedAt).toBeLessThan(1000)
+        } finally {
+            ConnectionService.lastSpawnFailure = null
+        }
     });
 
     /**

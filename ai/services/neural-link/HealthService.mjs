@@ -115,13 +115,21 @@ class HealthService extends Base {
     }
 
     /**
-     * Checks the health of the Neural Link server.
+     * Checks the health of the Neural Link server, reporting distinct Bridge, agent, and App Worker
+     * readiness states alongside active sessions and runtime freshness.
      * @returns {Promise<Object>} The health status payload.
      */
     async healthcheck() {
         try {
-            const status = ConnectionService.getStatus();
-            let   health = 'healthy';
+            const status      = ConnectionService.getStatus(),
+                  bridgeState = status.bridgeConnected
+                      ? 'connected'
+                      : status.lastSpawnFailure
+                          ? 'spawn_failed'
+                          : status.bridgeConnecting
+                              ? 'starting'
+                              : 'unreachable';
+            let   health      = 'healthy';
 
             if (!status.bridgeConnected) {
                 health = 'unhealthy'
@@ -132,6 +140,7 @@ class HealthService extends Base {
                 timestamp: new Date().toISOString(),
                 bridge   : {
                     connected: status.bridgeConnected,
+                    state    : bridgeState,
                     agentId  : status.agentId,
                     // From the status projection, which resolves the port the connection actually
                     // uses. Reading `ConnectionService.port` reported a class-field default, so a
@@ -144,6 +153,11 @@ class HealthService extends Base {
                     // Present only when the assigned `--cwd` cannot run the Bridge script. Known before the
                     // first spawn, so a wrong runtime root is named while nothing has failed yet.
                     ...(status.cwdFinding ? {cwdFinding: status.cwdFinding} : {})
+                },
+                readiness: {
+                    bridge   : bridgeState,
+                    agent    : status.bridgeConnected ? 'connected' : 'disconnected',
+                    appWorker: status.sessions.length > 0 ? 'connected' : 'waiting'
                 },
                 sessions        : status.sessions,
                 windows         : status.windows,

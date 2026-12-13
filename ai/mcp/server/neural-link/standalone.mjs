@@ -30,13 +30,57 @@ import {isEntryModule} from '../../../services/shared/isEntryModule.mjs';
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 /**
- * @summary The env that places a standalone Neural Link's plane beneath one per-user root.
+ * @summary Parses standalone launcher options (`--data-root`) and returns remaining flags for `mcp-server.mjs`.
+ * @param {String[]} [argv=process.argv.slice(2)] Raw CLI arguments.
+ * @returns {{dataRoot: (String|undefined), forwardedArgv: String[]}}
+ */
+export function parseStandaloneArgs(argv = process.argv.slice(2)) {
+    const forwardedArgv = [];
+    let   dataRoot;
+
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+
+        if (arg === '--data-root') {
+            const next = argv[i + 1];
+
+            if (next === undefined || next.trim().length === 0 || next.startsWith('-')) {
+                throw new Error('Missing required argument for --data-root.')
+            }
+
+            dataRoot = next.trim();
+            i++;
+            continue
+        }
+
+        if (arg.startsWith('--data-root=')) {
+            const value = arg.slice('--data-root='.length).trim();
+
+            if (value.length === 0) {
+                throw new Error('Missing required argument for --data-root.')
+            }
+
+            dataRoot = value;
+            continue
+        }
+
+        forwardedArgv.push(arg)
+    }
+
+    return {dataRoot, forwardedArgv}
+}
+
+/**
+ * @summary The env that places a standalone Neural Link's plane beneath one per-user or relocated root.
  * @param {Object} options
- * @param {String} options.homedir
+ * @param {String} [options.homedir=os.homedir()] Default user home directory when `dataRoot` is unset.
+ * @param {String} [options.dataRoot] Explicit `--data-root` / `NEO_NL_DATA_ROOT` relocation override.
  * @returns {{NEO_NL_LOG_PATH: String, NEO_PLANE_DATA_ROOT: String}}
  */
-export function standalonePlacement({homedir}) {
-    const root = path.join(homedir, '.neo-ai', 'neural-link');
+export function standalonePlacement({homedir = os.homedir(), dataRoot} = {}) {
+    const root = typeof dataRoot === 'string' && dataRoot.trim().length > 0
+        ? path.resolve(dataRoot.trim())
+        : path.join(homedir, '.neo-ai', 'neural-link');
 
     return {
         NEO_NL_LOG_PATH    : path.join(root, 'logs'),
@@ -50,9 +94,10 @@ export function standalonePlacement({homedir}) {
  *
  * The placement is spread AFTER the caller's environment on purpose: a standalone package is its
  * own plane, so an exported `NEO_PLANE_DATA_ROOT` belonging to some other deployment must not be
- * able to point it at that deployment's data.
+ * able to point it at that deployment's data. Environments with a read-only `HOME` relocate via
+ * `--data-root <dir>` or `NEO_NL_DATA_ROOT` (CLI wins over env).
  * @param {Object} [options]
- * @param {String[]} [options.argv=process.argv.slice(2)] Extra server flags, passed through.
+ * @param {String[]} [options.argv=process.argv.slice(2)] Extra server flags, passed through (except `--data-root`).
  * @param {Object} [options.env=process.env]
  * @param {String} [options.homedir=os.homedir()]
  * @param {String} [options.root=packageRoot]
@@ -60,10 +105,14 @@ export function standalonePlacement({homedir}) {
  * @returns {import('node:child_process').ChildProcess}
  */
 export function launch({argv = process.argv.slice(2), env = process.env, homedir = os.homedir(), root = packageRoot, spawnFn = spawn} = {}) {
-    const server = path.join(root, 'ai/mcp/server/neural-link/mcp-server.mjs');
+    const {dataRoot, forwardedArgv} = parseStandaloneArgs(argv),
+          envDataRoot               = typeof env.NEO_NL_DATA_ROOT === 'string' && env.NEO_NL_DATA_ROOT.trim().length > 0
+              ? env.NEO_NL_DATA_ROOT.trim()
+              : undefined,
+          server                    = path.join(root, 'ai/mcp/server/neural-link/mcp-server.mjs');
 
-    return spawnFn(process.execPath, [server, '--cwd', root, ...argv], {
-        env  : {...env, ...standalonePlacement({homedir})},
+    return spawnFn(process.execPath, [server, '--cwd', root, ...forwardedArgv], {
+        env  : {...env, ...standalonePlacement({dataRoot: dataRoot ?? envDataRoot, homedir})},
         stdio: 'inherit'
     })
 }

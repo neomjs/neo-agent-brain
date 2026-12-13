@@ -40,7 +40,25 @@ export const BRIDGE_CLOSED_ERROR_CODE = 'NEURAL_LINK_BRIDGE_CLOSED';
  * What `--cwd` has to be. One sentence, shared by the spawn refusal and the start error so the two cannot drift.
  * @type {String}
  */
-const BRIDGE_CWD_RULE = `\`--cwd\` names the Agent OS runtime root, whose package.json defines \`${BRIDGE_NPM_SCRIPT}\` - never the target workspace (ADR-0040).`;
+const BRIDGE_CWD_RULE         = `\`--cwd\` names the Agent OS runtime root, whose package.json defines \`${BRIDGE_NPM_SCRIPT}\` - never the target workspace (ADR-0040).`,
+      RETRYABLE_CONNECT_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT']);
+
+/**
+ * @summary Returns true when a Bridge socket connect failure is transient and worth retrying while a freshly spawned Bridge finishes binding.
+ * @param {Error} error
+ * @returns {Boolean}
+ */
+function isRetryableBridgeConnectError(error) {
+    if (!error || error.code === STALE_BRIDGE_ERROR_CODE || error.protocolFreshnessFailed || error.authenticationFailed) {
+        return false
+    }
+
+    if (RETRYABLE_CONNECT_CODES.has(error.code)) {
+        return true
+    }
+
+    return /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b/.test(error.message || '')
+}
 
 /**
  * @summary Decides what `initAsync()` may do about the Bridge at construction time.
@@ -629,8 +647,14 @@ class ConnectionService extends Base {
     /**
      * Ensures the Bridge is running and connects to it.
      * Short-circuits when `bridgeSocket` is already open and coalesces concurrent callers onto one attempt.
+     * When this call spawns a fresh Bridge, retries transient socket refusals up to `connectRetryTimeoutMs`
+     * so cold-start launches wait for the Bridge to listen while aborting immediately on recorded spawn failure.
+     * @param {Object} [options={}]
+     * @param {Number} [options.connectRetryTimeoutMs=10000] Max ms to poll `connectToBridge()` after spawning a Bridge.
+     * @param {Number} [options.connectRetryIntervalMs=200] Delay between post-spawn readiness retries.
+     * @returns {Promise<void>}
      */
-    async ensureBridgeAndConnect() {
+    async ensureBridgeAndConnect({connectRetryTimeoutMs = 10000, connectRetryIntervalMs = 200} = {}) {
         if (this.bridgeSocket?.readyState === WebSocket.OPEN) {
             return;
         }
@@ -680,16 +704,31 @@ class ConnectionService extends Base {
                 logger.info('Assuming Bridge not running. Spawning new Bridge process...');
             }
 
-            // 2. Spawn if missing
+            // 2. Spawn if missing and poll until the Bridge listens, exits, or the readiness deadline expires
             if (!connected) {
                 await this.spawnBridge();
 
-                try {
-                    await this.connectToBridge()
-                } catch (error) {
-                    // The refused socket is the symptom. A spawn that recorded why it died is the cause, and it used to
-                    // reach `healthcheck` only, so `manage_connection start` answered ECONNREFUSED for a missing script.
-                    throw this.lastSpawnFailure ? this.createSpawnFailureError(error) : error
+                const deadline = Date.now() + Math.max(0, connectRetryTimeoutMs);
+
+                while (true) {
+                    try {
+                        await this.connectToBridge();
+                        break
+                    } catch (error) {
+                        // The refused socket is the symptom. A spawn that recorded why it died is the cause, and it used to
+                        // reach `healthcheck` only, so `manage_connection start` answered ECONNREFUSED for a missing script.
+                        if (this.lastSpawnFailure) {
+                            throw this.createSpawnFailureError(error)
+                        }
+
+                        const remainingMs = deadline - Date.now();
+
+                        if (!isRetryableBridgeConnectError(error) || remainingMs <= 0) {
+                            throw error
+                        }
+
+                        await new Promise(resolve => setTimeout(resolve, Math.min(connectRetryIntervalMs, remainingMs)))
+                    }
                 }
             }
         })();
@@ -868,13 +907,14 @@ class ConnectionService extends Base {
         return {
             sessions,
             windows,
-            bridgeConnected: !!this.bridgeSocket,
-            agentId        : this.agentId,
-            agents         : Array.from(this.activeAgents),
+            bridgeConnected : !!this.bridgeSocket,
+            bridgeConnecting: Boolean(this.#ensureConnectPromise),
+            agentId         : this.agentId,
+            agents          : Array.from(this.activeAgents),
             // Resolved at the use site from the SSOT, exactly like `createBridgeUrl()` and the spawn
             // path. Reporting a class-field default here is how healthcheck came to answer 8081 for
             // a server configured on another port — the operator then debugs the wrong socket.
-            port           : aiConfig.port,
+            port            : aiConfig.port,
             // Sanitized on capture, not here: an operator needs to know the Bridge failed to spawn
             // and why, without the payload carrying host paths or argv.
             lastSpawnFailure: this.lastSpawnFailure,
@@ -1357,10 +1397,10 @@ class ConnectionService extends Base {
      * @param {Object} [options={}]
      * @param {String} [options.logPath=aiConfig.logPath] Directory for spawned Bridge stdout/stderr.
      * @param {Number} [options.port=aiConfig.port] Port passed to the spawned Bridge process.
-     * @param {Number} [options.startupDelayMs=2000] Delay before resolving after spawning.
+     * @param {Number} [options.startupDelayMs=200] Initial settle delay before readiness polling begins.
      * @returns {Promise<void>}
      */
-    async spawnBridge({logPath = aiConfig.logPath, port = aiConfig.port, startupDelayMs = 2000} = {}) {
+    async spawnBridge({logPath = aiConfig.logPath, port = aiConfig.port, startupDelayMs = 200} = {}) {
         // `this.cwd || process.cwd()` was a hidden-default fallback, and it substituted the WRONG
         // value silently. A GUI-launched MCP server has `process.cwd() === '/'`, so `npm run` looked
         // for `/package.json`, the Bridge never started, and the resulting ECONNREFUSED took the whole
@@ -1415,10 +1455,23 @@ class ConnectionService extends Base {
             // previous attempt outlives it and is still reported after a later attempt succeeds.
             this.lastSpawnFailure = null;
 
+            let startupTimer = null;
+            const settleResolve = () => {
+                if (startupTimer) {
+                    clearTimeout(startupTimer);
+                    startupTimer = null;
+                }
+                resolve()
+            };
+
             this.bridgeProcess.once('error', error => {
                 // Sanitized deliberately: `error.message` carries the spawn path and argv, and this
                 // value travels to any healthcheck caller. The code (ENOENT, EACCES) is what an
                 // operator acts on; the path is what leaks.
+                if (startupTimer) {
+                    clearTimeout(startupTimer);
+                    startupTimer = null;
+                }
                 this.lastSpawnFailure = error.code || 'BRIDGE_SPAWN_FAILED';
                 logger.error(`[ConnectionService] Bridge spawn failed: ${error.message}`);
                 reject(error)
@@ -1436,15 +1489,14 @@ class ConnectionService extends Base {
                     this.lastSpawnFailure = `BRIDGE_SIGNAL_${signal}`;
                     logger.error(`[ConnectionService] Bridge terminated on ${signal}`)
                 }
+                settleResolve()
             });
 
             this.bridgeProcess.unref();
 
-            // Honors the PARAMETER it declares. The literal `2000` ignored `startupDelayMs` entirely,
-            // so every caller's value was silently discarded — a spec could pass 0 and still wait two
-            // seconds, which is how a contract stays untested. Measured bind is ~498ms; this is a
-            // correctness fix, not a latency one.
-            setTimeout(resolve, startupDelayMs);
+            // Honors the PARAMETER it declares. Readiness polling in `ensureBridgeAndConnect` handles
+            // slow cold-start binds beyond this initial settle window.
+            startupTimer = setTimeout(settleResolve, startupDelayMs);
         });
     }
 

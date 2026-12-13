@@ -109,4 +109,62 @@ test.describe.serial('Neo.ai.services.neural-link.HealthService runtimeFreshness
         });
         expect(result.details).toContain('current config digest unavailable: fixture');
     });
+
+    test('healthcheck distinguishes Bridge, agent, and App Worker readiness states (#2428)', async () => {
+        const ConnectionService = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
+        const originalGetStatus = ConnectionService.getStatus;
+
+        HealthService.runtimeFreshnessReader = async () => ({
+            boot   : {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'},
+            current: {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'}
+        });
+
+        try {
+            const baseStatus = {
+                agentId         : 'agent-test',
+                agents          : [],
+                bridgeConnected : false,
+                bridgeConnecting: false,
+                cwdFinding      : null,
+                lastSpawnFailure: null,
+                port            : 8081,
+                sessions        : [],
+                windows         : []
+            };
+
+            ConnectionService.getStatus = () => ({...baseStatus, bridgeConnecting: true});
+            const starting = await HealthService.healthcheck();
+            expect(starting.status).toBe('unhealthy');
+            expect(starting.bridge.state).toBe('starting');
+            expect(starting.readiness).toEqual({bridge: 'starting', agent: 'disconnected', appWorker: 'waiting'});
+
+            ConnectionService.getStatus = () => ({...baseStatus, lastSpawnFailure: 'BRIDGE_EXIT_1'});
+            const spawnFailed = await HealthService.healthcheck();
+            expect(spawnFailed.bridge.state).toBe('spawn_failed');
+            expect(spawnFailed.bridge.spawnFailure).toBe('BRIDGE_EXIT_1');
+            expect(spawnFailed.readiness).toEqual({bridge: 'spawn_failed', agent: 'disconnected', appWorker: 'waiting'});
+
+            ConnectionService.getStatus = () => ({...baseStatus});
+            const unreachable = await HealthService.healthcheck();
+            expect(unreachable.bridge.state).toBe('unreachable');
+            expect(unreachable.readiness).toEqual({bridge: 'unreachable', agent: 'disconnected', appWorker: 'waiting'});
+
+            ConnectionService.getStatus = () => ({...baseStatus, bridgeConnected: true});
+            const waitingForApp = await HealthService.healthcheck();
+            expect(waitingForApp.status).toBe('healthy');
+            expect(waitingForApp.bridge.state).toBe('connected');
+            expect(waitingForApp.readiness).toEqual({bridge: 'connected', agent: 'connected', appWorker: 'waiting'});
+
+            ConnectionService.getStatus = () => ({
+                ...baseStatus,
+                bridgeConnected: true,
+                sessions       : [{id: 'app-worker-1', appName: 'Tidewatch'}]
+            });
+            const fullyReady = await HealthService.healthcheck();
+            expect(fullyReady.status).toBe('healthy');
+            expect(fullyReady.readiness).toEqual({bridge: 'connected', agent: 'connected', appWorker: 'connected'});
+        } finally {
+            ConnectionService.getStatus = originalGetStatus
+        }
+    });
 });
