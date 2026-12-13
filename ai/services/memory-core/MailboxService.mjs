@@ -1317,6 +1317,11 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
         isMessage  = `+json_extract(n.data, '$.label') = 'MESSAGE'`,
         includeIn  = box === 'inbox' || box === 'all',
         includeOut = box === 'outbox' || box === 'all',
+        // The unread inbox starts from the unread rows. A busy seat has tens of thousands of others
+        unreadOnly = status === 'unread' && includeIn && !includeOut,
+        isUnread   = unreadOnly
+            ? ` AND EXISTS (SELECT 1 FROM Nodes u INDEXED BY idx_nodes_unread_message WHERE u.id = e.source AND u.id LIKE 'MESSAGE:%' AND json_extract(u.data, '$.properties.readAt') IS NULL)`
+            : '',
         receipt    = property => includeIn
             ? `CASE WHEN td.messageId IS NOT NULL THEN td.${property} ELSE json_extract(n.data, '$.properties.${property}') END`
             : `json_extract(n.data, '$.properties.${property}')`,
@@ -1357,9 +1362,11 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
 
     if (includeIn) {
         candidateArms.push(
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_target WHERE e.type = 'SENT_TO' AND e.target IN ${targetIn}`,
-            `SELECT messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM target_deliveries`,
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_target WHERE e.type = 'SENT_TO' AND e.target = 'AGENT:*' AND (json_extract(e.data, '$.properties.broadcastCohort') = 'legacy-unknown' OR json_extract(e.data, '$.properties.intendedRecipientCount') = 0) AND NOT EXISTS (SELECT 1 FROM Edges de INDEXED BY idx_edges_source WHERE de.source = e.source AND de.type = 'DELIVERED_TO')`
+            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_direct_message WHERE e.type = 'SENT_TO' AND e.target IN ${targetIn}${isUnread}`,
+            unreadOnly
+                ? `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_unread_receipt WHERE e.type = 'DELIVERED_TO' AND json_extract(e.data, '$.properties.readAt') IS NULL AND e.target IN ${targetIn}`
+                : `SELECT messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM target_deliveries`,
+            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_legacy_broadcast WHERE e.type = 'SENT_TO' AND e.target = 'AGENT:*' AND (json_extract(e.data, '$.properties.broadcastCohort') = 'legacy-unknown' OR json_extract(e.data, '$.properties.intendedRecipientCount') = 0) AND NOT EXISTS (SELECT 1 FROM Edges de INDEXED BY idx_edges_source WHERE de.source = e.source AND de.type = 'DELIVERED_TO')${isUnread}`
         );
     }
 
@@ -1370,14 +1377,15 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
     }
 
     const
+        // All receipts of a candidate count, not only its unread one: a message with a read receipt is read
         deliveriesCte = includeIn ? `target_deliveries AS MATERIALIZED (
         SELECT e.source AS messageId,
                MAX(json_extract(e.data, '$.properties.readAt')) AS readAt,
                MAX(json_extract(e.data, '$.properties.archivedAt')) AS archivedAt
-        FROM Edges e INDEXED BY idx_edges_target
+        FROM ${unreadOnly ? 'candidate_ids c CROSS JOIN Edges e INDEXED BY idx_edges_source ON e.source = c.messageId' : 'Edges e INDEXED BY idx_edges_target'}
         WHERE e.type = 'DELIVERED_TO' AND e.target IN ${targetIn}
         GROUP BY e.source
-    ),\n    ` : '',
+    )` : '',
         candidatesCte = mixedOutboxState
             ? `candidate_rows AS (\n        ${candidateArms.join('\n        UNION ALL\n        ')}\n    ),\n    candidate_ids AS MATERIALIZED (\n        SELECT messageId, MIN(applyStatus) AS applyStatus FROM candidate_rows GROUP BY messageId\n    )`
             : `candidate_ids AS MATERIALIZED (\n        ${candidateArms.join('\n        UNION\n        ')}\n    )`,
@@ -1391,7 +1399,7 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
         whereClauses = [...common, ...(effectiveStatusClause ? [effectiveStatusClause] : [])];
 
     return {
-        matchesSql: `WITH ${deliveriesCte}${candidatesCte},\n    matches AS (
+        matchesSql: `WITH ${(unreadOnly ? [candidatesCte, deliveriesCte] : [deliveriesCte, candidatesCte]).filter(Boolean).join(',\n    ')},\n    matches AS (
         SELECT n.id AS messageId,
                json_extract(n.data, '$.properties.sentAt') AS sentAt,
                ${receipt('readAt')} AS readAt

@@ -221,7 +221,6 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
 
         for (const view of [
             {box: 'all',    status: 'all',    target: RECIPIENT},
-            {box: 'inbox',  status: 'unread', target: RECIPIENT},
             {box: 'outbox', status: 'all',    target: SENDER},
             {box: 'all',    status: 'unread', target: RECIPIENT, statusOnOutbox: false},
             {
@@ -248,6 +247,62 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
                 expect(details.some(d => d.startsWith('SEARCH th ') && d.includes('USING COVERING INDEX idx_edges_source'))).toBe(true);
                 expect(details.some(d => d.startsWith('SEARCH tc ') && d.includes('USING COVERING INDEX idx_edges_source'))).toBe(true);
             }
+        }
+    });
+
+    test('the unread inbox reads unread rows only, and finds what the full view calls unread (#2367)', async () => {
+        const {buildMailboxMatchQuery} = await import('../../../../../../ai/services/memory-core/MailboxService.mjs'),
+              sqlite                   = GraphService.db.storage.db,
+              bare                     = RECIPIENT.slice(1),
+              at                       = '2026-12-12T10:00:00.000Z',
+              json                     = properties => JSON.stringify({properties}),
+              addNode                  = sqlite.prepare(`INSERT INTO Nodes (id, data) VALUES (?, ?)`),
+              addEdge                  = sqlite.prepare(`INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)`),
+              ids                      = (status, where) => {
+                  const {matchesSql, params} = buildMailboxMatchQuery({box: 'inbox', status, target: RECIPIENT});
+                  return sqlite.prepare(`${matchesSql} SELECT messageId FROM matches WHERE ${where} ORDER BY messageId`).pluck().all(params)
+              },
+              // [name, the message's own state, its edges]
+              cases                    = [
+                  ['direct',                {},             [['SENT_TO', RECIPIENT]]],
+                  ['direct-read',           {readAt: at},   [['SENT_TO', RECIPIENT]]],
+                  ['receipt',               {},             [['SENT_TO', 'AGENT:*', {intendedRecipientCount: 2}], ['DELIVERED_TO', RECIPIENT]]],
+                  ['receipt-read',          {},             [['SENT_TO', 'AGENT:*', {intendedRecipientCount: 2}], ['DELIVERED_TO', RECIPIENT, {readAt: at}]]],
+                  ['receipt-archived',      {},             [['SENT_TO', 'AGENT:*', {intendedRecipientCount: 2}], ['DELIVERED_TO', RECIPIENT, {archivedAt: at}]]],
+                  ['read-under-old-name',   {},             [['DELIVERED_TO', RECIPIENT], ['DELIVERED_TO', bare, {readAt: at}]]],
+                  ['direct-receipt-read',   {},             [['SENT_TO', RECIPIENT], ['DELIVERED_TO', RECIPIENT, {readAt: at}]]],
+                  ['direct-receipt-unread', {readAt: at},   [['SENT_TO', RECIPIENT], ['DELIVERED_TO', RECIPIENT]]],
+                  ['legacy',                {},             [['SENT_TO', 'AGENT:*', {broadcastCohort: 'legacy-unknown'}]]],
+                  ['legacy-read',           {readAt: at},   [['SENT_TO', 'AGENT:*', {broadcastCohort: 'legacy-unknown'}]]]
+              ];
+
+        sqlite.exec('SAVEPOINT unread_cases');
+
+        try {
+            for (const id of [bare, 'AGENT:*']) sqlite.prepare(`INSERT OR IGNORE INTO Nodes (id, data) VALUES (?, ?)`).run(id, json({}));
+
+            for (const [name, state, edges] of cases) {
+                const id = `MESSAGE:unread-${name}`;
+
+                addNode.run(id, JSON.stringify({label: 'MESSAGE', properties: {sentAt: at, ...state}}));
+                edges.forEach(([type, target, properties = {}], index) => addEdge.run(`${id}:${index}`, id, target, type, json(properties)))
+            }
+
+            const unread = ids('unread', 'true');
+
+            expect(unread.filter(id => id.startsWith('MESSAGE:unread-')).map(id => id.slice(15)))
+                .toEqual(['direct', 'direct-receipt-unread', 'legacy', 'receipt']);
+            expect(unread, 'the full view is the judge').toEqual(ids('all', 'readAt IS NULL'));
+
+            const {matchesSql, params} = buildMailboxMatchQuery({box: 'inbox', status: 'unread', target: RECIPIENT}),
+                  plan                 = sqlite.prepare(`EXPLAIN QUERY PLAN ${matchesSql} SELECT messageId FROM matches`).all(params).map(row => row.detail).join(' | ');
+
+            for (const index of ['idx_edges_direct_message', 'idx_edges_unread_receipt', 'idx_edges_legacy_broadcast', 'idx_nodes_unread_message']) {
+                expect(plan).toContain(index)
+            }
+            expect(plan, 'nothing walks all edges of the seat').not.toContain('idx_edges_target')
+        } finally {
+            sqlite.exec('ROLLBACK TO unread_cases; RELEASE unread_cases')
         }
     });
 

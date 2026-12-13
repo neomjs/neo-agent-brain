@@ -4711,20 +4711,27 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             const sqlite = GraphService.db.storage.db;
             const names  = sqlite.prepare(`
                 SELECT name FROM sqlite_master
-                WHERE type = 'index' AND name IN ('idx_nodes_label', 'idx_nodes_message_sent_at')
+                WHERE type = 'index' AND name IN ('idx_nodes_label', 'idx_nodes_review_trail')
                 ORDER BY name
             `).all().map(row => row.name);
 
-            expect(names).toEqual(['idx_nodes_label', 'idx_nodes_message_sent_at']);
+            expect(names).toEqual(['idx_nodes_label', 'idx_nodes_review_trail']);
 
-            // The planner takes the partial index for the service's own read shape.
-            const plan = sqlite.prepare(`
-                EXPLAIN QUERY PLAN
-                SELECT json_extract(data, '$.properties.from') FROM Nodes
-                WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.sentAt') >= ?
-            `).all(iso(T0ms)).map(row => row.detail).join(' | ');
+            // The service's own query reads the horizon's range of the trail index
+            const {prepare} = sqlite;
+            let   sql;
 
-            expect(plan).toContain('idx_nodes_message_sent_at');
+            sqlite.prepare = query => {sql = query; return prepare.call(sqlite, query)};
+
+            try {
+                expect(WakeSubscriptionService._readReviewLifecycleLoad(T0ms).available).toBe(true)
+            } finally {
+                sqlite.prepare = prepare
+            }
+
+            const plan = prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all(iso(T0ms)).map(row => row.detail);
+
+            expect(plan).toEqual(['SEARCH Nodes USING INDEX idx_nodes_review_trail (<expr>>?)']);
         });
 
         test('#555 — the activity-recency read rides the AGENT_MEMORY index the storage declares', async () => {

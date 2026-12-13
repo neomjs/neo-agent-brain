@@ -17,11 +17,30 @@ const COMPOSITE_MESSAGE_SENT_AT_INDEX_SQL_RE = /ON\s+Nodes\s*\(\s*json_extract\(
  *   every message it ever got, so a lookup that starts at the target walks all of them.
  * - `idx_nodes_turn_presence_expiry` finds a seat's open turns among all the turns it ever had. A turn without an
  *   expiry sorts behind every date, so one range holds all open ones: `expiresAt IS NULL OR …` would walk the seat's turns.
+ * - `idx_edges_direct_message`, `idx_edges_unread_receipt`, `idx_edges_legacy_broadcast` and `idx_nodes_unread_message`
+ *   answer the inbox query (`buildMailboxMatchQuery()` in `MailboxService.mjs`) with the rows it wants. A seat has a
+ *   handful of unread messages among tens of thousands.
+ * - `idx_nodes_review_trail` holds the four fields of a message that `who_is_online` derives the review load from.
  * @type {Object[]}
  */
 const GRAPH_INDEXES = [{
     name: 'idx_edges_source',
     sql : 'CREATE INDEX idx_edges_source ON Edges(source, type, target)'
+}, {
+    name: 'idx_edges_direct_message',
+    sql : `CREATE INDEX idx_edges_direct_message ON Edges(target, source) WHERE type = 'SENT_TO'`
+}, {
+    name: 'idx_edges_unread_receipt',
+    sql : `CREATE INDEX idx_edges_unread_receipt ON Edges(target, source) WHERE type = 'DELIVERED_TO' AND json_extract(data, '$.properties.readAt') IS NULL`
+}, {
+    name: 'idx_edges_legacy_broadcast',
+    sql : `CREATE INDEX idx_edges_legacy_broadcast ON Edges(source) WHERE type = 'SENT_TO' AND target = 'AGENT:*' AND (json_extract(data, '$.properties.broadcastCohort') = 'legacy-unknown' OR json_extract(data, '$.properties.intendedRecipientCount') = 0)`
+}, {
+    name: 'idx_nodes_unread_message',
+    sql : `CREATE INDEX idx_nodes_unread_message ON Nodes(id) WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.readAt') IS NULL`
+}, {
+    name: 'idx_nodes_review_trail',
+    sql : `CREATE INDEX idx_nodes_review_trail ON Nodes(json_extract(data, '$.properties.sentAt'), json_extract(data, '$.properties.from'), json_extract(data, '$.properties.to'), json_extract(data, '$.properties.subject')) WHERE id LIKE 'MESSAGE:%'`
 }, {
     name: 'idx_nodes_turn_presence_expiry',
     sql : `CREATE INDEX idx_nodes_turn_presence_expiry ON Nodes(json_extract(data, '$.properties.agentIdentity'), COALESCE(json_extract(data, '$.properties.expiresAt'), '9')) WHERE json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'`
