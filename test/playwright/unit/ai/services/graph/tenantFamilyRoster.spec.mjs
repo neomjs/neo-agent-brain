@@ -705,7 +705,7 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
             expect(res1).not.toBe(401);
             expect(res1).not.toBe(403);
 
-            // 2. ADR 0019 use-site read: changing auth.tenantFamilyRosterPath reflects immediately at decision time
+            // 2. Use-site read: changing auth.tenantFamilyRosterPath reflects immediately at decision time
             const rosterPath = path.join(tmpDir, 'roster.json');
             fixtureCfg.auth.tenantFamilyRosterPath = rosterPath;
             expect(readTenantFamilyRosterSource({aiConfig: fixtureCfg})).toMatchObject({
