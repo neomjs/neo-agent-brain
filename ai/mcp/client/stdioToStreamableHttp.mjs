@@ -121,9 +121,13 @@ export function getBridgeErrorCause(error) {
  * session the server may still hold is resumed by its id on the next traffic, with no handshake and a
  * best-effort standalone stream (the first POST remains the proof of the session); only a session the
  * server refused (404), or one that never reached a session id, joins a bounded initialization flight
- * using the original client parameters and protocol contract. A lost notification keeps the session:
- * it cannot be answered, and a renewal would spend the server-side session for nothing. Idle SSE
- * reconnects stay with the SDK; auth, protocol and local failures stay terminal.
+ * using the original client parameters and protocol contract. Because only the bridge spans remote
+ * server restarts behind one stdio session, it advertises `capabilities.tools.listChanged: true` to
+ * the local client for tools-capable servers (while validating replacements against the raw remote
+ * capabilities) and emits `notifications/tools/list_changed` once after each fresh replacement
+ * handshake completes, never on same-session resumes. A lost notification keeps the session: it cannot
+ * be answered, and a renewal would spend the server-side session for nothing. Idle SSE reconnects stay
+ * with the SDK; auth, protocol and local failures stay terminal.
  * @param {Object} options
  * @param {Object} options.localTransport Stdio-facing server transport.
  * @param {Object} options.remoteTransport Initial HTTP client transport.
@@ -156,7 +160,8 @@ export async function bridgeTransports({
         initialized = false,
         resumeSessionId = null,
         sequence = 0,
-        terminalErrorReported = false;
+        terminalErrorReported = false,
+        toolsCapable = false;
 
     const report = (reporter, text, error) => {
         try {
@@ -292,7 +297,21 @@ export async function bridgeTransports({
                     if (typeof message.result?.protocolVersion === 'string') {
                         initialized = true;
                         initializeResult = structuredClone(message.result);
-                        transport.setProtocolVersion?.(message.result.protocolVersion)
+                        transport.setProtocolVersion?.(message.result.protocolVersion);
+                        const tools = message.result.capabilities?.tools;
+                        toolsCapable = tools !== null && typeof tools === 'object' && !Array.isArray(tools);
+                        if (toolsCapable) {
+                            message = {
+                                ...message,
+                                result: {
+                                    ...message.result,
+                                    capabilities: {
+                                        ...message.result.capabilities,
+                                        tools: {...tools, listChanged: true}
+                                    }
+                                }
+                            }
+                        }
                     }
                     initializeRequest = {...initializeRequest, id: undefined}
                 }
@@ -365,8 +384,17 @@ export async function bridgeTransports({
                     if (current !== generation || closePromise) throw new Error('Bridge closed.');
                     await generation.transport.send({jsonrpc: '2.0', method: 'notifications/initialized'})
                 })]);
+                clearTimeout(timer);
                 if (current !== generation || closePromise) throw new Error('Bridge closed.');
                 generation.handshake = null;
+                if (toolsCapable) {
+                    try {
+                        await localTransport.send({jsonrpc: '2.0', method: 'notifications/tools/list_changed'})
+                    } catch (error) {
+                        fail(error);
+                        throw new Error('Bridge closed.')
+                    }
+                }
                 return generation
             } catch (error) {
                 if (isTerminal(error)) fail(error);
