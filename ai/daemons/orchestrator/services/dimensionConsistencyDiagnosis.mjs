@@ -3,7 +3,7 @@ import {createRecoveryDiagnosisEvent} from '../../../services/memory-core/helper
 /**
  * @module ai/daemons/orchestrator/services/dimensionConsistencyDiagnosis
  * @summary Pure detect-producer for the embedding-dimension consistency signal — a leaf of the
- * data-integrity detect-signal class (sibling of `dataIntegrityCoverageDiagnosis` / `vectorCountMonotonicityDiagnosis`).
+ * data-integrity detect-signal class (sibling of `dataIntegrityCoverageDiagnosis`).
  * Every stored Memory Core vector must be the configured embedding dimension; a wrong-dimension vector is
  * unambiguous corruption (it breaks similarity search, and — unlike a count regression — has no legitimate
  * case). It turns per-collection dimension-audit samples into a `recovery-diagnosis` when any collection
