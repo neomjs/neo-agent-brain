@@ -192,6 +192,7 @@
         "auth.providerBootstrapPatFile",
         "auth.realm",
         "auth.seatTokenRegistryPath",
+        "auth.tenantFamilyRosterPath",
         "auth.trustProxyIdentity",
         "authMiddleware",
         "backupPath",

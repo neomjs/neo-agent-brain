@@ -1,7 +1,6 @@
 import crypto                                                                                   from 'crypto';
 import Base                                                                                     from 'neo.mjs/src/core/Base.mjs';
 import GraphService                                                                             from './GraphService.mjs';
-import IdentityPublicationService                                                               from './IdentityPublicationService.mjs';
 import AiConfig                                                                                 from '../../mcp/server/memory-core/config.mjs';
 import {getAuthValidationStaleness}                                                             from '../../mcp/server/shared/services/AuthService.mjs';
 import RequestContextService, {normalizeUserId}                                                 from '../../mcp/server/shared/services/RequestContextService.mjs';
@@ -17,7 +16,7 @@ import {holdsSeatWakes, readSleepingSeats}                                      
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
 import {trustTierOf}                                                                            from '../../graph/agentIdentityTrust.mjs';
-import {createAdmittedIdentityFamilyResolver}                                                   from '../graph/admittedFamilyResolution.mjs';
+import {createTenantFamilyResolver, readTenantFamilyRosterSource}                               from '../graph/tenantFamilyRoster.mjs';
 import {PRESENCE_STATES}                                                                        from '../fleet/fleetPresenceStateAdapter.mjs';
 import {deriveReviewLoad, REVIEW_LOAD_TRAIL_HORIZON_MS}                                         from './helpers/reviewLoadProjection.mjs';
 import {
@@ -126,21 +125,21 @@ class WakeSubscriptionService extends Base {
     wakeDeliveryReadFn = null
 
     /**
-     * Qualified admitted-family snapshot reader seam; `null` reads from {@link IdentityPublicationService}.
+     * Tenant-roster family source reader seam; `null` reads from {@link readTenantFamilyRosterSource}.
      * @member {Function|null} familySourceReader=null
      * @protected
      */
     familySourceReader = null
 
     /**
-     * @summary Reads one coherent admitted-family observation from the qualified MC source.
-     * @returns {Object} Qualified `{state, snapshot, subjectBindings}` or bounded unavailability.
+     * @summary Reads one coherent Option D tenant-roster observation.
+     * @returns {Object} Qualified `{state, roster}` or bounded unavailability.
      * @protected
      */
     _readFamilySource() {
         return typeof this.familySourceReader === 'function'
             ? this.familySourceReader()
-            : IdentityPublicationService.getIdentityPublicationSnapshot();
+            : readTenantFamilyRosterSource({aiConfig: AiConfig});
     }
 
     /**
@@ -829,7 +828,7 @@ class WakeSubscriptionService extends Base {
      */
     async whoIsOnline({family, verbose = false, now = new Date()} = {}) {
         const nowMs          = this._coerceDate(now).getTime(),
-              familyResolver = createAdmittedIdentityFamilyResolver({
+              familyResolver = createTenantFamilyResolver({
                   source    : this._readFamilySource(),
                   observedAt: nowMs
               });
@@ -1162,7 +1161,7 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _listAgentIdentityNodes(family, familyResolver = null) {
-        const resolver = familyResolver ?? createAdmittedIdentityFamilyResolver({
+        const resolver = familyResolver ?? createTenantFamilyResolver({
             source    : this._readFamilySource(),
             observedAt: Date.now()
         });
@@ -1224,7 +1223,7 @@ class WakeSubscriptionService extends Base {
               identity            = node.id,
               name                = props.displayName || props.name || node.id,
               classification      = familyResolver ? familyResolver.classifyIdentity(identity) : null,
-              family              = classification?.classified ? classification.family : null,
+              family              = classification?.classified ? classification.family : (classification?.explicitUnknown ? 'unknown' : null),
               participationStatus = props.participationStatus || 'active',
               signals             = {participationStatus, statusReason: props.statusReason ?? null, participationSince: props.since ?? null, activityRecency: null},
               validation          = validationByLogin.get(normalizeGithubLogin(props.githubLogin ?? identity)),

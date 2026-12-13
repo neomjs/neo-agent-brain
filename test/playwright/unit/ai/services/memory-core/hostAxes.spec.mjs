@@ -150,7 +150,7 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         GraphService.db.autoSave = true;
 
         // Simulate unadmitted class-9 family source to prove harnessType never leaks into who_is_online.family.
-        WakeSubscriptionService.familySourceReader = () => ({state: 'available', snapshot: {records: []}, subjectBindings: []});
+        WakeSubscriptionService.familySourceReader = () => ({state: 'available', roster: {version: 1, seats: []}});
 
         for (const [id, properties] of identities) {
             GraphService.upsertNode({id, type: 'AgentIdentity', name: id, properties: {sharedEntity: true, ...properties}})
@@ -269,8 +269,8 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         const beforeClass9               = IdentityPublicationService.getIdentityPublicationSnapshot();
 
         // OpenAPI harnessType enum stays locked to canonical HARNESS_TYPES without drift.
-        const toolDef     = listTools({tier: 'all'}).tools.find(t => t.name === 'publish_host_axes');
-        const schemaEnum  = toolDef?.inputSchema?.properties?.seats?.items?.properties?.harnessType?.enum;
+        const toolDef    = listTools({tier: 'all'}).tools.find(t => t.name === 'publish_host_axes');
+        const schemaEnum = toolDef?.inputSchema?.properties?.seats?.items?.properties?.harnessType?.enum;
         expect(schemaEnum).toEqual(HARNESS_TYPES.map(entry => entry.type));
 
         // Schema-invalid harnessType is refused at the OpenAPI boundary before hitting the store.

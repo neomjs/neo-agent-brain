@@ -1,6 +1,5 @@
 import {setup}                                from '../../../../setup.mjs';
 import {createHash}                           from 'node:crypto';
-import {compileFoundingFamilySeed}            from '../../../../../../ai/graph/identityFoundingSeed.mjs';
 import {mockMergeRest, outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 import {REMEDIES}                             from 'neo-agent-skills/pr-review-policy';
 
@@ -37,22 +36,24 @@ function fixtureActor(value) {
     return {__typename: 'User', databaseId: FAMILY_ACTORS[actor.login]?.databaseId ?? null, ...actor};
 }
 
-/** @summary One complete qualified source fixture; production family validators still classify its real payload. */
+/** @summary One complete Option D tenant-roster source fixture; production family validators classify its real payload. */
 function fixtureFamilySource() {
-    const actors   = Object.entries(FAMILY_ACTORS).filter(([, actor]) => actor.family);
-    const subject  = databaseId => ({...FIXTURE_GITHUB_SOURCE, providerUserId: String(databaseId)});
-    const founding = compileFoundingFamilySeed({
-        identities: actors.map(([login, actor]) => ({id: '@' + login, type: 'AgentIdentity',
-            properties: {accountType: 'agent', modelFamily: actor.family}})),
-        subjects: actors.map(([login, actor]) => ({identityKey: '@' + login, subject: subject(actor.databaseId)}))
-    });
-    return {state: 'available', snapshot: {version: 1, target: {planeId: 'review-fixture', dataRoot: '/fixture/review'},
-        revision          : 1, baselineSince: 0, founding, foundingRevision: 1,
-        foundingProvenance: {sourceRevision: 'reviewed-fixture', installedAt: 0, issuer: 'fixture',
-            lineageHead: 'identity-family-lineage-head-' + 'a'.repeat(64)},
-        counts  : {subjects: actors.length, admittedSubjects: 0, memberships: 0, declarations: 0, corrections: 0},
-        subjects: actors.map(([, actor]) => ({subject: subject(actor.databaseId), membershipRevision: 0,
-            admissionRevision: 0, bindings: [], source: {baselineSince: 0, revision: 1, memberships: [], declarations: [], corrections: []}}))}};
+    const actors = Object.entries(FAMILY_ACTORS).filter(([, actor]) => actor.family);
+    return {
+        state : 'available',
+        roster: {
+            version: 1,
+            seats  : actors.map(([login, actor]) => ({
+                identityId     : '@' + login,
+                provider       : FIXTURE_GITHUB_SOURCE.authProvider,
+                providerBaseUrl: FIXTURE_GITHUB_SOURCE.providerBaseUrl,
+                providerUserId : String(actor.databaseId),
+                login,
+                initialFamily  : actor.family,
+                initialSince   : 0
+            }))
+        }
+    };
 }
 
 /** @summary Adds original actor coordinates to the fixture's PR connection without changing review/comment record IDs. */

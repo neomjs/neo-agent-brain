@@ -20,7 +20,7 @@ test('GitHub boot owns a real identity-bound client and keeps unavailable family
         assert.notEqual(target.planeId, process.env.NEO_PLANE_ID);
         assert.notEqual(target.dataRoot, process.env.NEO_PLANE_DATA_ROOT);
         let health = 'healthy', permission = 'WRITE', actualIdentity = '@fresh-reader', actualTarget = target, deleteWait = null;
-        globalThis.fixtureConfig = {transport: 'stdio', seat: {planeBase: 'https://plane.example', planeBearer: 'seat-token', planeTarget: [target.planeId, target.dataRoot]}};
+        globalThis.fixtureConfig = {transport: 'stdio', auth: {tenantFamilyRosterPath: ''}, seat: {planeBase: 'https://plane.example', planeBearer: 'seat-token', planeTarget: [target.planeId, target.dataRoot]}};
         globalThis.fixtureRepository = {viewerLogin: 'stale-viewer', async fetchAndCacheViewerPermission() {
             calls.push('fresh-viewer');
             if (permission) this.viewerLogin = 'fresh-reader';
@@ -82,12 +82,35 @@ test('GitHub boot owns a real identity-bound client and keeps unavailable family
             assert.equal(calls.filter(value => value === 'healthcheck').length, 1);
             assert.ok(calls.indexOf('fresh-viewer') < calls.indexOf('list_permissions'));
             assert.ok(calls.includes('ordinary-transport'));
-            const beforeForeign = calls.length;
-            assert.deepEqual(await server.readFamilySourceForViewer({login: 'different-viewer'}),
-                {state: 'unavailable', code: 'family-source-viewer-mismatch'});
-            assert.equal(calls.length, beforeForeign, 'a mismatched operation viewer cannot read through the existing client');
-            assert.deepEqual(await server.readFamilySourceForViewer({login: 'fresh-reader'}),
-                {state: 'unavailable', code: 'membership-unknown'});
+            const beforeRosterReads = calls.length;
+            const unconfiguredForeign = await server.readFamilySourceForViewer({login: 'different-viewer'});
+            const unconfiguredMatching = await server.readFamilySourceForViewer({login: 'fresh-reader'});
+            assert.equal(unconfiguredForeign.state, 'unavailable');
+            assert.equal(unconfiguredForeign.code, 'tenant-roster-unconfigured');
+            assert.equal(unconfiguredMatching.state, 'unavailable');
+            assert.equal(unconfiguredMatching.code, 'tenant-roster-unconfigured');
+            assert.equal(calls.length, beforeRosterReads, 'empty tenantFamilyRosterPath must make zero legacy snapshot calls');
+
+            const missingRosterPath = ${JSON.stringify(path.join(root, 'missing-roster.json'))};
+            globalThis.fixtureConfig.auth.tenantFamilyRosterPath = missingRosterPath;
+            const missingSource = await server.readFamilySourceForViewer({login: 'fresh-reader'});
+            assert.equal(missingSource.state, 'unavailable');
+            assert.equal(missingSource.code, 'tenant-roster-missing');
+            assert.equal(calls.length, beforeRosterReads, 'missing tenant roster must make zero legacy snapshot calls');
+
+            const validRosterPath = ${JSON.stringify(path.join(root, 'valid-roster.json'))};
+            const fsMod = await import('node:fs');
+            fsMod.writeFileSync(validRosterPath, JSON.stringify({
+                version: 1,
+                seats  : [{identityId: '@fresh-reader', providerUserId: '101', initialFamily: 'gpt'}]
+            }));
+            globalThis.fixtureConfig.auth.tenantFamilyRosterPath = validRosterPath;
+            const availableSource = await server.readFamilySourceForViewer({login: 'fresh-reader'});
+            assert.equal(availableSource.state, 'available');
+            assert.equal(availableSource.roster.seats[0].providerUserId, '101');
+            assert.equal(calls.length, beforeRosterReads, 'configured tenant roster must make zero legacy snapshot calls');
+            globalThis.fixtureConfig.auth.tenantFamilyRosterPath = '';
+
             assert.deepEqual(await server.readIdentityPublicationSnapshot(), {state: 'unavailable', code: 'membership-unknown'});
             let releaseDelete, secondClosed = false;
             deleteWait = new Promise(resolve => {releaseDelete = resolve;});
@@ -189,7 +212,7 @@ function heldConnectionScript(root, phase, destroy) {
                 timer = setTimeout(() => reject(new Error(message)), 2000);
             })]);} finally {clearTimeout(timer);}
         };
-        globalThis.fixtureConfig = {transport: 'stdio', seat: {planeBase: 'https://held-plane.example', planeBearer: 'fixture-reader-token',
+        globalThis.fixtureConfig = {transport: 'stdio', auth: {tenantFamilyRosterPath: ''}, seat: {planeBase: 'https://held-plane.example', planeBearer: 'fixture-reader-token',
             planeTarget: [target.planeId, target.dataRoot]}};
         globalThis.fixtureRepository = {viewerLogin: 'old-viewer', async fetchAndCacheViewerPermission() {
             calls.push('fresh-viewer'); this.viewerLogin = 'held-reader'; return 'WRITE';

@@ -71,9 +71,14 @@ function emptySeatWork() {
  * @returns {{state: 'ok'|'stale'|'unavailable', observedAt: String|null, coverage: String, reason: String|null,
  *     detail: String|null, unobserved: Number, seats: Object<String, {authored: Object[], reviewing: Object[], credentialRefusal: Object|null, tokenExpiresAt: String|null}>, awaitingMerge: Object[]}}
  */
-export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unavailableAfterMs = UNAVAILABLE_AFTER_MS, seatFamilies = null, unclassifiedSeats = null, absentSeats = null}) {
+export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unavailableAfterMs = UNAVAILABLE_AFTER_MS, seatFamilies = null, unclassifiedSeats = null, familyResolver = null, absentSeats = null}) {
     const
-        time          = now(),
+        time       = now(),
+        rosterMaps = familyResolver && typeof familyResolver.toSeatFamilyMaps === 'function'
+            ? familyResolver.toSeatFamilyMaps(time)
+            : null,
+        resolvedFamilies     = seatFamilies ?? rosterMaps?.seatFamilies ?? null,
+        resolvedUnclassified = unclassifiedSeats ?? rosterMaps?.unclassifiedSeats ?? null,
         freshnessOf   = observedAt => openWorkFreshness(observedAt, {now: time, staleAfterMs, unavailableAfterMs}),
         freshness     = freshnessOf(state?.observedAt),
         seats         = {},
@@ -97,7 +102,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
 
     const
         rows   = Object.values(state.snapshot?.rows ?? {}),
-        decide = {seatFamilies, line: mergeLineOf(rows, {seatFamilies, absentSeats, now: time})};
+        decide = {seatFamilies: resolvedFamilies, line: mergeLineOf(rows, {seatFamilies: resolvedFamilies, absentSeats, now: time})};
     let familyVerificationDegraded = false,
         unobserved                 = 0;
 
@@ -110,7 +115,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
         }
 
         const summary    = summaryOf(row, rowFreshness === 'stale', decide),
-              visibility = operatorMergeVisibility(row, {holder: summary.holder, seatFamilies, unclassifiedSeats});
+              visibility = operatorMergeVisibility(row, {holder: summary.holder, seatFamilies: resolvedFamilies, unclassifiedSeats: resolvedUnclassified});
 
         if (visibility.familyVerification === 'unverifiable') {
             familyVerificationDegraded = true
@@ -148,7 +153,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
  * @param {Number}   [options.unavailableAfterMs]
  * @returns {{readOpenWork: Function}}
  */
-export function createFleetOpenWorkSource({producer, now = () => Date.now(), seatFamilies = () => null, unclassifiedSeats = () => null, absentSeats = () => null, ...bounds}) {
+export function createFleetOpenWorkSource({producer, now = () => Date.now(), seatFamilies = () => null, unclassifiedSeats = () => null, familyResolver = () => null, absentSeats = () => null, ...bounds}) {
     return {
         /**
          * @summary One seat's open work, or every seat's, under the producer's envelope. The
@@ -158,7 +163,7 @@ export function createFleetOpenWorkSource({producer, now = () => Date.now(), sea
          * @returns {Object}
          */
         readOpenWork({seat = null} = {}) {
-            const projection = projectOpenWork(producer.getState(), {now, ...bounds, seatFamilies: seatFamilies(), unclassifiedSeats: unclassifiedSeats(), absentSeats: absentSeats()});
+            const projection = projectOpenWork(producer.getState(), {now, ...bounds, seatFamilies: seatFamilies(), unclassifiedSeats: unclassifiedSeats(), familyResolver: familyResolver(), absentSeats: absentSeats()});
 
             return seat
                 ? {...projection, seats: {[seat]: projection.seats[seat] ?? emptySeatWork()}}
