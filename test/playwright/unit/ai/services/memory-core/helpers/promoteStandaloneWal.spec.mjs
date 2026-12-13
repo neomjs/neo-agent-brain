@@ -154,8 +154,9 @@ function makeTopologyDb(requester) {
 
     return {
         getAdjacentNodes() {},
-        nodes: nodeMap,
-        edges: {
+        getNode: id => nodeMap.get(id) ?? null,
+        nodes  : nodeMap,
+        edges  : {
             get(id) { return edges.find(value => value.id === id); },
             getByIndex(field, id) { return edges.filter(value => value[field] === id); }
         },
