@@ -236,8 +236,15 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
         addSubscription({id: 'WAKE_SUB:maryam-pull', agentIdentity: '@neo-gemini-maryam', harnessTarget: 'none'});
         addSubscription({id: 'WAKE_SUB:euclid-push', agentIdentity: '@neo-gpt-euclid',    harnessTarget: 'a2a-webhook'});
 
+        // Pre-sleep high-priority mail (earlier AND same-millisecond before sleep) must stay suppressed.
+        addDirectMessage({id: 'MESSAGE:pre-early', from: '@tobiu', to: '@neo-gemini-maryam', sentAt: '2026-12-13T09:59:59.000Z', priority: 'high'});
+        addDirectMessage({id: 'MESSAGE:pre-same',  from: '@tobiu', to: '@neo-gemini-maryam', sentAt: T0, priority: 'high'});
+
         set(maryam, {action: 'sleep', wakeAt: WAKE_AT, wakeEarly: true});
         set(euclid, {action: 'sleep', wakeAt: WAKE_AT, wakeEarly: false});
+
+        // Pre-sleep mail (including same-ms) does NOT break the new sleep window.
+        expect(holdsSeatWakes(sqlite(), '@neo-gemini-maryam', {now: Date.parse(T0), windowMs: WINDOW_MS})).toBe(true);
 
         // Normal DM, high-priority broadcast, and wake-suppressed high-priority DM stay held.
         addDirectMessage({id: 'MESSAGE:norm-1', from: '@neo-gpt-euclid', to: '@neo-gemini-maryam', sentAt: T1, priority: 'normal'});
@@ -258,51 +265,99 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
         expect(readActiveSeatSleep(sqlite(), '@neo-gemini-maryam', Date.parse(T2))).toBeNull();
         expect(holdsSeatWakes(sqlite(), '@neo-gpt-euclid', {now: Date.parse(T2), windowMs: WINDOW_MS})).toBe(true);
 
-        // Marking the early-waker DM read must NOT snap the woken seat back asleep.
-        sqlite().prepare("UPDATE Nodes SET data = json_set(data, '$.properties.readAt', ?) WHERE id = ?").run(T2, 'MESSAGE:hi-1');
-        expect(holdsSeatWakes(sqlite(), '@neo-gemini-maryam', {now: Date.parse(T2), windowMs: WINDOW_MS})).toBe(false)
+        // Marking the early-waker DM read AND archiving it before the scheduler sweeps must NOT snap back asleep.
+        sqlite().prepare("UPDATE Nodes SET data = json_set(data, '$.properties.readAt', ?, '$.properties.archivedAt', ?) WHERE id = ?").run(T2, T2, 'MESSAGE:hi-1');
+        expect(holdsSeatWakes(sqlite(), '@neo-gemini-maryam', {now: Date.parse(T2), windowMs: WINDOW_MS})).toBe(false);
+        expect(readActiveSeatSleep(sqlite(), '@neo-gemini-maryam', Date.parse(T2))).toBeNull();
+
+        // Same-millisecond post-sleep high-priority DM also survives both mark_read and archive_message before sweep.
+        set(maryam, {action: 'sleep', wakeAt: WAKE_AT, wakeEarly: true}, T2);
+        expect(holdsSeatWakes(sqlite(), '@neo-gemini-maryam', {now: Date.parse(T2), windowMs: WINDOW_MS})).toBe(true);
+        addDirectMessage({id: 'MESSAGE:hi-same-ms', from: '@tobiu', to: '@neo-gemini-maryam', sentAt: T2, priority: 'high'});
+        expect(holdsSeatWakes(sqlite(), '@neo-gemini-maryam', {now: Date.parse(T2), windowMs: WINDOW_MS})).toBe(false);
+        sqlite().prepare("UPDATE Nodes SET data = json_set(data, '$.properties.readAt', ?, '$.properties.archivedAt', ?) WHERE id = ?").run(T2, T2, 'MESSAGE:hi-same-ms');
+        expect(holdsSeatWakes(sqlite(), '@neo-gemini-maryam', {now: Date.parse(T2), windowMs: WINDOW_MS})).toBe(false);
+        expect(readActiveSeatSleep(sqlite(), '@neo-gemini-maryam', Date.parse(T2))).toBeNull()
     });
 
-    test('AC-3: timed wakeAt elapses for a non-sunsetted seat -> normal wake pulse once, no session rotation', async () => {
+    test('AC-3: timed wakeAt elapses for push and pull-only seats -> real WakeSubscriptionService emitter delivers once, retries on skip/throw, no rotation', async () => {
         addSubscription({id: 'WAKE_SUB:maryam-push', agentIdentity: '@neo-gemini-maryam', harnessTarget: 'a2a-webhook'});
+        addSubscription({id: 'WAKE_SUB:euclid-pull', agentIdentity: '@neo-gpt-euclid',    harnessTarget: 'none'});
         addSubscription({id: 'WAKE_SUB:mnemo-push',  agentIdentity: '@neo-fable-mnemosyne', harnessTarget: 'a2a-webhook'});
         addSubscription({id: 'WAKE_SUB:mnemo-rot',   agentIdentity: '@neo-fable-mnemosyne', trigger: 'SESSION_ROTATE', harnessTarget: 'a2a-webhook'});
 
-        // Heartbeat pulses never match SESSION_ROTATE routes.
+        // Heartbeat pulses never match SESSION_ROTATE routes, and match both push and pull ('none') routes.
         const trace = {entity_type: 'heartbeat_pulse', entity_id: 'HEARTBEAT_PULSE:@neo-fable-mnemosyne:p1', log_id: 7};
         expect(match({trigger: 'SESSION_ROTATE', harnessTarget: 'a2a-webhook', agentIdentity: '@neo-fable-mnemosyne'}, {}, trace)).toBeNull();
         expect(match({trigger: 'SENT_TO_ME',     harnessTarget: 'a2a-webhook', agentIdentity: '@neo-fable-mnemosyne'}, {}, trace)).toMatchObject({type: 'heartbeat_pulse'});
+        expect(match({trigger: 'SENT_TO_ME',     harnessTarget: 'none',        agentIdentity: '@neo-fable-mnemosyne'}, {}, trace)).toMatchObject({type: 'heartbeat_pulse'});
+
+        // Pull-only consumer establishes baseline watermark with zero unread mail before sleeping.
+        const baseline = await as(euclid, () => WakeSubscriptionService.pollDigest({subscriptionId: 'WAKE_SUB:euclid-pull', sinceLogId: 0}));
+        expect(baseline.pending).toBe(0);
 
         set(maryam, {action: 'sleep', wakeAt: WAKE_AT, wakeEarly: false});
+        set(euclid, {action: 'sleep', wakeAt: WAKE_AT, wakeEarly: false});
 
-        const pulses = [];
         // Before wakeAt: nothing emitted.
         expect(await runSeatSleepWakes({
             db           : sqlite(),
-            emitWakePulse: async opts => { pulses.push(opts); return {status: 'emitted'} },
+            emitWakePulse: opts => WakeSubscriptionService.emitHeartbeatPulse(opts),
             windowMs     : WINDOW_MS,
             now          : Date.parse(T2)
-        })).toEqual({woken: 0, settledEarly: 0, handedToRotation: 0});
-        expect(pulses).toEqual([]);
+        })).toEqual({woken: 0, settledEarly: 0, handedToRotation: 0, deferred: 0});
 
-        // At/after wakeAt: settles record and emits one normal wake pulse (no rotation).
-        expect(await runSeatSleepWakes({
+        // First attempt at wakeAt throws for push seat and skips for pull seat: timer MUST NOT be consumed!
+        const failedPass = await runSeatSleepWakes({
             db           : sqlite(),
-            emitWakePulse: async opts => { pulses.push(opts); return {status: 'emitted'} },
+            emitWakePulse: async ({targetIdentity}) => {
+                if (targetIdentity === '@neo-gemini-maryam') throw new Error('simulated push storage error');
+                return {status: 'skipped', reason: 'route-temporarily-inactive', targetIdentity}
+            },
             windowMs     : WINDOW_MS,
             now          : Date.parse(PAST_WAKE)
-        })).toEqual({woken: 1, settledEarly: 0, handedToRotation: 0});
-        expect(pulses).toEqual([{targetIdentity: '@neo-gemini-maryam', pulseId: `seat-sleep-${Date.parse(WAKE_AT)}`}]);
-        expect(readSeatSleepRecord(sqlite(), '@neo-gemini-maryam')).toMatchObject({state: 'awake', wakeReason: 'scheduled'});
+        });
+        expect(failedPass).toEqual({woken: 0, settledEarly: 0, handedToRotation: 0, deferred: 2});
+        expect(readSeatSleepRecord(sqlite(), '@neo-gemini-maryam')).toMatchObject({state: 'asleep', wakeDelivery: {state: 'retry', lastStatus: 'error'}});
+        expect(readSeatSleepRecord(sqlite(), '@neo-gpt-euclid')).toMatchObject({state: 'asleep', wakeDelivery: {state: 'retry', lastStatus: 'skipped'}});
 
-        // Second pass emits zero duplicate pulses.
+        // Recovery pass through real WakeSubscriptionService.emitHeartbeatPulse emits once for each seat.
+        const delivered = [];
+        const rotRun    = await runSessionRotation({
+            db                         : sqlite(),
+            deliver                    : async (_sub, env) => { delivered.push(env); return 'delivered' },
+            emitWakePulse              : opts => WakeSubscriptionService.emitHeartbeatPulse(opts),
+            operatorPresence           : {mode: 'away', until: null},
+            windowMs                   : WINDOW_MS,
+            minIntervalMs              : 5 * 60 * 1000,
+            deliveredWithoutSuccessorMs: 10 * 60 * 1000,
+            writeLog                   : () => {},
+            now                        : Date.parse(PAST_WAKE) + 30_000
+        });
+        expect(rotRun).toMatchObject({requested: 0});
+        expect(delivered).toEqual([]);
+        expect(readSeatSleepRecord(sqlite(), '@neo-gemini-maryam')).toMatchObject({state: 'awake', wakeReason: 'scheduled', wakeDelivery: {state: 'emitted'}});
+        expect(readSeatSleepRecord(sqlite(), '@neo-gpt-euclid')).toMatchObject({state: 'awake', wakeReason: 'scheduled', wakeDelivery: {state: 'emitted'}});
+
+        // Real poll-only consumer gets the wake digest with ZERO mail, then sees 0 pending after advancing watermark.
+        const pullWake = await as(euclid, () => WakeSubscriptionService.pollDigest({subscriptionId: 'WAKE_SUB:euclid-pull', sinceLogId: baseline.watermark}));
+        expect(pullWake.pending).toBe(1);
+        expect(pullWake.eventsReplayed).toBe(1);
+        expect(pullWake.digest).toContain('[WAKE]');
+        expect(pullWake.digest).toContain('1 heartbeat pulses');
+
+        const afterPoll = await as(euclid, () => WakeSubscriptionService.pollDigest({subscriptionId: 'WAKE_SUB:euclid-pull', sinceLogId: pullWake.watermark}));
+        expect(afterPoll.pending).toBe(0);
+
+        // Further scheduler sweep emits zero duplicate pulses and zero rotations.
+        const pulseCountBefore = sqlite().prepare("SELECT COUNT(*) AS c FROM GraphLog WHERE entity_type = 'heartbeat_pulse'").get().c;
         expect(await runSeatSleepWakes({
             db           : sqlite(),
-            emitWakePulse: async opts => { pulses.push(opts); return {status: 'emitted'} },
+            emitWakePulse: opts => WakeSubscriptionService.emitHeartbeatPulse(opts),
             windowMs     : WINDOW_MS,
-            now          : Date.parse(PAST_WAKE) + 60_000
-        })).toEqual({woken: 0, settledEarly: 0, handedToRotation: 0});
-        expect(pulses).toHaveLength(1)
+            now          : Date.parse(PAST_WAKE) + 90_000
+        })).toEqual({woken: 0, settledEarly: 0, handedToRotation: 0, deferred: 0});
+        expect(sqlite().prepare("SELECT COUNT(*) AS c FROM GraphLog WHERE entity_type = 'heartbeat_pulse'").get().c).toBe(pulseCountBefore)
     });
 
     test('AC-4: sunset while asleep holds rotation without expiring, wakes cleanly on schedule, and allows wakeAt: operator without rotation route', async () => {
@@ -368,7 +423,7 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
             windowMs     : WINDOW_MS,
             now          : Date.parse(PAST_WAKE)
         });
-        expect(wakePass).toEqual({woken: 0, settledEarly: 0, handedToRotation: 1});
+        expect(wakePass).toEqual({woken: 0, settledEarly: 0, handedToRotation: 1, deferred: 0});
         expect(pulses).toEqual([]);
 
         const rotRun = await runSessionRotation({

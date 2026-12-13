@@ -1,3 +1,4 @@
+import crypto                          from 'node:crypto';
 import Base                            from 'neo.mjs/src/core/Base.mjs';
 import GraphService                    from './GraphService.mjs';
 import {isHumanOperatorIdentity}       from './MailboxService.mjs';
@@ -8,6 +9,7 @@ import {
     SEAT_SLEEP_NODE_TYPE,
     hasDeliverableWakeRoute,
     readActiveSeatSleep,
+    readPreSleepHighMessageIds,
     readSeatSleepStatus,
     seatSleepNodeId
 } from '../../daemons/wake/seatSleep.mjs';
@@ -128,18 +130,23 @@ class SeatSleepService extends Base {
             }
 
             const record = {
-                identity      : target,
-                state         : 'awake',
-                since         : null,
-                lastSleepSince: prevVoluntary?.since ?? null,
-                wakeAt        : null,
-                wakeEarly     : null,
-                reason        : null,
-                setBy         : caller,
-                wokenAt       : nowIso,
-                wakeReason    : 'manual',
-                wokenBy       : null,
-                updatedAt     : nowIso
+                identity          : target,
+                state             : 'awake',
+                sleepId           : null,
+                since             : null,
+                lastSleepSince    : prevVoluntary?.since ?? null,
+                wakeAt            : null,
+                wakeEarly         : null,
+                reason            : null,
+                setBy             : caller,
+                wokenAt           : nowIso,
+                manualWokenAt     : nowIso,
+                heldUntil         : null,
+                wakeReason        : 'manual',
+                wokenBy           : null,
+                preSleepMessageIds: [],
+                wakeDelivery      : null,
+                updatedAt         : nowIso
             };
 
             GraphService.upsertNode({
@@ -197,20 +204,36 @@ class SeatSleepService extends Base {
               changed            = !prevVoluntary
                   || prevVoluntary.wakeAt !== normalizedWakeAt
                   || prevVoluntary.wakeEarly !== effectiveWakeEarly
-                  || (prevVoluntary.reason ?? null) !== normalizedReason,
+                  || (prevVoluntary.reason ?? null) !== normalizedReason;
+
+        if (!changed && prevVoluntary) {
+            return {
+                seatSleep: this._publicRecord(prevVoluntary),
+                changed  : false
+            }
+        }
+
+        const preSleepMessageIds = effectiveWakeEarly
+                  ? readPreSleepHighMessageIds(sqlite, target, nowIso)
+                  : [],
               record             = {
-                  identity  : target,
-                  state     : 'asleep',
-                  since     : nowIso,
-                  wakeAt    : normalizedWakeAt,
-                  wakeEarly : effectiveWakeEarly,
-                  reason    : normalizedReason,
-                  setBy     : caller,
-                  source    : 'seat_sleep',
-                  wokenAt   : null,
-                  wakeReason: null,
-                  wokenBy   : null,
-                  updatedAt : nowIso
+                  identity          : target,
+                  state             : 'asleep',
+                  sleepId           : crypto.randomUUID(),
+                  since             : nowIso,
+                  wakeAt            : normalizedWakeAt,
+                  wakeEarly         : effectiveWakeEarly,
+                  reason            : normalizedReason,
+                  setBy             : caller,
+                  source            : 'seat_sleep',
+                  wokenAt           : null,
+                  manualWokenAt     : null,
+                  heldUntil         : null,
+                  wakeReason        : null,
+                  wokenBy           : null,
+                  preSleepMessageIds,
+                  wakeDelivery      : null,
+                  updatedAt         : nowIso
               };
 
         GraphService.upsertNode({

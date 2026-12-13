@@ -107,7 +107,7 @@ export function parseHeartbeatPulseEntityId(entityId, prefix = HEARTBEAT_PULSE_E
 export function matchHeartbeatPulse({trace, trigger, harnessTarget, agentIdentity, entityType = HEARTBEAT_PULSE_ENTITY_TYPE, prefix = HEARTBEAT_PULSE_ENTITY_PREFIX}) {
     if (trace?.entity_type !== entityType) return null;
     if (trigger === 'SESSION_ROTATE') return null;
-    if (!['bridge-daemon', 'a2a-webhook'].includes(harnessTarget)) return null;
+    if (!['bridge-daemon', 'a2a-webhook', 'none'].includes(harnessTarget)) return null;
 
     const pulse = parseHeartbeatPulseEntityId(trace.entity_id, prefix);
     if (!pulse || pulse.targetIdentity !== agentIdentity) return null;

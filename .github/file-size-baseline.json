@@ -32,5 +32,5 @@
     "ai/services/memory-core/MemoryService.mjs": 1898,
     "ai/services/memory-core/SessionService.mjs": 1142,
     "ai/services/memory-core/TextEmbeddingService.mjs": 1306,
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1701
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1694
 }

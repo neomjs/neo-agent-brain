@@ -406,16 +406,20 @@ export function receiptDueAt({sentAt, wakeAt}) {
 }
 
 /**
- * @summary Effective due timestamp for a sunset receipt, accounting for voluntary seat sleep (`seatSleep`)
- * and explicit post-handover wake (`wokenAt`).
+ * @summary Effective due timestamp for a sunset receipt, accounting for voluntary seat sleep (`seatSleep`),
+ * explicit deliberate manual wake (`manualWokenAt`), and automatic sleep hold release (`heldUntil`).
+ * Only a deliberate manual wake may shorten an independent sunset handover deadline; automatic timed or
+ * early voluntary-sleep settlement uses `Math.max(base, heldMs)` so independent later or `'operator'`
+ * sunset holds are preserved while receipts held past their original window by voluntary sleep still rotate.
  * @param {Object} receipt `readSunsetReceipt`'s `receipt`.
  * @param {Object} [options]
  * @param {Object|null} [options.seatSleep] Active voluntary sleep record (`{asleep: true, wakeAt}`), if any.
- * @param {String|null} [options.wokenAt] ISO timestamp when voluntary sleep or manual wake cleared sleep.
+ * @param {String|null} [options.manualWokenAt] ISO timestamp of an explicit `set_seat_sleep({action: 'wake'})`.
+ * @param {String|null} [options.heldUntil] ISO timestamp when an automatic voluntary sleep hold ended.
  * @returns {Number} Epoch ms; `Infinity` while awaiting `'operator'`.
  */
-export function effectiveDueAt(receipt, {seatSleep = null, wokenAt = null} = {}) {
-    let base = receiptDueAt(receipt);
+export function effectiveDueAt(receipt, {seatSleep = null, manualWokenAt = null, heldUntil = null} = {}) {
+    const base = receiptDueAt(receipt);
 
     if (seatSleep?.asleep) {
         const sleepDue = seatSleep.wakeAt === WAKE_BY_OPERATOR ? Infinity : Date.parse(seatSleep.wakeAt);
@@ -423,11 +427,19 @@ export function effectiveDueAt(receipt, {seatSleep = null, wokenAt = null} = {})
         return Math.max(base, sleepDue)
     }
 
-    if (wokenAt && wokenAt >= receipt.sentAt) {
-        const wokenMs = Date.parse(wokenAt);
+    if (manualWokenAt && manualWokenAt >= receipt.sentAt) {
+        const wokenMs = Date.parse(manualWokenAt);
 
         if (Number.isFinite(wokenMs)) {
             return wokenMs
+        }
+    }
+
+    if (heldUntil && heldUntil >= receipt.sentAt) {
+        const heldMs = Date.parse(heldUntil);
+
+        if (Number.isFinite(heldMs)) {
+            return Math.max(base, heldMs)
         }
     }
 
@@ -441,7 +453,8 @@ export function effectiveDueAt(receipt, {seatSleep = null, wokenAt = null} = {})
  * @param {Number} now
  * @param {Object} [options]
  * @param {Object|null} [options.seatSleep] Active voluntary sleep record, if any.
- * @param {String|null} [options.wokenAt] ISO timestamp when manual/scheduled wake cleared sleep.
+ * @param {String|null} [options.manualWokenAt] ISO timestamp of an explicit manual wake.
+ * @param {String|null} [options.heldUntil] ISO timestamp when an automatic voluntary sleep hold ended.
  * @returns {Boolean}
  */
 export function isAsleep(read, now, options = {}) {
@@ -524,8 +537,8 @@ export function isReceiptOpen(read) {
  * @param {Number} options.windowMs
  * @returns {Boolean}
  */
-export function holdsWakes({read, hasRotationRoute, now, windowMs, seatSleep = null, wokenAt = null}) {
-    return hasRotationRoute && isReceiptOpen(read) && now - effectiveDueAt(read.receipt, {seatSleep, wokenAt}) < windowMs
+export function holdsWakes({read, hasRotationRoute, now, windowMs, seatSleep = null, manualWokenAt = null, heldUntil = null}) {
+    return hasRotationRoute && isReceiptOpen(read) && now - effectiveDueAt(read.receipt, {seatSleep, manualWokenAt, heldUntil}) < windowMs
 }
 
 /**
@@ -563,15 +576,16 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs, seatSleep = n
  *   the plane reads no records.
  * @param {Object|null} [options.earlyWaker] The message that wakes a sleeping seat before its time.
  * @param {Object|null} [options.seatSleep] Active voluntary sleep record holding rotation until `wakeAt`.
- * @param {String|null} [options.wokenAt] ISO timestamp when voluntary sleep settled or manual wake fired.
+ * @param {String|null} [options.manualWokenAt] ISO timestamp of an explicit manual wake.
+ * @param {String|null} [options.heldUntil] ISO timestamp when an automatic voluntary sleep hold ended.
  * @returns {{action: String, reason?: String}}
  */
-export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker, seatSleep = null, wokenAt = null}) {
+export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker, seatSleep = null, manualWokenAt = null, heldUntil = null}) {
     const rotation = read?.receipt.sessionRotation;
 
     if (!read || TERMINAL_ROTATION_STATES.includes(rotation?.state)) return {action: 'none'};
 
-    const dueAt      = effectiveDueAt(read.receipt, {seatSleep, wokenAt}),
+    const dueAt      = effectiveDueAt(read.receipt, {seatSleep, manualWokenAt, heldUntil}),
           pastWindow = now - dueAt >= windowMs;
 
     if (rotation) {
@@ -594,7 +608,7 @@ export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWit
     if (read.promptedTurnAt)            return {action: 'refuse', reason: 'prompted-after-receipt'};
     if (read.successor)                 return {action: 'refuse', reason: 'successor-present'};
     if (pastWindow)                     return {action: 'incomplete', reason: 'receipt-not-consumed'};
-    if (isAsleep(read, now, {seatSleep, wokenAt}) && !earlyWaker) return {action: 'wait', reason: 'asleep'};
+    if (isAsleep(read, now, {seatSleep, manualWokenAt, heldUntil}) && !earlyWaker) return {action: 'wait', reason: 'asleep'};
     if (read.lastRequestedAt && now - Date.parse(read.lastRequestedAt) < minIntervalMs) {
         return {action: (read.receipt.wakeAt || seatSleep?.asleep) ? 'wait' : 'refuse', reason: 'minimum-interval'}
     }

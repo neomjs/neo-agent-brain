@@ -1,11 +1,13 @@
 import {
+    compareAndWriteSeatSleep,
+    findEmittedHeartbeatPulseLogId,
     readDueTimedSeatSleeps,
-    readSeatSleepStatus,
-    writeSeatSleepProperties
+    readSeatSleepStatus
 } from '../../wake/seatSleep.mjs';
 import {
     countDirectMessagesBetween,
     getActiveSessionRotateRoutes,
+    isOperatorSunsetHandoverAsleep,
     readEarlyWaker,
     readSunsetReceipt,
     writeSessionRotation
@@ -171,75 +173,204 @@ async function askReceiver({readRotationRecord, read, route, identity, writeLog}
 /**
  * @summary Settles due or early-woken voluntary `SEAT_SLEEP` records across all harnesses and wakes
  * non-sunsetted seats over their normal wake route without triggering session rotation.
+ *
+ * Every settlement write is guarded by {@link compareAndWriteSeatSleep} against the active sleep
+ * generation so a concurrent replacement or cancellation during another seat's emit never receives
+ * a stale write or signal. Timed non-sunset wakes persist their pending pulse obligation before
+ * emitting and only consume the timer once emission succeeds (`status === 'emitted'` or already
+ * present in `GraphLog`), leaving skipped or failed deliveries retryable on the next pass.
+ *
  * @param {Object} options
  * @param {Object} options.db Open `better-sqlite3` handle on the graph store.
  * @param {Function} options.emitWakePulse `({targetIdentity, pulseId}) => Promise<Object>` normal wake emitter.
  * @param {Number} options.windowMs Rotation lookback window used to detect whether the seat also sunsetted.
  * @param {Function} [options.writeLog] `(level, message)`.
  * @param {Number} [options.now=Date.now()]
- * @returns {Promise<{woken: Number, settledEarly: Number, handedToRotation: Number}>}
+ * @returns {Promise<{woken: Number, settledEarly: Number, handedToRotation: Number, deferred: Number}>}
  */
 export async function runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog = () => {}, now = Date.now()}) {
     const nowIso         = new Date(now).toISOString(),
           rotationRoutes = new Set(getActiveSessionRotateRoutes(db).map(route => route.properties.agentIdentity)),
-          outcome        = {woken: 0, settledEarly: 0, handedToRotation: 0};
+          outcome        = {woken: 0, settledEarly: 0, handedToRotation: 0, deferred: 0};
 
     for (const item of readDueTimedSeatSleeps(db, now)) {
         const {kind, id, identity, record, earlyWaker} = item;
 
         if (kind === 'early_waker') {
-            writeSeatSleepProperties(db, id, {
+            const settled = compareAndWriteSeatSleep(db, id, record, {
                 ...record,
-                state         : 'awake',
-                since         : null,
-                lastSleepSince: record.since ?? null,
-                wakeAt        : null,
-                wakeEarly     : null,
-                reason        : null,
-                wokenAt       : nowIso,
-                wakeReason    : 'early_waker',
-                wokenBy       : earlyWaker.id,
-                updatedAt     : nowIso
+                state             : 'awake',
+                sleepId           : null,
+                since             : null,
+                lastSleepSince    : record.since ?? null,
+                wakeAt            : null,
+                wakeEarly         : null,
+                reason            : null,
+                wokenAt           : nowIso,
+                manualWokenAt     : record.manualWokenAt ?? null,
+                heldUntil         : earlyWaker.sentAt ?? nowIso,
+                wakeReason        : 'early_waker',
+                wokenBy           : earlyWaker.id,
+                preSleepMessageIds: [],
+                wakeDelivery      : null,
+                updatedAt         : nowIso
             });
-            writeLog('INFO', `[Orchestrator] seat-sleep: settled early wake for ${identity} via ${earlyWaker.id}`);
-            outcome.settledEarly++;
+
+            if (settled) {
+                writeLog('INFO', `[Orchestrator] seat-sleep: settled early wake for ${identity} via ${earlyWaker.id}`);
+                outcome.settledEarly++
+            }
             continue
         }
 
         const sinceIso = record.since && Date.parse(record.since) < now - windowMs
                   ? record.since
                   : new Date(now - windowMs).toISOString(),
-              hasOpenSunset = rotationRoutes.has(identity)
-                  && isReceiptOpen(readSunsetReceipt(db, identity, {sinceIso, nowIso}));
-
-        writeSeatSleepProperties(db, id, {
-            ...record,
-            state         : 'awake',
-            since         : null,
-            lastSleepSince: record.since ?? null,
-            wakeAt        : null,
-            wakeEarly     : null,
-            reason        : null,
-            wokenAt       : nowIso,
-            wakeReason    : hasOpenSunset ? 'sunset_rotation' : 'scheduled',
-            wokenBy       : null,
-            updatedAt     : nowIso
-        });
+              hasOpenSunset = (rotationRoutes.has(identity)
+                  && isReceiptOpen(readSunsetReceipt(db, identity, {sinceIso, nowIso})))
+                  || isOperatorSunsetHandoverAsleep(db, identity, {
+                      now,
+                      windowMs,
+                      manualWokenAt: record.manualWokenAt ?? null,
+                      heldUntil    : record.wakeAt
+                  });
 
         if (hasOpenSunset) {
-            writeLog('INFO', `[Orchestrator] seat-sleep: sleep until ${record.wakeAt} elapsed for sunsetted ${identity}; handing off to session-rotation`);
-            outcome.handedToRotation++;
+            const handed = compareAndWriteSeatSleep(db, id, record, {
+                ...record,
+                state             : 'awake',
+                sleepId           : null,
+                since             : null,
+                lastSleepSince    : record.since ?? null,
+                wakeAt            : null,
+                wakeEarly         : null,
+                reason            : null,
+                wokenAt           : nowIso,
+                manualWokenAt     : record.manualWokenAt ?? null,
+                heldUntil         : record.wakeAt,
+                wakeReason        : 'sunset_rotation',
+                wokenBy           : null,
+                preSleepMessageIds: [],
+                wakeDelivery      : null,
+                updatedAt         : nowIso
+            });
+
+            if (handed) {
+                writeLog('INFO', `[Orchestrator] seat-sleep: sleep until ${record.wakeAt} elapsed for sunsetted ${identity}; handing off to session-rotation`);
+                outcome.handedToRotation++
+            }
             continue
         }
 
-        const pulseId = `seat-sleep-${Date.parse(record.wakeAt) || now}`;
-        try {
-            const result = await emitWakePulse?.({targetIdentity: identity, pulseId});
-            writeLog('INFO', `[Orchestrator] seat-sleep: woke ${identity} at scheduled wakeAt ${record.wakeAt} (${result?.status ?? 'emitted'})`)
-        } catch (error) {
-            writeLog('WARN', `[Orchestrator] seat-sleep: wake pulse for ${identity} failed (${error.message})`)
+        const pulseId = record.wakeDelivery?.pulseId
+            ?? (record.sleepId ? `seat-sleep-${record.sleepId}` : `seat-sleep-${Date.parse(record.wakeAt) || now}`);
+
+        // Crash-recovery idempotency: if a prior pass wrote the GraphLog pulse before crashing
+        // prior to finalizing SEAT_SLEEP, finalize now without emitting a duplicate pulse.
+        const existingLogId = findEmittedHeartbeatPulseLogId(db, identity, pulseId);
+
+        if (existingLogId !== null) {
+            const finalized = compareAndWriteSeatSleep(db, id, record, {
+                ...record,
+                state             : 'awake',
+                sleepId           : null,
+                since             : null,
+                lastSleepSince    : record.since ?? null,
+                wakeAt            : null,
+                wakeEarly         : null,
+                reason            : null,
+                wokenAt           : nowIso,
+                manualWokenAt     : record.manualWokenAt ?? null,
+                heldUntil         : record.wakeAt,
+                wakeReason        : 'scheduled',
+                wokenBy           : null,
+                preSleepMessageIds: [],
+                wakeDelivery      : {
+                    ...(record.wakeDelivery || {}),
+                    state    : 'emitted',
+                    pulseId,
+                    logId    : existingLogId,
+                    emittedAt: nowIso
+                },
+                updatedAt         : nowIso
+            });
+
+            if (finalized) {
+                writeLog('INFO', `[Orchestrator] seat-sleep: finalized previously emitted wake pulse for ${identity} (GraphLog ${existingLogId})`);
+                outcome.woken++
+            }
+            continue
         }
-        outcome.woken++
+
+        const pendingProperties = {
+            ...record,
+            wakeDelivery: {
+                state         : 'pending',
+                pulseId,
+                firstAttemptAt: record.wakeDelivery?.firstAttemptAt ?? nowIso,
+                lastAttemptAt : nowIso,
+                attempts      : (record.wakeDelivery?.attempts ?? 0) + 1
+            }
+        };
+
+        // Persist the handoff / retry obligation guarded by the current sleep generation BEFORE
+        // emitting so a replaced or cancelled sleep receives neither a stale write nor a signal.
+        if (!compareAndWriteSeatSleep(db, id, record, pendingProperties)) {
+            continue
+        }
+
+        let result    = null,
+            emitError = null;
+
+        try {
+            result = await emitWakePulse?.({targetIdentity: identity, pulseId})
+        } catch (error) {
+            emitError = error
+        }
+
+        if (result?.status !== 'emitted') {
+            compareAndWriteSeatSleep(db, id, pendingProperties, {
+                ...pendingProperties,
+                wakeDelivery: {
+                    ...pendingProperties.wakeDelivery,
+                    state     : 'retry',
+                    lastStatus: emitError ? 'error' : (result?.status ?? 'unconfirmed'),
+                    lastError : emitError?.message ?? result?.reason ?? null
+                }
+            });
+            writeLog('WARN', `[Orchestrator] seat-sleep: wake pulse for ${identity} did not emit (${emitError?.message ?? result?.reason ?? result?.status ?? 'unconfirmed'}); keeping retry obligation`);
+            outcome.deferred++;
+            continue
+        }
+
+        const settled = compareAndWriteSeatSleep(db, id, pendingProperties, {
+            ...pendingProperties,
+            state             : 'awake',
+            sleepId           : null,
+            since             : null,
+            lastSleepSince    : record.since ?? null,
+            wakeAt            : null,
+            wakeEarly         : null,
+            reason            : null,
+            wokenAt           : nowIso,
+            manualWokenAt     : record.manualWokenAt ?? null,
+            heldUntil         : record.wakeAt,
+            wakeReason        : 'scheduled',
+            wokenBy           : null,
+            preSleepMessageIds: [],
+            wakeDelivery      : {
+                ...pendingProperties.wakeDelivery,
+                state    : 'emitted',
+                logId    : result.logId ?? null,
+                emittedAt: nowIso
+            },
+            updatedAt         : nowIso
+        });
+
+        if (settled) {
+            writeLog('INFO', `[Orchestrator] seat-sleep: woke ${identity} at scheduled wakeAt ${record.wakeAt} (emitted)`);
+            outcome.woken++
+        }
     }
 
     return outcome
@@ -280,13 +411,14 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
           waiting    = new Set();
 
     for (const [identity, route] of routes) {
-        const sleepStatus = readSeatSleepStatus(db, identity, now),
-              seatSleep   = sleepStatus.asleep ? sleepStatus : null,
-              wokenAt     = sleepStatus.wokenAt ?? null,
-              sleepSince  = sleepStatus.since ?? sleepStatus.lastSleepSince,
-              seatSince   = sleepSince && sleepSince < sinceIso ? sleepSince : sinceIso,
-              asked       = readSunsetReceipt(db, identity, {sinceIso: seatSince, nowIso}),
-              answer      = await askReceiver({readRotationRecord, read: asked, route, identity, writeLog}),
+        const sleepStatus    = readSeatSleepStatus(db, identity, now),
+              seatSleep      = sleepStatus.asleep ? sleepStatus : null,
+              manualWokenAt  = sleepStatus.manualWokenAt ?? null,
+              heldUntil      = sleepStatus.heldUntil ?? null,
+              sleepSince     = sleepStatus.since ?? sleepStatus.lastSleepSince,
+              seatSince      = sleepSince && sleepSince < sinceIso ? sleepSince : sinceIso,
+              asked          = readSunsetReceipt(db, identity, {sinceIso: seatSince, nowIso}),
+              answer         = await askReceiver({readRotationRecord, read: asked, route, identity, writeLog}),
               // the record read awaited, so a successor marker or another pass may have answered the receipt meanwhile
               read           = ['ended', 'delivered'].includes(answer?.answer) ? readSunsetReceipt(db, identity, {sinceIso: seatSince, nowIso}) : asked,
               receipt        = read?.receipt,
@@ -295,10 +427,10 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
               receiverAnswer = receipt?.id === asked?.receipt.id && rotation?.eventId === asked?.receipt.sessionRotation?.eventId ? answer : undefined,
               earlyWaker     = seatSleep
                   ? null
-                  : sleepStatus.earlyWaker ?? (isAsleep(read, now, {seatSleep, wokenAt}) && receipt.wakeEarly
+                  : (isAsleep(read, now, {seatSleep, manualWokenAt, heldUntil}) && receipt.wakeEarly
                       ? readEarlyWaker(db, identity, {sinceIso: new Date(Date.parse(receipt.sentAt) - lookbackMs).toISOString()})
                       : null),
-              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker, seatSleep, wokenAt});
+              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker, seatSleep, manualWokenAt, heldUntil});
 
         if (verdict.action === 'none') continue;
 
@@ -387,7 +519,7 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
             oldSessionId    : record.oldSessionId,
             prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence, wakeAt: receipt.wakeAt ?? seatSleep?.wakeAt ?? null, wokenBy: record.wokenBy}),
             emittedAt       : nowIso,
-            holdUntil       : new Date(effectiveDueAt(receipt, {seatSleep, wokenAt}) + windowMs).toISOString()
+            holdUntil       : new Date(effectiveDueAt(receipt, {seatSleep, manualWokenAt, heldUntil}) + windowMs).toISOString()
         }));
 
         writeSessionRotation(db, receipt.id, delivery === 'delivered'

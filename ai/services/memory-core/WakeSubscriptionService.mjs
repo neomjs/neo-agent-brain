@@ -12,6 +12,7 @@ import WebhookDeliveryService                                                   
 import {DELIVERABLE_HARNESS_TARGET, PULL_HARNESS_TARGET, wakeRouteWithdrawalReasonFor}          from '../../daemons/wake/buildReceiverManifest.mjs';
 import {buildWakeDigest, getHighestWakePriority}                                                from '../../daemons/wake/wakeDigestBuilder.mjs';
 import {SESSION_ROTATE_TRIGGER}                                                                 from '../../daemons/wake/sessionRotation.mjs';
+import {hasDeliverableWakeRoute}                                                              from '../../daemons/wake/seatSleep.mjs';
 import {describeSeatWakeHold, readSleepingSeatsProjection}                                      from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
@@ -2996,10 +2997,11 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Returns true if the identity has at least one active Shape B/C interrupt
-     * subscription, regardless of trigger type.
+     * @summary Returns true if the identity has at least one active push (`bridge-daemon`,
+     * `a2a-webhook`) or pull (`none`) wake subscription, excluding `SESSION_ROTATE`.
      *
-     * Heartbeat-pulse emission uses route reachability rather than a dedicated trigger.
+     * Heartbeat-pulse emission shares {@link hasDeliverableWakeRoute} with `SeatSleepService`
+     * so every admitted timed resume is deliverable through its real route.
      *
      * @param {String} identity AgentIdentity node id.
      * @returns {Boolean}
@@ -3008,20 +3010,12 @@ class WakeSubscriptionService extends Base {
     _hasActiveInterruptRoute(identity) {
         const sqlite = GraphService.db?.storage?.db;
         if (sqlite) {
-            const row = sqlite.prepare(`
-                SELECT count(*) as count FROM Nodes
-                WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-                  AND json_extract(data, '$.properties.agentIdentity') = ?
-                  AND json_extract(data, '$.properties.trigger') <> ?
-                  AND json_extract(data, '$.properties.harnessTarget') IN ('bridge-daemon', 'a2a-webhook')
-                  AND ${activeWakeSubscriptionStatusSql()}
-            `).get(identity, SESSION_ROTATE_TRIGGER);
-            return (row?.count || 0) > 0;
+            return hasDeliverableWakeRoute(sqlite, identity);
         }
 
         return this._getCandidateSubscriptionsFromMemory(
             identity,
-            sub => isActiveWakeSubscriptionStatus(sub.status) && sub.trigger !== SESSION_ROTATE_TRIGGER && ['bridge-daemon', 'a2a-webhook'].includes(sub.harnessTarget)
+            sub => isActiveWakeSubscriptionStatus(sub.status) && sub.trigger !== SESSION_ROTATE_TRIGGER && ['bridge-daemon', 'a2a-webhook', 'none'].includes(sub.harnessTarget)
         ).length > 0;
     }
 

@@ -575,7 +575,7 @@ function readOperatorSunsetIdentities(db) {
 }
 
 /** @summary Whether a non-rotatable seat holds an active `wakeAt: 'operator'` sunset handover. */
-function isOperatorSunsetHandoverAsleep(db, identity, {now, windowMs, wokenAt}) {
+export function isOperatorSunsetHandoverAsleep(db, identity, {now, windowMs, manualWokenAt, heldUntil}) {
     const hasOpHandover = db.prepare(`
         SELECT 1
         FROM Nodes
@@ -591,7 +591,7 @@ function isOperatorSunsetHandoverAsleep(db, identity, {now, windowMs, wokenAt}) 
 
     const read = readRecentReceipt(db, identity, {now, windowMs});
 
-    return read?.receipt.wakeAt === WAKE_BY_OPERATOR && isAsleep(read, now, {wokenAt})
+    return read?.receipt.wakeAt === WAKE_BY_OPERATOR && isAsleep(read, now, {manualWokenAt, heldUntil})
 }
 
 /**
@@ -607,10 +607,18 @@ export function hasActiveSunsetSleep(db, identity, now, windowMs = 60 * 60 * 100
           hasRotationRoute = getActiveSessionRotateRoutes(db).some(route => route.properties.agentIdentity === identity);
 
     if (hasRotationRoute) {
-        return isAsleep(readRecentReceipt(db, identity, {now, windowMs}), now, {wokenAt: status.wokenAt})
+        return isAsleep(readRecentReceipt(db, identity, {now, windowMs}), now, {
+            manualWokenAt: status.manualWokenAt,
+            heldUntil    : status.heldUntil
+        })
     }
 
-    return isOperatorSunsetHandoverAsleep(db, identity, {now, windowMs, wokenAt: status.wokenAt})
+    return isOperatorSunsetHandoverAsleep(db, identity, {
+        now,
+        windowMs,
+        manualWokenAt: status.manualWokenAt,
+        heldUntil    : status.heldUntil
+    })
 }
 
 /**
@@ -634,10 +642,22 @@ export function holdsSeatWakes(db, identity, {now, windowMs}) {
         const sinceMs = status.lastSleepSince ? Date.parse(status.lastSleepSince) : null,
               read    = readRecentReceipt(db, identity, {now, windowMs, sinceMs});
 
-        return holdsWakes({hasRotationRoute, read, now, windowMs, wokenAt: status.wokenAt})
+        return holdsWakes({
+            hasRotationRoute,
+            read,
+            now,
+            windowMs,
+            manualWokenAt: status.manualWokenAt,
+            heldUntil    : status.heldUntil
+        })
     }
 
-    return isOperatorSunsetHandoverAsleep(db, identity, {now, windowMs, wokenAt: status.wokenAt})
+    return isOperatorSunsetHandoverAsleep(db, identity, {
+        now,
+        windowMs,
+        manualWokenAt: status.manualWokenAt,
+        heldUntil    : status.heldUntil
+    })
 }
 
 /**
@@ -671,7 +691,7 @@ export function readSleepingSeatDetails(db, {now, windowMs}) {
         const status = readSeatSleepStatus(db, identity, now),
               read   = readRecentReceipt(db, identity, {now, windowMs});
 
-        if (!isAsleep(read, now, {wokenAt: status.wokenAt})) continue;
+        if (!isAsleep(read, now, {manualWokenAt: status.manualWokenAt, heldUntil: status.heldUntil})) continue;
 
         const existing = details.get(identity);
         if (!existing) {
