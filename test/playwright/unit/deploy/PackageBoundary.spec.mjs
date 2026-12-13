@@ -63,7 +63,6 @@ const
         'ai:migration-census-report',
         'ai:orchestrator',
         'ai:provider-lane-composition',
-        'ai:provider-lane-election',
         'ai:reseed',
         'ai:restore',
         'ai:run-sandman',

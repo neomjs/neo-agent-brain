@@ -7,7 +7,6 @@
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 2216,
     "ai/daemons/wake/daemon.mjs": 1052,
     "ai/daemons/wake/receiver.mjs": 1148,
-    "ai/scripts/benchmark/provider-lane-election.mjs": 2055,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1839,
     "ai/scripts/maintenance/defragChromaDB.mjs": 1195,
     "ai/scripts/maintenance/restore.mjs": 1024,
