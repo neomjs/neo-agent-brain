@@ -512,7 +512,8 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  *   is still live, the receiver has the request, or (`writer-close-pending`) a receipt after a predecessor's
  *   successor marker shows no close by the seat's newest saver. Nothing then tells the successor's own sunset
  *   from the predecessor's late writer, so the receipt stays pending until a close attributes it or its window
- *   passes; no marker age decides it. The minimum interval delays a wake time too: it refuses only a receipt
+ *   passes; no marker age decides it. A stamped turn that saved before its handover is closed a few minutes after
+ *   it (`releaseByWriterStamp`). The minimum interval delays a wake time too: it refuses only a receipt
  *   without one, since a refusal is final and the seat would sleep through its time.
  * - `none`: no receipt, or one already settled.
  *

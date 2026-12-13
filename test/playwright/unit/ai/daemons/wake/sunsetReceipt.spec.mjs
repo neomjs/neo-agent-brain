@@ -112,6 +112,20 @@ const histories = [
     ['control 1: B writes its handover, no save follows', 'wait: writer-close-pending', db => {
         chain(db); handover(db, 'rX', 20, {key: 'kB', turn: 'tB3', origin: 'mcB2'})
     }],
+    ['B saves its turn, then sends the handover and ends (#2407)', 'request', db => {
+        chain(db); interval(db, 'tB3', {started: 25, progress: 20 + 20 / 60, closed: true}); save(db, 'bX', 20 + 20 / 60, 'mcB2', 'kB', 'tB3');
+        handover(db, 'rX', 20, {key: 'kB', turn: 'tB3', origin: 'mcB2'})
+    }],
+    ['the same two minutes after the handover: B may still write (#2407)', 'wait: writer-close-pending', db => {
+        chain(db); save(db, 'bX', 2 + 20 / 60, 'mcB2', 'kB', 'tB3'); handover(db, 'rX', 2, {key: 'kB', turn: 'tB3', origin: 'mcB2'})
+    }],
+    ['the same, then a person starts a turn in B\'s chat (#2407)', 'refuse: prompted-after-receipt', db => {
+        chain(db); save(db, 'bX', 20 + 20 / 60, 'mcB2', 'kB', 'tB3'); handover(db, 'rX', 20, {key: 'kB', turn: 'tB3', origin: 'mcB2'});
+        interval(db, 'tB4', {started: 12, progress: 10, closed: true})
+    }],
+    ['an earlier turn of B saved, the handover\'s own turn never did (#2407)', 'wait: writer-close-pending', db => {
+        chain(db); save(db, 'bX', 21, 'mcB2', 'kB', 'tB3'); handover(db, 'rX', 20, {key: 'kB', turn: 'tB4', origin: 'mcB2'})
+    }],
     ['control 2: B is live; a parallel chat writes a handover and saves', 'wait: live-turn', db => {
         chain(db); interval(db, 'bLive', {started: 40, progress: 5}); handover(db, 'rX', 20, {key: 'kC', turn: 'tC1', origin: 'mcC'}); save(db, 'cX', 19, 'mcC', 'kC', 'tC1')
     }],
