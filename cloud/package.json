@@ -26,7 +26,6 @@
         "ai:migration-census-report"        : "node ./node_modules/neo-agent-brain/ai/scripts/maintenance/migrationCensusReport.mjs",
         "ai:orchestrator"                   : "node ./node_modules/neo-agent-brain/ai/daemons/orchestrator/daemon.mjs",
         "ai:provider-lane-composition"       : "node ./node_modules/neo-agent-brain/ai/scripts/diagnostics/providerLaneComposition.mjs",
-        "ai:provider-lane-election"          : "node ./node_modules/neo-agent-brain/ai/scripts/benchmark/provider-lane-election.mjs",
         "ai:reseed"                         : "node ./node_modules/neo-agent-brain/ai/scripts/maintenance/restore.mjs --operation reseed",
         "ai:restore"                        : "node ./node_modules/neo-agent-brain/ai/scripts/maintenance/restore.mjs",
         "ai:run-sandman"                    : "node ./node_modules/neo-agent-brain/ai/scripts/runners/runSandman.mjs",
