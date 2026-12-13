@@ -277,7 +277,12 @@ test.describe('antigravityUpdate', () => {
             appBundle   : installed,
             fetchImpl   : async url => { urls.push(url); return {ok: true, status: 200, text: async () => yaml} },
             architecture: 'arm64',
-            readPlistKey: readFakePlistKey
+            readPlistKey: readFakePlistKey,
+            readLedger  : options => {
+                const ledger = readHarnessGenerationLedger(options);
+                delete ledger.rejected.at(-1).bindingProofRevision;
+                return ledger
+            }
         });
 
         expect(result).toMatchObject({status: 'already-rejected', reason: 'binding-refused', generation: null});
@@ -285,10 +290,16 @@ test.describe('antigravityUpdate', () => {
         expect(urls, 'the manifest only, never the archive').toEqual([MANIFEST_URL])
     });
 
-    test('an ordinary update retries the legacy renderer refusal and a fresh refusal keeps the proven fallback', async () => {
+    for (const version of ['2.40.0', '2.40.1']) {
+        test(`an ordinary update retries the legacy renderer refusal for ${version} and respects a fresh refusal`, async () => {
+            await exerciseLegacyRetry(version)
+        })
+    }
+
+    /** @summary Replay the ordinary feed and persisted refusal cycle against a proven fallback. */
+    async function exerciseLegacyRetry(version) {
         const
             store     = {root, family: 'antigravity'},
-            version   = '2.40.0',
             installed = makeAntigravityBundle(path.join(root, 'installed'), {shortVersion: '2.39.0', buildVersion: '2.39.0'}),
             fallback  = await materializeHarnessGeneration({...store, sourceBundle: installed, seams: generationSeams('2.39.0', 'a'.repeat(64))}),
             payload   = Buffer.from('renderer retry fixture'),
@@ -323,8 +334,10 @@ test.describe('antigravityUpdate', () => {
         expect((await acquire()).status).toBe('already-rejected');
         expect(requests).toEqual([MANIFEST_URL, url, MANIFEST_URL, MANIFEST_URL]);
         expect(selectHarnessGeneration(store)).toMatchObject({id: fallback.id, provenAt: expect.any(String)});
-        expect(readHarnessGenerationLedger(store).rejected[0]).toEqual(legacy)
-    });
+        expect(readHarnessGenerationLedger(store).rejected).toEqual([
+            legacy, expect.objectContaining({id, reason: legacy.reason, bindingProofRevision: 1})
+        ])
+    }
 
     test('the selected generation names the feed, not a stale installed bundle', async () => {
         const

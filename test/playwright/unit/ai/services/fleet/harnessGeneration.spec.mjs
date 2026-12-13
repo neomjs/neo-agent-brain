@@ -299,7 +299,7 @@ test.describe('harnessGeneration', () => {
         expect(await recordHarnessGenerationBindingRefusal({root, family, id: g1.id, code: 'route-mismatch', weight: 'late'})).toEqual({rejected: true});
 
         expect(ledger().admitted.map(entry => entry.id)).toEqual([g0.id]);
-        expect(ledger().rejected.at(-1)).toMatchObject({id: g1.id, shortVersion: '26.111.0', reason: 'binding-refused:route-mismatch'});
+        expect(ledger().rejected.at(-1)).toMatchObject({id: g1.id, shortVersion: '26.111.0', reason: 'binding-refused:route-mismatch', bindingProofRevision: 1});
         expect(isBindingRejection(ledger().rejected.at(-1))).toBe(true);
         expect(selectHarnessGeneration({root, family}).id).toBe(g0.id);
         expect(fs.existsSync(path.join(familyDir(), g1.id)), 'the rejection itself removes nothing').toBe(true);

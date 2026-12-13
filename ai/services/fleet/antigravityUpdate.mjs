@@ -342,11 +342,10 @@ export function verifyAntigravityArchive(archiveBuffer, {expectedSha512, expecte
     }
 }
 
-/** @summary Only the legacy HTTPS-only renderer verdict on 2.40.0 can be reconsidered. @private */
+/** @summary Reconsider only renderer refusals recorded before the binder could prove HTTP windows. @private */
 function blocksBindingRetry(entry, version) {
     if (!isBindingRejection(entry) || entry.shortVersion !== version) return false;
-    return version !== '2.40.0' || entry.reason !== 'binding-refused:renderer-unproven' ||
-        Object.hasOwn(entry, 'bindingProofRevision')
+    return entry.reason !== 'binding-refused:renderer-unproven' || Object.hasOwn(entry, 'bindingProofRevision')
 }
 
 /**
