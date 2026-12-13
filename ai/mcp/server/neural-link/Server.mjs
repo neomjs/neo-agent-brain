@@ -344,13 +344,19 @@ class Server extends BaseServer {
     }
 
     /**
-     * @summary neural-link-specific startup status formatting with session + window counts on
-     * healthy paths.
+     * @summary neural-link-specific startup status formatting with Bridge state on unhealthy paths
+     * and session + window counts on healthy paths.
      * @param {Object} health
      */
     logStartupStatus(health) {
         if (health.status === 'unhealthy') {
             logger.warn('⚠️  [Startup] Neural Link is unhealthy. Server will start but tools will fail until resolved.');
+            if (health.bridge?.state) {
+                logger.warn(`   - Bridge State: ${health.bridge.state}`);
+            }
+            if (health.bridge?.spawnFailure) {
+                logger.warn(`   - Bridge spawn failure: ${health.bridge.spawnFailure}`);
+            }
             health.details?.forEach(detail => logger.warn(`    ${detail}`));
         } else {
             logger.info('✅ [Startup] Neural Link health check passed');

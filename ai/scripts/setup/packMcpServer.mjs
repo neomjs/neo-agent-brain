@@ -83,8 +83,10 @@ Workspaces created by \`npx neo-app\` are set up this way already.
 
 ## What it writes
 
-Logs go to \`~/.neo-ai/neural-link/logs\`. The Bridge listens on \`127.0.0.1:8081\`; set \`NEO_NL_PORT\` to
-use another port. Nothing else on the machine is touched.
+Logs go to \`~/.neo-ai/neural-link/logs\`. In environments with a read-only \`HOME\`, pass
+\`--data-root <dir>\` (or set \`NEO_NL_DATA_ROOT=<dir>\`) to relocate the standalone root and logs;
+inherited \`NEO_PLANE_DATA_ROOT\` from another Agent OS deployment is intentionally ignored. The Bridge
+listens on \`127.0.0.1:8081\`; set \`NEO_NL_PORT\` to use another port. Nothing else on the machine is touched.
 
 MIT licensed. Source: https://github.com/neomjs/neo-agent-brain/tree/dev/ai/mcp/server/neural-link
 `

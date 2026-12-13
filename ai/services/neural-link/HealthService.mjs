@@ -115,13 +115,22 @@ class HealthService extends Base {
     }
 
     /**
-     * Checks the health of the Neural Link server.
+     * Checks the health of the Neural Link server, reporting the observed Bridge state
+     * (`connected`, `spawn_failed`, `starting`, or `unreachable`) alongside active sessions and
+     * runtime freshness.
      * @returns {Promise<Object>} The health status payload.
      */
     async healthcheck() {
         try {
-            const status = ConnectionService.getStatus();
-            let   health = 'healthy';
+            const status      = ConnectionService.getStatus(),
+                  bridgeState = status.bridgeConnected
+                      ? 'connected'
+                      : status.lastSpawnFailure
+                          ? 'spawn_failed'
+                          : status.bridgeConnecting
+                              ? 'starting'
+                              : 'unreachable';
+            let   health      = 'healthy';
 
             if (!status.bridgeConnected) {
                 health = 'unhealthy'
@@ -132,6 +141,7 @@ class HealthService extends Base {
                 timestamp: new Date().toISOString(),
                 bridge   : {
                     connected: status.bridgeConnected,
+                    state    : bridgeState,
                     agentId  : status.agentId,
                     // From the status projection, which resolves the port the connection actually
                     // uses. Reading `ConnectionService.port` reported a class-field default, so a

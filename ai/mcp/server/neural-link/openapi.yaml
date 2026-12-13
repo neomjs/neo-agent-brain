@@ -2413,6 +2413,10 @@ components:
           properties:
             connected:
               type: boolean
+            state:
+              type: string
+              enum: [connected, starting, spawn_failed, unreachable]
+              description: Observed Bridge connection stage (connected when attached, spawn_failed on recorded child failure, starting while a connect or spawn attempt is in flight, unreachable otherwise - not connected, no attempt in flight, and no recorded spawn failure)
             agentId:
               type: string
             port:
