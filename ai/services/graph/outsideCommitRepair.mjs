@@ -707,7 +707,7 @@ export function resolveOutsideApprovalEligibility({
         // explicitly classified as 'unknown' (a truly unclassified reviewer on a healthy family source).
         unverifiableApproval = Boolean(
             !approved && (authorFamilies.length > 0 || missingRepairFamily) &&
-            safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && !isRepairingOpinion(o) &&
+            safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && !o?.bot && !isRepairingOpinion(o) &&
                 (missingRepairFamily || (!isKnownModelFamily(o?.reviewer ? seatFamilies?.[o.reviewer] : null) && !isExplicitUnknown(o?.reviewer))))
         );
 

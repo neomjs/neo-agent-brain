@@ -15,8 +15,7 @@
  * `unobserved`, never shown as current work.
  */
 
-import {resolveOutsideApprovalEligibility}                    from '../graph/outsideCommitRepair.mjs';
-import {holderOf, isEligibleOutsidePullRequest, mergeLineOf}     from './openWorkHolder.mjs';
+import {holderOf, mergeLineOf, operatorMergeVisibility}          from './openWorkHolder.mjs';
 import {credentialRefusalOf}                                     from './seatGitIdentity.mjs';
 import {openWorkFreshness, STALE_AFTER_MS, UNAVAILABLE_AFTER_MS} from './openWorkFreshness.mjs';
 
@@ -52,11 +51,12 @@ function emptySeatWork() {
  * @summary Project the producer's state into the per-seat envelope. Each `seats[id]` entry carries
  * `{authored, reviewing, credentialRefusal, tokenExpiresAt}`, creating an entry even when a seat holds
  * no open pull-request rows so a refused credential or expiring token is surfaced on `fleetOpenWork.seats[id]`.
- * When at least one open outside PR carries an on-head approval whose cross-family status cannot be verified
- * due to incomplete evidence (empty/unavailable `seatFamilies` OR a partially seeded map missing that approver's
- * binding, as distinct from a bound seat explicitly classified as `'unknown'`), `coverage` downgrades from
- * `'complete'` to `'partial'` with an explicit `reason` so Fleet Manager never renders a degraded merge queue
- * as a complete list.
+ * When at least one merge-ready outside PR carries an independent on-head approval whose cross-family
+ * status cannot be verified due to incomplete evidence (empty/unavailable `seatFamilies` OR a partially
+ * seeded map missing that approver's binding, as distinct from a bound seat explicitly classified as
+ * `'unknown'`), the row still enters `awaitingMerge` marked `familyVerification: 'unverifiable'` while
+ * `holder` keeps the stricter autonomous decision and `coverage` downgrades from `'complete'` to
+ * `'partial'` with an explicit `reason`.
  * @param {Object|null} state The producer's state.
  * @param {Object}   options
  * @param {Function} options.now `() → epoch ms`.
@@ -109,26 +109,20 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
             continue
         }
 
-        const summary = summaryOf(row, rowFreshness === 'stale', decide);
+        const summary    = summaryOf(row, rowFreshness === 'stale', decide),
+              visibility = operatorMergeVisibility(row, {holder: summary.holder, seatFamilies, unclassifiedSeats});
 
-        if (!familyVerificationDegraded && summary.holder.role !== 'operator' &&
-            (row.ci === 'green' || row.ci === null && row.mergeState === 'CLEAN') &&
-            isEligibleOutsidePullRequest(row) &&
-            resolveOutsideApprovalEligibility({
-                disclosedFamilies: row.disclosedFamilies,
-                eligible         : true,
-                head             : row.head,
-                opinions         : row.opinions,
-                outsideRepair    : row.outsideRepair,
-                seatFamilies,
-                unclassifiedSeats
-            }).unverifiableApproval) {
+        if (visibility.familyVerification === 'unverifiable') {
             familyVerificationDegraded = true
         }
 
         row.owner?.seat && seat(row.owner.seat).authored.push(summary);
         row.requested.filter(id => id.startsWith('@')).forEach(id => seat(id).reviewing.push(summary));
-        summary.holder.role === 'operator' && awaitingMerge.push(summary)
+        visibility.visible && awaitingMerge.push(
+            visibility.familyVerification === 'unverifiable'
+                ? {...summary, familyVerification: 'unverifiable'}
+                : summary
+        )
     }
 
     return {
