@@ -26,7 +26,7 @@ async function readLockRaw(lockPath, fsImpl) {
 }
 
 /** @summary Classifies whether an existing lock descriptor is stale under policy. @private */
-function isLockStale(raw, {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt}) {
+function isLockStale(raw, {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt, isHolderStale}) {
     let holder;
 
     try {
@@ -41,6 +41,7 @@ function isLockStale(raw, {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt}) {
     }
 
     if (reclaimDeadPid && !isAlive(holder.pid)) return true;
+    if (typeof isHolderStale === 'function' && isHolderStale(holder, {now, isAlive}) === true) return true;
     if (ttlMs === null) return false;
 
     return Number.isFinite(holder.startedAt)
@@ -99,23 +100,38 @@ export async function withFileMutex(filePath, fn, {
     onClaimError        = 'throw',
     onReleaseError      = 'ignore',
     mode,
+    timeoutErrorCode    = 'FILE_MUTEX_TIMEOUT',
     timeoutErrorMessage,
+    holderMetadata      = null,
+    isHolderStale       = null,
+    signal              = null,
     guardStaleAfterMs,
     pid                 = process.pid,
     token: tokenOption,
     now                 = Date.now,
     fs: fsImpl          = fsPromises,
     isAlive             = isPidAlive,
-    sleep               = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    sleep,
     log                 = () => {}
 } = {}) {
     const lockPath     = `${filePath}${suffix}`;
     const token        = typeof tokenOption === 'string' ? tokenOption : randomUUID();
     const writeOptions = {encoding: 'utf8', flag: 'wx', ...(mode !== undefined ? {mode} : {})};
     const deadline     = now() + acquireTimeoutMs;
-    const canReclaim   = reclaimDeadPid || ttlMs !== null || onCorrupt === 'reclaim';
-    const stalePolicy  = {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt};
-    const guardFs      = typeof fsImpl?.remove === 'function' && typeof fsImpl?.ensureDir === 'function'
+    const canReclaim   = reclaimDeadPid || ttlMs !== null || onCorrupt === 'reclaim' || typeof isHolderStale === 'function';
+    const stalePolicy  = {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt, isHolderStale};
+    const extraMeta    = holderMetadata && typeof holderMetadata === 'object' && !Array.isArray(holderMetadata)
+        ? holderMetadata
+        : null;
+    const waitRetry = typeof sleep === 'function'
+        ? sleep
+        : ms => new Promise(resolve => {
+            if (signal?.aborted) { resolve(); return }
+            const timer = setTimeout(done, ms);
+            function done() { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }
+            signal?.addEventListener('abort', done, {once: true})
+        });
+    const guardFs = typeof fsImpl?.remove === 'function' && typeof fsImpl?.ensureDir === 'function'
         ? fsImpl
         : fsExtra;
 
@@ -124,8 +140,14 @@ export async function withFileMutex(filePath, fn, {
     let immediateRetries = 0;
 
     while (true) {
+        if (signal?.aborted) {
+            const abortError = new Error(`fileMutex: acquisition aborted for '${lockPath}'`);
+            abortError.code  = 'ABORT_ERR';
+            throw abortError
+        }
+
         try {
-            writtenRaw = JSON.stringify({pid, token, startedAt: now()});
+            writtenRaw = JSON.stringify({...(extraMeta ?? {}), pid, token, startedAt: now()});
             await fsImpl.writeFile(lockPath, writtenRaw, writeOptions);
             locked = true;
             break
@@ -170,14 +192,25 @@ export async function withFileMutex(filePath, fn, {
 
         if (now() >= deadline) break;
         immediateRetries = 0;
-        await sleep(retryIntervalMs);
+        await waitRetry(retryIntervalMs);
+        if (signal?.aborted) {
+            const abortError = new Error(`fileMutex: acquisition aborted for '${lockPath}'`);
+            abortError.code  = 'ABORT_ERR';
+            throw abortError
+        }
         if (now() >= deadline) break
     }
 
     if (!locked) {
         if (onTimeout === 'run-unlocked') return {result: await fn(), locked: false};
         if (onTimeout === 'skip') return {result: undefined, locked: false};
-        throw new Error(timeoutErrorMessage ?? `fileMutex: could not acquire '${lockPath}' within ${acquireTimeoutMs}ms`)
+        const timeoutError = new Error(timeoutErrorMessage ?? `fileMutex: could not acquire '${lockPath}' within ${acquireTimeoutMs}ms`);
+
+        if (typeof timeoutErrorCode === 'string' && timeoutErrorCode) {
+            timeoutError.code = timeoutErrorCode
+        }
+
+        throw timeoutError
     }
 
     try {

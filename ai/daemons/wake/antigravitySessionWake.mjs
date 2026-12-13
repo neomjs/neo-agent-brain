@@ -141,13 +141,13 @@ export function readAntigravityWakeThreadState({databasePath, projectId, threadI
  * @param {Object} options Sidecar-local invocation options.
  * @returns {Promise<Object>} A deliberately non-terminal dispatch observation.
  */
-export async function sendAntigravitySessionWake({threadId, message, agentapiExecutable, environment = process.env, exec = promisify(execFile)}) {
+export async function sendAntigravitySessionWake({threadId, message, agentapiExecutable, environment = process.env, signal = null, exec = promisify(execFile)}) {
     if (!UUID.test(threadId || '') || typeof message !== 'string' || !message || !path.isAbsolute(agentapiExecutable || '')) {
         throw new TypeError('Explicit UUID, message and absolute sidecar executable required');
     }
     // No shell and no conversation creation. Credentials remain in the App-provided child environment.
     await exec(agentapiExecutable, ['agentapi', 'send-message', threadId, message], {
-        env: environment, timeout: 10000, maxBuffer: 1024 * 1024
+        env: environment, timeout: 10000, maxBuffer: 1024 * 1024, ...(signal ? {signal} : {})
     });
     return {outcome: 'unknown', reason: 'agentapi-dispatch-exited-zero'};
 }

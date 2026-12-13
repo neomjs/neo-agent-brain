@@ -461,7 +461,10 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     let   denialReason  = null,
           activeHoldObservation = null,
           result                = await deliverPrimarySessionWake({
-        statePath,seat,generation:deliveryGeneration,family,recordKey:record.recordKey,urgent,isRecordedDelivered:recorded,commitNormalAttempt,commitUrgentAttempt,
+        statePath,seat,generation:deliveryGeneration,family,recordKey:record.recordKey,urgent,
+        ownerPid:isCodex ? null : sidecar?.appPid ?? null,
+        signal:isCodex ? null : sidecar?.signal ?? null,
+        isRecordedDelivered:recorded,commitNormalAttempt,commitUrgentAttempt,
         readTarget: async (binding, {urgent: slotUrgent} = {}) => {
             activeHoldObservation = null;
             if (binding.generation !== generation) return null;
@@ -589,9 +592,11 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
             if (isCodex) return codexTransport.sendCodexSessionWake({binary,home,threadId,text,verifyAdmission:verifyCodex});
             return activeTurn
                 ? antigravityTransport.sendAntigravityActiveTurnWake({threadId,turnId:target?.activeTurnId ?? null,message:text,
-                    agentapiExecutable:sidecar.environment.ANTIGRAVITY_AGENTAPI_EXE, environment:sidecar.environment})
+                    agentapiExecutable:sidecar.environment.ANTIGRAVITY_AGENTAPI_EXE, environment:sidecar.environment,
+                    ...(sidecar.signal ? {signal:sidecar.signal} : {})})
                 : antigravityTransport.sendAntigravitySessionWake({threadId,message:text,
-                    agentapiExecutable:sidecar.environment.ANTIGRAVITY_AGENTAPI_EXE, environment:sidecar.environment})
+                    agentapiExecutable:sidecar.environment.ANTIGRAVITY_AGENTAPI_EXE, environment:sidecar.environment,
+                    ...(sidecar.signal ? {signal:sidecar.signal} : {})})
         },
         readReceipt: async ({binding,nonce,recordKey,urgent:slotUrgent,attempt}) => {
             const {threadId}     = binding, text = wakeText(nonce), activeTurn = attempt?.deliveryMode === 'active-turn';
@@ -669,10 +674,11 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
  * @summary Handles only receiver records for the sidecar's own running App instance. The host manifest supplies
  * the address; the host-private pointer supplies only a record key, never a recipient or executable.
  */
-export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,environment,...app}) {
+export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,environment,signal = null,...app}) {
     const manifest = await readPrivate(manifestPath);
     const state    = new WakeReceiverState({stateDir});
     for (const [subscriptionId, route] of Object.entries(manifest?.routes ?? {})) {
+        if (signal?.aborted) return;
         const config = route?.adapterConfig?.primarySession;
         if (config?.family !== 'antigravity' || config.instanceHome !== app.instanceHome || config.appBundle !== app.appBundle ||
             route.harnessTargetMetadata?.adapter !== 'primary-session') continue;
@@ -685,7 +691,7 @@ export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,e
         await fs.mkdir(path.dirname(statePath),{recursive:true,mode:0o700});
         await antigravity.initializeAntigravityStarts({databasePath:path.join(appDataDir,'conversation_summaries.db'),
             appDataDir,projectId:config.projectId,generation:live.generation,statePath,stateDir,agentId:config.agentId});
-        await drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar:{environment,...app}})
+        await drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar:{environment,...(signal ? {signal} : {}),...app}})
     }
 }
 

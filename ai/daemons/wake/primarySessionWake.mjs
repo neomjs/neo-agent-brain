@@ -11,6 +11,8 @@ const UUID     = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const SEAT     = /^@[a-z0-9][a-z0-9-]*$/;
 const FAMILIES = new Set(['codex-desktop', 'antigravity']);
 
+export const DEFAULT_EFFECT_LOCK_TTL_MS = 120_000;
+
 /** @summary Reads the host-owned binding and outstanding ordinary/urgent delivery correlation slots. */
 export async function readPrimarySessionWake({statePath}) {
     try {
@@ -134,15 +136,28 @@ function deliveredResult(attempt) {
  * An `unacknowledged` receipt (the wake started a turn that ended without the hook redeeming it,
  * or an admitted Antigravity idle wake whose finished turn never echoed its private receipt)
  * settles the slot as delivered with `acknowledged: false`, so no later wake waits behind it.
+ * The outer `.effect.lock` records the caller's live App `ownerPid` when supplied and reclaims
+ * dead-owner or expired-TTL locks under `fileMutex` guarded unlink without preempting live senders.
  */
 export async function deliverPrimarySessionWake({statePath, seat, generation, family, recordKey, urgent = false,
+    ownerPid = null, signal = null, effectLockOptions = {},
     readTarget, send, readReceipt, isRecordedDelivered, commitNormalAttempt, commitUrgentAttempt}) {
     if (!/^[a-f0-9]{64}$/.test(recordKey ?? '') ||
         ![readTarget, send, readReceipt, isRecordedDelivered].every(fn => typeof fn === 'function')) {
         return {status: 'pending', reason: 'invalid delivery'}
     }
+    const validOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0 ? ownerPid : null;
+    const effectLock    = {
+        ...effectLockOptions,
+        ttlMs        : effectLockOptions.ttlMs ?? DEFAULT_EFFECT_LOCK_TTL_MS,
+        ...(signal ? {signal} : {}),
+        ...(validOwnerPid ? {holderMetadata: {ownerPid: validOwnerPid}} : {}),
+        isHolderStale: (holder, {isAlive}) =>
+            Number.isInteger(holder.ownerPid) && holder.ownerPid > 0 && !isAlive(holder.ownerPid)
+    };
     // The effect mutex serializes send/reconcile callers without blocking the owner lock that
-    // the recipient hook needs. A dead sender's mutex is reclaimed only after process death.
+    // the recipient hook needs. Dead senders, dead-App-generation orphans, and hung holders past
+    // the bounded effect TTL are reclaimed via fileMutex's guarded unlink fence.
     return withOutboxLock(`${statePath}.effect`, async () => {
         const phase = await withOutboxLock(statePath, async () => {
             let   state     = await readPrimarySessionWake({statePath});
@@ -229,7 +244,7 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                 return activeSlotKey === 'inflight' && commitNormalAttempt ? commitNormalAttempt(commit) : commit()
             }
             return {binding, attempt, activeSlotKey, target: null, initiate: false}
-        });
+        }, signal ? {signal} : undefined);
         if (!phase.attempt) return phase;
         const {binding, attempt, activeSlotKey, target} = phase,
               slotUrgent                                = activeSlotKey === 'urgentInflight';
@@ -265,5 +280,5 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
             await save(statePath, {...state, [activeSlotKey]: settledAttempt});
             return deliveredResult(settledAttempt)
         })
-    })
+    }, effectLock)
 }

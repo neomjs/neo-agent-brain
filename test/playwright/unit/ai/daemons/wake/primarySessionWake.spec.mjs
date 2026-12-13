@@ -1,10 +1,16 @@
-import {test, expect}                                                                                from '@playwright/test';
-import fs                                                                                            from 'node:fs/promises';
-import os                                                                                            from 'node:os';
-import path                                                                                          from 'node:path';
-import {bindPrimarySession, deliverPrimarySessionWake, readPrimarySessionWake, revokePrimarySession} from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
-import {withOutboxLock}                                                                              from '../../../../../../ai/daemons/wake/outboxLock.mjs';
-import {randomUUID}                                                                                  from 'node:crypto';
+import {test, expect} from '@playwright/test';
+import fs             from 'node:fs/promises';
+import os             from 'node:os';
+import path           from 'node:path';
+import {
+    bindPrimarySession,
+    DEFAULT_EFFECT_LOCK_TTL_MS,
+    deliverPrimarySessionWake,
+    readPrimarySessionWake,
+    revokePrimarySession
+} from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
+import {OUTBOX_LOCK_TIMEOUT_CODE, withOutboxLock} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {randomUUID}                               from 'node:crypto';
 import {
     primaryWakeSpoolPath,
     SPOOL_CONTENTION_REASONS,
@@ -445,6 +451,105 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
             receipt  = null;
             expect((await deliver(normalKey, false)).status).toBe('unknown');
             expect(sendCalls).toBe(2);
+        } finally {
+            await fs.rm(dir, {recursive: true, force: true});
+        }
+    });
+
+    test('effect lock reclaims dead-App-generation orphans and expired locks without preempting an active live-generation sender (#2427)', async () => {
+        const dir        = await fs.mkdtemp(path.join(os.tmpdir(), 'primary-effect-orphan-'));
+        const statePath  = path.join(dir, 'seat.json');
+        const effectLock = `${statePath}.effect.lock`;
+        const threadId   = randomUUID(),
+              recordKey  = 'c'.repeat(64),
+              binding    = {seat: '@agy-seat', generation: '2000:birth', family: 'antigravity', threadId};
+
+        try {
+            const targetProof = async () => ({root: true, threadId});
+            await bindPrimarySession({statePath, ...binding, expectedVersion: 0, proveTarget: targetProof, isRecordedDelivered: async () => false});
+
+            // 1. Live orphaned sidecar (pid 9001 alive) from a dead App generation (ownerPid 1000 dead): reclaimed immediately.
+            let   clock     = 10_000;
+            const alivePids = new Set([9001, 2000, process.pid]);
+            await fs.writeFile(effectLock, JSON.stringify({pid: 9001, ownerPid: 1000, token: 'orphan-token', startedAt: clock}), 'utf8');
+
+            let   observedHolder = null;
+            const reclaimed      = await deliverPrimarySessionWake({
+                statePath,
+                ...binding,
+                recordKey,
+                ownerPid         : 2000,
+                effectLockOptions: {
+                    now             : () => clock,
+                    isAlive         : pid => alivePids.has(pid),
+                    sleep           : async ms => { clock += ms },
+                    acquireTimeoutMs: 50,
+                    retryIntervalMs : 10
+                },
+                readTarget: targetProof,
+                send      : async () => {
+                    observedHolder = JSON.parse(await fs.readFile(effectLock, 'utf8'));
+                    return {status: 'not-sent'}
+                },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+
+            expect(reclaimed).toEqual({status: 'pending', reason: 'effect proven not sent'});
+            expect(observedHolder).toMatchObject({pid: process.pid, ownerPid: 2000});
+
+            // 2. Active live-generation sender (both pid 9002 and ownerPid 2000 alive, within TTL) is NEVER preempted.
+            clock = 20_000;
+            alivePids.add(9002);
+            await fs.writeFile(effectLock, JSON.stringify({pid: 9002, ownerPid: 2000, token: 'live-token', startedAt: clock}), 'utf8');
+
+            let contentionErr = null;
+            try {
+                await deliverPrimarySessionWake({
+                    statePath,
+                    ...binding,
+                    recordKey,
+                    ownerPid         : 2000,
+                    effectLockOptions: {
+                        now             : () => clock,
+                        isAlive         : pid => alivePids.has(pid),
+                        sleep           : async ms => { clock += ms },
+                        acquireTimeoutMs: 40,
+                        retryIntervalMs : 10
+                    },
+                    readTarget         : targetProof,
+                    send               : async () => ({status: 'not-sent'}),
+                    readReceipt        : async () => null,
+                    isRecordedDelivered: async () => false
+                })
+            } catch (err) { contentionErr = err }
+
+            expect(contentionErr?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
+            expect(JSON.parse(await fs.readFile(effectLock, 'utf8')).token).toBe('live-token');
+
+            // 3. Legacy lockfile (no ownerPid) held past DEFAULT_EFFECT_LOCK_TTL_MS is reclaimed safely.
+            clock = 20_000 + DEFAULT_EFFECT_LOCK_TTL_MS + 1;
+            await fs.writeFile(effectLock, JSON.stringify({pid: 9002, token: 'legacy-token', startedAt: 20_000}), 'utf8');
+
+            const ttlReclaimed = await deliverPrimarySessionWake({
+                statePath,
+                ...binding,
+                recordKey,
+                ownerPid         : 2000,
+                effectLockOptions: {
+                    now             : () => clock,
+                    isAlive         : pid => alivePids.has(pid),
+                    sleep           : async ms => { clock += ms },
+                    acquireTimeoutMs: 50,
+                    retryIntervalMs : 10
+                },
+                readTarget         : targetProof,
+                send               : async () => ({status: 'not-sent'}),
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+
+            expect(ttlReclaimed).toEqual({status: 'pending', reason: 'effect proven not sent'})
         } finally {
             await fs.rm(dir, {recursive: true, force: true});
         }

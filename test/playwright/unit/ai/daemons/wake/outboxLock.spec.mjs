@@ -3,7 +3,7 @@ import fs             from 'fs-extra';
 import os             from 'os';
 import path           from 'path';
 
-import {withOutboxLock} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {OUTBOX_LOCK_TIMEOUT_CODE, withOutboxLock} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
 
 /**
  * @summary Pins the strict outbox lock: a live holder is never reclaimed (no TTL), acquisition
@@ -31,9 +31,14 @@ test.describe('ai/daemons/wake/outboxLock (#15665)', () => {
         fs.writeFileSync(lockPath, JSON.stringify({pid: process.pid, startedAt: Date.now() - 60000}));
 
         // A second acquirer with a short timeout must THROW — never reclaim a live holder and
-        // never write unlocked — and the guarded file stays untouched.
-        await expect(withOutboxLock(filePath, () => fs.promises.writeFile(filePath, 'unlocked-write'), {acquireTimeoutMs: 250, retryIntervalMs: 25}))
-            .rejects.toThrow('refusing to write unlocked');
+        // never write unlocked — with safe symbolic code OUTBOX_LOCK_TIMEOUT while leaving the file untouched.
+        let timeoutErr = null;
+        try {
+            await withOutboxLock(filePath, () => fs.promises.writeFile(filePath, 'unlocked-write'), {acquireTimeoutMs: 250, retryIntervalMs: 25})
+        } catch (err) { timeoutErr = err }
+
+        expect(timeoutErr?.message).toContain('refusing to write unlocked');
+        expect(timeoutErr?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
 
         expect(fs.existsSync(filePath)).toBe(false);
         expect(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid).toBe(process.pid);

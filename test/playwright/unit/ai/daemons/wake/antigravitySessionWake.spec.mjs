@@ -1,12 +1,21 @@
-import {classifyAntigravitySidecarFailure, resolveAntigravitySidecarAncestor, runAntigravitySidecar, materializeAntigravitySidecar, validateAntigravitySidecarCapability, materializeAntigravityWakeHooks} from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
-import protobuf                                                                                                                                                                                            from 'protobufjs/minimal.js';
-import {test, expect}                                                                                                                                                                                      from '@playwright/test';
-import fs                                                                                                                                                                                                  from 'node:fs';
-import {execFileSync}                                                                                                                                                                                      from 'node:child_process';
-import os                                                                                                                                                                                                  from 'node:os';
-import path                                                                                                                                                                                                from 'node:path';
-import {fileURLToPath}                                                                                                                                                                                     from 'node:url';
-import Database                                                                                                                                                                                            from 'better-sqlite3';
+import {
+    classifyAntigravitySidecarFailure,
+    resolveAntigravitySidecarAncestor,
+    runAntigravitySidecar,
+    runAntigravitySidecarWithShutdown,
+    materializeAntigravitySidecar,
+    validateAntigravitySidecarCapability,
+    materializeAntigravityWakeHooks
+} from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
+import {withOutboxLock} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import protobuf         from 'protobufjs/minimal.js';
+import {test, expect}   from '@playwright/test';
+import fs               from 'node:fs';
+import {execFileSync}   from 'node:child_process';
+import os               from 'node:os';
+import path             from 'node:path';
+import {fileURLToPath}  from 'node:url';
+import Database         from 'better-sqlite3';
 import {
     readAntigravityWakeTarget,
     readAntigravityWakeThreadState,
@@ -997,5 +1006,106 @@ test('settles aborted tool-loop, error/cancel, killed-thread, and terminated-own
     } finally {
         db.close();
         fs.rmSync(root, {recursive: true, force: true});
+    }
+});
+
+test('sidecar forwards AbortSignal into dispatch/send, enforces SIGTERM shutdown grace, and classifies outbox lock timeout safely (#2427)', async () => {
+    const rows = [
+        {pid: 1,  ppid: 0,  command: '/os',                                                                     startedAt: 'epoch'},
+        {pid: 10, ppid: 1,  command: '/g/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/seat/home', startedAt: 'epoch'},
+        {pid: 11, ppid: 10, command: '/g/language_server',                                                      startedAt: 'later'},
+        {pid: 12, ppid: 11, command: 'sidecar',                                                                 startedAt: 'later'}
+    ];
+
+    // 1. runAntigravitySidecar forwards AbortSignal into dispatch and exits cleanly when dispatch aborts on shutdown.
+    const abort          = new AbortController();
+    let   receivedSignal = null;
+    await runAntigravitySidecar({
+        stateDir          : '/state',
+        manifestPath      : '/manifest',
+        sidecarPid        : 12,
+        signal            : abort.signal,
+        readRows          : () => rows,
+        validateCapability: () => true,
+        dispatch          : async ({signal}) => {
+            receivedSignal = signal;
+            abort.abort();
+            const err = new Error('aborted');
+            err.code = 'ABORT_ERR';
+            throw err
+        }
+    });
+    expect(receivedSignal).toBe(abort.signal);
+
+    // 2. sendAntigravitySessionWake forwards AbortSignal into exec options when supplied.
+    const threadId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    let   execOpts = null;
+    await sendAntigravitySessionWake({
+        threadId,
+        message           : 'wake',
+        agentapiExecutable: '/app/language_server',
+        environment       : {},
+        signal            : abort.signal,
+        exec              : async (_exe, _args, opts) => { execOpts = opts; return {stdout: '{}'} }
+    });
+    expect(execOpts?.signal).toBe(abort.signal);
+
+    // 3. SIGTERM forces exit after shutdownGraceMs when dispatch is wedged, and clears cleanly when dispatch unwinds in time.
+    const listeners  = new Map();
+    const register   = (sig, fn) => listeners.set(sig, fn);
+    const unregister = (sig, fn) => { if (listeners.get(sig) === fn) listeners.delete(sig) };
+
+    let forcedCode = null;
+    let releaseWedged;
+    const wedgedPromise = runAntigravitySidecarWithShutdown({
+        shutdownGraceMs : 25,
+        registerSignal  : register,
+        unregisterSignal: unregister,
+        forceExit       : code => { forcedCode = code; releaseWedged?.() },
+        run             : () => new Promise(resolve => { releaseWedged = resolve })
+    });
+    listeners.get('SIGTERM')();
+    await wedgedPromise;
+    expect(forcedCode).toBe(143);
+    expect(listeners.size).toBe(0);
+
+    let cleanForced = null;
+    await runAntigravitySidecarWithShutdown({
+        shutdownGraceMs : 250,
+        registerSignal  : register,
+        unregisterSignal: unregister,
+        forceExit       : code => { cleanForced = code },
+        run             : signal => new Promise(resolve => {
+            signal.addEventListener('abort', () => resolve(), {once: true});
+            setTimeout(() => listeners.get('SIGTERM')?.(), 10)
+        })
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(cleanForced).toBeNull();
+    expect(listeners.size).toBe(0);
+
+    // 4. End-to-end lock timeout inside dispatch classifies as AGY_DISPATCH_FAILURE:OUTBOX_LOCK_TIMEOUT with zero path leak.
+    const root     = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lock-timeout-'));
+    const lockFile = path.join(root, 'secret-seat-path.json.effect');
+    try {
+        fs.writeFileSync(`${lockFile}.lock`, JSON.stringify({pid: process.pid, startedAt: Date.now()}));
+        let caught = null;
+        try {
+            await runAntigravitySidecar({
+                stateDir          : '/state',
+                manifestPath      : '/manifest',
+                sidecarPid        : 12,
+                readRows          : () => rows,
+                validateCapability: () => true,
+                dispatch          : () => withOutboxLock(lockFile, async () => 'never', {acquireTimeoutMs: 40, retryIntervalMs: 10})
+            })
+        } catch (error) { caught = error }
+
+        const classified = classifyAntigravitySidecarFailure(caught);
+        expect(classified).toBe('AGY_DISPATCH_FAILURE:OUTBOX_LOCK_TIMEOUT');
+        expect(classified).not.toContain(root);
+        expect(classified).not.toContain('secret-seat-path')
+    } finally {
+        fs.rmSync(root, {recursive: true, force: true})
     }
 });

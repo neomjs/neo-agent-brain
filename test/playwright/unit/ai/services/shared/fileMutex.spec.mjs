@@ -30,7 +30,7 @@ test.describe('ai/services/shared/fileMutex', () => {
     test('timeout modes: throw, run-unlocked, and skip', async () => {
         await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, startedAt: 1000}), 'utf8');
 
-        let clock = 1000;
+        let   clock    = 1000;
         const baseOpts = {
             pid             : 1234,
             now             : () => clock,
@@ -55,7 +55,7 @@ test.describe('ai/services/shared/fileMutex', () => {
         expect(unlocked).toEqual({result: 'ran-unlocked', locked: false});
 
         clock = 1000;
-        let invoked = false;
+        let   invoked = false;
         const skipped = await withFileMutex(targetPath, async () => {
             invoked = true;
             return 'should-not-run'
@@ -213,7 +213,7 @@ test.describe('ai/services/shared/fileMutex', () => {
     test('non-finite startedAt under ttlMs honors onCorrupt policy', async () => {
         await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, startedAt: 'bad'}), 'utf8');
 
-        let clock = 1000;
+        let   clock      = 1000;
         const failClosed = await withFileMutex(targetPath, async () => 'never', {
             now             : () => clock,
             sleep           : async ms => { clock += ms },
@@ -365,7 +365,7 @@ test.describe('ai/services/shared/fileMutex', () => {
         const inReleaseWindow = new Promise(resolve => { markInReleaseWindow = resolve });
         const releaseFinish   = new Promise(resolve => { allowReleaseFinish = resolve });
 
-        let releaseReadHooked = false;
+        let   releaseReadHooked    = false;
         const pauseOnReleaseReadFs = {
             ...fsExtra,
             async readFile(p, enc) {
@@ -430,7 +430,7 @@ test.describe('ai/services/shared/fileMutex', () => {
         const evictionWindow = new Promise(resolve => { markEvictionWindow = resolve });
         const resumeA        = new Promise(resolve => { resumeEvictedA = resolve });
 
-        let evictionHooked = false;
+        let   evictionHooked      = false;
         const pauseBeforeVerifyFs = {
             ...fsExtra,
             async readFile(p, enc) {
@@ -498,8 +498,8 @@ test.describe('ai/services/shared/fileMutex', () => {
 
         await fsPromises.writeFile(lockPath(), staleRaw, 'utf8');
 
-        let preGuardReads = 0;
-        let clock         = 2000;
+        let   preGuardReads  = 0;
+        let   clock          = 2000;
         const preGuardRaceFs = {
             ...fsExtra,
             async readFile(p, enc) {
@@ -644,8 +644,8 @@ test.describe('ai/services/shared/fileMutex', () => {
             await fsPromises.utimes(path.join(reclaimGuardDir, name), past, past)
         }
 
-        let bTokenSurvivedAResume = null;
-        const bResult = await withFileMutex(targetPath, async () => {
+        let   bTokenSurvivedAResume = null;
+        const bResult               = await withFileMutex(targetPath, async () => {
             resumeEvictedReclaimA();
             expect(await evictedReclaimPromise).toEqual({result: undefined, locked: false});
             bTokenSurvivedAResume = JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token;
@@ -669,10 +669,10 @@ test.describe('ai/services/shared/fileMutex', () => {
 
         // WAL-like policy (reclaimable + onClaimError/onTimeout: run-unlocked):
         // must wait across the bounded retry loop instead of short-circuiting on attempt 1.
-        let walReadCalls  = 0;
-        let walSleepCalls = 0;
-        let clock         = 1000;
-        const walWarnings = [];
+        let   walReadCalls  = 0;
+        let   walSleepCalls = 0;
+        let   clock         = 1000;
+        const walWarnings   = [];
 
         const unreadableExistingFs = {
             ...fsPromises,
@@ -685,9 +685,9 @@ test.describe('ai/services/shared/fileMutex', () => {
         };
 
         const walOutcome = await withFileMutex(targetPath, async () => 'ran-after-wait', {
-            pid             : 1234,
-            now             : () => clock,
-            sleep           : async ms => {
+            pid  : 1234,
+            now  : () => clock,
+            sleep: async ms => {
                 walSleepCalls += 1;
                 clock += ms
             },
@@ -724,9 +724,9 @@ test.describe('ai/services/shared/fileMutex', () => {
         };
 
         const deployOutcome = await withFileMutex(targetPath, async () => 'never-runs', {
-            pid             : 1234,
-            now             : () => clock,
-            sleep           : async ms => {
+            pid  : 1234,
+            now  : () => clock,
+            sleep: async ms => {
                 deploySleepCalls += 1;
                 clock += ms
             },
@@ -749,8 +749,8 @@ test.describe('ai/services/shared/fileMutex', () => {
         const syncLock = path.join(dataDir, 'service.lock');
 
         // Case 1: closeSync throws EIO after fn() succeeds -> still attempts rmSync and propagates EIO.
-        let rmCallsAfterCloseErr = 0;
-        const closeFailFs = {
+        let   rmCallsAfterCloseErr = 0;
+        const closeFailFs          = {
             ...fs,
             closeSync: () => {
                 const e = new Error('close EIO');
@@ -793,8 +793,8 @@ test.describe('ai/services/shared/fileMutex', () => {
         fs.rmSync(syncLock, {force: true});
 
         // Case 3: fn() throws while closeSync and rmSync also fail -> both cleanups attempted, fn error preserved.
-        let closeCallsOnFnErr = 0;
-        let rmCallsOnFnErr    = 0;
+        let   closeCallsOnFnErr = 0;
+        let   rmCallsOnFnErr    = 0;
         const bothCleanupFailFs = {
             ...fs,
             closeSync: fd => {
@@ -823,5 +823,73 @@ test.describe('ai/services/shared/fileMutex', () => {
         expect(closeCallsOnFnErr).toBe(1);
         expect(rmCallsOnFnErr).toBe(1);
         expect(fs.existsSync(syncLock)).toBe(false)
+    });
+
+    test('timeoutErrorCode, holderMetadata + isHolderStale guarded reclaim, and AbortSignal cancellation (#2427)', async () => {
+        await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, ownerPid: 5000, startedAt: 1000}), 'utf8');
+
+        let   clock    = 1000;
+        const baseOpts = {
+            pid             : 1234,
+            now             : () => clock,
+            sleep           : async ms => { clock += ms },
+            isAlive         : () => true,
+            acquireTimeoutMs: 20,
+            retryIntervalMs : 10
+        };
+
+        // 1. Default FILE_MUTEX_TIMEOUT and custom timeoutErrorCode are stamped on timeout error.
+        let defaultErr = null;
+        try {
+            await withFileMutex(targetPath, async () => 'no', {...baseOpts, onTimeout: 'throw'})
+        } catch (err) { defaultErr = err }
+        expect(defaultErr?.code).toBe('FILE_MUTEX_TIMEOUT');
+
+        clock = 1000;
+        let customErr = null;
+        try {
+            await withFileMutex(targetPath, async () => 'no', {
+                ...baseOpts,
+                onTimeout       : 'throw',
+                timeoutErrorCode: 'CUSTOM_LOCK_TIMEOUT'
+            })
+        } catch (err) { customErr = err }
+        expect(customErr?.code).toBe('CUSTOM_LOCK_TIMEOUT');
+
+        // 2. isHolderStale reclaims live-PID lock with dead ownerPid via unlinkGuarded and stamps holderMetadata.
+        const alivePids              = new Set([9001, 1234, 6000]);
+        let   observedLockDescriptor = null;
+        const reclaimed              = await withFileMutex(targetPath, async () => {
+            observedLockDescriptor = JSON.parse(await fsPromises.readFile(lockPath(), 'utf8'));
+            return 'reclaimed-owner'
+        }, {
+            pid           : 1234,
+            now           : () => 1500,
+            sleep         : noSleep,
+            isAlive       : pid => alivePids.has(pid),
+            holderMetadata: {ownerPid: 6000, pid: 99999},
+            isHolderStale : (holder, {isAlive}) => Number.isInteger(holder.ownerPid) && !isAlive(holder.ownerPid)
+        });
+
+        expect(reclaimed).toEqual({result: 'reclaimed-owner', locked: true});
+        expect(observedLockDescriptor).toMatchObject({pid: 1234, ownerPid: 6000, startedAt: 1500});
+        expect(fs.existsSync(lockPath())).toBe(false);
+
+        // 3. AbortSignal breaks lock wait immediately with ABORT_ERR.
+        await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, startedAt: 1000}), 'utf8');
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), 20);
+
+        let abortErr = null;
+        try {
+            await withFileMutex(targetPath, async () => 'never', {
+                pid             : 1234,
+                isAlive         : () => true,
+                acquireTimeoutMs: 5_000,
+                retryIntervalMs : 1_000,
+                signal          : controller.signal
+            })
+        } catch (err) { abortErr = err }
+        expect(abortErr?.code).toBe('ABORT_ERR')
     })
 });
