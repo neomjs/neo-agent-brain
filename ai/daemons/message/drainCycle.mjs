@@ -106,7 +106,7 @@ export function createMessageGraphIntegrityRepairCadence(mailboxService, {interv
             const firstPass = lastRunAt === null;
 
             try {
-                lastSummary = await mailboxService.repairMessageGraphIntegrity({box: 'all'});
+                lastSummary = await mailboxService.repairMessageGraphIntegrity();
 
                 const changed = lastSummary.repaired > 0 || lastSummary.failed > 0 || (lastSummary.cohortStamped || 0) > 0;
 

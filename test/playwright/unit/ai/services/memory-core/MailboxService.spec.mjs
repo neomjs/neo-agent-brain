@@ -1501,7 +1501,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         });
         expect(lostInbox.messages.map(message => message.messageId), 'a read repairs nothing').not.toContain(res.messageId);
 
-        expect(await MailboxService.repairMessageGraphIntegrity({box: 'all'})).toMatchObject({repaired: 1, failed: 0});
+        expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 1, failed: 0});
 
         const bobInbox = await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
             return await MailboxService.listMessages({status: 'all'});
@@ -1519,6 +1519,78 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
 
         const repairCheck = await MailboxService.repairMessageGraphIntegrity({ids: [res.messageId]});
         expect(repairCheck).toMatchObject({scanned: 1, intact: 1, repaired: 0, failed: 0});
+    });
+
+    test('#2384 mark_read({all: true}) leaves lost rows to the drain host\'s repair, which brings them back unread', async () => {
+        await RequestContextService.run({agentIdentityNodeId: '@bob'}, () => PermissionService.grantPermission({to: '@alice', scope: 'CAN_REPLY_TO'}));
+        GraphService.upsertNode({id: '@charlie', type: 'AgentIdentity', name: 'Charlie', properties: {accountType: 'agent'}});
+
+        const send        = args => RequestContextService.run({agentIdentityNodeId: '@alice'}, () => MailboxService.addMessage(args)),
+              asBob       = fn => RequestContextService.run({agentIdentityNodeId: '@bob'}, fn),
+              directId    = (await send({to: '@bob', subject: 'lost direct', body: 'direct'})).messageId,
+              broadcastId = (await send({to: 'AGENT:*', subject: 'lost cohort', body: 'broadcast'})).messageId;
+
+        GraphService.db.storage.db.prepare('DELETE FROM Nodes WHERE id = ?').run(directId);
+        expect(damageEdgeProjection(broadcastId, 'DELIVERED_TO')).toBe(2);
+        clearGraphCacheWithoutStorageMutation();
+
+        const ownRepair = Object.hasOwn(MailboxService, 'repairMessageGraphIntegrity'),
+              repair    = MailboxService.repairMessageGraphIntegrity;
+        let scans = 0;
+
+        MailboxService.repairMessageGraphIntegrity = function(...args) {scans++; return repair.apply(this, args)};
+
+        try {
+            for (const args of [{all: true}, {all: true, includeUnseenBroadcasts: true}, {all: true, includeUnseen: true}]) {
+                expect(await asBob(() => MailboxService.markRead(args)), JSON.stringify(args)).toMatchObject({status: 'noop', matchedCount: 0});
+            }
+        } finally {
+            ownRepair ? MailboxService.repairMessageGraphIntegrity = repair : delete MailboxService.repairMessageGraphIntegrity;
+        }
+
+        expect(scans, 'no form of the drain compares the message log with the graph').toBe(0);
+        expect(
+            JSON.parse(GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get(broadcastId).data).properties.readAt,
+            'the row a broadcast\'s recipients share is never marked'
+        ).toBeNull();
+
+        expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 2, failed: 0});
+
+        const unread = await asBob(() => MailboxService.listMessages({box: 'inbox', status: 'unread'}));
+        expect(unread.messages.map(message => message.messageId).sort()).toEqual([broadcastId, directId].sort());
+        expect(await asBob(() => MailboxService.markRead({all: true, includeUnseen: true}))).toMatchObject({status: 'read', matchedCount: 2, readCount: 2});
+    });
+
+    test('#2384 the repair\'s scan of the message log turns the loop between its chunks', async () => {
+        // Over 400 projected ids: two chunks. Legacy routing keeps them out of the repair itself, so only the scan runs.
+        const markers = Array.from({length: 401}, (_, index) => JSON.stringify({
+            id: `MESSAGE:scan-chunk-${index}`, projectedAt: Date.now(), mailboxRouting: {disposition: 'legacy-unknown'}
+        }));
+
+        fs.ensureDirSync(messageWalDir);
+        fs.appendFileSync(path.join(messageWalDir, `message-wal-${new Date().toISOString().slice(0, 10)}.graph.jsonl`), `${markers.join('\n')}\n`);
+
+        const sqlite = GraphService.db.storage.db,
+              turns  = [];
+        let lastTurn = null;
+
+        // The scan's node check runs once per chunk: schedule a turn marker at each, read it at the next.
+        sqlite.prepare = function(sql) {
+            if (sql.includes('WHERE id IN (') && sql.includes("+json_extract(data, '$.label') = 'MESSAGE'")) {
+                if (lastTurn) turns.push(lastTurn.ran);
+                const marker = lastTurn = {ran: false};
+                setImmediate(() => {marker.ran = true});
+            }
+            return Object.getPrototypeOf(sqlite).prepare.call(this, sql)
+        };
+
+        try {
+            expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({candidateCount: 401, scanned: 0});
+        } finally {
+            delete sqlite.prepare;
+        }
+
+        expect(turns, 'the loop turns between the two chunks').toEqual([true]);
     });
 
     test('the drain host\'s repair rebuilds a broadcast whose WHOLE DELIVERED_TO cohort was lost — no prior mark, off the read path (#15369, #563)', async () => {
@@ -1561,7 +1633,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         fs.ensureDirSync(bogusSegment);
 
         try {
-            expect(await MailboxService.repairMessageGraphIntegrity({box: 'all'})).toMatchObject({repaired: 1, failed: 0});
+            expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 1, failed: 0});
 
             const bobInbox = await RequestContextService.run({agentIdentityNodeId: '@bob'}, async () => {
                 return await MailboxService.listMessages({status: 'all'});
@@ -1618,7 +1690,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         expect(await inboxCount('@dave'), 'count: no outsider before the repair').toBe(0);
         expect(await inboxIds('@bob'), 'a recipient waits for the repair').not.toContain(res.messageId);
 
-        expect(await MailboxService.repairMessageGraphIntegrity({box: 'all'})).toMatchObject({repaired: 1, failed: 0, cohortStamped: 0});
+        expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 1, failed: 0, cohortStamped: 0});
 
         expect(await inboxIds('@bob'), 'the intended recipient recovers the message').toContain(res.messageId);
         expect(await inboxIds('@charlie')).toContain(res.messageId);
@@ -1704,7 +1776,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         expect(await inboxCount('@dave')).toBe(0);
         expect(await inboxIds('@bob'), 'the recipient waits for the repair').not.toContain(res.messageId);
 
-        expect(await MailboxService.repairMessageGraphIntegrity({box: 'all'})).toMatchObject({repaired: 1, failed: 0, cohortStamped: 0});
+        expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 1, failed: 0, cohortStamped: 0});
         expect(await inboxIds('@bob')).toContain(res.messageId);
         expect(await inboxIds('@dave')).not.toContain(res.messageId);
 
@@ -1713,7 +1785,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         stripStamp();
         expect(damageEdgeProjection(res.messageId, 'DELIVERED_TO')).toBe(2);
         expect(await inboxIds('@dave'), 'no outsider between passes either').not.toContain(res.messageId);
-        expect(await MailboxService.repairMessageGraphIntegrity({box: 'all'})).toMatchObject({cohortStamped: 1, cohortStampFailed: 0, repaired: 1, failed: 0});
+        expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({cohortStamped: 1, cohortStampFailed: 0, repaired: 1, failed: 0});
         expect(routingStamp()).toMatchObject({broadcastCohort: 'known', intendedRecipientCount: 2});
         expect(await inboxIds('@bob')).toContain(res.messageId);
         expect(await inboxIds('@dave')).not.toContain(res.messageId);
@@ -1781,7 +1853,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         let summary;
 
         try {
-            summary = await MailboxService.repairMessageGraphIntegrity({box: 'all'});
+            summary = await MailboxService.repairMessageGraphIntegrity();
         } finally {
             delete sqlite.prepare
         }
@@ -1966,13 +2038,13 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             expect(first.messages.map(message => message.messageId)).toContain(res.messageId);
             expect(reads.getCount(), 'a list reads no payload').toBe(0);
 
-            await MailboxService.repairMessageGraphIntegrity({box: 'all'});
+            await MailboxService.repairMessageGraphIntegrity();
             expect(reads.getCount(), 'the first pass reads the accepted payload once').toBe(1);
 
             const markerEntries = fs.readFileSync(markerPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
             expect(markerEntries.at(-1).broadcastCohort).toEqual({disposition: 'legacy-unknown'});
 
-            await MailboxService.repairMessageGraphIntegrity({box: 'all'});
+            await MailboxService.repairMessageGraphIntegrity();
             const second = await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
                 return await MailboxService.listMessages({box: 'outbox', status: 'all'});
             });
@@ -1984,57 +2056,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         }
     });
 
-    test('a global discrepancy outside the caller view does not consume the bounded repair window (#16767)', async () => {
-        GraphService.upsertNode({
-            id: '@charlie', type: 'AgentIdentity', name: 'Charlie', properties: {accountType: 'agent'}
-        });
-        await RequestContextService.run({agentIdentityNodeId: '@bob'}, async () => {
-            await PermissionService.grantPermission({to: '@alice', scope: 'CAN_REPLY_TO'});
-        });
-
-        const res = await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
-            return await MailboxService.addMessage({to: '@bob', subject: 'bob only', body: 'unrelated to charlie'});
-        });
-        expect(damageEdgeProjection(res.messageId, 'SENT_BY')).toBe(1);
-
-        // Simulate a marker from before routing metadata was persisted. The first unrelated list may perform the one-time indexed
-        // route migration read; the enriched marker must make every later unrelated list payload-free.
-        const markerPath = fs.readdirSync(messageWalDir)
-            .map(name => path.join(messageWalDir, name))
-            .find(filePath => filePath.endsWith('.graph.jsonl'));
-        const markerEntry = JSON.parse(fs.readFileSync(markerPath, 'utf8').trim());
-        delete markerEntry.mailboxRouting;
-        fs.writeFileSync(markerPath, `${JSON.stringify(markerEntry)}\n`, 'utf8');
-
-        const bogusSegment = path.join(messageWalDir, 'message-wal-2001-01-01.jsonl');
-        const reads        = instrumentMessageWalPayloadReads();
-        fs.ensureDirSync(bogusSegment);
-
-        try {
-            const repair = await MailboxService.repairMessageGraphIntegrity({
-                target: '@charlie', box: 'inbox', limit: 1
-            });
-
-            expect(repair).toMatchObject({
-                candidateCount: 1, matchedCandidateCount: 0, scanned: 0, repaired: 0, failed: 0
-            });
-            expect(reads.getCount()).toBe(1);
-
-            const charlieInbox = await RequestContextService.run({agentIdentityNodeId: '@charlie'}, async () => {
-                return await MailboxService.listMessages({status: 'all'});
-            });
-            expect(charlieInbox.messages).toEqual([]);
-            expect(reads.getCount(), 'route migration must retire the unrelated candidate WAL tax').toBe(1);
-        } finally {
-            reads.restore();
-            fs.removeSync(bogusSegment);
-        }
-    });
-
     test('a route-marker append failure remains an observable residual, never a list failure or repeated WAL tax (#16767)', async () => {
-        GraphService.upsertNode({
-            id: '@charlie', type: 'AgentIdentity', name: 'Charlie', properties: {accountType: 'agent'}
-        });
         await RequestContextService.run({agentIdentityNodeId: '@bob'}, async () => {
             await PermissionService.grantPermission({to: '@alice', scope: 'CAN_REPLY_TO'});
         });
@@ -2060,28 +2082,12 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         };
 
         try {
-            const first = await MailboxService.repairMessageGraphIntegrity({
-                target: '@charlie', box: 'inbox', limit: 1
-            });
-            expect(first).toMatchObject({
-                candidateCount       : 1,
-                matchedCandidateCount: 0,
-                scanned              : 0,
-                failed               : 0,
-                compatibility        : {persistenceFailed: 1}
-            });
+            const first = await MailboxService.repairMessageGraphIntegrity({limit: 1});
+            expect(first).toMatchObject({candidateCount: 1, compatibility: {persistenceFailed: 1}});
             expect(reads.getCount()).toBe(1);
 
-            const second = await MailboxService.repairMessageGraphIntegrity({
-                target: '@charlie', box: 'inbox', limit: 1
-            });
-            expect(second).toMatchObject({
-                candidateCount       : 1,
-                matchedCandidateCount: 0,
-                scanned              : 0,
-                failed               : 0,
-                compatibility        : {cached: 1, persistenceFailed: 0}
-            });
+            const second = await MailboxService.repairMessageGraphIntegrity({limit: 1});
+            expect(second).toMatchObject({compatibility: {cached: 1, persistenceFailed: 0}});
             expect(reads.getCount(), 'the immutable in-process route cache bounds a failed append').toBe(1);
         } finally {
             fsPromises.appendFile = originalAppendFile;
@@ -2108,18 +2114,14 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         fs.ensureDirSync(payloadPath);
 
         try {
-            const first = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const first = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(first).toMatchObject({
                 candidateCount          : 1, matchedCandidateCount: 1, scanned: 0,
                 unreadableCandidateCount: 1, deferredUnreadableCandidateCount: 0
             });
             expect(reads.getCount()).toBe(1);
 
-            const second = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const second = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(second).toMatchObject({
                 candidateCount          : 1, matchedCandidateCount: 1, scanned: 0,
                 unreadableCandidateCount: 1, deferredUnreadableCandidateCount: 1
@@ -2129,9 +2131,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             fs.removeSync(payloadPath);
             fs.writeFileSync(payloadPath, payloadText, 'utf8');
 
-            const third = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const third = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(third).toMatchObject({
                 candidateCount: 1, matchedCandidateCount: 1, scanned: 1,
                 repaired      : 1, failed: 0, unreadableCandidateCount: 0
@@ -2168,22 +2168,16 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         fs.writeFileSync(payloadPath, '', 'utf8');
 
         try {
-            const first = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const first = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(first).toMatchObject({scanned: 0, unreadableCandidateCount: 1});
             expect(reads.getCount()).toBe(1);
 
             fs.removeSync(markerPath);
-            const absent = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const absent = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(absent).toMatchObject({candidateCount: 0, scanned: 0});
 
             fs.writeFileSync(markerPath, markerText, 'utf8');
-            const restored = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const restored = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(restored).toMatchObject({
                 candidateCount          : 1, scanned: 0,
                 unreadableCandidateCount: 1, deferredUnreadableCandidateCount: 0
@@ -2216,9 +2210,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         fs.writeFileSync(payloadPath, '', 'utf8');
 
         try {
-            const first = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const first = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(first).toMatchObject({scanned: 0, unreadableCandidateCount: 1});
             expect(reads.getCount()).toBe(1);
 
@@ -2231,9 +2223,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             };
             fs.appendFileSync(payloadPath, `${JSON.stringify(unrelated)}\n`, 'utf8');
 
-            const second = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const second = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(second).toMatchObject({
                 scanned: 0, unreadableCandidateCount: 1, deferredUnreadableCandidateCount: 1
             });
@@ -2242,9 +2232,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             fs.writeFileSync(replacementPath, payloadText, 'utf8');
             fs.renameSync(replacementPath, payloadPath);
 
-            const third = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const third = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(third).toMatchObject({scanned: 1, repaired: 1, failed: 0});
             expect(reads.getCount(), 'inode replacement must retry immediately').toBe(2);
         } finally {
@@ -2278,9 +2266,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         fs.writeFileSync(payloadPath, missingText, 'utf8');
 
         try {
-            const first = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const first = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(first).toMatchObject({scanned: 0, unreadableCandidateCount: 1});
             expect(reads.getCount()).toBe(1);
 
@@ -2292,9 +2278,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             expect(correctedStat.ino).toBe(originalStat.ino);
             expect(correctedStat.size).toBe(originalStat.size);
 
-            const second = await MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const second = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(second).toMatchObject({scanned: 1, repaired: 1, failed: 0});
             expect(reads.getCount(), 'changed evidence at equal size must bypass the cooldown').toBe(2);
         } finally {
@@ -2341,8 +2325,8 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         };
 
         try {
-            const first  = MailboxService.repairMessageGraphIntegrity({target: '@bob', box: 'inbox', limit: 1});
-            const second = MailboxService.repairMessageGraphIntegrity({target: '@bob', box: 'inbox', limit: 1});
+            const first  = MailboxService.repairMessageGraphIntegrity({limit: 1});
+            const second = MailboxService.repairMessageGraphIntegrity({limit: 1});
 
             await readEntered;
             // No wait, and no assertion. Both callers pass the SAME `target` rather than ids, so
@@ -2420,10 +2404,8 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         try {
             // Baseline BEFORE either caller starts. The tallies are monotonic for the process, so
             // absolute readings would carry every segment load this suite already performed.
-            const loadBaseline = readMessageWalSegmentLoadObservations();
-            const globalRepair = MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const loadBaseline   = readMessageWalSegmentLoadObservations();
+            const globalRepair   = MailboxService.repairMessageGraphIntegrity({limit: 1});
             const explicitRepair = MailboxService.repairMessageGraphIntegrity({
                 ids: [charlieMessage.messageId], limit: 1
             });
@@ -2517,9 +2499,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         };
 
         try {
-            const oldGeneration = MailboxService.repairMessageGraphIntegrity({
-                target: '@bob', box: 'inbox', limit: 1
-            });
+            const oldGeneration = MailboxService.repairMessageGraphIntegrity({limit: 1});
             await readEntered;
 
             // The payload is unchanged. Only its durable marker cohort grows while generation one
@@ -2569,25 +2549,19 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         };
 
         try {
-            const first = await MailboxService.repairMessageGraphIntegrity({
-                target: '@cursor-bob', box: 'inbox', limit: 1
-            });
+            const first = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(first).toMatchObject({
                 candidateCount: 2, matchedCandidateCount: 2, scanned: 1, repaired: 0, failed: 1,
                 cursorStart   : 0, cursorNext: 1
             });
 
-            const second = await MailboxService.repairMessageGraphIntegrity({
-                target: '@cursor-bob', box: 'inbox', limit: 1
-            });
+            const second = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(second).toMatchObject({
                 candidateCount              : 2, matchedCandidateCount: 2, scanned: 1, repaired: 1, failed: 0,
                 deferredFailedCandidateCount: 1, cursorStart: 0, cursorNext: 0
             });
 
-            const third = await MailboxService.repairMessageGraphIntegrity({
-                target: '@cursor-bob', box: 'inbox', limit: 1
-            });
+            const third = await MailboxService.repairMessageGraphIntegrity({limit: 1});
             expect(third).toMatchObject({
                 candidateCount              : 1, matchedCandidateCount: 1, scanned: 0, repaired: 0, failed: 0,
                 deferredFailedCandidateCount: 1
@@ -2704,7 +2678,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         clearGraphCacheWithoutStorageMutation();
 
         // Neither reader repairs; the drain host's pass rebuilds the projection from the WAL.
-        expect(await MailboxService.repairMessageGraphIntegrity({box: 'all'})).toMatchObject({repaired: 1, failed: 0});
+        expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 1, failed: 0});
 
         const count = await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
             return await MailboxService.countMessages({status: 'unread'});
