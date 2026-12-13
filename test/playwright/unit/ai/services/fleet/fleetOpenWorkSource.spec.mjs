@@ -73,18 +73,29 @@ test.describe('fleetOpenWorkSource — each seat\'s open work under the producer
         expect(source(state({}, [approved(2, {kind: 'outside', seat: null})])).readOpenWork({seat: '@neo-opus-vega'}).awaitingMerge.map(({number}) => number)).toEqual([2])
     });
 
-    test('an outside PR that names a model reaches awaitingMerge with the same families the wake round decides with', () => {
+    test('an outside PR that names a model stays visible in awaitingMerge when seatFamilies is absent, degrading coverage (#2417)', () => {
         const
             approval = {reviewer: '@neo-gpt', state: 'APPROVED', onHead: true},
             named    = {...row(5), ci: 'green', verdict: 'APPROVED', owner: {kind: 'outside', seat: null, login: 'contributor'},
                 outsideRepair: completeOutsideRepair('a1'),
                 disclosedFamilies: ['claude'], requested: [], reviews: [approval], opinions: [approval]},
             read     = seatFamilies => createFleetOpenWorkSource({producer: {getState: () => state({}, [named])}, now: at(1), seatFamilies})
-                .readOpenWork().awaitingMerge.map(({number, holder}) => [number, holder.role]);
+                .readOpenWork();
 
-        // another lab's approval ends the review once the families are known; without them it stays unverified
-        expect(read(() => ({'@neo-gpt': 'gpt'}))).toEqual([[5, 'operator']]);
-        expect(read(() => null)).toEqual([])
+        // another lab's approval ends the review once the families are known
+        const verified = read(() => ({'@neo-gpt': 'gpt'}));
+        expect(verified.coverage).toBe('complete');
+        expect(verified.awaitingMerge.map(({number, holder, familyVerification}) => [number, holder.role, familyVerification ?? null])).toEqual([
+            [5, 'operator', null]
+        ]);
+
+        // without seatFamilies, autonomous holder stays unknown, while operator visibility stays intact under partial coverage
+        const unverifiable = read(() => null);
+        expect(unverifiable.coverage).toBe('partial');
+        expect(unverifiable.reason).toBe('seat model families unavailable — external cross-family approvals could not be verified');
+        expect(unverifiable.awaitingMerge.map(({number, holder, familyVerification}) => [number, holder.role, familyVerification ?? null])).toEqual([
+            [5, 'unknown', 'unverifiable']
+        ])
     });
 
     test('the projection reads the merge line the wake round decides with, and an absent author ahead releases it (#1869)', () => {
