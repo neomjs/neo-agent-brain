@@ -642,9 +642,9 @@ class IssueSyncer extends Base {
      * @summary Removes every copy of an issue except the rendering just written to `targetPath`.
      *
      * The metadata path alone cannot find them: `reconcileActiveChunks` relocates active files
-     * without touching the sync metadata, so the old file may sit in another chunk. The inventory's
-     * active-tier copies close that gap. Archived copies are sealed and stay, unless the metadata
-     * path names one, which a move retires.
+     * without touching the sync metadata, and an earlier release bucket can still hold a copy. The
+     * inventory names both. Sealing decides where an issue is written, never that a second file stays:
+     * `SyncService#emitConversationCorpus` refuses to publish a number that has two in the archive.
      * @param {Number} issueNumber
      * @param {String} targetPath The fresh rendering
      * @param {Map<Number, Array<{absPath: String}>>} inventory Output of `buildContentInventory`
@@ -653,12 +653,8 @@ class IssueSyncer extends Base {
      * @private
      */
     async #removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath) {
-        const issueSyncConfig = aiConfig.issueSync;
         // Compared resolved: an absolute metadata path may spell the target differently (`..`)
-        const archiveRoot = path.resolve(issueSyncConfig.archiveRoot),
-              candidates  = new Set((inventory.get(issueNumber) || [])
-                  .map(copy => path.resolve(copy.absPath))
-                  .filter(absPath => !absPath.startsWith(archiveRoot)));
+        const candidates = new Set((inventory.get(issueNumber) || []).map(copy => path.resolve(copy.absPath)));
 
         if (oldAbsolutePath) candidates.add(path.resolve(oldAbsolutePath));
         candidates.delete(path.resolve(targetPath));

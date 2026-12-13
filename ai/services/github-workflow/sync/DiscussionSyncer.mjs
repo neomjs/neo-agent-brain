@@ -88,10 +88,10 @@ class DiscussionSyncer extends Base {
     /**
      * @summary Removes every copy of a discussion except the rendering just written to `targetPath`.
      *
-     * Mirrors `IssueSyncer#removeOtherCopies`: active-tier copies go wherever `reconcileActiveChunks`
-     * left them, and so does the metadata path's file; other archived copies are sealed and stay. No
-     * pass archives a closed discussion the delta stopped visiting, so its file stays in the active tier
-     * until a refetch plans it into the archive — and without this the corpus would then hold both.
+     * Mirrors `IssueSyncer#removeOtherCopies`: every copy in the inventory goes, active or archived, and
+     * so does the metadata path's file. No pass archives a closed discussion the delta stopped visiting,
+     * so its file stays in the active tier until a refetch plans it into the archive — and without this
+     * the corpus would then hold both.
      * @param {Number} discussionNumber
      * @param {String} targetPath The fresh rendering
      * @param {Map<Number, Array<{absPath: String}>>} inventory Output of `buildContentInventory`
@@ -100,10 +100,7 @@ class DiscussionSyncer extends Base {
      * @private
      */
     async #removeOtherCopies(discussionNumber, targetPath, inventory, oldAbsolutePath) {
-        const archiveRoot = path.resolve(aiConfig.issueSync.archiveRoot),
-              candidates  = new Set((inventory.get(discussionNumber) || [])
-                  .map(copy => path.resolve(copy.absPath))
-                  .filter(absPath => !absPath.startsWith(archiveRoot)));
+        const candidates = new Set((inventory.get(discussionNumber) || []).map(copy => path.resolve(copy.absPath)));
 
         if (oldAbsolutePath) candidates.add(path.resolve(oldAbsolutePath));
         candidates.delete(path.resolve(targetPath));
