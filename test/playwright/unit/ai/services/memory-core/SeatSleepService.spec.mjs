@@ -56,11 +56,14 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
 
     let GraphService, LifecycleService, SeatSleepService, WakeSubscriptionService;
 
-    const T0        = '2026-12-13T06:00:00.000Z',
-          T1        = '2026-12-13T07:00:00.000Z',
-          T2        = '2026-12-13T08:00:00.000Z',
-          WAKE_AT   = '2026-12-13T14:00:00.000Z',
-          PAST_WAKE = '2026-12-13T14:01:00.000Z',
+    const NOW_MS    = Date.now(),
+          HOUR_MS   = 60 * 60 * 1000,
+          T0        = new Date(NOW_MS - 3 * HOUR_MS).toISOString(),
+          T1        = new Date(NOW_MS - 2 * HOUR_MS).toISOString(),
+          T2        = new Date(NOW_MS - HOUR_MS).toISOString(),
+          WAKE_AT   = new Date(NOW_MS + 5 * HOUR_MS).toISOString(),
+          PAST_WAKE = new Date(NOW_MS + 5 * HOUR_MS + 60 * 1000).toISOString(),
+          TOO_FAR   = new Date(NOW_MS + 45 * 24 * HOUR_MS).toISOString(),
           WINDOW_MS = 30 * 60 * 1000,
           operator  = {userId: 'tobiu',   agentIdentityNodeId: '@tobiu'},
           maryam    = {userId: 'maryam',  agentIdentityNodeId: '@neo-gemini-maryam'},
@@ -216,7 +219,7 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
         expect(() => set(maryam, {action: 'sleep'})).toThrow(/wakeAt is required/);
         expect(() => set(maryam, {action: 'sleep', wakeAt: T0})).toThrow(/Invalid wakeAt/);
         expect(() => set(maryam, {action: 'sleep', wakeAt: '2026-12-13T14:00:00'})).toThrow(/Invalid wakeAt/);
-        expect(() => set(maryam, {action: 'sleep', wakeAt: '2027-02-01T00:00:00Z'})).toThrow(/Invalid wakeAt/);
+        expect(() => set(maryam, {action: 'sleep', wakeAt: TOO_FAR})).toThrow(/Invalid wakeAt/);
         expect(() => set(maryam, {action: 'sleep', wakeAt: 'operator', wakeEarly: true})).toThrow(/wakeEarly needs a timed wakeAt/);
         expect(() => set(maryam, {action: 'sleep', wakeAt: WAKE_AT, wakeEarly: 'yes'})).toThrow(/Invalid wakeEarly/);
         expect(() => set(maryam, {action: 'sleep', wakeAt: WAKE_AT, reason: 'x'.repeat(241)})).toThrow(/maximum length/);

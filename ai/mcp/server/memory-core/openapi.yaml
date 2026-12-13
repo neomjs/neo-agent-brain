@@ -4072,7 +4072,7 @@ paths:
 
   /seat-sleep/set:
     post:
-      summary: "Put a seat to sleep until a wake time or wake it now; use for budget or quiet windows without sunsetting."
+      summary: "Put a seat to sleep until a wake time or wake it now; use when pausing wakes without sunsetting."
       operationId: set_seat_sleep
       x-neo-tool-tier: write
       x-pass-as-object: true
