@@ -151,7 +151,7 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
         _originalGetGraphCollection = StorageRouter.getGraphCollection;
         GraphService.db = {
             nodes           : { get: () => null },
-            edges           : { items: [] },
+            edges           : {getByIndex: () => []},
             getAdjacentNodes: () => {},
             addNode         : node => graphNodes.push(node),
             updateNode      : () => {}
@@ -209,7 +209,10 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
             if (typeof dirPath === 'string' && dirPath.includes('resources/content/issues')) {
                 return ['issue-2001.md'];
             }
-            if (typeof dirPath === 'string' && dirPath.includes('resources/content/discussions') || dirPath.includes('resources/content/pulls')) {
+            if (typeof dirPath === 'string' && dirPath.includes('resources/content/pulls')) {
+                return ['pr-4001.md', 'pr-4002.md'];
+            }
+            if (typeof dirPath === 'string' && dirPath.includes('resources/content/archive/pulls')) {
                 return [];
             }
             return _originalReaddir.call(fs.promises, dirPath, options);
@@ -370,7 +373,7 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
         GraphService.db = {
             autoSave         : true,
             nodes            : {get: () => null},
-            edges            : {items: edges},
+            edges            : {getByIndex: (field, id) => edges.filter(edge => edge[field] === id)},
             getAdjacentNodes : () => {},
             withStorageWriter: fn => { writerScoped++; return fn(); },
             storage          : {
@@ -413,6 +416,67 @@ test.describe('Neo.ai.daemons.services.IssueIngestor', () => {
             GraphService.db                  = previousTestDb;
             StorageRouter.getGraphCollection = _originalGetGraphCollection;
             fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
+
+    test('a closed-issue linking pass yields between files even with immediately resolved reads', async () => {
+        const originalRead = fs.promises.readFile,
+              originalDb   = GraphService.db,
+              visits       = [];
+
+        let turn = 0;
+        fs.promises.readFile = async (file, ...args) => file.endsWith('.md')
+            ? "---\nstate: CLOSED\nparentIssue: '#42'\n---\n"
+            : originalRead.call(fs.promises, file, ...args);
+        StorageRouter.getGraphCollection = async () => null;
+        GraphService.db = {nodes: {get(id) {
+            visits.push({id, turn});
+            setImmediate(() => turn++);
+            return null
+        }}};
+        try {
+            await IssueIngestor.ingestIssueStates({contentRoot: '/mock/resources/content', strict: true});
+            expect(visits).toEqual([{id: 'issue-42', turn: 0}, {id: 'issue-42', turn: 1}])
+        } finally {
+            fs.promises.readFile = originalRead;
+            GraphService.db = originalDb;
+            StorageRouter.getGraphCollection = _originalGetGraphCollection
+        }
+    });
+
+    test('deleting the active discussion promotes its unindexed archive copy without reading other ids', async () => {
+        const root              = fs.mkdtempSync(path.join(os.tmpdir(), 'discussion-survivor-')),
+              projectionContext = {
+                  owner: 'core-corpus-projection', sourceRepository: 'fixture', sourceRef: 'dev', sourceRevision: 'c'.repeat(40)
+              },
+              removed = [],
+              written = [];
+
+        fs.mkdirSync(path.join(root, 'archive/discussions/v13'), {recursive: true});
+        fs.writeFileSync(path.join(root, 'archive/discussions/v13/discussion-10.md'), '---\nnumber: 10\ntitle: Survived\n---\n');
+        fs.writeFileSync(path.join(root, 'archive/discussions/v13/discussion-11.md'), '---\ntitle: [invalid\n---\n');
+        GraphService.listSharedNodeRecordsByLabels = (labels, ids) => {
+            expect([...ids]).toEqual(['discussion-10']);
+            return [{id: 'discussion-10', label: 'DISCUSSION', properties: {name: 'Active'}}]
+        };
+        GraphService.removeNodes = ids => removed.push(...ids);
+        StorageRouter.getGraphCollection = async () => ({
+            get   : async () => ({ids: [], metadatas: []}),
+            upsert: async ({ids}) => written.push(...ids)
+        });
+        try {
+            await IssueIngestor.ingestDiscussionStates({
+                contentRoot: root, strict: true, reconcile: true, projectionContext,
+                changes    : {addedOrChanged: [], deleted: ['discussions/discussion-10.md']}
+            });
+            expect(graphNodes.map(node => node.properties.name)).toEqual(['Survived']);
+            expect(written).toEqual(['discussion-10']);
+            expect(removed).toEqual([])
+        } finally {
+            GraphService.listSharedNodeRecordsByLabels = _originalListSharedNodeRecordsByLabels;
+            GraphService.removeNodes = _originalRemoveNodes;
+            StorageRouter.getGraphCollection = _originalGetGraphCollection;
+            fs.rmSync(root, {recursive: true, force: true})
         }
     });
 

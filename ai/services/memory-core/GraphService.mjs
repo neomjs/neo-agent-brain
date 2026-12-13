@@ -2602,38 +2602,38 @@ class GraphService extends Base {
      * the lazy in-memory vicinity cache. Projection reconciliation uses this system-owned view to
      * find rows removed from the source corpus while refusing tenant-scoped rows (`user_id IS NULL`).
      * @param {String[]} labels Exact graph labels.
+     * @param {Set<String>|null} [ids=null] Restrict a corpus delta to these ids and their PR feedback.
      * @returns {Object[]} Plain persisted node records, ordered by id.
      */
-    listSharedNodeRecordsByLabels(labels) {
+    listSharedNodeRecordsByLabels(labels, ids = null) {
         const db = this.requireDb('GraphService.listSharedNodeRecordsByLabels');
 
         if (!Array.isArray(labels) || labels.length === 0 || labels.some(label => typeof label !== 'string' || !label)) {
             throw new TypeError('[GraphService] listSharedNodeRecordsByLabels requires non-empty string labels')
         }
 
-        const sqlite = db.storage?.db;
+        const sqlite = db.storage?.db,
+              pulls  = ids && [...ids].some(id => id.startsWith('pr-'));
 
         if (sqlite?.open) {
-            const placeholders = labels.map(() => '?').join(',');
+            const keys = ids && JSON.stringify([...ids]),
+                  gaps = pulls ? `UNION ALL SELECT id FROM Nodes WHERE id GLOB 'GAP:*'
+                            AND json_extract(data, '$.properties.sourcePr') IN (SELECT value FROM json_each(?))` : '',
+                  scope = ids ? `AND id IN (SELECT value FROM json_each(?) ${gaps})` : '',
+                  args  = ids ? [keys] : [];
 
+            if (pulls) args.push(keys);
             return sqlite.prepare(`
-                SELECT data
-                FROM Nodes
-                WHERE user_id IS NULL
-                  AND json_extract(data, '$.label') IN (${placeholders})
+                SELECT data FROM Nodes WHERE user_id IS NULL ${scope}
+                  AND json_extract(data, '$.label') IN (${labels.map(() => '?').join(',')})
                 ORDER BY id
-            `).all(...labels).map(row => JSON.parse(row.data))
+            `).all(...args, ...labels).map(row => JSON.parse(row.data))
         }
 
         return (db.nodes?.items || [])
-            .map(node => node?.isRecord
-                ? {
-                    id        : node.get('id'),
-                    label     : node.get('label'),
-                    properties: node.get('properties')
-                }
-                : node)
-            .filter(node => labels.includes(node?.label) && node?.properties?.userId == null)
+            .map(node => node?.isRecord ? {id: node.get('id'), label: node.get('label'), properties: node.get('properties')} : node)
+            .filter(node => labels.includes(node?.label) && node?.properties?.userId == null &&
+                (!ids || ids.has(node.id) || pulls && node.id.startsWith('GAP:') && ids.has(node.properties?.sourcePr)))
             .sort((a, b) => a.id.localeCompare(b.id))
     }
 

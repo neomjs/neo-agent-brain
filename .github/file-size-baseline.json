@@ -28,7 +28,7 @@
     "ai/services/knowledge-base/helpers/sourceTreeIndex.mjs": 1054,
     "ai/services/knowledge-base/IngestionService.mjs": 1975,
     "ai/services/knowledge-base/VectorService.mjs": 1548,
-    "ai/services/memory-core/GraphService.mjs": 1558,
+    "ai/services/memory-core/GraphService.mjs": 1557,
     "ai/services/memory-core/HealthService.mjs": 1430,
     "ai/services/memory-core/MailboxService.mjs": 4597,
     "ai/services/memory-core/MemoryService.mjs": 1898,
