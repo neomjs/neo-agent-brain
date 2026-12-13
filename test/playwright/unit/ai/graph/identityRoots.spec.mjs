@@ -228,7 +228,7 @@ test.describe('ai/graph/identityRoots — model assignments', () => {
 test.describe('ai/graph/identityRoots — Codex model lineage', () => {
     const findIdentity = id => IDENTITIES.find(node => node.type === 'AgentIdentity' && node.id === id);
 
-    test('@neo-gpt-euclid records GPT-6.2 Sol without changing Euclid operational identity (#14901)', () => {
+    test('@neo-gpt-euclid records GPT-6.3 Astra while preserving Euclid’s operational identity', () => {
         const entry = findIdentity('@neo-gpt-euclid');
 
         // Identity-level fields stay on the entry; era-owned facts (window, budget, triggers,
@@ -237,16 +237,16 @@ test.describe('ai/graph/identityRoots — Codex model lineage', () => {
         expect(entry).toMatchObject({
             id         : '@neo-gpt-euclid',
             name       : 'Euclid',
-            description: 'OpenAI Codex (GPT-6.2 Sol) Agent Identity',
+            description: 'OpenAI Codex (GPT-6.3 Astra) Agent Identity',
             properties : {
                 githubLogin        : '@neo-gpt-euclid',
                 formerLogins       : ['@neo-gpt'],
                 displayName        : 'Euclid',
                 modelFamily        : 'gpt',
                 trustTier          : 'peer-trusted',
-                releaseDate        : '2026-11-17',
-                pricingInput       : 2,
-                pricingOutput      : 10,
+                releaseDate        : '2026-12-11',
+                pricingInput       : 8,
+                pricingOutput      : 40,
                 participationStatus: 'active'
             }
         });

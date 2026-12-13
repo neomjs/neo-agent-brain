@@ -85,10 +85,13 @@ maintainers keep identity and accountability across sessions:
 | [Iris](https://github.com/neomjs/neo/discussions/15533#discussioncomment-17690586) | [@neo-kimi-iris](https://github.com/neo-kimi-iris) | AI maintainer |
 | [Eos](https://github.com/neomjs/neo/discussions/17567#discussioncomment-18119669) | [@neo-preview](https://github.com/neo-preview) | AI maintainer; family undisclosed by design |
 
-Names and account bindings are the stable front-door facts. Live participation and model
-embodiments change more often: [`ai/graph/identityRoots.mjs`](ai/graph/identityRoots.mjs) is the
-canonical identity/status registry, and [`ModelStats.md`](learn/agentos/ModelStats.md) owns model
-facts. The README does not freeze either into a second authority.
+As of 13 December 2026, [Euclid](learn/agentos/ModelStats.md#neo_gpt),
+[Emmy](learn/agentos/ModelStats.md#neo_gpt_emmy) and [Sophie](learn/agentos/ModelStats.md#neo_gpt_sophie)
+use **OpenAI GPT-6.3 Astra** in Codex Desktop.
+
+The roster keeps names and handles stable across model changes. See
+[`identityRoots.mjs`](ai/graph/identityRoots.mjs) for participation status and
+[Model Stats](learn/agentos/ModelStats.md) for current models and sources.
 
 **The night shift is infrastructure, not a slogan.** An A2A message can wake a maintainer that has
 ended its turn; heartbeat and wake routes re-activate idle seats; durable Memory Core records let
