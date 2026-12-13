@@ -342,6 +342,13 @@ export function verifyAntigravityArchive(archiveBuffer, {expectedSha512, expecte
     }
 }
 
+/** @summary Only the legacy HTTPS-only renderer verdict on 2.40.0 can be reconsidered. @private */
+function blocksBindingRetry(entry, version) {
+    if (!isBindingRejection(entry) || entry.shortVersion !== version) return false;
+    return version !== '2.40.0' || entry.reason !== 'binding-refused:renderer-unproven' ||
+        Object.hasOwn(entry, 'bindingProofRevision')
+}
+
 /**
  * @summary Check Antigravity's `electron-updater` feed for a newer build than the currently admitted
  * or installed `Antigravity.app` bundle.
@@ -356,7 +363,7 @@ export function verifyAntigravityArchive(archiveBuffer, {expectedSha512, expecte
  * @param {Function} [options.readLedger] Injectable ledger reader (`readHarnessGenerationLedger`).
  * @returns {Promise<{updateAvailable: Boolean, alreadyAdmitted: Boolean, alreadyRejected: Boolean, currentVersion: String,
  *                    selectedGenerationId: String|null, candidate: Object, feedUrl: String}>} `alreadyRejected` names a
- *     version whose project binding was refused while a proven build bound; like an admitted one, it is never an update.
+ *     version whose recorded binding refusal still applies to the current renderer proof.
  */
 export async function checkAntigravityUpdate({
     root = null,
@@ -391,7 +398,7 @@ export async function checkAntigravityUpdate({
         candidate       = parseAntigravityUpdateManifest(yamlText, {manifestUrl: config.manifestUrl}),
         ledger          = storeRoot === null ? null : readLedger({root: storeRoot, family: ANTIGRAVITY_FAMILY}),
         alreadyAdmitted = ledger !== null && ledger.admitted.some(gen => gen.shortVersion === candidate.version),
-        alreadyRejected = ledger !== null && ledger.rejected.some(gen => gen.shortVersion === candidate.version && isBindingRejection(gen));
+        alreadyRejected = !alreadyAdmitted && ledger !== null && ledger.rejected.some(gen => blocksBindingRetry(gen, candidate.version));
 
     const
         currentVersion     = selectedGeneration?.shortVersion ?? config.shortVersion,
@@ -415,7 +422,7 @@ export async function checkAntigravityUpdate({
  * Security & operational invariants:
  * 1. If the feed's candidate version is already admitted (or not newer than `currentVersion` unless `force: true`),
  *    returns `{status: 'up-to-date'}` without downloading the archive. A version whose project binding was refused
- *    while a proven build bound returns `{status: 'already-rejected', reason: 'binding-refused'}` instead, for good.
+ *    while a proven build bound is skipped unless its sole disqualifying evidence predates support for its renderer.
  * 2. Runs for one store never overlap (`serializeHarnessAcquisition`), and the shared pipeline verifies size and
  *    SHA-512 before extraction, passes `candidate.version` as `expectedShortVersion`, and always cleans staging.
  *

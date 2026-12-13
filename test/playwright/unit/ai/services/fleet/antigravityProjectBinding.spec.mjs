@@ -221,6 +221,33 @@ test.describe('bindAntigravityProject', () => {
         expect(socket.closed).toBe(true)
     });
 
+    test('binds the HTTP window only while the same Start-owned listener serves its project', async () => {
+        const fixture = harness({behavior: {pageUrl: 'http://127.0.0.1:4567/'}}),
+              checks  = [],
+              result  = await fixture.run({readRendererListener: (port, owner) => {
+                  checks.push({port, owner});
+                  return [{pid: 5432, startedAt: 'child birth'}]
+              }});
+
+        expect(checks).toEqual([{port: 4567, owner: OWNER}, {port: 4567, owner: OWNER}]);
+        expect(result.rendererUrl).toBe('http://127.0.0.1:4567/?section=project-a');
+        expect(result.projectRoot).toBe(PROJECT.root);
+        expect(fixture.behavior.axReadCount).toBe(1)
+    });
+
+    test('refuses HTTP before attachment without listener ownership and after a listener replacement', async () => {
+        const missing = harness({behavior: {pageUrl: 'http://127.0.0.1:4567/'}}),
+              changed = harness({behavior: {pageUrl: 'http://127.0.0.1:4567/'}});
+
+        await expect(missing.run({readRendererListener: () => null})).rejects.toMatchObject({code: 'renderer-unproven'});
+        expect(missing.behavior.sockets[0].commands.some(({method}) => method === 'Target.attachToTarget')).toBe(false);
+
+        let observation = 0;
+        await expect(changed.run({readRendererListener: () => [{pid: 5432, startedAt: String(++observation)}]}))
+            .rejects.toMatchObject({code: 'renderer-unproven'});
+        expect(changed.behavior.axReadCount).toBe(1)
+    });
+
     test('requires both lifecycle ownership and native capability verifiers', async () => {
         const fixture = harness();
 
@@ -433,13 +460,21 @@ test.describe('bindAntigravityProject', () => {
         expect(fixture.behavior.sockets[0].commands.some(({method}) => method === 'Target.attachToTarget')).toBe(false)
     });
 
-    test('refuses an ambiguous renderer set instead of choosing the first page', async () => {
-        const fixture = harness({behavior: {targets: [
-            {targetId: 'page-a', type: 'page', url: 'https://127.0.0.1:4567/'},
-            {targetId: 'page-b', type: 'page', url: 'https://127.0.0.1:4568/'}
-        ]}});
+    for (const scheme of ['http', 'https']) {
+        test(`refuses an ambiguous renderer set with a second ${scheme} page`, async () => {
+            const fixture = harness({behavior: {targets: [
+                {targetId: 'page-a', type: 'page', url: 'https://127.0.0.1:4567/'},
+                {targetId: 'page-b', type: 'page', url: `${scheme}://127.0.0.1:4568/`}
+            ]}});
 
-        await expect(fixture.run()).rejects.toMatchObject({code: 'renderer-ambiguous'});
+            await expect(fixture.run()).rejects.toMatchObject({code: 'renderer-ambiguous'});
+            expect(fixture.behavior.sockets[0].commands.some(({method}) => method === 'Target.attachToTarget')).toBe(false)
+        })
+    }
+
+    test('the debugging endpoint itself cannot be the HTTP project renderer', async () => {
+        const fixture = harness({behavior: {pageUrl: 'http://127.0.0.1:9222/'}});
+        await expect(fixture.run({readRendererListener: () => [OWNER]})).rejects.toMatchObject({code: 'renderer-unproven'});
         expect(fixture.behavior.sockets[0].commands.some(({method}) => method === 'Target.attachToTarget')).toBe(false)
     });
 

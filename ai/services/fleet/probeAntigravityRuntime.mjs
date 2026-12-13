@@ -2,6 +2,7 @@ import {execFileSync}                from 'node:child_process';
 import {createHash}                  from 'node:crypto';
 import fs                            from 'node:fs';
 import path                          from 'node:path';
+import {isDeepStrictEqual}           from 'node:util';
 import {bundleFs, scanBundleMarkers} from './inspectAppBundle.mjs';
 
 const
@@ -185,20 +186,13 @@ export function verifyAntigravityProfileListener({
         const firstEndpoint = readProfileEndpoint(fileSystem, profile);
         if (firstEndpoint.port !== port || firstEndpoint.browserPath !== browserPath) return proof;
 
-        const firstListeners = readListenerPids(port, execFileImpl);
-        if (firstListeners.length !== 1) return proof;
-
-        const firstChain = readProcessChain(firstListeners[0], {pid, startedAt}, execFileImpl);
+        const firstChain = readAntigravityListenerChain(port, expectedProcess, execFileImpl);
         if (!firstChain) return proof;
 
         const secondEndpoint = readProfileEndpoint(fileSystem, profile);
         if (secondEndpoint.port !== firstEndpoint.port || secondEndpoint.browserPath !== firstEndpoint.browserPath) return proof;
 
-        const secondListeners = readListenerPids(port, execFileImpl);
-        if (secondListeners.length !== 1 || secondListeners[0] !== firstListeners[0]) return proof;
-
-        const secondChain = readProcessChain(secondListeners[0], {pid, startedAt}, execFileImpl);
-        if (!secondChain || !sameProcessChain(firstChain, secondChain)) return proof;
+        if (!isDeepStrictEqual(firstChain, readAntigravityListenerChain(port, expectedProcess, execFileImpl))) return proof;
 
         return {...proof, verified: true, processTreeVerified: true}
     } catch {
@@ -307,13 +301,21 @@ function readProcessIdentity(pid, execFileImpl) {
     }
 }
 
-/** @summary Compare re-read process births and parent edges, not just the root PID. */
-function sameProcessChain(first, second) {
-    return first.length === second.length && first.every((process, index) => {
-        const again = second[index];
-        return process.pid === again.pid && process.parentPid === again.parentPid &&
-            process.exited === again.exited && process.startedAt === again.startedAt
-    })
+/**
+ * @summary Read the sole listener's ancestry back to this Start, for comparison across two observations.
+ * @param {Number} port Exact port reported by the profile endpoint or the renderer URL.
+ * @param {{pid: Number, startedAt: String}} expectedProcess Original Start and its birth time.
+ * @param {Function} [execFileImpl] Process-inspection seam.
+ * @returns {Object[]|null} Ordered process observations, or null when ownership cannot be established.
+ */
+export function readAntigravityListenerChain(port, expectedProcess, execFileImpl = execFileSync) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    try {
+        const listeners = readListenerPids(port, execFileImpl);
+        return listeners.length === 1 ? readProcessChain(listeners[0], expectedProcess, execFileImpl) : null
+    } catch {
+        return null
+    }
 }
 
 /** @summary Keep process inspection independent of inherited credentials and locale. */
