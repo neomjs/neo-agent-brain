@@ -193,14 +193,49 @@ function projectCoreCorpusIndex(content) {
  * @returns {String[]} Changed facets in canonical receipt order.
  */
 export function getChangedCorpusIndexFacets(baseContent, headContent) {
-    const base = projectCoreCorpusIndex(baseContent);
-    const head = projectCoreCorpusIndex(headContent);
+    return changedIndexFacets(projectCoreCorpusIndex(baseContent), projectCoreCorpusIndex(headContent))
+}
 
+/** @summary Compare already validated origin rows without reparsing the head index on a delta. */
+function changedIndexFacets(base, head) {
     const signature = (rows, facet) => JSON.stringify(rows
-        .filter(row => row?.type === facet)
-        .sort((a, b) => `${a.path || ''}:${a.id ?? ''}`.localeCompare(`${b.path || ''}:${b.id ?? ''}`)));
+        .filter(row => row.type === facet)
+        .sort((a, b) => a.path.localeCompare(b.path) || String(a.id).localeCompare(String(b.id))));
 
     return CORPUS_PROJECTION_FACETS.filter(facet => signature(base, facet) !== signature(head, facet))
+}
+
+/**
+ * @summary Translate the Git delta into materialized paths. A remap also retires the previous
+ * identity even when Git did not touch the Markdown. Only the ingestor elects surviving copies.
+ * @param {String} facet Corpus kind.
+ * @param {Object} diff Materialization paths and projected origin rows on both sides.
+ * @returns {Object|null} Null requests a complete reconciliation when the previous mapping is unknown.
+ */
+function facetChanges(facet, {addedOrChanged, deleted, previousIndex, projectedIndex}) {
+    const paths = list => list.filter(file => file.match(CORPUS_FACET_PATTERN)?.[1] === facet)
+                              .map(file => file.slice(CORPUS_PROJECTION_ORIGIN.length + 1)),
+          added = new Set(paths(addedOrChanged)),
+          gone  = new Set(paths(deleted));
+
+    if (!previousIndex || added.has(`${facet}/_index.json`) || gone.has(`${facet}/_index.json`)) return null;
+
+    const map  = rows => new Map(rows.filter(row => row.type === facet).map(row => [row.path, row.id])),
+          head = map(projectedIndex),
+          base = previousIndex === projectedIndex ? head : map(previousIndex);
+
+    if (head !== base) {
+        for (const file of new Set([...base.keys(), ...head.keys()])) {
+            if (!gone.has(file) && base.get(file) !== head.get(file)) added.add(file)
+        }
+    }
+
+    return {
+        addedOrChanged: [...added],
+        deleted       : [...gone],
+        previousIds   : new Map([...added, ...gone].filter(file => base.has(file)).map(file => [file, base.get(file)])),
+        index         : head
+    }
 }
 
 /**
@@ -266,6 +301,8 @@ export async function materializeCoreCorpusRevision({
           }),
           projectedIndex = projectCoreCorpusIndex(headIndex);
 
+    let previousIndex = projectedIndex;
+
     if (!full && addedOrChanged.includes(rootIndexPath)) {
         try {
             const baseIndex = await gitMirror.readRevisionFile({
@@ -274,11 +311,13 @@ export async function materializeCoreCorpusRevision({
                 revision  : baseRevision,
                 sourcePath: rootIndexPath
             });
-            indexChangedFacets = getChangedCorpusIndexFacets(baseIndex, headIndex)
+            previousIndex      = projectCoreCorpusIndex(baseIndex);
+            indexChangedFacets = changedIndexFacets(previousIndex, projectedIndex)
         } catch (error) {
             // A newly introduced/unreadable base index cannot prove any facet unchanged.
             // Re-running all facets is the fail-closed recovery; the head index was validated
             // before any staging mutation or reconciliation could occur.
+            previousIndex      = null;
             indexChangedFacets = [...CORPUS_PROJECTION_FACETS]
         }
     }
@@ -331,18 +370,19 @@ export async function materializeCoreCorpusRevision({
         if (full) await fileSystem.remove(targetRoot)
     }
 
-    return {
-        full,
-        addedOrChanged,
-        deleted,
-        changedFacets: full
-            ? [...CORPUS_PROJECTION_FACETS]
-            : CORPUS_PROJECTION_FACETS.filter(facet =>
-                indexChangedFacets.includes(facet) ||
-                getChangedCorpusProjectionFacets([...addedOrChanged, ...deleted]).includes(facet)
-            ),
-        prefetch
+    const pathFacets    = getChangedCorpusProjectionFacets([...addedOrChanged, ...deleted]),
+          changedFacets = CORPUS_PROJECTION_FACETS.filter(facet =>
+              full || indexChangedFacets.includes(facet) || pathFacets.includes(facet)
+          ),
+          changesByFacet = {};
+
+    if (!full) {
+        for (const facet of changedFacets) {
+            changesByFacet[facet] = facetChanges(facet, {addedOrChanged, deleted, previousIndex, projectedIndex})
+        }
     }
+
+    return {full, addedOrChanged, deleted, changedFacets, prefetch, changesByFacet}
 }
 
 /**
@@ -439,7 +479,7 @@ export async function runCoreCorpusProjectionCycle({
             return {status: 'up-to-date', headRevision, receipt}
         }
 
-        const materialization = await materializeCoreCorpusRevision({
+        const {changesByFacet, ...materialization} = await materializeCoreCorpusRevision({
             full,
             baseRevision    : receipt.materializedCorpusRevision,
             headRevision,
@@ -483,6 +523,7 @@ export async function runCoreCorpusProjectionCycle({
         for (const facet of changedFacets) {
             try {
                 const options = {
+                    changes          : changesByFacet[facet] ?? null,
                     contentRoot      : config.materializedRoot,
                     projectionContext: {
                         owner         : CORPUS_PROJECTION_OWNER,

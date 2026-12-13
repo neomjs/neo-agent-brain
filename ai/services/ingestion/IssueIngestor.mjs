@@ -1,8 +1,10 @@
-import fs        from 'fs';
-import path      from 'path';
-import * as yaml from 'js-yaml';
-import crypto    from 'crypto';
-import Base      from 'neo.mjs/src/core/Base.mjs';
+import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {isDeepStrictEqual}         from 'node:util';
+import fs                          from 'fs';
+import path                        from 'path';
+import * as yaml                   from 'js-yaml';
+import crypto                      from 'crypto';
+import Base                        from 'neo.mjs/src/core/Base.mjs';
 import {
     Memory_Config as aiConfig,
     Memory_GraphService as GraphService,
@@ -17,6 +19,104 @@ import {
 
 const PULL_GAP_LABELS              = Object.freeze(['KB_GAP', 'TOOLING_GAP', 'RETROSPECTIVE']);
 const ANCHORED_ISSUE_EDGE_TYPE_SET = new Set(ANCHORED_ISSUE_EDGE_TYPES);
+
+/**
+ * @summary Select only members of changed identities, including surviving archive siblings.
+ * A move deletes a path, not necessarily its node. The same census feeds comparison and cleanup.
+ * @param {String} contentRoot Local materialization.
+ * @param {String} facet Which provider paths to consider.
+ * @param {Object} options Optional Git delta and strict/reconciliation policy.
+ * @returns {Promise<Object>} Files, identity map, persisted shared records and optional id scope.
+ */
+async function projectionInputs(contentRoot, facet, {changes, strict, reconcile}) {
+    const prefix   = {issues: 'issue', pulls: 'pr', discussions: 'discussion'}[facet],
+          labels   = {issues: ['ISSUE'], pulls: ['PULL_REQUEST', ...PULL_GAP_LABELS], discussions: ['DISCUSSION']}[facet],
+          indexMap = changes?.index ?? await loadIndexMap(contentRoot, facet),
+          scope    = changes ? new Set() : null,
+          files    = [],
+          idOf     = file => indexMap.get(file) ?? path.posix.basename(file, '.md').replace(`${prefix}-`, '');
+
+    if (changes) {
+        const updated = new Set(changes.addedOrChanged);
+        for (const file of [...updated, ...changes.deleted]) {
+            if (!(file.startsWith(facet + '/') || file.startsWith('archive/' + facet + '/')) ||
+                file.includes('\\') || path.posix.normalize(file) !== file) {
+                throw new Error(`Invalid ${facet} projection path`)
+            }
+            if (!file.endsWith('.md')) continue;
+            const oldId = changes.previousIds?.get(file) ?? idOf(file);
+
+            scope.add(`${prefix}-${oldId}`);
+            if (updated.has(file)) scope.add(`${prefix}-${idOf(file)}`)
+        }
+    }
+
+    // A deleted path can expose a survivor. Discussions may have unindexed archive
+    // siblings even on edits. Enumerate names for these cases, then read the affected ids.
+    if (!changes || facet === 'discussions' || changes.deleted.length) {
+        for (const folder of [facet, `archive/${facet}`]) {
+            const target = path.resolve(contentRoot, folder);
+            try {
+                if (!fs.existsSync(target)) continue;
+                for (const entry of await fs.promises.readdir(target, {recursive: true})) {
+                    if (typeof entry !== 'string' || !entry.endsWith('.md')) continue;
+                    const file = folder + '/' + entry.split(path.sep).join('/');
+
+                    if (!scope || scope.has(`${prefix}-${idOf(file)}`)) files.push(path.resolve(contentRoot, file))
+                }
+            } catch (error) {
+                if (strict) throw error;
+                logger.warn(`[IssueIngestor] Error reading ${target}`, error)
+            }
+        }
+    } else {
+        for (const file of changes.addedOrChanged) {
+            if (file.endsWith('.md')) files.push(path.resolve(contentRoot, file))
+        }
+    }
+
+    const persisted = reconcile ? GraphService.listSharedNodeRecordsByLabels(labels, scope) : [];
+    return {files, indexMap, scope, existing: new Map(persisted.map(node => [readNodeField(node, 'id'), node]))}
+}
+
+/**
+ * @summary A facet receipt advances freshness. Per-row revisions record the last material change.
+ * Compare only keys the producer writes, as GraphService preserves other writers' properties.
+ * @param {Map} existing Persisted rows for this facet or delta.
+ * @param {Object} data GraphService node input.
+ */
+function projectNode(existing, data) {
+    const current                                           = existing.get(data.id),
+          stored                                            = readNodeField(current, 'properties') || {},
+          {name, description, state, updatedAt, properties} = data,
+          values                                            = {name, description, state, updatedAt, ...properties};
+
+    if (readNodeField(current, 'label') === data.type && Object.entries(values).every(([key, value]) => {
+        if (value === undefined) return true;
+        if (key === 'corpusProjectionSourceRevision') return Boolean(stored[key]);
+        const normalize = input => input instanceof Date ? input.toISOString() : input;
+        return isDeepStrictEqual(normalize(stored[key]), normalize(value))
+    })) return;
+
+    GraphService.upsertNode(data)
+}
+
+/**
+ * @summary Replaying structural evidence should not reinforce an existing edge.
+ * @param {Boolean} reconcile Running the receipt-bound projection.
+ * @param {String} source Source node.
+ * @param {String} target Target node.
+ * @param {String} type Relationship.
+ * @param {Number} weight Creation weight.
+ * @param {Object} [properties] Structural evidence.
+ */
+function projectLink(reconcile, source, target, type, weight, properties) {
+    if (reconcile) {
+        GraphService.ensureStructuralEdge(source, target, type, weight, properties)
+    } else {
+        GraphService.linkNodes(source, target, type, weight, properties)
+    }
+}
 
 /**
  * @summary Loads the source revision's exact path→provider-id map for one corpus facet.
@@ -39,7 +139,7 @@ const loadIndexMap = async (contentRoot, type) => {
 
     for (const entry of entries) {
         if (entry.path) {
-            map.set(path.normalize(entry.path), entry.id);
+            map.set(path.normalize(entry.path).split(path.sep).join('/'), entry.id);
         }
     }
 
@@ -78,6 +178,18 @@ function normalizeProjectionContext(value, required = false) {
         sourceRef       : value.sourceRef.trim(),
         sourceRevision  : value.sourceRevision
     }
+}
+
+/**
+ * @summary Update unstamped or differently owned vectors, leaving revision-only drift to the receipt.
+ * @param {Object} metadata Stored vector metadata.
+ * @param {Object} incoming Projection stamp.
+ * @returns {Boolean}
+ */
+function needsProjectionStamp(metadata, incoming) {
+    return Object.entries(incoming).some(([key, value]) =>
+        key === 'corpusProjectionSourceRevision' ? !metadata[key] : metadata[key] !== value
+    )
 }
 
 /**
@@ -123,7 +235,8 @@ function isProjectionOwnedMetadata(metadata, projectionContext) {
  * @param {Set<String>} options.expectedGraphNodeIds Exact structural ids produced by the materialized facet.
  * @param {Set<String>} [options.expectedVectorIds=options.expectedGraphNodeIds] Exact semantic ids
  * retained by the materialized facet; CLOSED issues deliberately drop out here while their graph row remains.
- * @param {String[]} options.graphLabels Structural labels owned by the facet.
+ * @param {Map} options.existing Persisted graph rows in scope.
+ * @param {Set<String>|null} options.scope Delta identities, or null for a full census.
  * @param {Function} options.isOwnedGraphNode Predicate excluding foreign nodes sharing a label.
  * @param {Object|null} [options.nodesCollection=null] Graph-vector collection.
  * @param {String|null} [options.vectorType=null] Vector metadata type owned by the facet.
@@ -134,15 +247,15 @@ function isProjectionOwnedMetadata(metadata, projectionContext) {
 async function reconcileProjectionFacet({
     expectedGraphNodeIds,
     expectedVectorIds = expectedGraphNodeIds,
-    graphLabels,
+    existing,
+    scope,
     isOwnedGraphNode,
     nodesCollection = null,
     vectorType = null,
     vectorIdPattern = null,
     projectionContext
 }) {
-    const persistedNodes  = GraphService.listSharedNodeRecordsByLabels(graphLabels);
-    const removedGraphIds = persistedNodes
+    const removedGraphIds = [...existing.values()]
         .filter(node =>
             isOwnedGraphNode(node) &&
             isProjectionOwnedMetadata(readNodeField(node, 'properties'), projectionContext)
@@ -152,9 +265,10 @@ async function reconcileProjectionFacet({
 
     let removedVectorIds = [];
 
-    if (nodesCollection && vectorType) {
+    const candidates = scope && [...scope].filter(id => !expectedVectorIds.has(id));
+    if (nodesCollection && vectorType && (!candidates || candidates.length)) {
         const result = await nodesCollection.get({
-            where  : {type: vectorType},
+            ...(candidates ? {ids: candidates} : {where: {type: vectorType}}),
             include: ['metadatas']
         });
 
@@ -163,13 +277,14 @@ async function reconcileProjectionFacet({
 
         removedVectorIds = ids.filter((id, index) =>
             typeof id === 'string' &&
+            (!scope || scope.has(id) && metadatas[index]?.type === vectorType) &&
             (!vectorIdPattern || vectorIdPattern.test(id)) &&
             isProjectionOwnedMetadata(metadatas[index], projectionContext) &&
             !expectedVectorIds.has(id)
         )
     }
 
-    GraphService.removeNodes(removedGraphIds);
+    if (removedGraphIds.length) GraphService.removeNodes(removedGraphIds);
 
     if (removedVectorIds.length > 0) {
         await nodesCollection.delete({ids: removedVectorIds})
@@ -284,44 +399,23 @@ class IssueIngestor extends Base {
      * projection receipt can advance only after error-free completion.
      * @param {Boolean} [options.reconcile=false] True deletes source-absent ISSUE rows/vectors.
      * @param {Object|null} [options.projectionContext=null] Exact source identity stamped on produced rows.
+     * @param {Object|null} [options.changes=null] Relative addedOrChanged and deleted paths, with optional previousIds and index maps.
      * @returns {Promise<Object[]>} Returns only the OPEN issues for synthesis.
      */
     async ingestIssueStates({
         contentRoot,
         strict = false,
         reconcile = false,
+        changes = null,
         projectionContext = null
     } = {}) {
         contentRoot       = this.#resolveContentRoot(contentRoot, 'ingestIssueStates');
         projectionContext = normalizeProjectionContext(projectionContext, reconcile);
-        const projectionMetadata = getProjectionMetadata(projectionContext);
-        const targetPaths        = [
-            path.resolve(contentRoot, 'issues'),
-            path.resolve(contentRoot, 'archive/issues')
-        ];
-
-        const filesRaw = [];
-        for (const targetPath of targetPaths) {
-            try {
-                if (fs.existsSync(targetPath)) {
-                    const files = await fs.promises.readdir(targetPath, { recursive: true });
-                    filesRaw.push(...files.filter(f => typeof f === 'string' && f.endsWith('.md')).map(f => path.join(targetPath, f)));
-                }
-            } catch (e) {
-                if (strict) throw e;
-                logger.warn(`[IssueIngestor] Error reading issues from ${targetPath}`, e);
-            }
-        }
-
-        if (filesRaw.length === 0 && !reconcile) {
-            return [];
-        }
-
-        const files        = filesRaw;
+        const projectionMetadata                 = getProjectionMetadata(projectionContext),
+              {files, indexMap, existing, scope} = await projectionInputs(contentRoot, 'issues', {changes, strict, reconcile});
+        if (files.length === 0 && !reconcile) return [];
         const openIssues   = [];
         const parsedIssues = [];
-
-        const indexMap = await loadIndexMap(contentRoot, 'issues');
 
         let nodesCollection = null;
         if (StorageRouter) {
@@ -330,20 +424,21 @@ class IssueIngestor extends Base {
 
         // Pass 1: Upsert all nodes
         for (const filePath of files) {
+            await yieldTurn();
             const content = await fs.promises.readFile(filePath, 'utf8');
             const match   = content.match(/^---\n([\s\S]*?)\n---/);
             if (match) {
                 try {
                     const meta = yaml.load(match[1]);
                     if (meta && meta.state) {
-                        const relativeToContent = path.relative(contentRoot, filePath);
+                        const relativeToContent = path.relative(contentRoot, filePath).split(path.sep).join('/');
                         let   id                = indexMap.get(relativeToContent);
                         if (id === undefined) {
                             id = meta.id || path.basename(filePath).replace(/\.md$/, '').replace(/^issue-/, '');
                         }
                         const issueId = 'issue-' + id;
 
-                        GraphService.upsertNode({
+                        projectNode(existing, {
                             id        : issueId,
                             type      : 'ISSUE',
                             name      : meta.title || issueId,
@@ -375,39 +470,40 @@ class IssueIngestor extends Base {
         };
 
         for (const { issueId, meta, content, filePath } of parsedIssues) {
+            await yieldTurn();
             try {
                 if (meta.parentIssue) {
                     const parentId = extractIssueId(meta.parentIssue);
-                    if (parentId && GraphService.db.nodes.get(parentId)) GraphService.linkNodes(parentId, issueId, 'PARENT_OF', 1.0);
+                    if (parentId && (reconcile || GraphService.db.nodes.get(parentId))) projectLink(reconcile, parentId, issueId, 'PARENT_OF', 1.0);
                 }
 
                 if (Array.isArray(meta.subIssues)) {
                     meta.subIssues.forEach(sub => {
                         const subId = extractIssueId(sub);
-                        if (subId && GraphService.db.nodes.get(subId)) GraphService.linkNodes(issueId, subId, 'PARENT_OF', 1.0);
+                        if (subId && (reconcile || GraphService.db.nodes.get(subId))) projectLink(reconcile, issueId, subId, 'PARENT_OF', 1.0);
                     });
                 }
 
                 if (Array.isArray(meta.blockedBy)) {
                     meta.blockedBy.forEach(blocker => {
                         const blockerId = extractIssueId(blocker);
-                        if (blockerId && GraphService.db.nodes.get(blockerId)) GraphService.linkNodes(blockerId, issueId, 'BLOCKS', 1.0);
+                        if (blockerId && (reconcile || GraphService.db.nodes.get(blockerId))) projectLink(reconcile, blockerId, issueId, 'BLOCKS', 1.0);
                     });
                 }
 
                 if (Array.isArray(meta.blocking)) {
                     meta.blocking.forEach(blocked => {
                         const blockedId = extractIssueId(blocked);
-                        if (blockedId && GraphService.db.nodes.get(blockedId)) GraphService.linkNodes(issueId, blockedId, 'BLOCKS', 1.0);
+                        if (blockedId && (reconcile || GraphService.db.nodes.get(blockedId))) projectLink(reconcile, issueId, blockedId, 'BLOCKS', 1.0);
                     });
                 }
 
                 if (meta.state === 'OPEN') {
                     GraphService.db.getAdjacentNodes(issueId, 'both');
 
-                    const anchoredEdges = GraphService.db.edges.items.filter(
-                        e => (e.source === issueId || e.target === issueId) && ANCHORED_ISSUE_EDGE_TYPE_SET.has(e.type)
-                    );
+                    const {edges}       = GraphService.db,
+                          anchoredEdges = [...new Set([...edges.getByIndex('source', issueId), ...edges.getByIndex('target', issueId)])]
+                              .filter(edge => ANCHORED_ISSUE_EDGE_TYPE_SET.has(edge.type) && edge.properties?.weight !== 1);
                     if (anchoredEdges.length > 0) {
                         anchoredEdges.forEach(e => {
                             (e.properties ||= {}).weight = 1.0;
@@ -426,14 +522,13 @@ class IssueIngestor extends Base {
                         let   needsEmbedding = true;
 
                         try {
-                            const existing = await nodesCollection.get({ ids: [issueId], include: ['metadatas'] });
-                            if (existing && existing.ids.length > 0) {
-                                const exMeta = existing.metadatas[0] || {};
+                            const vector = await nodesCollection.get({ ids: [issueId], include: ['metadatas'] });
+                            if (vector && vector.ids.length > 0) {
+                                const exMeta = vector.metadatas[0] || {};
                                 if (exMeta.hash === contentHash) {
                                     needsEmbedding = false;
 
-                                    if (projectionContext && Object.entries(projectionMetadata)
-                                        .some(([key, value]) => exMeta[key] !== value)) {
+                                    if (projectionContext && needsProjectionStamp(exMeta, projectionMetadata)) {
                                         await nodesCollection.update({
                                             ids      : [issueId],
                                             metadatas: [{...exMeta, hash: contentHash, title: meta.title, type: 'ISSUE', ...projectionMetadata}]
@@ -474,7 +569,8 @@ class IssueIngestor extends Base {
             await reconcileProjectionFacet({
                 expectedGraphNodeIds: new Set(parsedIssues.map(item => item.issueId)),
                 expectedVectorIds   : new Set(openIssues.map(item => item.issueId)),
-                graphLabels         : ['ISSUE'],
+                existing,
+                scope,
                 isOwnedGraphNode(node) {
                     return /^issue-\d+$/.test(readNodeField(node, 'id'))
                 },
@@ -496,41 +592,26 @@ class IssueIngestor extends Base {
      * @param {Boolean} [options.strict=false] True rejects directory/frontmatter errors for truthful facet completion.
      * @param {Boolean} [options.reconcile=false] True deletes source-absent DISCUSSION rows/vectors.
      * @param {Object|null} [options.projectionContext=null] Exact source identity stamped on produced rows.
+     * @param {Object|null} [options.changes=null] Relative addedOrChanged and deleted paths, with optional previousIds and index maps.
      * @returns {Promise<void>}
      */
     async ingestDiscussionStates({
         contentRoot,
         strict = false,
         reconcile = false,
+        changes = null,
         projectionContext = null
     } = {}) {
         contentRoot       = this.#resolveContentRoot(contentRoot, 'ingestDiscussionStates');
         projectionContext = normalizeProjectionContext(projectionContext, reconcile);
-        const projectionMetadata = getProjectionMetadata(projectionContext);
-        const targetPaths        = [
-            path.resolve(contentRoot, 'discussions'),
-            path.resolve(contentRoot, 'archive/discussions')
-        ];
-
-        const files = [];
-        for (const targetPath of targetPaths) {
-            try {
-                if (fs.existsSync(targetPath)) {
-                    const items = await fs.promises.readdir(targetPath, { recursive: true });
-                    files.push(...items.filter(f => typeof f === 'string' && f.endsWith('.md')).map(f => path.join(targetPath, f)));
-                }
-            } catch (e) {
-                if (strict) throw e;
-                logger.warn(`[IssueIngestor] Error reading discussions from ${targetPath}`, e);
-            }
-        }
-
-        const indexMap = await loadIndexMap(contentRoot, 'discussions');
+        const projectionMetadata                 = getProjectionMetadata(projectionContext),
+              {files, indexMap, existing, scope} = await projectionInputs(contentRoot, 'discussions', {changes, strict, reconcile});
 
         const nodesCollection = await StorageRouter.getGraphCollection();
         const discussions     = new Map();
 
         for (const filePath of files) {
+            await yieldTurn();
             const content = await fs.promises.readFile(filePath, 'utf8');
             const match   = content.match(/^---\n([\s\S]*?)\n---/);
             if (!match) {
@@ -550,7 +631,7 @@ class IssueIngestor extends Base {
                 continue;
             }
 
-            const relativeToContent = path.relative(contentRoot, filePath);
+            const relativeToContent = path.relative(contentRoot, filePath).split(path.sep).join('/');
             const indexedId         = indexMap.get(relativeToContent);
             const id                = indexedId === undefined
                 ? meta.number || path.basename(filePath).replace(/\.md$/, '').replace(/^discussion-/, '')
@@ -561,7 +642,7 @@ class IssueIngestor extends Base {
                 content,
                 discussionId,
                 filePath,
-                isArchived   : relativeToContent.startsWith(`archive${path.sep}discussions${path.sep}`),
+                isArchived   : relativeToContent.startsWith('archive/discussions/'),
                 isIndexedPath: indexedId !== undefined,
                 meta,
                 updatedAtMs
@@ -573,6 +654,7 @@ class IssueIngestor extends Base {
         }
 
         for (const {content, discussionId, meta} of discussions.values()) {
+            await yieldTurn();
             // DiscussionSyncer emits lifecycle metadata; Golden Path OPEN filtering relies on graph state.
             const
                 closed                          = meta.closed === true,
@@ -585,7 +667,7 @@ class IssueIngestor extends Base {
                 routingDispositionReason        = routingProjection.reason,
                 routingDispositionEvidence      = routingProjection.evidence;
 
-            GraphService.upsertNode({
+            projectNode(existing, {
                 id        : discussionId,
                 type      : 'DISCUSSION',
                 name      : meta.title || discussionId,
@@ -621,14 +703,13 @@ class IssueIngestor extends Base {
                     .digest('hex');
             let needsEmbedding = true;
 
-            const existing = await nodesCollection.get({ ids: [discussionId], include: ['metadatas'] });
-            if (existing && existing.ids.length > 0) {
-                const exMeta = existing.metadatas[0] || {};
+            const vector = await nodesCollection.get({ ids: [discussionId], include: ['metadatas'] });
+            if (vector && vector.ids.length > 0) {
+                const exMeta = vector.metadatas[0] || {};
                 if (exMeta.hash === contentHash) {
                     needsEmbedding = false;
 
-                    if (projectionContext && Object.entries(projectionMetadata)
-                        .some(([key, value]) => exMeta[key] !== value)) {
+                    if (projectionContext && needsProjectionStamp(exMeta, projectionMetadata)) {
                         await nodesCollection.update({
                             ids      : [discussionId],
                             metadatas: [{
@@ -669,7 +750,8 @@ class IssueIngestor extends Base {
         if (reconcile) {
             await reconcileProjectionFacet({
                 expectedGraphNodeIds: new Set(discussions.keys()),
-                graphLabels         : ['DISCUSSION'],
+                existing,
+                scope,
                 isOwnedGraphNode(node) {
                     return /^discussion-\d+$/.test(readNodeField(node, 'id'))
                 },
@@ -691,46 +773,31 @@ class IssueIngestor extends Base {
      * @param {Boolean} [options.strict=false] True rejects directory/frontmatter errors for truthful facet completion.
      * @param {Boolean} [options.reconcile=false] True deletes source-absent PR and PR-gap graph rows.
      * @param {Object|null} [options.projectionContext=null] Exact source identity stamped on produced rows.
+     * @param {Object|null} [options.changes=null] Relative addedOrChanged and deleted paths, with optional previousIds and index maps.
      * @returns {Promise<void>}
      */
     async ingestPullRequestFeedback({
         contentRoot,
         strict = false,
         reconcile = false,
+        changes = null,
         projectionContext = null
     } = {}) {
         contentRoot       = this.#resolveContentRoot(contentRoot, 'ingestPullRequestFeedback');
         projectionContext = normalizeProjectionContext(projectionContext, reconcile);
-        const projectionMetadata = getProjectionMetadata(projectionContext);
-        const targetPaths        = [
-            path.resolve(contentRoot, 'pulls'),
-            path.resolve(contentRoot, 'archive/pulls')
-        ];
-
-        const files = [];
-        for (const targetPath of targetPaths) {
-            try {
-                if (fs.existsSync(targetPath)) {
-                    const items = fs.readdirSync(targetPath, { recursive: true });
-                    files.push(...items.filter(f => typeof f === 'string' && f.endsWith('.md')).map(f => path.join(targetPath, f)));
-                }
-            } catch (e) {
-                if (strict) throw e;
-                logger.warn(`[IssueIngestor] Error reading pull requests from ${targetPath}`, e);
-            }
-        }
-
-        const indexMap        = await loadIndexMap(contentRoot, 'pulls');
+        const projectionMetadata                 = getProjectionMetadata(projectionContext),
+              {files, indexMap, existing, scope} = await projectionInputs(contentRoot, 'pulls', {changes, strict, reconcile});
         const expectedNodeIds = new Set();
 
         for (const filePath of files) {
-            const content = fs.readFileSync(filePath, 'utf8');
+            await yieldTurn();
+            const content = await fs.promises.readFile(filePath, 'utf8');
             const match   = content.match(/^---\n([\s\S]*?)\n---/);
             if (match) {
                 try {
                     const meta = yaml.load(match[1]);
                     if (meta) {
-                        const relativeToContent = path.relative(contentRoot, filePath);
+                        const relativeToContent = path.relative(contentRoot, filePath).split(path.sep).join('/');
                         let   id                = indexMap.get(relativeToContent);
                         if (id === undefined) {
                             id = meta.number || path.basename(filePath).replace(/\.md$/, '').replace(/^pr-/, '');
@@ -739,7 +806,7 @@ class IssueIngestor extends Base {
                         expectedNodeIds.add(prId);
 
                         // Upsert the PR node structurally
-                        GraphService.upsertNode({
+                        projectNode(existing, {
                             id        : prId,
                             type      : 'PULL_REQUEST',
                             name      : meta.title || prId,
@@ -768,7 +835,7 @@ class IssueIngestor extends Base {
                                 expectedNodeIds.add(gapNodeId);
 
                                 // Upsert Gap Node
-                                GraphService.upsertNode({
+                                projectNode(existing, {
                                     id: gapNodeId,
                                     type: gapType,
                                     name: `${gapType} from PR #${id}`,
@@ -781,10 +848,10 @@ class IssueIngestor extends Base {
                                 });
 
                                 // Create Hebbian edges
-                                GraphService.linkNodes(gapNodeId, prId, 'DISCOVERED_IN', 1.0, {
+                                projectLink(reconcile, gapNodeId, prId, 'DISCOVERED_IN', 1.0, {
                                     justification: `Extracted from PR #${id} feedback.`
                                 });
-                                GraphService.linkNodes(prId, gapNodeId, 'EVALUATED_BY', 1.0, {
+                                projectLink(reconcile, prId, gapNodeId, 'EVALUATED_BY', 1.0, {
                                     justification: `Gap evaluated during PR #${id} review.`
                                 });
 
@@ -799,7 +866,7 @@ class IssueIngestor extends Base {
                             const issueNodeId = `issue-${issueNumber}`;
 
                             // Create Hebbian edge for PR resolving Issue
-                            GraphService.linkNodes(prId, issueNodeId, 'RESOLVES', 1.0, {
+                            projectLink(reconcile, prId, issueNodeId, 'RESOLVES', 1.0, {
                                 justification: `PR #${id} explicitly resolves Issue #${issueNumber}.`
                             });
 
@@ -816,7 +883,8 @@ class IssueIngestor extends Base {
         if (reconcile) {
             await reconcileProjectionFacet({
                 expectedGraphNodeIds: expectedNodeIds,
-                graphLabels         : ['PULL_REQUEST', ...PULL_GAP_LABELS],
+                existing,
+                scope,
                 isOwnedGraphNode(node) {
                     const
                         id         = readNodeField(node, 'id'),
