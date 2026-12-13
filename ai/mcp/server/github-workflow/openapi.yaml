@@ -398,7 +398,7 @@ paths:
       x-annotations:
         readOnlyHint: true
       description: |
-        Retrieves the conversation (title, body, comments) for a pull request OR an issue.
+        Retrieves the conversation (title, body, comments, reviews) for a pull request OR an issue.
         Supply exactly one of `pr_number` or `issue_number`. The default
         `projection: conversation` preserves the existing response shape.
 

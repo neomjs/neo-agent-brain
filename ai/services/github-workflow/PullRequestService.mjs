@@ -3565,8 +3565,16 @@ class PullRequestService extends Base {
         };
 
         try {
-            const query = dependencies.query || GraphqlService.query.bind(GraphqlService);
-            const data  = await query(GET_CONVERSATION, variables);
+            const query  = dependencies.query || GraphqlService.query.bind(GraphqlService);
+            const data   = await query(GET_CONVERSATION, variables);
+            const scoped = isSelectorPresent(comment_id) || isSelectorPresent(since_comment_id) || (typeof last_n === 'number' && last_n > 0);
+
+            // A comment-scoped read answers exactly as before: reviews are omitted before trust
+            // projection so neither the payload nor `contentTrust` carries review signals.
+            if (scoped) {
+                delete data.repository.pullRequest?.reviews;
+            }
+
             // Trust-project at the read boundary: every authored node gains `authorTrust`,
             // untrusted-author bodies are defanged, the root carries a `contentTrust` summary.
             // Applied before selector filtering so all return paths inherit projected nodes.
@@ -3608,11 +3616,7 @@ class PullRequestService extends Base {
             // Scoped paths narrow the comments AND drop the parent body: asking for one comment out
             // of a long thread previously cost the whole head. Unscoped calls above are unchanged.
             return omitScopedBody({
-                ...pullRequest,
-                comments: {
-                    ...pullRequest.comments,
-                    nodes: filtered
-                }
+                ...pullRequest, comments: {...pullRequest.comments, nodes: filtered}
             });
         } catch (error) {
             logger.error(`Error getting conversation for ${target.fullName} PR #${pr_number} via GraphQL:`, error);

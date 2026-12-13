@@ -36,6 +36,25 @@ export const GET_CONVERSATION = `
             createdAt
           }
         }
+        reviews(last: 5) {
+          totalCount
+          nodes {
+            id
+            databaseId
+            authorAssociation
+            url
+            state
+            submittedAt
+            body
+            author {
+              login
+              ... on User { databaseId }
+            }
+            commit {
+              oid
+            }
+          }
+        }
       }
     }
   }

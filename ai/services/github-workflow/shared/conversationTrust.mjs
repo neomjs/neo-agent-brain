@@ -140,6 +140,18 @@ export function projectConversationTrust(conversation, {trustByLogin, collaborat
         }
     }
 
+    if (Array.isArray(conversation.reviews?.nodes)) {
+        projected.reviews = {
+            ...conversation.reviews,
+            nodes: conversation.reviews.nodes.map(review => {
+                const path          = `review:${review?.id || 'unknown'}`;
+                const projectedReview = projectNode(review, ctx, path);
+
+                return projectedReview
+            })
+        }
+    }
+
     projected.contentTrust = summary;
 
     return projected

@@ -1861,6 +1861,23 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — getConvers
         }
     };
 
+    const REVIEW_OUTSIDE = {
+        id               : 'PRR_outside1',
+        databaseId       : 44001122,
+        authorAssociation: 'CONTRIBUTOR',
+        url              : 'https://github.com/neomjs/neo-agent-brain/pull/10272#pullrequestreview-44001122',
+        state            : 'CHANGES_REQUESTED',
+        submittedAt      : '2026-04-24T02:00:00Z',
+        body             : 'Please tighten this guard. More context: https://arkforge.tech/review',
+        author           : {login: 'desiorac'},
+        commit           : {oid: 'c0ffee'}
+    };
+
+    const PR_WITH_REVIEWS = {
+        ...PR_FIXTURE,
+        reviews: {totalCount: 1, nodes: [REVIEW_OUTSIDE]}
+    };
+
     test.beforeAll(async () => {
         GraphqlService      = (await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs')).default;
         PullRequestService  = (await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs')).default;
@@ -1903,6 +1920,48 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — getConvers
 
         expect(result.title).toBe('Test PR');
         expect(result.comments.nodes).toHaveLength(4);
+    });
+
+    test('an unscoped PR read returns reviews with link, state, author, commit and trust (#2373)', async () => {
+        let capturedQuery;
+
+        GraphqlService.query = async query => {
+            capturedQuery = query;
+            return {repository: {pullRequest: structuredClone(PR_WITH_REVIEWS)}};
+        };
+
+        const result = await PullRequestService.getConversation({pr_number: 10272});
+
+        expect(capturedQuery).toContain('reviews(last: 5)');
+
+        const reviewsQuery = capturedQuery.slice(capturedQuery.indexOf('reviews(last: 5)'));
+
+        expect(reviewsQuery).toMatch(/^\s+id$/m);
+        expect(reviewsQuery).toContain('databaseId');
+        expect(reviewsQuery).toContain('authorAssociation');
+
+        const [review] = result.reviews.nodes;
+
+        expect(result.reviews.totalCount).toBe(1);
+        expect(review.url).toBe(REVIEW_OUTSIDE.url);
+        expect(review.state).toBe('CHANGES_REQUESTED');
+        expect(review.submittedAt).toBe(REVIEW_OUTSIDE.submittedAt);
+        expect(review.author).toEqual({login: 'desiorac'});
+        expect(review.commit).toEqual({oid: 'c0ffee'});
+        expect(review.authorTrust).toBe('external');
+        expect(review.body).toContain('[QUARANTINED_URL: arkforge.tech]');
+    });
+
+    test('comment-scoped PR reads omit reviews and their trust signals, matching pre-#2373 output (AC-3)', async () => {
+        for (const selector of [{comment_id: 'IC_a1111'}, {since_comment_id: 'IC_b2222'}, {last_n: 2}]) {
+            GraphqlService.query = async () => ({repository: {pullRequest: structuredClone(PR_WITH_REVIEWS)}});
+
+            const result = await PullRequestService.getConversation({pr_number: 10272, ...selector});
+
+            expect(result.reviews, JSON.stringify(selector)).toBeUndefined();
+            expect(result.contentTrust.signals, JSON.stringify(selector)).toEqual([]);
+            expect(result.contentTrust.quarantined, JSON.stringify(selector)).toBe(0);
+        }
     });
 
     test('comment_id accepts every spelling, and a scoped request omits the PR body (#17142)', async () => {
