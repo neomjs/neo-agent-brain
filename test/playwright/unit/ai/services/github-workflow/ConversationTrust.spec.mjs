@@ -163,7 +163,8 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
         expect(projected.contentTrust.signals.map(signal => signal.at)).toContain('review:PRR_outside');
 
         expect(member.authorTrust).toBe(TRUST_TIERS.REPO_TRUSTED);
-        expect(member.body).toBe('Receipt: https://github.com/neomjs/neo-agent-brain/pull/10272')
+        expect(member.body).toBe('Receipt: https://github.com/neomjs/neo-agent-brain/pull/10272');
+        expect(projected.contentTrust.signals.map(signal => signal.at)).not.toContain('review:PRR_member')
     });
 
     test('stealth-intent signals surface on the summary with a node path', () => {

@@ -1933,7 +1933,12 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — getConvers
         const result = await PullRequestService.getConversation({pr_number: 10272});
 
         expect(capturedQuery).toContain('reviews(last: 5)');
-        expect(capturedQuery).toMatch(/reviews\(last: 5\)[\s\S]*authorAssociation/);
+
+        const reviewsQuery = capturedQuery.slice(capturedQuery.indexOf('reviews(last: 5)'));
+
+        expect(reviewsQuery).toMatch(/^\s+id$/m);
+        expect(reviewsQuery).toContain('databaseId');
+        expect(reviewsQuery).toContain('authorAssociation');
 
         const [review] = result.reviews.nodes;
 
