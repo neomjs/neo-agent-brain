@@ -266,29 +266,160 @@ test('projectOpenWork distinguishes incomplete evidence (empty or partial seed) 
     });
     const now = () => Date.parse(at(21));
 
-    // 1. Fully unbound plane: team PR positive control survives; outside PRs withheld with partial coverage + reason
+    // 1. Fully unbound plane: team PR + all approved merge-ready outside PRs stay visible to the operator,
+    //    with unverifiable outside PRs marked on the row while keeping strict autonomous holder ('unknown') and partial coverage
     const unbound = projectOpenWork(immutableSnapshot, {now, seatFamilies: {}, unclassifiedSeats: []});
-    expect(unbound.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`]);
+    expect(unbound.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`, `${REPO}#11`, `${REPO}#12`, `${REPO}#13`]);
+    expect(unbound.awaitingMerge[0].familyVerification).toBeUndefined();
+    expect(unbound.awaitingMerge[0].holder.role).toBe('operator');
+    for (const item of unbound.awaitingMerge.slice(1)) {
+        expect(item.familyVerification).toBe('unverifiable');
+        expect(item.holder.role).toBe('unknown')
+    }
     expect(unbound.coverage).toBe('partial');
     expect(unbound.reason).toContain('seat model families unavailable');
 
-    // 2. Partial seed (non-empty map, Euclid bound, Julia still unbound, Preview unclassified): Euclid-approved item joins team control, while Julia-approved item keeps coverage partial
+    // 2. Partial seed (non-empty map, Euclid bound, Julia still unbound, Preview unclassified):
+    //    team + Euclid verified, Julia visible-but-unverifiable (autonomous holder stays rotation), Preview excluded
     const partialSeed = projectOpenWork(immutableSnapshot, {
         now,
         seatFamilies     : {'@neo-gpt-euclid': 'gpt'},
         unclassifiedSeats: ['@neo-preview']
     });
-    expect(partialSeed.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`, `${REPO}#12`]);
+    expect(partialSeed.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`, `${REPO}#11`, `${REPO}#12`]);
+    expect(partialSeed.awaitingMerge.find(item => item.number === 10).familyVerification).toBeUndefined();
+    expect(partialSeed.awaitingMerge.find(item => item.number === 12).familyVerification).toBeUndefined();
+    expect(partialSeed.awaitingMerge.find(item => item.number === 11)).toMatchObject({
+        familyVerification: 'unverifiable',
+        holder            : {role: 'rotation', kind: 'review', ids: []}
+    });
     expect(partialSeed.coverage).toBe('partial');
     expect(partialSeed.reason).toContain('seat model families unavailable');
 
-    // 3. Fully seeded plane: team + Euclid + Julia items enter awaitingMerge; unclassified-reviewer item (@neo-preview) stays out while coverage is complete
+    // 3. Fully seeded plane: team + Euclid + Julia items enter awaitingMerge cleanly; unclassified-reviewer item (@neo-preview) stays out while coverage is complete
     const fullySeeded = projectOpenWork(immutableSnapshot, {
         now,
         seatFamilies     : {'@neo-gpt-euclid': 'gpt', '@neo-gemini-julia': 'gemini'},
         unclassifiedSeats: ['@neo-preview']
     });
     expect(fullySeeded.awaitingMerge.map(item => `${item.repo}#${item.number}`)).toEqual([`${REPO}#10`, `${REPO}#11`, `${REPO}#12`]);
+    expect(fullySeeded.awaitingMerge.every(item => item.familyVerification === undefined)).toBe(true);
     expect(fullySeeded.coverage).toBe('complete');
     expect(fullySeeded.reason).toBeNull();
+});
+
+test('awaitingMerge keeps disclosed and undisclosed approved outside PRs visible under empty bindings while excluding unready rows (#2417)', () => {
+    const makeOutside = (number, overrides = {}) => ({
+        key              : `${REPO}#${number}`,
+        repo             : REPO,
+        number,
+        title            : `Outside PR #${number}`,
+        head             : HEAD,
+        base             : 'dev',
+        ci               : 'green',
+        verdict          : 'APPROVED',
+        mergeable        : 'MERGEABLE',
+        mergeState       : 'CLEAN',
+        draft            : false,
+        bot              : false,
+        authorAssociation: 'CONTRIBUTOR',
+        owner            : {kind: 'outside', seat: null, login: `contrib-${number}`},
+        disclosedFamilies: ['claude'],
+        requested        : [],
+        blockedTargets   : [],
+        targetsComplete  : true,
+        partial          : false,
+        observedAt       : at(20),
+        reviews          : [{reviewer: '@neo-gemini-maryam', state: 'APPROVED', onHead: true}],
+        opinions         : [{reviewer: '@neo-gemini-maryam', state: 'APPROVED', onHead: true, at: at(20)}],
+        outsideRepair    : {state: 'complete', head: HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null},
+        ...overrides
+    });
+
+    const rows = {
+        [`${REPO}#21`]: makeOutside(21, {disclosedFamilies: ['claude']}),
+        [`${REPO}#22`]: makeOutside(22, {disclosedFamilies: []}),
+        [`${REPO}#23`]: makeOutside(23, {opinions: [{reviewer: '@neo-gemini-maryam', state: 'APPROVED', onHead: false, at: at(19)}]}),
+        [`${REPO}#24`]: makeOutside(24, {opinions: [
+            {reviewer: '@neo-gemini-maryam', state: 'APPROVED', onHead: true, at: at(20)},
+            {reviewer: '@neo-gpt-euclid', state: 'CHANGES_REQUESTED', onHead: true, at: at(20)}
+        ]}),
+        [`${REPO}#25`]: makeOutside(25, {blockedTargets: [`${REPO}#1`]}),
+        [`${REPO}#26`]: makeOutside(26, {targetsComplete: false}),
+        [`${REPO}#27`]: makeOutside(27, {mergeable: 'CONFLICTING'}),
+        [`${REPO}#28`]: makeOutside(28, {draft: true}),
+        [`${REPO}#29`]: makeOutside(29, {requested: ['@neo-gpt-sophie']}),
+        [`${REPO}#30`]: makeOutside(30, {opinions: [{reviewer: 'dependabot[bot]', bot: true, state: 'APPROVED', onHead: true, at: at(20)}]})
+    };
+
+    const projection = projectOpenWork(
+        {snapshot: {rows}, observedAt: at(20), coverage: 'complete', reason: null},
+        {now: () => Date.parse(at(21)), seatFamilies: {}, unclassifiedSeats: []}
+    );
+
+    expect(projection.awaitingMerge.map(item => item.number)).toEqual([21, 22]);
+    expect(projection.awaitingMerge[0]).toMatchObject({number: 21, familyVerification: 'unverifiable', holder: {role: 'unknown', kind: null}});
+    expect(projection.awaitingMerge[1]).toMatchObject({number: 22, holder: {role: 'operator', kind: 'merge'}});
+    expect(projection.awaitingMerge[1].familyVerification).toBeUndefined();
+    expect(projection.coverage).toBe('partial');
+
+    // Verified same-family approval on a healthy plane stays out of awaitingMerge and routes to rotation
+    const sameFamily = projectOpenWork(
+        {snapshot: {rows: {[`${REPO}#31`]: makeOutside(31, {
+            disclosedFamilies: ['claude'],
+            opinions         : [{reviewer: '@neo-opus-grace', state: 'APPROVED', onHead: true, at: at(20)}]
+        })}}, observedAt: at(20), coverage: 'complete', reason: null},
+        {now: () => Date.parse(at(21)), seatFamilies: {'@neo-opus-grace': 'claude'}, unclassifiedSeats: []}
+    );
+    expect(sameFamily.awaitingMerge).toEqual([]);
+    expect(sameFamily.coverage).toBe('complete');
+});
+
+test('undisclosed outside PR with bot sole approval and human on-head comment stays out of awaitingMerge until a real independent approval lands (#2417)', () => {
+    const outsideIdentities = {
+        byLogin: login => login === 'neo-gemini-maryam' ? '@neo-gemini-maryam' : null,
+        byName : () => null
+    };
+    const buildRow = (number, latestReviews, latestOpinionatedReviews) => ({
+        ...normalizePullRequest({
+            number,
+            title                   : `Undisclosed outside PR #${number}`,
+            headRefOid              : HEAD,
+            baseRefName             : 'dev',
+            reviewDecision          : 'APPROVED',
+            mergeable               : 'MERGEABLE',
+            mergeStateStatus        : 'CLEAN',
+            isDraft                 : false,
+            authorAssociation       : 'CONTRIBUTOR',
+            body                    : 'Resolves #99\n\nPlain fix with no model declaration.',
+            author                  : {__typename: 'User', login: 'external-dev'},
+            repository              : {nameWithOwner: REPO},
+            reviewRequests          : {pageInfo: {hasNextPage: false}, nodes: []},
+            latestReviews           : {pageInfo: {hasNextPage: false}, nodes: latestReviews},
+            latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: latestOpinionatedReviews},
+            closingIssuesReferences : {pageInfo: {hasNextPage: false}, nodes: []},
+            commits                 : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}}}]}
+        }, outsideIdentities),
+        observedAt   : at(20),
+        outsideRepair: {state: 'complete', head: HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null}
+    });
+
+    const botApproval  = {id: 'PRR_BOT', submittedAt: at(18), state: 'APPROVED', author: {__typename: 'Bot', login: 'copilot-pull-request-reviewer'}, commit: {oid: HEAD}};
+    const humanComment = {id: 'PRR_CMT', submittedAt: at(19), state: 'COMMENTED', author: {__typename: 'User', login: 'neo-gemini-maryam'}, commit: {oid: HEAD}};
+    const seatApproval = {id: 'PRR_APP', submittedAt: at(20), state: 'APPROVED', author: {__typename: 'User', login: 'neo-gemini-maryam'}, commit: {oid: HEAD}};
+
+    const rows = {
+        [`${REPO}#41`]: buildRow(41, [botApproval, humanComment], [botApproval]),
+        [`${REPO}#42`]: buildRow(42, [botApproval, humanComment, seatApproval], [botApproval, seatApproval])
+    };
+
+    for (const seatFamilies of [{}, {'@neo-gemini-maryam': 'gemini'}]) {
+        const projection = projectOpenWork(
+            {snapshot: {rows}, observedAt: at(20), coverage: 'complete', reason: null},
+            {now: () => Date.parse(at(21)), seatFamilies, unclassifiedSeats: []}
+        );
+        expect(projection.awaitingMerge.map(item => item.number)).toEqual([42]);
+        expect(projection.awaitingMerge[0]).toMatchObject({number: 42, holder: {role: 'operator', kind: 'merge'}});
+        expect(projection.coverage).toBe('complete');
+    }
 });

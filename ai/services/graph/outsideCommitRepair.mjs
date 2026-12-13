@@ -695,6 +695,7 @@ export function resolveOutsideApprovalEligibility({
         },
         counts             = opinion => {
             if (!evidenceComplete) return false;
+            if (opinion?.bot) return false;
             if (isRepairingOpinion(opinion)) return false;
             if (authorFamilies.length === 0) return true;
             const
@@ -707,7 +708,7 @@ export function resolveOutsideApprovalEligibility({
         // explicitly classified as 'unknown' (a truly unclassified reviewer on a healthy family source).
         unverifiableApproval = Boolean(
             !approved && (authorFamilies.length > 0 || missingRepairFamily) &&
-            safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && !isRepairingOpinion(o) &&
+            safeOpinions.some(o => o?.onHead && o.state === 'APPROVED' && !o?.bot && !isRepairingOpinion(o) &&
                 (missingRepairFamily || (!isKnownModelFamily(o?.reviewer ? seatFamilies?.[o.reviewer] : null) && !isExplicitUnknown(o?.reviewer))))
         );
 

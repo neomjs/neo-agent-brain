@@ -372,6 +372,64 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
 }
 
 /**
+ * @summary Decides whether an open snapshot row belongs in the operator's `awaitingMerge` queue,
+ * decoupling human merge visibility from stricter autonomous review routing when seat model families
+ * cannot be verified. Stale approvals, current change requests, open prerequisites, conflicts, drafts,
+ * pending review requests, bot approvals, verified same-family approvals, and bound `'unknown'`-sentinel
+ * reviewers remain excluded.
+ * @param {Object} row An open row of the producer's snapshot.
+ * @param {Object} [options]
+ * @param {Object|null} [options.holder=null] Precomputed {@link holderOf} result for `row`.
+ * @param {Object<String,String>|null} [options.seatFamilies=null] Native seat to its model family.
+ * @param {String[]|Set<String>|null} [options.unclassifiedSeats=null] Bound seats carrying `'unknown'`.
+ * @returns {{visible: Boolean, familyVerification: 'verified'|'unverifiable'|null}}
+ */
+export function operatorMergeVisibility(row, {holder = null, seatFamilies = null, unclassifiedSeats = null} = {}) {
+    const decided = holder ?? holderOf(row, {seatFamilies});
+
+    if (decided.role === 'operator') {
+        return {visible: true, familyVerification: 'verified'}
+    }
+
+    const {
+        ci, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null,
+        partial = false, requested = [], reviews = [], opinions, disclosedFamilies = [], outsideRepair = null,
+        blockedTargets = [], targetsComplete = false, head
+    } = row;
+
+    const baseIncomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
+    if (baseIncomplete || draft || mergeable !== 'MERGEABLE' || requested.length > 0 || !targetsComplete || blockedTargets.length > 0) {
+        return {visible: false, familyVerification: null}
+    }
+
+    const clean = ci === 'green' || ci === null && mergeState === 'CLEAN';
+    if (!clean || opinions.some(opinion => opinion?.onHead && opinion.state === 'CHANGES_REQUESTED')) {
+        return {visible: false, familyVerification: null}
+    }
+
+    const eligible = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation});
+    if (!eligible) {
+        return {visible: false, familyVerification: null}
+    }
+
+    const outsideEligibility = resolveOutsideApprovalEligibility({
+        disclosedFamilies,
+        eligible: true,
+        head,
+        opinions,
+        outsideRepair,
+        seatFamilies,
+        unclassifiedSeats
+    });
+
+    if (outsideEligibility.unverifiableApproval) {
+        return {visible: true, familyVerification: 'unverifiable'}
+    }
+
+    return {visible: false, familyVerification: null}
+}
+
+/**
  * @summary The reply an outside comment is owed, and the seat that owes it. The owed turn is the earliest outside
  * comment or review after the conversation's latest member turn; its time is the episode, so a member's reply ends
  * it and the next outside turn opens another. An outside turn needs an author GitHub still names: a bot's turn, or
