@@ -106,13 +106,10 @@ export function standalonePlacement({homedir = os.homedir(), dataRoot} = {}) {
  */
 export function launch({argv = process.argv.slice(2), env = process.env, homedir = os.homedir(), root = packageRoot, spawnFn = spawn} = {}) {
     const {dataRoot, forwardedArgv} = parseStandaloneArgs(argv),
-          envDataRoot               = typeof env.NEO_NL_DATA_ROOT === 'string' && env.NEO_NL_DATA_ROOT.trim().length > 0
-              ? env.NEO_NL_DATA_ROOT.trim()
-              : undefined,
           server                    = path.join(root, 'ai/mcp/server/neural-link/mcp-server.mjs');
 
     return spawnFn(process.execPath, [server, '--cwd', root, ...forwardedArgv], {
-        env  : {...env, ...standalonePlacement({dataRoot: dataRoot ?? envDataRoot, homedir})},
+        env  : {...env, ...standalonePlacement({dataRoot: dataRoot ?? env.NEO_NL_DATA_ROOT, homedir})},
         stdio: 'inherit'
     })
 }

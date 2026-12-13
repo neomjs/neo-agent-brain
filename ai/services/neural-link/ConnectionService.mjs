@@ -53,11 +53,7 @@ function isRetryableBridgeConnectError(error) {
         return false
     }
 
-    if (RETRYABLE_CONNECT_CODES.has(error.code)) {
-        return true
-    }
-
-    return /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b/.test(error.message || '')
+    return RETRYABLE_CONNECT_CODES.has(error.code)
 }
 
 /**

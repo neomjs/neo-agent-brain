@@ -115,8 +115,9 @@ class HealthService extends Base {
     }
 
     /**
-     * Checks the health of the Neural Link server, reporting distinct Bridge, agent, and App Worker
-     * readiness states alongside active sessions and runtime freshness.
+     * Checks the health of the Neural Link server, reporting the observed Bridge state
+     * (`connected`, `spawn_failed`, `starting`, or `unreachable`) alongside active sessions and
+     * runtime freshness.
      * @returns {Promise<Object>} The health status payload.
      */
     async healthcheck() {
@@ -153,11 +154,6 @@ class HealthService extends Base {
                     // Present only when the assigned `--cwd` cannot run the Bridge script. Known before the
                     // first spawn, so a wrong runtime root is named while nothing has failed yet.
                     ...(status.cwdFinding ? {cwdFinding: status.cwdFinding} : {})
-                },
-                readiness: {
-                    bridge   : bridgeState,
-                    agent    : status.bridgeConnected ? 'connected' : 'disconnected',
-                    appWorker: status.sessions.length > 0 ? 'connected' : 'waiting'
                 },
                 sessions        : status.sessions,
                 windows         : status.windows,
