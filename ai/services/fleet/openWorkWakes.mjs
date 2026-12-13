@@ -16,7 +16,8 @@
  *
  * Nobody holds a head while its checks run again, as after an edited description, or while GitHub recomputes its
  * mergeability after a merge elsewhere. Such a round ends none of the {@link ONCE_PER_HEAD} actions asked for on it.
- * An author's `repair-ci` and `route-review` do end: the author waits for the checks, so each result is news.
+ * An author's `repair-ci` and `route-review` do end: the author waits for the checks, so each result is news. A head
+ * without CI has no result to wait for, so its `route-review` stays as well.
  *
  * A skipped merge keeps its original observation and payload until its route answers, even after the
  * transition leaves the producer's bounded history. Admitted merges need no permanent seen set: the
@@ -346,12 +347,14 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
     };
 
     /**
-     * Keeps the {@link ONCE_PER_HEAD} slots of a head GitHub has no answer for yet, each with its escalations. A review
-     * its seat has given on this head is answered, so a later request for it is a new one.
+     * Keeps the {@link ONCE_PER_HEAD} slots of a head GitHub has no answer for yet, each with its escalations, and the
+     * `route-review` of a head without CI. A review its seat has given on this head is answered, so a later request for
+     * it is a new one.
      */
     const keepAsked = row => {
         for (const [slot, {wake}] of Object.entries(holding)) {
-            if (wake.pr === row.key && wake.head === row.head && ONCE_PER_HEAD.has(wake.kind) &&
+            if (wake.pr === row.key && wake.head === row.head &&
+                (ONCE_PER_HEAD.has(wake.kind) || row.ci === null && wake.kind === 'route-review') &&
                 !(wake.kind === 'review' && row.reviews.some(review => review.onHead && review.reviewer === wake.to))) {
                 [slot, rotationSlot(row, 'holder-silent', wake.to), rotationSlot(row, 'holder-unreachable', wake.to)].forEach(key => current.add(key))
             }
