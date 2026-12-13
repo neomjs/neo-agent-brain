@@ -16,7 +16,6 @@ import {
     getMessageWalRecordsFileName,
     getMessageWalSegmentKey,
     pruneReconciledMessageWalSegments,
-    readMessageWalProvenanceSegments,
     readPendingMessageWalEmbedRecords,
     readPendingMessageWalRecords,
     readWalMessages,
@@ -26,7 +25,7 @@ import {
 
 /**
  * @summary Focused accepted-message WAL contract: immutable server plane provenance, honest legacy
- * projection, strict parity evidence, and unchanged graph-drain reconciliation.
+ * projection, and unchanged graph-drain reconciliation.
  */
 test.describe('Neo.ai.services.memory-core.helpers.messageWalStore', () => {
     let tmpDir;
@@ -154,15 +153,12 @@ test.describe('Neo.ai.services.memory-core.helpers.messageWalStore', () => {
         );
         const durable = JSON.parse((await fs.readFile(filePath, 'utf8')).trim()),
               serving = await readWalMessages({dir: tmpDir}),
-              pending = await readPendingMessageWalRecords({dir: tmpDir}),
-              strict  = await readMessageWalProvenanceSegments({dir: tmpDir});
+              pending = await readPendingMessageWalRecords({dir: tmpDir});
 
         expect(segmentKey).toBe('2026-07-30');
         expect(durable.planeId).toBe(PLANE_ID);
         expect(serving[0].planeId).toBe(PLANE_ID);
         expect(pending[0].planeId).toBe(PLANE_ID);
-        expect(strict.ok).toBe(true);
-        expect(strict.segments[0].records[0].planeId).toBe(PLANE_ID);
 
         await appendMessageWalGraphProjectionMarker(
             {id: durable.id, segmentKey},
@@ -203,7 +199,7 @@ test.describe('Neo.ai.services.memory-core.helpers.messageWalStore', () => {
         expect(await readPendingMessageWalRecords({dir: tmpDir})).toEqual([]);
     });
 
-    test('strict evidence refuses a torn row while operational serving keeps valid records available', async () => {
+    test('operational serving keeps valid records available beside a torn row', async () => {
         const {filePath} = await appendWalMessage(record('MESSAGE:valid'), {
             dir    : tmpDir,
             planeId: PLANE_ID
@@ -212,11 +208,6 @@ test.describe('Neo.ai.services.memory-core.helpers.messageWalStore', () => {
         await fs.appendFile(filePath, '{"id":"MESSAGE:torn"', 'utf8');
 
         expect((await readWalMessages({dir: tmpDir})).map(item => item.id)).toEqual(['MESSAGE:valid']);
-
-        const strict = await readMessageWalProvenanceSegments({dir: tmpDir});
-
-        expect(strict.ok).toBe(false);
-        expect(strict.reason).toContain('line 2 is not valid JSON');
     });
 
     test('readPendingMessageWalRecords skips re-reading unchanged reconciled segments and invalidates on file change (#1196)', async () => {

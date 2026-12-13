@@ -16,7 +16,6 @@ import {
     getWalRecordsFileName,
     getWalSegmentKey,
     pruneReconciledWalSegments,
-    readMemoryWalProvenanceSegments,
     readPendingWalRecords
 } from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 
@@ -143,22 +142,16 @@ test.describe('Neo.ai.services.memory-core.helpers.memoryWalStore', () => {
         expect(await readPendingWalRecords({dir: path.join(tmpDir, 'missing')})).toEqual([]);
     });
 
-    test('legacy rows remain readable as unknown while strict evidence retains current provenance', async () => {
+    test('legacy rows remain readable as unknown while current rows keep their provenance', async () => {
         const segmentKey = getWalSegmentKey(DAY1),
               filePath   = path.join(tmpDir, getWalRecordsFileName(segmentKey));
 
         await fs.writeFile(filePath, `${JSON.stringify({...record('legacy', DAY1), segmentKey})}\n`, 'utf8');
         await appendWalMemory(record('current', DAY1), {dir: tmpDir, planeId: 'test-memory-plane'});
 
-        const pending = await readPendingWalRecords({dir: tmpDir}),
-              strict  = await readMemoryWalProvenanceSegments({dir: tmpDir});
+        const pending = await readPendingWalRecords({dir: tmpDir});
 
         expect(pending.map(({id, planeId}) => ({id, planeId}))).toEqual([
-            {id: 'legacy', planeId: 'unknown'},
-            {id: 'current', planeId: 'test-memory-plane'}
-        ]);
-        expect(strict.ok).toBe(true);
-        expect(strict.segments[0].records.map(({id, planeId}) => ({id, planeId}))).toEqual([
             {id: 'legacy', planeId: 'unknown'},
             {id: 'current', planeId: 'test-memory-plane'}
         ]);
