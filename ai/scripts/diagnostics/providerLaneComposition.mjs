@@ -7,10 +7,10 @@ import {isEntryModule}                   from '../../services/shared/isEntryModu
 
 /**
  * @module ai/scripts/diagnostics/providerLaneComposition
- * @summary Turns rendered Compose JSON into the stable, machine-readable provider-lane receipt
- * consumed by the fixed-envelope election. The analyzer owns Compose knowledge; downstream code
- * consumes only the receipt and {@link validateProviderLaneCompositionReceipt}, so service/env
- * conventions never become a second authority in the election runner.
+ * @summary Turns rendered Compose JSON for a declared split-lane profile into a stable,
+ * machine-readable provider-lane receipt. The analyzer owns Compose knowledge; downstream
+ * readiness and admission consumers read only the receipt and {@link validateProviderLaneCompositionReceipt},
+ * keeping Compose service/env conventions in one authority.
  *
  * @example
  * docker compose -f deploy/cloud/docker-compose.yml \
@@ -87,7 +87,7 @@ export const PROVIDER_LANE_ROLE_CONTRACT               = Object.freeze({
 });
 
 /**
- * @summary Immutable endpoint protocol consumed by the receipt-only election boundary.
+ * @summary Immutable endpoint protocol shared across the split-lane receipt and readiness boundary.
  * @type {Object}
  */
 export const PROVIDER_LANE_ENDPOINT_CONTRACT = Object.freeze({
@@ -303,7 +303,7 @@ function roleReceipt(name, declaration = {}, lanes = {}) {
 
 /**
  * @summary Validates the stable receipt without reading Compose or the repository. This is the only
- * executable contract consumed by runtime election and admission tooling.
+ * executable contract consumed by runtime readiness and admission tooling.
  * @param {Object} receipt Provider-lane receipt.
  * @param {Object} [options]
  * @param {Boolean} [options.requireReady=true] Analyzer sets false while deriving final readiness.
