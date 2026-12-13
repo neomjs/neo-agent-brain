@@ -502,8 +502,8 @@ export function markHarnessGenerationProven({root, family, id, now = () => new D
  * proven generation bound: that retry is what makes the refusal the build's. A `late` refusal rejects the
  * generation. An `early` one is inconclusive the first time and is kept as `bindingRefusal`; the same early
  * code again rejects. A rejected generation leaves `admitted` for `rejected`, with `binding-refused:<code>`
- * as its reason, so it is never selected again ({@link isBindingRejection}); the next retirement removes its
- * copy. A proven or unknown generation records nothing. Runs on the family's chain.
+ * as its reason and `bindingProofRevision` identifying the proof that failed. Older verdicts omit
+ * the revision. A proven or unknown generation records nothing. Runs on the family's chain.
  * @param {Object} options
  * @param {String} options.root Absolute store root.
  * @param {String} options.family A key of {@link HARNESS_GENERATION_FAMILIES}.
@@ -531,7 +531,7 @@ export function recordHarnessGenerationBindingRefusal({root, family, id, code, w
 
         ledger.admitted.splice(index, 1);
         ledger.rejected = [...ledger.rejected, {id, shortVersion: entry.shortVersion, buildVersion: entry.buildVersion,
-            source: entry.source, at: now().toISOString(), reason: `${BINDING_REASON}${code}`}].slice(-MAX_REJECTIONS);
+            source: entry.source, at: now().toISOString(), reason: `${BINDING_REASON}${code}`, bindingProofRevision: 1}].slice(-MAX_REJECTIONS);
         writeLedger(directory, ledger);
         return {rejected: true}
     })
@@ -539,7 +539,7 @@ export function recordHarnessGenerationBindingRefusal({root, family, id, code, w
 
 /**
  * @summary Whether a `rejected` ledger entry is a build whose project binding was refused while a proven one
- * bound, as {@link recordHarnessGenerationBindingRefusal} writes it: known for good, so never fetched again.
+ * bound, as {@link recordHarnessGenerationBindingRefusal} writes it. The family updater decides re-admission.
  * @param {Object} entry One entry of a ledger's `rejected`.
  * @returns {Boolean}
  */

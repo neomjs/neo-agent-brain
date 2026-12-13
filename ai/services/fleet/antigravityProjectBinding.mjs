@@ -1,6 +1,8 @@
-import fs        from 'node:fs/promises';
-import path      from 'node:path';
-import WebSocket from 'ws';
+import fs                             from 'node:fs/promises';
+import path                           from 'node:path';
+import {isDeepStrictEqual}            from 'node:util';
+import WebSocket                      from 'ws';
+import {readAntigravityListenerChain} from './probeAntigravityRuntime.mjs';
 import {
     AntigravityProjectRegistryRefusal,
     proveRegisteredAntigravityProject as proveRegisteredProject,
@@ -62,6 +64,7 @@ export function classifyBindingRefusal(code) {
  * @param {String} [options.registryDirectory] Explicit native `config/projects` directory.
  * @param {Function} options.verifyProfileListener Proves this exact profile endpoint and process tree.
  * @param {Function} options.verifyNativeCapability Proves measured runtime continuity and the project tuple.
+ * @param {Function} [options.readRendererListener] Reads the process ancestry serving the HTTP window.
  * @param {Object} [options.fileSystem=fs] Filesystem seam for deterministic tests.
  * @param {Function} [options.WebSocketCtor=WebSocket] RFC6455 client seam.
  * @param {Function} [options.now=Date.now] Wall-clock seam for deterministic deadline tests.
@@ -78,6 +81,7 @@ export async function bindAntigravityProject({
     registryDirectory,
     verifyProfileListener,
     verifyNativeCapability,
+    readRendererListener = readAntigravityListenerChain,
     fileSystem  = fs,
     WebSocketCtor = WebSocket,
     now         = Date.now,
@@ -151,6 +155,11 @@ export async function bindAntigravityProject({
             throw refuse(capabilityProof?.reason === 'runtime-changed-during-start' ? 'runtime-changed-during-start' : 'native-capability-unproven')
         }
 
+        const url      = new URL(rendererUrl),
+              httpPort = url.protocol === 'http:' ? Number(url.port) : null,
+              listener = httpPort && readRendererListener(httpPort, owner);
+        if (httpPort && (httpPort === listenerProof.port || !listener?.length)) throw refuse('renderer-unproven');
+
         const routeUrl = projectRoute(rendererUrl, projectProof.id),
               attached = await cdp.call('Target.attachToTarget', {targetId: renderer.targetId, flatten: true}, null, deadline, signal)
                   .catch(error => { throw preserveRefusal(error, 'renderer-unproven') });
@@ -181,6 +190,11 @@ export async function bindAntigravityProject({
         observedUrl = await readRendererUrl(cdp, sessionId, deadline, signal);
 
         if (observedUrl !== expectedUrl) throw refuse('route-mismatch');
+        if (httpPort) {
+            if (!isDeepStrictEqual(listener, readRendererListener(httpPort, owner))) throw refuse('renderer-unproven');
+            checkAbort(signal);
+            if (remaining(deadline, now) <= 0) throw refuse('timeout')
+        }
 
         return {
             browserProduct   : version.product,
@@ -449,11 +463,11 @@ function capabilityMatches(proof, project, browserProduct) {
         typeof proof.capabilityVersion === 'string' && proof.capabilityVersion.trim())
 }
 
-/** @summary Recognize only a root HTTPS renderer hosted on the loopback address. @private */
+/** @summary Recognize root loopback window URLs; HTTP also requires native listener ownership. @private */
 function rendererOrigin(value) {
     try {
         const url = new URL(value);
-        return url.protocol === 'https:' && url.hostname === '127.0.0.1' &&
+        return (url.protocol === 'https:' || url.protocol === 'http:') && url.hostname === '127.0.0.1' &&
             /^[1-9]\d{0,4}$/.test(url.port) && Number(url.port) <= 65535 && url.pathname === '/' &&
             !url.username && !url.password && !url.hash
     } catch {

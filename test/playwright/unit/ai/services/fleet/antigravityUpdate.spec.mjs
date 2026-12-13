@@ -11,6 +11,8 @@ import {
     verifyAntigravityArchive
 } from '../../../../../../ai/services/fleet/antigravityUpdate.mjs';
 import {
+    harnessGenerationId,
+    markHarnessGenerationProven,
     materializeHarnessGeneration,
     readHarnessGenerationLedger,
     recordHarnessGenerationBindingRefusal,
@@ -97,6 +99,17 @@ function buildManifestYaml({
         `releaseDate: '${releaseDate}'`,
         ''
     ].join('\n')
+}
+
+/** @summary Supply bundle metadata and host verification for generation-store fixtures. */
+function generationSeams(shortVersion, cdhash) {
+    return {
+        copyBundle      : (source, target) => fs.cpSync(source, target, {recursive: true}),
+        readBundleInfo  : () => ({bundleId: 'com.google.antigravity', shortVersion, buildVersion: shortVersion, executable: 'Antigravity'}),
+        inspectSignature: () => ({verified: true, teamId: 'EQHXZ8M8AV', cdhash}),
+        assessGatekeeper: () => true,
+        probe           : async () => ({available: true, reason: null})
+    }
 }
 
 test.describe('antigravityUpdate', () => {
@@ -251,17 +264,10 @@ test.describe('antigravityUpdate', () => {
             newer     = makeAntigravityBundle(path.join(root, 'newer'), {shortVersion: '2.30.0', buildVersion: '2.30.0'}),
             payload   = Buffer.from('antigravity-2.30.0-archive'),
             yaml      = buildManifestYaml({version: '2.30.0', sha512: createHash('sha512').update(payload).digest('base64'), size: payload.length}),
-            urls      = [],
-            seams     = (shortVersion, cdhash) => ({
-                copyBundle      : (source, target) => fs.cpSync(source, target, {recursive: true}),
-                readBundleInfo  : () => ({bundleId: 'com.google.antigravity', shortVersion, buildVersion: shortVersion, executable: 'Antigravity'}),
-                inspectSignature: () => ({verified: true, teamId: 'EQHXZ8M8AV', cdhash}),
-                assessGatekeeper: () => true,
-                probe           : async () => ({available: true, reason: null})
-            });
+            urls      = [];
 
-        await materializeHarnessGeneration({root: storeRoot, family: 'antigravity', sourceBundle: installed, seams: seams('2.29.1', 'a'.repeat(64))});
-        const refused = await materializeHarnessGeneration({root: storeRoot, family: 'antigravity', sourceBundle: newer, seams: seams('2.30.0', 'b'.repeat(64))});
+        await materializeHarnessGeneration({root: storeRoot, family: 'antigravity', sourceBundle: installed, seams: generationSeams('2.29.1', 'a'.repeat(64))});
+        const refused = await materializeHarnessGeneration({root: storeRoot, family: 'antigravity', sourceBundle: newer, seams: generationSeams('2.30.0', 'b'.repeat(64))});
 
         expect(await recordHarnessGenerationBindingRefusal({root: storeRoot, family: 'antigravity', id: refused.id, code: 'route-mismatch', weight: 'late'}))
             .toEqual({rejected: true});
@@ -271,13 +277,67 @@ test.describe('antigravityUpdate', () => {
             appBundle   : installed,
             fetchImpl   : async url => { urls.push(url); return {ok: true, status: 200, text: async () => yaml} },
             architecture: 'arm64',
-            readPlistKey: readFakePlistKey
+            readPlistKey: readFakePlistKey,
+            readLedger  : options => {
+                const ledger = readHarnessGenerationLedger(options);
+                delete ledger.rejected.at(-1).bindingProofRevision;
+                return ledger
+            }
         });
 
         expect(result).toMatchObject({status: 'already-rejected', reason: 'binding-refused', generation: null});
         expect(result.check).toMatchObject({currentVersion: '2.29.1', alreadyAdmitted: false, alreadyRejected: true, updateAvailable: false});
         expect(urls, 'the manifest only, never the archive').toEqual([MANIFEST_URL])
     });
+
+    for (const version of ['2.40.0', '2.40.1']) {
+        test(`an ordinary update retries the legacy renderer refusal for ${version} and respects a fresh refusal`, async () => {
+            await exerciseLegacyRetry(version)
+        })
+    }
+
+    /** @summary Replay the ordinary feed and persisted refusal cycle against a proven fallback. */
+    async function exerciseLegacyRetry(version) {
+        const
+            store     = {root, family: 'antigravity'},
+            installed = makeAntigravityBundle(path.join(root, 'installed'), {shortVersion: '2.39.0', buildVersion: '2.39.0'}),
+            fallback  = await materializeHarnessGeneration({...store, sourceBundle: installed, seams: generationSeams('2.39.0', 'a'.repeat(64))}),
+            payload   = Buffer.from('renderer retry fixture'),
+            url       = ARCHIVE_URL.replace('2.30.0', version),
+            manifest  = buildManifestYaml({version, archiveUrl: url, sha512: createHash('sha512').update(payload).digest('base64'), size: payload.length}),
+            requests  = [],
+            acquire   = () => acquireAntigravityUpdate({
+                root, appBundle: installed, architecture: 'arm64', readPlistKey: readFakePlistKey,
+                fetchImpl: async requested => {
+                    requests.push(requested);
+                    return new Response(requested === MANIFEST_URL ? manifest : payload)
+                },
+                extractArchive       : (_archive, dir) => makeAntigravityBundle(dir, {shortVersion: version, buildVersion: version}),
+                materializeGeneration: options => materializeHarnessGeneration({...options, seams: generationSeams(version, 'b'.repeat(64))})
+            });
+
+        await markHarnessGenerationProven({...store, id: fallback.id});
+        const ledger = readHarnessGenerationLedger(store),
+              id     = harnessGenerationId({bundleId: 'com.google.antigravity', shortVersion: version, buildVersion: version, cdhash: 'b'.repeat(64)}),
+              legacy = {id, shortVersion: version, buildVersion: version, source: url, at: '2026-12-13T04:21:12.807Z', reason: 'binding-refused:renderer-unproven'};
+        ledger.rejected.push(legacy);
+        fs.writeFileSync(path.join(root, store.family, 'ledger.json'), JSON.stringify(ledger));
+
+        const trial = await acquire();
+        expect(trial.status).toBe('admitted');
+        expect(selectHarnessGeneration(store).id).toBe(id);
+        expect((await acquire()).status).toBe('up-to-date');
+
+        const refusal = {...store, id: trial.generation.id, code: 'renderer-unproven', weight: 'early'};
+        expect(await recordHarnessGenerationBindingRefusal(refusal)).toEqual({rejected: false});
+        expect(await recordHarnessGenerationBindingRefusal(refusal)).toEqual({rejected: true});
+        expect((await acquire()).status).toBe('already-rejected');
+        expect(requests).toEqual([MANIFEST_URL, url, MANIFEST_URL, MANIFEST_URL]);
+        expect(selectHarnessGeneration(store)).toMatchObject({id: fallback.id, provenAt: expect.any(String)});
+        expect(readHarnessGenerationLedger(store).rejected).toEqual([
+            legacy, expect.objectContaining({id, reason: legacy.reason, bindingProofRevision: 1})
+        ])
+    }
 
     test('the selected generation names the feed, not a stale installed bundle', async () => {
         const
