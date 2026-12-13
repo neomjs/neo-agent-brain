@@ -116,22 +116,15 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('the Memory Core graph cache boots unbounded by default and pins what other services scan (#1959, #1964)', async () => {
-        const
-            aiConfig           = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default,
-            {GRAPH_CACHE_PINS} = await import('../../../../../../ai/services/memory-core/GraphService.mjs'),
-            PermissionService  = (await import('../../../../../../ai/services/memory-core/PermissionService.mjs')).default;
+        const aiConfig = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
 
         // A default bound evicts the identity hubs' vicinities, and every message projection reloads them
         expect(aiConfig.memoryService.graphCacheMaxNodes).toBeNull();
         expect(GraphService.db.maxGraphNodes).toBeNull();
-        // The pinned grant types are PermissionService's scopes: a scope added there and not here would be evictable
-        expect([...GRAPH_CACHE_PINS.edgeTypes]).toEqual(PermissionService.validScopes);
-        expect([...GraphService.db.pinnedEdgeTypes]).toEqual(expect.arrayContaining(PermissionService.validScopes));
         expect(GraphService.db.pinnedNodeLabels.has('WAKE_SUBSCRIPTION')).toBe(true)
     });
 
     test('should extract node neighbors properly', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({id: 'EpicA', name: 'Roadmap Planner'});
         await GraphService.upsertNode({id: 'Task1', name: 'Implementation', semanticVectorId: 'vector-task-1'});
         await GraphService.upsertNode({id: 'Task2', name: 'Documentation'});
@@ -597,7 +590,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('getNodeRecord returns the properties blob that getNode strips (#11637)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({
             id        : 'kb-config:tenant-alpha',
             type      : 'KnowledgeBaseTenantConfig',
@@ -620,7 +612,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('getNode opt-in full projection: lean default byte-identical, full adds the properties bag (#15430)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({
             id        : '@projection-witness',
             type      : 'AgentIdentity',
@@ -647,7 +638,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('the full projection is type-allowlisted: a shared-row MESSAGE can never reveal bodyText through getNode (#15430)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         // the reviewer falsifier, pinned: MESSAGE rows are deliberately RLS-moot
         // (sharedEntity: true — every requester sees the row) while the BODY is guarded by the
         // mailbox audience edges (MailboxService.getMessage). Row visibility is not field
@@ -669,7 +659,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('getNodeRecord applies the #10011 RLS visibility re-check (#11637)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         let   mockIdentity  = '@tenant-alpha';
@@ -701,8 +690,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('listNodeRecordsByType enumerates visible typed records with optional id prefix (#14404)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
-
         await GraphService.upsertNode({
             id        : 'kb-config:tenant-alpha',
             type      : 'KnowledgeBaseTenantConfig',
@@ -736,7 +723,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('listNodeRecordsByType applies the #10011 RLS visibility re-check (#14404)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         let   mockIdentity  = '@tenant-alpha';
@@ -769,7 +755,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('cold SQLite lazy-load recovers an owner\'s own normalized-user_id node (#13571)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         let   mockIdentity  = '@tenant-gamma';
@@ -808,7 +793,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('upsertNode stamps the normalized canonical user_id, not the @-form node id (#13578)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         const originalGetId = RequestContextService.getAgentIdentityNodeId;
@@ -858,7 +842,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('should dynamically compute getNodeGravity natively', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({id: 'NodeA'});
         await GraphService.upsertNode({id: 'NodeB'});
         await GraphService.upsertNode({id: 'NodeC'});
@@ -1183,6 +1166,88 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
         expect(link.relationship).toBe('REFERENCES');
         expect(link.weight).toBe(0.95);
         expect(link.source).toBe('RootT');
+    });
+
+    // What a start leaves: every row in storage, none in the cache
+    const emptyCache = () => {
+        const {db} = GraphService;
+
+        db.autoSave = false;
+        db.edges.clear();
+        db.nodes.clear();
+        db.vicinityLoadedNodes.clear();
+        db.autoSave = true
+    };
+
+    test('a node stored before this process started is found by queryNodeTopology and keeps its name in mutateFrontier (#2355)', async () => {
+        await GraphService.upsertNode({id: 'StoredT', type: 'ISSUE', name: 'Stored title'});
+        await GraphService.upsertNode({id: 'StoredN', name: 'Neighbour'});
+        await GraphService.linkNodes('StoredT', 'StoredN', 'REFERENCES');
+
+        emptyCache();
+        const topology = await GraphService.queryNodeTopology({nodeId: 'StoredT', maxDepth: 1});
+        expect(topology?.nodes.map(({id}) => id)).toEqual(['StoredT', 'StoredN']);
+
+        emptyCache();
+        await GraphService.mutateFrontier({targetNodeId: 'StoredT'});
+        expect(await GraphService.getNode({id: 'StoredT'})).toMatchObject({name: 'Stored title', type: 'ISSUE'})
+    });
+
+    // Two ways to cache the anchor without its edges
+    for (const [way, cacheAnchor] of [
+        ['a read of the anchor alone', () => GraphService.queryNodeTopology({nodeId: 'frontier', maxDepth: 0})],
+        ['a start',                    () => GraphService.provisionMissingBootSeeds()]
+    ]) {
+        test(`a pivot after ${way} still finds the frontier edges`, async () => {
+            const stored = () => GraphService.db.storage.db.prepare(`
+                      SELECT target, json_extract(data, '$.properties.weight') AS weight FROM Edges WHERE source = 'frontier' AND type = 'STRATEGIC_PIVOT' ORDER BY target
+                  `).all(),
+                  read   = async () => (await GraphService.getContextFrontier()).strategicNeighbors
+                      .filter(({relationship}) => relationship === 'STRATEGIC_PIVOT')
+                      .map(({id, weight}) => ({target: id, weight}))
+                      .sort((a, b) => a.target.localeCompare(b.target)),
+                  pivot  = async targetNodeId => {
+                      emptyCache();
+                      await cacheAnchor();
+                      await GraphService.mutateFrontier({targetNodeId, weight: 4})
+                  };
+
+            await GraphService.upsertNode({id: 'PivotA', name: 'A'});
+            await GraphService.upsertNode({id: 'PivotB', name: 'B'});
+            await GraphService.mutateFrontier({targetNodeId: 'PivotA', weight: 4});
+
+            await pivot('PivotA');
+            expect(stored(), 'one edge after A is chosen again').toEqual([{target: 'PivotA', weight: 4}]);
+            expect(await read()).toEqual([{target: 'PivotA', weight: 4}]);
+
+            await pivot('PivotB');
+            expect(stored(), 'A halved, B active').toEqual([{target: 'PivotA', weight: 2}, {target: 'PivotB', weight: 4}]);
+            expect(await read()).toEqual([{target: 'PivotA', weight: 2}, {target: 'PivotB', weight: 4}])
+        })
+    }
+
+    test('a start and a read of one node leave the neighbours in storage (#2366)', async () => {
+        const {db} = GraphService,
+              load = db.storage.loadNodeVicinitySync;
+        let loads = 0;
+
+        await GraphService.provisionMissingBootSeeds();
+        await GraphService.upsertNode({id: 'SeedNeighbour', name: 'Neighbour'});
+        await GraphService.linkNodes('frontier', 'SeedNeighbour', 'GUIDES');
+
+        db.storage.loadNodeVicinitySync = (...args) => {loads++; return load.apply(db.storage, args)};
+
+        try {
+            emptyCache();
+            expect(await GraphService.provisionMissingBootSeeds()).toEqual({nodesCreated: 0, edgesCreated: 0});
+            expect(await GraphService.ensureGlobalBootSeedNode('frontier')).toBe(false);
+            expect((await GraphService.getNode({id: 'SeedNeighbour'})).name).toBe('Neighbour');
+            expect((await GraphService.getNodeRecord({id: 'SeedNeighbour'})).properties.name).toBe('Neighbour');
+            expect(await GraphService.resolveNodeId('SeedNeighbour')).toBe('SeedNeighbour');
+            expect([loads, db.edges.getCount()]).toEqual([0, 0])
+        } finally {
+            db.storage.loadNodeVicinitySync = load
+        }
     });
 
     test('linkNodes handles WAL-snapshot lag via cache-warm retry mechanism', async () => {

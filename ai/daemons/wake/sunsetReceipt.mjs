@@ -62,6 +62,13 @@ export function parseFocusItemsReceipt(subject) {
 export const WRITER_CLOSE_SKEW_MS = 5 * 1000;
 
 /**
+ * How long a handover waits for a save after it when its turn saved before it. A session that still works in
+ * that time saves again, and that save is the close.
+ * @type {Number}
+ */
+export const SAVED_FIRST_GRACE_MS = 5 * 60 * 1000;
+
+/**
  * @summary The longest writer stamp value the store keeps, in characters. A hook stamp is a short hash or
  * turn id; anything longer is not one.
  * @type {Number}
@@ -392,7 +399,9 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
  * `writerKey` and `writerTurn` the seat's harness hook stamps on `add_message` and `add_memory`
  * ({@link writerStamp}).
  *
- * The close is a save of the handover's own turn, by the handover's writer. After a predecessor, that writer
+ * The close is a save of the handover's own turn, by the handover's writer, at or after the handover. A turn that
+ * saved first and sent its handover second is closed at the handover, once {@link SAVED_FIRST_GRACE_MS} brought no
+ * later save; a turn that never saved has no close. After a predecessor, that writer
  * must be the one that sent the predecessor's successor marker, and every write of the seat since that marker
  * must carry its key: an unstamped write cannot prove a sole writer. Once attributed, the prompt evidence is read
  * against that close. A write from a later turn is a prompt unless its turn is a typed wake (its interval carries
@@ -439,8 +448,9 @@ export function releaseByWriterStamp(db, identity, {receipt, predecessorMarker, 
                     AND json_extract(data, '$.properties.timestamp') >= ? AND json_extract(data, '$.properties.timestamp') <= ?
               `).all(identity, sinceIso, nowIso)
           ].map(row => ({at: row.at, save: row.save === 1, ...writerStamp(row)})),
-          closedAt = writes.filter(write => write.save && write.writerKey === key && write.writerTurn === turn && write.at >= sentAt)
-                           .map(write => write.at).sort()[0];
+          saves    = writes.filter(write => write.save && write.writerKey === key && write.writerTurn === turn).map(write => write.at).sort(),
+          closedAt = saves.find(saved => saved >= sentAt) ||
+              (saves.length && Date.parse(nowIso) - Date.parse(sentAt) >= SAVED_FIRST_GRACE_MS ? sentAt : null);
 
     if (!closedAt) return null;
 

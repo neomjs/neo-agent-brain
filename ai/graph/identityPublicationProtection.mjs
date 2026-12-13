@@ -117,45 +117,6 @@ export const IDENTITY_PUBLICATION_CENSUS_INDEX_SQL = IDENTITY_PUBLICATION_CENSUS
     .join('\n');
 
 /**
- * @summary Installs or atomically rebuilds publication census partial indexes when missing or stale.
- * Compares `sqlite_master.sql` against the current definitions before opening a write transaction so
- * steady-state opens incur zero rebuilds or write locks; when any definition differs or is absent,
- * re-checks inside one `BEGIN IMMEDIATE` transaction and drops/recreates only stale or missing indexes
- * without modifying graph rows or `GraphLog`.
- * @param {Object} sqlite Physical graph connection.
- * @returns {{rebuilt: String[]}} Names of indexes created or rebuilt.
- */
-export function ensureIdentityPublicationCensusIndexes(sqlite) {
-    const readExisting = sqlite.prepare(`
-        SELECT name, sql FROM sqlite_master
-        WHERE type = 'index' AND name IN ('idx_nodes_publication_census', 'idx_edges_publication_census')
-    `);
-    const findStale = () => {
-        const existing = new Map(readExisting.all().map(row => [row.name, row.sql]));
-        return IDENTITY_PUBLICATION_CENSUS_INDEXES
-            .filter(({name, sql}) => existing.get(name) !== sql)
-            .map(index => ({...index, exists: existing.has(index.name)}));
-    };
-
-    if (findStale().length === 0) {
-        return {rebuilt: []};
-    }
-
-    const apply = () => {
-        const stale = findStale();
-        for (const {name, sql, exists} of stale) {
-            if (exists) {
-                sqlite.exec(`DROP INDEX IF EXISTS ${name}`);
-            }
-            sqlite.exec(sql);
-        }
-        return {rebuilt: stale.map(({name}) => name)};
-    };
-
-    return sqlite.inTransaction ? apply() : sqlite.transaction(apply).immediate();
-}
-
-/**
  * @summary Reads the complete node population and proves that no protected edge exists.
  * The caller owns the physical transaction. Sparse candidates retain JSON aliases and corrupt
  * records; the reverse adjacency check covers ordinary-looking edges to any protected node.

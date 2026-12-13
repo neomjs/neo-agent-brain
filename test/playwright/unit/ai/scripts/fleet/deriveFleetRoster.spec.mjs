@@ -60,7 +60,7 @@ test.describe('deriveFleetRoster (registry-derived cockpit roster, #15621)', () 
     test('engine tags mirror ModelStats for mapped identities and stay null (never fabricated) elsewhere', () => {
         expect(byId['neo-kimi-iris'].engineTag).toBe('kimi-k3');
         expect(byId['neo-kimi-phoebe'].engineTag).toBe('kimi-k3');
-        expect(byId['neo-gpt-euclid'].engineTag).toBe('gpt-6.2-sol');
+        expect(byId['neo-gpt-euclid'].engineTag).toBe('gpt-6.3-astra');
         expect(byId['neo-gpt-emmy'].engineTag).toBe('gpt-6.3-astra');
         expect(byId['neo-gpt-sophie'].engineTag).toBe('gpt-6.3-astra');
     });

@@ -84,11 +84,6 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'OpenAI-compatible `generate()` / `stream()` request deadline cancellation.'
         },
-        'scripts/benchmark/provider-lane-election.mjs': {
-            probeSurface     : false,
-            deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
-            role             : 'Benchmark workload driver and SIGINT cancellation controller.'
-        },
         'scripts/diagnostics/fleetHealthcheck.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['AbortSignal.timeout()'],
@@ -1192,7 +1187,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(27);
+        expect(liveModules.length).toBe(26);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

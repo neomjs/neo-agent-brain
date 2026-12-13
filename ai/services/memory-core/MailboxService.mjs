@@ -88,8 +88,7 @@ const
         /\blane-override\b/i
     ];
 
-const graphProjectionRepairCursorByView    = new Map(),
-    graphProjectionRepairFailureById       = new Map(),
+const graphProjectionRepairFailureById     = new Map(),
     graphProjectionRepairPromiseById       = new Map(),
     messageWalCandidateRecordCacheById     = new Map(),
     messageWalCandidateSegmentLoadByKey    = new Map(),
@@ -99,6 +98,7 @@ const graphProjectionRepairCursorByView    = new Map(),
     // keep their legacy reading rather than being re-read on every pass.
     broadcastCohortStampUnreadableIds      = new Set();
 let graphProjectionCandidateScanPromise     = null,
+    graphProjectionRepairCursor             = 0,
     messageWalCandidateSegmentLoadDecisions = 0,
     messageWalCandidateSegmentLoadJoins     = 0;
 
@@ -687,12 +687,7 @@ function sameMailboxIdentity(left, right) {
  * @private
  */
 function getMailboxIdentityAccountType(canonical, db) {
-    let node = db?.nodes?.get(canonical);
-
-    if (!node && db?.getAdjacentNodes) {
-        db.getAdjacentNodes(canonical, 'both');
-        node = db.nodes.get(canonical);
-    }
+    const node = db?.nodes?.get(canonical) ?? db?.getNode?.(canonical);
 
     return getRecordField(node, 'label') === 'AgentIdentity'
         ? getRecordProperties(node).accountType ?? null
@@ -772,12 +767,7 @@ function getMailboxIdentityStorageVariants(identity, {nodes = null} = {}) {
  * @private
  */
 function hasGraphNode(db, id) {
-    let exists = db?.nodes?.has(id);
-    if (!exists && db?.getAdjacentNodes) {
-        db.getAdjacentNodes(id, 'both');
-        exists = db.nodes.has(id);
-    }
-    return Boolean(exists);
+    return Boolean(db?.nodes?.has(id) || db?.getNode?.(id));
 }
 
 /**
@@ -970,7 +960,7 @@ function expiredTaskSql(column) {
  * @summary Resolves an identity's server-stamped principal class from its graph node — the
  * write-time authority for the `senderPrincipalClass` stamp, the operator-steering delivery-class
  * derivation and the recipient arm of the wake guard. Reads `properties.accountType` off the
- * AgentIdentity node (hydrating the vicinity first so a fresh process sees peer-seeded identities);
+ * AgentIdentity node, from storage if need be, so a fresh process sees peer-seeded identities;
  * an unknown or absent class resolves to `'unclassified'` — the class is never caller-supplied and
  * never inferred from message content, so it cannot be forged through the compose path.
  * @param {Object} db The graph database (GraphService.requireDb result).
@@ -978,9 +968,7 @@ function expiredTaskSql(column) {
  * @returns {String} One of `'agent' | 'human' | 'system' | 'unclassified'`.
  */
 export function resolvePrincipalClass(db, identityId) {
-    db.getAdjacentNodes(identityId, 'outbound');
-
-    const accountType = db.nodes.get(identityId)?.properties?.accountType;
+    const accountType = db.getNode(identityId)?.properties?.accountType;
 
     return KNOWN_PRINCIPAL_CLASSES.has(accountType) ? accountType : 'unclassified'
 }
@@ -993,10 +981,8 @@ export function resolvePrincipalClass(db, identityId) {
  * @returns {Boolean}
  */
 export function isHumanOperatorIdentity(db, identityId) {
-    db.getAdjacentNodes(identityId, 'both');
-
     const
-        node       = db.nodes.get(identityId),
+        node       = db.getNode(identityId),
         properties = getRecordProperties(node);
 
     return !!node && getRecordField(node, 'label') === 'AgentIdentity' && properties.accountType === 'human' &&
@@ -1246,29 +1232,6 @@ function getMessageWalMailboxRouting(record) {
         : {disposition: 'legacy-unknown'}
 }
 
-/**
- * @summary Checks whether a compact canonical routing marker can affect one mailbox view.
- * @param {Object} mailboxRouting Projection-marker route fact.
- * @param {Object} options
- * @param {String} [options.box='all'] Mailbox box being queried.
- * @param {String} [options.target] Target identity being queried.
- * @returns {Boolean}
- * @private
- */
-function mailboxRoutingMatchesMailboxView(mailboxRouting, {box = 'all', target} = {}) {
-    if (mailboxRouting?.disposition !== 'known') return false;
-    if (!target) return true;
-
-    const {sentBy, to} = mailboxRouting;
-
-    if (box === 'outbox') return sameMailboxIdentity(sentBy, target);
-
-    const inboxMatch = sameMailboxIdentity(to, target) || to === 'AGENT:*';
-    if (box === 'inbox') return inboxMatch;
-
-    return sameMailboxIdentity(sentBy, target) || inboxMatch
-}
-
 function buildTaggedConceptFilterGroups(values = []) {
     if (!Array.isArray(values)) return [];
 
@@ -1331,6 +1294,11 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
         isMessage  = `+json_extract(n.data, '$.label') = 'MESSAGE'`,
         includeIn  = box === 'inbox' || box === 'all',
         includeOut = box === 'outbox' || box === 'all',
+        // The unread inbox starts from the unread rows. A busy seat has tens of thousands of others
+        unreadOnly = status === 'unread' && includeIn && !includeOut,
+        isUnread   = unreadOnly
+            ? ` AND EXISTS (SELECT 1 FROM Nodes u INDEXED BY idx_nodes_unread_message WHERE u.id = e.source AND u.id LIKE 'MESSAGE:%' AND json_extract(u.data, '$.properties.readAt') IS NULL)`
+            : '',
         receipt    = property => includeIn
             ? `CASE WHEN td.messageId IS NOT NULL THEN td.${property} ELSE json_extract(n.data, '$.properties.${property}') END`
             : `json_extract(n.data, '$.properties.${property}')`,
@@ -1371,9 +1339,11 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
 
     if (includeIn) {
         candidateArms.push(
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_target WHERE e.type = 'SENT_TO' AND e.target IN ${targetIn}`,
-            `SELECT messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM target_deliveries`,
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_target WHERE e.type = 'SENT_TO' AND e.target = 'AGENT:*' AND (json_extract(e.data, '$.properties.broadcastCohort') = 'legacy-unknown' OR json_extract(e.data, '$.properties.intendedRecipientCount') = 0) AND NOT EXISTS (SELECT 1 FROM Edges de INDEXED BY idx_edges_source WHERE de.source = e.source AND de.type = 'DELIVERED_TO')`
+            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_direct_message WHERE e.type = 'SENT_TO' AND e.target IN ${targetIn}${isUnread}`,
+            unreadOnly
+                ? `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_unread_receipt WHERE e.type = 'DELIVERED_TO' AND json_extract(e.data, '$.properties.readAt') IS NULL AND e.target IN ${targetIn}`
+                : `SELECT messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM target_deliveries`,
+            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_legacy_broadcast WHERE e.type = 'SENT_TO' AND e.target = 'AGENT:*' AND (json_extract(e.data, '$.properties.broadcastCohort') = 'legacy-unknown' OR json_extract(e.data, '$.properties.intendedRecipientCount') = 0) AND NOT EXISTS (SELECT 1 FROM Edges de INDEXED BY idx_edges_source WHERE de.source = e.source AND de.type = 'DELIVERED_TO')${isUnread}`
         );
     }
 
@@ -1384,14 +1354,15 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
     }
 
     const
+        // All receipts of a candidate count, not only its unread one: a message with a read receipt is read
         deliveriesCte = includeIn ? `target_deliveries AS MATERIALIZED (
         SELECT e.source AS messageId,
                MAX(json_extract(e.data, '$.properties.readAt')) AS readAt,
                MAX(json_extract(e.data, '$.properties.archivedAt')) AS archivedAt
-        FROM Edges e INDEXED BY idx_edges_target
+        FROM ${unreadOnly ? 'candidate_ids c CROSS JOIN Edges e INDEXED BY idx_edges_source ON e.source = c.messageId' : 'Edges e INDEXED BY idx_edges_target'}
         WHERE e.type = 'DELIVERED_TO' AND e.target IN ${targetIn}
         GROUP BY e.source
-    ),\n    ` : '',
+    )` : '',
         candidatesCte = mixedOutboxState
             ? `candidate_rows AS (\n        ${candidateArms.join('\n        UNION ALL\n        ')}\n    ),\n    candidate_ids AS MATERIALIZED (\n        SELECT messageId, MIN(applyStatus) AS applyStatus FROM candidate_rows GROUP BY messageId\n    )`
             : `candidate_ids AS MATERIALIZED (\n        ${candidateArms.join('\n        UNION\n        ')}\n    )`,
@@ -1405,7 +1376,7 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
         whereClauses = [...common, ...(effectiveStatusClause ? [effectiveStatusClause] : [])];
 
     return {
-        matchesSql: `WITH ${deliveriesCte}${candidatesCte},\n    matches AS (
+        matchesSql: `WITH ${(unreadOnly ? [candidatesCte, deliveriesCte] : [deliveriesCte, candidatesCte]).filter(Boolean).join(',\n    ')},\n    matches AS (
         SELECT n.id AS messageId,
                json_extract(n.data, '$.properties.sentAt') AS sentAt,
                ${receipt('readAt')} AS readAt
@@ -1438,13 +1409,7 @@ function getMailboxProjectionEndpointRestorePlan(id, endpointFacts = null) {
         throw new Error(`[MailboxService] WAL projection refuses unsupported endpoint ${JSON.stringify(id)}`);
     }
 
-    const db = GraphService.requireDb('MailboxService.getMailboxProjectionEndpointRestorePlan');
-
-    // Only a miss needs the vicinity load; each reload of a cached hub rebuilds its whole adjacency.
-    db.syncCache();
-    db.nodes.get(id) || db.getAdjacentNodes(id, 'both');
-
-    const existing = db.nodes.get(id);
+    const existing = GraphService.requireDb('MailboxService.getMailboxProjectionEndpointRestorePlan').getNode(id);
     if (!existing) return spec;
 
     const actualType = getRecordField(existing, 'label');
@@ -1459,11 +1424,8 @@ function ensureTaggedConceptNode(id) {
     if (typeof id !== 'string' || id.length === 0) return;
 
     try {
-        const db = GraphService.requireDb('MailboxService.ensureTaggedConceptNode');
-        // Cache-warm before checking existence so persisted rich nodes are not
-        // overwritten by a cold in-memory miss; mirrors GraphService.upsertNode.
-        db.getAdjacentNodes(id, 'both');
-        if (db.nodes.has(id)) return;
+        // Storage answers a cold miss, so a persisted rich node is not overwritten by a stub
+        if (GraphService.requireDb('MailboxService.ensureTaggedConceptNode').getNode(id)) return;
 
         GraphService.upsertGlobalNode({
             id,
@@ -2508,6 +2470,9 @@ async function classifyMailboxGraphProjectionCandidates() {
         `).all(...chunk)) {
             edgeStateById.set(row.id, row);
         }
+
+        // One chunk per loop turn: the whole log in one turn held the loop for 0.4 s on the live store.
+        await new Promise(resolve => setImmediate(resolve));
     }
 
     const unstampedBroadcastIds = [];
@@ -2698,29 +2663,6 @@ function getMessageGraphProjectionIssues(record) {
     }
 
     return issues;
-}
-
-/**
- * @summary Checks whether a WAL record can affect the requested mailbox view.
- * @param {Object} record Accepted message WAL record.
- * @param {Object} options
- * @param {String} [options.box='all'] Mailbox box being queried.
- * @param {String} [options.target] Target identity being queried.
- * @returns {Boolean}
- * @private
- */
-function messageWalRecordMatchesMailboxView(record, {box = 'all', target} = {}) {
-    if (!target) return true;
-
-    const {broadcastRecipients: recipients, sentBy, to} = getCanonicalMessageWalRouting(record);
-
-    if (box === 'outbox') return sameMailboxIdentity(sentBy, target);
-
-    const inboxMatch = sameMailboxIdentity(to, target) || to === 'AGENT:*' ||
-        recipients.some(recipient => sameMailboxIdentity(recipient, target));
-    if (box === 'inbox') return inboxMatch;
-
-    return sameMailboxIdentity(sentBy, target) || inboxMatch;
 }
 
 /**
@@ -4350,12 +4292,10 @@ class MailboxService extends Base {
      *
      * @param {Object} [options]
      * @param {String[]} [options.ids] Optional targeted message ids.
-     * @param {String} [options.target] Optional mailbox identity whose view is being queried.
-     * @param {String} [options.box='all'] Mailbox box being queried.
      * @param {Number} [options.limit=250] Maximum matching accepted WAL records to inspect.
      * @returns {Promise<Object>} Bounded repair summary with exact candidate and residual counts.
      */
-    async repairMessageGraphIntegrity({ids, target, box = 'all', limit = MESSAGE_GRAPH_REPAIR_LIMIT} = {}) {
+    async repairMessageGraphIntegrity({ids, limit = MESSAGE_GRAPH_REPAIR_LIMIT} = {}) {
         const summary = {
             scanned                         : 0,
             intact                          : 0,
@@ -4420,7 +4360,7 @@ class MailboxService extends Base {
 
         if (repairIds.size === 0) {
             if (!idFilter) {
-                graphProjectionRepairCursorByView.clear();
+                graphProjectionRepairCursor = 0;
                 graphProjectionRepairFailureById.clear();
             }
             return summary
@@ -4440,19 +4380,15 @@ class MailboxService extends Base {
             summary.matchedCandidateCount  = selectedIds.length;
             summary.deferredCandidateCount = Math.max(0, repairIds.size - selectedIds.length);
         } else {
-            const viewMatchingIds = [...repairIds].filter(id => mailboxRoutingMatchesMailboxView(
-                candidateState.mailboxRoutingById.get(id),
-                {box, target}
-            ));
-            const now       = Date.now(),
-                matchingIds = viewMatchingIds.filter(id => {
+            const knownIds = [...repairIds].filter(id => candidateState.mailboxRoutingById.get(id)?.disposition === 'known');
+            const now      = Date.now(),
+                matchingIds = knownIds.filter(id => {
                     const failure = graphProjectionRepairFailureById.get(id);
                     return !failure || failure.retryAfter <= now
                 });
-            const cursorKey = `${target || '*'}\u0000${box}`;
 
-            summary.matchedCandidateCount         = viewMatchingIds.length;
-            summary.deferredFailedCandidateCount  = viewMatchingIds.length - matchingIds.length;
+            summary.matchedCandidateCount         = knownIds.length;
+            summary.deferredFailedCandidateCount  = knownIds.length - matchingIds.length;
             summary.deferredCandidateCount        = summary.deferredFailedCandidateCount +
                 Math.max(0, matchingIds.length - boundedLimit);
             summary.quarantinedCandidateCount = [...repairIds].filter(id => {
@@ -4460,10 +4396,10 @@ class MailboxService extends Base {
             }).length;
 
             if (matchingIds.length === 0) {
-                graphProjectionRepairCursorByView.delete(cursorKey);
+                graphProjectionRepairCursor = 0;
                 selectedIds = [];
             } else {
-                const start   = (graphProjectionRepairCursorByView.get(cursorKey) || 0) % matchingIds.length;
+                const start   = graphProjectionRepairCursor % matchingIds.length;
                 const rotated = [
                     ...matchingIds.slice(start),
                     ...matchingIds.slice(0, start)
@@ -4472,11 +4408,7 @@ class MailboxService extends Base {
                 selectedIds = rotated.slice(0, boundedLimit);
                 summary.cursorStart = start;
                 summary.cursorNext  = (start + selectedIds.length) % matchingIds.length;
-                setBoundedMessageWalCandidateCache(
-                    graphProjectionRepairCursorByView,
-                    cursorKey,
-                    summary.cursorNext
-                );
+                graphProjectionRepairCursor = summary.cursorNext;
             }
         }
 
@@ -4543,7 +4475,6 @@ class MailboxService extends Base {
         const selectedRecords = selectedIds
             .map(id => recordById.get(id))
             .filter(record => record?.graphProjectionVersion === 1 && repairIds.has(record.id))
-            .filter(record => idFilter || messageWalRecordMatchesMailboxView(record, {box, target}))
             .sort((a, b) => candidateOrder.get(a.id) - candidateOrder.get(b.id));
 
         for (const [index, record] of selectedRecords.entries()) {
@@ -5198,11 +5129,10 @@ class MailboxService extends Base {
             const sharing = resolveSharingPolicy({
                 configuredDefault: aiConfig.memorySharing.defaultPolicy,
                 requested        : observer.memorySharing
-            }), permissions = sharing.policy !== 'team' && observer.scope === 'all'
-                ? PermissionService.readPermissions({}, {fromStorage: true}).capabilities
+            }), owners = sharing.policy !== 'team' && observer.scope === 'all'
+                ? PermissionService.getOwners(viewer, 'CAN_READ_INBOX_OF')
                 : [],
-                grants = [...new Set(permissions.filter(item => item.scope === 'CAN_READ_INBOX_OF')
-                    .map(item => normalizeMailboxIdentityForComparison(item.target)))].sort(),
+                grants = [...new Set(owners.map(normalizeMailboxIdentityForComparison))].sort(),
                 observation = {
                     viewer,
                     planeId: aiConfig.plane.id,
@@ -5391,11 +5321,8 @@ class MailboxService extends Base {
             throw RequestContextService.unboundIdentityError('query messages');
         }
 
-        const me     = normalizeMailboxIdentityForComparison(boundIdentity),
-              grants = PermissionService.readPermissions().capabilities
-                  .filter(item => item.scope === 'CAN_READ_INBOX_OF')
-                  .map(item => item.target),
-              filters = [admissionWhere(me, grants)];
+        const me      = normalizeMailboxIdentityForComparison(boundIdentity),
+              filters = [admissionWhere(me, PermissionService.getOwners(me, 'CAN_READ_INBOX_OF'))];
 
         if (fromIdentity) filters.push({from: normalizeMailboxIdentityForComparison(fromIdentity)});
         if (threadId)     filters.push({threadId});
@@ -5882,7 +5809,8 @@ class MailboxService extends Base {
      * read/archive state on the MESSAGE node and receipt-backed broadcasts carry it on the caller's
      * DELIVERED_TO edge. Legacy broadcasts without delivery edges remain on the deliberate per-id
      * path because their shared MESSAGE read state cannot satisfy this operation's per-recipient
-     * isolation contract.
+     * isolation contract. A message whose graph rows were lost is not selected: like `listMessages`,
+     * this leaves the WAL repair to the drain host's cadence, which restores the message unread.
      *
      * Every selected target persists `readAt` in 250-row chunks via `setRecordPropertyBatch`
      * (updating `db.nodes` / `db.edges` only when a record is already cached and yielding between
@@ -5919,14 +5847,6 @@ class MailboxService extends Base {
         if (!sqlite) {
             throw new Error('Cannot mark all messages read: durable graph storage is unavailable.');
         }
-
-        // A full drain cannot inherit the ordinary 250-record repair cap: if a projection gap exists,
-        // every accepted message in this mailbox must be reconciled before the snapshot is selected.
-        await this.repairMessageGraphIntegrity({
-            target: me,
-            box   : 'inbox',
-            limit : Number.MAX_SAFE_INTEGER
-        });
 
         const
             snapshotAt                                    = new Date().toISOString(),

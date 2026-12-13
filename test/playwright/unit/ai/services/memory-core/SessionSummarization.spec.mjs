@@ -40,20 +40,9 @@ function createEmbeddingVector() {
 }
 
 test.describe('Memory Core Offline Summarization', () => {
-    // Heavy SLM (gemma4) dependency — no local LM Studio / Ollama in CI.
-    // The per-test `localModelActive` guard below stays as a defensive fallback for local-dev
-    // without gemma4 running, but the CI-side skip is the early exit that prevents `beforeAll`
-    // from probing a nonexistent endpoint.
-    // OPT-IN, and the inversion is the point. This read `!!process.env.NEO_TEST_SKIP_CI` — skip in
-    // CI, RUN everywhere else — which protects the machine with nothing to lose and exposes the one
-    // with the real models loaded. These tests drive a REAL model server at `127.0.0.1:1234`, so on
-    // an operator's box every routine `npm run test-unit` was live inference against their LM Studio.
-    //
-    // The same shape as guarding on a missing API key: the condition that means "unsafe to run here"
-    // was wired as the condition to skip, so the guard fired precisely where running was harmless.
-    //
-    // Default OFF everywhere, including locally. Set `NEO_TEST_LIVE_MODELS=true` to run against a
-    // model server you have deliberately provisioned.
+    // These tests drive a real model server at `127.0.0.1:1234`, and a request makes it load the model it names.
+    // So they run on request only, with a server that was started for them. `localModelActive` below still skips
+    // a test when that server does not answer.
     test.skip(!process.env.NEO_TEST_LIVE_MODELS,
         'live-model spec — set NEO_TEST_LIVE_MODELS=true to run against a real model server');
 

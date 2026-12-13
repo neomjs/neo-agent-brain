@@ -60,7 +60,7 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 5));
 const httpError = (code, text) => Object.assign(new Error(`Streamable HTTP error: ${text}`), {code});
 
 /** @summary Run one bridge with recording reporters and complete its handshake. */
-async function startInitializedBridge(options={}) {
+async function startInitializedBridge({capabilities={}, ...options}={}) {
     const
         errors    = [],
         recovered = [],
@@ -75,7 +75,7 @@ async function startInitializedBridge(options={}) {
         });
 
     local.onmessage({jsonrpc: '2.0', id: 'init', method: 'initialize', params: {}});
-    remote.onmessage({jsonrpc: '2.0', id: 'init', result: {protocolVersion: '2025-11-25', capabilities: {}, serverInfo: {name: 'fixture', version: '1'}}});
+    remote.onmessage({jsonrpc: '2.0', id: 'init', result: {protocolVersion: '2025-11-25', capabilities, serverInfo: {name: 'fixture', version: '1'}}});
     await flush();
 
     return {bridge, errors, local, recovered, remote}
@@ -981,6 +981,143 @@ test.describe('stdioToStreamableHttp', () => {
     });
 
 
+    test('projects tools.listChanged on initialize and emits tools/list_changed once after replacement, never on resume', async () => {
+        const
+            remoteCaps                      = {tools: {listChanged: false}, experimental: {'neo-wake-substrate': {version: '1.0'}}},
+            replacements                    = [],
+            resumed                         = [],
+            {bridge, errors, local, remote} = await startInitializedBridge({
+                capabilities         : remoteCaps,
+                createRemoteTransport: sessionId => {
+                    const transport = new FakeTransport();
+                    if (sessionId) {
+                        transport.sessionId = sessionId;
+                        resumed.push(transport)
+                    } else {
+                        replacements.push(transport)
+                    }
+                    return transport
+                }
+            });
+
+        try {
+            // Initial initialize projects tools.listChanged: true without mutating the remote payload or dropping siblings.
+            expect(local.messages[0].result.capabilities).toEqual({
+                tools       : {listChanged: true},
+                experimental: {'neo-wake-substrate': {version: '1.0'}}
+            });
+            expect(remoteCaps.tools.listChanged).toBe(false);
+            expect(local.messages.filter(message => message.method === 'notifications/tools/list_changed')).toEqual([]);
+
+            // Same-session resume via resumeSessionId must NOT emit notifications/tools/list_changed.
+            remote.sessionId = 'sess-1';
+            local.onmessage({jsonrpc: '2.0', id: 10, method: 'tools/call', params: {name: 'inert'}});
+            await flush();
+            remote.onerror(new Error('SSE stream disconnected: transient'));
+            local.onmessage({jsonrpc: '2.0', id: 11, method: 'tools/list', params: {}});
+            await flush();
+            expect(resumed).toHaveLength(1);
+            expect(local.messages.filter(message => message.method === 'notifications/tools/list_changed')).toEqual([]);
+
+            // 404 refuses the session; concurrent queued calls share one fresh handshake and emit exactly one notification
+            // strictly before queued calls are forwarded to the replacement transport.
+            resumed[0].onerror(httpError(404, 'Session not found'));
+            local.onmessage({jsonrpc: '2.0', id: 12, method: 'tools/list', params: {}});
+            local.onmessage({jsonrpc: '2.0', id: 13, method: 'tools/list', params: {}});
+            await flush();
+
+            const
+                replacement = replacements[0],
+                order       = [],
+                origLocal   = local.send.bind(local),
+                origRemote  = replacement.send.bind(replacement);
+
+            local.send = async message => {
+                if (message.method === 'notifications/tools/list_changed') order.push('local:tools/list_changed');
+                return origLocal(message)
+            };
+            replacement.send = async message => {
+                if (message.method === 'tools/list') order.push(`remote:tools/list:${message.id}`);
+                return origRemote(message)
+            };
+
+            // Replacement returns raw remote capabilities (listChanged: false); bridge must accept it against raw initializeResult.
+            replacement.onmessage({jsonrpc: '2.0', id: replacement.messages[0].id, result: {
+                protocolVersion: '2025-11-25',
+                capabilities   : structuredClone(remoteCaps),
+                serverInfo     : {name: 'fixture', version: '2'}
+            }});
+            await flush();
+
+            expect(errors).toEqual([]);
+            expect(local.closed).toBe(0);
+            expect(local.messages.filter(message => message.method === 'notifications/tools/list_changed')).toEqual([
+                {jsonrpc: '2.0', method: 'notifications/tools/list_changed'}
+            ]);
+            expect(order).toEqual(['local:tools/list_changed', 'remote:tools/list:12', 'remote:tools/list:13'])
+        } finally {
+            await bridge.close()
+        }
+
+        // Servers omitting capabilities.tools are forwarded unchanged and emit zero tools/list_changed notifications.
+        const
+            nonToolsReplacement = new FakeTransport(),
+            nonTools            = await startInitializedBridge({
+                capabilities         : {},
+                createRemoteTransport: () => nonToolsReplacement
+            });
+
+        try {
+            expect(nonTools.local.messages[0].result.capabilities).toEqual({});
+            nonTools.remote.onerror(httpError(404, 'Session not found'));
+            nonTools.local.onmessage({jsonrpc: '2.0', id: 14, method: 'ping', params: {}});
+            await flush();
+            nonToolsReplacement.onmessage({jsonrpc: '2.0', id: nonToolsReplacement.messages[0].id, result: {
+                protocolVersion: '2025-11-25', capabilities: {}, serverInfo: {name: 'fixture', version: '2'}
+            }});
+            await flush();
+            expect(nonTools.local.messages.filter(message => message.method === 'notifications/tools/list_changed')).toEqual([]);
+            expect(nonTools.errors).toEqual([])
+        } finally {
+            await nonTools.bridge.close()
+        }
+    });
+
+    test('fails terminally if emitting tools/list_changed fails on local transport', async () => {
+        const
+            replacement                                = new FakeTransport(),
+            {bridge, errors, local, recovered, remote} = await startInitializedBridge({
+                capabilities         : {tools: {listChanged: false}},
+                createRemoteTransport: () => replacement
+            });
+
+        try {
+            const origSend = local.send.bind(local);
+            local.send = async message => {
+                if (message.method === 'notifications/tools/list_changed') {
+                    throw new Error('local stdio broken pipe')
+                }
+                return origSend(message)
+            };
+
+            remote.onerror(httpError(404, 'Session not found'));
+            local.onmessage({jsonrpc: '2.0', id: 21, method: 'tools/list', params: {}});
+            await flush();
+            replacement.onmessage({jsonrpc: '2.0', id: replacement.messages[0].id, result: {
+                protocolVersion: '2025-11-25', capabilities: {tools: {listChanged: false}}, serverInfo: {name: 'fixture', version: '2'}
+            }});
+            await flush();
+
+            expect(errors).toEqual(['Neo MCP bridge transport failed. Cause: unknown.']);
+            expect(local.closed).toBe(1);
+            expect(recovered).toEqual(['Neo MCP bridge is renewing its remote session. Cause: http-404.']);
+            expect(replacement.messages.some(message => message.method === 'tools/list')).toBe(false)
+        } finally {
+            await bridge.close()
+        }
+    });
+
+
     test('server requests during recovery bypass the handshake flight and late responses cannot change generation', async () => {
         const replacements            = [];
         const {bridge, local, remote} = await startInitializedBridge({
@@ -1307,7 +1444,7 @@ test.describe('stdioToStreamableHttp', () => {
             expect(await readBridgeMessage(lines, child)).toEqual({jsonrpc: '2.0', id: 1, error: {code: -32601, message: 'Method not found'}});
 
             child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 2, method: 'initialize', params: {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'fixture-client', version: '1.0.0'}}})}\n`);
-            expect(await readBridgeMessage(lines, child)).toMatchObject({jsonrpc: '2.0', id: 2, result: {protocolVersion: '2025-11-25'}});
+            expect(await readBridgeMessage(lines, child)).toMatchObject({jsonrpc: '2.0', id: 2, result: {protocolVersion: '2025-11-25', capabilities: {tools: {listChanged: true}}}});
 
             child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized'})}\n`);
             child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 3, method: 'tools/list', params: {}})}\n`);
@@ -1329,6 +1466,7 @@ test.describe('stdioToStreamableHttp', () => {
                 code: -32603, data: {outcome: 'unknown'}
             }});
             child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 7, method: 'tools/list', params: {}})}\n`);
+            expect(await readBridgeMessage(lines, child)).toEqual({jsonrpc: '2.0', method: 'notifications/tools/list_changed'});
             expect(await readBridgeMessage(lines, child)).toMatchObject({id: 7, result: {tools: [{name: 'fixture_tool'}]}});
             expect(writes).toBe(1);
             // The lost write retired the first generation while the server still held inert-session-1, so the
@@ -1370,6 +1508,123 @@ test.describe('stdioToStreamableHttp', () => {
                 }
             }
 
+            stdout.close();
+            await new Promise(resolve => server.close(resolve))
+        }
+    });
+
+    test('the executable emits tools/list_changed on remote upgrade so clients refresh schemas without restarting', async () => {
+        let sessionNumber = 0, upgraded = false;
+        const
+            token  = 'upgrade-loopback-fixture-token',
+            server = createServer(async (request, response) => {
+                if (request.method === 'GET' || request.method !== 'POST') {
+                    response.writeHead(request.method === 'DELETE' ? 200 : 405).end();
+                    return
+                }
+
+                const chunks = [];
+                for await (const chunk of request) chunks.push(chunk);
+
+                const
+                    message  = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null,
+                    method   = message?.method,
+                    session  = request.headers['mcp-session-id'],
+                    sendJson = (status, body, headers = {}) => {
+                        response.writeHead(status, {'content-type': 'application/json', ...headers});
+                        response.end(JSON.stringify(body))
+                    };
+
+                if (method === 'initialize') {
+                    sessionNumber++;
+                    sendJson(200, {
+                        jsonrpc: '2.0', id: message.id,
+                        result : {
+                            protocolVersion: '2025-11-25',
+                            capabilities   : {tools: {listChanged: false}},
+                            serverInfo     : {name: 'upgrade-fixture', version: upgraded ? '2.0.0' : '1.0.0'}
+                        }
+                    }, {'mcp-session-id': `upgrade-session-${sessionNumber}`});
+                    return
+                }
+
+                if (session !== `upgrade-session-${sessionNumber}` || (upgraded && session === 'upgrade-session-1')) {
+                    sendJson(404, {jsonrpc: '2.0', id: message?.id ?? null, error: {code: -32000, message: 'Session not found'}});
+                    return
+                }
+
+                if (method === 'notifications/initialized') {
+                    response.writeHead(202).end();
+                    return
+                }
+
+                if (method === 'tools/list') {
+                    const properties = upgraded
+                        ? {to: {type: 'string'}, wakeAt: {type: 'string'}}
+                        : {to: {type: 'string'}};
+                    sendJson(200, {
+                        jsonrpc: '2.0', id: message.id,
+                        result : {tools: [{name: 'add_message', inputSchema: {type: 'object', properties}}]}
+                    });
+                    return
+                }
+
+                sendJson(200, {jsonrpc: '2.0', id: message.id, result: {ok: true}})
+            });
+
+        await new Promise((resolve, reject) => {
+            server.listen(0, '127.0.0.1', resolve);
+            server.once('error', reject)
+        });
+
+        const
+            endpoint = `http://127.0.0.1:${server.address().port}/mcp`,
+            child    = spawn(process.execPath, [BRIDGE_ENTRYPOINT, '--url', endpoint, '--token-env', 'NEO_UPGRADE_TOKEN'], {
+                env: {
+                    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !['FORCE_COLOR', 'NO_COLOR'].includes(key))),
+                    NEO_UPGRADE_TOKEN: token
+                },
+                stdio: ['pipe', 'pipe', 'pipe']
+            }),
+            stdout   = createInterface({input: child.stdout}),
+            lines    = stdout[Symbol.asyncIterator]();
+
+        try {
+            child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 1, method: 'initialize', params: {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'upgrade-client', version: '1.0.0'}}})}\n`);
+            expect(await readBridgeMessage(lines, child)).toMatchObject({
+                jsonrpc: '2.0', id: 1,
+                result : {protocolVersion: '2025-11-25', capabilities: {tools: {listChanged: true}}}
+            });
+
+            child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized'})}\n`);
+            child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 2, method: 'tools/list', params: {}})}\n`);
+            const beforeUpgrade = await readBridgeMessage(lines, child);
+            expect(Object.keys(beforeUpgrade.result.tools[0].inputSchema.properties)).toEqual(['to']);
+
+            // Simulate remote server upgrade & restart invalidating upgrade-session-1.
+            upgraded = true;
+            child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 3, method: 'ping', params: {}})}\n`);
+            expect(await readBridgeMessage(lines, child)).toMatchObject({id: 3, error: {code: -32603, data: {outcome: 'unknown'}}});
+
+            // Next traffic renews the remote session and emits notifications/tools/list_changed before replying.
+            child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 4, method: 'ping', params: {}})}\n`);
+            expect(await readBridgeMessage(lines, child)).toEqual({jsonrpc: '2.0', method: 'notifications/tools/list_changed'});
+            expect(await readBridgeMessage(lines, child)).toEqual({jsonrpc: '2.0', id: 4, result: {ok: true}});
+
+            // Client refreshes tools/list in response and sees wakeAt without restarting the bridge.
+            child.stdin.write(`${JSON.stringify({jsonrpc: '2.0', id: 5, method: 'tools/list', params: {}})}\n`);
+            const afterUpgrade = await readBridgeMessage(lines, child);
+            expect(Object.keys(afterUpgrade.result.tools[0].inputSchema.properties)).toEqual(['to', 'wakeAt']);
+
+            child.stdin.end();
+            const [exitCode] = await once(child, 'close');
+            expect(exitCode).toBe(0)
+        } finally {
+            if (child.exitCode === null && child.signalCode === null) {
+                child.stdin.end();
+                child.kill('SIGTERM');
+                await once(child, 'close').catch(() => {})
+            }
             stdout.close();
             await new Promise(resolve => server.close(resolve))
         }

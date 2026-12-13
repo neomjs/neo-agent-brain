@@ -1,8 +1,8 @@
-import fs                                  from 'fs/promises';
-import path                                from 'path';
-import {UNKNOWN_PLANE_ID, isOpaquePlaneId}       from '../../../planeConfig.mjs';
+import fs                                      from 'fs/promises';
+import path                                    from 'path';
+import {UNKNOWN_PLANE_ID, isOpaquePlaneId}     from '../../../planeConfig.mjs';
 import {normalizeMailboxIdentityForComparison} from './mailboxReadStateClassifier.mjs';
-import {withAppendLock}                          from './walAppendLock.mjs';
+import {withAppendLock}                        from './walAppendLock.mjs';
 
 /**
  * @summary Durable JSONL write-ahead store for accepted A2A mailbox messages.
@@ -436,41 +436,6 @@ function surfaceWalPlaneProvenance(record) {
 }
 
 /**
- * @summary Strictly parses one message JSONL payload for parity evidence.
- *
- * Serving readers skip torn lines; demotion evidence refuses them because an unreadable row cannot be
- * proven older than the cutover window or unrelated to the overlay.
- * @param {String} filePath JSONL payload path.
- * @returns {Promise<Object>} `{ok, records}` or `{ok:false, reason}`.
- */
-async function readJsonlEntriesStrict(filePath) {
-    let text;
-
-    try {
-        text = await fs.readFile(filePath, 'utf8');
-    } catch (e) {
-        return {ok: false, reason: `${filePath}: ${e?.message || String(e)}`}
-    }
-
-    const records = [];
-
-    for (const [index, rawLine] of text.split('\n').entries()) {
-        if (!rawLine.trim()) continue;
-
-        try {
-            records.push(surfaceWalPlaneProvenance(JSON.parse(rawLine)));
-        } catch (e) {
-            return {
-                ok    : false,
-                reason: `${filePath}: line ${index + 1} is not valid JSON (${e?.message || String(e)})`
-            }
-        }
-    }
-
-    return {ok: true, records}
-}
-
-/**
  * @summary Builds a cacheable signature for graph-projection marker files.
  * @param {String} dir Message WAL directory.
  * @param {String[]} segmentKeys Segment keys newest first.
@@ -560,34 +525,6 @@ async function listMessageWalSegmentKeys(dir) {
         .filter(Boolean)
         .filter((segmentKey, index, keys) => keys.indexOf(segmentKey) === index)
         .sort((a, b) => b.localeCompare(a));
-}
-
-/**
- * @summary Strictly enumerates message WAL payload segments with normalized plane provenance.
- *
- * This is the Message WAL store's half of the pilot demotion evidence producer. It owns the canonical
- * file grammar, keeps message and memory families distinct, and refuses malformed payload rows.
- * @param {Object} options
- * @param {String} options.dir Directory for message WAL payload segments.
- * @returns {Promise<Object>} `{ok, segments}` or `{ok:false, reason}`.
- */
-export async function readMessageWalProvenanceSegments({dir} = {}) {
-    if (!dir) {
-        return {ok: false, reason: 'readMessageWalProvenanceSegments: dir is required'}
-    }
-
-    const segments = [];
-
-    for (const segmentKey of await listMessageWalSegmentKeys(dir)) {
-        const segmentId = getMessageWalRecordsFileName(segmentKey),
-              parsed    = await readJsonlEntriesStrict(path.join(dir, segmentId));
-
-        if (!parsed.ok) return parsed;
-
-        segments.push({segmentId, segmentKey, records: parsed.records});
-    }
-
-    return {ok: true, segments}
 }
 
 /**

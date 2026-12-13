@@ -186,7 +186,7 @@ test.describe('coreCorpusProjection — core-origin corpus writer (#401)', () =>
 
         GraphService.db = {
             nodes           : {get: () => null},
-            edges           : {items: []},
+            edges           : {getByIndex: () => []},
             getAdjacentNodes: () => {}
         };
         GraphService.upsertNode = node => graphWrites.push(node);
@@ -472,6 +472,10 @@ test.describe('coreCorpusProjection — core-origin corpus writer (#401)', () =>
                 changedFacets : ['issues'],
                 prefetch      : {status: 'already-local', requested: 2, missing: 0, chunks: 0, reason: null}
             });
+            expect(calls.at(-1).options.changes).toMatchObject({
+                addedOrChanged: ['archive/issues/v13/issue-4.md'],
+                deleted       : ['issues/issue-4.md']
+            });
             expect(events[0], 'an incremental cycle prefetches its changed paths, never the tree').toEqual({
                 op         : 'prefetch',
                 revision   : HEAD_B,
@@ -485,6 +489,124 @@ test.describe('coreCorpusProjection — core-origin corpus writer (#401)', () =>
                 discussions: HEAD_B
             })
         } finally {
+            fs.removeSync(root)
+        }
+    });
+
+    test('a linear delta reads and writes only touched identities, then an unchanged full run yields without rewriting them', async () => {
+        await GraphService.ready();
+
+        const root          = fs.mkdtempSync(path.join(os.tmpdir(), 'projection-delta-')),
+              config        = createConfig(root),
+              sql           = GraphService.db.storage.db,
+              oldRead       = fs.promises.readFile,
+              oldCollection = StorageRouter.getGraphCollection,
+              reads         = [],
+              vectors       = new Map(),
+              vectorWrites  = [],
+              a             = 'neo/issues/issue-101.md',
+              b             = 'neo/issues/issue-102.md',
+              c             = 'neo/issues/issue-103.md',
+              d             = 'neo/discussions/discussion-201.md',
+              p             = 'neo/pulls/pr-301.md',
+              remove        = 'neo/pulls/pr-302.md',
+              archived      = 'neo/archive/issues/v1/issue-102.md',
+              index         = paths => JSON.stringify(paths.map(file => ({
+                  repoSlug: 'neo', type: file.split('/')[1] === 'archive' ? 'issues' : file.split('/')[1],
+                  path    : file, id: Number(file.match(/(\d+)\.md$/)[1])
+              }))),
+              body = (title, state = 'OPEN', content = '') => `---\ntitle: ${title}\nstate: ${state}\n---\n${content}`,
+              first = {
+                  '_index.json': index([a, b, c, d, p, remove]),
+                  [a]          : body('One'), [b]: body('Two'), [c]: body('Three'),
+                  [d]          : body('Discussion'), [p]: body('Reviewed', 'MERGED', '[KB_GAP] retired'),
+                  [remove]     : body('Other review', 'MERGED', '[TOOLING_GAP] obsolete')
+              },
+              next = {
+                  '_index.json': index([a, archived, c, p]),
+                  [a]          : body('Changed'), [archived]: body('Two', 'CLOSED'), [c]: first[c],
+                  [p]          : body('Reviewed again', 'MERGED', '[RETROSPECTIVE] kept')
+              },
+              gitMirror = createGitMirror({
+                  pathsByRevision: {[HEAD_A]: Object.keys(first), [HEAD_B]: Object.keys(next)},
+                  filesByRevision: {[HEAD_A]: first, [HEAD_B]: next},
+                  diff           : {addedOrChanged: ['_index.json', a, archived, p], deleted: [b, d, remove]}
+              }),
+              run = (now, settings = config) => runCoreCorpusProjectionCycle({config: settings, gitMirror, now}),
+              writes = () => sql.prepare('SELECT id FROM written ORDER BY id').all().map(row => row.id),
+              store = ({ids, metadatas}) => {
+                  vectorWrites.push(...ids);
+                  ids.forEach((id, i) => vectors.set(id, metadatas[i]))
+              };
+
+        sql.exec(`
+            CREATE TEMP TABLE written (id TEXT);
+            CREATE TEMP TRIGGER added AFTER INSERT ON Nodes BEGIN INSERT INTO written VALUES (NEW.id); END;
+            CREATE TEMP TRIGGER changed AFTER UPDATE ON Nodes BEGIN INSERT INTO written VALUES (NEW.id); END;
+        `);
+        StorageRouter.getGraphCollection = async () => ({
+            async get({ids, where}) {
+                const keys = (ids ?? [...vectors.keys()]).filter(id => vectors.has(id) && (!where || vectors.get(id).type === where.type));
+                return {ids: keys, metadatas: keys.map(id => vectors.get(id))}
+            },
+            upsert: store,
+            update: store,
+            async delete({ids}) {
+                vectorWrites.push(...ids);
+                ids.forEach(id => vectors.delete(id))
+            }
+        });
+        fs.promises.readFile = async (file, ...args) => {
+            if (typeof file === 'string' && file.startsWith(config.materializedRoot) && file.endsWith('.md')) {
+                reads.push(path.relative(config.materializedRoot, file))
+            }
+            return oldRead.call(fs.promises, file, ...args)
+        };
+
+        try {
+            await run(10000);
+            expect(writes()).toContain('issue-103');
+            expect(vectors.has('discussion-201')).toBe(true);
+            expect(writes().filter(id => id.startsWith('GAP:'))).toHaveLength(2);
+            sql.exec('DELETE FROM written');
+            reads.length = vectorWrites.length = 0;
+            gitMirror.setHead(HEAD_B);
+            await run(20000);
+
+            expect(reads.sort()).toEqual([a, archived, p].map(file => file.slice(4)).sort());
+            expect(writes()).toEqual([expect.stringMatching(/^GAP:RETROSPECTIVE-/), 'issue-101', 'issue-102', 'pr-301']);
+            expect(vectorWrites.sort()).toEqual(['discussion-201', 'issue-101', 'issue-102']);
+            expect([...vectors.keys()].sort()).toEqual(['issue-101', 'issue-103']);
+            expect(GraphService.listSharedNodeRecordsByLabels(['PULL_REQUEST', 'TOOLING_GAP', 'KB_GAP', 'DISCUSSION'])
+                .map(row => row.id)).toEqual(['pr-301']);
+            expect(GraphService.listSharedNodeRecordsByLabels(['ISSUE'], new Set(['issue-102']))[0].properties.state).toBe('CLOSED');
+
+            sql.exec('DELETE FROM written');
+            reads.length = vectorWrites.length = 0;
+            await run(30000, {...config, fullRematerializeIntervalMs: 1});
+            expect(reads).toHaveLength(4);
+            expect(writes()).toEqual([]);
+            expect(vectorWrites).toEqual([]);
+
+            const remap = 'c'.repeat(40),
+                  rows  = JSON.parse(next['_index.json']);
+
+            rows.find(row => row.path === c).id = 104;
+            const update = createGitMirror({
+                head           : remap,
+                diff           : {addedOrChanged: ['_index.json'], deleted: []},
+                filesByRevision: {[HEAD_B]: next, [remap]: {'_index.json': JSON.stringify(rows)}}
+            });
+            reads.length = 0;
+            await runCoreCorpusProjectionCycle({config, gitMirror: update, now: 40000});
+            expect(reads).toEqual([c.slice(4)]);
+            expect(writes()).toEqual(['issue-104']);
+            expect([...vectors.keys()].sort()).toEqual(['issue-101', 'issue-104']);
+            expect(GraphService.listSharedNodeRecordsByLabels(['ISSUE'], new Set(['issue-103']))).toEqual([])
+        } finally {
+            fs.promises.readFile = oldRead;
+            StorageRouter.getGraphCollection = oldCollection;
+            sql.exec('DROP TRIGGER added; DROP TRIGGER changed; DROP TABLE written');
             fs.removeSync(root)
         }
     });

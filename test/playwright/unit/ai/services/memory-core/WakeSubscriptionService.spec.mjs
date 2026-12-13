@@ -2292,6 +2292,47 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
           expect(result.digest).not.toContain('broadcast the seat has read');
       });
 
+      test('a poll finds unread mail that only storage knows, as after a restart, with and without a watermark (#2355)', async () => {
+          const {subscriptionId} = insertDurableSubscription({
+              trigger      : 'SENT_TO_ME',
+              harnessTarget: 'mcp-notifications'
+          });
+
+          GraphService.upsertNode({id: '@alice', type: 'AGENT', name: 'Alice', properties: {}});
+
+          const
+              {db}      = GraphService,
+              watermark = db.storage.getLatestLogId(),
+              sentAt    = new Date().toISOString(),
+              ask       = (method, sinceLogId) => RequestContextService.run({agentIdentityNodeId: '@alice'},
+                  () => WakeSubscriptionService[method]({subscriptionId, sinceLogId}));
+
+          for (const [id, subject, readAt] of [
+              ['MESSAGE:cold-direct',      'direct, unread',    null],
+              ['MESSAGE:cold-direct-read', 'direct, read',      sentAt],
+              ['MESSAGE:cold-broadcast',   'broadcast, unread', null]
+          ]) {
+              GraphService.upsertNode({id, type: 'MESSAGE', properties: {from: '@bob', subject, sentAt, readAt}})
+          }
+          GraphService.linkNodes('MESSAGE:cold-direct',      '@alice',  'SENT_TO', 1.0);
+          GraphService.linkNodes('MESSAGE:cold-direct-read', '@alice',  'SENT_TO', 1.0);
+          GraphService.linkNodes('MESSAGE:cold-broadcast',   'AGENT:*', 'SENT_TO', 1.0);
+          GraphService.linkNodes('MESSAGE:cold-broadcast',   '@alice',  'DELIVERED_TO', 1.0, {deliveredAt: sentAt, readAt: null, deliveryKind: 'broadcast'});
+
+          // A process that just started has none of it in its cache
+          const wasAutoSave = db.autoSave;
+          db.autoSave = false;
+          db.edges.remove(db.edges.items.map(edge => edge.id));
+          db.nodes.remove(db.nodes.items.map(node => node.id));
+          db.vicinityLoadedNodes.clear();
+          db.autoSave = wasAutoSave;
+
+          expect((await ask('pollDigest', 0)).pending, 'current state').toBe(2);
+          expect((await ask('pollDigest', watermark)).pending, 'the log from the watermark on').toBe(2);
+          expect((await ask('resync', watermark)).events.map(event => event.payload.messageId).sort())
+              .toEqual(['MESSAGE:cold-broadcast', 'MESSAGE:cold-direct'])
+      });
+
       test('a watermark-less poll keeps a wake-suppressed broadcast out', async () => {
           const {subscriptionId} = insertDurableSubscription({
               trigger      : 'SENT_TO_ME',
@@ -4670,20 +4711,27 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             const sqlite = GraphService.db.storage.db;
             const names  = sqlite.prepare(`
                 SELECT name FROM sqlite_master
-                WHERE type = 'index' AND name IN ('idx_nodes_label', 'idx_nodes_message_sent_at')
+                WHERE type = 'index' AND name IN ('idx_nodes_label', 'idx_nodes_review_trail')
                 ORDER BY name
             `).all().map(row => row.name);
 
-            expect(names).toEqual(['idx_nodes_label', 'idx_nodes_message_sent_at']);
+            expect(names).toEqual(['idx_nodes_label', 'idx_nodes_review_trail']);
 
-            // The planner takes the partial index for the service's own read shape.
-            const plan = sqlite.prepare(`
-                EXPLAIN QUERY PLAN
-                SELECT json_extract(data, '$.properties.from') FROM Nodes
-                WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.sentAt') >= ?
-            `).all(iso(T0ms)).map(row => row.detail).join(' | ');
+            // The service's own query reads the horizon's range of the trail index
+            const {prepare} = sqlite;
+            let   sql;
 
-            expect(plan).toContain('idx_nodes_message_sent_at');
+            sqlite.prepare = query => {sql = query; return prepare.call(sqlite, query)};
+
+            try {
+                expect(WakeSubscriptionService._readReviewLifecycleLoad(T0ms).available).toBe(true)
+            } finally {
+                sqlite.prepare = prepare
+            }
+
+            const plan = prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all(iso(T0ms)).map(row => row.detail);
+
+            expect(plan).toEqual(['SEARCH Nodes USING INDEX idx_nodes_review_trail (<expr>>?)']);
         });
 
         test('#555 — the activity-recency read rides the AGENT_MEMORY index the storage declares', async () => {

@@ -6,6 +6,7 @@
  * prose. The exported `buildConceptSlice()` contract is the shared consumable for downstream
  * renderers: input is a bounded concept neighborhood plus four-axis annotations, output is a
  * render tree. This helper performs zero graph writes and mints no node or edge classes.
+ * It has no caller yet; the Institution cockpit's concept-slice view is its first planned reader.
  */
 
 import {CONTRACT_AXES} from './conceptNeighborhoodProbe.mjs';

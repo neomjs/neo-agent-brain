@@ -13,8 +13,8 @@
  * bound. The harness's own namespace, `NEO_TEST_*`, always survives, since a workflow sets it on purpose.
  *
  * Only placement goes: the plane's identity and every path-valued `NEO_*` name (`*_PATH`, `*_DIR`, `*_ROOT`,
- * `*_BASE`). Endpoints, credentials and the agent identity stay, because the specs CI skips for want of live
- * substrate (`NEO_TEST_SKIP_CI`) reach the developer's model host and remote servers through them.
+ * `*_BASE`). Endpoints, credentials and the agent identity stay, because the specs that run on request only
+ * (`NEO_TEST_LIVE_MODELS`) reach the developer's model host through them.
  */
 
 const INHERITED = /^(?:NEO_(?!TEST_)(?:PLANE_ID$|PLANE_STANDALONE$|SEAT_PLANE_TARGET$|\w*_(?:PATH|DIR|ROOT|BASE)$)|GIT_AUTHOR_|GIT_COMMITTER_)/;

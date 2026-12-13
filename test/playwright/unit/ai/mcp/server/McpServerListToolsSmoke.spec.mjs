@@ -39,48 +39,42 @@ const
             name           : 'file-system',
             toolServicePath: 'ai/mcp/server/file-system/services/toolService.mjs',
             openApiPath    : 'ai/mcp/server/file-system/openapi.yaml',
-            mcpServerPath  : 'ai/mcp/server/file-system/mcp-server.mjs',
-            stdioReason    : 'toolService smoke is CI-friendly; full stdio boot remains covered by bucket-D McpServersHealth.spec.mjs because process transport needs harness env.'
+            mcpServerPath  : 'ai/mcp/server/file-system/mcp-server.mjs'
         },
         {
             name           : 'gitlab-workflow',
             guardedStartup : true,
             toolServicePath: 'ai/mcp/server/gitlab-workflow/toolService.mjs',
             openApiPath    : 'ai/mcp/server/gitlab-workflow/openapi.yaml',
-            mcpServerPath  : 'ai/mcp/server/gitlab-workflow/mcp-server.mjs',
-            stdioReason    : 'toolService smoke is CI-friendly; full stdio boot requires GitLab token/project env and remains bucket-D coverage.'
+            mcpServerPath  : 'ai/mcp/server/gitlab-workflow/mcp-server.mjs'
         },
         {
             name           : 'github-workflow',
             guardedStartup : true,
             toolServicePath: 'ai/mcp/server/github-workflow/toolService.mjs',
             openApiPath    : 'ai/mcp/server/github-workflow/openapi.yaml',
-            mcpServerPath  : 'ai/mcp/server/github-workflow/mcp-server.mjs',
-            stdioReason    : 'toolService smoke is CI-friendly; full stdio boot requires GitHub/gh/substrate env and remains bucket-D coverage.'
+            mcpServerPath  : 'ai/mcp/server/github-workflow/mcp-server.mjs'
         },
         {
             name           : 'knowledge-base',
             guardedStartup : true,
             toolServicePath: 'ai/mcp/server/knowledge-base/toolService.mjs',
             openApiPath    : 'ai/mcp/server/knowledge-base/openapi.yaml',
-            mcpServerPath  : 'ai/mcp/server/knowledge-base/mcp-server.mjs',
-            stdioReason    : 'toolService smoke is CI-friendly; full stdio boot may need Chroma/KB substrate and remains bucket-D coverage.'
+            mcpServerPath  : 'ai/mcp/server/knowledge-base/mcp-server.mjs'
         },
         {
             name           : 'memory-core',
             guardedStartup : true,
             toolServicePath: 'ai/mcp/server/memory-core/toolService.mjs',
             openApiPath    : 'ai/mcp/server/memory-core/openapi.yaml',
-            mcpServerPath  : 'ai/mcp/server/memory-core/mcp-server.mjs',
-            stdioReason    : 'toolService smoke is CI-friendly; full stdio boot may need Memory Core substrate and remains bucket-D coverage.'
+            mcpServerPath  : 'ai/mcp/server/memory-core/mcp-server.mjs'
         },
         {
             name           : 'neural-link',
             guardedStartup : true,
             toolServicePath: 'ai/mcp/server/neural-link/toolService.mjs',
             openApiPath    : 'ai/mcp/server/neural-link/openapi.yaml',
-            mcpServerPath  : 'ai/mcp/server/neural-link/mcp-server.mjs',
-            stdioReason    : 'toolService smoke is CI-friendly; full stdio boot may need Neural Link bridge/runtime state and remains bucket-D coverage.'
+            mcpServerPath  : 'ai/mcp/server/neural-link/mcp-server.mjs'
         }
     ];
 
@@ -233,7 +227,6 @@ test.describe('Neo MCP servers — cross-server listTools smoke (#11687)', () =>
             expect(fs.existsSync(path.join(repoRoot, server.toolServicePath)), `${server.name} toolService missing`).toBe(true);
             expect(fs.existsSync(path.join(repoRoot, server.openApiPath)), `${server.name} openapi.yaml missing`).toBe(true);
             expect(fs.existsSync(path.join(repoRoot, server.mcpServerPath)), `${server.name} mcp-server.mjs missing`).toBe(true);
-            expect(server.stdioReason.length, `${server.name} stdio fallback reason missing`).toBeGreaterThan(24);
         }
     });
 

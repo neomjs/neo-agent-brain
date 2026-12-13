@@ -38,8 +38,7 @@ const __dirname  = path.dirname(__filename);
 // non-throwing on a Pass-1 query failure (preserving the Pass-2 resilience the catch exists for) but
 // stamp a _degraded marker instead of a silent clean-empty, so a corrupt/unqueryable collection is
 // distinguishable from a genuine no-match. No Chroma substrate needed — a mock proxy whose query()
-// throws (or returns a real empty) exercises the catch and early-return branches directly, so this
-// runs in CI rather than the bucket-C substrate gate that the sibling re-ranker spec sits behind.
+// throws (or returns a real empty) exercises the catch and early-return branches directly.
 test.describe('StorageRouter degraded-query observability', () => {
     const makeRerankedProxy = (collectionType, queryImpl) => {
         const proxy = {query: queryImpl};
@@ -185,38 +184,32 @@ test.describe('StorageRouter compositeScore & reRanked exposure (#312)', () => {
         {agentIdentityNodeId: '@neo-opus-grace', source: 'unit-test', userId: 'neo-opus-grace'}, fn
     );
 
-    test('AC-1 & AC-2: injectQueryReRanker returns 6-decimal compositeScores and re-orders when compositeScore disagrees with distance', async () => {
+    test('a link moves a record up among near-equal matches, never over a clearly closer one (#2353)', async () => {
         const origFrontier = GraphService.getContextFrontier;
         const origGravity  = GraphService.getNodeGravity;
 
-        // id-closer: distance = 0.2 -> semanticScore = 1 / 1.2 = 0.833333, multiplier = 1.0 -> compositeScore = 0.833333
-        // id-boosted: distance = 0.5 -> semanticScore = 1 / 1.5 = 0.666667, strategic weight +1.5 -> multiplier = 2.5 -> compositeScore = 1.666667
-        GraphService.getContextFrontier = () => ({
-            strategicNeighbors: [{id: 'id-boosted', weight: 1.5}]
-        });
-        GraphService.getNodeGravity = () => null;
+        GraphService.getContextFrontier = () => ({strategicNeighbors: [{id: 'linked', weight: 1}, {id: 'linked-farther', weight: 1.5}]});
+        GraphService.getNodeGravity     = () => null;
 
         try {
             const proxy = {
                 query: async () => ({
-                    ids      : [['id-closer', 'id-boosted']],
-                    distances: [[0.2, 0.5]],
-                    metadatas: [[{sessionId: 's1'}, {sessionId: 's2'}]],
-                    documents: [['closer doc', 'boosted doc']]
+                    ids      : [['closest', 'equal', 'linked', 'linked-farther']],
+                    distances: [[0.2, 0.5, 0.51, 0.6]],
+                    metadatas: [[{}, {}, {}, {}]]
                 })
             };
             StorageRouter.injectQueryReRanker(proxy, 'memory');
 
-            const res = await proxy.query({queryTexts: ['rerank probe'], nResults: 2});
+            const res = await proxy.query({queryTexts: ['rerank probe'], nResults: 4});
 
             expect(res._reRanked).toBe(true);
-            // Distance order was ['id-closer', 'id-boosted'], but compositeScore order is ['id-boosted', 'id-closer']
-            expect(res.ids).toEqual([['id-boosted', 'id-closer']]);
-            expect(res.distances).toEqual([[0.5, 0.2]]);
-            expect(res.compositeScores).toEqual([[1.666667, 0.833333]]);
+            expect(res.ids).toEqual([['closest', 'linked', 'equal', 'linked-farther']]);
+            expect(res.distances).toEqual([[0.2, 0.51, 0.5, 0.6]]);
+            expect(res.compositeScores).toEqual([[0.833333, 0.671141, 0.666667, 0.632911]])
         } finally {
             GraphService.getContextFrontier = origFrontier;
-            GraphService.getNodeGravity     = origGravity;
+            GraphService.getNodeGravity     = origGravity
         }
     });
 

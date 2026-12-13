@@ -1,7 +1,6 @@
 import {setup} from '../../../../setup.mjs';
 
-const appName             = 'SunsetDetectionTest';
-const skipCiSubstrateData = !!process.env.NEO_TEST_SKIP_CI;
+const appName = 'SunsetDetectionTest';
 
 setup({
     neoConfig: {
@@ -155,8 +154,6 @@ test.describe('ai/scripts/checkSunsetted', () => {
     });
 
     test('checkSunsetted.mjs update-on-read legacy row migration actually migrates legacy structure', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         const legacyId      = 'legacy-memory-12345';
         const legacyTime    = new Date().toISOString();
         const legacySession = '12345678-1234-1234-1234-123456789012';
@@ -202,8 +199,6 @@ test.describe('ai/scripts/checkSunsetted', () => {
     });
 
     test('checkSunsetted.mjs legacy-row-blocking-fresh-rows regression test (#10643)', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // Pre-fix: COALESCE(timestamp, name) sorted 'Memory: 2026-xx' (legacy) > '2026-xx' (fresh pure ISO string)
         // Post-fix: Bulk migration converts legacy rows to pure timestamps, allowing deterministic chronological sorting.
         const testIdentity = '@neo-blocking-test';
@@ -259,8 +254,6 @@ test.describe('ai/scripts/checkSunsetted', () => {
     });
 
     test('checkSunsetted.mjs does NOT flag sunsetted when subscription exists and AGENT_MEMORY is stale (#10641, #10673)', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // Regression premise: memory staleness no longer participates in the sunset predicate.
         // Pre-fix: a 24h-old AGENT_MEMORY would flip `sunsetted=true` even with an active
         // subscription, triggering orphan-session-spawn via `resumeHarness.mjs`.
@@ -373,8 +366,6 @@ test.describe('ai/scripts/checkSunsetted', () => {
     });
 
     test('detector contract: active subscription + fresh memory → no_action (#10673 4-quadrant: F,F)', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // Quadrant (sunset=false, idle_out_candidate=false): the no-op case.
         const testIdentity   = '@neo-no-action-test';
         const freshMemId     = 'fresh-memory-no-action-anchor';
@@ -422,8 +413,6 @@ test.describe('ai/scripts/checkSunsetted', () => {
     });
 
     test('detector contract: subscription_status disambiguation — disabled vs degraded vs missing (#10673 AC1)', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // The detector emits structured `subscription_status` with 4 values:
         // 'missing' (no rows) / 'active' / 'degraded' (status=degraded) / 'disabled' (harnessTarget=disabled).
         // The original query filtered out disabled+degraded, so all 3 mapped indistinguishably to "no active sub."
@@ -491,8 +480,6 @@ test.describe('ai/scripts/checkSunsetted', () => {
     });
 
     test('detector contract: (sunset=T, idle_out=T) is structurally impossible — invariant (#10673 AC4)', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // The two signals are mutually exclusive by construction:
         //   - a sunset (an open handover) suppresses the nudge
         //   - idle_out_candidate=true requires subscription_active=true

@@ -431,6 +431,45 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
             fs.rmSync(isolatedTmpDir, {recursive: true, force: true});
         }
     });
+    test('an edge to a node that only storage knows is linked, not culled (#2366)', async () => {
+        const baseGenerate = OpenAiCompatible.prototype.generate,
+              {db}         = GraphService;
+
+        GraphService.upsertNode({id: 'stored-concept', type: 'CONCEPT', name: 'Stored Concept'});
+
+        // What a start leaves: the row in storage, nothing in the cache
+        db.autoSave = false;
+        db.nodes.clear();
+        db.vicinityLoadedNodes.clear();
+        db.autoSave = true;
+
+        OpenAiCompatible.prototype.generate = async () => ({
+            content: JSON.stringify({
+                a2a_version     : '1.0',
+                agent_id        : 'Antigravity',
+                session_artifact: {
+                    graph: {
+                        nodes: [{id: 'CONCEPT:FreshConcept', type: 'CONCEPT', name: 'FreshConcept', description: 'New in this session'}],
+                        edges: [{source: 'CONCEPT:FreshConcept', target: 'stored-concept', relationship: 'RELATES_TO', weight: 1}]
+                    }
+                }
+            })
+        });
+
+        try {
+            await SemanticGraphExtractor.executeTriVectorExtraction({
+                id      : 'mock-semantic-vector-id',
+                meta    : {sessionId: 'playwright-stored-endpoint'},
+                document: 'Mock episodic history for a stored endpoint'
+            });
+
+            expect(db.storage.db.prepare(`SELECT source, type FROM Edges WHERE target = 'stored-concept'`).all())
+                .toEqual([{source: 'fresh-concept', type: 'RELATES_TO'}])
+        } finally {
+            OpenAiCompatible.prototype.generate = baseGenerate
+        }
+    });
+
     test('should handle missing or malformed graph nodes/edges gracefully', async () => {
         const baseGenerate = OpenAiCompatible.prototype.generate;
 

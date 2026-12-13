@@ -294,42 +294,6 @@ function surfaceWalPlaneProvenance(record) {
 }
 
 /**
- * @summary Strictly parses one JSONL payload file for parity evidence.
- *
- * Operational readers deliberately skip torn rows so serving remains available. A demotion proof cannot:
- * an unreadable row may be the overlay write under investigation, so this evidence reader refuses the
- * whole segment on the first malformed line.
- * @param {String} filePath JSONL payload path.
- * @returns {Promise<Object>} `{ok, records}` or `{ok:false, reason}`.
- */
-async function readJsonlEntriesStrict(filePath) {
-    let text;
-
-    try {
-        text = await fs.readFile(filePath, 'utf8');
-    } catch (e) {
-        return {ok: false, reason: `${filePath}: ${e?.message || String(e)}`}
-    }
-
-    const records = [];
-
-    for (const [index, rawLine] of text.split('\n').entries()) {
-        if (!rawLine.trim()) continue;
-
-        try {
-            records.push(surfaceWalPlaneProvenance(JSON.parse(rawLine)));
-        } catch (e) {
-            return {
-                ok    : false,
-                reason: `${filePath}: line ${index + 1} is not valid JSON (${e?.message || String(e)})`
-            }
-        }
-    }
-
-    return {ok: true, records}
-}
-
-/**
  * @summary Lists segment keys present in the WAL directory, newest first.
  * @param {String} dir Directory for WAL segment files.
  * @returns {Promise<String[]>} Sorted segment keys (lexicographic desc === chronological desc).
@@ -347,34 +311,6 @@ async function listWalSegmentKeys(dir) {
         .map(name => name.match(SEGMENT_RE)?.[1])
         .filter(Boolean)
         .sort((a, b) => b.localeCompare(a));
-}
-
-/**
- * @summary Strictly enumerates memory WAL payload segments with normalized plane provenance.
- *
- * This is the Memory WAL store's evidence-producing boundary for pilot demotion. Segment identities are
- * canonical payload file names, never inferred checkout paths, and malformed rows fail the scan closed.
- * @param {Object} options
- * @param {String} options.dir Directory for memory WAL payload segments.
- * @returns {Promise<Object>} `{ok, segments}` or `{ok:false, reason}`.
- */
-export async function readMemoryWalProvenanceSegments({dir} = {}) {
-    if (!dir) {
-        return {ok: false, reason: 'readMemoryWalProvenanceSegments: dir is required'}
-    }
-
-    const segments = [];
-
-    for (const segmentKey of await listWalSegmentKeys(dir)) {
-        const segmentId = getWalRecordsFileName(segmentKey),
-              parsed    = await readJsonlEntriesStrict(path.join(dir, segmentId));
-
-        if (!parsed.ok) return parsed;
-
-        segments.push({segmentId, segmentKey, records: parsed.records});
-    }
-
-    return {ok: true, segments}
 }
 
 /**

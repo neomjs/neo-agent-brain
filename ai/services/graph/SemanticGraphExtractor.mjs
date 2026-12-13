@@ -14,10 +14,10 @@ import {
     clearActiveRemCallState,
     writeActiveRemCallState
 } from '../../services/memory-core/helpers/remRunStateStore.mjs';
-import {resolveSessionTimestamp} from '../memory-core/helpers/resolveRowTimestamp.mjs';
-import Json                      from 'neo.mjs/src/util/Json.mjs';
-import logger                    from '../../mcp/server/memory-core/logger.mjs';
-import {canonicalizeSemanticGraphNodeId} from './conceptSpineCanonicalization.mjs';
+import {resolveSessionTimestamp}                       from '../memory-core/helpers/resolveRowTimestamp.mjs';
+import Json                                            from 'neo.mjs/src/util/Json.mjs';
+import logger                                          from '../../mcp/server/memory-core/logger.mjs';
+import {canonicalizeSemanticGraphNodeId}               from './conceptSpineCanonicalization.mjs';
 import {buildGraphProvider, resolveGraphModelProvider} from './providerDispatch.mjs';
 import {chunkSession}                                  from './sessionChunker.mjs';
 import MemoryCoreRecorderService                       from '../memory-core/MemoryCoreRecorderService.mjs';
@@ -904,8 +904,8 @@ class SemanticGraphExtractor extends Base {
             resolvedSource = canonicalizeSemanticGraphNodeId({id: resolvedSource});
             resolvedTarget = canonicalizeSemanticGraphNodeId({id: resolvedTarget});
 
-            const sourceExists = validNodeRefs.has(resolvedSource) || GraphService.db.nodes.has(resolvedSource);
-            const targetExists = validNodeRefs.has(resolvedTarget) || GraphService.db.nodes.has(resolvedTarget);
+            const sourceExists = validNodeRefs.has(resolvedSource) || GraphService.db.getNode(resolvedSource);
+            const targetExists = validNodeRefs.has(resolvedTarget) || GraphService.db.getNode(resolvedTarget);
 
             if (!sourceExists || !targetExists) {
                 logger.warn(`[SemanticGraphExtractor] Culling hallucinated edge from ${resolvedSource} to ${resolvedTarget}`);

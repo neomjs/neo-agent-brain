@@ -102,7 +102,6 @@
         {"file": "learn/agentos/tooling/Introduction.md",                         "route": "/learn/agentos/tooling/Introduction"},
         {"file": "learn/agentos/tooling/NeuralLinkCapabilityMatrix.md",           "route": "/learn/agentos/tooling/NeuralLinkCapabilityMatrix"},
         {"file": "learn/agentos/tooling/RestorationRunbook.md",                   "route": "/learn/agentos/tooling/RestorationRunbook"},
-        {"file": "learn/agentos/tooling/PilotPlaneRunbook.md",                    "route": "/learn/agentos/tooling/PilotPlaneRunbook"},
         {"file": "learn/agentos/tooling/WakeSubstrateIncidentProtocol.md",        "route": "/learn/agentos/tooling/WakeSubstrateIncidentProtocol"},
         {"file": "learn/agentos/tooling/MCPServerBaseClass.md",                   "route": "/learn/agentos/tooling/MCPServerBaseClass"},
         {"file": "learn/agentos/tooling/MultiTenantMigrationGuide.md",            "route": "/learn/agentos/tooling/MultiTenantMigrationGuide"},

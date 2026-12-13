@@ -210,7 +210,6 @@ test.describe('Neo.ai.services.knowledge-base.KBRecorderService', () => {
     });
 
     test('deduplicates repeated KB questions into Agent FAQ clusters', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: kb_query_log singleton-data pollution (#10936)');
         const
             originalResolve  = KBRecorderService.resolveRelatedConceptIds,
             originalCoverage = KBRecorderService.hasStrongGuideCoverage;

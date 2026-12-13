@@ -1,7 +1,6 @@
 import {setup} from '../../../../setup.mjs';
 
-const appName             = 'MemoryCoreSessionServiceTest';
-const skipCiSubstrateData = !!process.env.NEO_TEST_SKIP_CI;
+const appName = 'MemoryCoreSessionServiceTest';
 
 process.env.NEO_MODEL_PROVIDER        = 'openAiCompatible';
 process.env.NEO_OPENAI_COMPATIBLE_MODEL = 'gemma4';
@@ -32,9 +31,7 @@ const __dirname  = path.dirname(__filename);
 dotenv.config({path: path.resolve(__dirname, '../../../../../../.env'), quiet: true});
 
 test.describe('SessionService setSessionId', () => {
-    test.skip(skipCiSubstrateData, 'CI-skip: Memory Core substrate data not seeded - bucket C (#10903)');
-
-    let SDK, TextEmbeddingService, dummySessionId, originalEmbedText;
+    let SDK, TextEmbeddingService, dummySessionId, originalEmbedText, originalEmbedTexts;
 
     test.beforeAll(async () => {
         // Test isolation by construction: under UNIT_TEST_MODE the config resolves storagePaths.graph
@@ -45,8 +42,12 @@ test.describe('SessionService setSessionId', () => {
         SDK                  = await import('../../../../../../ai/services.mjs');
         TextEmbeddingService = (await import('../../../../../../ai/services/memory-core/TextEmbeddingService.mjs')).default;
 
-        originalEmbedText = TextEmbeddingService.embedText;
-        TextEmbeddingService.embedText = async () => new Array(4096).fill(Math.random());
+        originalEmbedText  = TextEmbeddingService.embedText;
+        originalEmbedTexts = TextEmbeddingService.embedTexts;
+
+        // The WAL drain embeds in batches. Without the second stub it asks the machine's own model server
+        TextEmbeddingService.embedText  = async () => new Array(4096).fill(Math.random());
+        TextEmbeddingService.embedTexts = async texts => texts.map(() => new Array(4096).fill(Math.random()));
     });
 
     test.afterAll(async () => {
@@ -54,7 +55,8 @@ test.describe('SessionService setSessionId', () => {
             const {cleanupChromaManager} = await import('./util.mjs');
             await cleanupChromaManager(SDK);
         } finally {
-            TextEmbeddingService.embedText = originalEmbedText;
+            TextEmbeddingService.embedText  = originalEmbedText;
+            TextEmbeddingService.embedTexts = originalEmbedTexts;
         }
     });
 

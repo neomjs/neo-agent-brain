@@ -98,10 +98,10 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         }
     });
 
-    test('the live neomjs/neo-agent-brain manifest admits all 107 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
+    test('the live neomjs/neo-agent-brain manifest admits all 106 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
         const result = lintPublicDocs();
 
-        expect(result.entryCount).toBe(107);
+        expect(result.entryCount).toBe(106);
 
         const byPrefix = prefix => result.routes.filter(r => r.startsWith(prefix));
         const subdirs  = ['/learn/agentos/tooling/', '/learn/agentos/cloud-deployment/', '/learn/agentos/decisions/',
@@ -116,7 +116,7 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         expect(byPrefix('/learn/agentos/process/')).toHaveLength(4);
         expect(byPrefix('/learn/agentos/wake-substrate/')).toHaveLength(3);
         expect(byPrefix('/learn/agentos/incidents/')).toHaveLength(3);
-        expect(byPrefix('/learn/agentos/tooling/')).toHaveLength(21);
+        expect(byPrefix('/learn/agentos/tooling/')).toHaveLength(20);
         expect(byPrefix('/learn/agentos/cloud-deployment/')).toHaveLength(15);
 
         for (const required of [

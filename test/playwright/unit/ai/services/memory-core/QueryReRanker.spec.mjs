@@ -1,7 +1,6 @@
 import {setup} from '../../../../setup.mjs';
 
-const appName             = 'QueryReRankerTest';
-const skipCiSubstrateData = !!process.env.NEO_TEST_SKIP_CI;
+const appName = 'QueryReRankerTest';
 
 setup({
     neoConfig: {
@@ -103,8 +102,6 @@ test.afterAll(async () => {
 });
 
 test.describe('StorageRouter Query Re-Ranker Defensive Handling', () => {
-    test.skip(skipCiSubstrateData, 'CI-skip: Memory Core substrate data not seeded - bucket C (#10903)');
-
     let SDK, TextEmbeddingService, testSessionId;
     const testPid = process.pid;
     const testTs  = Date.now();
@@ -296,8 +293,6 @@ test.describe('StorageRouter Query Re-Ranker Defensive Handling', () => {
 });
 
 test.describe('SessionService Drift Detection — Timestamp Filtering', () => {
-    test.skip(skipCiSubstrateData, 'CI-skip: Memory Core substrate data not seeded - bucket C (#10903)');
-
     let SDK, TextEmbeddingService, RequestContextService, callTool, driftSessionId;
     const testPid = process.pid;
     const testTs  = Date.now();
@@ -551,7 +546,7 @@ test.describe('SessionService Drift Detection — Timestamp Filtering', () => {
         const staleSessionId = `external-stale-${crypto.randomUUID()}`;
         const agentIdentity  = '@neo-opus-vega';
         const memoryTs       = Date.now();
-        const futureNow      = memoryTs + (11 * 60 * 1000);
+        const futureNow      = memoryTs + 24 * 60 * 60 * 1000; // a day later, past any idle limit
 
         await seedExternallyActiveSession({
             sessionId: staleSessionId,

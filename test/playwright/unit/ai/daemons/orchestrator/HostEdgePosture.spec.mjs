@@ -75,10 +75,7 @@ const NON_LAUNCHER_REFERENCES = Object.freeze([
     'ai/daemons/wake/daemon.mjs',
     'deploy/cloud/Dockerfile',
     'src/composition/orchestrator/hostEdgeProfile.mjs',
-    'ai/scripts/lint/lint-config-template-ssot.mjs',
-    // Cites the four fail-closed daemons in prose to explain WHY a cohort can be inadmissible.
-    // Reads only; it spawns nothing and resolves no entrypoint.
-    'ai/scripts/setup/cohortAdmissibility.mjs'
+    'ai/scripts/lint/lint-config-template-ssot.mjs'
 ]);
 
 /**
