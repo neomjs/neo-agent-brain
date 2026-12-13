@@ -104,8 +104,9 @@ export function parseHeartbeatPulseEntityId(entityId, prefix = HEARTBEAT_PULSE_E
  * @param {String}        [options.prefix=HEARTBEAT_PULSE_ENTITY_PREFIX]   Entity-id prefix.
  * @returns {{targetIdentity:String,pulseId:String,logId:(Number|String)}|null}
  */
-export function matchHeartbeatPulse({trace, harnessTarget, agentIdentity, entityType = HEARTBEAT_PULSE_ENTITY_TYPE, prefix = HEARTBEAT_PULSE_ENTITY_PREFIX}) {
+export function matchHeartbeatPulse({trace, trigger, harnessTarget, agentIdentity, entityType = HEARTBEAT_PULSE_ENTITY_TYPE, prefix = HEARTBEAT_PULSE_ENTITY_PREFIX}) {
     if (trace?.entity_type !== entityType) return null;
+    if (trigger === 'SESSION_ROTATE') return null;
     if (!['bridge-daemon', 'a2a-webhook'].includes(harnessTarget)) return null;
 
     const pulse = parseHeartbeatPulseEntityId(trace.entity_id, prefix);
@@ -293,10 +294,8 @@ export function match(subscription, entityData, trace) {
     if (!agentIdentity) return null;
 
     // HEARTBEAT_PULSE — GraphLog-only; the Shape B/C route gate lives in matchHeartbeatPulse.
-    // SESSION_ROTATE routes admit only session/rotate envelopes, never wake digests or pulses.
     if (trace?.entity_type === HEARTBEAT_PULSE_ENTITY_TYPE) {
-        if (trigger === 'SESSION_ROTATE') return null;
-        const pulse = matchHeartbeatPulse({trace, harnessTarget, agentIdentity});
+        const pulse = matchHeartbeatPulse({trace, trigger, harnessTarget, agentIdentity});
         return pulse
             ? {type: 'heartbeat_pulse', payload: {targetIdentity: pulse.targetIdentity, pulseId: pulse.pulseId}, logId: pulse.logId}
             : null;

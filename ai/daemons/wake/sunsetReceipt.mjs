@@ -700,6 +700,27 @@ export function readSleepingSeatDetails(db, {now, windowMs}) {
 }
 
 /**
+ * @summary Reason string explaining why a seat's wakes are currently held, or `null` when wakes may deliver.
+ * @param {Object} db
+ * @param {String} identity Canonical `@<identity>`.
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {String|null}
+ */
+export function describeSeatWakeHold(db, identity, {now, windowMs}) {
+    const activeSleep = readActiveSeatSleep(db, identity, now);
+
+    if (activeSleep) {
+        return `held while the seat sleeps until ${activeSleep.wakeAt}`
+    }
+
+    return holdsSeatWakes(db, identity, {now, windowMs})
+        ? 'held for the seat\'s session rotation: its newest self-message is a sunset handover'
+        : null
+}
+
+/**
  * @summary The seats that sleep on purpose (voluntary `set_seat_sleep` or sunset handover `wakeAt`),
  * with their wake times.
  * @param {Object} db
@@ -712,6 +733,23 @@ export function readSleepingSeats(db, {now, windowMs}) {
     const details = readSleepingSeatDetails(db, {now, windowMs});
 
     return Object.fromEntries([...details.entries()].map(([identity, entry]) => [identity, entry.wakeAt]))
+}
+
+/**
+ * @summary Both the terse `{[identity]: wakeAt}` map and verbose per-seat details in one pass.
+ * @param {Object} db
+ * @param {Object} options
+ * @param {Number} options.now
+ * @param {Number} options.windowMs
+ * @returns {{asleep: Object, details: Map<String, Object>}}
+ */
+export function readSleepingSeatsProjection(db, {now, windowMs}) {
+    const details = readSleepingSeatDetails(db, {now, windowMs});
+
+    return {
+        asleep : Object.fromEntries([...details.entries()].map(([identity, entry]) => [identity, entry.wakeAt])),
+        details
+    }
 }
 
 /**

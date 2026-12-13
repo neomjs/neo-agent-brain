@@ -263,10 +263,15 @@ export async function runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog =
  * @param {Map<String, String>} [options.waitsLogged] The wait reason last logged per receipt id. A caller
  *   that keeps it across passes logs each receipt's wait once per reason; a receipt that stops waiting
  *   leaves it.
+ * @param {Function} [options.emitWakePulse] When supplied, settles due/early-woken voluntary seat sleeps before rotating.
  * @param {Number} [options.now=Date.now()]
  * @returns {Promise<{requested: Number, completed: Number, refused: Number, incomplete: Number, waiting: Number}>}
  */
-export async function runSessionRotation({db, deliver, operatorPresence, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, writeLog, publishDefectNote, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
+export async function runSessionRotation({db, deliver, emitWakePulse, operatorPresence, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, writeLog, publishDefectNote, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
+    if (typeof emitWakePulse === 'function') {
+        await runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog, now})
+    }
+
     const nowIso     = new Date(now).toISOString(),
           lookbackMs = 2 * windowMs + minIntervalMs,
           sinceIso   = new Date(now - lookbackMs).toISOString(),

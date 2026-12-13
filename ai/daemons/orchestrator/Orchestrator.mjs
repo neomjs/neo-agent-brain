@@ -24,7 +24,7 @@ import {getDueTask as goldenPathGetDueTaskImport}                               
 import {getDueTask as dreamGetDueTaskImport}                                      from './scheduling/dream.mjs';
 import {getDueTask as embedDrainLivenessWatchdogGetDueTaskImport}                 from './scheduling/embedDrainLivenessWatchdog.mjs';
 import {getDueTask as datedItemsOverdueGetDueTaskImport}                          from './scheduling/datedItemsOverdue.mjs';
-import {runSeatSleepWakes, runSessionRotation}                                    from './scheduling/sessionRotation.mjs';
+import {runSessionRotation}                                                       from './scheduling/sessionRotation.mjs';
 import kbConfig                                                                   from '../../mcp/server/knowledge-base/config.mjs';
 import memoryCoreConfig                                                           from '../../mcp/server/memory-core/config.mjs';
 import {resolveVectorGenerationElectionDir}                                       from '../../services/shared/vector/generationElectionStore.mjs';
@@ -404,23 +404,17 @@ export class Orchestrator extends OrchestratorBase {
     async rotateSunsetSessions() {
         await GraphService.ready();
         GraphService.requireDb('Orchestrator.rotateSunsetSessions');
-        await runSeatSleepWakes({
-            db           : GraphService.db.storage.db,
-            emitWakePulse: opts => WakeSubscriptionService.emitHeartbeatPulse(opts),
-            windowMs     : AiConfig.orchestrator.sessionRotation.windowMs,
-            writeLog     : this.writeLog.bind(this)
-        });
+        const {windowMs, minIntervalMs, deliveredWithoutSuccessorMs} = AiConfig.orchestrator.sessionRotation;
         return runSessionRotation({
-            db                         : GraphService.db.storage.db,
-            deliver                    : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
-            operatorPresence           : OperatorPresenceService.getOperatorPresence(),
-            windowMs                   : AiConfig.orchestrator.sessionRotation.windowMs,
-            minIntervalMs              : AiConfig.orchestrator.sessionRotation.minIntervalMs,
-            deliveredWithoutSuccessorMs: AiConfig.orchestrator.sessionRotation.deliveredWithoutSuccessorMs,
-            writeLog                   : this.writeLog.bind(this),
-            publishDefectNote          : note => this.publishDefectNote(note),
-            readRotationRecord         : readWakeRecord,
-            waitsLogged                : this.rotationWaitsLogged
+            db              : GraphService.db.storage.db,
+            deliver         : (subscription, envelope) => WebhookDeliveryService.deliver(subscription, envelope),
+            emitWakePulse   : opts => WakeSubscriptionService.emitHeartbeatPulse(opts),
+            operatorPresence: OperatorPresenceService.getOperatorPresence(),
+            windowMs, minIntervalMs, deliveredWithoutSuccessorMs,
+            writeLog          : this.writeLog.bind(this),
+            publishDefectNote : note => this.publishDefectNote(note),
+            readRotationRecord: readWakeRecord,
+            waitsLogged       : this.rotationWaitsLogged
         })
     }
 
