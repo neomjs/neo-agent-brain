@@ -18,16 +18,17 @@ export {normalizeFamilyActor};
  *
  * Replaces the Class-9 signed `identityPublication` + `SubjectBinding` stack with one
  * tenant-configured roster keyed by stable provider identity (`provider`, `providerBaseUrl`,
- * `providerUserId`), with `formerLogins` as bounded lookup aids that never let a reused login
- * steal another account's history. Supports initial family, dated rotations (`effectiveAt`),
- * targeted retroactive corrections (`targetId`), explicit `'unknown'` seats, `current`, `asOf`,
- * and `[start, end]` `intervalUnion`, plus the boot/admission boundary for Auth/Transport.
+ * `providerUserId`), with `formerLogins` isolated to explicit historical alias lookups so a reused
+ * login can never inherit another account's live family or history. Supports initial family, dated
+ * rotations (`effectiveAt`), targeted retroactive corrections (`targetId`), explicit `'unknown'`
+ * seats, `current`, `asOf`, and `[start, end]` `intervalUnion`.
  */
 
 const
     DEFAULT_PROVIDER          = 'github',
     DEFAULT_PROVIDER_BASE_URL = 'https://api.github.com',
     FAMILY_PATTERN            = /^[a-z0-9][a-z0-9._-]{0,63}$/,
+    POSITIVE_DECIMAL_RE       = /^[1-9][0-9]*$/,
     MEMBER_ASSOCIATIONS       = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']),
     VALID_REVIEW_STATES       = new Set(['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
 
@@ -65,8 +66,14 @@ function normalizeBaseUrl(value) {
     }
 }
 
-/** @summary Normalizes a stable provider user id into a canonical non-empty string. */
-function normalizeProviderUserId(value) {
+/** @summary Normalizes a stable provider user id; GitHub enforces canonical positive decimals. */
+function normalizeProviderUserId(value, provider = DEFAULT_PROVIDER) {
+    if (provider === 'github') {
+        if (typeof value === 'number') {
+            return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
+        }
+        return typeof value === 'string' && POSITIVE_DECIMAL_RE.test(value) ? value : null;
+    }
     if (typeof value === 'number') {
         return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
     }
@@ -140,7 +147,7 @@ export function validateTenantFamilyRoster(rawRoster) {
             identityId      = isCleanText(rawSeat.identityId) && rawSeat.identityId.startsWith('@') ? rawSeat.identityId : null,
             provider        = rawSeat.provider === undefined ? DEFAULT_PROVIDER : (isCleanText(rawSeat.provider) ? rawSeat.provider.toLowerCase() : null),
             providerBaseUrl = rawSeat.providerBaseUrl === undefined ? DEFAULT_PROVIDER_BASE_URL : normalizeBaseUrl(rawSeat.providerBaseUrl),
-            providerUserId  = normalizeProviderUserId(rawSeat.providerUserId),
+            providerUserId  = provider ? normalizeProviderUserId(rawSeat.providerUserId, provider) : null,
             login           = rawSeat.login === undefined ? normalizeBareLogin(identityId) : normalizeBareLogin(rawSeat.login),
             initialFamily   = normalizeFamilyValue(rawSeat.initialFamily),
             initialSince    = rawSeat.initialSince === undefined ? 0 : parseTimestamp(rawSeat.initialSince),
@@ -432,8 +439,8 @@ export function createTenantFamilyResolver({
             : {seat: null, normalized, reason: 'seat-absent', code: 'family-seat-absent'};
     };
 
-    /** @summary Looks up a seat by canonical identityId, current login, or unambiguous unused formerLogin aid. */
-    const seatForIdentity = identityOrLogin => {
+    /** @summary Looks up a live seat strictly by current canonical identityId or current login (never formerLogins). */
+    const seatForLiveIdentity = identityOrLogin => {
         if (!compiled) return {seat: null, reason: metadata.code, code: metadata.code};
         if (!isCleanText(identityOrLogin)) {
             return {seat: null, reason: 'invalid-identity', code: 'family-identity-invalid'};
@@ -448,19 +455,12 @@ export function createTenantFamilyResolver({
         const byCurrentLogin = compiled.byLogin.get(bare);
         if (byCurrentLogin) return {seat: byCurrentLogin, reason: null, code: null};
 
-        const formerCandidates = compiled.formerOwners.get(bare) ?? [];
-        if (formerCandidates.length === 1) {
-            return {seat: formerCandidates[0], reason: null, code: null};
-        }
-        if (formerCandidates.length > 1) {
-            return {seat: null, reason: 'ambiguous-login', code: 'family-ambiguous-login'};
-        }
         return {seat: null, reason: 'seat-absent', code: 'family-seat-absent'};
     };
 
-    /** @summary Resolves either a provider actor object or an identity string to its compiled seat record. */
+    /** @summary Resolves either a provider actor object or a live identity string to its compiled seat record. */
     const resolveTarget = target => {
-        if (typeof target === 'string') return {kind: 'identity', ...seatForIdentity(target)};
+        if (typeof target === 'string') return {kind: 'identity', ...seatForLiveIdentity(target)};
         if (target && typeof target === 'object') {
             if (target.databaseId != null || target.providerUserId != null) {
                 const actor = {
@@ -470,7 +470,7 @@ export function createTenantFamilyResolver({
                 };
                 return {kind: 'actor', ...seatForActor(actor)};
             }
-            if (typeof target.identityId === 'string') return {kind: 'identity', ...seatForIdentity(target.identityId)};
+            if (typeof target.identityId === 'string') return {kind: 'identity', ...seatForLiveIdentity(target.identityId)};
             if (typeof target.login === 'string') return {kind: 'actor', ...seatForActor(target)};
         }
         return {kind: 'unknown', seat: null, reason: 'invalid-identity', code: 'family-identity-invalid'};
@@ -619,7 +619,7 @@ export function createTenantFamilyResolver({
             openerSeat = seatForActor(opener).seat,
             selfId     = Object.hasOwn(pr, 'selfIdIdentityKey') ? pr.selfIdIdentityKey : parseBoundSelfIdKey(pr.body),
             selfSeat   = typeof selfId === 'string' && /^@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(selfId)
-                ? seatForIdentity(selfId).seat : null,
+                ? seatForLiveIdentity(selfId).seat : null,
             outside    = !openerSeat && !selfSeat && typeof pr.authorAssociation === 'string' &&
                 !MEMBER_ASSOCIATIONS.has(pr.authorAssociation);
 
@@ -747,10 +747,41 @@ export function createTenantFamilyResolver({
         return deepFreeze({...result, qualified: true, code: null, crossFamily});
     };
 
-    /** @summary Classifies one canonical `@identity` (or unambiguous formerLogin aid) at instant `at`. */
+    /** @summary Classifies one live canonical `@identity` or current login at instant `at` (never matches formerLogins). */
     const classifyIdentity = (identityId, at = observationTime) => {
         if (typeof identityId !== 'string') return asOf(null, at);
         return asOf(identityId, at);
+    };
+
+    /**
+     * @summary Explicitly resolves a retired `formerLogin` historical alias at instant `at`, kept
+     * strictly separate from live identity classification so a reused login cannot inherit a prior
+     * owner's live family in mailbox, wake, or publish decisions.
+     * @param {String} loginOrIdentity Bare or `@`-prefixed historical login.
+     * @param {Date|String|Number} [at=observationTime] Historical instant (`<= observedAt`).
+     * @returns {Readonly<Object>} Classified seat at `at`, or explicit unavailability/absence/ambiguity.
+     */
+    const lookupHistoricalAlias = (loginOrIdentity, at = observationTime) => {
+        const time = parseTimestamp(at);
+        const fail = (status, state, reason, code) => deepFreeze({
+            ...metadata, identityId: null, providerUserId: null, matchedBy: null, family: null,
+            status, state, explicitUnknown: false, classified: false, source: 'tenant-roster', reason, code
+        });
+        if (metadata.sourceState !== 'available') return fail('unavailable', 'unavailable', metadata.reason ?? metadata.code, metadata.code);
+        if (time === null || time > observationTime) return fail('unavailable', 'unavailable', 'time-unavailable', 'family-time-unavailable');
+        const bare = normalizeBareLogin(loginOrIdentity);
+        if (!bare) return fail('unknown', 'invalid-identity', 'invalid-identity', 'family-identity-invalid');
+        if (compiled.byLogin.has(bare)) return fail('unknown', 'alias-reclaimed', 'alias-reclaimed', 'family-alias-reclaimed');
+        const formerCandidates = compiled.formerOwners.get(bare) ?? [];
+        if (formerCandidates.length > 1) return fail('unknown', 'ambiguous-login', 'ambiguous-login', 'family-ambiguous-login');
+        if (formerCandidates.length === 0) return fail('unknown', 'seat-absent', 'seat-absent', 'family-seat-absent');
+        const seat    = formerCandidates[0];
+        const outcome = seatFamilyAt(seat, time);
+        return deepFreeze({
+            ...metadata, identityId: seat.identityId, providerUserId: seat.providerUserId, matchedBy: 'former-login',
+            family: outcome.family, status: outcome.status, state: outcome.state, explicitUnknown: outcome.explicitUnknown,
+            classified: outcome.status === 'classified', source: 'tenant-roster', reason: outcome.reason, code: outcome.code
+        });
     };
 
     /** @summary Classifies two identities from this single coherent observation for cross-family checks. */
@@ -801,71 +832,8 @@ export function createTenantFamilyResolver({
         current,
         groupReviews,
         intervalUnion,
+        lookupHistoricalAlias,
         resolveVerdict,
         toSeatFamilyMaps
-    });
-}
-
-/**
- * @summary Validates and installs the Option D tenant-roster boot/admission boundary for Auth/Transport.
- * Performs zero Ed25519 signature checks and keeps provider admission independent of family configuration.
- * @param {Object} [options]
- * @param {Object} [options.aiConfig] Resolved ConfigProvider at the caller's boot boundary.
- * @param {Object|null} [options.tenantFamilyRoster=null] Optional explicit boundary `{roster?, rosterPath?, readSource?}`.
- * @returns {Readonly<Object>} Detached boot boundary exposing `readSource()` and `createResolver(opts)`.
- */
-export function resolveTenantFamilyBoundary({aiConfig, tenantFamilyRoster = null} = {}) {
-    if (tenantFamilyRoster !== null && tenantFamilyRoster !== undefined) {
-        if (typeof tenantFamilyRoster !== 'object' || Array.isArray(tenantFamilyRoster)) {
-            throw new Error('AuthService: tenantFamilyRoster boundary must be an object or null.');
-        }
-
-        if (typeof tenantFamilyRoster.readSource === 'function') {
-            const readSource = () => tenantFamilyRoster.readSource();
-            return Object.freeze({
-                configured    : true,
-                rosterPath    : null,
-                readSource,
-                createResolver: opts => createTenantFamilyResolver({source: readSource(), ...opts})
-            });
-        }
-
-        if (Object.hasOwn(tenantFamilyRoster, 'roster') && tenantFamilyRoster.roster !== null) {
-            // Validate detached roster up front so malformed explicit boot config fails loud.
-            const detached = JSON.parse(JSON.stringify(tenantFamilyRoster.roster));
-            validateTenantFamilyRoster(detached);
-            const source = Object.freeze({state: 'available', code: null, reason: null, roster: detached, rosterPath: null});
-            return Object.freeze({
-                configured    : true,
-                rosterPath    : null,
-                readSource    : () => source,
-                createResolver: opts => createTenantFamilyResolver({source, ...opts})
-            });
-        }
-
-        if (typeof tenantFamilyRoster.rosterPath === 'string') {
-            const rosterPath = tenantFamilyRoster.rosterPath.trim();
-            const readSource = () => readTenantFamilyRosterSource({rosterPath});
-            return Object.freeze({
-                configured    : rosterPath.length > 0,
-                rosterPath    : rosterPath || null,
-                readSource,
-                createResolver: opts => createTenantFamilyResolver({source: readSource(), ...opts})
-            });
-        }
-
-        throw new Error('AuthService: tenantFamilyRoster boundary requires roster, rosterPath, or readSource.');
-    }
-
-    const configPath = aiConfig && aiConfig.auth && typeof aiConfig.auth.tenantFamilyRosterPath === 'string'
-        ? aiConfig.auth.tenantFamilyRosterPath.trim()
-        : '';
-    const readSource = () => readTenantFamilyRosterSource({rosterPath: configPath});
-
-    return Object.freeze({
-        configured    : configPath.length > 0,
-        rosterPath    : configPath || null,
-        readSource,
-        createResolver: opts => createTenantFamilyResolver({source: readSource(), ...opts})
     });
 }

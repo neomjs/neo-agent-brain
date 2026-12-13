@@ -186,22 +186,14 @@ class Server extends BaseServer {
     }
 
     /**
-     * @summary Requires the current operation viewer to match this reader's independent MC identity proof.
-     * @param {Object} viewer Original authenticated GitHub actor from the captured operation.
-     * @returns {Promise<Object>} One fresh qualified snapshot or named unavailability.
+     * @summary Supplies one fresh Option D tenant-roster source for GitHub family decisions.
+     * Always reads `this.aiConfig.auth.tenantFamilyRosterPath` at decision time and never falls
+     * back to the legacy `identityPublicationClient` snapshot payload.
+     * @returns {Promise<Object>} One fresh tenant-roster source or named unavailability.
      */
-    async readFamilySourceForViewer(viewer) {
-        const rosterPath = this.aiConfig.auth && typeof this.aiConfig.auth.tenantFamilyRosterPath === 'string'
-            ? this.aiConfig.auth.tenantFamilyRosterPath.trim()
-            : '';
-        if (rosterPath) {
-            return readTenantFamilyRosterSource({rosterPath});
-        }
-        if (!this.identityPublicationClient) return this.identityPublicationState;
-        if (normalizeAgentIdentity(viewer?.login) !== this.identityPublicationClient.expectedIdentity) {
-            return familySourceUnavailable('family-source-viewer-mismatch');
-        }
-        return this.readIdentityPublicationSnapshot();
+    async readFamilySourceForViewer() {
+        if (this.isDestroying || this.isDestroyed) return familySourceUnavailable('family-source-closed');
+        return readTenantFamilyRosterSource({aiConfig: this.aiConfig});
     }
 
     /** @summary Detaches the owned reader before awaiting its terminal resource barrier. @returns {Promise<void>} */

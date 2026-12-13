@@ -23,7 +23,6 @@ import {
     createTenantFamilyResolver,
     parseBoundSelfIdKey,
     readTenantFamilyRosterSource,
-    resolveTenantFamilyBoundary,
     validateTenantFamilyRoster
 } from '../../../../../../ai/services/graph/tenantFamilyRoster.mjs';
 import {projectOpenWork}                     from '../../../../../../ai/services/fleet/fleetOpenWorkSource.mjs';
@@ -128,6 +127,53 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
                     corrections   : [{id: 'c1', targetId: 'missing-segment', family: 'gemini'}]
                 }]
             })).toThrow();
+
+            // GitHub providerUserId enforces the same canonical positive-decimal domain as actor parsing
+            const numericAndCanonicalRaw = {
+                version: 1,
+                seats  : [
+                    {identityId: '@num-seat', providerUserId: 123, initialFamily: 'gpt'},
+                    {identityId: '@str-seat', providerUserId: '456', initialFamily: 'claude'}
+                ]
+            };
+            expect(validateTenantFamilyRoster(numericAndCanonicalRaw).seats.map(s => s.providerUserId)).toEqual(['123', '456']);
+            const idResolver = createTenantFamilyResolver({
+                source    : {state: 'available', roster: numericAndCanonicalRaw},
+                observedAt: ms(5)
+            });
+            expect(idResolver.current({databaseId: 123, login: 'num-seat'}).family).toBe('gpt');
+            expect(idResolver.current({databaseId: '456', login: 'str-seat'}).family).toBe('claude');
+            expect(idResolver.current({databaseId: '00123', login: 'num-seat'})).toMatchObject({
+                status: 'unknown', reason: 'actor-unbound', classified: false
+            });
+
+            for (const badId of ['00123', '0', 0, -5, '-5', ' 123', '123 ', '12.3', 12.3, 'abc', '']) {
+                expect(() => validateTenantFamilyRoster({
+                    version: 1,
+                    seats  : [{identityId: '@bad-gh-id', provider: 'github', providerUserId: badId, initialFamily: 'gpt'}]
+                }), `should reject malformed GitHub providerUserId ${JSON.stringify(badId)}`).toThrow();
+            }
+
+            // Reject duplicate canonical spellings (numeric 123 vs string '123') before classification
+            expect(() => validateTenantFamilyRoster({
+                version: 1,
+                seats  : [
+                    {identityId: '@dup-num', providerUserId: 123, initialFamily: 'gpt'},
+                    {identityId: '@dup-str', providerUserId: '123', initialFamily: 'claude'}
+                ]
+            })).toThrow(/Duplicate seat/);
+            const invalidResolver = createTenantFamilyResolver({
+                source: makeRosterSource([
+                    {identityId: '@leading-zero', providerUserId: '00123', initialFamily: 'gpt'},
+                    {identityId: '@canonical', providerUserId: '123', initialFamily: 'claude'}
+                ]),
+                observedAt: ms(5)
+            });
+            expect(invalidResolver.sourceState).toBe('unavailable');
+            expect(invalidResolver.code).toBe('tenant-roster-invalid');
+            expect(invalidResolver.classifyIdentity('@leading-zero')).toMatchObject({
+                status: 'unavailable', family: null, code: 'tenant-roster-invalid'
+            });
         } finally {
             fs.rmSync(tmpDir, {recursive: true, force: true});
         }
@@ -162,12 +208,23 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
             status: 'unknown', family: null, reason: 'seat-absent', classified: false
         });
 
-        // Unclaimed formerLogin works as an unambiguous string lookup aid
+        // Live classifyIdentity NEVER inherits a prior owner's family through formerLogins, even when unrostered
         expect(resolver.classifyIdentity('@neo-gemini-pro', ms(8))).toMatchObject({
+            status: 'unknown', family: null, reason: 'seat-absent', code: 'family-seat-absent', classified: false
+        });
+        expect(resolver.classifyIdentity('@neo-gemini-julia', ms(8))).toMatchObject({
             status: 'classified', family: 'gemini', identityId: '@neo-gemini-julia'
         });
 
-        // Once a new seat owns the old login, string lookup resolves the new owner (not the renamed seat)
+        // Explicit historical alias lookup stays cleanly separated from live identity classification
+        expect(resolver.lookupHistoricalAlias('@neo-gemini-pro', ms(2))).toMatchObject({
+            status: 'classified', family: 'gemini', identityId: '@neo-gemini-julia', providerUserId: '101', matchedBy: 'former-login'
+        });
+        expect(resolver.intervalUnion({databaseId: 101, login: 'neo-gemini-pro'}, ms(0), ms(8))).toMatchObject({
+            status: 'classified', families: ['gemini'], identityId: '@neo-gemini-julia'
+        });
+
+        // Once a new rostered seat owns the old login, live lookup resolves the new owner and historical alias fails closed
         const reusedResolver = createTenantFamilyResolver({
             source: makeRosterSource([
                 {
@@ -195,6 +252,9 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
             explicitUnknown: true,
             reason         : 'explicit-unknown',
             identityId     : '@neo-gemini-pro'
+        });
+        expect(reusedResolver.lookupHistoricalAlias('@neo-gemini-pro', ms(2))).toMatchObject({
+            status: 'unknown', family: null, reason: 'alias-reclaimed', code: 'family-alias-reclaimed'
         });
     });
 
@@ -445,20 +505,20 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
             origMailboxReader = MailboxService.familySourceReader,
             origWakeReader    = WakeSubscriptionService.familySourceReader,
             rosterSource      = makeRosterSource([
-                {identityId: '@optd-gemini', providerUserId: '701', initialFamily: 'gemini', initialSince: 0},
+                {identityId: '@optd-gemini', providerUserId: '701', formerLogins: ['optd-reused-old'], initialFamily: 'gemini', initialSince: 0},
                 {identityId: '@optd-claude', providerUserId: '702', initialFamily: 'claude', initialSince: 0},
                 {identityId: '@optd-unknown', providerUserId: '703', initialFamily: 'unknown', initialSince: 0}
             ]);
 
         try {
-            // Seed human operator and AgentIdentity nodes
+            // Seed human operator and AgentIdentity nodes (including auto-provisioned unrostered @optd-reused-old)
             GraphService.upsertNode({
                 id        : '@tobiu',
                 type      : 'AgentIdentity',
                 name      : 'Tobi',
                 properties: {accountType: 'human', displayName: 'Tobi'}
             });
-            for (const id of ['@optd-gemini', '@optd-claude', '@optd-unknown', '@optd-absent']) {
+            for (const id of ['@optd-gemini', '@optd-claude', '@optd-unknown', '@optd-absent', '@optd-reused-old']) {
                 GraphService.upsertNode({
                     id,
                     type      : 'AgentIdentity',
@@ -466,14 +526,23 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
                     properties: {accountType: 'agent', participationStatus: 'active', displayName: id}
                 });
             }
-            for (const target of ['@optd-claude', '@optd-absent']) {
+            for (const target of ['@optd-claude', '@optd-absent', '@optd-reused-old']) {
                 await RequestContextService.run({agentIdentityNodeId: target}, () =>
                     PermissionService.grantPermission({to: '@optd-gemini', scope: 'CAN_REPLY_TO'})
                 );
             }
+            await RequestContextService.run({agentIdentityNodeId: '@optd-gemini'}, () =>
+                PermissionService.grantPermission({to: '@optd-claude', scope: 'CAN_REPLY_TO'})
+            );
 
-            // 1. MailboxService: known cross-family pair passes, unresolved pair fails closed
+            // 1. MailboxService: known cross-family pair passes, unresolved & unrostered reused-login fail closed
             MailboxService.familySourceReader = () => rosterSource;
+
+            // Family alias routes unambiguously to @optd-gemini; unrostered @optd-reused-old never inherits gemini
+            const routedGemini = await RequestContextService.run({agentIdentityNodeId: '@optd-claude'}, () =>
+                MailboxService.addMessage({to: 'AGENT:gemini', subject: 'reused login guard', body: 'routes only to active owner'})
+            );
+            expect(GraphService.db.nodes.get(routedGemini.messageId).properties.to).toBe('@optd-gemini');
 
             const payload = {
                 schemaVersion: 1, channel: 'x', account: '@neomjs',
@@ -487,6 +556,9 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
                 MailboxService.addMessage({to: '@tobiu', subject: 'review ok', body: `LGTM ${digest}`})
             );
             const revUnresolved = await RequestContextService.run({agentIdentityNodeId: '@optd-absent'}, () =>
+                MailboxService.addMessage({to: '@tobiu', subject: 'review ok', body: `LGTM ${digest}`})
+            );
+            const revReusedOld = await RequestContextService.run({agentIdentityNodeId: '@optd-reused-old'}, () =>
                 MailboxService.addMessage({to: '@tobiu', subject: 'review ok', body: `LGTM ${digest}`})
             );
 
@@ -509,39 +581,56 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
                 })
             )).rejects.toThrow(/refused: attestation/i);
 
-            // 2. WakeSubscriptionService: known family filter returns @optd-claude, preserves explicit 'unknown' vs absent null
+            // Auto-provisioned unrostered @optd-reused-old cannot attest as 'gemini' for @optd-claude
+            await expect(RequestContextService.run({agentIdentityNodeId: '@optd-claude'}, () =>
+                MailboxService.addMessage({
+                    to            : '@tobiu',
+                    subject       : 'publish reused login reviewer',
+                    body          : 'reused login must fail closed',
+                    requestPublish: {...payload, attestation: {reviewerMessageId: revReusedOld.messageId, revisionDigest: digest}}
+                })
+            )).rejects.toThrow(/refused: attestation/i);
+
+            // 2. WakeSubscriptionService: family filter excludes unrostered reused login; preserves explicit 'unknown' vs null
             WakeSubscriptionService.familySourceReader = () => rosterSource;
 
             const claudeOnline = await WakeSubscriptionService.whoIsOnline({family: 'claude', verbose: true});
             expect(claudeOnline.agents.map(a => a.identity)).toEqual(['@optd-claude']);
+
+            const geminiOnline = await WakeSubscriptionService.whoIsOnline({family: 'gemini', verbose: true});
+            expect(geminiOnline.agents.map(a => a.identity)).toEqual(['@optd-gemini']);
 
             const allOnline = await WakeSubscriptionService.whoIsOnline({verbose: true});
             const byId      = new Map(allOnline.agents.map(a => [a.identity, a]));
             expect(byId.get('@optd-gemini')?.family).toBe('gemini');
             expect(byId.get('@optd-unknown')?.family).toBe('unknown');
             expect(byId.get('@optd-absent')?.family).toBeNull();
+            expect(byId.get('@optd-reused-old')?.family).toBeNull();
 
-            // 3. publishExecutor: known cross-family pair distinct=true, unresolved pair distinct=false
+            // 3. publishExecutor: known cross-family pair distinct=true, unresolved & reused-login pairs distinct=false
             const publishResolve = createAdmittedPublishFamilyResolver({readFamilySource: () => rosterSource});
             const knownPair      = await publishResolve.resolvePair('@optd-gemini', '@optd-claude');
             const unresolvedPair = await publishResolve.resolvePair('@optd-gemini', '@optd-absent');
+            const reusedPair     = await publishResolve.resolvePair('@optd-claude', '@optd-reused-old');
             expect(knownPair.distinct).toBe(true);
             expect(knownPair.first.family).toBe('gemini');
             expect(knownPair.second.family).toBe('claude');
             expect(unresolvedPair.distinct).toBe(false);
             expect(unresolvedPair.second).toMatchObject({classified: false, reason: 'seat-absent'});
+            expect(reusedPair.distinct).toBe(false);
+            expect(reusedPair.second).toMatchObject({classified: false, reason: 'seat-absent'});
         } finally {
             MailboxService.familySourceReader          = origMailboxReader;
             WakeSubscriptionService.familySourceReader = origWakeReader;
         }
     });
 
-    test('AC-5: AuthService/TransportService install Option D boundary without Ed25519 signing and keep provider PAT admission independent (#700)', async () => {
+    test('AC-5: Streamable-HTTP AuthService/TransportService boot without Ed25519 signing, keep PAT admission independent, and read tenantFamilyRosterPath at decision time (#700)', async () => {
         const
             BaseServer       = (await import('../../../../../../ai/mcp/server/BaseServer.mjs')).default,
-            AuthService      = (await import('../../../../../../ai/mcp/server/shared/services/AuthService.mjs')).default,
             TransportService = (await import('../../../../../../ai/mcp/server/shared/services/TransportService.mjs')).default,
-            origFetch        = globalThis.fetch;
+            origFetch        = globalThis.fetch,
+            tmpDir           = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-auth-optd-'));
 
         const makeCfg = (rosterPath = '') => ({
             transport  : 'streamable-http',
@@ -585,18 +674,17 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
 
         try {
             // 1. Unconfigured tenantFamilyRosterPath boots cleanly without Ed25519 keys & admits provider PAT
-            const serverUnconfigured = {
-                aiConfig : makeCfg(''),
+            const fixtureCfg = makeCfg('');
+            const server     = {
+                aiConfig : fixtureCfg,
                 mcpServer: {connect: async () => {}},
                 onSessionClosed() {},
                 logger                           : {info() {}, warn() {}, error() {}},
-                getServerMetadata                : () => ({name: 'OptionDAuthUnconfigured'}),
-                createIdentityPublicationBoundary: () => null,
-                createTenantFamilyRosterBoundary : () => null
+                getServerMetadata                : () => ({name: 'OptionDAuthIndependent'}),
+                createIdentityPublicationBoundary: () => null
             };
-            await BaseServer.prototype.connectTransport.call(serverUnconfigured);
-            expect(AuthService.tenantFamilyBoundary.configured).toBe(false);
-            expect(AuthService.tenantFamilyBoundary.readSource()).toMatchObject({
+            await BaseServer.prototype.connectTransport.call(server);
+            expect(readTenantFamilyRosterSource({aiConfig: fixtureCfg})).toMatchObject({
                 state: 'unavailable',
                 code : 'tenant-roster-unconfigured'
             });
@@ -616,38 +704,30 @@ test.describe('Option D tenant-roster family API (#2420)', () => {
             });
             expect(res1).not.toBe(401);
             expect(res1).not.toBe(403);
-            await stopTransport();
 
-            // 2. Explicit Option D roster boundary works with zero Ed25519 signing and still admits unrostered PAT user
-            const serverConfigured = {
-                aiConfig : makeCfg(''),
-                mcpServer: {connect: async () => {}},
-                onSessionClosed() {},
-                logger                           : {info() {}, warn() {}, error() {}},
-                getServerMetadata                : () => ({name: 'OptionDAuthConfigured'}),
-                createIdentityPublicationBoundary: () => null,
-                createTenantFamilyRosterBoundary : () => ({
-                    roster: {
-                        version: 1,
-                        seats  : [{identityId: '@known-seat', providerUserId: '777', initialFamily: 'claude'}]
-                    }
-                })
-            };
-            await BaseServer.prototype.connectTransport.call(serverConfigured);
-            expect(AuthService.tenantFamilyBoundary.configured).toBe(true);
-            const resolver = AuthService.tenantFamilyBoundary.createResolver({observedAt: ms(5)});
+            // 2. ADR 0019 use-site read: changing auth.tenantFamilyRosterPath reflects immediately at decision time
+            const rosterPath = path.join(tmpDir, 'roster.json');
+            fixtureCfg.auth.tenantFamilyRosterPath = rosterPath;
+            expect(readTenantFamilyRosterSource({aiConfig: fixtureCfg})).toMatchObject({
+                state: 'unavailable',
+                code : 'tenant-roster-missing'
+            });
+
+            fs.writeFileSync(rosterPath, JSON.stringify({
+                version: 1,
+                seats  : [{identityId: '@known-seat', providerUserId: '777', initialFamily: 'claude'}]
+            }));
+            const liveSource = readTenantFamilyRosterSource({aiConfig: fixtureCfg});
+            expect(liveSource.state).toBe('available');
+            const resolver = createTenantFamilyResolver({source: liveSource, observedAt: ms(5)});
             expect(resolver.current('@known-seat').family).toBe('claude');
             expect(resolver.current({databaseId: 8888, login: 'unrostered-pat-user'})).toMatchObject({
                 status: 'unknown', reason: 'seat-absent'
             });
-            await stopTransport();
-
-            // 3. Malformed explicit boundary fails loud
-            expect(() => resolveTenantFamilyBoundary({tenantFamilyRoster: {roster: {version: 99}}})).toThrow();
-            expect(() => resolveTenantFamilyBoundary({tenantFamilyRoster: 'invalid'})).toThrow();
         } finally {
             globalThis.fetch = origFetch;
             await stopTransport();
+            fs.rmSync(tmpDir, {recursive: true, force: true});
         }
     });
 });

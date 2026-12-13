@@ -176,14 +176,6 @@ class BaseServer extends Base {
     }
 
     /**
-     * @summary Composes the optional Option D tenant-roster boot/admission boundary after config loads.
-     * @returns {Object|null} `{roster?, rosterPath?, readSource?}`, or `null` to read `aiConfig.auth.tenantFamilyRosterPath`.
-     */
-    createTenantFamilyRosterBoundary() {
-        return null;
-    }
-
-    /**
      * @summary Override: tool names exempt from the healthcheck gate (always allowed).
      * Default `['healthcheck']`.
      * @returns {Array<String>}
@@ -869,7 +861,7 @@ class BaseServer extends Base {
         const supportedTransports = typeof this.getSupportedTransports === 'function'
             ? this.getSupportedTransports()
             : ['stdio', 'streamable-http'];
-        const retiredStdioHint = typeof this.getRetiredStdioHint === 'function'
+        const retiredStdioHint    = typeof this.getRetiredStdioHint === 'function'
             ? this.getRetiredStdioHint()
             : '';
 
@@ -896,9 +888,6 @@ class BaseServer extends Base {
             : BaseServer.prototype.assertSupportedTransport).call(this);
 
         const identityPublication = this.createIdentityPublicationBoundary();
-        const tenantFamilyRoster  = typeof this.createTenantFamilyRosterBoundary === 'function'
-            ? this.createTenantFamilyRosterBoundary()
-            : null;
 
         if (identityPublication !== null && (typeof identityPublication !== 'object' || Array.isArray(identityPublication))) {
             throw new Error(`[${metadata.name}] identity publication boundary must be null or an object.`);
@@ -912,8 +901,7 @@ class BaseServer extends Base {
                 aiConfig    : this.aiConfig,
                 logger      : this.logger,
                 resourceName: `${metadata.name} MCP`,
-                identityPublication,
-                tenantFamilyRoster
+                identityPublication
             });
         } else {
             if (identityPublication !== null) {

@@ -59,9 +59,7 @@ import {
  */
 async function readOptionalFamilySource(reader, viewer) {
     try {
-        if (typeof reader === 'function') return await reader(viewer);
-        if (aiConfig.auth.tenantFamilyRosterPath.trim()) return readTenantFamilyRosterSource({aiConfig});
-        return {state: 'unavailable', code: 'family-source-unconfigured'};
+        return typeof reader === 'function' ? await reader(viewer) : readTenantFamilyRosterSource({aiConfig});
     } catch {
         return {state: 'unavailable', code: 'family-source-unavailable'};
     }

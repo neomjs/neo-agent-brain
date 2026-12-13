@@ -9,7 +9,6 @@ import {stringifyCanonicalJson}                          from '../../../../servi
 import {IDENTITY_PUBLICATION_MEDIA_TYPE, IDENTITY_PUBLICATION_MAX_COMPACT_BYTES,
     verifyIdentityPublicationSignature} from '../../../../services/shared/identityPublicationSignature.mjs';
 import {isIdentityPublicationIdentifier} from '../../../../services/shared/identityPublicationOperation.mjs';
-import {resolveTenantFamilyBoundary}     from '../../../../services/graph/tenantFamilyRoster.mjs';
 
 /**
  * @summary Installs the configured Streamable HTTP authentication strategy.
@@ -218,11 +217,10 @@ class AuthService extends Base {
      * @param {Object} options.logger The logger instance
      * @param {String} options.resourceName The name of the protected resource
      * @param {Object|null} [options.identityPublication=null] MC-owned boot trust and admission callback.
-     * @param {Object|null} [options.tenantFamilyRoster=null] Option D tenant-roster boot/admission boundary.
      * @returns {Promise<void>}
      */
     async setup(options) {
-        const {app, aiConfig, mcpServerUrl, logger, resourceName, identityPublication = null, tenantFamilyRoster = null} = options;
+        const {app, aiConfig, mcpServerUrl, logger, resourceName, identityPublication = null} = options;
         const
             {auth}            = aiConfig,
             hasCustomAuth     = typeof aiConfig.authMiddleware === 'function',
@@ -230,7 +228,6 @@ class AuthService extends Base {
             isProxyOnlyCompat = auth.mode === 'oidc' && !hasOidcEndpoint && auth.trustProxyIdentity;
 
         this.#validateFirstProviderSubjectPolicy(aiConfig);
-        this.installTenantFamilyRoster({aiConfig, logger, boundary: tenantFamilyRoster});
         this.installIdentityPublication({app, aiConfig, logger, boundary: identityPublication});
 
         // Custom middleware owns the complete authentication boundary and takes precedence over
@@ -796,24 +793,6 @@ class AuthService extends Base {
 
             return info
         }
-    }
-
-    /**
-     * @summary Installs the Option D tenant-roster boot/admission boundary without Ed25519 signature checks.
-     * Provider admission remains independent of whether the tenant supplied a family.
-     * @param {Object} options
-     * @param {Object} options.aiConfig Resolved configuration at the boot boundary.
-     * @param {Object} [options.logger] Server logger.
-     * @param {Object|null} [options.boundary=null] Optional explicit tenant-roster boundary.
-     * @returns {Readonly<Object>} Detached tenant-roster boundary.
-     */
-    installTenantFamilyRoster({aiConfig, logger, boundary = null}) {
-        const resolved = resolveTenantFamilyBoundary({aiConfig, tenantFamilyRoster: boundary});
-        this.tenantFamilyBoundary = resolved;
-        if (resolved.configured) {
-            logger?.info?.('[AuthService] Option D tenant-roster family boundary installed');
-        }
-        return resolved;
     }
 
     /**

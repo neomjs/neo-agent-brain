@@ -298,12 +298,11 @@ class TransportService extends Base {
      * @param {Object} options.logger The logger instance
      * @param {String} options.resourceName The name of the server resource
      * @param {Object|null} [options.identityPublication=null] Opaque MC-owned signed-publication boundary.
-     * @param {Object|null} [options.tenantFamilyRoster=null] Option D tenant-roster boot/admission boundary.
      * @param {Number} [options.sessionIdleMs=SESSION_IDLE_MS]
      * @returns {Promise<void>}
      */
     async setup(options) {
-        const { server, aiConfig, logger, resourceName, identityPublication = null, tenantFamilyRoster = null, sessionIdleMs = SESSION_IDLE_MS } = options;
+        const { server, aiConfig, logger, resourceName, identityPublication = null, sessionIdleMs = SESSION_IDLE_MS } = options;
 
         const { createMcpExpressApp }           = await import('@modelcontextprotocol/sdk/server/express.js');
         const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
@@ -349,8 +348,7 @@ class TransportService extends Base {
             mcpServerUrl,
             logger,
             resourceName,
-            identityPublication,
-            tenantFamilyRoster
+            identityPublication
         });
 
         const watchIdle = this.createIdleWatch({idleMs: sessionIdleMs, logger, server});
