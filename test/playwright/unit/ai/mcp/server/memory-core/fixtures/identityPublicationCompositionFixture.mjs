@@ -99,6 +99,7 @@ export function installIdentityPublicationCompositionHooks({
         [url('ai/services/memory-core/WakeSubscriptionService.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
         [url('ai/services/memory-core/TurnPresenceService.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
         [url('ai/services/memory-core/OperatorPresenceService.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
+        [url('ai/services/memory-core/SeatSleepService.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
         [url('ai/services/memory-core/MemoryCoreRecorderService.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
         [url('ai/services/github-workflow/PullRequestHistoryService.mjs'), 'export default globalThis.__neoMcComposition.noop;'],
         [url('ai/daemons/embed/drainCycle.mjs'), NOOP_FUNCTION_EXPORTS(['startEmbedDrainLoops'])],

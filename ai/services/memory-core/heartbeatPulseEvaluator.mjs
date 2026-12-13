@@ -293,7 +293,9 @@ export function match(subscription, entityData, trace) {
     if (!agentIdentity) return null;
 
     // HEARTBEAT_PULSE — GraphLog-only; the Shape B/C route gate lives in matchHeartbeatPulse.
+    // SESSION_ROTATE routes admit only session/rotate envelopes, never wake digests or pulses.
     if (trace?.entity_type === HEARTBEAT_PULSE_ENTITY_TYPE) {
+        if (trigger === 'SESSION_ROTATE') return null;
         const pulse = matchHeartbeatPulse({trace, harnessTarget, agentIdentity});
         return pulse
             ? {type: 'heartbeat_pulse', payload: {targetIdentity: pulse.targetIdentity, pulseId: pulse.pulseId}, logId: pulse.logId}

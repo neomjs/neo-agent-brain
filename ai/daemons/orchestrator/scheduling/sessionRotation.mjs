@@ -1,4 +1,9 @@
 import {
+    readDueTimedSeatSleeps,
+    readSeatSleepStatus,
+    writeSeatSleepProperties
+} from '../../wake/seatSleep.mjs';
+import {
     countDirectMessagesBetween,
     getActiveSessionRotateRoutes,
     readEarlyWaker,
@@ -9,9 +14,10 @@ import {
     buildRotationEnvelope,
     buildRotationPrompt,
     decideRotation,
+    effectiveDueAt,
     isAsleep,
+    isReceiptOpen,
     readReceiverAnswer,
-    receiptDueAt,
     rotationEventId
 } from '../../wake/sessionRotation.mjs';
 
@@ -163,6 +169,83 @@ async function askReceiver({readRotationRecord, read, route, identity, writeLog}
 }
 
 /**
+ * @summary Settles due or early-woken voluntary `SEAT_SLEEP` records across all harnesses and wakes
+ * non-sunsetted seats over their normal wake route without triggering session rotation.
+ * @param {Object} options
+ * @param {Object} options.db Open `better-sqlite3` handle on the graph store.
+ * @param {Function} options.emitWakePulse `({targetIdentity, pulseId}) => Promise<Object>` normal wake emitter.
+ * @param {Number} options.windowMs Rotation lookback window used to detect whether the seat also sunsetted.
+ * @param {Function} [options.writeLog] `(level, message)`.
+ * @param {Number} [options.now=Date.now()]
+ * @returns {Promise<{woken: Number, settledEarly: Number, handedToRotation: Number}>}
+ */
+export async function runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog = () => {}, now = Date.now()}) {
+    const nowIso         = new Date(now).toISOString(),
+          rotationRoutes = new Set(getActiveSessionRotateRoutes(db).map(route => route.properties.agentIdentity)),
+          outcome        = {woken: 0, settledEarly: 0, handedToRotation: 0};
+
+    for (const item of readDueTimedSeatSleeps(db, now)) {
+        const {kind, id, identity, record, earlyWaker} = item;
+
+        if (kind === 'early_waker') {
+            writeSeatSleepProperties(db, id, {
+                ...record,
+                state         : 'awake',
+                since         : null,
+                lastSleepSince: record.since ?? null,
+                wakeAt        : null,
+                wakeEarly     : null,
+                reason        : null,
+                wokenAt       : nowIso,
+                wakeReason    : 'early_waker',
+                wokenBy       : earlyWaker.id,
+                updatedAt     : nowIso
+            });
+            writeLog('INFO', `[Orchestrator] seat-sleep: settled early wake for ${identity} via ${earlyWaker.id}`);
+            outcome.settledEarly++;
+            continue
+        }
+
+        const sinceIso = record.since && Date.parse(record.since) < now - windowMs
+                  ? record.since
+                  : new Date(now - windowMs).toISOString(),
+              hasOpenSunset = rotationRoutes.has(identity)
+                  && isReceiptOpen(readSunsetReceipt(db, identity, {sinceIso, nowIso}));
+
+        writeSeatSleepProperties(db, id, {
+            ...record,
+            state         : 'awake',
+            since         : null,
+            lastSleepSince: record.since ?? null,
+            wakeAt        : null,
+            wakeEarly     : null,
+            reason        : null,
+            wokenAt       : nowIso,
+            wakeReason    : hasOpenSunset ? 'sunset_rotation' : 'scheduled',
+            wokenBy       : null,
+            updatedAt     : nowIso
+        });
+
+        if (hasOpenSunset) {
+            writeLog('INFO', `[Orchestrator] seat-sleep: sleep until ${record.wakeAt} elapsed for sunsetted ${identity}; handing off to session-rotation`);
+            outcome.handedToRotation++;
+            continue
+        }
+
+        const pulseId = `seat-sleep-${Date.parse(record.wakeAt) || now}`;
+        try {
+            const result = await emitWakePulse?.({targetIdentity: identity, pulseId});
+            writeLog('INFO', `[Orchestrator] seat-sleep: woke ${identity} at scheduled wakeAt ${record.wakeAt} (${result?.status ?? 'emitted'})`)
+        } catch (error) {
+            writeLog('WARN', `[Orchestrator] seat-sleep: wake pulse for ${identity} failed (${error.message})`)
+        }
+        outcome.woken++
+    }
+
+    return outcome
+}
+
+/**
  * @summary Runs one pass over every seat with an active rotation route.
  * @param {Object} options
  * @param {Object} options.db Open `better-sqlite3` handle on the graph store.
@@ -192,18 +275,25 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
           waiting    = new Set();
 
     for (const [identity, route] of routes) {
-        const asked  = readSunsetReceipt(db, identity, {sinceIso, nowIso}),
-              answer = await askReceiver({readRotationRecord, read: asked, route, identity, writeLog}),
+        const sleepStatus = readSeatSleepStatus(db, identity, now),
+              seatSleep   = sleepStatus.asleep ? sleepStatus : null,
+              wokenAt     = sleepStatus.wokenAt ?? null,
+              sleepSince  = sleepStatus.since ?? sleepStatus.lastSleepSince,
+              seatSince   = sleepSince && sleepSince < sinceIso ? sleepSince : sinceIso,
+              asked       = readSunsetReceipt(db, identity, {sinceIso: seatSince, nowIso}),
+              answer      = await askReceiver({readRotationRecord, read: asked, route, identity, writeLog}),
               // the record read awaited, so a successor marker or another pass may have answered the receipt meanwhile
-              read           = ['ended', 'delivered'].includes(answer?.answer) ? readSunsetReceipt(db, identity, {sinceIso, nowIso}) : asked,
+              read           = ['ended', 'delivered'].includes(answer?.answer) ? readSunsetReceipt(db, identity, {sinceIso: seatSince, nowIso}) : asked,
               receipt        = read?.receipt,
               rotation       = receipt?.sessionRotation,
               // an answer counts only for the request it was read for
               receiverAnswer = receipt?.id === asked?.receipt.id && rotation?.eventId === asked?.receipt.sessionRotation?.eventId ? answer : undefined,
-              earlyWaker     = isAsleep(read, now) && receipt.wakeEarly
-                  ? readEarlyWaker(db, identity, {sinceIso: new Date(Date.parse(receipt.sentAt) - lookbackMs).toISOString()})
-                  : null,
-              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker});
+              earlyWaker     = seatSleep
+                  ? null
+                  : sleepStatus.earlyWaker ?? (isAsleep(read, now, {seatSleep, wokenAt}) && receipt.wakeEarly
+                      ? readEarlyWaker(db, identity, {sinceIso: new Date(Date.parse(receipt.sentAt) - lookbackMs).toISOString()})
+                      : null),
+              verdict        = decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker, seatSleep, wokenAt});
 
         if (verdict.action === 'none') continue;
 
@@ -290,9 +380,9 @@ export async function runSessionRotation({db, deliver, operatorPresence, windowM
             subscription    : route,
             receiptMessageId: receipt.id,
             oldSessionId    : record.oldSessionId,
-            prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence, wakeAt: receipt.wakeAt, wokenBy: record.wokenBy}),
+            prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence, wakeAt: receipt.wakeAt ?? seatSleep?.wakeAt ?? null, wokenBy: record.wokenBy}),
             emittedAt       : nowIso,
-            holdUntil       : new Date(receiptDueAt(receipt) + windowMs).toISOString()
+            holdUntil       : new Date(effectiveDueAt(receipt, {seatSleep, wokenAt}) + windowMs).toISOString()
         }));
 
         writeSessionRotation(db, receipt.id, delivery === 'delivered'

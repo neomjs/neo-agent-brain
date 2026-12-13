@@ -406,14 +406,46 @@ export function receiptDueAt({sentAt, wakeAt}) {
 }
 
 /**
+ * @summary Effective due timestamp for a sunset receipt, accounting for voluntary seat sleep (`seatSleep`)
+ * and explicit post-handover wake (`wokenAt`).
+ * @param {Object} receipt `readSunsetReceipt`'s `receipt`.
+ * @param {Object} [options]
+ * @param {Object|null} [options.seatSleep] Active voluntary sleep record (`{asleep: true, wakeAt}`), if any.
+ * @param {String|null} [options.wokenAt] ISO timestamp when voluntary sleep or manual wake cleared sleep.
+ * @returns {Number} Epoch ms; `Infinity` while awaiting `'operator'`.
+ */
+export function effectiveDueAt(receipt, {seatSleep = null, wokenAt = null} = {}) {
+    let base = receiptDueAt(receipt);
+
+    if (seatSleep?.asleep) {
+        const sleepDue = seatSleep.wakeAt === WAKE_BY_OPERATOR ? Infinity : Date.parse(seatSleep.wakeAt);
+
+        return Math.max(base, sleepDue)
+    }
+
+    if (wokenAt && wokenAt >= receipt.sentAt) {
+        const wokenMs = Date.parse(wokenAt);
+
+        if (Number.isFinite(wokenMs)) {
+            return wokenMs
+        }
+    }
+
+    return base
+}
+
+/**
  * @summary Whether a seat sleeps on purpose: its receipt is open, nothing was requested for it, and its wake
  * time lies ahead.
  * @param {Object|null} read `readSunsetReceipt`'s answer.
  * @param {Number} now
+ * @param {Object} [options]
+ * @param {Object|null} [options.seatSleep] Active voluntary sleep record, if any.
+ * @param {String|null} [options.wokenAt] ISO timestamp when manual/scheduled wake cleared sleep.
  * @returns {Boolean}
  */
-export function isAsleep(read, now) {
-    return isReceiptOpen(read) && !read.receipt.sessionRotation && now < receiptDueAt(read.receipt)
+export function isAsleep(read, now, options = {}) {
+    return isReceiptOpen(read) && !read.receipt.sessionRotation && now < effectiveDueAt(read.receipt, options)
 }
 
 /**
@@ -492,8 +524,8 @@ export function isReceiptOpen(read) {
  * @param {Number} options.windowMs
  * @returns {Boolean}
  */
-export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
-    return hasRotationRoute && isReceiptOpen(read) && now - receiptDueAt(read.receipt) < windowMs
+export function holdsWakes({read, hasRotationRoute, now, windowMs, seatSleep = null, wokenAt = null}) {
+    return hasRotationRoute && isReceiptOpen(read) && now - effectiveDueAt(read.receipt, {seatSleep, wokenAt}) < windowMs
 }
 
 /**
@@ -530,14 +562,17 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs}) {
  * @param {Object} [options.receiverAnswer] {@link readReceiverAnswer} for the receipt's record; absent when
  *   the plane reads no records.
  * @param {Object|null} [options.earlyWaker] The message that wakes a sleeping seat before its time.
+ * @param {Object|null} [options.seatSleep] Active voluntary sleep record holding rotation until `wakeAt`.
+ * @param {String|null} [options.wokenAt] ISO timestamp when voluntary sleep settled or manual wake fired.
  * @returns {{action: String, reason?: String}}
  */
-export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker}) {
+export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, receiverAnswer, earlyWaker, seatSleep = null, wokenAt = null}) {
     const rotation = read?.receipt.sessionRotation;
 
     if (!read || TERMINAL_ROTATION_STATES.includes(rotation?.state)) return {action: 'none'};
 
-    const pastWindow = now - receiptDueAt(read.receipt) >= windowMs;
+    const dueAt      = effectiveDueAt(read.receipt, {seatSleep, wokenAt}),
+          pastWindow = now - dueAt >= windowMs;
 
     if (rotation) {
         if (read.successor)       return {action: 'complete'};
@@ -559,9 +594,9 @@ export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWit
     if (read.promptedTurnAt)            return {action: 'refuse', reason: 'prompted-after-receipt'};
     if (read.successor)                 return {action: 'refuse', reason: 'successor-present'};
     if (pastWindow)                     return {action: 'incomplete', reason: 'receipt-not-consumed'};
-    if (isAsleep(read, now) && !earlyWaker) return {action: 'wait', reason: 'asleep'};
+    if (isAsleep(read, now, {seatSleep, wokenAt}) && !earlyWaker) return {action: 'wait', reason: 'asleep'};
     if (read.lastRequestedAt && now - Date.parse(read.lastRequestedAt) < minIntervalMs) {
-        return {action: read.receipt.wakeAt ? 'wait' : 'refuse', reason: 'minimum-interval'}
+        return {action: (read.receipt.wakeAt || seatSleep?.asleep) ? 'wait' : 'refuse', reason: 'minimum-interval'}
     }
     if (read.liveTurnUntil) return {action: 'wait', reason: 'live-turn'};
     if (read.predecessor && !read.writerClosedAt) return {action: 'wait', reason: 'writer-close-pending'};

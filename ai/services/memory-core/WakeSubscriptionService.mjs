@@ -12,7 +12,8 @@ import WebhookDeliveryService                                                   
 import {DELIVERABLE_HARNESS_TARGET, PULL_HARNESS_TARGET, wakeRouteWithdrawalReasonFor}          from '../../daemons/wake/buildReceiverManifest.mjs';
 import {buildWakeDigest, getHighestWakePriority}                                                from '../../daemons/wake/wakeDigestBuilder.mjs';
 import {SESSION_ROTATE_TRIGGER}                                                                 from '../../daemons/wake/sessionRotation.mjs';
-import {holdsSeatWakes, readSleepingSeats}                                                      from '../../daemons/wake/sunsetReceipt.mjs';
+import {readActiveSeatSleep}                                                                    from '../../daemons/wake/seatSleep.mjs';
+import {holdsSeatWakes, readSleepingSeatDetails}                                                from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
 import {trustTierOf}                                                                            from '../../graph/agentIdentityTrust.mjs';
@@ -843,7 +844,8 @@ class WakeSubscriptionService extends Base {
         const validationByLogin = new Map(),
               generatedAt       = new Date(nowMs).toISOString(),
               operatorPresence  = OperatorPresenceService.getOperatorPresence(nowMs),
-              asleep            = this._sleepingSeats(nowMs),
+              sleepDetails      = this._sleepingSeatDetails(nowMs),
+              asleep            = sleepDetails ? Object.fromEntries([...sleepDetails.entries()].map(([id, entry]) => [id, entry.wakeAt])) : undefined,
               reviewTrail       = this._readReviewLifecycleLoad(nowMs),
               wake              = await this._readWakeReachability({now: nowMs}),
               seatsAxes         = readHostSeatsAxes({now: nowMs, ttlMs: AiConfig.whoIsOnline.hostAxesTtlMs}),
@@ -901,7 +903,8 @@ class WakeSubscriptionService extends Base {
                         : (wake.byIdentity?.get(row.identity)?.state ?? 'unknown') !== 'unknown'
                             ? wake.byIdentity.get(row.identity)
                             : {state: 'unknown', reason: wake.reason},
-                    capacity: capacityByIdentity.get(row.identity)
+                    capacity: capacityByIdentity.get(row.identity),
+                    sleep   : sleepDetails?.get(row.identity) ?? null
                 }))
             };
         }
@@ -2138,10 +2141,19 @@ class WakeSubscriptionService extends Base {
         // ended. The watermark stays where the caller holds it, so the fresh session, which inherits
         // it, receives everything the hold kept.
         if (this.holdsWakesForRotation(caller)) {
+            let activeSleep = null;
+            try {
+                activeSleep = readActiveSeatSleep(GraphService.db.storage.db, caller, Date.now())
+            } catch {
+                activeSleep = null
+            }
+
             return {
                 subscriptionId,
-                pending  : 0,
-                reason   : 'held for the seat\'s session rotation: its newest self-message is a sunset handover',
+                pending: 0,
+                reason : activeSleep
+                    ? `held while the seat sleeps until ${activeSleep.wakeAt}`
+                    : 'held for the seat\'s session rotation: its newest self-message is a sunset handover',
                 watermark: sinceLogId
             };
         }
@@ -2274,14 +2286,15 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary The seats that sleep until a wake time their sunset handover named ({@link readSleepingSeats}).
+     * @summary The seats that sleep on purpose (voluntary `set_seat_sleep` or sunset handover `wakeAt`),
+     * with their metadata ({@link readSleepingSeatDetails}).
      * @param {Number} now Epoch ms.
-     * @returns {Object|undefined} Identity → wake time; `undefined` when the receipts are unreadable.
+     * @returns {Map<String, Object>|undefined} Identity → sleep details; `undefined` when unreadable.
      * @protected
      */
-    _sleepingSeats(now) {
+    _sleepingSeatDetails(now) {
         try {
-            return readSleepingSeats(GraphService.db.storage.db, {now, windowMs: AiConfig.orchestrator.sessionRotation.windowMs})
+            return readSleepingSeatDetails(GraphService.db.storage.db, {now, windowMs: AiConfig.orchestrator.sessionRotation.windowMs})
         } catch (error) {
             logger.warn(`[WakeSubscription] who_is_online: the sleeping seats are unreadable: ${error?.message ?? error}`)
         }
@@ -2544,6 +2557,8 @@ class WakeSubscriptionService extends Base {
      * @returns {Object|null} Wrapped heartbeat-pulse event or null.
      */
     _evaluateHeartbeatPulseAgainstSubscription(trace, subscription) {
+        if (subscription.trigger === SESSION_ROTATE_TRIGGER) return null;
+
         // Heartbeat pulses dispatch through an interrupt-capable Shape B/C route regardless of the
         // subscription's original trigger. The parse + eligibility live in the shared,
         // GraphService-free `heartbeatPulseEvaluator` (also consumed by the standalone wake-daemon),
@@ -3005,15 +3020,18 @@ class WakeSubscriptionService extends Base {
                 SELECT count(*) as count FROM Nodes
                 WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
                   AND json_extract(data, '$.properties.agentIdentity') = ?
+                  AND json_extract(data, '$.properties.trigger') <> ?
                   AND json_extract(data, '$.properties.harnessTarget') IN ('bridge-daemon', 'a2a-webhook')
                   AND ${activeWakeSubscriptionStatusSql()}
-            `).get(identity);
+            `).get(identity, SESSION_ROTATE_TRIGGER);
             return (row?.count || 0) > 0;
         }
 
         return this._getCandidateSubscriptionsFromMemory(
             identity,
-            sub => isActiveWakeSubscriptionStatus(sub.status) && ['bridge-daemon', 'a2a-webhook'].includes(sub.harnessTarget)
+            sub => isActiveWakeSubscriptionStatus(sub.status)
+                && sub.trigger !== SESSION_ROTATE_TRIGGER
+                && ['bridge-daemon', 'a2a-webhook'].includes(sub.harnessTarget)
         ).length > 0;
     }
 
