@@ -1,11 +1,8 @@
 import {test, expect} from '@playwright/test';
 import '../../../../../../node_modules/neo.mjs/src/Neo.mjs';
 import '../../../../../../node_modules/neo.mjs/src/core/_export.mjs';
-import {setup}                           from '../../../../setup.mjs';
-import {createIdentityPublicationClient} from '../../../../../../ai/services/shared/identityPublicationClient.mjs';
-import {compileFoundingFamilySeed}       from '../../../../../../ai/graph/identityFoundingSeed.mjs';
-import {familyMembershipKey}             from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
-import {outsideCommitMessages}           from '../../helpers/outsideRepairFixtures.mjs';
+import {setup}                 from '../../../../setup.mjs';
+import {outsideCommitMessages} from '../../helpers/outsideRepairFixtures.mjs';
 
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'PullRequestFamilyDecisionsTest'}});
 
@@ -14,44 +11,51 @@ const viewer            = {__typename: 'User', databaseId: 10, login: 'neo-gpt-e
 const identityAssertion = {ok: true, principals: {
     agentIdentity: '@neo-gpt-euclid', githubLogin: 'neo-gpt-euclid', memoryCoreIdentity: '@neo-gpt-euclid'
 }};
-const target  = {planeId: 'decision-fixture', dataRoot: '/fixture/decision'};
-const at      = hour => Date.parse(`2026-07-29T0${hour}:00:00.000Z`);
-const subject = id => ({authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: String(id)});
+const at = hour => Date.parse(`2026-07-29T0${hour}:00:00.000Z`);
 
-/** @summary Supplies a complete carrier whose author returns to its first family after an intermediate declaration. */
-function familySnapshot({reviewerSwitched = false} = {}) {
-    const founding = compileFoundingFamilySeed({
-        identities: [[20, 'gpt'], [30, 'claude']].map(([id, family]) => ({id: '@fixture-' + id,
-            type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: family}})),
-        subjects: [20, 30].map(id => ({identityKey: '@fixture-' + id, subject: subject(id)}))
-    });
-    const revision = reviewerSwitched ? 4 : 3;
-    const subjects = [20, 30].map(id => {
-        const binding   = {subject: {...subject(id), providerUsername: 'fixture-' + id}, seatId: 'seat-' + id, incarnation: 'inc-' + id};
-        const bindingId = familyMembershipKey({planeId: target.planeId, ...binding});
-        const acts      = id === 20 ? [[3, 'claude', 2], [5, 'gpt', 3]] : reviewerSwitched ? [[6, 'gemini', 4]] : [];
-        return {subject: subject(id), membershipRevision: 1, admissionRevision: acts.length,
-            bindings: [{bindingId, binding, currentSeatId: binding.seatId}],
-            source  : {baselineSince: at(0), revision, memberships: [{bindingId, since: at(0), until: null}],
-                declarations: acts.map(([hour, family, version]) => ({admissionId: 'act-' + version, bindingId,
-                    operatorPrincipal: 'operator', since: at(hour), revision: version, family, model: null})), corrections: []}};
-    });
-    return {version: 1, target, revision, baselineSince: at(0), founding, foundingRevision: 1,
-        foundingProvenance: {sourceRevision: 'fixture', installedAt: 1, issuer: 'fixture-fleet', lineageHead: 'identity-family-lineage-head-' + 'a'.repeat(64)},
-        counts            : {subjects: 2, admittedSubjects: 2, memberships: 2, declarations: revision - 1, corrections: 0}, subjects};
+/** @summary Supplies an Option D tenant roster whose author returns to its first family after an intermediate rotation. */
+function familyRoster({reviewerSwitched = false} = {}) {
+    return {
+        version: 1,
+        seats  : [
+            {
+                identityId     : '@fixture-20',
+                provider       : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                providerUserId : '20',
+                login          : 'fixture-20',
+                initialFamily  : 'gpt',
+                initialSince   : at(0),
+                rotations      : [
+                    {id: 'rot-2', effectiveAt: at(3), family: 'claude'},
+                    {id: 'rot-3', effectiveAt: at(5), family: 'gpt'}
+                ]
+            },
+            {
+                identityId     : '@fixture-30',
+                provider       : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                providerUserId : '30',
+                login          : 'fixture-30',
+                initialFamily  : 'claude',
+                initialSince   : at(0),
+                rotations      : reviewerSwitched ? [{id: 'rot-4', effectiveAt: at(6), family: 'gemini'}] : []
+            }
+        ]
+    };
 }
 
-/** @summary Exercises the registered read client and its identity/target proof with an isolated MCP transport. */
-function sourceFixture({identity = '@neo-gpt-euclid', expectedIdentity = '@neo-gpt-euclid', servedTarget = target,
-    response = () => ({state: 'available', snapshot: familySnapshot()})} = {}) {
+/** @summary Supplies an isolated Option D reader fixture tracking read counts without Class-9 signing plumbing. */
+function sourceFixture({response = () => ({state: 'available', roster: familyRoster()})} = {}) {
     const calls  = [];
-    const client = createIdentityPublicationClient({baseUrl: 'https://fixture.example/mc/mcp', credential: 'fixture-only',
-        expectedIdentity, expectedTarget: target,
-        createSession: () => ({client: {async connect() {}, async close() {}, async callTool({name}) {
-            calls.push(name);
-            return {structuredContent: name === 'list_permissions' ? {identity} : name === 'healthcheck' ?
-                {plane: {id: servedTarget.planeId, dataRoot: servedTarget.dataRoot}} : await response()};
-        }}, transport: {async terminateSession() {}}})});
+    const client = {
+        async readSnapshot() {
+            calls.push('read_tenant_roster');
+            return response();
+        },
+        async close() {},
+        destroy() {}
+    };
     return {client, calls};
 }
 
@@ -155,8 +159,8 @@ function priorReview(hour, {body = 'Prior required action.', head = hour < 6 ? C
 function reviewFixture(reviews) {
     const observedViewers = [];
     const mutations       = [];
-    const {client, calls} = sourceFixture({identity: '@neo-gpt-emmy', expectedIdentity: '@neo-gpt-emmy',
-        response: () => ({state: 'available', snapshot: familySnapshot({reviewerSwitched: true})})});
+    const {client, calls} = sourceFixture({
+        response: () => ({state: 'available', roster: familyRoster({reviewerSwitched: true})})});
     const deps = {
         source          : {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
         now             : () => new Date(at(8)),
@@ -218,21 +222,21 @@ test.describe('PullRequestService admitted family decision boundary', () => {
     test('registered client supplies one revision per decision and preserves the complete return-swap interval', async () => {
         let   observations    = 0;
         const {client, calls} = sourceFixture({response: () => ({state: 'available',
-            snapshot: familySnapshot({reviewerSwitched: observations++ > 0})})});
+            roster: familyRoster({reviewerSwitched: observations++ > 0})})});
         const deps = {query: async () => ({viewer, repository: {pullRequest: pullRequest()}}), rest: async () => [],
             source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
             now   : () => new Date(at(8)), readFamilySource: () => client.readSnapshot()};
         try {
             const first = await service.getConversation({pr_number: 1512, projection: 'merge-readiness', identityAssertion}, deps);
-            expect(first.familyVerdict).toMatchObject({revision: 3, authorFamilies: ['claude', 'gpt'],
+            expect(first.familyVerdict).toMatchObject({version: 1, authorFamilies: ['claude', 'gpt'],
                 approvingFamilies: ['claude'], crossFamily: false});
             expect(first.marker).toBeUndefined();
             expect(observations).toBe(1);
             const next = await service.getConversation({pr_number: 1512, projection: 'merge-readiness', identityAssertion}, deps);
-            expect(next.familyVerdict).toMatchObject({revision: 4, approvingFamilies: ['gemini'], crossFamily: true});
+            expect(next.familyVerdict).toMatchObject({version: 1, approvingFamilies: ['gemini'], crossFamily: true});
             expect(next.verdict).toBe('merge-ready-observed');
             expect(observations).toBe(2);
-            expect(calls.filter(name => name === 'get_identity_publication_snapshot')).toHaveLength(2);
+            expect(calls).toHaveLength(2);
         } finally {await client.close(); client.destroy();}
     });
 
@@ -244,11 +248,11 @@ test.describe('PullRequestService admitted family decision boundary', () => {
             expect(result.error, result.message).toBeUndefined();
             expect(result.reviewBudget).toMatchObject({outcome: 'within-budget', reviewerFamily: 'gemini',
                 submittedRequestChanges: 1, familySubmittedRequestChanges: 0,
-                familySource           : {state: 'available', revision: 4, foundingRevision: 1}});
+                familySource           : {state: 'available', version: 1}});
             expect(fixture.mutations).toHaveLength(1);
             expect(fixture.mutations[0].body).toContain('[review-budget-managed]');
             expect(fixture.observedViewers).toEqual([{...reviewer, databaseId: '30'}]);
-            expect(fixture.calls.filter(name => name === 'get_identity_publication_snapshot')).toHaveLength(1);
+            expect(fixture.calls).toHaveLength(1);
         } finally {await fixture.client.close(); fixture.client.destroy();}
     });
 
@@ -348,7 +352,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                     author: {__typename: 'User', databaseId: 99, login: 'outside'}};
                 damage(pr);
                 const {client} = sourceFixture({response: () => ({state: 'available',
-                    snapshot: familySnapshot({reviewerSwitched: true})})});
+                    roster: familyRoster({reviewerSwitched: true})})});
                 const deps = {query: async () => ({viewer, repository: {pullRequest: pr, pullRequests: {nodes: [pr]}}}),
                     rest: async () => [], source: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'},
                     now : () => new Date(at(8)), readFamilySource: () => client.readSnapshot()};
@@ -387,7 +391,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                 date    : '2026-07-29T02:00:00.000Z'
             })};
         const {client, calls} = sourceFixture({response: () => ({state: 'available',
-            snapshot: familySnapshot({reviewerSwitched: true})})});
+            roster: familyRoster({reviewerSwitched: true})})});
         const restCalls = [];
         const deps      = {query: async () => ({viewer, repository: {pullRequest: pr, pullRequests: {nodes: [pr]}}}),
             rest  : async (method, path) => { restCalls.push({method, path}); return []; },
@@ -402,7 +406,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
                 projection: 'merge-readiness', identityAssertion}, deps);
             expect(readiness.verdict).toBe('merge-ready-observed');
             expect(restCalls.filter(entry => !entry.path.includes('/rules/branches/'))).toEqual([]);
-            expect(calls.filter(name => name === 'get_identity_publication_snapshot')).toHaveLength(2);
+            expect(calls).toHaveLength(2);
         } finally {await client.close(); client.destroy();}
     });
 
@@ -411,7 +415,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
         const gptMaintainer = {__typename: 'User', databaseId: 20, login: 'neo-opus-vega'};
         const OID_1         = '1'.repeat(40), BASE = '0'.repeat(40);
         const mechReceipt   = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: HEAD, previousHead: OID_1, operation: 'mechanical'})} -->`;
-        const {client}      = sourceFixture({response: () => ({state: 'available', snapshot: familySnapshot({reviewerSwitched: true})})});
+        const {client}      = sourceFixture({response: () => ({state: 'available', roster: familyRoster({reviewerSwitched: true})})});
 
         const runSummary = async ({repairActor, patch, comments = [], reviewCommitOid = HEAD}) => {
             const node = {
@@ -459,7 +463,7 @@ test.describe('PullRequestService admitted family decision boundary', () => {
         const outsideAuthor = {__typename: 'User', databaseId: 99, login: 'outside'};
         const OID_1         = '1'.repeat(40), BASE = '0'.repeat(40);
         const mechReceipt   = `<!-- neo-assistance:v1 ${JSON.stringify({kind: 'push', head: HEAD, previousHead: OID_1, operation: 'mechanical'})} -->`;
-        const {client}      = sourceFixture({response: () => ({state: 'available', snapshot: familySnapshot({reviewerSwitched: true})})});
+        const {client}      = sourceFixture({response: () => ({state: 'available', roster: familyRoster({reviewerSwitched: true})})});
         const truncatedNode = {
             ...pullRequest(), body: '', baseRefOid: BASE, authorAssociation: 'CONTRIBUTOR', author: outsideAuthor,
             reviews       : {nodes: [{state: 'APPROVED', author: reviewer, submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: HEAD}}], pageInfo: {hasPreviousPage: false}},
@@ -536,11 +540,11 @@ test.describe('PullRequestService admitted family decision boundary', () => {
     });
 
     for (const [label, options] of [
-        ['identity', {identity: '@another'}],
-        ['plane root', {servedTarget: {...target, dataRoot: '/another'}}],
-        ['malformed', {response: () => ({state: 'available', snapshot: {...familySnapshot(), counts: {}}})}],
-        ['fenced', {response: () => ({state: 'unavailable', code: 'publication-restore-fenced'})}]
-    ]) test('registered source ' + label + ' cannot certify otherwise-green evidence', async () => {
+        ['unconfigured', {response: () => ({state: 'unavailable', code: 'tenant-roster-unconfigured'})}],
+        ['missing', {response: () => ({state: 'unavailable', code: 'tenant-roster-missing'})}],
+        ['malformed', {response: () => ({state: 'available', roster: {version: 99, seats: 'bad'}})}],
+        ['unavailable', {response: () => ({state: 'unavailable', code: 'tenant-roster-invalid'})}]
+    ]) test('tenant roster source ' + label + ' cannot certify otherwise-green evidence', async () => {
         const {client} = sourceFixture(options);
         try {
             const result = await service.getConversation({pr_number: 1512, projection: 'merge-readiness', identityAssertion}, {

@@ -110,8 +110,8 @@ import {wireFleetRecentTurnsSource}                                      from '.
 import {wireFleetSessionMemoriesSource}                                  from './wireFleetSessionMemoriesSource.mjs';
 import {wireFleetWakeRoutesSource}                                       from './wireFleetWakeRoutesSource.mjs';
 import {wireOperatorComposeWriter}                                       from './wireOperatorComposeWriter.mjs';
-import {bindCurrentRuntime, runtimeGenerationPin}                         from './runtimeGeneration.mjs';
-import {createRetainedRuntimePrefetch}                                     from './runtimeGenerationRecovery.mjs';
+import {bindCurrentRuntime, runtimeGenerationPin}                        from './runtimeGeneration.mjs';
+import {createRetainedRuntimePrefetch}                                   from './runtimeGenerationRecovery.mjs';
 import {createHash}                                                      from 'node:crypto';
 import net                                                               from 'node:net';
 import path                                                              from 'node:path';
@@ -807,12 +807,12 @@ async function boot() {
             import('../memory-core/MailboxService.mjs'),
             import('../memory-core/GraphService.mjs'),
             import('../memory-core/OperatorPresenceService.mjs'),
-            import('../memory-core/IdentityPublicationService.mjs')
+            import('../graph/tenantFamilyRoster.mjs')
         ]).then(([
             {default: MailboxService},
             {default: GraphService},
             {default: OperatorPresenceService},
-            {default: IdentityPublicationService}
+            {readTenantFamilyRosterSource}
         ]) => {
             wireFleetActivityReadSource({
                 contentRoot          : AiConfig.fleet.contentRoot,
@@ -843,8 +843,8 @@ async function boot() {
             });
 
             // Production injection for Fleet content publishExecutor cross-family checks: one
-            // coherent physical snapshot + SubjectBinding observation per evaluation.
-            FleetControlBridge.publishFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot()
+            // Option D tenant-roster observation per evaluation.
+            FleetControlBridge.publishFamilySource = () => readTenantFamilyRosterSource({aiConfig: AiConfig})
         }).catch(error => console.warn('[fleet] activity source not wired:', error?.message ?? error))
     }
 
@@ -1175,12 +1175,12 @@ async function boot() {
                 const recoveryStartedAt = Date.now();
                 const prefetch          = retainedPrefetch;
                 retainedPrefetch        = null;
-                const dispositions      = await lifecycle.recoverRuntimeCustody({
+                const dispositions = await lifecycle.recoverRuntimeCustody({
                     tenantService: await FleetManager.getTenantService(),
                     prefetch
                 });
-                const recoveryMs        = Date.now() - recoveryStartedAt;
-                const record            = lifecycle.getLaunchAdmission().continuityRecord;
+                const recoveryMs = Date.now() - recoveryStartedAt;
+                const record     = lifecycle.getLaunchAdmission().continuityRecord;
                 // The successor says what it inherited: a lost handoff is the one fact the roster line cannot name by itself.
                 console.log(`[fleet] continuity recovery: previous issuer ${record?.previousReason ?? (record?.handoffProved ? 'handed-off' : 'none')}` +
                     (record?.origin ? ` at ${record.origin}` : '') + `; ${dispositions.length} retained generation(s)` +

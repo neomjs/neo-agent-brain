@@ -766,33 +766,24 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
             }
 
             let   sourceCalls = 0;
-            const obs         = buildObservation({
-                founders: [['@old-reused', 'claude', '1001']],
-                subjects: [
-                    // 1001 renamed to @new-name and switched gpt -> claude
-                    {id: '1001', families: [[10, 'gpt'], [25, 'claude']]},
-                    // 1002 reclaimed @old-reused with NO admitted family
-                    {id: '1002', memberships: [{seatId: 'seat-1002', incarnation: 'inc-1002', since: 20, until: null, families: []}]},
-                    // 1003 corrected from claude -> gemini
-                    {id: '1003', families: [[10, 'claude']], corrections: [[0, 'gemini']]},
-                    {id: '1004', families: [[10, 'gpt']]},
-                    {id: '1005', memberships: [{seatId: 'seat-1005', incarnation: 'inc-1005', since: 10, until: null, families: []}]},
-                    {id: '1006', memberships: [
-                        {seatId: 'seat-1006a', incarnation: 'inc-1006a', since: 10, until: null, families: [[10, 'gpt']]},
-                        {seatId: 'seat-1006b', incarnation: 'inc-1006b', since: 10, until: null, families: [[10, 'claude']]}
-                    ]},
-                    {id: '1007', until: 20, families: [[10, 'gemini']]}
-                ],
-                bindings: [
-                    ['@new-name',    '1001'],
-                    ['@old-reused',  '1002'],
-                    ['@corrected',   '1003'],
-                    ['@sender',      '1004'],
-                    ['@unconfirmed', '1005'],
-                    ['@ambiguous',   '1006'],
-                    ['@retired',     '1007']
-                ]
-            });
+            const obs         = {
+                state : 'available',
+                roster: {
+                    version: 1,
+                    seats  : [
+                        // 1001 renamed to @new-name and switched gpt -> claude
+                        {identityId: '@new-name', providerUserId: '1001', formerLogins: ['old-reused'], initialFamily: 'gpt', initialSince: 10, rotations: [{id: 'r1', effectiveAt: 25, family: 'claude'}]},
+                        // 1002 reclaimed @old-reused with explicit unknown family
+                        {identityId: '@old-reused', providerUserId: '1002', initialFamily: 'unknown', initialSince: 20},
+                        // 1003 corrected from claude -> gemini
+                        {identityId: '@corrected', providerUserId: '1003', initialFamily: 'claude', initialSince: 10, corrections: [{id: 'c1', targetId: 'init', family: 'gemini'}]},
+                        {identityId: '@sender', providerUserId: '1004', initialFamily: 'gpt', initialSince: 10},
+                        {identityId: '@unconfirmed', providerUserId: '1005', initialFamily: 'unknown', initialSince: 10},
+                        {identityId: '@ambiguous', providerUserId: '1006', initialFamily: 'unknown', initialSince: 10},
+                        {identityId: '@retired', providerUserId: '1007', initialFamily: 'gemini', initialSince: 2000}
+                    ]
+                }
+            };
             const origNow = MailboxService._now;
             MailboxService._now = () => 1000;
             MailboxService.familySourceReader = () => {
@@ -951,32 +942,21 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
             expect(unprovisionedAll.agents.find(a => a.identity === '@renamed-gemini')?.family).toBeNull();
             await expect(
                 WakeSubscriptionService.whoIsOnline({family: 'gemini', verbose: true, now: new Date(T0)})
-            ).rejects.toMatchObject({code: 'publication-not-provisioned'});
+            ).rejects.toMatchObject({code: 'tenant-roster-unconfigured'});
 
-            const obs = buildObservation({
-                founders: [['@old-reused', 'gemini', '2001']],
-                subjects: [
-                    {id: '2001', families: [[10, 'gpt'], [25, 'gemini']]},
-                    {id: '2002', families: [[10, 'gemini']]},
-                    {id: '2003', memberships: [{seatId: 'seat-2003', incarnation: 'inc-2003', since: 20, until: null, families: []}]},
-                    {id: '2004', families: [[10, 'gemini']], corrections: [[0, 'gpt']]},
-                    {id: '2005', memberships: [{seatId: 'seat-2005', incarnation: 'inc-2005', since: 10, until: null, families: []}]},
-                    {id: '2006', memberships: [
-                        {seatId: 'seat-2006a', incarnation: 'inc-2006a', since: 10, until: null, families: [[10, 'gemini']]},
-                        {seatId: 'seat-2006b', incarnation: 'inc-2006b', since: 10, until: null, families: [[10, 'claude']]}
-                    ]},
-                    {id: '2007', until: 20, families: [[10, 'gemini']]}
-                ],
-                bindings: [
-                    ['@renamed-gemini', '2001'],
-                    ['@benched-gemini', '2002'],
-                    ['@old-reused',     '2003'],
-                    ['@corrected-gpt',  '2004'],
-                    ['@unconfirmed',    '2005'],
-                    ['@ambiguous',      '2006'],
-                    ['@retired',        '2007']
-                ]
-            });
+            const obs = {
+                state : 'available',
+                roster: {
+                    version: 1,
+                    seats  : [
+                        {identityId: '@renamed-gemini', providerUserId: '2001', formerLogins: ['old-reused'], initialFamily: 'gpt', initialSince: 10, rotations: [{id: 'r1', effectiveAt: 25, family: 'gemini'}]},
+                        {identityId: '@benched-gemini', providerUserId: '2002', initialFamily: 'gemini', initialSince: 10},
+                        {identityId: '@old-reused', providerUserId: '2003', initialFamily: 'gemini', initialSince: Date.parse('2026-06-20T00:00:00.000Z')},
+                        {identityId: '@corrected-gpt', providerUserId: '2004', initialFamily: 'gemini', initialSince: 10, corrections: [{id: 'c1', targetId: 'init', family: 'gpt'}]},
+                        {identityId: '@retired', providerUserId: '2007', initialFamily: 'gemini', initialSince: Date.parse('2026-06-20T00:00:00.000Z')}
+                    ]
+                }
+            };
 
             WakeSubscriptionService.familySourceReader = () => obs;
 
@@ -1064,27 +1044,27 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
 
                 // 1. Single coherent observation per evaluation even when publishFamilySource mutates between calls
                 let   sourceReads = 0;
-                const firstObs    = buildObservation({
-                    subjects: [
-                        {id: '3001', base: OLD_API, families: [[10, 'gpt']]},
-                        {id: '3002', families: [[10, 'claude']], corrections: [[0, 'gemini']]}
-                    ],
-                    bindings: [
-                        ['@author-renamed',   '3001', API, [OLD_API]],
-                        ['@reviewer-correct', '3002', API]
-                    ]
-                });
+                const firstObs    = {
+                    state : 'available',
+                    roster: {
+                        version: 1,
+                        seats  : [
+                            {identityId: '@author-renamed', providerBaseUrl: OLD_API, providerUserId: '3001', initialFamily: 'gpt', initialSince: 10},
+                            {identityId: '@reviewer-correct', providerUserId: '3002', initialFamily: 'claude', initialSince: 10, corrections: [{id: 'c1', targetId: 'init', family: 'gemini'}]}
+                        ]
+                    }
+                };
                 // Second observation would flip @reviewer-correct to gpt (same as author) if called twice!
-                const secondObs = buildObservation({
-                    subjects: [
-                        {id: '3001', base: OLD_API, families: [[10, 'gpt']]},
-                        {id: '3002', families: [[10, 'gpt']]}
-                    ],
-                    bindings: [
-                        ['@author-renamed',   '3001', API, [OLD_API]],
-                        ['@reviewer-correct', '3002', API]
-                    ]
-                });
+                const secondObs = {
+                    state : 'available',
+                    roster: {
+                        version: 1,
+                        seats  : [
+                            {identityId: '@author-renamed', providerBaseUrl: OLD_API, providerUserId: '3001', initialFamily: 'gpt', initialSince: 10},
+                            {identityId: '@reviewer-correct', providerUserId: '3002', initialFamily: 'gpt', initialSince: 10}
+                        ]
+                    }
+                };
 
                 FleetControlBridge.publishFamilySource = () => {
                     sourceReads++;
@@ -1183,28 +1163,20 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 });
 
                 // 2. Unwired, unavailable, unbound, unconfirmed, ambiguous, empty, same-family, and login-reuse refuse with refused: attestation
-                const failureObs = buildObservation({
-                    founders: [['@reused', 'claude', '4001']],
-                    subjects: [
-                        {id: '4001', families: [[10, 'gpt']]},
-                        {id: '4002', memberships: [{seatId: 's-4002', incarnation: 'i-4002', since: 20, until: null, families: []}]},
-                        {id: '4003', memberships: [{seatId: 's-4003', incarnation: 'i-4003', since: 10, until: null, families: []}]},
-                        {id: '4004', memberships: [
-                            {seatId: 's-4004a', incarnation: 'i-4004a', since: 10, until: null, families: [[10, 'gpt']]},
-                            {seatId: 's-4004b', incarnation: 'i-4004b', since: 10, until: null, families: [[10, 'claude']]}
-                        ]},
-                        {id: '4005', until: 20, families: [[10, 'claude']]},
-                        {id: '4006', families: [[10, 'gpt']]}
-                    ],
-                    bindings: [
-                        ['@author',      '4001'],
-                        ['@reused',      '4002'],
-                        ['@unconfirmed', '4003'],
-                        ['@ambiguous',   '4004'],
-                        ['@retired',     '4005'],
-                        ['@same-fam',    '4006']
-                    ]
-                });
+                const failureObs = {
+                    state : 'available',
+                    roster: {
+                        version: 1,
+                        seats  : [
+                            {identityId: '@author', providerUserId: '4001', formerLogins: ['reused'], initialFamily: 'gpt', initialSince: 10},
+                            {identityId: '@reused', providerUserId: '4002', initialFamily: 'unknown', initialSince: 20},
+                            {identityId: '@unconfirmed', providerUserId: '4003', initialFamily: 'unknown', initialSince: 10},
+                            {identityId: '@ambiguous', providerUserId: '4004', initialFamily: 'unknown', initialSince: 10},
+                            {identityId: '@retired', providerUserId: '4005', initialFamily: 'claude', initialSince: Date.UTC(2027, 0, 1)},
+                            {identityId: '@same-fam', providerUserId: '4006', initialFamily: 'gpt', initialSince: 10}
+                        ]
+                    }
+                };
 
                 const cases = [
                     {label: 'unwired',     familySource: null, reviewer: '@same-fam'},
@@ -1240,99 +1212,33 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
             }
         });
 
-        test('devFleetServer host-mode composition: physical SQLite IdentityPublicationService.getIdentityPublicationSnapshot() + MailboxService + FleetControlBridge', () => {
+        test('devFleetServer host-mode composition: Option D tenant roster + FleetControlBridge + publishExecutor', () => {
             const rootUrl = new URL('../../../../../../', import.meta.url).href;
             const script  = `
                 import assert from 'node:assert/strict';
-                import {registerHooks} from 'node:module';
-                import {generateKeyPairSync, sign} from 'node:crypto';
-                import Database from 'better-sqlite3';
-                const url = path => new URL(path, ${JSON.stringify(rootUrl)}).href;
+                import fs from 'node:fs';
+                import os from 'node:os';
+                import path from 'node:path';
+                const url = p => new URL(p, ${JSON.stringify(rootUrl)}).href;
                 await import('neo.mjs/src/Neo.mjs');
                 await import('neo.mjs/src/core/_export.mjs');
-                const {stringifyCanonicalJson} = await import(url('ai/services/shared/canonicalJson.mjs'));
-                const {compileFoundingFamilySeed} = await import(url('ai/graph/identityFoundingSeed.mjs'));
-                const {consumeIdentityPublicationBoot, readIdentityPublicationLineage} = await import(url('ai/services/memory-core/helpers/identityPublicationLineage.mjs'));
-                const {admitIdentityPublication, readIdentityPublicationSnapshot} = await import(url('ai/services/memory-core/helpers/identityPublicationAdmission.mjs'));
-                const {installIdentityFoundingSource} = await import(url('ai/services/memory-core/helpers/identityFoundingStorage.mjs'));
-                const {bindAtFirstAdmission} = await import(url('ai/services/memory-core/helpers/subjectBinding.mjs'));
-
-                const db = new Database(':memory:');
-                db.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL); CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT NOT NULL);');
-                const target = {planeId: 'host-composition', dataRoot: '/fixture/host-composition'};
-                const key = generateKeyPairSync('ed25519');
-                const reserve = {version: 1, target, issuer: 'fixture-fleet', reservation: {attemptId: 'att-1', kid: 'kid-1', originRunId: '123e4567-e89b-42d3-a456-426614174000'}, trust: null};
-                const reserveText = stringifyCanonicalJson(reserve);
-                const boundText   = stringifyCanonicalJson({...reserve, trust: [{kid: 'kid-1', publicKey: key.publicKey.export({type: 'spki', format: 'der'}).toString('base64url')}]});
-                const sAuthor = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '501'};
-                const sRev    = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '502'};
-                const seed = compileFoundingFamilySeed({
-                    identities: [{id: '@author-host', type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: 'gemini'}}],
-                    subjects  : [{identityKey: '@author-host', subject: sAuthor}]
-                });
-
-                globalThis.compCfg = {
-                    identityPublicationBoot    : reserveText,
-                    identityPublicationFounding: null,
-                    plane                      : {id: target.planeId, dataRoot: target.dataRoot}
-                };
-                globalThis.compGraph = {
-                    async ready() {},
-                    consumeIdentityPublicationBoot: (t, tgt) => consumeIdentityPublicationBoot(db, t, tgt),
-                    installIdentityFoundingSource : opts => installIdentityFoundingSource(db, opts),
-                    admitIdentityPublication      : (tok, opts) => admitIdentityPublication(db, tok, opts),
-                    readIdentityPublicationSnapshot: opts => readIdentityPublicationSnapshot(db, opts),
-                    readIdentityPublicationLineage : (t, tgt) => readIdentityPublicationLineage(db, t, tgt)
-                };
-
-                const serviceUrl = url('ai/services/memory-core/IdentityPublicationService.mjs');
-                const cfgTarget  = '../../mcp/server/memory-core/' + 'config.mjs';
-                const hooks = registerHooks({resolve(specifier, context, nextResolve) {
-                    if (context.parentURL === serviceUrl && specifier === cfgTarget) {
-                        return {url: 'data:text/javascript,export default globalThis.compCfg', shortCircuit: true};
-                    }
-                    if (context.parentURL === serviceUrl && specifier === './GraphService.mjs') {
-                        return {url: 'data:text/javascript,export default globalThis.compGraph', shortCircuit: true};
-                    }
-                    return nextResolve(specifier, context);
-                }});
-
+                const tmpDir     = fs.mkdtempSync(path.join(os.tmpdir(), 'host-optiond-'));
+                const rosterPath = path.join(tmpDir, 'tenant-family-roster.json');
                 try {
-                    const IdentityPublicationService = (await import(serviceUrl)).default;
-                    await IdentityPublicationService.ready();
-                    IdentityPublicationService.configureBoot();
-                    assert.equal((await IdentityPublicationService.start()).state, 'reserved');
-
-                    globalThis.compCfg.identityPublicationBoot     = boundText;
-                    globalThis.compCfg.identityPublicationFounding = stringifyCanonicalJson({seed, sourceRevision: 'host-rev-1'});
-                    IdentityPublicationService.configureBoot();
-                    assert.equal((await IdentityPublicationService.start()).state, 'bound');
-
-                    const now = Date.now();
-                    const signOp = op => {
-                        const payload = Buffer.from(stringifyCanonicalJson({version: 1, purpose: 'identity-family-publication', audience: target.planeId, issuer: 'fixture-fleet', kid: 'kid-1', issuedAt: now, expiresAt: now + 300000, operation: op}));
-                        return payload.toString('base64url') + '.' + sign(null, Buffer.concat([Buffer.from('neo.identity-family-publication.v1\\0'), payload]), key.privateKey).toString('base64url');
-                    };
-                    const bAuth = {seatId: 's-auth', incarnation: 'i-auth', subject: {...sAuthor, providerUsername: 'author-host'}};
-                    const bRev  = {seatId: 's-rev',  incarnation: 'i-rev',  subject: {...sRev,    providerUsername: 'rev-host'}};
-                    const rBase = IdentityPublicationService.publish(signOp({kind: 'baseline', operationId: 'base', effectiveAt: now - 10, expectedPlaneRevision: 0, bindings: [bAuth, bRev]}));
-                    assert.equal(rBase.statusCode, 201, JSON.stringify(rBase.body));
-                    const rC1 = IdentityPublicationService.publish(signOp({kind: 'confirm', operationId: 'c1', binding: bAuth, effectiveAt: now - 5, expectedMembershipRevision: 1, expectedAdmissionRevision: 0, operatorPrincipal: 'op', family: 'gemini', model: null, unattestedReason: 'fixture', newFamily: false}));
-                    assert.equal(rC1.statusCode, 201, JSON.stringify(rC1.body));
-                    const rC2 = IdentityPublicationService.publish(signOp({kind: 'confirm', operationId: 'c2', binding: bRev,  effectiveAt: now - 5, expectedMembershipRevision: 1, expectedAdmissionRevision: 0, operatorPrincipal: 'op', family: 'claude', model: null, unattestedReason: 'fixture', newFamily: true}));
-                    assert.equal(rC2.statusCode, 201, JSON.stringify(rC2.body));
-
-                    db.transaction(() => {
-                        bindAtFirstAdmission(db, {subject: sAuthor, identityId: '@author-host', at: now});
-                        bindAtFirstAdmission(db, {subject: sRev,    identityId: '@rev-host',    at: now});
-                    })();
-
-                    const {default: FleetControlBridge} = await import(url('ai/services/fleet/FleetControlBridge.mjs'));
+                    fs.writeFileSync(rosterPath, JSON.stringify({
+                        version: 1,
+                        seats  : [
+                            {identityId: '@author-host', providerUserId: '501', initialFamily: 'gemini', initialSince: 0},
+                            {identityId: '@rev-host', providerUserId: '502', initialFamily: 'claude', initialSince: 0}
+                        ]
+                    }));
+                    const {readTenantFamilyRosterSource} = await import(url('ai/services/graph/tenantFamilyRoster.mjs'));
+                    const {default: FleetControlBridge}  = await import(url('ai/services/fleet/FleetControlBridge.mjs'));
                     const {createPublishExecutor, computePublishRevisionDigest, SWITCH_STATES, PUBLICATION_STATES} = await import(url('ai/services/fleet/publishExecutor.mjs'));
-                    FleetControlBridge.publishFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot();
+                    FleetControlBridge.publishFamilySource = () => readTenantFamilyRosterSource({rosterPath});
 
                     const publishAt = Date.now();
-                    const payload = {schemaVersion: 1, channel: 'x', account: '@neomjs', text: 'Host SQLite composition test', media: [], hypothesis: 'Host mode works end to end.', format: 'post', inReplyTo: null};
+                    const payload = {schemaVersion: 1, channel: 'x', account: '@neomjs', text: 'Host Option D composition test', media: [], hypothesis: 'Host mode works end to end.', format: 'post', inReplyTo: null};
                     const digest  = computePublishRevisionDigest(payload);
                     const fakeMailbox = {
                         async getMessage({messageId}) {
@@ -1364,8 +1270,7 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                     assert.equal(res.providerId, 'host-pub-1');
                     process.stdout.write('HOST_COMPOSITION_OK');
                 } finally {
-                    hooks.deregister();
-                    db.close();
+                    fs.rmSync(tmpDir, {recursive: true, force: true});
                 }
             `;
             const child = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {encoding: 'utf8'});

@@ -44,10 +44,28 @@ import RepositoryService                  from './RepositoryService.mjs';
 import {validateMergeReady}               from '../../scripts/lifecycle/validateMergeReady.mjs';
 import {mergeHoldToken, resolveMergeHold} from './shared/mergeHoldTokens.mjs';
 import {
-    createAdmittedFamilyResolver,
+    createTenantFamilyResolver,
     normalizeFamilyActor,
-    parseBoundSelfIdKey
-} from '../graph/admittedFamilyResolution.mjs';
+    parseBoundSelfIdKey,
+    readTenantFamilyRosterSource
+} from '../graph/tenantFamilyRoster.mjs';
+
+/**
+ * @summary Reads the Option D family source from an injected seam or configured tenant roster path.
+ * @param {Function|undefined} reader Optional injected family source reader.
+ * @param {Object} viewer Authenticated forge viewer.
+ * @returns {Promise<Object>} Qualified `{state: 'available', roster}` or bounded unavailability.
+ * @private
+ */
+async function readOptionalFamilySource(reader, viewer) {
+    try {
+        if (typeof reader === 'function') return await reader(viewer);
+        if (aiConfig.auth.tenantFamilyRosterPath.trim()) return readTenantFamilyRosterSource({aiConfig});
+        return {state: 'unavailable', code: 'family-source-unconfigured'};
+    } catch {
+        return {state: 'unavailable', code: 'family-source-unavailable'};
+    }
+}
 import {
     buildFamilyReviewSummaryPr,
     extractOutsideSnapshotEvidence,
@@ -1174,14 +1192,9 @@ async function buildMergeReadinessProjection({
     const approvedAtOid = snapshot.approvals.available
         ? snapshot.approvals.nodes.at(-1)?.oid
         : undefined;
-    // One registered, qualified snapshot supplies every actor and historical interval in this decision.
-    let familySource = {state: 'unavailable', code: 'family-source-unconfigured'};
-    try {
-        if (typeof readFamilySource === 'function') familySource = await readFamilySource(snapshot.viewer);
-    } catch {
-        familySource = {state: 'unavailable', code: 'family-source-unavailable'};
-    }
-    const familyResolver = createAdmittedFamilyResolver({source: familySource,
+    // One operator-owned tenant-roster observation supplies every actor and historical interval in this decision.
+    const familySource   = await readOptionalFamilySource(readFamilySource, snapshot.viewer);
+    const familyResolver = createTenantFamilyResolver({source: familySource,
         providerBaseUrl: source.providerBaseUrl, observedAt});
     const crossFamilyVerdict = await resolveMergeReadinessCrossFamilyVerdict({
         familyResolver, snapshot, owner, repo, rest
@@ -3079,8 +3092,7 @@ function validatePrReviewBudget({
         familySubmittedRequestChanges: familyPrior,
         unclassifiedPriorReviewers   : grouped.unclassified.map(entry => entry.login),
         familySource                 : {state: familyResolver.sourceState, code: familyResolver.code,
-            revision      : familyResolver.revision, foundingRevision: familyResolver.foundingRevision,
-            foundingDigest: familyResolver.foundingDigest}
+            version: familyResolver.version ?? null}
     };
 
     // Fail CLOSED on a reviewer the identity graph cannot classify. The alternative reads as
@@ -3415,12 +3427,9 @@ class PullRequestService extends Base {
         if (viewer.__typename !== 'User' || !viewer.databaseId || !viewer.login || !Array.isArray(rows)) {
             throw createCodedError('GITHUB_SOURCE_UNBOUND', 'The captured open-PR acquisition is incomplete.');
         }
-        let familySource = {state: 'unavailable', code: 'family-source-unconfigured'};
-        try {
-            if (typeof dependencies.readFamilySource === 'function') familySource = await dependencies.readFamilySource(viewer);
-        } catch {familySource = {state: 'unavailable', code: 'family-source-unavailable'};}
-        const observedAt = new Date(dependencies.now ? dependencies.now() : Date.now()).toISOString();
-        const resolver   = createAdmittedFamilyResolver({source: familySource, providerBaseUrl: operation.source.providerBaseUrl, observedAt});
+        const familySource = await readOptionalFamilySource(dependencies.readFamilySource, viewer);
+        const observedAt   = new Date(dependencies.now ? dependencies.now() : Date.now()).toISOString();
+        const resolver     = createTenantFamilyResolver({source: familySource, providerBaseUrl: operation.source.providerBaseUrl, observedAt});
         return Promise.all(rows.map(async row => {
             if (!row || typeof row.body !== 'string' || !Array.isArray(row.reviews?.nodes)) {
                 throw createCodedError('GITHUB_SOURCE_UNBOUND', 'An open-PR review connection is incomplete.');
@@ -4236,17 +4245,10 @@ class PullRequestService extends Base {
                             outcome                    : 'pre-activation'
                         }
                     } else {
-                        const observedValue = dependencies.now ? dependencies.now() : new Date();
-                        const observedAt    = new Date(observedValue).toISOString();
-                        let   familySource  = {state: 'unavailable', code: 'family-source-unconfigured'};
-                        try {
-                            if (typeof dependencies.readFamilySource === 'function') {
-                                familySource = await dependencies.readFamilySource(viewer);
-                            }
-                        } catch {
-                            familySource = {state: 'unavailable', code: 'family-source-unavailable'};
-                        }
-                        const familyResolver = createAdmittedFamilyResolver({source: familySource,
+                        const observedValue  = dependencies.now ? dependencies.now() : new Date();
+                        const observedAt     = new Date(observedValue).toISOString();
+                        const familySource   = await readOptionalFamilySource(dependencies.readFamilySource, viewer);
+                        const familyResolver = createTenantFamilyResolver({source: familySource,
                             providerBaseUrl: operation.source.providerBaseUrl, observedAt});
                         const budgetValidation = validatePrReviewBudget({
                             activatedAt                : activationPullRequest.mergedAt,

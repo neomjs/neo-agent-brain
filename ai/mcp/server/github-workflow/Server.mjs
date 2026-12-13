@@ -6,6 +6,7 @@ import RepositoryService                 from '../../../services/github-workflow
 import SyncService                       from '../../../services/github-workflow/SyncService.mjs';
 import {createGitHubToolService}         from './toolService.mjs';
 import {createIdentityPublicationClient} from '../../../services/shared/identityPublicationClient.mjs';
+import {readTenantFamilyRosterSource}    from '../../../services/graph/tenantFamilyRoster.mjs';
 import {normalizeAgentIdentity, normalizeSeatPlaneTarget, normalizeSecureMcpEndpoint, planeMcpResources}
     from '../../../services/fleet/mcpWireParsing.mjs';
 
@@ -190,6 +191,12 @@ class Server extends BaseServer {
      * @returns {Promise<Object>} One fresh qualified snapshot or named unavailability.
      */
     async readFamilySourceForViewer(viewer) {
+        const rosterPath = this.aiConfig.auth && typeof this.aiConfig.auth.tenantFamilyRosterPath === 'string'
+            ? this.aiConfig.auth.tenantFamilyRosterPath.trim()
+            : '';
+        if (rosterPath) {
+            return readTenantFamilyRosterSource({rosterPath});
+        }
         if (!this.identityPublicationClient) return this.identityPublicationState;
         if (normalizeAgentIdentity(viewer?.login) !== this.identityPublicationClient.expectedIdentity) {
             return familySourceUnavailable('family-source-viewer-mismatch');

@@ -38,50 +38,21 @@ import {
 } from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 // Pure as well: storage constants only.
 import {SQLITE_IN_CLAUSE_BATCH_SIZE} from '../../../../../../ai/graph/storage/constants.mjs';
-import {compileFoundingFamilySeed}   from '../../../../../../ai/graph/identityFoundingSeed.mjs';
-import {familyMembershipKey}         from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 function buildAdmittedFamilySource(entries = []) {
-    const target      = {planeId: 'mailbox-service-fixture', dataRoot: '/fixture/mailbox-service'};
-    const withSubject = entries.map((entry, index) => ({
-        ...entry,
-        subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: String(entry.providerUserId ?? (5000 + index))}
-    }));
-    const founding = compileFoundingFamilySeed({
-        identities: withSubject.map(entry => ({id: entry.id, type: 'AgentIdentity', properties: {accountType: 'agent', modelFamily: entry.family}})),
-        subjects  : withSubject.map(entry => ({identityKey: entry.id, subject: entry.subject}))
-    });
-    const revision = 1 + withSubject.length;
-    const subjects = withSubject.map((entry, index) => {
-        const binding   = {subject: {...entry.subject, providerUsername: entry.id.replace(/^@/, '')}, seatId: `seat-${entry.subject.providerUserId}`, incarnation: `inc-${entry.subject.providerUserId}`};
-        const bindingId = familyMembershipKey({planeId: target.planeId, ...binding});
-        return {
-            subject           : entry.subject,
-            membershipRevision: 1,
-            admissionRevision : 1,
-            bindings          : [{bindingId, binding, currentSeatId: binding.seatId}],
-            source            : {
-                baselineSince: 10,
-                revision,
-                memberships  : [{bindingId, since: 10, until: null}],
-                declarations : [{admissionId: `admission-${entry.subject.providerUserId}`, bindingId, operatorPrincipal: 'operator', since: 10, revision: 2 + index, family: entry.family, model: null}],
-                corrections  : []
-            }
-        };
-    });
     return {
-        state          : 'available',
-        subjectBindings: withSubject.map(entry => ({identityId: entry.id, subject: entry.subject, formerBaseUrls: []})),
-        snapshot       : {
-            version           : 1,
-            target,
-            revision,
-            baselineSince     : 10,
-            founding,
-            foundingRevision  : 1,
-            foundingProvenance: {sourceRevision: 'reviewed-fixture', installedAt: 1, issuer: 'fixture-fleet', lineageHead: 'identity-family-lineage-head-' + 'a'.repeat(64)},
-            counts            : {subjects: subjects.length, admittedSubjects: subjects.length, memberships: subjects.length, declarations: subjects.length, corrections: 0},
-            subjects
+        state : 'available',
+        roster: {
+            version: 1,
+            seats  : entries.map((entry, index) => ({
+                identityId     : entry.id,
+                provider       : 'github',
+                providerBaseUrl: 'https://api.github.com',
+                providerUserId : String(entry.providerUserId ?? (5000 + index)),
+                login          : entry.id.replace(/^@/, ''),
+                initialFamily  : entry.family,
+                initialSince   : 10
+            }))
         }
     };
 }

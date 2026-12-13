@@ -25,8 +25,8 @@
  * `ai/services/fleet/fleetCustodyStore.mjs` and `ai/services/fleet/socialPlatformClient.mjs`.
  */
 
-import crypto                                 from 'node:crypto';
-import {createAdmittedIdentityFamilyResolver} from '../graph/admittedFamilyResolution.mjs';
+import crypto                       from 'node:crypto';
+import {createTenantFamilyResolver} from '../graph/tenantFamilyRoster.mjs';
 import {
     PUBLISH_LOCK_TIMEZONE,
     computePublishRevisionDigest,
@@ -368,17 +368,17 @@ export function createAdmittedPublishFamilyResolver({
     const acquireResolver = async observedAt => {
         const at = observedAt ?? now();
         if (typeof readFamilySource !== 'function') {
-            return createAdmittedIdentityFamilyResolver({
+            return createTenantFamilyResolver({
                 source    : {state: 'unavailable', code: 'family-source-uninitialized'},
                 observedAt: at
             });
         }
         try {
             const source = await readFamilySource();
-            return createAdmittedIdentityFamilyResolver({source, observedAt: at});
+            return createTenantFamilyResolver({source, observedAt: at});
         } catch (error) {
             const code = typeof error?.code === 'string' && error.code ? error.code : 'family-source-unavailable';
-            return createAdmittedIdentityFamilyResolver({
+            return createTenantFamilyResolver({
                 source    : {state: 'unavailable', code},
                 observedAt: at
             });

@@ -19,7 +19,7 @@
     "ai/services/fleet/publishExecutor.mjs": 1358,
     "ai/services/github-workflow/IssueService.mjs": 1365,
     "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
-    "ai/services/github-workflow/PullRequestService.mjs": 3102,
+    "ai/services/github-workflow/PullRequestService.mjs": 3096,
     "ai/services/graph/focusV1Section.mjs": 1365,
     "ai/services/graph/GoldenPathSynthesizer.mjs": 1281,
     "ai/services/graph/providerReadinessHelper.mjs": 2900,
@@ -28,9 +28,9 @@
     "ai/services/knowledge-base/VectorService.mjs": 1548,
     "ai/services/memory-core/GraphService.mjs": 1557,
     "ai/services/memory-core/HealthService.mjs": 1430,
-    "ai/services/memory-core/MailboxService.mjs": 4597,
+    "ai/services/memory-core/MailboxService.mjs": 4596,
     "ai/services/memory-core/MemoryService.mjs": 1898,
     "ai/services/memory-core/SessionService.mjs": 1142,
     "ai/services/memory-core/TextEmbeddingService.mjs": 1306,
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1702
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1701
 }

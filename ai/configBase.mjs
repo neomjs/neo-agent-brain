@@ -961,6 +961,9 @@ class ConfigBase extends ConfigProvider {
                 // instead of locking every seat out for the incident's duration. Explicitly named
                 // per profile (the wake-receiver-manifest precedent): no hidden default derives it.
                 patDiskCachePath      : leaf('', 'NEO_AUTH_PAT_DISK_CACHE_PATH', 'string'),
+                // Operator-owned Option D tenant family roster JSON file path. Empty leaves family
+                // resolution explicitly unconfigured without blocking provider admission.
+                tenantFamilyRosterPath: leaf('', 'NEO_TENANT_FAMILY_ROSTER_PATH', 'string'),
                 // Optional GitLab OAuth app binding for 'gitlab-pat' mode. Empty means no app gate.
                 allowedClientIds  : leaf([], 'NEO_AUTH_ALLOWED_CLIENT_IDS', 'csv'),
                 // Optional user allowlist for PAT modes ('gitlab-pat' / 'github-pat'). Empty means any resolved user.

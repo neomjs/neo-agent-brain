@@ -5,7 +5,6 @@ import logger                                         from '../../mcp/server/mem
 import RequestContextService, {normalizeUserId}       from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {canonicalizeTaggedConceptIds}                 from '../graph/conceptSpineCanonicalization.mjs';
 import GraphService, {isRlsVisible, resolveRlsUserId} from './GraphService.mjs';
-import IdentityPublicationService                     from './IdentityPublicationService.mjs';
 import MemoryCoreRecorderService                      from './MemoryCoreRecorderService.mjs';
 import PermissionService                              from './PermissionService.mjs';
 import SourceRegistryService                          from './SourceRegistryService.mjs';
@@ -48,14 +47,14 @@ import {
     readPendingMessageWalEmbedRecords,
     readPendingMessageWalRecords
 } from './helpers/messageWalStore.mjs';
-import {readAgentIdentityNodes}               from '../../graph/agentIdentityParticipation.mjs';
-import {SYSTEM_SENDER}                        from '../../graph/mailboxRoots.mjs';
-import {normalizeAgentIdentityNodeId}         from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {SQLITE_IN_CLAUSE_BATCH_SIZE}          from '../../graph/storage/constants.mjs';
-import {createAdmittedIdentityFamilyResolver} from '../graph/admittedFamilyResolution.mjs';
-import {getMissingMemoryWalLeaves}            from './helpers/memoryWalStore.mjs';
-import {isSubjectSelectionActive}             from './helpers/subjectBinding.mjs';
-import {sunsetProperties, writerStamp}        from '../../daemons/wake/sunsetReceipt.mjs';
+import {readAgentIdentityNodes}                                   from '../../graph/agentIdentityParticipation.mjs';
+import {SYSTEM_SENDER}                                            from '../../graph/mailboxRoots.mjs';
+import {normalizeAgentIdentityNodeId}                             from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {SQLITE_IN_CLAUSE_BATCH_SIZE}                              from '../../graph/storage/constants.mjs';
+import {createTenantFamilyResolver, readTenantFamilyRosterSource} from '../graph/tenantFamilyRoster.mjs';
+import {getMissingMemoryWalLeaves}                                from './helpers/memoryWalStore.mjs';
+import {isSubjectSelectionActive}                                 from './helpers/subjectBinding.mjs';
+import {sunsetProperties, writerStamp}                            from '../../daemons/wake/sunsetReceipt.mjs';
 import {
     buildUnreadMailboxSnapshotQueries,
     classifyMailboxReadState,
@@ -450,7 +449,7 @@ function resolveAndVerifyPublishAttestation({
     revisionNumber,
     authorIdentity,
     timestamp = new Date().toISOString(),
-    readFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot(),
+    readFamilySource = () => readTenantFamilyRosterSource({aiConfig}),
     observedAt = Date.parse(timestamp)
 }) {
     if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) {
@@ -500,7 +499,7 @@ function resolveAndVerifyPublishAttestation({
     }
 
     const
-        resolver = createAdmittedIdentityFamilyResolver({source: readFamilySource(), observedAt}),
+        resolver = createTenantFamilyResolver({source: readFamilySource(), observedAt}),
         pair     = resolver.classifyPair(authorIdentity, reviewerFrom);
 
     if (resolver.sourceState !== 'available') {
@@ -810,7 +809,7 @@ function validateMailboxTarget(
     originalTo,
     db = GraphService.requireDb('MailboxService.validateMailboxTarget'),
     {
-        readFamilySource = () => IdentityPublicationService.getIdentityPublicationSnapshot(),
+        readFamilySource = () => readTenantFamilyRosterSource({aiConfig}),
         observedAt       = Date.now(),
         onFormerAlias    = null
     } = {}
@@ -849,7 +848,7 @@ function validateMailboxTarget(
         const family    = slashIdx >= 0 ? aliasPart.slice(0, slashIdx) : aliasPart;
 
         if (family) {
-            const resolver = createAdmittedIdentityFamilyResolver({source: readFamilySource(), observedAt});
+            const resolver = createTenantFamilyResolver({source: readFamilySource(), observedAt});
             if (resolver.sourceState !== 'available') {
                 throw Object.assign(
                     new Error(`Cannot resolve family alias '${originalTo}': admitted family source is unavailable (${resolver.code}).`),
@@ -3345,7 +3344,7 @@ class MailboxService extends Base {
     _now = () => Date.now();
 
     /**
-     * Qualified admitted-family snapshot reader seam; `null` reads from {@link IdentityPublicationService}.
+     * Tenant-roster family source reader seam; `null` reads from {@link readTenantFamilyRosterSource}.
      * Never exposed on MCP/wire arguments.
      * @type {Function|null}
      * @protected
@@ -3353,14 +3352,14 @@ class MailboxService extends Base {
     familySourceReader = null;
 
     /**
-     * @summary Reads one coherent admitted-family observation from the qualified MC source.
-     * @returns {Object} Qualified `{state, snapshot, subjectBindings}` or bounded unavailability.
+     * @summary Reads one coherent Option D tenant-roster observation.
+     * @returns {Object} Qualified `{state, roster}` or bounded unavailability.
      * @protected
      */
     _readFamilySource() {
         return typeof this.familySourceReader === 'function'
             ? this.familySourceReader()
-            : IdentityPublicationService.getIdentityPublicationSnapshot();
+            : readTenantFamilyRosterSource({aiConfig});
     }
 
     /**
