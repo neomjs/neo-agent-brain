@@ -96,7 +96,6 @@
         {"name": "Introduction to MCP",                           "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/Introduction"},
         {"name": "Neural Link Capability Matrix",                 "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/NeuralLinkCapabilityMatrix"},
         {"name": "Restoration Runbook",                           "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/RestorationRunbook"},
-        {"name": "Pilot Plane Runbook",                           "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/PilotPlaneRunbook"},
         {"name": "Wake Substrate Incident Protocol",              "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/WakeSubstrateIncidentProtocol"},
         {"name": "MCP Server Base Class",                         "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/MCPServerBaseClass"},
         {"name": "Multi-Tenant Migration Guide",                  "parentId": "AgentOS/Tooling",                  "id": "agentos/tooling/MultiTenantMigrationGuide"},
