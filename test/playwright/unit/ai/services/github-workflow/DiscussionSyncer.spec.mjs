@@ -1030,6 +1030,23 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         expect(metadata.discussions[discussionNumber].path).toBe(path.relative(aiConfig.issueSync.metadataBaseRoot, archivedPath));
     });
 
+    test('refetchDiscussionsByNumber retires the copy an earlier release bucket kept (#2386)', async () => {
+        const
+            discussionNumber = 24058,
+            bucketFile       = version => path.join(aiConfig.issueSync.archiveRoot, 'discussions', version, 'chunk-1', `discussion-${discussionNumber}.md`);
+
+        for (const version of ['v12.0.0', 'v13.0.0']) {
+            await fs.ensureDir(path.dirname(bucketFile(version)));
+            await fs.writeFile(bucketFile(version), '# stale archived rendering\n')
+        }
+        GraphqlService.query = async () => ({repository: {discussion: buildDiscussion(discussionNumber, {closed: true, closedAt: '2026-05-01T00:00:00Z'})}});
+
+        await DiscussionSyncer.refetchDiscussionsByNumber([discussionNumber], {discussions: {}});
+        const files = (await fs.readdir(tmpRoot, {recursive: true})).filter(file => file.endsWith(`discussion-${discussionNumber}.md`));
+
+        expect(files).toEqual([path.relative(tmpRoot, bucketFile('v13.0.0'))]);
+    });
+
     test('refetchDiscussionsByNumber rewrites an archived discussion where it lives (#1323)', async () => {
         const
             discussionNumber = 24057,

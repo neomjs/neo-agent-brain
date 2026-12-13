@@ -1669,6 +1669,41 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
         expect(await fs.readFile(copies[0], 'utf8')).toContain('Fresh title from the refetch')
     });
 
+    // Closed for v7.9.1, reopened and closed again for v13.2.0: with both files kept, the corpus
+    // refused every publish that wrote the issue.
+    for (const [via, number] of [['pullFromGitHub', 61004], ['refetchIssuesByNumber', 61005]]) {
+        test(`${via} retires the copy an earlier release bucket kept (#2386)`, async () => {
+            const bucketFile       = version => path.join(issueSyncConfig.archiveRoot, 'issues', version, 'chunk-1', `issue-${number}.md`),
+                  originalReleases = ReleaseNotesSyncer.sortedReleases,
+                  mockIssue        = buildMockIssue({number, title: 'Fresh title after the second close', timelineFirst: [], hasNextPage: false, endCursor: null});
+
+            Object.assign(mockIssue, {state: 'CLOSED', closedAt: '2026-10-09T20:01:31Z', updatedAt: '2026-10-13T02:53:00Z'});
+
+            for (const version of ['v7.9.1', 'v13.2.0']) {
+                await fs.ensureDir(path.dirname(bucketFile(version)));
+                await fs.writeFile(bucketFile(version), 'STALE rendering', 'utf8')
+            }
+
+            ReleaseNotesSyncer.sortedReleases = [{tagName: 'v13.2.0', publishedAt: '2026-10-13T00:00:00Z'}];
+
+            try {
+                if (via === 'pullFromGitHub') {
+                    await pullUpdated(mockIssue, bucketFile('v13.2.0'))
+                } else {
+                    GraphqlService.query = async () => ({repository: {issue: structuredClone(mockIssue)}});
+                    await IssueSyncer.refetchIssuesByNumber([number], {issues: {[number]: {path: path.relative(aiConfig.issueSync.metadataBaseRoot, bucketFile('v13.2.0'))}}})
+                }
+            } finally {
+                ReleaseNotesSyncer.sortedReleases = originalReleases
+            }
+
+            const files = (await fsp.readdir(issueSyncConfig.archiveRoot, {recursive: true})).filter(file => path.basename(file) === `issue-${number}.md`);
+
+            expect(files).toEqual([path.relative(issueSyncConfig.archiveRoot, bucketFile('v13.2.0'))]);
+            expect(await fs.readFile(bucketFile('v13.2.0'), 'utf8')).toContain('Fresh title after the second close')
+        })
+    }
+
     test('an archive move of an issue facet updates _index.json and drops no element from the KB (#1246)', async () => {
         const isolatedRoot = path.join(tmpRoot, 'archive-move-kb-1246');
 
