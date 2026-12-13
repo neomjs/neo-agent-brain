@@ -374,3 +374,52 @@ test('awaitingMerge keeps disclosed and undisclosed approved outside PRs visible
     expect(sameFamily.awaitingMerge).toEqual([]);
     expect(sameFamily.coverage).toBe('complete');
 });
+
+test('undisclosed outside PR with bot sole approval and human on-head comment stays out of awaitingMerge until a real independent approval lands (#2417)', () => {
+    const outsideIdentities = {
+        byLogin: login => login === 'neo-gemini-maryam' ? '@neo-gemini-maryam' : null,
+        byName : () => null
+    };
+    const buildRow = (number, latestReviews, latestOpinionatedReviews) => ({
+        ...normalizePullRequest({
+            number,
+            title                   : `Undisclosed outside PR #${number}`,
+            headRefOid              : HEAD,
+            baseRefName             : 'dev',
+            reviewDecision          : 'APPROVED',
+            mergeable               : 'MERGEABLE',
+            mergeStateStatus        : 'CLEAN',
+            isDraft                 : false,
+            authorAssociation       : 'CONTRIBUTOR',
+            body                    : 'Resolves #99\n\nPlain fix with no model declaration.',
+            author                  : {__typename: 'User', login: 'external-dev'},
+            repository              : {nameWithOwner: REPO},
+            reviewRequests          : {pageInfo: {hasNextPage: false}, nodes: []},
+            latestReviews           : {pageInfo: {hasNextPage: false}, nodes: latestReviews},
+            latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: latestOpinionatedReviews},
+            closingIssuesReferences : {pageInfo: {hasNextPage: false}, nodes: []},
+            commits                 : {nodes: [{commit: {oid: HEAD, statusCheckRollup: {state: 'SUCCESS'}}}]}
+        }, outsideIdentities),
+        observedAt   : at(20),
+        outsideRepair: {state: 'complete', head: HEAD, repairSeats: [], repairAuthorIds: [], repairAuthorFamilies: [], code: null}
+    });
+
+    const botApproval  = {id: 'PRR_BOT', submittedAt: at(18), state: 'APPROVED', author: {__typename: 'Bot', login: 'copilot-pull-request-reviewer'}, commit: {oid: HEAD}};
+    const humanComment = {id: 'PRR_CMT', submittedAt: at(19), state: 'COMMENTED', author: {__typename: 'User', login: 'neo-gemini-maryam'}, commit: {oid: HEAD}};
+    const seatApproval = {id: 'PRR_APP', submittedAt: at(20), state: 'APPROVED', author: {__typename: 'User', login: 'neo-gemini-maryam'}, commit: {oid: HEAD}};
+
+    const rows = {
+        [`${REPO}#41`]: buildRow(41, [botApproval, humanComment], [botApproval]),
+        [`${REPO}#42`]: buildRow(42, [botApproval, humanComment, seatApproval], [botApproval, seatApproval])
+    };
+
+    for (const seatFamilies of [{}, {'@neo-gemini-maryam': 'gemini'}]) {
+        const projection = projectOpenWork(
+            {snapshot: {rows}, observedAt: at(20), coverage: 'complete', reason: null},
+            {now: () => Date.parse(at(21)), seatFamilies, unclassifiedSeats: []}
+        );
+        expect(projection.awaitingMerge.map(item => item.number)).toEqual([42]);
+        expect(projection.awaitingMerge[0]).toMatchObject({number: 42, holder: {role: 'operator', kind: 'merge'}});
+        expect(projection.coverage).toBe('complete');
+    }
+});

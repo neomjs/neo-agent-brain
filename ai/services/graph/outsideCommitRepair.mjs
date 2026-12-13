@@ -695,6 +695,7 @@ export function resolveOutsideApprovalEligibility({
         },
         counts             = opinion => {
             if (!evidenceComplete) return false;
+            if (opinion?.bot) return false;
             if (isRepairingOpinion(opinion)) return false;
             if (authorFamilies.length === 0) return true;
             const
