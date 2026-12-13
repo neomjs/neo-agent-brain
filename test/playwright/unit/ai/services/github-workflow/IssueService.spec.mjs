@@ -741,7 +741,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueComme
 
     test.describe('dispatcher validation', () => {
         test('rejects invalid action (must be create or update)', async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
             let callCount = 0;
             GraphqlService.query = async () => { callCount++; return null; };
 
@@ -1015,7 +1014,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
 
     test.describe('dispatcher validation', () => {
         test('rejects invalid action', async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
             let callCount = 0;
             GraphqlService.query = async () => { callCount++; return null; };
 
@@ -1031,7 +1029,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
         });
 
         test("rejects action:'add' with empty projectNumbers", async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
             let callCount = 0;
             GraphqlService.query = async () => { callCount++; return null; };
 
@@ -1047,7 +1044,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
         });
 
         test("rejects action:'update_field' missing required params", async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
             let callCount = 0;
             GraphqlService.query = async () => { callCount++; return null; };
 
@@ -1066,8 +1062,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
 
     test.describe("action:'add' — attach to ProjectV2", () => {
         test('attaches issue to a project via addProjectV2ItemById and returns attachment metadata', async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
-
             const ISSUE_NODE_ID = 'I_kwDOABcD_issue11233';
             const PROJECT_ID    = 'PVT_kwDOA0zl484BXGrv';
             const NEW_ITEM_ID   = 'PVTI_kwDOA0zl484BXGrv_item11233';
@@ -1098,8 +1092,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
         });
 
         test('collects per-project warnings when a project is not found (partial-attach)', async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
-
             const ISSUE_NODE_ID = 'I_kwDOABcD_issue11233';
             const VALID_PROJECT = 'PVT_kwDOA0zl484BXGrv';
             const NEW_ITEM_ID   = 'PVTI_kwDOA0zl484BXGrv_partialOK';
@@ -1135,8 +1127,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
 
     test.describe("action:'update_field' — single-select field mutation", () => {
         test("updates Status field via single-select option ID resolution + updateProjectV2ItemFieldValue", async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
-
             const ISSUE_NODE_ID   = 'I_kwDOABcD_issue11233';
             const PROJECT_ID      = 'PVT_kwDOA0zl484BXGrv';
             const STATUS_FIELD_ID = 'PVTF_kwDOA0zl484BXGrv_status';
@@ -1204,8 +1194,6 @@ test.describe('Neo.ai.services.github-workflow.IssueService — manageIssueProje
         });
 
         test('returns OPTION_NOT_FOUND with available options when value does not match', async () => {
-            test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: GraphqlService mock-pollution residual under workers:1 - bucket G (#10924)');
-
             const ISSUE_NODE_ID = 'I_kwDOABcD_issue11233';
             const PROJECT_ID    = 'PVT_kwDOA0zl484BXGrv';
 

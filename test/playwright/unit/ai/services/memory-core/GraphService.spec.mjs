@@ -125,7 +125,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('should extract node neighbors properly', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({id: 'EpicA', name: 'Roadmap Planner'});
         await GraphService.upsertNode({id: 'Task1', name: 'Implementation', semanticVectorId: 'vector-task-1'});
         await GraphService.upsertNode({id: 'Task2', name: 'Documentation'});
@@ -591,7 +590,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('getNodeRecord returns the properties blob that getNode strips (#11637)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({
             id        : 'kb-config:tenant-alpha',
             type      : 'KnowledgeBaseTenantConfig',
@@ -614,7 +612,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('getNode opt-in full projection: lean default byte-identical, full adds the properties bag (#15430)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({
             id        : '@projection-witness',
             type      : 'AgentIdentity',
@@ -641,7 +638,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('the full projection is type-allowlisted: a shared-row MESSAGE can never reveal bodyText through getNode (#15430)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         // the reviewer falsifier, pinned: MESSAGE rows are deliberately RLS-moot
         // (sharedEntity: true — every requester sees the row) while the BODY is guarded by the
         // mailbox audience edges (MailboxService.getMessage). Row visibility is not field
@@ -663,7 +659,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('getNodeRecord applies the #10011 RLS visibility re-check (#11637)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         let   mockIdentity  = '@tenant-alpha';
@@ -695,8 +690,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('listNodeRecordsByType enumerates visible typed records with optional id prefix (#14404)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
-
         await GraphService.upsertNode({
             id        : 'kb-config:tenant-alpha',
             type      : 'KnowledgeBaseTenantConfig',
@@ -730,7 +723,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('listNodeRecordsByType applies the #10011 RLS visibility re-check (#14404)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         let   mockIdentity  = '@tenant-alpha';
@@ -763,7 +755,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('cold SQLite lazy-load recovers an owner\'s own normalized-user_id node (#13571)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         let   mockIdentity  = '@tenant-gamma';
@@ -802,7 +793,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('upsertNode stamps the normalized canonical user_id, not the @-form node id (#13578)', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         const originalGetId = RequestContextService.getAgentIdentityNodeId;
@@ -852,7 +842,6 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('should dynamically compute getNodeGravity natively', async () => {
-        test.skip(!!process.env.NEO_TEST_SKIP_CI, 'CI-skip: SqliteError disk I/O - bucket G3 (#10924)');
         await GraphService.upsertNode({id: 'NodeA'});
         await GraphService.upsertNode({id: 'NodeB'});
         await GraphService.upsertNode({id: 'NodeC'});

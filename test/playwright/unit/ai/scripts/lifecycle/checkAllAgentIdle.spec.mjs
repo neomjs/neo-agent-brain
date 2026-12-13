@@ -1,7 +1,6 @@
 import {setup} from '../../../../setup.mjs';
 
-const appName             = 'AllAgentIdleDetectionTest';
-const skipCiSubstrateData = !!process.env.NEO_TEST_SKIP_CI;
+const appName = 'AllAgentIdleDetectionTest';
 
 setup({
     neoConfig: {
@@ -72,8 +71,6 @@ test.describe('ai/scripts/checkAllAgentIdle', () => {
     const identitiesEnv = '@neo-test-agent-1,@neo-test-agent-2';
 
     test('checkAllAgentIdle.mjs emits positive signal when all configured agents are idle', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // 1. Setup mock memory rows for both agents that are OLDER than threshold
         const oldTime  = new Date(Date.now() - 20 * 60 * 1000).toISOString(); // 20 mins ago
         const scenario = await createGraphScenario();
@@ -133,8 +130,6 @@ test.describe('ai/scripts/checkAllAgentIdle', () => {
     });
 
     test('checkAllAgentIdle.mjs emits negative signal when at least one agent is active', async () => {
-        test.skip(skipCiSubstrateData, 'CI-skip: substrate data not seeded - bucket C (#10903)');
-
         // 1. Setup mock memory rows. Agent 1 is old, Agent 2 is new
         const oldTime  = new Date(Date.now() - 20 * 60 * 1000).toISOString(); // 20 mins ago
         const newTime  = new Date(Date.now() - 2 * 60 * 1000).toISOString();  // 2 mins ago
@@ -328,7 +323,7 @@ test.describe('ai/scripts/checkAllAgentIdle', () => {
         // Proves a non-default NEO_IDLE_THRESHOLD_MS reaches the entrypoint via
         // AiConfig.orchestrator.swarmHeartbeat.idleThresholdMs — fails if the env name is misspelled
         // or the entrypoint silently uses the 600000 default. Run in-process so the seeded memory is
-        // visible (the subprocess substrate path is bucket-C gated / skipped).
+        // visible.
         const GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
         await GraphService.initAsync();
 
