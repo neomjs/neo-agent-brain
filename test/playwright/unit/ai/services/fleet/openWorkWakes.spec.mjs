@@ -156,24 +156,31 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         expect(heard).toEqual([[], ['repair-ci'], [], ['repair-ci'], [], ['route-review'], [], ['route-review']])
     });
 
-    test('a merge elsewhere does not ask the author of a head without CI to route it again (#2404)', () => {
-        const
-            clean     = {mergeable: 'MERGEABLE', mergeState: 'CLEAN'},
-            recompute = {mergeable: 'UNKNOWN',   mergeState: 'UNKNOWN'},
-            run       = journey(),
-            asked     = (minute, row) => run.step(minute, [{ci: null, ...row}]).wakes.map(({kind, to}) => [kind, to]);
+    // GitHub answers the two fields independently, so a recompute may leave `mergeable` as it was
+    for (const mergeable of ['UNKNOWN', 'MERGEABLE']) {
+        test(`a merge elsewhere does not ask for a head without CI again, mergeable ${mergeable} meanwhile (#2404)`, () => {
+            const
+                clean     = {mergeable: 'MERGEABLE', mergeState: 'CLEAN'},
+                recompute = {mergeable, mergeState: 'UNKNOWN'},
+                run       = journey(),
+                asked     = (minute, row) => run.step(minute, [{ci: null, ...row}]).wakes.map(({kind, to}) => [kind, to]);
 
-        run.step(0, [{ci: null, ...recompute}]);
-        expect(asked(1, {...clean, draft: true})).toEqual([['route-review', ADA]]);
-        expect(asked(2, {...recompute, draft: true})).toEqual([]);
-        expect(asked(3, clean)).toEqual([]);
-        expect(asked(4, recompute)).toEqual([]);
-        expect(asked(5, clean)).toEqual([]);
-        // a change request came, and its seat took it back: the author's turn again
-        expect(asked(6, {...clean, ...judged('CHANGES_REQUESTED')})).toEqual([['address-changes', ADA]]);
-        expect(asked(7, clean)).toEqual([['route-review', ADA]]);
-        expect(asked(8, {...clean, head: 'b'.repeat(40)})).toEqual([['route-review', ADA]])
-    });
+            run.step(0, [{ci: null, ...recompute}]);
+            expect(asked(1, {...clean, draft: true})).toEqual([['route-review', ADA]]);
+            expect(asked(2, {...recompute, draft: true})).toEqual([]);
+            expect(asked(3, clean)).toEqual([]);
+            expect(asked(4, recompute)).toEqual([]);
+            expect(asked(5, clean)).toEqual([]);
+            // a change request came, and its seat took it back: the author's turn again
+            expect(asked(6, {...clean, ...judged('CHANGES_REQUESTED')})).toEqual([['address-changes', ADA]]);
+            expect(asked(7, clean)).toEqual([['route-review', ADA]]);
+            // the author requests a reviewer, who is asked once as well
+            expect(asked(8, {...clean, requested: [GPT]})).toEqual([['review', GPT]]);
+            expect(asked(9, {...recompute, requested: [GPT]})).toEqual([]);
+            expect(asked(10, {...clean, requested: [GPT]})).toEqual([]);
+            expect(asked(11, {...clean, head: 'b'.repeat(40)})).toEqual([['route-review', ADA]])
+        })
+    }
 
     test('a row absent from a partial pulse retains its holding, while a complete absence ends it', () => {
         const run = journey();

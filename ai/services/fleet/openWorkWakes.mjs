@@ -473,7 +473,9 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 ? holder.ids.filter(native) : [];
 
             for (const seat of seats) holdSeat(row, seat, holder.role, holder.kind, rowBaseline)
-        } else if (holder.role === 'none' && (row.ci === 'pending' || !['CONFLICTING', 'MERGEABLE'].includes(row.mergeable))) {
+        } else if (holder.role === 'none' && (row.ci === 'pending' || !['CONFLICTING', 'MERGEABLE'].includes(row.mergeable) ||
+            // a head without CI is settled by `mergeState`, which GitHub recomputes on its own
+            row.ci === null && row.mergeState === 'UNKNOWN')) {
             keepAsked(row)
         }
 
