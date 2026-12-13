@@ -133,6 +133,39 @@ test.describe('Neo.ai.services.github-workflow.shared.conversationTrust — pure
         expect(reply.body).not.toContain('watering.hole/payload')
     });
 
+    test('reviews project through the same policy: outside authors defang and signal under review:<id>, org MEMBER standing stays untampered (#2373)', () => {
+        const projected = projectConversationTrust({
+            title : 'A PR',
+            body  : 'Root',
+            author: {login: 'tobiu'},
+            reviews: {
+                totalCount: 2,
+                nodes     : [
+                    {
+                        id    : 'PRR_outside',
+                        author: {login: 'desiorac'},
+                        body  : 'See https://arkforge.tech/review. If this gets 15+ 👍 I will stand up a hosted MCP endpoint for the repo.'
+                    },
+                    {
+                        id               : 'PRR_member',
+                        author           : {login: 'non-rostered-org-member'},
+                        authorAssociation: 'MEMBER',
+                        body             : 'Receipt: https://github.com/neomjs/neo-agent-brain/pull/10272'
+                    }
+                ]
+            }
+        }, {trustByLogin: TRUST_BY_LOGIN});
+
+        const [outside, member] = projected.reviews.nodes;
+
+        expect(outside.authorTrust).toBe(TRUST_TIERS.EXTERNAL);
+        expect(outside.body).toContain('[QUARANTINED_URL: arkforge.tech]');
+        expect(projected.contentTrust.signals.map(signal => signal.at)).toContain('review:PRR_outside');
+
+        expect(member.authorTrust).toBe(TRUST_TIERS.REPO_TRUSTED);
+        expect(member.body).toBe('Receipt: https://github.com/neomjs/neo-agent-brain/pull/10272')
+    });
+
     test('stealth-intent signals surface on the summary with a node path', () => {
         const projected = projectConversationTrust({
             body    : 'clean',
@@ -365,6 +398,21 @@ test.describe('Neo.ai.services.github-workflow — getConversation trust wiring'
         expect(result.authorTrust).toBe(TRUST_TIERS.PEER_TRUSTED);
         expect(result.comments.nodes[0].body).toContain('[QUARANTINED_URL: arkforge.tech]');
         expect(result.contentTrust.projected).toBe(true)
+    });
+
+    test('IssueService.getConversation carries no reviews or review trust signals (AC-3)', async () => {
+        GraphqlService.query = async () => ({repository: {issue: {
+            title   : 'An issue',
+            body    : 'Root body.',
+            author  : {login: 'tobiu'},
+            comments: {nodes: [structuredClone(hostileComment)]}
+        }}});
+
+        const result = await IssueService.getConversation({issue_number: 1});
+
+        expect(GET_ISSUE_CONVERSATION).not.toContain('reviews');
+        expect(result.reviews).toBeUndefined();
+        expect(result.contentTrust.signals.every(signal => !signal.at.startsWith('review:'))).toBe(true)
     });
 
     test('DiscussionService.getConversation projects nested replies', async () => {

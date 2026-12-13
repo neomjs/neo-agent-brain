@@ -3565,8 +3565,16 @@ class PullRequestService extends Base {
         };
 
         try {
-            const query = dependencies.query || GraphqlService.query.bind(GraphqlService);
-            const data  = await query(GET_CONVERSATION, variables);
+            const query  = dependencies.query || GraphqlService.query.bind(GraphqlService);
+            const data   = await query(GET_CONVERSATION, variables);
+            const scoped = isSelectorPresent(comment_id) || isSelectorPresent(since_comment_id) || (typeof last_n === 'number' && last_n > 0);
+
+            // A comment-scoped read answers exactly as before: reviews are omitted before trust
+            // projection so neither the payload nor `contentTrust` carries review signals.
+            if (scoped) {
+                delete data.repository.pullRequest?.reviews;
+            }
+
             // Trust-project at the read boundary: every authored node gains `authorTrust`,
             // untrusted-author bodies are defanged, the root carries a `contentTrust` summary.
             // Applied before selector filtering so all return paths inherit projected nodes.
@@ -3574,8 +3582,7 @@ class PullRequestService extends Base {
             const allComments = pullRequest.comments?.nodes || [];
 
             // Selector precedence: comment_id > since_comment_id > last_n > full.
-            let filteredComments;
-            let hasSelector = false;
+            let filtered;
 
             if (isSelectorPresent(comment_id)) {
                 // Malformed → error, never an empty list. The two spellings a peer actually holds —
@@ -3586,8 +3593,7 @@ class PullRequestService extends Base {
                     return malformedCommentIdError('comment_id', comment_id);
                 }
 
-                filteredComments = allComments.filter(comment => commentMatches(comment, selector));
-                hasSelector = true;
+                filtered = allComments.filter(comment => commentMatches(comment, selector));
             } else if (isSelectorPresent(since_comment_id)) {
                 const selector = parseCommentId(since_comment_id);
 
@@ -3599,31 +3605,19 @@ class PullRequestService extends Base {
                 // Well-formed but absent → empty result set. The ambiguity the old comment described
                 // ("nothing after" vs "invalid id") is now resolved one level up: invalid errors, so
                 // reaching here means the id was a real shape that this thread does not carry.
-                filteredComments = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
-                hasSelector = true;
+                filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
             } else if (typeof last_n === 'number' && last_n > 0) {
-                filteredComments = allComments.slice(-last_n);
-                hasSelector = true;
+                filtered = allComments.slice(-last_n);
+            } else {
+                // No selector — return full conversation shape unchanged (backward compat).
+                return pullRequest;
             }
 
-            if (hasSelector) {
-                // Scoped paths narrow the comments AND drop the parent body: asking for one comment out
-                // of a long thread previously cost the whole head. Unscoped calls above are unchanged.
-                // Reviews are omitted when a comment selector is used, matching prior behavior.
-                const base = omitScopedBody({
-                    ...pullRequest,
-                    comments: {
-                        ...pullRequest.comments,
-                        nodes: filteredComments
-                    }
-                });
-                // Remove reviews from the scoped response so it matches pre-change behavior.
-                delete base.reviews;
-                return base;
-            }
-
-            // No selector — return full conversation shape (now includes reviews via trust projection).
-            return pullRequest;
+            // Scoped paths narrow the comments AND drop the parent body: asking for one comment out
+            // of a long thread previously cost the whole head. Unscoped calls above are unchanged.
+            return omitScopedBody({
+                ...pullRequest, comments: {...pullRequest.comments, nodes: filtered}
+            });
         } catch (error) {
             logger.error(`Error getting conversation for ${target.fullName} PR #${pr_number} via GraphQL:`, error);
             return {

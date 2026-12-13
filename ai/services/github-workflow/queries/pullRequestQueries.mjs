@@ -39,6 +39,9 @@ export const GET_CONVERSATION = `
         reviews(last: 5) {
           totalCount
           nodes {
+            id
+            databaseId
+            authorAssociation
             url
             state
             submittedAt
