@@ -30,12 +30,11 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
-import {
-    admittedBindingRefusalReason, parseSeatFamilyDetailQuery, seatFamilyDetailUnavailable, unwiredAdmittedBindingResponse
-} from './familyAdmittedBindingContract.mjs';
-import {isIdentityPublicationIdentifier}                      from '../shared/identityPublicationOperation.mjs';
-import {parseManagedRemovalRequest}                           from './familyLifecycleIntent.mjs';
-import {relayManualFamilyAct, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
+import {admittedBindingRefusalReason, unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
+import {parseManagedRemovalRequest}                                   from './familyLifecycleIntent.mjs';
+import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery,
+        relayManualFamilyAct, seatFamilyDetailUnavailable,
+        unwiredManualFamilyActResponse}                                    from './familyManualAct.mjs';
 import {FLEET_COCKPIT_SOURCES}                                from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
@@ -765,9 +764,10 @@ class FleetControlBridge extends Base {
      */
     tenantService = null
     /**
-     * Manual family confirmation/correction producer (`createManualFamilyActHandler`), injected on
-     * composed Fleet when family-publication custody is wired. Null answers fail-closed unavailable
-     * while still validating caller inputs and rejecting forged provenance or missing admission.
+     * Option D tenant-roster seat-family service (`createTenantRosterSeatFamilyService`), wired on
+     * composed Fleet when `auth.tenantFamilyRosterPath` is configured (`readSeatFamilyDetail`,
+     * `confirmSeatFamily`, `correctSeatFamily`). Null answers fail-closed unavailable while still
+     * validating caller inputs and rejecting forged provenance or missing admission.
      * @member {Object|null} manualFamilyActHandler=null
      */
     manualFamilyActHandler = null
@@ -2411,10 +2411,11 @@ class FleetControlBridge extends Base {
     async fleetSeatFamilyDetail(params, admission = null) {
         const client = this.planeFleet;
         if (!client) {
-            return this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
+            return this.manualFamilyActHandler?.readSeatFamilyDetail?.(params, admission) ??
+                this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
                 seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
         }
-        if (!params || !Object.hasOwn(params, 'seatId') || !isIdentityPublicationIdentifier(params.seatId) ||
+        if (!params || !Object.hasOwn(params, 'seatId') || !isSeatFamilyIdentifier(params.seatId) ||
             Object.keys(params).some(key => key !== 'seatId' && (key !== 'includeKnownFamilies' || params[key] !== true))) {
             return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
         }
