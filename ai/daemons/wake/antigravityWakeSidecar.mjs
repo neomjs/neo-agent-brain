@@ -25,6 +25,7 @@ const STAGE_FAILURE_CODES  = Object.freeze(Object.assign(Object.create(null), {
     import  : 'AGY_IMPORT_FAILURE'
 }));
 const SAFE_SYMBOLIC_CODE = /^[A-Z][A-Z0-9_]{1,47}$/;
+export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 
 /**
  * @summary Tags an error with its sidecar lifecycle stage while preserving direct failure codes and immutable inputs.
@@ -140,8 +141,9 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
             throw error
         }
         try {
-            await dispatch({stateDir, manifestPath, environment, sidecarPid, ...app});
+            await dispatch({stateDir, manifestPath, environment, sidecarPid, signal, ...app});
         } catch (error) {
+            if (signal?.aborted) break;
             throw tagSidecarError('dispatch', error);
         }
         if (signal?.aborted) break;
@@ -151,6 +153,50 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
             signal?.addEventListener('abort', done, {once:true});
             if (signal?.aborted) done();
         });
+    }
+}
+
+/**
+ * @summary Runs a sidecar coroutine with `SIGTERM`/`SIGINT` abort propagation and a bounded forced-exit
+ * grace deadline so a wedged dispatch call cannot survive App shutdown as an orphaned lock holder.
+ * @param {Object}   options
+ * @param {Function} options.run
+ * @param {Number}   [options.shutdownGraceMs=DEFAULT_SHUTDOWN_GRACE_MS]
+ * @param {Function} [options.registerSignal]
+ * @param {Function} [options.unregisterSignal]
+ * @param {Function} [options.forceExit]
+ * @returns {Promise<*>}
+ */
+export async function runAntigravitySidecarWithShutdown({
+    run,
+    shutdownGraceMs  = DEFAULT_SHUTDOWN_GRACE_MS,
+    registerSignal   = (sig, fn) => process.once(sig, fn),
+    unregisterSignal = (sig, fn) => process.off(sig, fn),
+    forceExit        = code => process.exit(code)
+}) {
+    const controller = new AbortController();
+    let   timer      = null;
+
+    const handleSignal = exitCode => () => {
+        if (!controller.signal.aborted) {
+            controller.abort();
+        }
+        if (timer === null) {
+            timer = setTimeout(() => forceExit(exitCode), shutdownGraceMs);
+        }
+    };
+    const onTerm = handleSignal(143);
+    const onInt  = handleSignal(130);
+
+    registerSignal('SIGTERM', onTerm);
+    registerSignal('SIGINT',  onInt);
+
+    try {
+        return await run(controller.signal)
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+        unregisterSignal('SIGTERM', onTerm);
+        unregisterSignal('SIGINT',  onInt);
     }
 }
 
@@ -166,11 +212,14 @@ async function main() {
     } catch (error) {
         throw tagSidecarError('import', error);
     }
-    const controller = new AbortController();
-    process.once('SIGTERM', () => controller.abort());
-    process.once('SIGINT', () => controller.abort());
-    await runAntigravitySidecar({manifestPath:args[1], stateDir:args[3], signal:controller.signal,
-        dispatch:dispatchAntigravitySidecarRecords});
+    await runAntigravitySidecarWithShutdown({
+        run: signal => runAntigravitySidecar({
+            manifestPath: args[1],
+            stateDir    : args[3],
+            signal,
+            dispatch    : dispatchAntigravitySidecarRecords
+        })
+    });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

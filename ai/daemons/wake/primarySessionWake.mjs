@@ -134,15 +134,35 @@ function deliveredResult(attempt) {
  * An `unacknowledged` receipt (the wake started a turn that ended without the hook redeeming it,
  * or an admitted Antigravity idle wake whose finished turn never echoed its private receipt)
  * settles the slot as delivered with `acknowledged: false`, so no later wake waits behind it.
+ * The outer `.effect.lock` never uses a wall-clock TTL: Codex stays on dead-PID reclaim alone,
+ * while Antigravity records its live App `ownerPid` when supplied and reclaims only dead senders
+ * or dead-App-generation orphans (`!isAlive(holder.ownerPid)`) under `fileMutex` guarded unlink.
  */
 export async function deliverPrimarySessionWake({statePath, seat, generation, family, recordKey, urgent = false,
+    ownerPid = null, signal = null, effectLockOptions = {},
     readTarget, send, readReceipt, isRecordedDelivered, commitNormalAttempt, commitUrgentAttempt}) {
     if (!/^[a-f0-9]{64}$/.test(recordKey ?? '') ||
         ![readTarget, send, readReceipt, isRecordedDelivered].every(fn => typeof fn === 'function')) {
         return {status: 'pending', reason: 'invalid delivery'}
     }
+    const isAntigravity = family === 'antigravity';
+    const validOwnerPid = isAntigravity && Number.isInteger(ownerPid) && ownerPid > 0 ? ownerPid : null;
+    const effectLock    = {
+        ...effectLockOptions,
+        ttlMs: null,
+        ...(signal ? {signal} : {}),
+        ...(isAntigravity ? {
+            ...(validOwnerPid ? {holderMetadata: {ownerPid: validOwnerPid}} : {}),
+            isHolderStale: (holder, {isAlive}) =>
+                Number.isInteger(holder.ownerPid) && holder.ownerPid > 0
+                    ? !isAlive(holder.ownerPid)
+                    : false
+        } : {})
+    };
     // The effect mutex serializes send/reconcile callers without blocking the owner lock that
-    // the recipient hook needs. A dead sender's mutex is reclaimed only after process death.
+    // the recipient hook needs. Codex relies strictly on dead-PID reclaim; Antigravity also
+    // reclaims proven dead-App-generation orphans via fileMutex's guarded unlink fence, never
+    // preempting a live sender on wall-clock elapsed time.
     return withOutboxLock(`${statePath}.effect`, async () => {
         const phase = await withOutboxLock(statePath, async () => {
             let   state     = await readPrimarySessionWake({statePath});
@@ -229,7 +249,7 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                 return activeSlotKey === 'inflight' && commitNormalAttempt ? commitNormalAttempt(commit) : commit()
             }
             return {binding, attempt, activeSlotKey, target: null, initiate: false}
-        });
+        }, signal ? {signal} : undefined);
         if (!phase.attempt) return phase;
         const {binding, attempt, activeSlotKey, target} = phase,
               slotUrgent                                = activeSlotKey === 'urgentInflight';
@@ -265,5 +285,5 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
             await save(statePath, {...state, [activeSlotKey]: settledAttempt});
             return deliveredResult(settledAttempt)
         })
-    })
+    }, effectLock)
 }

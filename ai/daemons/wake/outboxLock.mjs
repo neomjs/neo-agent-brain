@@ -7,10 +7,12 @@ import {withFileMutex} from '../../services/shared/fileMutex.mjs';
  * dead-PID reclaim, fail-closed corrupt handling, and throw-on-timeout posture.
  */
 
-export const OUTBOX_LOCK_SUFFIX = '.lock';
+export const OUTBOX_LOCK_SUFFIX       = '.lock';
+export const OUTBOX_LOCK_TIMEOUT_CODE = 'OUTBOX_LOCK_TIMEOUT';
 
 /**
- * @summary Runs `fn` under the strict outbox lock; throws on timeout and never runs unlocked.
+ * @summary Runs `fn` under the strict outbox lock; throws a coded timeout error (`OUTBOX_LOCK_TIMEOUT`)
+ * and never runs unlocked. Callers default to no TTL unless they explicitly opt into one.
  * @param {String}   filePath
  * @param {Function} fn
  * @param {Object}   [options]
@@ -23,10 +25,11 @@ export async function withOutboxLock(filePath, fn, options = {}) {
         acquireTimeoutMs,
         retryIntervalMs    : options.retryIntervalMs ?? 25,
         suffix             : OUTBOX_LOCK_SUFFIX,
-        ttlMs              : null,
+        ttlMs              : options.ttlMs ?? null,
         reclaimDeadPid     : true,
         onCorrupt          : 'fail-closed',
         onTimeout          : 'throw',
+        timeoutErrorCode   : options.timeoutErrorCode ?? OUTBOX_LOCK_TIMEOUT_CODE,
         timeoutErrorMessage: `outboxLock: could not acquire '${filePath}${OUTBOX_LOCK_SUFFIX}' within ${acquireTimeoutMs}ms — refusing to write unlocked`
     });
 
