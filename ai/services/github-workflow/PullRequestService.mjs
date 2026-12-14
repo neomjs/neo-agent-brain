@@ -4,21 +4,17 @@ import path             from 'path';
 import {promisify}      from 'util';
 import Base             from 'neo.mjs/src/core/Base.mjs';
 import {
-    BLOCKER_CLASS,
     BUDGET_BYPASS,
     BUDGET_MANAGED,
     BUDGET_OVERRIDE,
-    CLOSURE_PACKET_FIELDS,
     COMMENTED_CLOSURE,
     demandedActionItems,
     DROP_SUPERSEDE_FIELDS,
     DROP_SUPERSEDE_KINDS,
-    EFFORT_PROFILE_ANCHOR,
-    EFFORT_PROFILES,
     INVISIBLE_STRUCTURE_ANCHORS,
     isMicroDelta,
+    metricMisses,
     MICRO_CLASS,
-    NUMERIC_METRIC_ANCHORS,
     ORIGIN_SESSION,
     plainWordsMissing,
     PREMISE_ANCHORS,
@@ -34,6 +30,7 @@ import {
     round2DeclaredStatus,
     round2Incoherence,
     SKELETON_ANCHORS,
+    templateMisses,
     unfencedLines,
     unroutedDefect
 } from 'neo-agent-skills/pr-review-policy';
@@ -87,6 +84,12 @@ import {
 import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}
                                               from './shared/commentSelector.mjs';
 import {projectConversationTrust} from './shared/conversationTrust.mjs';
+import {
+    preflightManagePrReviewDebt,
+    scanArchitectureDebtRoutes,
+    verifyArchitectureDebtRoutes,
+    verifyUpdatePrReviewDebt
+} from './shared/prReviewArchitectureDebt.mjs';
 import {resolveRepositoryTarget}  from './shared/repositoryTarget.mjs';
 import nullIfNotFound             from './shared/nullIfNotFound.mjs';
 
@@ -1331,9 +1334,6 @@ async function buildMergeReadinessProjection({
     return deepFreeze(result);
 }
 
-const NUMERIC_PR_REVIEW_VALUE_AFTER_TAG_PATTERN = /^[\s*_`]*:[\s*_`]*(\d{1,3})(?:\s*\/\s*100)?(?!\.\d)(?=$|[^0-9A-Za-z_])/;
-const EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN    = new RegExp(`^[\\s*_\`]*:[\\s*_\`]*(${EFFORT_PROFILES.join('|')})(?=$|[^0-9A-Za-z_])`);
-
 /**
  * @summary Whether a Round-2 body declares `N/A — Cycle 1 was Micro-Review` outside fenced blocks.
  * @param {String} body
@@ -1344,70 +1344,12 @@ function hasRound2MicroReviewMetricsExemption(body) {
 }
 
 /**
- * @summary Parses and validates the 6 numeric `0-100` scores and 1 categorical `[EFFORT_PROFILE]` in a review body.
+ * @summary Returns missing or malformed evaluation metric anchors via `neo-agent-skills/pr-review-policy`.
  * @param {String} body
- * @returns {{metrics: Object|null, missingVisible: String[]}}
+ * @returns {String[]}
  */
-function parsePrReviewEvaluationMetrics(body) {
-    const lines          = unfencedLines(String(body || '')),
-          missingVisible = [],
-          parsed         = {};
-
-    for (const tag of NUMERIC_METRIC_ANCHORS) {
-        const matching = lines.filter(line => line.includes(tag));
-
-        if (matching.length === 0) {
-            missingVisible.push(tag);
-            continue
-        }
-
-        let matchedScore = null;
-
-        for (const line of matching) {
-            const after = line.slice(line.indexOf(tag) + tag.length),
-                  match = NUMERIC_PR_REVIEW_VALUE_AFTER_TAG_PATTERN.exec(after);
-
-            if (match && !/^0\d/.test(match[1]) && Number(match[1]) <= 100) {
-                matchedScore = Number(match[1]);
-                break
-            }
-        }
-
-        if (matchedScore === null) {
-            missingVisible.push(`${tag}: an integer score from 0 to 100`)
-        } else {
-            parsed[tag.slice(1, -1)] = matchedScore
-        }
-    }
-
-    const profileLines = lines.filter(line => line.includes(EFFORT_PROFILE_ANCHOR));
-
-    if (profileLines.length === 0) {
-        missingVisible.push(EFFORT_PROFILE_ANCHOR)
-    } else {
-        let matchedProfile = null;
-
-        for (const line of profileLines) {
-            const after = line.slice(line.indexOf(EFFORT_PROFILE_ANCHOR) + EFFORT_PROFILE_ANCHOR.length),
-                  match = EFFORT_PROFILE_PR_REVIEW_VALUE_PATTERN.exec(after);
-
-            if (match) {
-                matchedProfile = match[1];
-                break
-            }
-        }
-
-        if (matchedProfile === null) {
-            missingVisible.push(`${EFFORT_PROFILE_ANCHOR}: ${EFFORT_PROFILES.join(' | ')}`)
-        } else {
-            parsed.EFFORT_PROFILE = matchedProfile
-        }
-    }
-
-    return {
-        metrics: missingVisible.length === 0 ? Object.freeze(parsed) : null,
-        missingVisible
-    }
+function getPrReviewMetricMisses(body) {
+    return metricMisses(unfencedLines(String(body || '')))
 }
 
 /**
@@ -1448,6 +1390,7 @@ function reviewDatabaseId(review) {
  * @type {Readonly<Object<String, String>>}
  */
 const SUBMISSION_STATE_OF_REVIEW = Object.freeze({CHANGES_REQUESTED: 'REQUEST_CHANGES', COMMENTED: 'COMMENT'});
+const REVIEW_STATE_OF_SUBMISSION = Object.freeze({APPROVED: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED'});
 
 /**
  * @summary Validates an ordinary Round 2 against the round it claims to disposition.
@@ -1893,38 +1836,12 @@ function hasValidPrReviewOriginSession(body) {
  * @returns {String[]} Missing Micro-Delta anchors or state constraints.
  */
 function getMicroDeltaPrReviewTemplateMisses(body) {
-    const misses = SKELETON_ANCHORS['micro-delta']
-        .filter(anchor => !body.includes(anchor));
+    const {invisible, visible} = templateMisses(body, 'micro-delta');
 
-    if (!hasValidPrReviewOriginSession(body)) {
-        misses.push('Origin Session ID: Neo Memory Core UUID');
-    }
-
-    const remainingBlockerLine = body
-        .split('\n')
-        .find(line => line.includes('- **Remaining Blocker Class:**')) || '';
-
-    if (!BLOCKER_CLASS.test(remainingBlockerLine)) {
-        misses.push('Remaining Blocker Class: mechanical-hygiene | metadata-drift');
-    }
-
-    if (COMMENTED_CLOSURE.test(body)) {
-        if (!body.includes('### RC2 Closure Packet')) {
-            misses.push('RC2 Closure Packet');
-        }
-
-        CLOSURE_PACKET_FIELDS.forEach(label => {
-            const prefix = `- **${label}:**`;
-            const line   = body.split('\n').find(candidate => candidate.trim().startsWith(prefix));
-            const value  = line ? line.trim().slice(prefix.length).trim() : '';
-
-            if (!value || /^\[.*\]$/.test(value) || /^(?:todo|tbd)$/i.test(value)) {
-                misses.push(label);
-            }
-        });
-    }
-
-    return misses;
+    return [
+        ...invisible,
+        ...visible.map(miss => miss.startsWith('Origin Session ID:') ? 'Origin Session ID: Neo Memory Core UUID' : miss)
+    ];
 }
 
 /**
@@ -1992,7 +1909,7 @@ function getRound2PrReviewTemplateValidationFailure(body) {
         if (!body.includes(ROUND_2_FINAL_METRICS_HEADING)) {
             defects.push(`omits \`${ROUND_2_FINAL_METRICS_HEADING}\` — Round-2 \`Approved\` and \`Approve+Follow-Up\` reviews record post-fix evaluation metrics (or \`N/A — Cycle 1 was Micro-Review\`)`)
         } else if (!hasRound2MicroReviewMetricsExemption(body)) {
-            const {missingVisible} = parsePrReviewEvaluationMetrics(body);
+            const missingVisible = getPrReviewMetricMisses(body);
 
             if (missingVisible.length > 0) {
                 defects.push(`omits or misformats final evaluation metrics (first miss: \`${missingVisible[0]}\`; supply 6 numeric \`0-100\` scores and 1 categorical \`[EFFORT_PROFILE]\`, or \`N/A — Cycle 1 was Micro-Review\` when Cycle 1 used \`# PR Micro-Review\`)`)
@@ -2066,28 +1983,37 @@ function getMicroDeltaPrReviewTemplateValidationFailure(body) {
 /**
  * @summary Returns a structured validation failure for malformed full/follow-up review bodies.
  *
- * @param {String} body The candidate PR review body.
+ * @param {String}  body The candidate PR review body.
  * @param {Object}  [options]
  * @param {Boolean} [options.includeTemplateDiagnostics=false] Include exact skeleton misses for read-only preflight.
+ * @param {String}  [options.reviewState] GitHub review state for state-dependent policy checks (`CHANGES_REQUESTED` etc.).
  * @returns {Object|null} Validation failure payload or `null` when valid.
  */
-function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDiagnostics = false} = {}) {
-    const {missingVisible}        = parsePrReviewEvaluationMetrics(body);
+function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDiagnostics = false, reviewState} = {}) {
+    const shape                   = reviewShape(body);
+    const missingVisible          = getPrReviewMetricMisses(body);
     const missingInvisible        = INVISIBLE_STRUCTURE_ANCHORS.filter(anchor => !body.includes(anchor));
-    const missingTemplateSkeleton = SKELETON_ANCHORS[reviewShape(body)].filter(anchor => !body.includes(anchor));
+    const missingTemplateSkeleton = SKELETON_ANCHORS[shape].filter(anchor => !body.includes(anchor));
     const missingPremiseSnapshot  = PREMISE_ANCHORS
         .filter(anchor => !body.includes(anchor.token))
         .map(anchor => anchor.label);
     const missingOriginSession = hasValidPrReviewOriginSession(body)
         ? []
         : ['Origin Session ID: Neo Memory Core UUID'];
+    const policyMisses = shape === 'canonical'
+        ? templateMisses(body, shape, reviewState).visible.filter(miss =>
+            !missingVisible.includes(miss) &&
+            !missingPremiseSnapshot.includes(miss) &&
+            !miss.startsWith('Origin Session ID:'))
+        : [];
 
     if (
         missingVisible.length === 0          &&
         missingInvisible.length === 0        &&
         missingTemplateSkeleton.length === 0 &&
         missingPremiseSnapshot.length === 0  &&
-        missingOriginSession.length === 0
+        missingOriginSession.length === 0    &&
+        policyMisses.length === 0
     ) {
         return null;
     }
@@ -2095,7 +2021,8 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
     // Compose a message that guides toward the skill without enumerating invisible anchors.
     // Even the visible-list naming is bounded — at most ONE diagnostic example, not the
     // full list — to reduce the "stuff just these tags" attack surface further.
-    const diagnosticAnchor = missingVisible[0] ?? missingPremiseSnapshot[0] ?? missingOriginSession[0] ?? null;
+    const diagnosticAnchor = missingVisible[0] ?? missingPremiseSnapshot[0] ?? missingOriginSession[0] ??
+        (missingTemplateSkeleton.length === 0 && missingInvisible.length === 0 ? policyMisses[0] ?? null : null);
 
     const skillPath = '.agents/skills/pr-review/SKILL.md';
 
@@ -3868,6 +3795,15 @@ class PullRequestService extends Base {
             };
         }
 
+        const debtScan = scanArchitectureDebtRoutes({body, repository: target.fullName});
+
+        if (debtScan.failure) {
+            return {
+                valid: false,
+                ...debtScan.failure
+            };
+        }
+
         const templateValidationFailure = getPrReviewTemplateValidationFailure(body, {
             includeTemplateDiagnostics: true
         });
@@ -3895,7 +3831,9 @@ class PullRequestService extends Base {
         // The asset the body selected: misreporting the applied contract is worse than reporting none.
         const success = {
             valid   : true,
-            message : 'Review body matches the pr-review template structure.',
+            message : debtScan.numbers.length > 0
+                ? 'Review body matches the pr-review template structure and architecture-debt route syntax; live issue and closing-reference verification runs on manage_pr_review.'
+                : 'Review body matches the pr-review template structure.',
             skill   : '.agents/skills/pr-review/SKILL.md',
             template: REVIEW_TEMPLATES[reviewShape(body)]
         };
@@ -4047,7 +3985,14 @@ class PullRequestService extends Base {
             };
         }
 
-        const templateValidationFailure = getPrReviewTemplateValidationFailure(body);
+        const preflightReviewState = action === 'create' ? REVIEW_STATE_OF_SUBMISSION[state] : 'CHANGES_REQUESTED';
+        const preflightDebtScan    = preflightManagePrReviewDebt({action, body, reviewState: preflightReviewState, target});
+
+        if (preflightDebtScan.failure) {
+            return preflightDebtScan.failure;
+        }
+
+        const templateValidationFailure = getPrReviewTemplateValidationFailure(body, {reviewState: preflightReviewState});
 
         if (templateValidationFailure) {
             return templateValidationFailure;
@@ -4294,6 +4239,21 @@ class PullRequestService extends Base {
                     }
                 }
 
+                if (preflightDebtScan.numbers.length > 0) {
+                    const debtFailure = await verifyArchitectureDebtRoutes({
+                        numbers   : preflightDebtScan.numbers,
+                        owner     : target.owner,
+                        prNumber  : pr_number,
+                        query     : operation.query,
+                        repo      : target.repo,
+                        repository: target.fullName
+                    });
+
+                    if (debtFailure) {
+                        return debtFailure;
+                    }
+                }
+
                 let verifiedCommitOid;
 
                 if (event === 'APPROVE') {
@@ -4504,6 +4464,12 @@ class PullRequestService extends Base {
                 }
             }
 
+            const updateTemplateFailure = getPrReviewTemplateValidationFailure(body, {reviewState: currentReview.state});
+
+            if (updateTemplateFailure) {
+                return updateTemplateFailure;
+            }
+
             // The same two demand guards the create path runs. Editing a submitted review is a second
             // way to raise a packet, and until this ran here the create-side guards could be walked
             // around entirely: post an admissible COMMENT or APPROVE, then edit the demand in.
@@ -4541,6 +4507,18 @@ class PullRequestService extends Base {
                 if (relationFailure) {
                     return relationFailure
                 }
+            }
+
+            const updateDebtFailure = await verifyUpdatePrReviewDebt({
+                actualRepo,
+                body,
+                currentReview,
+                query: GraphqlService.query.bind(GraphqlService),
+                target
+            });
+
+            if (updateDebtFailure) {
+                return updateDebtFailure;
             }
 
             const updateData = await GraphqlService.query(UPDATE_PULL_REQUEST_REVIEW, {

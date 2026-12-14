@@ -363,6 +363,37 @@ ${numbers.map(number => `      issue${number}: issue(number: ${number}) { number
 `;
 
 /**
+ * Builds one bounded GraphQL query resolving a pull request's closing issue references and each
+ * explicitly routed architecture-debt target via `issueOrPullRequest` so issues, pull requests,
+ * and absent targets remain distinguishable in a single read.
+ *
+ * @param {Number[]} numbers Validated positive integer issue numbers from `architectureDebtRoutes`.
+ * @returns {String} GraphQL query expecting `$owner`, `$repo`, and `$prNumber`.
+ */
+export const buildArchitectureDebtRoutesQuery = numbers => `
+  query ArchitectureDebtRoutes($owner: String!, $repo: String!, $prNumber: Int!) {
+    repository(owner: $owner, name: $repo) {
+      nameWithOwner
+      pullRequest(number: $prNumber) {
+        number
+        closingIssuesReferences(first: 100) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            number
+            repository {
+              nameWithOwner
+            }
+          }
+        }
+      }
+${numbers.map(number => `      t${number}: issueOrPullRequest(number: ${number}) { __typename ... on Issue { number state } ... on PullRequest { number } }`).join('\n')}
+    }
+  }
+`;
+
+/**
  * Mutation to remove a "blocked by" relationship from an issue.
  *
  * Variables required:
