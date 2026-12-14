@@ -2414,6 +2414,9 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         '### 🔬 Depth Floor',
         '- Documented search: scanned all relevant surfaces.',
         '',
+        '### N/A Audits (🏛️)',
+        '- Non-class substrate fixture.',
+        '',
         '### 🧠 Graph Ingestion Notes',
         '* **`[KB_GAP]`**: N/A.',
         '* **`[TOOLING_GAP]`**: N/A.',
@@ -6237,5 +6240,537 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         expect(refusedFullCarry.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
         expect(refusedFullCarry.message).toContain('did not use `# PR Micro-Review`');
     });
+
+    // ---------------------------------------------------------------------------------------------
+    // Architecture-debt route validation and full-template host-file disposition checks
+    // ---------------------------------------------------------------------------------------------
+
+    const fullReviewWithClassAudit = (auditBody, {requiredActions = 'No required actions — eligible for human merge.', extraGraphNote = ''} = {}) =>
+        VALID_REVIEW_BODY
+            .replace(
+                '### N/A Audits (🏛️)\n- Non-class substrate fixture.',
+                [
+                    '### 🏛️ Neo Class & Engine Idiom Audit',
+                    auditBody
+                ].join('\n')
+            )
+            .replace(
+                '### 📋 Required Actions\nNo required actions — eligible for human merge.',
+                `### 📋 Required Actions\n${requiredActions}`
+            )
+            .replace(
+                '* **`[RETROSPECTIVE]`**: Template validator fixture.',
+                extraGraphNote
+                    ? `* **\`[RETROSPECTIVE]\`**: Template validator fixture. ${extraGraphNote}`
+                    : '* **`[RETROSPECTIVE]`**: Template validator fixture.'
+            );
+
+    const microReviewWithFinding = findingLine =>
+        VALID_MICRO_REVIEW_BODY.replace(
+            `- **Origin Session ID:** ${REVIEW_ORIGIN_SESSION_ID}`,
+            [
+                '**Findings:**',
+                findingLine,
+                '',
+                `- **Origin Session ID:** ${REVIEW_ORIGIN_SESSION_ID}`
+            ].join('\n')
+        );
+
+    const buildDebtRepoResponse = ({
+        repository   = 'neomjs/neo',
+        prNumber     = 24215,
+        closingNodes = [{number: 24200, repository: {nameWithOwner: repository}}],
+        hasNextPage  = false,
+        targets      = {t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'}}
+    } = {}) => ({
+        repository: {
+            nameWithOwner: repository,
+            pullRequest  : {
+                number                 : prNumber,
+                closingIssuesReferences: {
+                    pageInfo: {hasNextPage},
+                    nodes   : closingNodes
+                }
+            },
+            ...targets
+        }
+    });
+
+    test('architecture-debt note-only handoff is refused on dry-run and submit across full and micro bodies before any GitHub call', async () => {
+        const
+            routedFull    = fullReviewWithClassAudit('- [x] Host-file check: badge loses color on label-only update — escalated: #24239 @neo-gpt-euclid'),
+            noteFull      = routedFull.replace('escalated: #24239 @neo-gpt-euclid', 'escalated: defect-note'),
+            rescuedByNote = fullReviewWithClassAudit(
+                '- [x] Host-file check: badge loses color on label-only update — escalated: defect-note',
+                {extraGraphNote: 'Unrelated citation #24239 elsewhere in the review cannot rescue the note.'}
+            ),
+            routedMicro   = microReviewWithFinding('- Host-file check: badge loses color on label-only update — escalated: #24239 @neo-gpt-euclid'),
+            noteMicro     = routedMicro.replace('escalated: #24239 @neo-gpt-euclid', 'escalated: defect-note'),
+            bareCleanFull = fullReviewWithClassAudit('- [x] Host-file check: clean');
+
+        let graphqlCallCount = 0;
+        GraphqlService.query = async () => {
+            graphqlCallCount++;
+            throw new Error('unexpected GitHub lookup on dry-run or malformed handoff');
+        };
+
+        for (const [label, body] of [
+            ['full routed syntax', routedFull],
+            ['micro routed syntax', routedMicro]
+        ]) {
+            const dryRun = PullRequestService.validatePrReviewBody({body});
+            expect(dryRun.valid, label).toBe(true);
+            expect(dryRun instanceof Promise, `${label} stays synchronous offline`).toBe(false);
+        }
+
+        for (const [label, body] of [
+            ['full defect-note', noteFull],
+            ['full defect-note with unrelated #24239 elsewhere', rescuedByNote],
+            ['micro defect-note', noteMicro],
+            ['full bare clean without trace', bareCleanFull]
+        ]) {
+            const dryRun = PullRequestService.validatePrReviewBody({body});
+            expect(dryRun.valid, `${label} dry-run fails`).toBe(false);
+            expect(dryRun.code, `${label} dry-run code`).toBe('ARCHITECTURE_DEBT_UNROUTED');
+            expect(dryRun.message, `${label} dry-run remedy`).toContain(REMEDIES.ARCHITECTURE_DEBT_UNROUTED);
+
+            for (const args of [
+                {action: 'create', pr_number: 24215, state: 'REQUEST_CHANGES'},
+                {action: 'create', pr_number: 24215, state: 'APPROVED'},
+                {action: 'create', pr_number: 24215, state: 'COMMENT'},
+                {action: 'update', review_id: 'PRR_kwDOdebt001'}
+            ]) {
+                const submit = await manageReview({...args, body});
+                expect(submit.code, `${label} ${args.action}/${args.state ?? 'edit'}`).toBe('ARCHITECTURE_DEBT_UNROUTED');
+                expect(submit.message).toContain(REMEDIES.ARCHITECTURE_DEBT_UNROUTED);
+            }
+        }
+
+        expect(graphqlCallCount, 'zero GitHub calls on offline dry-runs and malformed handoffs').toBe(0);
+    });
+
+    test('routed architecture-debt citations pass first REQUEST_CHANGES, APPROVED, and update with one bounded verification read', async () => {
+        const
+            routedFull  = fullReviewWithClassAudit(
+                '- [x] Host-file check: badge loses color on label-only update — escalated: #24239 @neo-gpt-euclid',
+                {requiredActions: '- [ ] **RA-1:** Preserve badge color on label-only update.'}
+            ),
+            routedApprove = fullReviewWithClassAudit(
+                '- [x] Host-file check: badge loses color on label-only update — escalated: #24239 @neo-gpt-euclid'
+            ),
+            routedMicro = microReviewWithFinding(
+                '- Host-file check: badge loses color on label-only update — escalated: #24239 @neo-gpt-euclid'
+            );
+
+        for (const scenario of [
+            {action: 'create', state: 'REQUEST_CHANGES', body: routedFull,    prNumber: 24215, expectedState: 'CHANGES_REQUESTED'},
+            {action: 'create', state: 'APPROVED',        body: routedApprove, prNumber: 24215, expectedState: 'APPROVED'},
+            {action: 'create', state: 'APPROVED',        body: routedMicro,   prNumber: 24215, expectedState: 'APPROVED'}
+        ]) {
+            const seenQueries = [];
+            let   mutationCount = 0;
+
+            GraphqlService.query = async (queryString, variables) => {
+                seenQueries.push({queryString, variables});
+                if (queryString.includes('GetPullRequestId')) {
+                    return pullRequestLookup({
+                        createdAt: '2026-07-16T13:57:02Z',
+                        reviews  : {nodes: [], pageInfo: {hasPreviousPage: false}}
+                    });
+                }
+                if (queryString.includes('ArchitectureDebtRoutes')) {
+                    return buildDebtRepoResponse({prNumber: scenario.prNumber});
+                }
+                if (queryString.includes('AddPullRequestReview')) {
+                    mutationCount++;
+                    return {addPullRequestReview: {pullRequestReview: {...REVIEW_NODE, state: scenario.expectedState}}};
+                }
+                throw new Error(`Unexpected query: ${queryString}`);
+            };
+
+            const result = await manageReview({
+                action   : scenario.action,
+                pr_number: scenario.prNumber,
+                state    : scenario.state,
+                body     : scenario.body
+            });
+
+            expect(result.error, `${scenario.state} passes`).toBeUndefined();
+            expect(mutationCount, `${scenario.state} executes mutation once`).toBe(1);
+            expect(seenQueries.filter(q => q.queryString.includes('ArchitectureDebtRoutes'))).toHaveLength(1);
+            expect(seenQueries).toHaveLength(3);
+        }
+
+        // Update path on a non-default repository with two explicit citations verified in ONE bounded read
+        const
+            dualBrainBody = fullReviewWithClassAudit([
+                '- [x] Host-file check: first inherited issue — escalated: neomjs/neo-agent-brain#2420 @neo-gpt-euclid',
+                '- [x] Architecture debt: second inherited issue — escalated: #2421 @neo-opus-grace'
+            ].join('\n')),
+            updateQueries = [];
+        let updateMutations = 0;
+
+        GraphqlService.query = async (queryString, variables) => {
+            updateQueries.push({queryString, variables});
+            if (queryString.includes('GetPullRequestReview')) {
+                return {
+                    node: {
+                        id         : REVIEW_NODE.id,
+                        body       : VALID_REVIEW_BODY,
+                        state      : 'APPROVED',
+                        pullRequest: {
+                            number    : 2430,
+                            repository: {nameWithOwner: 'neomjs/neo-agent-brain'},
+                            reviews   : {nodes: []}
+                        }
+                    }
+                };
+            }
+            if (queryString.includes('ArchitectureDebtRoutes')) {
+                expect(variables).toEqual({owner: 'neomjs', repo: 'neo-agent-brain', prNumber: 2430});
+                expect(queryString).toContain('t2420: issueOrPullRequest(number: 2420)');
+                expect(queryString).toContain('t2421: issueOrPullRequest(number: 2421)');
+                return buildDebtRepoResponse({
+                    repository  : 'neomjs/neo-agent-brain',
+                    prNumber    : 2430,
+                    closingNodes: [{number: 2427, repository: {nameWithOwner: 'neomjs/neo-agent-brain'}}],
+                    targets     : {
+                        t2420: {__typename: 'Issue', number: 2420, state: 'OPEN'},
+                        t2421: {__typename: 'Issue', number: 2421, state: 'OPEN'}
+                    }
+                });
+            }
+            if (queryString.includes('UpdatePullRequestReview')) {
+                updateMutations++;
+                return {updatePullRequestReview: {pullRequestReview: {...REVIEW_NODE, state: 'APPROVED'}}};
+            }
+            throw new Error(`Unexpected update query: ${queryString}`);
+        };
+
+        const updated = await manageReview({
+            action   : 'update',
+            review_id: REVIEW_NODE.id,
+            body     : dualBrainBody
+        });
+
+        expect(updated.error, 'non-default repo update with two citations passes').toBeUndefined();
+        expect(updateMutations).toBe(1);
+        expect(updateQueries.filter(q => q.queryString.includes('ArchitectureDebtRoutes'))).toHaveLength(1);
+        expect(updateQueries).toHaveLength(3);
+    });
+
+    test('zero writes on PR-as-issue, closed issue, foreign target, PR close target, and unverifiable reads across create and update', async () => {
+        const
+            dualRoutedBody = fullReviewWithClassAudit([
+                '- [x] Host-file check: first open debt — escalated: #24239 @neo-gpt-euclid',
+                '- [x] Architecture debt: second debt — escalated: #24241 @neo-opus-grace'
+            ].join('\n')),
+            foreignBody = fullReviewWithClassAudit(
+                '- [x] Host-file check: wrong repo — escalated: neomjs/other-repo#24239 @neo-gpt-euclid'
+            );
+
+        // Foreign target fails before any GraphQL lookup on create (with non-default repo too)
+        let foreignCalls = 0;
+        GraphqlService.query = async () => {
+            foreignCalls++;
+            throw new Error('foreign target must not query GitHub on create');
+        };
+
+        const foreignCreate = await manageReview({
+            action   : 'create',
+            pr_number: 2430,
+            repo     : 'neomjs/neo-agent-brain',
+            state    : 'APPROVED',
+            body     : foreignBody
+        });
+        expect(foreignCreate.code).toBe('ARCHITECTURE_DEBT_UNROUTED');
+        expect(foreignCreate.message).toContain(REMEDIES.ARCHITECTURE_DEBT_UNROUTED);
+        expect(foreignCalls).toBe(0);
+
+        // Foreign target on update without explicit repo fails after reading the review's actual repo, with 0 mutations
+        let foreignUpdateMutations = 0;
+        GraphqlService.query = async queryString => {
+            if (queryString.includes('GetPullRequestReview')) {
+                return {
+                    node: {
+                        id         : REVIEW_NODE.id,
+                        body       : VALID_REVIEW_BODY,
+                        state      : 'APPROVED',
+                        pullRequest: {number: 2430, repository: {nameWithOwner: 'neomjs/neo-agent-brain'}, reviews: {nodes: []}}
+                    }
+                };
+            }
+            foreignUpdateMutations++;
+            throw new Error(`Unexpected query on foreign update: ${queryString}`);
+        };
+        const foreignUpdate = await manageReview({action: 'update', review_id: REVIEW_NODE.id, body: foreignBody});
+        expect(foreignUpdate.code).toBe('ARCHITECTURE_DEBT_UNROUTED');
+        expect(foreignUpdate.message).toContain(REMEDIES.ARCHITECTURE_DEBT_UNROUTED);
+        expect(foreignUpdateMutations).toBe(0);
+
+        // Update without explicit repo when the review node omits repository identity fails closed as unverified
+        let missingRepoUpdateMutations = 0;
+        GraphqlService.query = async queryString => {
+            if (queryString.includes('GetPullRequestReview')) {
+                return {node: {id: REVIEW_NODE.id, body: VALID_REVIEW_BODY, state: 'APPROVED'}};
+            }
+            missingRepoUpdateMutations++;
+            throw new Error(`Unexpected query on missing-repo update: ${queryString}`);
+        };
+        const missingRepoUpdate = await manageReview({action: 'update', review_id: REVIEW_NODE.id, body: foreignBody});
+        expect(missingRepoUpdate.code).toBe('ARCHITECTURE_DEBT_UNVERIFIED');
+        expect(missingRepoUpdate.message).toContain(REMEDIES.ARCHITECTURE_DEBT_UNVERIFIED);
+        expect(missingRepoUpdateMutations).toBe(0);
+
+        const cases = [
+            {
+                name        : 'PR used as an issue (second citation)',
+                expectedCode: 'ARCHITECTURE_DEBT_UNROUTED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNROUTED,
+                respond     : () => buildDebtRepoResponse({
+                    repository: 'neomjs/neo-agent-brain',
+                    prNumber  : 2430,
+                    targets   : {
+                        t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'},
+                        t24241: {__typename: 'PullRequest', number: 24241}
+                    }
+                })
+            },
+            {
+                name        : 'closed issue (second citation)',
+                expectedCode: 'ARCHITECTURE_DEBT_UNROUTED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNROUTED,
+                respond     : () => buildDebtRepoResponse({
+                    repository: 'neomjs/neo-agent-brain',
+                    prNumber  : 2430,
+                    targets   : {
+                        t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'},
+                        t24241: {__typename: 'Issue', number: 24241, state: 'CLOSED'}
+                    }
+                })
+            },
+            {
+                name        : 'target closed by this PR',
+                expectedCode: 'ARCHITECTURE_DEBT_UNROUTED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNROUTED,
+                respond     : () => buildDebtRepoResponse({
+                    repository  : 'neomjs/neo-agent-brain',
+                    prNumber    : 2430,
+                    closingNodes: [{number: 24241, repository: {nameWithOwner: 'neomjs/neo-agent-brain'}}],
+                    targets     : {
+                        t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'},
+                        t24241: {__typename: 'Issue', number: 24241, state: 'OPEN'}
+                    }
+                })
+            },
+            {
+                name        : 'missing target (partial NOT_FOUND read)',
+                expectedCode: 'ARCHITECTURE_DEBT_UNVERIFIED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNVERIFIED,
+                respond     : () => ({
+                    data: buildDebtRepoResponse({
+                        repository: 'neomjs/neo-agent-brain',
+                        prNumber  : 2430,
+                        targets   : {
+                            t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'},
+                            t24241: null
+                        }
+                    }),
+                    errors: [{type: 'NOT_FOUND', path: ['repository', 't24241']}]
+                })
+            },
+            {
+                name        : 'truncated closing references (hasNextPage: true)',
+                expectedCode: 'ARCHITECTURE_DEBT_UNVERIFIED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNVERIFIED,
+                respond     : () => buildDebtRepoResponse({
+                    repository : 'neomjs/neo-agent-brain',
+                    prNumber   : 2430,
+                    hasNextPage: true,
+                    targets    : {
+                        t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'},
+                        t24241: {__typename: 'Issue', number: 24241, state: 'OPEN'}
+                    }
+                })
+            },
+            {
+                name        : 'incomplete repository metadata (wrong PR number)',
+                expectedCode: 'ARCHITECTURE_DEBT_UNVERIFIED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNVERIFIED,
+                respond     : () => buildDebtRepoResponse({
+                    repository: 'neomjs/neo-agent-brain',
+                    prNumber  : 9999,
+                    targets   : {
+                        t24239: {__typename: 'Issue', number: 24239, state: 'OPEN'},
+                        t24241: {__typename: 'Issue', number: 24241, state: 'OPEN'}
+                    }
+                })
+            },
+            {
+                name        : 'unavailable lookup (network failure)',
+                expectedCode: 'ARCHITECTURE_DEBT_UNVERIFIED',
+                remedy      : REMEDIES.ARCHITECTURE_DEBT_UNVERIFIED,
+                respond     : () => { throw new Error('github lookup failed') }
+            }
+        ];
+
+        for (const testCase of cases) {
+            for (const mode of ['create', 'update']) {
+                let mutationCount = 0;
+
+                GraphqlService.query = async queryString => {
+                    if (queryString.includes('GetPullRequestId')) {
+                        return pullRequestLookup({
+                            createdAt: '2026-07-16T13:57:02Z',
+                            reviews  : {nodes: [], pageInfo: {hasPreviousPage: false}}
+                        });
+                    }
+                    if (queryString.includes('GetPullRequestReview')) {
+                        return {
+                            node: {
+                                id         : REVIEW_NODE.id,
+                                body       : VALID_REVIEW_BODY,
+                                state      : 'APPROVED',
+                                pullRequest: {number: 2430, repository: {nameWithOwner: 'neomjs/neo-agent-brain'}, reviews: {nodes: []}}
+                            }
+                        };
+                    }
+                    if (queryString.includes('ArchitectureDebtRoutes')) {
+                        return testCase.respond();
+                    }
+                    mutationCount++;
+                    throw new Error(`Mutation must not run for ${testCase.name} (${mode})`);
+                };
+
+                const result = mode === 'create'
+                    ? await manageReview({
+                        action   : 'create',
+                        pr_number: 2430,
+                        repo     : 'neomjs/neo-agent-brain',
+                        state    : 'APPROVED',
+                        body     : dualRoutedBody
+                    })
+                    : await manageReview({
+                        action   : 'update',
+                        review_id: REVIEW_NODE.id,
+                        body     : dualRoutedBody
+                    });
+
+                expect(result.code, `${testCase.name} (${mode})`).toBe(testCase.expectedCode);
+                expect(result.message, `${testCase.name} (${mode}) remedy`).toContain(testCase.remedy);
+                expect(mutationCount, `${testCase.name} (${mode}) zero mutations`).toBe(0);
+            }
+        }
+    });
+
+    test('full-template host-file omission fails, non-class exemptions pass, and RA-N requires CHANGES_REQUESTED state', async () => {
+        const
+            omittedHostBody   = fullReviewWithClassAudit('- [x] Checked reactive config naming; no host-file line recorded.'),
+            collapsedNaBody   = VALID_REVIEW_BODY.includes('N/A Audits')
+                ? VALID_REVIEW_BODY
+                : VALID_REVIEW_BODY.replace(
+                    '### 🔬 Depth Floor\n- Documented search: scanned all relevant surfaces.',
+                    '### 🔬 Depth Floor\n- Documented search: scanned all relevant surfaces.\n\n### N/A Audits (🏛️)\n- Non-class substrate PR.'
+                ),
+            explicitNaBody    = fullReviewWithClassAudit('N/A — pure documentation/config PR with no Neo class changes.'),
+            tracedCleanBody   = fullReviewWithClassAudit('- [x] Host-file check: clean: badge config -> updateCls -> rendered span'),
+            raHostBody        = fullReviewWithClassAudit(
+                '- [x] Host-file check: RA-1 (repair in this PR)',
+                {requiredActions: '- [ ] **RA-1:** Keep semantic badge class on label-only update.'}
+            );
+
+        let graphqlCalls = 0;
+        GraphqlService.query = async () => {
+            graphqlCalls++;
+            throw new Error('unexpected GitHub query');
+        };
+
+        // Omitted host-file finding fails offline dry-run and all submit paths with zero GitHub calls
+        const omittedDry = PullRequestService.validatePrReviewBody({body: omittedHostBody});
+        expect(omittedDry.valid).toBe(false);
+        expect(omittedDry.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(omittedDry.message).toContain('Host-file check');
+
+        for (const args of [
+            {action: 'create', pr_number: 24250, state: 'APPROVED'},
+            {action: 'create', pr_number: 24250, state: 'REQUEST_CHANGES'},
+            {action: 'update', review_id: REVIEW_NODE.id}
+        ]) {
+            const res = await manageReview({...args, body: omittedHostBody});
+            expect(res.code, `omitted finding refused on ${args.action}/${args.state ?? 'edit'}`).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        }
+
+        // Body-only dry-run must NOT certify an RA-N disposition that requires CHANGES_REQUESTED submission state
+        const raDry = PullRequestService.validatePrReviewBody({body: raHostBody});
+        expect(raDry.valid, 'dry-run has no submission state and must not certify RA-1').toBe(false);
+        expect(raDry.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+
+        // Create APPROVED with an in-scope Required Action fails before any GitHub call
+        const raApprove = await manageReview({action: 'create', pr_number: 24250, state: 'APPROVED', body: raHostBody});
+        expect(raApprove.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(graphqlCalls).toBe(0);
+
+        // Non-class exemptions and traced clean pass dry-run offline with zero GitHub calls
+        for (const [label, body] of [
+            ['collapsed N/A Audits', collapsedNaBody],
+            ['explicit N/A audit', explicitNaBody],
+            ['traced clean', tracedCleanBody]
+        ]) {
+            expect(PullRequestService.validatePrReviewBody({body}).valid, label).toBe(true);
+        }
+        expect(graphqlCalls).toBe(0);
+
+        // Create REQUEST_CHANGES with an in-scope Required Action passes without any ArchitectureDebtRoutes lookup
+        const rcQueries = [];
+        GraphqlService.query = async queryString => {
+            rcQueries.push(queryString);
+            if (queryString.includes('GetPullRequestId')) {
+                return pullRequestLookup({
+                    createdAt: '2026-07-16T13:57:02Z',
+                    reviews  : {nodes: [], pageInfo: {hasPreviousPage: false}}
+                });
+            }
+            if (queryString.includes('AddPullRequestReview')) {
+                return {addPullRequestReview: {pullRequestReview: {...REVIEW_NODE, state: 'CHANGES_REQUESTED'}}};
+            }
+            throw new Error(`Unexpected query: ${queryString}`);
+        };
+        const raCreate = await manageReview({action: 'create', pr_number: 24250, state: 'REQUEST_CHANGES', body: raHostBody});
+        expect(raCreate.error).toBeUndefined();
+        expect(rcQueries.some(q => q.includes('ArchitectureDebtRoutes'))).toBe(false);
+        expect(rcQueries).toHaveLength(2);
+
+        // Update on an existing CHANGES_REQUESTED review with an in-scope Required Action passes; on APPROVED fails with 0 mutations
+        for (const existingState of ['CHANGES_REQUESTED', 'APPROVED']) {
+            let updateMutations = 0;
+            GraphqlService.query = async queryString => {
+                if (queryString.includes('GetPullRequestReview')) {
+                    return {
+                        node: {
+                            id         : REVIEW_NODE.id,
+                            body       : VALID_REVIEW_BODY,
+                            state      : existingState,
+                            pullRequest: {number: 24250, repository: {nameWithOwner: 'neomjs/neo'}, reviews: {nodes: []}}
+                        }
+                    };
+                }
+                if (queryString.includes('UpdatePullRequestReview')) {
+                    updateMutations++;
+                    return {updatePullRequestReview: {pullRequestReview: {...REVIEW_NODE, state: existingState}}};
+                }
+                throw new Error(`Unexpected query: ${queryString}`);
+            };
+
+            const res = await manageReview({action: 'update', review_id: REVIEW_NODE.id, body: raHostBody});
+            if (existingState === 'CHANGES_REQUESTED') {
+                expect(res.error, 'edit of CHANGES_REQUESTED review with RA-1 passes').toBeUndefined();
+                expect(updateMutations).toBe(1);
+            } else {
+                expect(res.code, 'edit of APPROVED review with RA-1 fails').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+                expect(updateMutations).toBe(0);
+            }
+        }
+    });
 });
+
  

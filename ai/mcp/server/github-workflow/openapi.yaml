@@ -1052,14 +1052,14 @@ paths:
 
   /pulls/review/validate:
     post:
-      summary: Optional dry-run of a PR review body's template and Round-2 checks; use when iterating on a draft before posting.
+      summary: Optional dry-run of a PR review body's template, architecture-debt syntax, and Round-2 checks; use when iterating on a draft before posting.
       operationId: validate_pr_review_body
       x-neo-tool-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
       description: |
-        Read-only review-body shape and coherence check. When `pr_number` is supplied for a Round-2 disposition body, also fetches the pull request's submitted reviews and checks the Round-2 disposition table against the cited Round-1 Required Actions (`getRound2DispositionRelationFailure`). Without `pr_number`, performs only body-local checks with no GitHub I/O. Does not predict the review-budget gate; submit through `manage_pr_review`.
+        Read-only review-body shape, host-file disposition, architecture-debt handoff syntax (`ARCHITECTURE_DEBT_UNROUTED`), and Round-2 coherence check. Without `pr_number`, performs only offline syntax checks with no GitHub I/O; body-only success means syntax only and does not verify live issue targets/closing references or certify state-dependent checks (such as an `RA-N` host-file repair requiring `REQUEST_CHANGES`). When `pr_number` is supplied for a Round-2 disposition body, also fetches the pull request's submitted reviews to validate verbatim Required-Action carry (`getRound2DispositionRelationFailure`). Does not predict the review-budget gate; submit through `manage_pr_review`.
       tags: [Pull Requests]
       requestBody:
         required: true
@@ -1139,7 +1139,9 @@ paths:
       description: |
         Create or update a formal PR review using `.agents/skills/pr-review/SKILL.md` templates (`create`: `pr_number`, `state`, `body`; `update`: `review_id`, `body`).
 
-        APPROVED requires reviewer-keyed `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability for the reviewed head (`PR_MERGE_CONFLICT` on reviewed-head conflict, `PR_MERGEABILITY_UNAVAILABLE` on null/error/head-mismatch; zero mutations), and binds submission to the verified `commitOID` (separate from base reads). REQUEST_CHANGES is budgeted on post-cutover PRs: two submitted RCs, then COMMENT/APPROVED or one terminal Drop+Supersede; incomplete history fails closed, and `reviewBudgetOverrideReason` records an exceptional bypass. CREATE bodies must not supply service-owned `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields; the service rejects them before GitHub access and appends the receipt itself. Direct gh/UI submission bypasses this gate.
+        Enforces canonical host-file disposition against submitted/existing state and verifies explicit `escalated: #N @maintainer` architecture-debt routes in one bounded read before mutation (`ARCHITECTURE_DEBT_UNROUTED` for malformed/PR/closed/closing targets; `ARCHITECTURE_DEBT_UNVERIFIED` on unreadable/partial reads; zero extra lookups on ordinary reviews).
+
+        APPROVED requires `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`; zero mutations), and binds `commitOID`. REQUEST_CHANGES is budgeted on post-cutover PRs; CREATE must not supply `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields (the service rejects them before GitHub access). Direct gh/UI bypasses this gate.
       tags: [Pull Requests]
       parameters:
         - name: pr_number

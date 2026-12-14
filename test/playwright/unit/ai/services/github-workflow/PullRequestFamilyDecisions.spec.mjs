@@ -95,6 +95,8 @@ const reviewBody  = `# PR Review Summary
 * **Origin Session ID:** 8c622ae9-0ef1-4bf1-9a27-5dfe228b4fac
 ### 🔬 Depth Floor
 - Documented search: checked the review-budget consumer and source projection.
+### N/A Audits (🏛️)
+- Non-class substrate fixture.
 ### 🧠 Graph Ingestion Notes
 * **[KB_GAP]**: N/A.
 * **[TOOLING_GAP]**: N/A.
