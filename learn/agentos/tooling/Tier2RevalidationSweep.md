@@ -6,7 +6,7 @@
 
 After updating a family's live `participationStatus` on the bound plane from `operator_benched` or `temporarily_unreachable` → `active`, run this sweep to identify Tier-2 graduated substrate (Issues, Epics, PRs) that landed during the bench window with the now-reactivated family named in their `## Unresolved Liveness` section.
 
-Notification targets are resolved from Memory Core's qualified admitted family snapshot + protected `SubjectBinding` relation (`IdentityPublicationClient` via `NEO_SEAT_PLANE_BASE`, `NEO_MCP_REMOTE_TOKEN`, `NEO_SEAT_PLANE_TARGET` and the authenticated viewer) joined with live member participation (`who_is_online`). The sweep has no static `identityRoots.mjs` fallback: missing configuration, target/viewer mismatch, or an unavailable family/member source fails closed with a named code (see [IdentitySchema.md — Routing and publication remedies](../IdentitySchema.md#routing-and-publication-remedies)).
+Notification targets are resolved from the operator-owned Option D tenant family roster (`AiConfig.auth.tenantFamilyRosterPath` / `NEO_TENANT_FAMILY_ROSTER_PATH`, validated by `readTenantFamilyRosterSource` and `createTenantFamilyResolver` in `ai/services/graph/tenantFamilyRoster.mjs`) joined with live member participation (`who_is_online({verbose: true})`) read over the explicitly bound remote Memory Core plane (`AiConfig.seat.{planeBase,planeBearer,planeTarget}` plus the authenticated viewer via `createPlaneMailboxClient`). The sweep has no static `identityRoots.mjs` or flat `modelFamily` fallback: a missing/invalid roster, missing plane coordinates, target/viewer mismatch, or unavailable member read fails closed with a named code (see [IdentitySchema.md — Routing and publication remedies](../IdentitySchema.md#routing-and-publication-remedies)).
 
 The sweep posts a notification comment on each matched artifact inviting the reactivated family to post a retroactive `[GRADUATION_APPROVED]` / `[GRADUATION_DEFERRED]` / `[GRADUATION_ABSTAIN]` signal. The reconciliation work itself is human/peer-judgment-driven — the sweep is the discoverability surface, not the resolver.
 
@@ -84,7 +84,8 @@ The mechanism is intentionally narrow per ticket #11803:
 | Epic [#11796](https://github.com/neomjs/neo/issues/11796) | Active-peer quorum for high-blast graduation consensus (parent epic) |
 | Sub [#11803](https://github.com/neomjs/neo/issues/11803) | This mechanism's implementation ticket |
 | Discussion [#11793 OQ5](https://github.com/neomjs/neo/discussions/11793) | Deferred-with-timeline that produced this mechanism |
-| `ai/graph/identityRoots.mjs` | `participationStatus` + `since` + `reactivationTrigger` source-of-truth |
-| `ai/scripts/revalidationSweep.mjs` | Implementation |
+| `ai/services/graph/tenantFamilyRoster.mjs` | Option D tenant family roster reader and temporal resolver (`AiConfig.auth.tenantFamilyRosterPath`) |
+| `ai/graph/identityRoots.mjs` | `participationStatus` + `since` + `reactivationTrigger` metadata (never a static family fallback) |
+| `ai/scripts/lifecycle/revalidationSweep.mjs` | Implementation |
 | `.agents/skills/ideation-sandbox/references/ideation-sandbox-workflow.md` §6.5 | Discipline + invocation reference |
 | `.agents/skills/ideation-sandbox/audits/consensus-mandate.md` §quorum-rule | Tier-2 rule background |
