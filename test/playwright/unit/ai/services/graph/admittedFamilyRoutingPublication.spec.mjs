@@ -50,6 +50,7 @@ import {
     resolveIdentityForFamily,
     revalidationSweep
 } from '../../../../../../ai/scripts/lifecycle/revalidationSweep.mjs';
+import {createPlaneMailboxClient} from '../../../../../../ai/services/fleet/planeMailboxClient.mjs';
 import {
     PUBLICATION_STATES,
     PUBLISH_CHANNELS,
@@ -1280,163 +1281,191 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
     });
 
     test.describe('AC-4 / AC-6: revalidationSweep acquireRevalidationFamilyContext & sweep lifecycle', () => {
-        test('acquireRevalidationFamilyContext acquires, tears down cleanly, and fails closed on config/viewer/target/404/bindings/members errors', async () => {
-            const obs = buildObservation({
-                subjects: [{id: '9001', families: [[10, 'gemini']]}],
-                bindings: [['@neo-gemini-julia', '9001']]
-            });
+        test('acquireRevalidationFamilyContext acquires, tears down cleanly, and fails closed on config/viewer/target/404/roster/members errors', async () => {
+            const tmpDir     = fs.mkdtempSync(path.join(os.tmpdir(), 'revalidation-roster-'));
+            const rosterPath = path.join(tmpDir, 'tenant-family-roster.json');
+            const roster     = {
+                version: 1,
+                seats  : [{identityId: '@neo-gemini-julia', providerUserId: '9001', initialFamily: 'gemini'}]
+            };
+            fs.writeJsonSync(rosterPath, roster);
 
-            const sessions          = [];
-            const makeClientFactory = ({
-                identities = ['@viewer'],
-                targets = [TARGET],
-                snapshotResponse = () => ({state: 'available', snapshot: obs.snapshot, subjectBindings: obs.subjectBindings}),
-                whoResponse = () => ({agents: [{identity: '@neo-gemini-julia', participationStatus: 'active', signals: {participationSince: '2026-05-18T00:00:00.000Z'}}]})
-            } = {}) => options => createIdentityPublicationClient({
-                ...options,
-                createSession: () => {
-                    const ordinal = sessions.length;
-                    const session = {
-                        closed    : 0,
-                        terminated: 0,
-                        client    : {
-                            async connect() {},
-                            async close() { session.closed++; },
-                            async callTool({name}) {
-                                const plane = targets[Math.min(ordinal, targets.length - 1)];
-                                if (name === 'list_permissions') return {structuredContent: {identity: identities[Math.min(ordinal, identities.length - 1)]}};
-                                if (name === 'healthcheck')      return {structuredContent: {plane: {id: plane.planeId, dataRoot: plane.dataRoot}}};
-                                if (name === 'who_is_online')    return {structuredContent: await whoResponse({ordinal})};
-                                return {structuredContent: await snapshotResponse({ordinal})};
-                            }
-                        },
-                        transport: {async terminateSession() { session.terminated++; }}
-                    };
-                    sessions.push(session);
-                    return session;
-                }
-            });
+            try {
+                const sessions          = [];
+                const makeClientFactory = ({
+                    identities  = ['@viewer'],
+                    targets     = [TARGET],
+                    whoResponse = () => ({agents: [{identity: '@neo-gemini-julia', participationStatus: 'active', signals: {participationSince: '2026-05-18T00:00:00.000Z'}}]})
+                } = {}) => options => createPlaneMailboxClient({
+                    ...options,
+                    createSession: () => {
+                        const ordinal = sessions.length;
+                        const session = {
+                            closed    : 0,
+                            terminated: 0,
+                            client    : {
+                                async connect() {},
+                                async close() { session.closed++; },
+                                async callTool({name}) {
+                                    const plane = targets[Math.min(ordinal, targets.length - 1)];
+                                    if (name === 'list_permissions') return {structuredContent: {identity: identities[Math.min(ordinal, identities.length - 1)]}};
+                                    if (name === 'healthcheck')      return {structuredContent: {plane: {id: plane.planeId, dataRoot: plane.dataRoot}}};
+                                    return {structuredContent: await whoResponse({ordinal})};
+                                }
+                            },
+                            transport: {async terminateSession() { session.terminated++; }}
+                        };
+                        sessions.push(session);
+                        return session;
+                    }
+                });
 
-            // 1. Valid acquisition + teardown
-            const planeTarget = [TARGET.planeId, TARGET.dataRoot];
-            const good        = await acquireRevalidationFamilyContext({
-                planeBase       : 'https://plane.example',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory()
-            });
-            expect(good.source.state).toBe('available');
-            expect(good.source.subjectBindings).toEqual(obs.subjectBindings);
-            expect(good.members).toEqual([{
-                id        : '@neo-gemini-julia',
-                type      : 'AgentIdentity',
-                properties: {participationStatus: 'active', since: '2026-05-18T00:00:00.000Z'}
-            }]);
-            expect(sessions[0]).toMatchObject({closed: 1, terminated: 1});
+                // 1. Valid acquisition + teardown
+                const planeTarget = [TARGET.planeId, TARGET.dataRoot];
+                const good        = await acquireRevalidationFamilyContext({
+                    rosterPath,
+                    planeBase       : 'https://plane.example',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory()
+                });
+                expect(good.source.state).toBe('available');
+                expect(good.source.roster).toEqual(roster);
+                expect(good.members).toEqual([{
+                    id        : '@neo-gemini-julia',
+                    type      : 'AgentIdentity',
+                    properties: {participationStatus: 'active', since: '2026-05-18T00:00:00.000Z'}
+                }]);
+                expect(sessions[0]).toMatchObject({closed: 1, terminated: 1});
 
-            // 2. Missing config fails closed
-            const badConfig = await acquireRevalidationFamilyContext({
-                planeBase       : '',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory()
-            });
-            expect(badConfig).toEqual({
-                source : {state: 'unavailable', code: 'family-source-configuration-unavailable'},
-                members: null
-            });
+                // 2. Missing plane config fails closed
+                const badConfig = await acquireRevalidationFamilyContext({
+                    rosterPath,
+                    planeBase       : '',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory()
+                });
+                expect(badConfig).toEqual({
+                    source : {state: 'unavailable', code: 'family-source-configuration-unavailable'},
+                    members: null
+                });
 
-            // 3. Target mismatch
-            const wrongTarget = await acquireRevalidationFamilyContext({
-                planeBase       : 'https://plane.example',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory({targets: [{planeId: TARGET.planeId, dataRoot: '/wrong-root'}]})
-            });
-            expect(wrongTarget).toEqual({
-                source : {state: 'unavailable', code: 'plane-binding-unavailable'},
-                members: null
-            });
+                // 3. Target mismatch
+                const wrongTarget = await acquireRevalidationFamilyContext({
+                    rosterPath,
+                    planeBase       : 'https://plane.example',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory({targets: [{planeId: TARGET.planeId, dataRoot: '/wrong-root'}]})
+                });
+                expect(wrongTarget).toEqual({
+                    source : {state: 'unavailable', code: 'plane-binding-unavailable'},
+                    members: null
+                });
 
-            // 4. Viewer mismatch
-            const wrongViewer = await acquireRevalidationFamilyContext({
-                planeBase       : 'https://plane.example',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory({identities: ['@imposter']})
-            });
-            expect(wrongViewer).toEqual({
-                source : {state: 'unavailable', code: 'viewer-binding-unavailable'},
-                members: null
-            });
+                // 4. Viewer mismatch
+                const wrongViewer = await acquireRevalidationFamilyContext({
+                    rosterPath,
+                    planeBase       : 'https://plane.example',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory({identities: ['@imposter']})
+                });
+                expect(wrongViewer).toEqual({
+                    source : {state: 'unavailable', code: 'viewer-binding-unavailable'},
+                    members: null
+                });
 
-            // 5. Stale 404 reconnect to wrong root
-            const stale404WrongRoot = await acquireRevalidationFamilyContext({
-                planeBase       : 'https://plane.example',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory({
-                    targets         : [TARGET, {planeId: TARGET.planeId, dataRoot: '/wrong-on-reconnect'}],
-                    snapshotResponse: () => { throw Object.assign(new Error('Session invalid'), {code: 404}); }
-                })
-            });
-            expect(stale404WrongRoot).toEqual({
-                source : {state: 'unavailable', code: 'plane-binding-unavailable'},
-                members: null
-            });
+                // 5. Stale 404 reconnect to wrong root
+                const stale404WrongRoot = await acquireRevalidationFamilyContext({
+                    rosterPath,
+                    planeBase       : 'https://plane.example',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory({
+                        targets    : [TARGET, {planeId: TARGET.planeId, dataRoot: '/wrong-on-reconnect'}],
+                        whoResponse: () => { throw Object.assign(new Error('Session invalid'), {code: 404}); }
+                    })
+                });
+                expect(stale404WrongRoot).toEqual({
+                    source : {state: 'unavailable', code: 'plane-binding-unavailable'},
+                    members: null
+                });
 
-            // 6. Missing subjectBindings in snapshot response
-            const missingBindings = await acquireRevalidationFamilyContext({
-                planeBase       : 'https://plane.example',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory({
-                    snapshotResponse: () => ({state: 'available', snapshot: obs.snapshot})
-                })
-            });
-            expect(missingBindings).toEqual({
-                source : {state: 'unavailable', code: 'subject-binding-unavailable'},
-                members: null
-            });
+                // 6. Missing / unconfigured Option D roster fails closed before dialing plane
+                const missingRoster = await acquireRevalidationFamilyContext({
+                    rosterPath      : path.join(tmpDir, 'does-not-exist.json'),
+                    planeBase       : 'https://plane.example',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory()
+                });
+                expect(missingRoster.source).toMatchObject({state: 'unavailable', code: 'tenant-roster-missing'});
+                expect(missingRoster.members).toBeNull();
 
-            // 7. Unreadable who_is_online payload
-            const unreadableMembers = await acquireRevalidationFamilyContext({
-                planeBase       : 'https://plane.example',
-                planeBearer     : 'bearer-1513',
-                planeTarget,
-                expectedIdentity: '@viewer',
-                createClient    : makeClientFactory({
-                    whoResponse: () => ({unexpected: true})
-                })
-            });
-            expect(unreadableMembers).toEqual({
-                source : {state: 'unavailable', code: 'member-population-unavailable'},
-                members: null
-            });
+                // 7. Unreadable who_is_online payload
+                const unreadableMembers = await acquireRevalidationFamilyContext({
+                    rosterPath,
+                    planeBase       : 'https://plane.example',
+                    planeBearer     : 'bearer-1513',
+                    planeTarget,
+                    expectedIdentity: '@viewer',
+                    createClient    : makeClientFactory({
+                        whoResponse: () => ({unexpected: true})
+                    })
+                });
+                expect(unreadableMembers).toEqual({
+                    source : {state: 'unavailable', code: 'member-population-unavailable'},
+                    members: null
+                });
+            } finally {
+                fs.removeSync(tmpDir);
+            }
         });
 
         test('revalidationSweep handles rename, family change/correction, login reuse non-inheritance, and active/inactive selection', async () => {
-            const source = buildObservation({
-                founders: [['@old-reused', 'gemini', '9101']],
-                subjects: [
-                    {id: '9101', families: [[10, 'gpt'], [20, 'gemini']]},
-                    {id: '9102', families: [[10, 'gemini']], corrections: [[0, 'claude']]},
-                    {id: '9103', memberships: [{seatId: 's-9103', incarnation: 'i-9103', since: 20, until: null, families: []}]},
-                    {id: '9104', families: [[10, 'gpt']]}
-                ],
-                bindings: [
-                    ['@new-gemini',      '9101'],
-                    ['@corrected-claude','9102'],
-                    ['@old-reused',      '9103'],
-                    ['@benched-gpt',     '9104']
-                ]
-            });
+            const source = {
+                state : 'available',
+                roster: {
+                    version: 1,
+                    seats  : [
+                        {
+                            identityId    : '@new-gemini',
+                            providerUserId: '9101',
+                            formerLogins  : ['old-reused'],
+                            initialFamily : 'gpt',
+                            initialSince  : 10,
+                            rotations     : [{id: 'rot-1', effectiveAt: 20, family: 'gemini'}]
+                        },
+                        {
+                            identityId    : '@corrected-claude',
+                            providerUserId: '9102',
+                            initialFamily : 'gemini',
+                            initialSince  : 10,
+                            corrections   : [{id: 'cor-1', targetId: 'init', family: 'claude'}]
+                        },
+                        {
+                            identityId    : '@old-reused',
+                            providerUserId: '9103',
+                            initialFamily : 'unknown',
+                            initialSince  : 20
+                        },
+                        {
+                            identityId    : '@benched-gpt',
+                            providerUserId: '9104',
+                            initialFamily : 'gpt',
+                            initialSince  : 10
+                        }
+                    ]
+                }
+            };
 
             const members = [
                 {id: '@new-gemini',       type: 'AgentIdentity', properties: {accountType: 'agent', participationStatus: 'active',          since: '2026-05-18T00:00:00.000Z'}},
@@ -1467,16 +1496,16 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 {id: '@new-gemini',       type: 'AgentIdentity', properties: {accountType: 'agent', participationStatus: 'operator_benched'}},
                 {id: '@corrected-claude', type: 'AgentIdentity', properties: {accountType: 'agent', participationStatus: 'operator_benched'}}
             ];
-            const twoGeminiSource = buildObservation({
-                subjects: [
-                    {id: '9201', families: [[10, 'gemini']]},
-                    {id: '9202', families: [[10, 'gemini']]}
-                ],
-                bindings: [
-                    ['@new-gemini',       '9201'],
-                    ['@corrected-claude', '9202']
-                ]
-            });
+            const twoGeminiSource = {
+                state : 'available',
+                roster: {
+                    version: 1,
+                    seats  : [
+                        {identityId: '@new-gemini',       providerUserId: '9201', initialFamily: 'gemini', initialSince: 10},
+                        {identityId: '@corrected-claude', providerUserId: '9202', initialFamily: 'gemini', initialSince: 10}
+                    ]
+                }
+            };
             expect(() => resolveIdentitiesForFamily('gemini', {source: twoGeminiSource, members: twoInactiveMembers, observedAt: 50}))
                 .toThrow(/Multiple inactive identities for family=gemini/);
         });

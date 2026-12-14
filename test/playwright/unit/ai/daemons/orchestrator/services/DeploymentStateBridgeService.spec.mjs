@@ -5140,26 +5140,23 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
         expect(orchestratorBlock).toMatch(/^ {4}secrets:\n {6}- mcp-auth-token$/m);
     });
 
-    test('mc-server direct probe opts into served plane + identityPublication reporting (#2147)', async () => {
+    test('mc-server direct probe opts into served plane reporting', async () => {
         let captured;
         const bridge = createService({
             directProbeFn: async options => {
                 captured = options;
                 return {
-                    status             : 'healthy',
-                    plane              : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
-                    identityPublication: {ready: false, state: 'unavailable', code: 'membership-unknown'}
+                    status: 'healthy',
+                    plane : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'}
                 };
             }
         });
         const outcome = await bridge.collectDirectProbe({serviceKey: 'mc-server'});
 
         expect(captured.reportServedPlane).toBe(true);
-        expect(captured.reportIdentityPublication).toBe(true);
         expect(outcome).toMatchObject({
-            ok                 : true,
-            plane              : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
-            identityPublication: {ready: false, state: 'unavailable', code: 'membership-unknown'}
+            ok   : true,
+            plane: {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'}
         });
     });
 });

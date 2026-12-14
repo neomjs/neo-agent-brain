@@ -37,11 +37,9 @@
  * preserved on the canonical node.
  */
 
-import path                                                                       from 'node:path';
-import {fileURLToPath}                                                            from 'node:url';
-import {isEntryModule}                                                            from '../../services/shared/isEntryModule.mjs';
-import {readIdentityPublicationPreservation, runWithIdentityPublicationPreserved} from '../../graph/identityPublicationProtection.mjs';
-import {renameBoundIdentities}                                                    from '../../services/memory-core/helpers/subjectBinding.mjs';
+import path            from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 import {
     createDynamicTextEmbeddingFunction,
     registerNeoChromaEmbeddingFunctions
@@ -433,24 +431,11 @@ function mergeIdentityNodeData(oldData, targetData) {
  * @param {Object} rename Rename descriptor.
  * @param {Boolean} apply True to write, false for dry-run.
  * @param {Object} stats Mutable stats object.
- * @param {Object} preservation Transaction-owned protection predicates.
  * @returns {Boolean} Whether this rename pair may continue to edge rewrites and source deletion.
  */
-function ensureTargetIdentityNode(db, rename, apply, stats, preservation) {
-    const oldRow               = db.prepare('SELECT id, user_id, data FROM Nodes WHERE id = ?').get(rename.fromNodeId);
-    const targetRow            = db.prepare('SELECT id, user_id, data FROM Nodes WHERE id = ?').get(rename.toNodeId);
-    const protectedDestination = preservation.isProtectedNode(rename.toNodeId);
-
-    if (apply && oldRow && protectedDestination) {
-        const error = new Error('Identity rename destination requires protected-source reconciliation.');
-        error.code = 'IDENTITY_PUBLICATION_WRITE_PROTECTED';
-        throw error;
-    }
-    if (preservation.isProtectedNode(rename.fromNodeId) || protectedDestination ||
-        !oldRow && preservation.isHistoricalEndpoint(rename.toNodeId)) {
-        stats.graph.skipped.push(`protected:${rename.fromNodeId}→${rename.toNodeId}`);
-        return false;
-    }
+function ensureTargetIdentityNode(db, rename, apply, stats) {
+    const oldRow    = db.prepare('SELECT id, user_id, data FROM Nodes WHERE id = ?').get(rename.fromNodeId);
+    const targetRow = db.prepare('SELECT id, user_id, data FROM Nodes WHERE id = ?').get(rename.toNodeId);
 
     if (!oldRow && !targetRow) {
         stats.graph.skipped.push(`missing:${rename.fromNodeId}`);
@@ -500,15 +485,13 @@ function ensureTargetIdentityNode(db, rename, apply, stats, preservation) {
  * @param {Object} rename Rename descriptor.
  * @param {Boolean} apply True to write, false for dry-run.
  * @param {Object} stats Mutable stats object.
- * @param {Object} preservation Transaction-owned protection predicates.
  */
-function rewriteIdentityEdges(db, rename, apply, stats, preservation) {
+function rewriteIdentityEdges(db, rename, apply, stats) {
     const edges = db.prepare(
         'SELECT id, user_id, source, target, type, data FROM Edges WHERE source = ? OR target = ?'
     ).all(rename.fromNodeId, rename.fromNodeId);
 
     for (const edge of edges) {
-        if (preservation.isProtectedEdge(edge.id)) continue;
         const nextSource = edge.source === rename.fromNodeId ? rename.toNodeId : edge.source;
         const nextTarget = edge.target === rename.fromNodeId ? rename.toNodeId : edge.target;
         const duplicate  = db.prepare(
@@ -549,11 +532,9 @@ const STRUCTURAL_NODE_IDS = new Set(IDENTITY_RENAMES.map(rename => rename.fromNo
  * @param {String} toId The surviving row id.
  * @param {Boolean} apply True to write, false for dry-run.
  * @param {Object} stats Mutable stats object.
- * @param {Object} preservation Transaction-owned protection predicates.
  */
-function moveEdges(db, fromId, toId, apply, stats, preservation) {
+function moveEdges(db, fromId, toId, apply, stats) {
     for (const edge of db.prepare('SELECT id, source, target, type FROM Edges WHERE source = ? OR target = ?').all(fromId, fromId)) {
-        if (preservation.isProtectedEdge(edge.id)) continue;
         const nextSource = edge.source === fromId ? toId : edge.source;
         const nextTarget = edge.target === fromId ? toId : edge.target;
         const duplicate  = db.prepare('SELECT id FROM Edges WHERE source = ? AND target = ? AND type = ? AND id != ?')
@@ -586,26 +567,22 @@ function moveEdges(db, fromId, toId, apply, stats, preservation) {
  * @param {Object} db Open better-sqlite3 connection.
  * @param {Boolean} apply True to write, false for dry-run.
  * @param {Object} stats Mutable stats object.
- * @param {Object} preservation Transaction-owned protection predicates.
  */
-function rewriteGraphMetadataRows(db, apply, stats, preservation) {
+function rewriteGraphMetadataRows(db, apply, stats) {
     const moved = new Map(); // old row id → surviving row id
 
     for (const snapshot of db.prepare('SELECT id FROM Nodes').all()) {
-        if (STRUCTURAL_NODE_IDS.has(snapshot.id) || preservation.isProtectedNode(snapshot.id)) continue;
+        if (STRUCTURAL_NODE_IDS.has(snapshot.id)) continue;
 
         // Re-read before deciding: a merge earlier in this pass may have rewritten or removed this row,
         // and the snapshot taken before the pass is no authority over merged data.
         const row = db.prepare('SELECT id, user_id, data FROM Nodes WHERE id = ?').get(snapshot.id);
         if (!row) continue;
 
-        const data           = parseGraphData(row.data);
-        const nextData       = rewriteIdentityFields(data);
-        const nextUserId     = rewriteUserIdColumn(row.user_id);
-        const nextId         = rewriteNodeId(row.id);
-        const retainEndpoint = preservation.isHistoricalEndpoint(row.id);
-
-        if (nextId === row.id && retainEndpoint) continue;
+        const data       = parseGraphData(row.data);
+        const nextData   = rewriteIdentityFields(data);
+        const nextUserId = rewriteUserIdColumn(row.user_id);
+        const nextId     = rewriteNodeId(row.id);
 
         if (nextId !== row.id) {
             const survivor = db.prepare('SELECT user_id, data FROM Nodes WHERE id = ?').get(nextId);
@@ -618,11 +595,11 @@ function rewriteGraphMetadataRows(db, apply, stats, preservation) {
                     continue;
                 }
                 moved.set(row.id, nextId);
-                moveEdges(db, row.id, nextId, apply, stats, preservation);
+                moveEdges(db, row.id, nextId, apply, stats);
                 if (apply) {
                     db.prepare('UPDATE Nodes SET user_id = ?, data = ? WHERE id = ?')
                         .run(rewriteUserIdColumn(survivor.user_id) ?? nextUserId, JSON.stringify(merged), nextId);
-                    if (!retainEndpoint) db.prepare('DELETE FROM Nodes WHERE id = ?').run(row.id);
+                    db.prepare('DELETE FROM Nodes WHERE id = ?').run(row.id);
                 }
                 stats.graph.nodesMerged++;
                 continue;
@@ -634,8 +611,8 @@ function rewriteGraphMetadataRows(db, apply, stats, preservation) {
                 db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, ?, ?)')
                     .run(nextId, nextUserId, JSON.stringify(nextData));
             }
-            moveEdges(db, row.id, nextId, apply, stats, preservation);
-            if (apply && !retainEndpoint) {
+            moveEdges(db, row.id, nextId, apply, stats);
+            if (apply) {
                 db.prepare('DELETE FROM Nodes WHERE id = ?').run(row.id);
             }
             stats.graph.nodesRekeyed++;
@@ -652,7 +629,6 @@ function rewriteGraphMetadataRows(db, apply, stats, preservation) {
     }
 
     for (const snapshot of db.prepare('SELECT id FROM Edges').all()) {
-        if (preservation.isProtectedEdge(snapshot.id)) continue;
         // Re-read: the node moves above rewrote endpoints and dropped duplicates.
         const row = db.prepare('SELECT id, user_id, source, target, data FROM Edges WHERE id = ?').get(snapshot.id);
         if (!row) continue;
@@ -727,15 +703,10 @@ function mergeCompoundNodeData(oldData, survivingData) {
  * @param {Object} rename Rename descriptor.
  * @param {Boolean} apply True to write, false for dry-run.
  * @param {Object} stats Mutable stats object.
- * @param {Object} preservation Transaction-owned protection predicates.
  */
-function deleteOldIdentityNode(db, rename, apply, stats, preservation) {
+function deleteOldIdentityNode(db, rename, apply, stats) {
     const oldRow = db.prepare('SELECT id FROM Nodes WHERE id = ?').get(rename.fromNodeId);
     if (!oldRow) return;
-    if (preservation.isProtectedNode(rename.fromNodeId) || preservation.isHistoricalEndpoint(rename.fromNodeId)) {
-        stats.graph.skipped.push(`historical-endpoint:${rename.fromNodeId}`);
-        return;
-    }
 
     if (apply) {
         db.prepare('DELETE FROM Nodes WHERE id = ?').run(rename.fromNodeId);
@@ -744,9 +715,7 @@ function deleteOldIdentityNode(db, rename, apply, stats, preservation) {
 }
 
 /**
- * @summary Runs ordinary identity renames under a physical protected-history preservation check.
- * Apply captures and verifies protected bytes/endpoints inside one immediate transaction; a missed
- * filter or unexpected trigger refuses the whole graph mutation before commit.
+ * @summary Runs ordinary identity renames inside one immediate SQLite transaction when applying.
  * @param {Object} db Open better-sqlite3 connection.
  * @param {Boolean} apply True to write, false for dry-run.
  * @returns {Object}
@@ -764,31 +733,23 @@ export function runGraphMigration(db, apply) {
             nodesInserted          : 0,
             nodesMerged            : 0,
             nodesRekeyed           : 0,
-            subjectBindingsMoved   : 0,
             skipped                : []
         }
     };
 
-    const work = preservation => {
+    const work = () => {
         for (const rename of IDENTITY_RENAMES) {
-            if (!ensureTargetIdentityNode(db, rename, apply, stats, preservation)) continue;
-            rewriteIdentityEdges(db, rename, apply, stats, preservation);
-            deleteOldIdentityNode(db, rename, apply, stats, preservation);
+            if (!ensureTargetIdentityNode(db, rename, apply, stats)) continue;
+            rewriteIdentityEdges(db, rename, apply, stats);
+            deleteOldIdentityNode(db, rename, apply, stats);
         }
-        rewriteGraphMetadataRows(db, apply, stats, preservation);
-        // A bound identity keeps its subject under its new id; a merge of two bound identities aborts the run.
-        if (apply) stats.graph.subjectBindingsMoved = renameBoundIdentities(db, rewriteNodeId);
+        rewriteGraphMetadataRows(db, apply, stats);
     };
 
     if (apply) {
-        runWithIdentityPublicationPreserved(db, work);
+        db.transaction(work).immediate();
     } else {
-        const retained = readIdentityPublicationPreservation(db);
-        work({
-            isProtectedNode     : id => retained.nodes.has(id),
-            isProtectedEdge     : id => retained.edges.has(id),
-            isHistoricalEndpoint: id => retained.endpoints.has(id)
-        });
+        work();
     }
 
     return stats.graph;

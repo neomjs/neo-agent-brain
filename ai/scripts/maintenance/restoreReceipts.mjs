@@ -5,12 +5,6 @@ import path      from 'node:path';
 
 import {isBundlePayload, openBundlePayload} from '../../services/shared/bundlePayload.mjs';
 import {isEntryModule}                      from '../../services/shared/isEntryModule.mjs';
-import {assertOrdinaryGraphMutation}        from '../../graph/identityPublicationProtection.mjs';
-import {fenceIdentityPublication}           from '../../services/memory-core/helpers/identityPublicationFence.mjs';
-import {
-    SUBJECT_BINDING_RECORD_TYPES,
-    isWellFormedSubjectBindingRecord
-} from '../../services/memory-core/helpers/subjectBinding.mjs';
 
 /**
  * @module ai/scripts/maintenance/restoreReceipts
@@ -37,14 +31,15 @@ import {
  *
  * Dry-run by default: the database is opened read-only, so nothing can be written without `--apply`.
  * The database path is explicit and mandatory; nothing is inferred from the checkout or the cwd.
- * Apply requires that path to match the configured graph. Every committed batch fences publication
- * eligibility on that physical connection; imported graph rows cannot restore clear eligibility.
+ * Apply requires that path to match the configured graph.
  */
 
 export const MAILBOX_EDGE_TYPES = Object.freeze(['DELIVERED_TO', 'SENT_TO', 'SENT_BY']);
 export const RECEIPT_FIELDS     = Object.freeze(['readAt', 'archivedAt']);
 
-const WRITE_BATCH_SIZE = 1000;
+const
+    LEGACY_IGNORED_RECORD_TYPES = Object.freeze(['subject-binding', 'subject-binding-activation']),
+    WRITE_BATCH_SIZE            = 1000;
 
 /**
  * @summary Resolves the graph JSONL of a bundle directory, or accepts the file itself.
@@ -94,12 +89,11 @@ export async function* readGraphRecords(file) {
 
 /**
  * @summary Parses the whole source once, before any write, and refuses it on the first malformed record.
- * A bundle also carries the subject-binding relation's own records; they must be well formed, and this
- * script leaves them to the graph restore.
+ * Legacy retired subject-binding bundle rows from pre-cut backups are skipped cleanly so old backup
+ * bundles remain readable without blocking receipt recovery.
  * @param {String} file Graph JSONL path.
  * @returns {Promise<{records: Number}>}
- * @throws {Error} Naming the 1-based line of the first record that does not parse, has no `type`/`data.id`,
- * or is a malformed subject-binding record.
+ * @throws {Error} Naming the 1-based line of the first record that does not parse or has no `type`/`data.id`.
  */
 export async function validateGraphJsonl(file) {
     const lines      = openBundlePayload(file);
@@ -117,11 +111,12 @@ export async function validateGraphJsonl(file) {
             throw new Error(`${file}:${lineNumber} does not parse (${error.message}); nothing was written`);
         }
 
-        if (SUBJECT_BINDING_RECORD_TYPES.includes(record?.type)) {
-            if (!isWellFormedSubjectBindingRecord(record)) {
-                throw new Error(`${file}:${lineNumber} is not a well-formed ${record.type} record; nothing was written`);
-            }
-        } else if ((record?.type !== 'node' && record?.type !== 'edge') || typeof record?.data?.id !== 'string') {
+        if (LEGACY_IGNORED_RECORD_TYPES.includes(record?.type)) {
+            records++;
+            continue;
+        }
+
+        if ((record?.type !== 'node' && record?.type !== 'edge') || typeof record?.data?.id !== 'string') {
             throw new Error(`${file}:${lineNumber} is not a node or edge record with an id; nothing was written`);
         }
 
@@ -143,13 +138,13 @@ export async function validateGraphJsonl(file) {
  * @param {String}   options.jsonl             Graph JSONL path.
  * @param {Boolean}  [options.apply=false]     Write; otherwise count only.
  * @param {String[]} [options.edgeTypes=[]]    Non-mailbox edge types to insert where absent.
- * @param {Function} [options.beforeMutation] Required synchronous source-owned fence when applying.
+ * @param {Function} [options.beforeMutation] Optional synchronous pre-mutation guard hook when applying.
  * @returns {Promise<Object>} `{receipts: {edges, nodes}, edges: {requested, types}}` with per-ledger counts.
  */
-export async function restoreReceipts({db, jsonl, apply = false, edgeTypes = [], beforeMutation}) {
+export async function restoreReceipts({db, jsonl, apply = false, edgeTypes = [], beforeMutation = () => {}}) {
     if (apply && (typeof beforeMutation !== 'function' ||
         Object.prototype.toString.call(beforeMutation) === '[object AsyncFunction]')) {
-        throw new TypeError('restoreReceipts: a synchronous source-owned mutation fence is required');
+        throw new TypeError('restoreReceipts: mutation hook must be a synchronous function');
     }
     if (apply && db.inTransaction) {
         throw new Error('restoreReceipts: an existing transaction is not supported');
@@ -248,10 +243,9 @@ export async function restoreReceipts({db, jsonl, apply = false, edgeTypes = [],
                 if (!live) { result.receipts.nodes.missingLive++; continue; }
 
                 result.receipts.nodes.matched++;
-                fillFields(result.receipts.nodes, data.id, live, props, (field, value) => {
-                    assertOrdinaryGraphMutation(db, {table: 'Nodes', id: data.id, record: data});
-                    return setNodeField[field].run(value, data.id);
-                });
+                fillFields(result.receipts.nodes, data.id, live, props, (field, value) =>
+                    setNodeField[field].run(value, data.id)
+                );
                 continue;
             }
 
@@ -266,10 +260,9 @@ export async function restoreReceipts({db, jsonl, apply = false, edgeTypes = [],
                 if (rows.length === 0) { result.receipts.edges.missingLive++; continue; }
 
                 result.receipts.edges.matched++;
-                rows.forEach(row => fillFields(result.receipts.edges, row.id, row, properties, (field, value) => {
-                    assertOrdinaryGraphMutation(db, {table: 'Edges', id: row.id, record: data});
-                    return setEdgeField[field].run(value, row.id);
-                }));
+                rows.forEach(row => fillFields(result.receipts.edges, row.id, row, properties, (field, value) =>
+                    setEdgeField[field].run(value, row.id)
+                ));
                 continue;
             }
 
@@ -292,7 +285,6 @@ export async function restoreReceipts({db, jsonl, apply = false, edgeTypes = [],
 
             if (apply && requested.includes(type)) {
                 queue(() => {
-                    assertOrdinaryGraphMutation(db, {table: 'Edges', id, record: data});
                     const edgeId = edgeIdTaken.get(id) ? globalThis.crypto.randomUUID() : id;
                     const record = {id: edgeId, source, target, type, properties};
                     row.inserted += insertEdge.run(edgeId, properties.userId ?? null, source, target, type, JSON.stringify(record), source, target, type).changes;
@@ -405,10 +397,6 @@ export async function runCli(argv = process.argv) {
         assertRestoreReceiptsTarget(options.dbPath, aiConfig.storagePaths.graph);
         beforeMutation = info => {
             assertRestoreReceiptsTarget(info.db.name, aiConfig.storagePaths.graph);
-            return fenceIdentityPublication(info.db, {
-                planeId  : aiConfig.plane.id, dataRoot: aiConfig.plane.dataRoot,
-                operation: info.operation, source: info.source
-            });
         };
     }
 

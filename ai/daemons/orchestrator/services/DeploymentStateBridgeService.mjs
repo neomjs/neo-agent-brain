@@ -27,7 +27,6 @@ import {
 import {writeFileAtomicSync} from '../../../services/shared/atomicFileWrite.mjs';
 import {
     classifyDirectProbeOutcome,
-    projectIdentityPublicationObservation,
     resolveBridgeProbeDisposition
 } from './deploymentDirectProbe.mjs';
 
@@ -645,8 +644,7 @@ export class DeploymentStateBridgeService extends Base {
                       identity                 : 'neo-orchestrator-direct-probe',
                       timeoutMs                : bridgeConfig.directProbeTimeoutMs,
                       bearerToken,
-                      reportServedPlane        : isMemoryCore,
-                      reportIdentityPublication: isMemoryCore
+                      reportServedPlane        : isMemoryCore
                   });
 
             return {
@@ -654,7 +652,6 @@ export class DeploymentStateBridgeService extends Base {
                 name   : 'direct-endpoint-probe',
                 message: null,
                 ...(probeResult?.plane ? {plane: probeResult.plane} : {}),
-                ...(probeResult?.identityPublication ? {identityPublication: probeResult.identityPublication} : {}),
                 ...disposition,
                 acknowledgeIntervention: Boolean(acknowledgeIntervention)
             };
@@ -1106,8 +1103,7 @@ export class DeploymentStateBridgeService extends Base {
         // its own: it means either "measured, below the ceiling" or "never measurable". Only the
         // projection's memory-clock span separates them, and answering `below` for the second is an
         // all-clear nobody observed.
-        const memoryPressure      = deriveMemoryPressure({classification, diagnosis}),
-              identityPublication = serviceKey === 'mc-server' ? projectIdentityPublicationObservation(endpointProbe) : null;
+        const memoryPressure = deriveMemoryPressure({classification, diagnosis});
 
         return {
             schemaVersion : 1,
@@ -1124,7 +1120,6 @@ export class DeploymentStateBridgeService extends Base {
             // asked about — and `unknown` is the reading an operator most needs to see, because it
             // says the ceiling question could not be answered rather than that it was answered well.
             memoryPressure,
-            ...(identityPublication ? {identityPublication} : {}),
             inspect: inspectSummary,
             stats  : summarizeStats(stats),
             logs   : logSummary,

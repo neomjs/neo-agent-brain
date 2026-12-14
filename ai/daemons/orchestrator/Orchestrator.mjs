@@ -40,8 +40,7 @@ import DeploymentStateBridgeService                                             
 import RecoveryActuatorService                                                    from './services/RecoveryActuatorService.mjs';
 import ContainerHealthControllerService                                           from './services/ContainerHealthControllerService.mjs';
 import ContainerHealthDiagnosisService                                            from './services/ContainerHealthDiagnosisService.mjs';
-import DiskPressureDefectService                                                  from './services/DiskPressureDefectService.mjs';
-import IdentityPublicationDefectService, {reconcileSnapshotDefects}               from './services/IdentityPublicationDefectService.mjs';
+import DiskPressureDefectService, {reconcileSnapshotDefects}                      from './services/DiskPressureDefectService.mjs';
 import {buildBootIdentitySource}                                                  from './services/buildBootIdentitySource.mjs';
 import {recordBootIdentityFact}                                                   from './services/recordBootIdentityFact.mjs';
 import DataIntegrityDiagnosisService                                              from './services/DataIntegrityDiagnosisService.mjs';
@@ -171,7 +170,6 @@ export class Orchestrator extends OrchestratorBase {
         containerHealthDiagnosisService_ : null,
         containerHealthControllerService_: null,
         diskPressureDefectService_       : null,
-        identityPublicationDefectService_: null,
         dataRecoveryActuatorService_     : null,
         dataIntegrityDiagnosisService_   : null,
         healthService                    : HealthService
@@ -567,15 +565,6 @@ export class Orchestrator extends OrchestratorBase {
     }
 
     /**
-     * @summary Builds the episode-scoped identity-publication defect-note reconciler paired with the deployment bridge.
-     * @param {Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectService|Object|null} value
-     * @returns {Neo.ai.daemons.orchestrator.services.IdentityPublicationDefectService}
-     */
-    beforeSetIdentityPublicationDefectService(value) {
-        return ClassSystemUtil.beforeSetInstance(value, IdentityPublicationDefectService, this.getDefectReconcilerOptions());
-    }
-
-    /**
      * @param {Neo.ai.daemons.services.DeploymentStateBridgeService|Object|null} value
      * @returns {Neo.ai.daemons.services.DeploymentStateBridgeService}
      */
@@ -811,7 +800,7 @@ export class Orchestrator extends OrchestratorBase {
                         chromaClient          : ChromaManager.client,
                         dummyEmbeddingFunction: AiConfig.dummyEmbeddingFunction,
                         graphDb,
-                        beforeGraphMutation   : info => GraphService.fenceIdentityPublication(info),
+                        beforeGraphMutation   : () => {},
                         expectedDestinations  : {
                             memories : memoryCoreConfig.collections.memory,
                             summaries: memoryCoreConfig.collections.session,
@@ -1410,7 +1399,6 @@ export class Orchestrator extends OrchestratorBase {
             this.containerHealthControllerService.healLedgerDir = path.join(value, HEAL_LEDGER_DIR_NAME);
         }
         if (this.diskPressureDefectService) this.diskPressureDefectService.stateDir = value;
-        if (this.identityPublicationDefectService) this.identityPublicationDefectService.stateDir = value;
     }
     afterSetRecoveryActuatorService(value, oldValue) {
         super.afterSetRecoveryActuatorService(value, oldValue);
@@ -1606,7 +1594,6 @@ export class Orchestrator extends OrchestratorBase {
         // `afterSetRecoveryActuatorService` only back-links a controller that already exists.
         this.containerHealthControllerService = {};
         this.diskPressureDefectService = {};
-        this.identityPublicationDefectService = {};
         this.dataRecoveryActuatorService = {};
         this.dataIntegrityDiagnosisService = {};
     }
