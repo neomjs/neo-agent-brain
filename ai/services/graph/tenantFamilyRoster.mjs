@@ -1,5 +1,4 @@
 import fs                    from 'node:fs';
-import AiConfig              from '../../config.mjs';
 import {disclosedFamiliesOf} from './disclosedModelFamilies.mjs';
 import {
     applyOutsideRepairVerdict,
@@ -274,16 +273,17 @@ export function validateTenantFamilyRoster(rawRoster) {
 
 /**
  * @summary Reads and validates the operator-owned tenant family roster from tenant configuration.
- * Reads `AiConfig.auth.tenantFamilyRosterPath` at the use site when `rosterPath` is omitted.
+ * Reads `aiConfig.auth.tenantFamilyRosterPath` when `rosterPath` is omitted and `aiConfig` is passed.
+ * Keeps this module pure-import safe without bootstrapping Neo or `AiConfig` at import time.
  * @param {Object} [options]
  * @param {String} [options.rosterPath] Explicit roster JSON file path (tests / isolated fixtures).
- * @param {Object} [options.aiConfig] Optional resolved ConfigProvider for explicit boot boundaries.
+ * @param {Object} [options.aiConfig] Resolved ConfigProvider supplying `auth.tenantFamilyRosterPath`.
  * @returns {Readonly<Object>} Qualified `{state: 'available', roster, rosterPath}` or `{state: 'unavailable', code, reason}`.
  */
 export function readTenantFamilyRosterSource({rosterPath, aiConfig} = {}) {
     const rawPath = rosterPath !== undefined ? rosterPath
         : aiConfig ? aiConfig.auth.tenantFamilyRosterPath
-            : AiConfig.auth.tenantFamilyRosterPath;
+            : '';
 
     const trimmedPath = typeof rawPath === 'string' ? rawPath.trim() : '';
     if (!trimmedPath) {
