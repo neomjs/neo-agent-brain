@@ -5,12 +5,14 @@ import {
 import {createFleetRegistryBridge}  from './createFleetRegistryBridge.mjs';
 import {
     parseAdmittedBindingQuery,
+    validateAdmittedBindingProjection
+} from './familyAdmittedBindingContract.mjs';
+import {parseManagedRemovalRequest} from './familyLifecycleIntent.mjs';
+import {
     parseSeatFamilyDetailQuery,
     seatFamilyDetailUnavailable,
-    validateAdmittedBindingProjection,
     validateSeatFamilyDetail
-} from './familyAdmittedBindingContract.mjs';
-import {parseManagedRemovalRequest}                               from './familyLifecycleIntent.mjs';
+} from './familyManualAct.mjs';
 import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
