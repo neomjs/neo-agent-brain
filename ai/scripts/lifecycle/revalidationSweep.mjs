@@ -28,6 +28,9 @@
 
 import { execFileSync }           from 'child_process';
 import { Command }                from 'commander';
+import Neo                        from 'neo.mjs/src/Neo.mjs';
+import * as core                  from 'neo.mjs/src/core/_export.mjs';
+import AiConfig                   from '../../config.mjs';
 import {
     createTenantFamilyResolver,
     readTenantFamilyRosterSource
@@ -142,26 +145,14 @@ export async function acquireRevalidationFamilyContext({
     resolveViewer    = null,
     readMembers      = null
 } = {}) {
-    let resolvedBase     = planeBase,
-        resolvedBearer   = planeBearer,
-        resolvedTarget   = planeTarget,
-        resolvedIdentity = expectedIdentity,
-        aiConfig         = null;
+    let resolvedBase     = planeBase   ?? AiConfig.seat.planeBase,
+        resolvedBearer   = planeBearer ?? AiConfig.seat.planeBearer,
+        resolvedTarget   = planeTarget ?? AiConfig.seat.planeTarget,
+        resolvedIdentity = expectedIdentity;
 
-    if (rosterPath === undefined || resolvedBase === null || resolvedBearer === null || resolvedTarget === null) {
-        await import('neo.mjs/src/Neo.mjs');
-        await import('neo.mjs/src/core/_export.mjs');
-        await import('neo.mjs/src/manager/Instance.mjs');
-        ({default: aiConfig} = await import('../../config.mjs'));
-        if (resolvedBase === null)   resolvedBase   = aiConfig.seat.planeBase;
-        if (resolvedBearer === null) resolvedBearer = aiConfig.seat.planeBearer;
-        if (resolvedTarget === null) resolvedTarget = aiConfig.seat.planeTarget;
-    }
-
-    const source = readTenantFamilyRosterSource({
-        ...(rosterPath !== undefined ? {rosterPath} : {}),
-        ...(aiConfig ? {aiConfig} : {})
-    });
+    const source = readTenantFamilyRosterSource(
+        rosterPath !== undefined ? {rosterPath} : {}
+    );
 
     if (source.state !== 'available') {
         return Object.freeze({source, members: null});
