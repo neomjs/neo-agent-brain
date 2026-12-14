@@ -911,4 +911,22 @@ test.describe('fleetCockpitStatus - Body-side cockpit DTO contract', () => {
         expect(unwired.harnessGenerations).toBeNull();
         expect(unwired.rows[0]).toMatchObject({harnessGeneration: null, selectedHarnessGeneration: null, harnessUpdateAvailable: false})
     });
+
+    test('hoists per-seat sleep state from presenceStatus and defaults to null when awake or unwired (#2433)', () => {
+        const sleep    = {wakeAt: '2026-12-14T08:00:00.000Z', wakeEarly: false, since: '2026-12-14T01:00:00.000Z', reason: 'budget', source: 'seat_sleep'};
+        const snapshot = createFleetCockpitStatus({
+            agents        : [{id: 'ada'}, {id: 'clio'}],
+            presenceStatus: [
+                {agentId: 'ada',  presence: 'dark',  confidence: 'observed', sleep},
+                {agentId: 'clio', presence: 'fresh', confidence: 'observed', sleep: null}
+            ]
+        });
+
+        expect(snapshot.rows.map(row => [row.id, row.sleep])).toEqual([
+            ['ada',  sleep],
+            ['clio', null]
+        ]);
+
+        expect(createFleetCockpitStatus({agents: [{id: 'ada'}]}).rows[0].sleep).toBeNull()
+    });
 })

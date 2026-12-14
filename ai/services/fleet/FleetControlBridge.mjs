@@ -25,6 +25,7 @@ import {
     createNotWiredCapability
 } from './fleetCockpitStatus.mjs';
 import {sameOperatorPresence, writeOperatorPresenceRecord}  from './operatorPresenceRecord.mjs';
+import {invokeSeatSleep}                                    from './fleetPresenceStateAdapter.mjs';
 import {
     createAdmittedPublishFamilyResolver,
     createPublishExecutor,
@@ -1866,6 +1867,39 @@ class FleetControlBridge extends Base {
         } catch (error) {
             return {...result, notice: {error: error?.message ?? String(error)}}
         }
+    }
+
+    /**
+     * @summary LIFECYCLE-WRITE: sets or clears one seat's voluntary sleep window on the plane (`set_seat_sleep`).
+     *
+     * Requires an explicit `targetIdentity` so the cockpit never puts the authenticated human operator
+     * principal to sleep. Whitelists payload fields before invoking the injected writer, clears any
+     * retained presence snapshot on change so the next roster read reflects the new sleep state, and
+     * maps closed-set domain refusals (missing wake route, invalid wake time/early/reason) without
+     * forwarding raw remote error strings.
+     * @param {Object} params
+     * @param {'sleep'|'wake'} params.action
+     * @param {String} params.targetIdentity Target seat identity (`@<login>`).
+     * @param {String} [params.wakeAt] UTC ISO timestamp or `'operator'` (`sleep` only).
+     * @param {Boolean} [params.wakeEarly] Whether high-priority 1:1 DMs wake early (`sleep` only).
+     * @param {String|null} [params.reason] Optional short sleep reason (`sleep` only).
+     * @returns {Promise<Object>} `{seatSleep, changed}`, `{status: 'not-wired', reason}`, or `{status: 'rejected', code?, reason}`.
+     */
+    async setSeatSleep(params = {}) {
+        const writer = this.composeWriter;
+
+        if (typeof writer?.setSeatSleep !== 'function') {
+            return {status: 'not-wired', reason: 'fleet: seat sleep writer not wired'}
+        }
+
+        const result  = await invokeSeatSleep(writer.setSeatSleep, params),
+              manager = this.getManager();
+
+        if (result?.changed && manager && 'retainedPresenceSnapshot' in manager) {
+            manager.retainedPresenceSnapshot = null
+        }
+
+        return result
     }
 
     /**

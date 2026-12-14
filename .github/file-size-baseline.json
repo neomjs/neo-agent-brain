@@ -11,7 +11,7 @@
     "ai/scripts/maintenance/defragChromaDB.mjs": 1195,
     "ai/scripts/maintenance/restore.mjs": 1024,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
-    "ai/services/fleet/FleetControlBridge.mjs": 1165,
+    "ai/services/fleet/FleetControlBridge.mjs": 1178,
     "ai/services/fleet/FleetLifecycleService.mjs": 2563,
     "ai/services/fleet/FleetManager.mjs": 1379,
     "ai/services/fleet/FleetRegistryService.mjs": 1332,

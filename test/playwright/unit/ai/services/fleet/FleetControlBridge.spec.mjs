@@ -689,6 +689,66 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         }
     });
 
+    test('setSeatSleep validates whitelisted params, forwards to writer, invalidates retained presence, and classifies domain refusals (#2433)', async () => {
+        const oldWriter = FleetControlBridge.composeWriter,
+              writes    = [],
+              sleepRec  = {identity: '@neo-opus-ada', state: 'asleep', wakeAt: '2026-12-14T08:00:00.000Z', wakeEarly: false, reason: 'budget', setBy: '@tobiu'};
+
+        managerStub.retainedPresenceSnapshot = {payload: {agents: []}};
+
+        try {
+            FleetControlBridge.composeWriter = {addMessage: () => ({})};
+            expect(await FleetControlBridge.setSeatSleep({action: 'sleep', targetIdentity: '@neo-opus-ada', wakeAt: 'operator'}))
+                .toEqual({status: 'not-wired', reason: 'fleet: seat sleep writer not wired'});
+
+            FleetControlBridge.composeWriter = {
+                addMessage  : () => ({}),
+                setSeatSleep: args => { writes.push(args); return {seatSleep: sleepRec, changed: true} }
+            };
+
+            expect(await FleetControlBridge.setSeatSleep({action: 'sleep', wakeAt: 'operator'}))
+                .toEqual({status: 'rejected', reason: 'targetIdentity is required'});
+            expect(await FleetControlBridge.setSeatSleep({action: 'nap', targetIdentity: '@neo-opus-ada'}))
+                .toEqual({status: 'rejected', reason: "action must be 'sleep' or 'wake'"});
+            expect(await FleetControlBridge.setSeatSleep({action: 'wake', targetIdentity: '@neo-opus-ada', wakeAt: 'operator'}))
+                .toEqual({status: 'rejected', reason: "wakeAt, wakeEarly, and reason apply to action 'sleep' only"});
+            expect(writes).toEqual([]);
+
+            expect(await FleetControlBridge.setSeatSleep({
+                action        : 'sleep',
+                targetIdentity: ' @neo-opus-ada ',
+                wakeAt        : '2026-12-14T08:00:00.000Z',
+                wakeEarly     : false,
+                reason        : 'budget',
+                now           : '1999-01-01T00:00:00.000Z'
+            })).toEqual({seatSleep: sleepRec, changed: true});
+            expect(writes).toEqual([{
+                action        : 'sleep',
+                targetIdentity: '@neo-opus-ada',
+                wakeAt        : '2026-12-14T08:00:00.000Z',
+                wakeEarly     : false,
+                reason        : 'budget'
+            }]);
+            expect(managerStub.retainedPresenceSnapshot).toBeNull();
+
+            FleetControlBridge.composeWriter = {
+                addMessage  : () => ({}),
+                setSeatSleep: () => { throw new Error('The plane cannot wake @neo-opus-ada automatically: the seat has no active push or pull wake route.') }
+            };
+            expect(await FleetControlBridge.setSeatSleep({action: 'sleep', targetIdentity: '@neo-opus-ada', wakeAt: '2026-12-14T08:00:00.000Z'}))
+                .toEqual({status: 'rejected', code: 'no-wake-route', reason: 'this seat has no active wake route; choose Until I wake it instead'});
+
+            FleetControlBridge.composeWriter = {
+                addMessage  : () => ({}),
+                setSeatSleep: () => { throw new Error('internal sqlite error at /private/var/db') }
+            };
+            await expect(FleetControlBridge.setSeatSleep({action: 'wake', targetIdentity: '@neo-opus-ada'}))
+                .rejects.toThrow(/internal sqlite error/)
+        } finally {
+            FleetControlBridge.composeWriter = oldWriter
+        }
+    });
+
     // ---- delegation: the lifecycle (start / stop / restart / remove / status) half ----
 
     test('startAgent delegates to the manager and resolves its lifecycle status', async () => {

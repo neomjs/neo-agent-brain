@@ -29,7 +29,8 @@ import {
     PRESENCE_STATES,
     participationOf,
     presenceIdentityForAgent,
-    readFleetPresenceSnapshot
+    readFleetPresenceSnapshot,
+    sleepOf
 } from '../../../../../../ai/services/fleet/fleetPresenceStateAdapter.mjs'
 
 const
@@ -220,7 +221,8 @@ test.describe('fleetPresenceStateAdapter — healthy report (band join)', () => 
             identityDisplay  : {family: null, displayName: null},
             // a returned row that names no participation status is an unread seat, never a seat without a node
             participation    : null,
-            participationRead: {state: 'unread', reason: 'the presence row names no participation status'}
+            participationRead: {state: 'unread', reason: 'the presence row names no participation status'},
+            sleep            : null
         })
         expect(states[1].presence).toBe('recent')
         expect(states[1].lastSeenAt).toBeNull()
@@ -258,7 +260,8 @@ test.describe('fleetPresenceStateAdapter — healthy report (band join)', () => 
             source           : PRESENCE_SOURCE_LABEL,
             identityDisplay  : {family: null, displayName: null},
             participation    : null,
-            participationRead: {state: 'unread', reason: 'the presence row names no participation status'}
+            participationRead: {state: 'unread', reason: 'the presence row names no participation status'},
+            sleep            : null
         })
     })
 
@@ -642,5 +645,102 @@ test.describe('fleetPresenceStateAdapter — plane identity display projection',
         const unread = await readFleetPresenceSnapshot({agents: roster})
 
         expect(unread.states.every(row => row.identityDisplay === null)).toBe(true)
+    })
+})
+
+test.describe('fleetPresenceStateAdapter — per-seat sleep projection (#2433)', () => {
+    test('sleepOf normalizes structured verbose rows, redacts reason, and falls back to legacy payload.asleep map', () => {
+        expect(sleepOf({
+            identity: '@neo-opus-ada',
+            sleep   : {
+                wakeAt   : '2026-12-14T08:00:00.000Z',
+                wakeEarly: false,
+                since    : '2026-12-14T02:00:00.000Z',
+                reason   : 'budget conservation with ghp_123456789012345678901234567890123456',
+                source   : 'seat_sleep'
+            }
+        }, null, '@neo-opus-ada')).toEqual({
+            wakeAt   : '2026-12-14T08:00:00.000Z',
+            wakeEarly: false,
+            since    : '2026-12-14T02:00:00.000Z',
+            reason   : 'budget conservation with [redacted-token]',
+            source   : 'seat_sleep'
+        })
+
+        expect(sleepOf(null, {'@neo-opus-grace': '2026-12-14T09:00:00.000Z'}, '@neo-opus-grace')).toEqual({
+            wakeAt   : '2026-12-14T09:00:00.000Z',
+            wakeEarly: null,
+            since    : null,
+            reason   : null,
+            source   : null
+        })
+
+        expect(sleepOf(null, {'@neo-opus-grace': 'operator'}, '@neo-opus-grace')).toEqual({
+            wakeAt   : 'operator',
+            wakeEarly: false,
+            since    : null,
+            reason   : null,
+            source   : null
+        })
+
+        expect(sleepOf({sleep: {wakeAt: 'not-a-date'}}, {'@neo-opus-ada': 'also-bad'}, '@neo-opus-ada')).toBeNull()
+    })
+
+    test('readFleetPresenceSnapshot projects per-seat sleep across verbose rows, legacy asleep maps, and unread reports', async () => {
+        const roster = [
+            {id: 'ada',   githubUsername: 'neo-opus-ada'},
+            {id: 'grace', githubUsername: 'neo-opus-grace'},
+            {id: 'clio',  githubUsername: 'neo-fable-clio'}
+        ]
+
+        const answered = await readFleetPresenceSnapshot({
+            agents      : roster,
+            readPresence: () => ({
+                asleep: {
+                    '@neo-opus-ada'  : '2026-12-14T08:00:00.000Z',
+                    '@neo-opus-grace': 'operator'
+                },
+                agents: [
+                    {
+                        identity: '@neo-opus-ada',
+                        state   : 'dark',
+                        sleep   : {
+                            wakeAt   : '2026-12-14T08:00:00.000Z',
+                            wakeEarly: false,
+                            since    : '2026-12-14T01:00:00.000Z',
+                            reason   : 'budget',
+                            source   : 'seat_sleep'
+                        }
+                    },
+                    {
+                        identity: '@neo-fable-clio',
+                        state   : 'online',
+                        sleep   : null
+                    }
+                ]
+            })
+        })
+
+        expect(answered.states.map(row => [row.agentId, row.sleep])).toEqual([
+            ['ada', {
+                wakeAt   : '2026-12-14T08:00:00.000Z',
+                wakeEarly: false,
+                since    : '2026-12-14T01:00:00.000Z',
+                reason   : 'budget',
+                source   : 'seat_sleep'
+            }],
+            ['grace', {
+                wakeAt   : 'operator',
+                wakeEarly: false,
+                since    : null,
+                reason   : null,
+                source   : null
+            }],
+            ['clio', null]
+        ])
+
+        const unread = await readFleetPresenceSnapshot({agents: roster})
+
+        expect(unread.states.every(row => row.sleep === null)).toBe(true)
     })
 })
