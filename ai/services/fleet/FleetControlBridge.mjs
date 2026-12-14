@@ -24,8 +24,8 @@ import {
     createFleetRosterCapabilities,
     createNotWiredCapability
 } from './fleetCockpitStatus.mjs';
-import {sameOperatorPresence, writeOperatorPresenceRecord}  from './operatorPresenceRecord.mjs';
-import {invokeSeatSleep}                                    from './fleetPresenceStateAdapter.mjs';
+import {sameOperatorPresence, writeOperatorPresenceRecord} from './operatorPresenceRecord.mjs';
+import {invokeSeatSleep}                                   from './seatSleepControl.mjs';
 import {
     createAdmittedPublishFamilyResolver,
     createPublishExecutor,
@@ -1877,9 +1877,9 @@ class FleetControlBridge extends Base {
      * retained presence snapshot on change so the next roster read reflects the new sleep state, and
      * maps closed-set domain refusals (missing wake route, invalid wake time/early/reason) without
      * forwarding raw remote error strings.
-     * @param {Object} params
-     * @param {'sleep'|'wake'} params.action
-     * @param {String} params.targetIdentity Target seat identity (`@<login>`).
+     * @param {Object} [params={}] Seat sleep control payload forwarded to `invokeSeatSleep`.
+     * @param {'sleep'|'wake'} [params.action] Requested transition (`'sleep'` to hold wakes, `'wake'` to resume).
+     * @param {String} [params.targetIdentity] Target seat identity (`@<login>`).
      * @param {String} [params.wakeAt] UTC ISO timestamp or `'operator'` (`sleep` only).
      * @param {Boolean} [params.wakeEarly] Whether high-priority 1:1 DMs wake early (`sleep` only).
      * @param {String|null} [params.reason] Optional short sleep reason (`sleep` only).
@@ -1892,11 +1892,10 @@ class FleetControlBridge extends Base {
             return {status: 'not-wired', reason: 'fleet: seat sleep writer not wired'}
         }
 
-        const result  = await invokeSeatSleep(writer.setSeatSleep, params),
-              manager = this.getManager();
+        const result = await invokeSeatSleep(writer.setSeatSleep, params);
 
-        if (result?.changed && manager && 'retainedPresenceSnapshot' in manager) {
-            manager.retainedPresenceSnapshot = null
+        if (result?.changed) {
+            this.getManager().clearRetainedPresenceSnapshot()
         }
 
         return result

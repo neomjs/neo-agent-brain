@@ -1161,6 +1161,13 @@ class FleetManager extends Base {
     }
 
     /**
+     * @summary Drops any retained presence snapshot so the next roster read queries the plane fresh.
+     */
+    clearRetainedPresenceSnapshot() {
+        this.retainedPresenceSnapshot = null
+    }
+
+    /**
      * @summary Turnkey presence observability: the per-agent presence axis of the truth-preserving
      * presence contract across the registered roster — the THIRD independent signal
      * beside {@link fleetWakeStatus} (wake routes) and {@link fleetThrottleStatus} (throttle),
@@ -1189,7 +1196,7 @@ class FleetManager extends Base {
         const {onLatePresence, readPresence, ...adapterOptions} = this.presenceStateOptions || {};
 
         if (!readPresence) {
-            this.retainedPresenceSnapshot = null;
+            this.clearRetainedPresenceSnapshot();
 
             return readFleetPresenceSnapshot({
                 agents: this.getLifecycleService().getRegistry().listAgents(),
@@ -1198,7 +1205,7 @@ class FleetManager extends Base {
         }
 
         if (this.retainedPresenceSnapshot?.reader !== readPresence) {
-            this.retainedPresenceSnapshot = null
+            this.clearRetainedPresenceSnapshot()
         }
 
         const

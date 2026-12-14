@@ -480,6 +480,12 @@ export function sleepOf(row = null, asleepMap = null, identity = null) {
     return null
 }
 
+/**
+ * @summary Normalizes one raw `wakeAt` field from a presence sleep record into `'operator'`,
+ * a trimmed parseable date-time string, or `null` when absent or unparseable.
+ * @param {*} value Raw `wakeAt` value from `row.sleep.wakeAt` or `payload.asleep[identity]`.
+ * @returns {String|null}
+ */
 function normalizeSleepWakeAt(value) {
     if (typeof value !== 'string') return null
 
@@ -489,80 +495,6 @@ function normalizeSleepWakeAt(value) {
     if (trimmed === 'operator') return 'operator'
 
     return Number.isNaN(Date.parse(trimmed)) ? null : trimmed
-}
-
-/**
- * @summary Validates whitelisted `setSeatSleep` params, invokes the injected writer, and maps
- * closed-set `SeatSleepService` domain refusals into fixed operator-facing rejection envelopes
- * without leaking raw remote errors across the Fleet wire.
- * @param {Function} writer Bound `set_seat_sleep` writer.
- * @param {Object} [params={}]
- * @returns {Promise<Object>}
- */
-export async function invokeSeatSleep(writer, {action, targetIdentity, wakeAt, wakeEarly, reason} = {}) {
-    if (action !== 'sleep' && action !== 'wake') {
-        return {status: 'rejected', reason: "action must be 'sleep' or 'wake'"}
-    }
-
-    const target = typeof targetIdentity === 'string' ? targetIdentity.trim() : ''
-
-    if (!target) {
-        return {status: 'rejected', reason: 'targetIdentity is required'}
-    }
-
-    const payload = {action, targetIdentity: target}
-
-    if (action === 'sleep') {
-        const normalizedWakeAt = typeof wakeAt === 'string' ? wakeAt.trim() : ''
-
-        if (!normalizedWakeAt) {
-            return {status: 'rejected', reason: "wakeAt is required when action is 'sleep'"}
-        }
-
-        payload.wakeAt = normalizedWakeAt
-
-        if (wakeEarly !== undefined) {
-            if (typeof wakeEarly !== 'boolean') {
-                return {status: 'rejected', reason: 'wakeEarly must be a boolean'}
-            }
-
-            payload.wakeEarly = wakeEarly
-        }
-
-        if (reason !== undefined && reason !== null) {
-            if (typeof reason !== 'string') {
-                return {status: 'rejected', reason: 'reason must be a string'}
-            }
-
-            payload.reason = reason
-        }
-    } else if (wakeAt !== undefined || wakeEarly !== undefined || reason !== undefined) {
-        return {status: 'rejected', reason: "wakeAt, wakeEarly, and reason apply to action 'sleep' only"}
-    }
-
-    try {
-        return await writer(payload)
-    } catch (error) {
-        const text = String(error?.message ?? error ?? '')
-
-        if (/no active push or pull wake route/i.test(text)) {
-            return {status: 'rejected', code: 'no-wake-route', reason: 'this seat has no active wake route; choose Until I wake it instead'}
-        }
-
-        if (/wakeEarly needs a timed wakeAt/i.test(text)) {
-            return {status: 'rejected', code: 'invalid-wake-early', reason: 'early wakes apply only to a timed sleep window'}
-        }
-
-        if (/must be in the future|not a valid|valid UTC|invalid seat sleep timestamp/i.test(text)) {
-            return {status: 'rejected', code: 'invalid-wake-time', reason: 'wake time must be a valid future time or operator'}
-        }
-
-        if (/exceeds maximum length/i.test(text)) {
-            return {status: 'rejected', code: 'invalid-reason', reason: 'reason exceeds maximum length'}
-        }
-
-        throw error
-    }
 }
 
 /**

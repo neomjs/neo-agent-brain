@@ -59,18 +59,19 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         };
 
         managerStub = {
-            startAgent           : async id => { calls.push(['startAgent', id]);   return {id, state: 'running'}; },
-            stopAgent            : async id => { calls.push(['stopAgent', id]);    return {success: true, id, state: 'stopped'}; },
-            restartAgent         : async id => { calls.push(['restartAgent', id]); return {id, state: 'running'}; },
-            skipAgentDependencies: id => { calls.push(['skipAgentDependencies', id]); return {id, skippedStarts: 1}; },
-            removeAgent          : async id => { calls.push(['removeAgent', id]);  return {success: true, id}; },
-            fleetRepoStatus      : ()       => { calls.push(['fleetRepoStatus']);  return [{id: 'alice', repo: 'clean'}]; },
-            setRepo              : payload  => { calls.push(['setRepo', payload]);   return {id: payload.id, metadata: {repo: payload}}; },
-            setRepos             : payload  => { calls.push(['setRepos', payload]);  return {id: payload.id, metadata: {repos: payload.repos}}; },
-            setAvatar            : payload  => { calls.push(['setAvatar', payload]); return {id: payload.id, metadata: {avatarUrl: payload.avatarUrl}}; },
-            adoptAgent           : payload  => { calls.push(['adoptAgent', payload]);   return {id: payload.id, launchOwner: 'fleet'}; },
-            releaseAgent         : payload  => { calls.push(['releaseAgent', payload]); return {id: payload.id, launchOwner: 'external'}; },
-            getLifecycleService  : ()       => ({startGate: () => null})
+            startAgent                   : async id => { calls.push(['startAgent', id]);   return {id, state: 'running'}; },
+            stopAgent                    : async id => { calls.push(['stopAgent', id]);    return {success: true, id, state: 'stopped'}; },
+            restartAgent                 : async id => { calls.push(['restartAgent', id]); return {id, state: 'running'}; },
+            skipAgentDependencies        : id => { calls.push(['skipAgentDependencies', id]); return {id, skippedStarts: 1}; },
+            removeAgent                  : async id => { calls.push(['removeAgent', id]);  return {success: true, id}; },
+            fleetRepoStatus              : ()       => { calls.push(['fleetRepoStatus']);  return [{id: 'alice', repo: 'clean'}]; },
+            setRepo                      : payload  => { calls.push(['setRepo', payload]);   return {id: payload.id, metadata: {repo: payload}}; },
+            setRepos                     : payload  => { calls.push(['setRepos', payload]);  return {id: payload.id, metadata: {repos: payload.repos}}; },
+            setAvatar                    : payload  => { calls.push(['setAvatar', payload]); return {id: payload.id, metadata: {avatarUrl: payload.avatarUrl}}; },
+            adoptAgent                   : payload  => { calls.push(['adoptAgent', payload]);   return {id: payload.id, launchOwner: 'fleet'}; },
+            releaseAgent                 : payload  => { calls.push(['releaseAgent', payload]); return {id: payload.id, launchOwner: 'external'}; },
+            clearRetainedPresenceSnapshot: ()       => { calls.push(['clearRetainedPresenceSnapshot']); },
+            getLifecycleService          : ()       => ({startGate: () => null})
         };
 
         tenantServiceStub = {
@@ -689,12 +690,10 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         }
     });
 
-    test('setSeatSleep validates whitelisted params, forwards to writer, invalidates retained presence, and classifies domain refusals (#2433)', async () => {
+    test('setSeatSleep validates whitelisted params, forwards to writer, drops retained presence via manager method, and classifies domain refusals (#2433)', async () => {
         const oldWriter = FleetControlBridge.composeWriter,
               writes    = [],
               sleepRec  = {identity: '@neo-opus-ada', state: 'asleep', wakeAt: '2026-12-14T08:00:00.000Z', wakeEarly: false, reason: 'budget', setBy: '@tobiu'};
-
-        managerStub.retainedPresenceSnapshot = {payload: {agents: []}};
 
         try {
             FleetControlBridge.composeWriter = {addMessage: () => ({})};
@@ -729,14 +728,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
                 wakeEarly     : false,
                 reason        : 'budget'
             }]);
-            expect(managerStub.retainedPresenceSnapshot).toBeNull();
-
-            FleetControlBridge.composeWriter = {
-                addMessage  : () => ({}),
-                setSeatSleep: () => { throw new Error('The plane cannot wake @neo-opus-ada automatically: the seat has no active push or pull wake route.') }
-            };
-            expect(await FleetControlBridge.setSeatSleep({action: 'sleep', targetIdentity: '@neo-opus-ada', wakeAt: '2026-12-14T08:00:00.000Z'}))
-                .toEqual({status: 'rejected', code: 'no-wake-route', reason: 'this seat has no active wake route; choose Until I wake it instead'});
+            expect(calls).toEqual([['clearRetainedPresenceSnapshot']]);
 
             FleetControlBridge.composeWriter = {
                 addMessage  : () => ({}),
