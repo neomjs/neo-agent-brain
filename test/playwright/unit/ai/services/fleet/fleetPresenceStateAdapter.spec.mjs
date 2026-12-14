@@ -656,7 +656,7 @@ test.describe('fleetPresenceStateAdapter — per-seat sleep projection (#2433)',
                 wakeAt   : '2026-12-14T08:00:00.000Z',
                 wakeEarly: false,
                 since    : '2026-12-14T02:00:00.000Z',
-                reason   : 'budget conservation with ghp_123456789012345678901234567890123456',
+                reason   : `budget conservation with ${'ghp_' + 'a1b2c3d4e5'.repeat(4)}`,
                 source   : 'seat_sleep'
             }
         }, null, '@neo-opus-ada')).toEqual({
