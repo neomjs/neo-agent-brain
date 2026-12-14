@@ -1052,7 +1052,7 @@ paths:
 
   /pulls/review/validate:
     post:
-      summary: Optional dry-run of a PR review body's template, architecture-debt syntax, and Round-2 checks; use when iterating on a draft before posting.
+      summary: Dry-run PR review template, architecture-debt syntax, and Round-2 checks; use when drafting a review.
       operationId: validate_pr_review_body
       x-neo-tool-tier: read
       x-pass-as-object: true
@@ -1139,9 +1139,9 @@ paths:
       description: |
         Create or update a formal PR review using `.agents/skills/pr-review/SKILL.md` templates (`create`: `pr_number`, `state`, `body`; `update`: `review_id`, `body`).
 
-        Enforces canonical host-file disposition against submitted/existing state and verifies explicit `escalated: #N @maintainer` architecture-debt routes in one bounded read before mutation (`ARCHITECTURE_DEBT_UNROUTED` for malformed/PR/closed/closing targets; `ARCHITECTURE_DEBT_UNVERIFIED` on unreadable/partial reads; zero extra lookups on ordinary reviews).
+        Enforces host-file disposition against submitted/existing state and verifies `escalated: #N @maintainer` architecture-debt routes in one bounded read before mutation (`ARCHITECTURE_DEBT_UNROUTED` for invalid/PR/closed/closing targets; `ARCHITECTURE_DEBT_UNVERIFIED` on unreadable/partial reads; zero extra lookups on ordinary reviews).
 
-        APPROVED requires `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`; zero mutations), and binds `commitOID`. REQUEST_CHANGES is budgeted on post-cutover PRs; CREATE must not supply `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields (the service rejects them before GitHub access). Direct gh/UI bypasses this gate.
+        APPROVED requires `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`), and binds `commitOID`. REQUEST_CHANGES is budgeted (two submitted RCs max on post-cutover PRs unless `reviewBudgetOverrideReason` is set); CREATE must not supply `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields (the service rejects them before GitHub access).
       tags: [Pull Requests]
       parameters:
         - name: pr_number
