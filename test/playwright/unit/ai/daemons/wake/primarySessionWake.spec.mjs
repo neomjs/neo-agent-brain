@@ -4,7 +4,6 @@ import os             from 'node:os';
 import path           from 'node:path';
 import {
     bindPrimarySession,
-    DEFAULT_EFFECT_LOCK_TTL_MS,
     deliverPrimarySessionWake,
     readPrimarySessionWake,
     revokePrimarySession
@@ -456,28 +455,31 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
         }
     });
 
-    test('effect lock reclaims dead-App-generation orphans and expired locks without preempting an active live-generation sender (#2427)', async () => {
-        const dir        = await fs.mkdtemp(path.join(os.tmpdir(), 'primary-effect-orphan-'));
-        const statePath  = path.join(dir, 'seat.json');
-        const effectLock = `${statePath}.effect.lock`;
-        const threadId   = randomUUID(),
-              recordKey  = 'c'.repeat(64),
-              binding    = {seat: '@agy-seat', generation: '2000:birth', family: 'antigravity', threadId};
+    test('effect lock reclaims dead-App Antigravity orphans while preserving live exclusion across wall-clock jumps on both families (#2427)', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'primary-effect-exclusion-'));
 
         try {
-            const targetProof = async () => ({root: true, threadId});
-            await bindPrimarySession({statePath, ...binding, expectedVersion: 0, proveTarget: targetProof, isRecordedDelivered: async () => false});
+            // --- 1. Antigravity: dead-App orphan recovery + deferred ordinary send vs distinct urgent key across wall-clock jump ---
+            const agyStatePath = path.join(dir, 'agy.json');
+            const agyEffect    = `${agyStatePath}.effect.lock`;
+            const agyThread    = randomUUID();
+            const agyBinding   = {seat: '@agy-seat', generation: '2000:birth', family: 'antigravity', threadId: agyThread};
+            const agyNormalKey = 'a'.repeat(64);
+            const agyUrgentKey = 'b'.repeat(64);
+            const agyProof     = async () => ({root: true, threadId: agyThread});
 
-            // 1. Live orphaned sidecar (pid 9001 alive) from a dead App generation (ownerPid 1000 dead): reclaimed immediately.
+            await bindPrimarySession({statePath: agyStatePath, ...agyBinding, expectedVersion: 0, proveTarget: agyProof, isRecordedDelivered: async () => false});
+
+            // 1a. Actual orphan control: live orphan PID 9001 with dead ownerPid 1000 is reclaimed via unlinkGuarded.
             let   clock     = 10_000;
             const alivePids = new Set([9001, 2000, process.pid]);
-            await fs.writeFile(effectLock, JSON.stringify({pid: 9001, ownerPid: 1000, token: 'orphan-token', startedAt: clock}), 'utf8');
+            await fs.writeFile(agyEffect, JSON.stringify({pid: 9001, ownerPid: 1000, token: 'orphan-token', startedAt: clock}), 'utf8');
 
             let   observedHolder = null;
             const reclaimed      = await deliverPrimarySessionWake({
-                statePath,
-                ...binding,
-                recordKey,
+                statePath        : agyStatePath,
+                ...agyBinding,
+                recordKey        : 'c'.repeat(64),
                 ownerPid         : 2000,
                 effectLockOptions: {
                     now             : () => clock,
@@ -486,9 +488,9 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
                     acquireTimeoutMs: 50,
                     retryIntervalMs : 10
                 },
-                readTarget: targetProof,
+                readTarget: agyProof,
                 send      : async () => {
-                    observedHolder = JSON.parse(await fs.readFile(effectLock, 'utf8'));
+                    observedHolder = JSON.parse(await fs.readFile(agyEffect, 'utf8'));
                     return {status: 'not-sent'}
                 },
                 readReceipt        : async () => null,
@@ -498,43 +500,20 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
             expect(reclaimed).toEqual({status: 'pending', reason: 'effect proven not sent'});
             expect(observedHolder).toMatchObject({pid: process.pid, ownerPid: 2000});
 
-            // 2. Active live-generation sender (both pid 9002 and ownerPid 2000 alive, within TTL) is NEVER preempted.
+            // 1b. Deferred ordinary send + distinct urgent key across a +120_001ms wall-clock jump: live owner keeps exclusion.
+            let   releaseAgyOrdinary;
+            let   agyOrdinaryEntered;
+            const agyOrdinaryReady = new Promise(resolve => { agyOrdinaryEntered = resolve });
+            let   activeSends      = 0;
+            let   maxConcurrent    = 0;
+            let   urgentSends      = 0;
+
             clock = 20_000;
-            alivePids.add(9002);
-            await fs.writeFile(effectLock, JSON.stringify({pid: 9002, ownerPid: 2000, token: 'live-token', startedAt: clock}), 'utf8');
-
-            let contentionErr = null;
-            try {
-                await deliverPrimarySessionWake({
-                    statePath,
-                    ...binding,
-                    recordKey,
-                    ownerPid         : 2000,
-                    effectLockOptions: {
-                        now             : () => clock,
-                        isAlive         : pid => alivePids.has(pid),
-                        sleep           : async ms => { clock += ms },
-                        acquireTimeoutMs: 40,
-                        retryIntervalMs : 10
-                    },
-                    readTarget         : targetProof,
-                    send               : async () => ({status: 'not-sent'}),
-                    readReceipt        : async () => null,
-                    isRecordedDelivered: async () => false
-                })
-            } catch (err) { contentionErr = err }
-
-            expect(contentionErr?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
-            expect(JSON.parse(await fs.readFile(effectLock, 'utf8')).token).toBe('live-token');
-
-            // 3. Legacy lockfile (no ownerPid) held past DEFAULT_EFFECT_LOCK_TTL_MS is reclaimed safely.
-            clock = 20_000 + DEFAULT_EFFECT_LOCK_TTL_MS + 1;
-            await fs.writeFile(effectLock, JSON.stringify({pid: 9002, token: 'legacy-token', startedAt: 20_000}), 'utf8');
-
-            const ttlReclaimed = await deliverPrimarySessionWake({
-                statePath,
-                ...binding,
-                recordKey,
+            const agyOrdinaryPromise = deliverPrimarySessionWake({
+                statePath        : agyStatePath,
+                ...agyBinding,
+                recordKey        : agyNormalKey,
+                urgent           : false,
                 ownerPid         : 2000,
                 effectLockOptions: {
                     now             : () => clock,
@@ -543,13 +522,196 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
                     acquireTimeoutMs: 50,
                     retryIntervalMs : 10
                 },
-                readTarget         : targetProof,
-                send               : async () => ({status: 'not-sent'}),
+                readTarget: agyProof,
+                send      : async () => {
+                    activeSends++;
+                    maxConcurrent = Math.max(maxConcurrent, activeSends);
+                    agyOrdinaryEntered();
+                    await new Promise(resolve => { releaseAgyOrdinary = resolve });
+                    activeSends--;
+                    return {status: 'not-sent'}
+                },
                 readReceipt        : async () => null,
                 isRecordedDelivered: async () => false
             });
 
-            expect(ttlReclaimed).toEqual({status: 'pending', reason: 'effect proven not sent'})
+            await agyOrdinaryReady;
+
+            const tryAgyUrgent = () => deliverPrimarySessionWake({
+                statePath        : agyStatePath,
+                ...agyBinding,
+                recordKey        : agyUrgentKey,
+                urgent           : true,
+                ownerPid         : 2000,
+                effectLockOptions: {
+                    now             : () => clock,
+                    isAlive         : pid => alivePids.has(pid),
+                    sleep           : async ms => { clock += ms },
+                    acquireTimeoutMs: 40,
+                    retryIntervalMs : 10
+                },
+                readTarget: agyProof,
+                send      : async () => {
+                    activeSends++;
+                    maxConcurrent = Math.max(maxConcurrent, activeSends);
+                    urgentSends++;
+                    activeSends--;
+                    return {status: 'not-sent'}
+                },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+
+            // Before clock jump: blocked by live ordinary sender.
+            let agyErrBefore = null;
+            try { await tryAgyUrgent() } catch (err) { agyErrBefore = err }
+            expect(agyErrBefore?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
+
+            // Advance wall clock by > 2 minutes while ordinary send is still unresolved: exclusion MUST hold.
+            clock = 20_000 + 120_001;
+            let agyErrAfterJump = null;
+            try { await tryAgyUrgent() } catch (err) { agyErrAfterJump = err }
+            expect(agyErrAfterJump?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
+            expect(urgentSends).toBe(0);
+            expect(maxConcurrent).toBe(1);
+
+            // Release ordinary send -> urgent delivery now enters cleanly.
+            releaseAgyOrdinary();
+            expect(await agyOrdinaryPromise).toEqual({status: 'pending', reason: 'effect proven not sent'});
+            expect(await tryAgyUrgent()).toEqual({status: 'pending', reason: 'effect proven not sent'});
+            expect(urgentSends).toBe(1);
+            expect(maxConcurrent).toBe(1);
+
+            // --- 2. Codex Desktop: dead-PID reclaim only (no ownerPid orphan reclaim, no wall-clock TTL) ---
+            const codexStatePath = path.join(dir, 'codex.json');
+            const codexEffect    = `${codexStatePath}.effect.lock`;
+            const codexThread    = randomUUID();
+            const codexBinding   = {seat: '@codex-seat', generation: '3000:birth', family: 'codex-desktop', threadId: codexThread};
+            const codexNormalKey = 'd'.repeat(64);
+            const codexUrgentKey = 'e'.repeat(64);
+            const codexProof     = async () => ({root: true, threadId: codexThread});
+
+            await bindPrimarySession({statePath: codexStatePath, ...codexBinding, expectedVersion: 0, proveTarget: codexProof, isRecordedDelivered: async () => false});
+
+            // 2a. Codex keeps dead-PID reclaim only: live PID with dead ownerPid is NOT reclaimed on Codex.
+            clock = 50_000;
+            await fs.writeFile(codexEffect, JSON.stringify({pid: 9001, ownerPid: 1000, token: 'codex-live-pid', startedAt: clock}), 'utf8');
+            let codexLiveErr = null;
+            try {
+                await deliverPrimarySessionWake({
+                    statePath        : codexStatePath,
+                    ...codexBinding,
+                    recordKey        : codexNormalKey,
+                    effectLockOptions: {
+                        now             : () => clock,
+                        isAlive         : pid => alivePids.has(pid),
+                        sleep           : async ms => { clock += ms },
+                        acquireTimeoutMs: 40,
+                        retryIntervalMs : 10
+                    },
+                    readTarget         : codexProof,
+                    send               : async () => ({status: 'not-sent'}),
+                    readReceipt        : async () => null,
+                    isRecordedDelivered: async () => false
+                })
+            } catch (err) { codexLiveErr = err }
+            expect(codexLiveErr?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
+
+            // Dead PID on Codex IS reclaimed cleanly.
+            await fs.writeFile(codexEffect, JSON.stringify({pid: 9999, token: 'codex-dead-pid', startedAt: clock}), 'utf8');
+            expect(await deliverPrimarySessionWake({
+                statePath        : codexStatePath,
+                ...codexBinding,
+                recordKey        : codexNormalKey,
+                effectLockOptions: {
+                    now             : () => clock,
+                    isAlive         : pid => alivePids.has(pid),
+                    sleep           : async ms => { clock += ms },
+                    acquireTimeoutMs: 50,
+                    retryIntervalMs : 10
+                },
+                readTarget         : codexProof,
+                send               : async () => ({status: 'not-sent'}),
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            })).toEqual({status: 'pending', reason: 'effect proven not sent'});
+
+            // 2b. Deferred ordinary send + distinct urgent key across a +120_001ms wall-clock jump on Codex.
+            let   releaseCodexOrdinary;
+            let   codexOrdinaryEntered;
+            const codexOrdinaryReady = new Promise(resolve => { codexOrdinaryEntered = resolve });
+            let   codexActive        = 0;
+            let   codexMaxConcurrent = 0;
+            let   codexUrgentSends   = 0;
+
+            clock = 60_000;
+            const codexOrdinaryPromise = deliverPrimarySessionWake({
+                statePath        : codexStatePath,
+                ...codexBinding,
+                recordKey        : codexNormalKey,
+                urgent           : false,
+                effectLockOptions: {
+                    now             : () => clock,
+                    isAlive         : pid => alivePids.has(pid),
+                    sleep           : async ms => { clock += ms },
+                    acquireTimeoutMs: 50,
+                    retryIntervalMs : 10
+                },
+                readTarget: codexProof,
+                send      : async () => {
+                    codexActive++;
+                    codexMaxConcurrent = Math.max(codexMaxConcurrent, codexActive);
+                    codexOrdinaryEntered();
+                    await new Promise(resolve => { releaseCodexOrdinary = resolve });
+                    codexActive--;
+                    return {status: 'not-sent'}
+                },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+
+            await codexOrdinaryReady;
+
+            const tryCodexUrgent = () => deliverPrimarySessionWake({
+                statePath        : codexStatePath,
+                ...codexBinding,
+                recordKey        : codexUrgentKey,
+                urgent           : true,
+                effectLockOptions: {
+                    now             : () => clock,
+                    isAlive         : pid => alivePids.has(pid),
+                    sleep           : async ms => { clock += ms },
+                    acquireTimeoutMs: 40,
+                    retryIntervalMs : 10
+                },
+                readTarget: codexProof,
+                send      : async () => {
+                    codexActive++;
+                    codexMaxConcurrent = Math.max(codexMaxConcurrent, codexActive);
+                    codexUrgentSends++;
+                    codexActive--;
+                    return {status: 'not-sent'}
+                },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+
+            let codexErrBefore = null;
+            try { await tryCodexUrgent() } catch (err) { codexErrBefore = err }
+            expect(codexErrBefore?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
+
+            clock = 60_000 + 120_001;
+            let codexErrAfterJump = null;
+            try { await tryCodexUrgent() } catch (err) { codexErrAfterJump = err }
+            expect(codexErrAfterJump?.code).toBe(OUTBOX_LOCK_TIMEOUT_CODE);
+            expect(codexUrgentSends).toBe(0);
+            expect(codexMaxConcurrent).toBe(1);
+
+            releaseCodexOrdinary();
+            expect(await codexOrdinaryPromise).toEqual({status: 'pending', reason: 'effect proven not sent'});
+            expect(await tryCodexUrgent()).toEqual({status: 'pending', reason: 'effect proven not sent'});
+            expect(codexUrgentSends).toBe(1);
+            expect(codexMaxConcurrent).toBe(1)
         } finally {
             await fs.rm(dir, {recursive: true, force: true});
         }

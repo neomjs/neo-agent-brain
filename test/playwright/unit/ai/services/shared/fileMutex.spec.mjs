@@ -875,6 +875,26 @@ test.describe('ai/services/shared/fileMutex', () => {
         expect(observedLockDescriptor).toMatchObject({pid: 1234, ownerPid: 6000, startedAt: 1500});
         expect(fs.existsSync(lockPath())).toBe(false);
 
+        // 2b. Explicit isHolderStale === false preserves live exclusion even across a wall-clock jump past ttlMs.
+        await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, ownerPid: 6000, token: 'live-authoritative', startedAt: 1000}), 'utf8');
+        let jumpClock = 500_000;
+        let heldErr   = null;
+        try {
+            await withFileMutex(targetPath, async () => 'never', {
+                pid             : 1234,
+                now             : () => jumpClock,
+                sleep           : async ms => { jumpClock += ms },
+                isAlive         : pid => alivePids.has(pid),
+                ttlMs           : 10_000,
+                acquireTimeoutMs: 20,
+                retryIntervalMs : 10,
+                isHolderStale   : (holder, {isAlive}) => Number.isInteger(holder.ownerPid) ? !isAlive(holder.ownerPid) : false
+            })
+        } catch (err) { heldErr = err }
+        expect(heldErr?.code).toBe('FILE_MUTEX_TIMEOUT');
+        expect(JSON.parse(await fsPromises.readFile(lockPath(), 'utf8')).token).toBe('live-authoritative');
+        await fsPromises.unlink(lockPath());
+
         // 3. AbortSignal breaks lock wait immediately with ABORT_ERR.
         await fsPromises.writeFile(lockPath(), JSON.stringify({pid: 9001, startedAt: 1000}), 'utf8');
         const controller = new AbortController();

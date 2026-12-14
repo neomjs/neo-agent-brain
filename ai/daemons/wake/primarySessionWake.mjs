@@ -11,8 +11,6 @@ const UUID     = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const SEAT     = /^@[a-z0-9][a-z0-9-]*$/;
 const FAMILIES = new Set(['codex-desktop', 'antigravity']);
 
-export const DEFAULT_EFFECT_LOCK_TTL_MS = 120_000;
-
 /** @summary Reads the host-owned binding and outstanding ordinary/urgent delivery correlation slots. */
 export async function readPrimarySessionWake({statePath}) {
     try {
@@ -136,8 +134,9 @@ function deliveredResult(attempt) {
  * An `unacknowledged` receipt (the wake started a turn that ended without the hook redeeming it,
  * or an admitted Antigravity idle wake whose finished turn never echoed its private receipt)
  * settles the slot as delivered with `acknowledged: false`, so no later wake waits behind it.
- * The outer `.effect.lock` records the caller's live App `ownerPid` when supplied and reclaims
- * dead-owner or expired-TTL locks under `fileMutex` guarded unlink without preempting live senders.
+ * The outer `.effect.lock` never uses a wall-clock TTL: Codex stays on dead-PID reclaim alone,
+ * while Antigravity records its live App `ownerPid` when supplied and reclaims only dead senders
+ * or dead-App-generation orphans (`!isAlive(holder.ownerPid)`) under `fileMutex` guarded unlink.
  */
 export async function deliverPrimarySessionWake({statePath, seat, generation, family, recordKey, urgent = false,
     ownerPid = null, signal = null, effectLockOptions = {},
@@ -146,18 +145,24 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
         ![readTarget, send, readReceipt, isRecordedDelivered].every(fn => typeof fn === 'function')) {
         return {status: 'pending', reason: 'invalid delivery'}
     }
-    const validOwnerPid = Number.isInteger(ownerPid) && ownerPid > 0 ? ownerPid : null;
+    const isAntigravity = family === 'antigravity';
+    const validOwnerPid = isAntigravity && Number.isInteger(ownerPid) && ownerPid > 0 ? ownerPid : null;
     const effectLock    = {
         ...effectLockOptions,
-        ttlMs        : effectLockOptions.ttlMs ?? DEFAULT_EFFECT_LOCK_TTL_MS,
+        ttlMs: null,
         ...(signal ? {signal} : {}),
-        ...(validOwnerPid ? {holderMetadata: {ownerPid: validOwnerPid}} : {}),
-        isHolderStale: (holder, {isAlive}) =>
-            Number.isInteger(holder.ownerPid) && holder.ownerPid > 0 && !isAlive(holder.ownerPid)
+        ...(isAntigravity ? {
+            ...(validOwnerPid ? {holderMetadata: {ownerPid: validOwnerPid}} : {}),
+            isHolderStale: (holder, {isAlive}) =>
+                Number.isInteger(holder.ownerPid) && holder.ownerPid > 0
+                    ? !isAlive(holder.ownerPid)
+                    : false
+        } : {})
     };
     // The effect mutex serializes send/reconcile callers without blocking the owner lock that
-    // the recipient hook needs. Dead senders, dead-App-generation orphans, and hung holders past
-    // the bounded effect TTL are reclaimed via fileMutex's guarded unlink fence.
+    // the recipient hook needs. Codex relies strictly on dead-PID reclaim; Antigravity also
+    // reclaims proven dead-App-generation orphans via fileMutex's guarded unlink fence, never
+    // preempting a live sender on wall-clock elapsed time.
     return withOutboxLock(`${statePath}.effect`, async () => {
         const phase = await withOutboxLock(statePath, async () => {
             let   state     = await readPrimarySessionWake({statePath});

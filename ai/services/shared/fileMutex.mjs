@@ -41,7 +41,14 @@ function isLockStale(raw, {now, ttlMs, reclaimDeadPid, isAlive, onCorrupt, isHol
     }
 
     if (reclaimDeadPid && !isAlive(holder.pid)) return true;
-    if (typeof isHolderStale === 'function' && isHolderStale(holder, {now, isAlive}) === true) return true;
+
+    if (typeof isHolderStale === 'function') {
+        const holderStale = isHolderStale(holder, {now, isAlive});
+
+        if (holderStale === true)  return true;
+        if (holderStale === false) return false
+    }
+
     if (ttlMs === null) return false;
 
     return Number.isFinite(holder.startedAt)
