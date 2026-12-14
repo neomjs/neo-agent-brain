@@ -413,4 +413,55 @@ export class DiskPressureDefectService extends Base {
     }
 }
 
+/**
+ * @summary Reconciles snapshot-backed disk-pressure defect episodes with isolated WARN fences.
+ * Collaborator getters on `orchestrator` are read lazily only when the matching snapshot signal is present,
+ * so detached-prototype test fixtures do not trigger reactive Neo `#configs` lookups on empty snapshots.
+ * @param {Object} options
+ * @param {Object|null} [options.orchestrator=null] Optional owning Orchestrator instance for lazy collaborator lookup.
+ * @param {Object|null} options.snapshot Written deployment-state snapshot.
+ * @param {Object[]|null} [options.outcomes=[]] Controller outcomes for the snapshot (`null` skips `engineDisk` reconciliation).
+ * @param {String|null} [options.stateDir] Owning orchestrator runtime data directory.
+ * @param {Object|null} [options.diskPressureDefectService] Disk-pressure reconciler.
+ * @param {Function} [options.hasObservationWriteAuthority] Live authority oracle.
+ * @param {Function} [options.publishDefectNote] Mailbox publisher.
+ * @param {Function} [options.writeLog] Orchestrator logger.
+ * @returns {Promise<void>}
+ */
+export async function reconcileSnapshotDefects({
+    orchestrator = null,
+    snapshot,
+    outcomes = [],
+    stateDir,
+    diskPressureDefectService,
+    hasObservationWriteAuthority,
+    publishDefectNote,
+    writeLog
+}) {
+    const checkAuthority = hasObservationWriteAuthority
+              ?? (orchestrator ? () => orchestrator.hasObservationWriteAuthority() : null),
+          publish        = publishDefectNote
+              ?? (orchestrator ? note => orchestrator.publishDefectNote(note) : null),
+          log            = writeLog
+              ?? (orchestrator ? (level, message) => orchestrator.writeLog(level, message) : null);
+
+    if (snapshot?.engineDisk && Array.isArray(outcomes)) {
+        const diskService = diskPressureDefectService ?? orchestrator?.diskPressureDefectService ?? null;
+
+        if (diskService && checkAuthority?.()) {
+            try {
+                await diskService.reconcile({
+                    engineDisk                  : snapshot.engineDisk,
+                    outcomes,
+                    stateDir                    : stateDir ?? orchestrator?.dataDir ?? null,
+                    hasObservationWriteAuthority: checkAuthority,
+                    publishDefectNote           : publish
+                });
+            } catch (error) {
+                log?.('WARN', `[Orchestrator] Disk-pressure defect episode reconciliation failed: ${error.message}`);
+            }
+        }
+    }
+}
+
 export default Neo.setupClass(DiskPressureDefectService);

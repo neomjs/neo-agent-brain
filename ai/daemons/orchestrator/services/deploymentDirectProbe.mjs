@@ -103,23 +103,3 @@ export function classifyDirectProbeOutcome(error, {
         }
         : null;
 }
-
-/**
- * @summary Projects an optional `identity-publication` readiness observation from an `mc-server` direct probe.
- * @param {Object|null} endpointProbe Direct endpoint probe outcome.
- * @returns {{ready: Boolean, state: String, code: String|null, planeId: String|null}|null}
- */
-export function projectIdentityPublicationObservation(endpointProbe) {
-    const pub = endpointProbe?.identityPublication;
-
-    if (!pub || typeof pub !== 'object' || typeof pub.ready !== 'boolean') {
-        return null;
-    }
-
-    return {
-        ready  : pub.ready,
-        state  : typeof pub.state === 'string' && pub.state ? pub.state : (pub.ready ? 'available' : 'unavailable'),
-        code   : pub.ready ? null : (typeof pub.code === 'string' && pub.code ? pub.code : 'publication-unavailable'),
-        planeId: typeof endpointProbe.plane?.id === 'string' && endpointProbe.plane.id ? endpointProbe.plane.id : null
-    };
-}

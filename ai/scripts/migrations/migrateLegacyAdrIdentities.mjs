@@ -36,10 +36,6 @@ import {
     REVIEWED_41_ADR_MIGRATION_MANIFEST
 } from './adrMigrationManifest.mjs';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
-import {
-    assertIdentityPublicationAbsent,
-    runWithIdentityPublicationPreserved
-} from '../../graph/identityPublicationProtection.mjs';
 
 /**
  * @module ai/scripts/migrations/migrateLegacyAdrIdentities
@@ -1052,7 +1048,6 @@ export function restoreAdrMigrationBackup({
         canonicalKeys = new Set(manifestIds.map(e => e.canonicalKey));
 
     db.transaction(() => {
-        assertIdentityPublicationAbsent(db);
         ensureMigrationTables(db);
         const deleteEdgeStmt = db.prepare('DELETE FROM Edges WHERE id = ?');
         for (const edge of db.prepare('SELECT id, source, target FROM Edges').all()) {
@@ -1078,7 +1073,6 @@ export function restoreAdrMigrationBackup({
             upsertEdgeStmt.run(edge.id, edge.source, edge.target, edge.type, edge.data);
         }
         db.prepare('DELETE FROM AdrIdentityMigrationJournal').run();
-        assertIdentityPublicationAbsent(db);
     }).immediate();
 
     let
@@ -1335,7 +1329,7 @@ export async function migrateLegacyAdrIdentities({
                 rewrittenEdgesCount = 0,
                 mergedEdgesCount    = 0;
 
-            runWithIdentityPublicationPreserved(db, () => {
+            db.transaction(() => {
                 const
                     getNodeStmt    = db.prepare('SELECT id, data FROM Nodes WHERE id = ?'),
                     upsertNodeStmt = db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)'),
@@ -1508,7 +1502,7 @@ export async function migrateLegacyAdrIdentities({
                         upsertEdgeStmt.run(newEdgeId, newSource, newTarget, row.type, JSON.stringify(newEdgeData));
                     }
                 }
-            });
+            }).immediate();
 
             for (const repo of Object.values(cutRepositories)) registerSharedForgeRepository(repo);
             hydrateAdrAdmissionRecords(admissionRecords, {replaceExisting: true});

@@ -25,72 +25,19 @@ import {
     resolveIdentityForFamily,
     revalidationSweep
 } from '../../../../../../ai/scripts/lifecycle/revalidationSweep.mjs';
-import {compileFoundingFamilySeed} from '../../../../../../ai/graph/identityFoundingSeed.mjs';
-import {familyMembershipKey}       from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
-
-const TARGET = {planeId: 'revalidation-sweep-fixture', dataRoot: '/fixture/revalidation-sweep'};
 
 /**
- * @summary Builds a coherent admitted-family observation (`{source, members}`) matching the
+ * @summary Builds a coherent Option D tenant-roster observation (`{source, members}`) matching the
  * live member population without importing or falling back to `identityRoots.mjs`.
  */
 function buildQualifiedObservation(entries = []) {
     const
-        withSubject = entries.map((entry, index) => ({
-            ...entry,
-            subject: {
-                authProvider   : 'github',
-                providerBaseUrl: 'https://api.github.com',
-                providerUserId : String(entry.providerUserId ?? (1000 + index))
-            }
-        })),
-        founding = compileFoundingFamilySeed({
-            identities: withSubject.map(entry => ({
-                id        : entry.id,
-                type      : 'AgentIdentity',
-                properties: {accountType: 'agent', modelFamily: entry.family}
-            })),
-            subjects: withSubject.map(entry => ({
-                identityKey: entry.id,
-                subject    : entry.subject
-            }))
-        }),
-        revision = 1 + withSubject.length,
-        subjects = withSubject.map((entry, index) => {
-            const binding = {
-                subject    : {...entry.subject, providerUsername: entry.id.replace(/^@/, '')},
-                seatId     : `seat-${entry.subject.providerUserId}`,
-                incarnation: `inc-${entry.subject.providerUserId}`
-            };
-            const bindingId = familyMembershipKey({planeId: TARGET.planeId, ...binding});
-            return {
-                subject           : entry.subject,
-                membershipRevision: 1,
-                admissionRevision : 1,
-                bindings          : [{bindingId, binding, currentSeatId: binding.seatId}],
-                source            : {
-                    baselineSince: 10,
-                    revision,
-                    memberships : [{bindingId, since: 10, until: null}],
-                    declarations: [{
-                        admissionId      : `admission-${entry.subject.providerUserId}`,
-                        bindingId,
-                        operatorPrincipal: 'operator',
-                        since            : 10,
-                        revision         : 2 + index,
-                        family           : entry.family,
-                        model            : null
-                    }],
-                    corrections: []
-                }
-            };
-        }),
-        subjectBindings = withSubject.map(entry => ({
+        seats = entries.map((entry, index) => ({
             identityId    : entry.id,
-            subject       : entry.subject,
-            formerBaseUrls: []
+            providerUserId: String(entry.providerUserId ?? (1000 + index)),
+            initialFamily : entry.family
         })),
-        members = withSubject.map(entry => ({
+        members = entries.map(entry => ({
             id        : entry.id,
             type      : 'AgentIdentity',
             properties: {
@@ -102,29 +49,10 @@ function buildQualifiedObservation(entries = []) {
 
     return {
         source: {
-            state: 'available',
-            subjectBindings,
-            snapshot: {
-                version           : 1,
-                target            : TARGET,
-                revision,
-                baselineSince     : 10,
-                founding,
-                foundingRevision  : 1,
-                foundingProvenance: {
-                    sourceRevision: 'reviewed-fixture',
-                    installedAt   : 1,
-                    issuer        : 'fixture-fleet',
-                    lineageHead   : 'identity-family-lineage-head-' + 'a'.repeat(64)
-                },
-                counts: {
-                    subjects        : subjects.length,
-                    admittedSubjects: subjects.length,
-                    memberships     : subjects.length,
-                    declarations    : subjects.length,
-                    corrections     : 0
-                },
-                subjects
+            state : 'available',
+            roster: {
+                version: 1,
+                seats
             }
         },
         members
@@ -289,12 +217,12 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
 
             try {
                 resolveIdentityForFamily('claude', {
-                    source : {state: 'unavailable', code: 'publication-restore-fenced'},
+                    source : {state: 'unavailable', code: 'tenant-roster-missing'},
                     members: context.members
                 });
-                expect.unreachable('Expected publication-restore-fenced');
+                expect.unreachable('Expected tenant-roster-missing');
             } catch (error) {
-                expect(error.code).toBe('publication-restore-fenced');
+                expect(error.code).toBe('tenant-roster-missing');
             }
 
             try {
@@ -482,13 +410,13 @@ test.describe('Neo.ai.scripts.revalidationSweep', () => {
                 family      : 'gemini',
                 since       : '2026-05-18T00:00:00.000Z',
                 dryRun      : true,
-                familySource: {state: 'unavailable', code: 'publication-not-provisioned'},
+                familySource: {state: 'unavailable', code: 'tenant-roster-unconfigured'},
                 members     : buildStandardRosterContext().members,
                 io          : {
                     searchIssues: () => { searched = true; return []; },
                     postComment : () => {}
                 }
-            })).rejects.toMatchObject({code: 'publication-not-provisioned'});
+            })).rejects.toMatchObject({code: 'tenant-roster-unconfigured'});
             expect(searched).toBe(false);
         });
     });

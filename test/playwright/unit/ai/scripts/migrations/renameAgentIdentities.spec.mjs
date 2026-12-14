@@ -33,10 +33,6 @@ import {
     createIdentityStateNode,
     validateEraChain
 } from '../../../../../../ai/graph/identitySchema.mjs';
-import {
-    bindAtFirstAdmission,
-    readIdentityBinding
-} from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 
 /**
  * @summary Creates the SQLite graph schema the identity rename runner migrates, with the production
@@ -424,127 +420,6 @@ test.describe('ai/scripts/migrations/renameAgentIdentities', () => {
                 userId             : 'neo-opus-ada'
             }
         });
-    });
-
-    test('retains protected history and historical endpoints while ordinary routing and compound copies converge', () => {
-        const db = new Database(':memory:');
-        createGraphSchema(db);
-        try {
-            const old = '@neo-gpt', next = '@neo-gpt-euclid', compound = 'identity-state-@neo-gpt';
-            insertNode(db, {id: old, user_id: 'neo-gpt', data: {id: old, label: 'AgentIdentity',
-                properties: {githubLogin: old, userId: 'neo-gpt'}}});
-            insertNode(db, {id: compound, data: {id: compound, label: 'IdentityState', identityKey: old,
-                properties: {author: old}}});
-            insertNode(db, {id: 'MESSAGE:ordinary', data: {id: 'MESSAGE:ordinary', label: 'MESSAGE',
-                properties: {author: old}}});
-            insertNode(db, {id: 'identity-family-history', data: {id: 'identity-family-history',
-                label: 'IDENTITY_FAMILY_EPISODE', properties: {identityKey: old, author: old, family: 'gpt'}}});
-            for (const [id, target, type] of [
-                ['history-root', old, 'IDENTITY_FAMILY_PROVENANCE'],
-                ['history-compound', compound, 'IDENTITY_FAMILY_PROVENANCE'],
-                ['ordinary-root', old, 'DELIVERED_TO'],
-                ['ordinary-compound', compound, 'MENTIONS']
-            ]) {
-                const source = id.startsWith('history-') ? 'identity-family-history' : 'MESSAGE:ordinary';
-                insertEdge(db, {id, source, target, type, data: {id, source, target, type, properties: {author: old}}});
-            }
-            const retained = () => ({
-                nodes: db.prepare('SELECT * FROM Nodes WHERE id IN (?, ?, ?) ORDER BY id').all(old, compound, 'identity-family-history'),
-                edges: db.prepare("SELECT * FROM Edges WHERE id LIKE 'history-%' ORDER BY id").all()
-            }), before = retained();
-            runGraphMigration(db, false);
-            expect(retained()).toEqual(before);
-            runGraphMigration(db, true);
-            expect(retained()).toEqual(before);
-            expect(JSON.parse(db.prepare('SELECT data FROM Nodes WHERE id = ?').get(next).data).properties.formerLogins).toContain(old);
-            expect(JSON.parse(db.prepare('SELECT data FROM Nodes WHERE id = ?').get('MESSAGE:ordinary').data).properties.author).toBe(next);
-            for (const [id, target] of [['ordinary-root', next], ['ordinary-compound', 'identity-state-@neo-gpt-euclid']]) {
-                const row = db.prepare('SELECT * FROM Edges WHERE id = ?').get(id);
-                expect(row.target).toBe(target);
-                expect(JSON.parse(row.data).target).toBe(target);
-            }
-            expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-            const settled = db.prepare('SELECT * FROM Nodes ORDER BY id').all();
-            runGraphMigration(db, true);
-            expect(retained()).toEqual(before);
-            expect(db.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(settled);
-        } finally { db.close(); }
-    });
-
-    test('a protected destination refuses the whole apply and rolls back an earlier ordinary rename', () => {
-        const db = new Database(':memory:');
-        createGraphSchema(db);
-        try {
-            for (const id of ['@neo-opus-4-7', '@neo-gpt']) {
-                insertNode(db, {id, data: {id, label: 'AgentIdentity', properties: {githubLogin: id, retained: 'source-fact'}}});
-            }
-            const target = '@neo-gpt-euclid';
-            insertNode(db, {id: target, data: {id: target, label: 'IDENTITY_FAMILY_FOUNDING', properties: {original: true}}});
-            db.exec(`CREATE TABLE GraphLog (id INTEGER PRIMARY KEY, nodeId TEXT);
-                CREATE TRIGGER fixture_insert AFTER INSERT ON Nodes BEGIN INSERT INTO GraphLog(nodeId) VALUES (NEW.id); END;
-                CREATE TRIGGER fixture_delete AFTER DELETE ON Nodes BEGIN INSERT INTO GraphLog(nodeId) VALUES (OLD.id); END;`);
-            const before = db.prepare('SELECT * FROM Nodes ORDER BY id').all();
-            runGraphMigration(db, false);
-            expect(db.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(before);
-            expect(() => runGraphMigration(db, true))
-                .toThrow(expect.objectContaining({code: 'IDENTITY_PUBLICATION_WRITE_PROTECTED'}));
-            expect(db.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(before);
-            expect(db.prepare('SELECT * FROM GraphLog').all()).toEqual([]);
-            expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-        } finally {db.close();}
-    });
-
-    test('a bound identity keeps its subject under its new id', () => {
-        const db      = new Database(':memory:'),
-              subject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '4004'};
-        createGraphSchema(db);
-        try {
-            insertNode(db, {id: '@neo-gpt', data: {id: '@neo-gpt', label: 'AgentIdentity', properties: {githubLogin: '@neo-gpt'}}});
-            db.transaction(() => bindAtFirstAdmission(db, {subject, identityId: '@neo-gpt', at: 1}))();
-
-            expect(runGraphMigration(db, true).subjectBindingsMoved).toBe(1);
-            expect(readIdentityBinding(db, '@neo-gpt')).toBeNull();
-            expect(readIdentityBinding(db, rewriteNodeId('@neo-gpt'))).toMatchObject(subject);
-        } finally {db.close();}
-    });
-
-    test('a rename that would merge two bound identities rolls the whole apply back', () => {
-        const db     = new Database(':memory:'),
-              target = rewriteNodeId('@neo-gpt');
-        createGraphSchema(db);
-        try {
-            for (const [id, providerUserId] of [['@neo-gpt', '5005'], [target, '5006']]) {
-                insertNode(db, {id, data: {id, label: 'AgentIdentity', properties: {githubLogin: id}}});
-                db.transaction(() => bindAtFirstAdmission(db, {
-                    subject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId}, identityId: id, at: 1
-                }))();
-            }
-            const before = db.prepare('SELECT * FROM Nodes ORDER BY id').all();
-
-            expect(() => runGraphMigration(db, true))
-                .toThrow(expect.objectContaining({code: 'SUBJECT_BINDING_IDENTITY_CLAIMED', identityId: target}));
-            expect(db.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(before);
-            expect(readIdentityBinding(db, '@neo-gpt').providerUserId).toBe('5005');
-        } finally {db.close();}
-    });
-
-    test('an unexpected protected mutation rolls back the entire rename and trigger log', () => {
-        const db = new Database(':memory:');
-        createGraphSchema(db);
-        try {
-            insertNode(db, {id: '@neo-gpt', data: {id: '@neo-gpt', label: 'AgentIdentity', properties: {githubLogin: '@neo-gpt'}}});
-            insertNode(db, {id: 'MESSAGE:ordinary', data: {id: 'MESSAGE:ordinary', label: 'MESSAGE', properties: {author: '@neo-gpt'}}});
-            insertNode(db, {id: 'identity-family-history', data: {id: 'identity-family-history',
-                label: 'IDENTITY_FAMILY_EPISODE', properties: {family: 'gpt'}}});
-            db.exec(`CREATE TABLE GraphLog (id INTEGER PRIMARY KEY, nodeId TEXT);
-                CREATE TRIGGER fixture_log AFTER UPDATE ON Nodes BEGIN INSERT INTO GraphLog(nodeId) VALUES (NEW.id); END;
-                CREATE TRIGGER unexpected_writer AFTER UPDATE ON Nodes WHEN NEW.id = 'MESSAGE:ordinary'
-                BEGIN UPDATE Nodes SET data = json_set(data, '$.properties.family', 'changed') WHERE id = 'identity-family-history'; END;`);
-            const before = db.prepare('SELECT * FROM Nodes ORDER BY id').all();
-            expect(() => runGraphMigration(db, true)).toThrow(/preserv|protected/i);
-            expect(db.prepare('SELECT * FROM Nodes ORDER BY id').all()).toEqual(before);
-            expect(db.prepare('SELECT * FROM GraphLog').all()).toEqual([]);
-        } finally { db.close(); }
     });
 
     test('first-seat pairs rewrite whole handles once: no prefix chaining, siblings and addresses stay, chains resolve, a second pass is a no-op', () => {

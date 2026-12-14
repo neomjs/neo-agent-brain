@@ -33,8 +33,7 @@ import {
     normalizeRawMemoryUserId,
     RAW_MEMORY_NODE_LABEL
 } from '../../services/memory-core/helpers/rawMemoryGraphIdentity.mjs';
-import {isEntryModule}                       from '../../services/shared/isEntryModule.mjs';
-import {runWithIdentityPublicationPreserved} from '../../graph/identityPublicationProtection.mjs';
+import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 const
     PAGE_SIZE            = 2000,
@@ -499,7 +498,7 @@ export function applyRawMemoryIdentityReconciliation(db, plan) {
         deleteEdge = db.prepare('DELETE FROM Edges WHERE id = ?'),
         deleteNode = db.prepare('DELETE FROM Nodes WHERE id = ?');
 
-    runWithIdentityPublicationPreserved(db, () => {
+    db.transaction(() => {
         for (const action of plan.nodeActions) {
             upsertNode.run(action.canonicalId, action.userId, JSON.stringify(action.data))
         }
@@ -517,7 +516,7 @@ export function applyRawMemoryIdentityReconciliation(db, plan) {
         }
 
         plan.nodeActions.forEach(action => deleteNode.run(action.legacyId))
-    });
+    }).immediate();
 
     return {
         nodesMerged   : plan.nodeActions.length,

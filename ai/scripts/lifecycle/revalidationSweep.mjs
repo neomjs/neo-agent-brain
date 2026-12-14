@@ -5,8 +5,8 @@
  * Tier-2 substrate changes that graduate under a benched-family liveness gap
  * carry an `## Unresolved Liveness` entry plus a revalidation trigger. When
  * a benched family reactivates, this sweep resolves the family's current
- * `AgentIdentity` notification targets from Memory Core's qualified admitted
- * family snapshot + protected `SubjectBinding` relation (with zero static
+ * `AgentIdentity` notification targets from the operator-owned Option D tenant
+ * family roster plus live plane member presence (with zero static
  * `identityRoots.mjs` or flat-property fallback), identifies affected artifacts
  * and posts a notification inviting retroactive signal review.
  *
@@ -26,9 +26,13 @@
  * @see .agents/skills/ideation-sandbox/audits/consensus-mandate.md §quorum-rule — Tier-2 rule background
  */
 
-import { execFileSync }                        from 'child_process';
-import { Command }                             from 'commander';
-import { createAdmittedIdentityFamilyResolver } from '../../services/graph/admittedFamilyResolution.mjs';
+import { execFileSync }           from 'child_process';
+import { Command }                from 'commander';
+import {
+    createTenantFamilyResolver,
+    readTenantFamilyRosterSource
+} from '../../services/graph/tenantFamilyRoster.mjs';
+import { createPlaneMailboxClient } from '../../services/fleet/planeMailboxClient.mjs';
 import {
     normalizeAgentIdentity,
     normalizeSeatPlaneTarget,
@@ -113,21 +117,23 @@ export function parseArgs(argv) {
 }
 
 /**
- * @summary Acquires one qualified admitted-family snapshot and the live member participation rows
+ * @summary Acquires the Option D tenant family roster source and the live member participation rows
  * from the explicitly bound remote Memory Core plane (`AiConfig.seat.{planeBase,planeBearer,planeTarget}`),
- * closing and destroying the transient client before returning. Missing configuration, viewer/target
- * mismatch, or source unavailability returns explicit unavailability — never a static-root fallback.
+ * closing the transient client before returning. Missing configuration, viewer/target mismatch, or
+ * source unavailability returns explicit unavailability — never a static-root fallback.
  * @param {Object} [options={}]
+ * @param {String|null} [options.rosterPath] Explicit tenant family roster JSON path (defaults to `AiConfig.auth.tenantFamilyRosterPath`).
  * @param {String|null} [options.planeBase=null] Explicit plane base URL (defaults to `AiConfig.seat.planeBase`).
  * @param {String|null} [options.planeBearer=null] Explicit plane bearer (defaults to `AiConfig.seat.planeBearer`).
  * @param {Array|Object|null} [options.planeTarget=null] Explicit `[planeId, dataRoot]` target (defaults to `AiConfig.seat.planeTarget`).
  * @param {String|null} [options.expectedIdentity=null] Explicit authenticated viewer identity.
- * @param {Function|null} [options.createClient=null] Client constructor seam (defaults to `createIdentityPublicationClient`).
+ * @param {Function|null} [options.createClient=null] Client constructor seam (defaults to `createPlaneMailboxClient`).
  * @param {Function|null} [options.resolveViewer=null] Viewer claim seam (defaults to `resolveFleetViewerClaim`).
  * @param {Function|null} [options.readMembers=null] Optional member-rows reader seam over the proven client.
  * @returns {Promise<{source: Object, members: Object[]|null}>}
  */
 export async function acquireRevalidationFamilyContext({
+    rosterPath       = undefined,
     planeBase        = null,
     planeBearer      = null,
     planeTarget      = null,
@@ -140,21 +146,25 @@ export async function acquireRevalidationFamilyContext({
         resolvedBearer   = planeBearer,
         resolvedTarget   = planeTarget,
         resolvedIdentity = expectedIdentity,
-        clientFactory    = createClient;
+        aiConfig         = null;
 
-    if (resolvedBase === null || resolvedBearer === null || resolvedTarget === null || !clientFactory) {
+    if (rosterPath === undefined || resolvedBase === null || resolvedBearer === null || resolvedTarget === null) {
         await import('neo.mjs/src/Neo.mjs');
         await import('neo.mjs/src/core/_export.mjs');
         await import('neo.mjs/src/manager/Instance.mjs');
-        if (resolvedBase === null || resolvedBearer === null || resolvedTarget === null) {
-            const {default: AiConfig} = await import('../../config.mjs');
-            if (resolvedBase === null)   resolvedBase   = AiConfig.seat.planeBase;
-            if (resolvedBearer === null) resolvedBearer = AiConfig.seat.planeBearer;
-            if (resolvedTarget === null) resolvedTarget = AiConfig.seat.planeTarget;
-        }
-        if (!clientFactory) {
-            ({createIdentityPublicationClient: clientFactory} = await import('../../services/shared/identityPublicationClient.mjs'));
-        }
+        ({default: aiConfig} = await import('../../config.mjs'));
+        if (resolvedBase === null)   resolvedBase   = aiConfig.seat.planeBase;
+        if (resolvedBearer === null) resolvedBearer = aiConfig.seat.planeBearer;
+        if (resolvedTarget === null) resolvedTarget = aiConfig.seat.planeTarget;
+    }
+
+    const source = readTenantFamilyRosterSource({
+        ...(rosterPath !== undefined ? {rosterPath} : {}),
+        ...(aiConfig ? {aiConfig} : {})
+    });
+
+    if (source.state !== 'available') {
+        return Object.freeze({source, members: null});
     }
 
     if (!resolvedIdentity) {
@@ -179,24 +189,27 @@ export async function acquireRevalidationFamilyContext({
         });
     }
 
-    const client = clientFactory({
-        baseUrl         : planeMcpResources(endpoint)['memory-core'].url,
-        credential      : bearer,
-        expectedIdentity: identity,
-        expectedTarget  : target
+    const client = (createClient ?? createPlaneMailboxClient)({
+        baseUrl   : planeMcpResources(endpoint)['memory-core'].url,
+        credential: bearer
     });
 
     try {
-        await client.ready?.();
-        const source = typeof client.readRoutingSnapshot === 'function'
-            ? await client.readRoutingSnapshot()
-            : await client.readSnapshot();
-        if (source?.state !== 'available') {
-            return Object.freeze({source, members: null});
+        if (typeof client.init === 'function') {
+            const bound = await client.init({expectedIdentity: identity, expectedTarget: target});
+            if (!bound?.ok) {
+                return Object.freeze({
+                    source : Object.freeze({state: 'unavailable', code: bound?.blockerCode ?? 'family-source-unavailable'}),
+                    members: null
+                });
+            }
+        } else {
+            await client.ready?.();
         }
+
         const presence = typeof readMembers === 'function'
             ? await readMembers(client)
-            : await client.planeClient?.callTool?.('who_is_online', {verbose: true});
+            : await (client.callTool?.('who_is_online', {verbose: true}) ?? client.planeClient?.callTool?.('who_is_online', {verbose: true}));
 
         if (!Array.isArray(presence?.agents)) {
             return Object.freeze({
@@ -261,15 +274,15 @@ function normalizeMemberIdentity(row) {
  * same-family identity so §6.4 aggregation can collect one family signal without
  * suppressing same-family DEFERRED / VETO pressure. Unavailability fails closed by code
  * instead of falling back to `identityRoots.mjs` or flat node properties.
- * @param {String} family Exact admitted model-family name.
+ * @param {String} family Exact rostered model-family name.
  * @param {Object} [context={}]
- * @param {Object} [context.source] Qualified MC observation `{state, snapshot, subjectBindings}` or unavailability.
+ * @param {Object} [context.source] Qualified Option D tenant-roster source `{state: 'available', roster}` or unavailability.
  * @param {Object[]} [context.members] Live member identity rows `{id, properties: {participationStatus, since}}`.
  * @param {Number|String|Date} [context.observedAt=Date.now()] Evaluation instant.
  * @returns {Object[]} Matching `AgentIdentity` notification targets.
  */
 export function resolveIdentitiesForFamily(family, {source = null, members = null, observedAt = Date.now()} = {}) {
-    const resolver = createAdmittedIdentityFamilyResolver({
+    const resolver = createTenantFamilyResolver({
         source    : source ?? {state: 'unavailable', code: 'family-source-uninitialized'},
         observedAt
     });
