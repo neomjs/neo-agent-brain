@@ -5,8 +5,20 @@ import {
     readTenantFamilyRosterSource,
     validateTenantFamilyRoster
 }                                       from '../graph/tenantFamilyRoster.mjs';
-import {normalizeExpectedPlaneTarget} from './mcpWireParsing.mjs';
-import {isOwnerPrincipal}             from './SeatOperatorRegistryService.mjs';
+import {
+    FAMILY_VOCABULARY_LIMIT,
+    parseSeatFamilyDetailQuery,
+    seatFamilyDetailUnavailable,
+    validateSeatFamilyDetail
+}                                       from './familyAdmittedBindingContract.mjs';
+import {normalizeExpectedPlaneTarget}   from './mcpWireParsing.mjs';
+
+export {
+    FAMILY_VOCABULARY_LIMIT,
+    parseSeatFamilyDetailQuery,
+    seatFamilyDetailUnavailable,
+    validateSeatFamilyDetail
+};
 
 /**
  * @module ai/services/fleet/familyManualAct
@@ -19,16 +31,13 @@ import {isOwnerPrincipal}             from './SeatOperatorRegistryService.mjs';
  * idempotent retry receipts inside the same atomic commit, and validates all relay wire envelopes.
  */
 
-export const FAMILY_VOCABULARY_LIMIT = 128;
-
 const
     FAMILY_NAME_RE         = /^[a-z0-9][a-z0-9._-]{0,63}$/,
+    OWNER_PRINCIPAL_RE     = /^owner:[^:\s]+:[^:\s]+$/,
     POSITIVE_DECIMAL_RE    = /^[1-9][0-9]*$/,
     SAFE_CODE_RE           = /^[a-z0-9][a-z0-9-]{0,63}$/,
     CONTROL_CHAR_RE        = /[\u0000-\u001f\u007f]/u,
-    FORMAT_CHAR_RE         = /[\p{Cc}\p{Cf}]/u,
     MAX_ID_BYTES           = 256,
-    MAX_FAMILY_BYTES       = 256,
     MAX_MODEL_BYTES        = 512,
     MAX_REASON_BYTES       = 2048,
     MAX_AFFECTED_SEATS     = 128,
@@ -91,8 +100,8 @@ function isBoundedText(value, maxBytes, trimmed = true) {
 /** @summary Validates a bounded opaque identifier used across Fleet seat-family wire surfaces. */
 export const isSeatFamilyIdentifier = value => isBoundedText(value, MAX_ID_BYTES, true);
 
-/** @summary Validates a wire-level family label in Detail responses. */
-const isSeatFamilyLabel = value => isBoundedText(value, MAX_FAMILY_BYTES, false) && !FORMAT_CHAR_RE.test(value);
+/** @summary Checks whether a value carries the `owner:<connectionId>:<providerUserId>` principal shape. */
+const isOwnerPrincipal = value => typeof value === 'string' && OWNER_PRINCIPAL_RE.test(value);
 
 /** @summary Validates a canonical Option D family name accepted on manual confirm/correct acts. */
 const isSeatFamilyName = value => typeof value === 'string' && FAMILY_NAME_RE.test(value) && value !== 'unknown';
@@ -150,81 +159,6 @@ function normalizeProviderSubject(raw) {
 
 /** @summary Builds the canonical lookup key for a normalized provider subject. */
 const subjectKey = ({provider, providerBaseUrl, providerUserId}) => `${provider}\0${providerBaseUrl}\0${providerUserId}`;
-
-/** @summary Validates an exact seat Detail query (`{seatId, incarnation, target, includeKnownFamilies?}`). */
-export function parseSeatFamilyDetailQuery(params) {
-    const includeKnownFamilies = isPlainObject(params) && Object.hasOwn(params, 'includeKnownFamilies');
-    const keys                 = includeKnownFamilies ? ['seatId', 'incarnation', 'target', 'includeKnownFamilies'] : ['seatId', 'incarnation', 'target'];
-    if (!hasExactKeys(params, keys) || (includeKnownFamilies && params.includeKnownFamilies !== true) ||
-        !isSeatFamilyIdentifier(params.seatId) || !isSeatFamilyIdentifier(params.incarnation)) return null;
-    const target = params.target === null ? null : normalizeExpectedPlaneTarget(params.target);
-    return params.target === null || target ? {
-        seatId: params.seatId, incarnation: params.incarnation, target, ...(includeKnownFamilies ? {includeKnownFamilies: true} : {})
-    } : null;
-}
-
-/** @summary Produces the closed Detail shape for pending, incomplete, and unavailable reads. */
-export function seatFamilyDetailUnavailable({seatId = null, incarnation = null, target = null, code, state = 'unavailable'}) {
-    return freeze({
-        seatId, incarnation, target, state, code, selection: null, classification: null,
-        affectedSeats    : seatId ? [{seatId, family: null}] : [], affectedSeatCount: seatId ? 1 : 0,
-        activeDeclaration: null, declarationHistory: [], declarationCount: 0,
-        correctionHistory: [], correctionCount: 0, canConfirm: false
-    });
-}
-
-/** @summary Validates a family and nullable attested model on a Detail declaration or amendment. */
-const detailFact = row => isSeatFamilyIdentifier(row.admissionId) && isSeatFamilyLabel(row.family) && isSeatFamilyModel(row.model);
-
-/** @summary Validates a relayed Detail response against the caller's query and exact wire shape. */
-export function validateSeatFamilyDetail(value, query) {
-    const fallback = () => seatFamilyDetailUnavailable({...query, code: 'invalid-family-detail-result'});
-    const keys     = Object.keys(seatFamilyDetailUnavailable({code: null}));
-    const hasVocab = isPlainObject(value) && Object.hasOwn(value, 'knownFamilies');
-    if (hasVocab) keys.push('knownFamilies', 'knownFamilyCount');
-    if (!hasExactKeys(value, keys) || value.seatId !== query.seatId || value.incarnation !== query.incarnation) return fallback();
-    const target = normalizeExpectedPlaneTarget(value.target);
-    if (!target) return fallback();
-    if (query.target && (query.target.planeId !== target.planeId || query.target.dataRoot !== target.dataRoot)) {
-        return seatFamilyDetailUnavailable({...query, code: 'target-mismatch'});
-    }
-
-    const {state, code, selection, classification, affectedSeats, affectedSeatCount, activeDeclaration,
-        declarationHistory, declarationCount, correctionHistory, correctionCount, canConfirm} = value;
-
-    if (['membership-unknown', 'proposed', 'retirement-pending', 'unavailable'].includes(state)) {
-        return !hasVocab && selection === null && safeCode(code, null)
-            ? seatFamilyDetailUnavailable({...query, target, code, state}) : fallback();
-    }
-
-    const amendment   = row => hasExactKeys(row, ['admissionId', 'revision', 'family', 'model']) && detailFact(row) && isNonNegInt(row.revision);
-    const declaration = row => hasExactKeys(row, ['admissionId', 'since', 'family', 'model', 'canCorrect', 'correction']) &&
-        detailFact(row) && isNonNegInt(row.since) && typeof row.canCorrect === 'boolean' &&
-        (row.correction === null || amendment(row.correction));
-    const list = (rows, max, total, valid) => Array.isArray(rows) && rows.length <= max &&
-        isNonNegInt(total) && rows.length === Math.min(total, max) && rows.every(valid);
-    const nullableFamily = family => family === null || isSeatFamilyLabel(family);
-    const needsVocab     = query.includeKnownFamilies === true && canConfirm === true;
-    if (hasVocab !== needsVocab || (hasVocab &&
-        (!list(value.knownFamilies, FAMILY_VOCABULARY_LIMIT, value.knownFamilyCount, isSeatFamilyLabel) ||
-            new Set(value.knownFamilies).size !== value.knownFamilies.length))) return fallback();
-
-    if (code !== null || !['classified', 'unconfirmed-seat', 'ambiguous-seats'].includes(state) || typeof canConfirm !== 'boolean' ||
-        !hasExactKeys(selection, SELECTION_KEYS) || selection.incarnation !== query.incarnation ||
-        !isNonNegInt(selection.admissionRevision) || !isNonNegInt(selection.membershipRevision) || selection.membershipRevision < 1 ||
-        !hasExactKeys(classification, ['state', 'family', 'origin']) ||
-        !['classified', 'unconfirmed-seat', 'ambiguous-seats', 'ambiguous-founders'].includes(classification.state) ||
-        !['admitted', 'founding'].includes(classification.origin) ||
-        (classification.state === 'classified' ? !isSeatFamilyLabel(classification.family) : classification.family !== null) ||
-        !list(affectedSeats, MAX_AFFECTED_SEATS, affectedSeatCount, row => hasExactKeys(row, ['seatId', 'family']) &&
-            isSeatFamilyIdentifier(row.seatId) && nullableFamily(row.family)) || affectedSeats[0]?.seatId !== query.seatId ||
-        (activeDeclaration !== null && !declaration(activeDeclaration)) ||
-        !list(declarationHistory, MAX_HISTORY_ROWS, declarationCount, declaration) ||
-        !list(correctionHistory, MAX_HISTORY_ROWS, correctionCount, row => hasExactKeys(row, ['admissionId', 'targetAdmissionId', 'revision', 'family', 'model']) &&
-            detailFact(row) && isNonNegInt(row.revision) && isSeatFamilyIdentifier(row.targetAdmissionId))) return fallback();
-
-    return freeze(structuredClone(value));
-}
 
 /** @summary Copies only the closed receipt schema, stripping any extras. */
 function sanitizeReceipt(receipt) {
