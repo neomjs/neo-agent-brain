@@ -486,8 +486,21 @@ test.describe('Codex session wake', () => {
             expect(await read()).toEqual({state: 'unknown'});
             await fs.truncate(file, receiptOffset.offset)
         }
-        await fs.appendFile(file, line(ack) + line(sample) + line(end));
-        expect(await read()).toEqual({state: 'turn-sampled', turnId: turn, threadId: id, observedAt: sample.timestamp})
+        const call = (type, turnId = turn) => ({...sample, payload: {type, internal_chat_message_metadata_passthrough: {turn_id: turnId}}});
+        for (const candidate of [
+            call('custom_tool_call_output'), call('custom_tool_call', queueId),
+            {...call('custom_tool_call'), metadata: {...sample.metadata, client_authored: true}},
+            {...call('custom_tool_call'), metadata: {...sample.metadata, sampled_through_sequence: 4}}
+        ]) {
+            await fs.appendFile(file, line(ack) + line(candidate));
+            expect(await read()).toEqual({state: 'unknown'});
+            await fs.truncate(file, receiptOffset.offset)
+        }
+        for (const candidate of [sample, call('function_call'), call('custom_tool_call')]) {
+            await fs.appendFile(file, line(ack) + line(candidate) + line(end));
+            expect(await read()).toEqual({state: 'turn-sampled', turnId: turn, threadId: id, observedAt: sample.timestamp});
+            await fs.truncate(file, receiptOffset.offset)
+        }
     });
 
     test('receipt requires the exact text and a matching queued root turn, not a substring or another turn', async () => {
@@ -525,6 +538,19 @@ test.describe('Codex session wake', () => {
         await fs.appendFile(file, line(start()) + line(message(text)) + context(id) + end('task_complete'));
         expect(await read()).toEqual({state: 'unknown'});
         expect(await read(id)).toEqual({state: 'turn-started', threadId: id, turnId: turn})
+    });
+
+    test('a large compaction after the queued receipt preserves proof and later ambiguity', async () => {
+        const text = `[NEO_WAKE_V1:${queueId}] [WAKE]`, proof = line(start()) + line(message(text)) + line(context(turn));
+        const {receiptOffset} = await readCodexWakeTarget({home, threadId: id});
+        const read = () => readCodexWakeReceipt({home, threadId: id, text, receiptToken: id, receiptOffset});
+        await fs.appendFile(file, proof + line({type: 'compacted', payload: 'x'.repeat(23_390_011)}));
+        expect(await read()).toEqual({state: 'turn-started', threadId: id, turnId: turn});
+        await fs.appendFile(file, proof);
+        await expect(read()).rejects.toThrow('ambiguous');
+        await fs.truncate(file, receiptOffset.offset);
+        await fs.appendFile(file, proof + line({type: 'compacted', payload: 'x'.repeat(32 * 1024 * 1024)}));
+        expect(await read()).toEqual({state: 'unknown'})
     });
 
     test('streams large post-send logs and refuses rotation or incomplete data', async () => {
