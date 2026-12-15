@@ -27,8 +27,8 @@ export async function handleAntigravityWakeHook({event,input,manifestPath,stateD
         const manifest = privateJson(manifestPath);
         const routes   = Object.values(manifest.routes || {}).filter(r => {
             const c = r?.adapterConfig?.primarySession;
-            return r?.harnessTargetMetadata?.adapter === 'primary-session' && c?.family === 'antigravity' &&
-                c.instanceHome === app.instanceHome && c.appBundle === app.appBundle;
+            return r?.harnessTargetMetadata?.adapter === 'primary-session' && (r.admits || 'wake/digest') === 'wake/digest' &&
+                c?.family === 'antigravity' && c.instanceHome === app.instanceHome && c.appBundle === app.appBundle;
         });
         if (routes.length > 1) return reserved ? deny : {};
         if (routes.length === 0) {

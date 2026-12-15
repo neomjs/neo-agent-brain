@@ -1049,12 +1049,46 @@ test.describe('ai/daemons/wake/sessionRotation — the manifest loader', () => {
         }
     };
 
-    test('a rotation route loads only when it names the seat\'s own instance on osascript', async () => {
+    test('a rotation route loads only on instance-addressed osascript or host-admitted antigravity primary-session', async () => {
+        const agyHome = '/agents/neo-gemini-maryam/harness/antigravity';
+        const agyRoute = (configOverrides = {}) => route({
+            agentIdentity        : '@neo-gemini-maryam',
+            harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: agyHome},
+            adapterConfig        : {
+                attemptTimeoutMs: 30_000,
+                primarySession  : {
+                    agentId     : 'neo-gemini-maryam',
+                    family      : 'antigravity',
+                    instanceHome: agyHome,
+                    appBundle   : '/opt/generation/Antigravity.app',
+                    projectId   : '961a1461-1264-4cd1-84ea-0102a3fdbb9c',
+                    projectRoot : '/agents/neo-gemini-maryam/neomjs/neo',
+                    ...configOverrides
+                }
+            }
+        });
+
         await expect(load(route())).resolves.toMatchObject({schemaVersion: 1});
+        await expect(load(agyRoute())).resolves.toMatchObject({schemaVersion: 1});
+        await expect(load(agyRoute({projectId: undefined}))).rejects.toThrow('invalid primary-session admission');
+        await expect(load(agyRoute({projectRoot: undefined}))).rejects.toThrow('invalid primary-session admission');
+        await expect(load(route({
+            agentIdentity        : '@neo-gpt-euclid',
+            harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: '/agents/neo-gpt-euclid/harness/codex-desktop/electron-profile'},
+            adapterConfig        : {
+                attemptTimeoutMs: 30_000,
+                primarySession  : {
+                    agentId     : 'neo-gpt-euclid',
+                    family      : 'codex-desktop',
+                    instanceHome: '/agents/neo-gpt-euclid/harness/codex-desktop',
+                    appBundle   : '/opt/generation/Codex.app'
+                }
+            }
+        }))).rejects.toThrow('invalid primary-session admission');
         await expect(load(route({harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'}})))
-            .rejects.toThrow('only on an instance-addressed osascript route');
+            .rejects.toThrow('only on an instance-addressed osascript or antigravity primary-session route');
         await expect(load(route({harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'seat'}})))
-            .rejects.toThrow('only on an instance-addressed osascript route');
+            .rejects.toThrow('only on an instance-addressed osascript or antigravity primary-session route');
         await expect(load(route({admits: 'session/clear'}))).rejects.toThrow('unsupported envelope type')
     });
 });

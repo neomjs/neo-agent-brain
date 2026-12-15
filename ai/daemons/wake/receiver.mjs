@@ -50,6 +50,7 @@ import {
     ACTIVE_TURN_UNAVAILABLE_REASON,
     hasPrimaryWakeRecipient,
     isBatchCapablePrimaryFamily,
+    isValidPrimarySessionRoute,
     MAX_PRIMARY_WAKE_BATCH_EVENTS,
     MAX_URGENT_SPOOL_CANDIDATES,
     SPOOL_CONTENTION_REASONS,
@@ -63,7 +64,6 @@ import {
 import {readNativeWakeOptIn, readPrivateWakeJson} from './nativeWakeEnrollment.mjs';
 import {withOutboxLock}                           from './outboxLock.mjs';
 import {readPrimarySessionWake}                   from './primarySessionWake.mjs';
-import {hasValidPrimarySessionHookFields, isCanonicalPath} from '../../services/fleet/codexHookLauncher.mjs';
 import {
     SOURCE_EVENTS_HANDLED_REASON,
     WAKE_SETTLE_EVENT_TYPE,
@@ -75,10 +75,6 @@ import {
 export {SOURCE_EVENTS_HANDLED_REASON, WAKE_SETTLE_EVENT_TYPE};
 
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
-
-function isSeatId(value) {
-    return typeof value === 'string' && /^(?!\.{1,2}$)(?!-)[a-z0-9._-]{1,100}$/.test(value)
-}
 
 /**
  * @summary Collects receiver record keys currently bound in a seat's ordinary or urgent primary-session slots.
@@ -294,24 +290,8 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
         )) {
             throw new Error(`Wake receiver route '${subscriptionId}' requires Codex app metadata and adapterConfig.codexBinary`);
         }
-        if (adapter === 'primary-session') {
-            const config = route.adapterConfig?.primarySession,
-                  fields = ['instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot', 'hookNodePath', 'hookModulePath', 'hookLauncherPath'],
-                  seat   = primaryWakeSeatForAddress({family:config?.family,instanceAddress:metadata.instanceAddress,agentId:config?.agentId});
-
-            if (!config || typeof config !== 'object' || Array.isArray(config) ||
-                Object.keys(config).some(key => !fields.includes(key)) ||
-                !['codex-desktop', 'antigravity'].includes(config.family) ||
-                !isCanonicalPath(config.instanceHome) || !isCanonicalPath(config.appBundle) ||
-                !hasValidPrimarySessionHookFields(config) ||
-                !isSeatId(config.agentId) ||
-                !/^@[a-z0-9][a-z0-9-]*$/.test(route.agentIdentity) ||
-                (config.projectRoot !== undefined && !isCanonicalPath(config.projectRoot)) ||
-                (config.projectId !== undefined && (typeof config.projectId !== 'string' || !config.projectId)) ||
-                metadata.addressType !== 'userDataDir' || seat?.instanceHome !== config.instanceHome ||
-                route.admits !== WAKE_DIGEST_EVENT_TYPE) {
-                throw new Error(`Wake receiver route '${subscriptionId}' has invalid primary-session admission`);
-            }
+        if (adapter === 'primary-session' && !isValidPrimarySessionRoute(route, metadata)) {
+            throw new Error(`Wake receiver route '${subscriptionId}' has invalid primary-session admission`);
         }
         if (adapter === 'tmux' && metadata.addressType !== 'webhookUrl') {
             const tmuxSession = metadata.addressType === 'tmuxSession'
@@ -342,14 +322,16 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
         if (route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits)) {
             throw new Error(`Wake receiver route '${subscriptionId}' admits unsupported envelope type '${route.admits}'`);
         }
-        // A rotation types a whole prompt into a window and submits it, so it is never aimed at a window
-        // chosen by app name: the route must name the seat's own instance.
-        if (route.admits === SESSION_ROTATE_EVENT_TYPE && (
-            adapter !== 'osascript' ||
-            !['userDataDir', 'pid'].includes(metadata.addressType) ||
-            typeof metadata.instanceAddress !== 'string' || metadata.instanceAddress.length === 0
+        // A rotation opens a fresh session for one seat: either on an instance-addressed osascript
+        // route or on a host-admitted Antigravity primary-session route validated above.
+        if (route.admits === SESSION_ROTATE_EVENT_TYPE && !(
+            adapter === 'primary-session' || (
+                adapter === 'osascript' &&
+                ['userDataDir', 'pid'].includes(metadata.addressType) &&
+                typeof metadata.instanceAddress === 'string' && metadata.instanceAddress.length > 0
+            )
         )) {
-            throw new Error(`Wake receiver route '${subscriptionId}' admits ${SESSION_ROTATE_EVENT_TYPE} only on an instance-addressed osascript route`);
+            throw new Error(`Wake receiver route '${subscriptionId}' admits ${SESSION_ROTATE_EVENT_TYPE} only on an instance-addressed osascript or antigravity primary-session route`);
         }
     }
 
@@ -600,21 +582,26 @@ export function createWakeReceiver({
                 // adopt the native route, but a native snapshot is never downgraded back to GUI typing.
                 const current   = activeManifest.routes[record.subscriptionId],
                       oldNative = record.route?.harnessTargetMetadata?.adapter === 'primary-session',
-                      newNative = current?.harnessTargetMetadata?.adapter === 'primary-session';
+                      newNative = current?.harnessTargetMetadata?.adapter === 'primary-session',
+                      isRot     = isSessionRotation(record.envelope);
                 if (oldNative || newNative) {
                     if (!current || current.agentIdentity !== record.route?.agentIdentity ||
                         current.agentIdentity !== record.envelope?.agentIdentity ||
                         record.envelope?.subscriptionId !== record.subscriptionId ||
-                        record.envelope?.eventType !== WAKE_DIGEST_EVENT_TYPE || !newNative) {
+                        record.envelope?.eventType !== routeAdmits(current) || !newNative) {
+                        if (isRot && isRotationExpired(record, clock())) {
+                            await watched.transition(record.recordKey, 'pending', 'failed', {
+                                outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: new Date(clock()).toISOString()
+                            });
+                            continue;
+                        }
                         await watched.transition(record.recordKey, 'pending', 'pending', {
-                            deferReason           : 'primary-session-route-unavailable',
-                            holdStartedAt         : null,
-                            lastTranscriptGrowthAt: null
+                            deferReason: 'primary-session-route-unavailable', holdStartedAt: null, lastTranscriptGrowthAt: null
                         });
                         continue;
                     }
                 }
-                if (newNative && isSpoolContended(record)) {
+                if (newNative && !isRot && isSpoolContended(record)) {
                     const seat       = current.agentIdentity,
                           isOrdinary = record.deferReason === 'earlier native wake outstanding',
                           isUrgent   = record.deferReason === 'earlier urgent native wake outstanding',
@@ -627,10 +614,10 @@ export function createWakeReceiver({
                         continue;
                     }
                 }
-                // A rotation waiting on a locked screen stays as it is while the lock holds: no claim, no
-                // write, no log. Its first locked pass recorded the lock and the seat's holder, and the first
-                // pass after the unlock runs every fence again.
-                if (isSessionRotation(record.envelope) && record.deferReason === ROTATION_SCREEN_LOCKED &&
+                // A GUI rotation waiting on a locked screen stays parked while the lock holds; a native
+                // primary-session rotation uses loopback RPC and needs neither focus nor an unlocked screen.
+                const osascriptRotation = isRot && !newNative;
+                if (osascriptRotation && record.deferReason === ROTATION_SCREEN_LOCKED &&
                     !isRotationExpired(record, clock()) && readScreenLocked() === true) {
                     scheduleRotationRetry();
                     continue;
@@ -643,29 +630,26 @@ export function createWakeReceiver({
                 });
                 if (!dispatching) continue;
 
-                // Read once per pass: a locked screen parks the rotation below, after the holder fence.
-                const screenLocked = isSessionRotation(dispatching.envelope) ? readScreenLocked() : null;
+                // Read once per pass for GUI rotations; native rotations never activate a window.
+                const screenLocked = osascriptRotation ? readScreenLocked() : null;
 
-                // A rotation past its deadline is never typed (`rotationDeadline`).
-                if (isSessionRotation(dispatching.envelope) && isRotationExpired(dispatching, clock())) {
+                // A rotation past its deadline is never opened (`rotationDeadline`).
+                if (isRot && isRotationExpired(dispatching, clock())) {
                     await watched.transition(record.recordKey, 'dispatching', 'failed', {
                         outcomeReason     : ROTATION_EXPIRED,
                         dispatchFinishedAt: new Date(clock()).toISOString()
                     });
                     logger.error?.(
-                        `[Wake Receiver] rotation EXPIRED ${record.subscriptionId}: not typed by its hold's end, or ` +
-                        `${ROTATION_MAX_AGE_MS} ms after its accept without a hold; failed without a keystroke`
+                        `[Wake Receiver] rotation EXPIRED ${record.subscriptionId}: not opened by its hold's end, or ` +
+                        `${ROTATION_MAX_AGE_MS} ms after its accept without a hold`
                     );
                     continue;
                 }
 
-                // The holder fence: a rotation's first attempt records which session holds the seat (`null` when
-                // none is readable), and an attempt that finds any other holder, a first one included, fails
-                // without a keystroke. The adapter asks again after its last await, and the script re-reads the
-                // holder right before Cmd+N.
+                // The holder fence: a GUI rotation records which Claude listener session holds the seat.
                 let rotationGuard, rotationHolder;
 
-                if (isSessionRotation(dispatching.envelope)) {
+                if (osascriptRotation) {
                     const identity = dispatching.envelope.agentIdentity,
                           holder   = readSeatHolder(identity),
                           baseline = dispatching.seatHolder === undefined ? holder : dispatching.seatHolder;
@@ -828,8 +812,9 @@ export function createWakeReceiver({
                     // The reason channel lets a terminal failure name its cause without throwing —
                     // throwing would change the retry semantics, and the cause belongs on the record
                     // regardless of how the adapter chose to end.
-                    const native   = dispatching.route?.harnessTargetMetadata?.adapter === 'primary-session';
-                    const metadata = dispatching.route?.harnessTargetMetadata;
+                    const native         = dispatching.route?.harnessTargetMetadata?.adapter === 'primary-session',
+                          nativeRotation = native && isSessionRotation(dispatching.envelope),
+                          metadata       = dispatching.route?.harnessTargetMetadata;
                     if (native) {
                         const config = dispatching.route?.adapterConfig?.primarySession;
                         let enrollment;
@@ -837,11 +822,9 @@ export function createWakeReceiver({
                         catch { /* unavailable enrollment must hold, never fall back */ }
                         if (!enrollment || enrollment.stateDir !== state.stateDir) {
                             await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                                deferReason           : 'primary-session-enrollment-unproven',
-                                holdStartedAt         : null,
-                                lastTranscriptGrowthAt: null,
-                                ...pendingGatePatch
+                                deferReason: 'primary-session-enrollment-unproven', holdStartedAt: null, lastTranscriptGrowthAt: null, ...pendingGatePatch
                             });
+                            if (nativeRotation) scheduleRotationRetry();
                             continue;
                         }
                     }
@@ -881,14 +864,16 @@ export function createWakeReceiver({
                             .map(key => [key, result.recipient[key]]));
                     }
 
-                    if (native && ['pending', 'unknown'].includes(outcome)) {
+                    const nativeRotationTerminal = nativeRotation && (outcome === 'failed' || (outcome === 'unknown' && result?.terminal === true));
+
+                    if (native && !nativeRotationTerminal && ['pending', 'unknown'].includes(outcome)) {
                         const attemptIso   = new Date(clock()).toISOString(),
                               deferReason  = String(result?.reason || 'primary-session-unresolved'),
                               spoolBlocked = SPOOL_CONTENTION_REASONS.includes(deferReason),
                               seat         = dispatching.route.agentIdentity,
                               urgentRecord = isUrgentWakeRecord(dispatching);
 
-                        if (!spoolBlocked) {
+                        if (!spoolBlocked && !nativeRotation) {
                             if (urgentRecord && !urgentBlockerBySeat.has(seat)) {
                                 urgentBlockerBySeat.set(seat, record.recordKey);
                             } else if (!urgentRecord && !normalBlockerBySeat.has(seat)) {
@@ -896,7 +881,7 @@ export function createWakeReceiver({
                             }
                         }
 
-                        const blockedByWake = spoolBlocked
+                        const blockedByWake = spoolBlocked && !nativeRotation
                                   ? (deferReason === 'earlier native wake outstanding'
                                       ? normalBlockerBySeat.get(seat)
                                       : urgentBlockerBySeat.get(seat)) || null
@@ -926,16 +911,15 @@ export function createWakeReceiver({
                             ...(expectedRecipient ? {expectedRecipient} : {}),
                             ...pendingGatePatch
                         });
+                        if (nativeRotation) scheduleRotationRetry();
                         continue;
                     }
 
-                    if (native && (outcome !== 'delivered' || !hasPrimaryWakeRecipient(result?.recipient, {seat:dispatching.route.agentIdentity, recordKey:dispatching.recordKey}))) {
+                    if (native && !nativeRotationTerminal && (outcome !== 'delivered' || !hasPrimaryWakeRecipient(result?.recipient, {seat:dispatching.route.agentIdentity, recordKey:dispatching.recordKey}))) {
                         await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                            deferReason           : 'primary-session-invalid-outcome',
-                            holdStartedAt         : null,
-                            lastTranscriptGrowthAt: null,
-                            ...pendingGatePatch
+                            deferReason: 'primary-session-invalid-outcome', holdStartedAt: null, lastTranscriptGrowthAt: null, ...pendingGatePatch
                         });
+                        if (nativeRotation) scheduleRotationRetry();
                         continue;
                     }
                     if (native && typeof result?.recipientObservedAt === 'string') {

@@ -1865,9 +1865,11 @@ test.describe('FleetManager native wake canary', () => {
                 calls.push(input);
                 return {state: 'ready'}
             };
-            FleetManager.rotationArmFn = async () => null;
+            const rotCalls = [];
+            FleetManager.rotationArmFn = async input => { rotCalls.push(input); return null };
 
             await FleetManager.armSeatWake('seat-a', status);
+            expect(rotCalls[0].primarySession).toBeNull();
             expect(calls[0].primarySession).toEqual({
                 instanceHome  : status.instanceHome, appBundle: '/generation/Codex.app',
                 agentId       : 'seat-a', family: 'codex-desktop', hookNodePath: process.execPath,
@@ -2203,11 +2205,17 @@ test.describe('FleetManager native wake canary', () => {
                 wakeReceiverStateDir    : stateDir,
                 prepareFleetNativeWake  : async () => ({state: 'prepared', completed: ['hooks', 'sidecar']})
             };
+            const rotPrimary = [];
             FleetManager.wakeArmFn     = async ({primarySession}) => ({state: primarySession?.projectId === projectId ? 'ready' : 'unarmed'});
-            FleetManager.rotationArmFn = async () => null;
+            FleetManager.rotationArmFn = async ({primarySession, routeClass}) => {
+                rotPrimary.push({primarySession, routeClass});
+                return primarySession?.projectId === projectId ? {state: 'ready', adapter: 'primary-session'} : null
+            };
 
             const activated = await FleetManager.startAgent('fixture', {activateNativeWake: true, expectedStartedAt: startedAt});
             expect(activated.wakeRoute).toEqual({state: 'ready'});
+            expect(activated.rotationRoute).toEqual({state: 'ready', adapter: 'primary-session'});
+            expect(rotPrimary[0]).toMatchObject({routeClass: 'rotation', primarySession: {family: 'antigravity', projectId, projectRoot: workspace}});
 
             await initializeAntigravityStarts({databasePath, appDataDir, projectId, generation, statePath, stateDir, agentId: 'fixture'});
             await observeAntigravitySessionStart({databasePath, appDataDir, projectId, projectRoot: workspace, generation, statePath, stateDir, agentId: 'fixture', input: {conversationId: olderChat, workspacePaths: [workspace]}});
