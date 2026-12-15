@@ -36,10 +36,33 @@ const SEAT_MARK = '(?:\\p{Extended_Pictographic}[\\p{Extended_Pictographic}\\u{2
 
 /**
  * The mandatory PR-body line naming the authoring seat: `Authored by <Social Name> (…)`, or its `@handle` in place of
- * the name. A {@link SEAT_MARK} before the line or the name is no part of either.
+ * the name. A {@link SEAT_MARK} before the line or the name is no part of either. Neither is Markdown emphasis
+ * (`*`, `_`) wrapping the whole line, as in `*Authored by Ada (…)*`; a quoted line (`> Authored by …`) still names nobody.
+ * The name may keep inline wrappers such as `` `@handle` `` or `**Name**`: {@link unwrapName} strips them.
  * @type {RegExp}
  */
-const AUTHOR_LINE = new RegExp(`^${SEAT_MARK}Authored by\\s+${SEAT_MARK}([^(\\n.]+?)\\s*(?:\\(|\\.|$)`, 'mu');
+const AUTHOR_LINE = new RegExp(`^${SEAT_MARK}[*_]{0,2}Authored by\\s+${SEAT_MARK}([^(\\n.]+?)\\s*(?:\\(|\\.|[*_]+\\s*$|$)`, 'mu');
+
+/**
+ * Inline Markdown characters that may wrap an attributed name.
+ * @type {String}
+ */
+const NAME_WRAPPERS = '`*_';
+
+/**
+ * @summary Strips paired inline Markdown wrappers from an attributed name: `` `@neo-gpt` `` becomes `@neo-gpt`, and
+ * `**Ada**` becomes `Ada`. A wrapper is removed only when the same character opens and closes the name.
+ * @param {String} name
+ * @returns {String}
+ * @private
+ */
+function unwrapName(name) {
+    while (name.length > 1 && name[0] === name.at(-1) && NAME_WRAPPERS.includes(name[0])) {
+        name = name.slice(1, -1).trim()
+    }
+
+    return name
+}
 
 /**
  * Commit status context published by the review-admission mergeability controller.
@@ -282,7 +305,8 @@ function ownerOf(node, identities) {
     }
 
     const
-        name = AUTHOR_LINE.exec(node.body ?? '')?.[1]?.trim(),
+        line = AUTHOR_LINE.exec(node.body ?? '')?.[1]?.trim(),
+        name = line && unwrapName(line),
         seat = !name ? null : name.startsWith('@') ? identities.byLogin(name.slice(1)) : identities.byName(name, login);
 
     return seat ? {kind: 'seat', seat, login} : {kind: 'unowned', seat: null, login}

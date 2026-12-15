@@ -549,6 +549,36 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
         expect(owner('Authored by @neo-gpt-emmy (GPT-6, Codex).', 'contributor')).toEqual({kind: 'outside', seat: null, login: 'contributor'})
     });
 
+    test('a name or a whole author line wrapped in inline Markdown is still that seat\'s, while a quoted or outside line still names nobody', () => {
+        const owner = (line, login = 'neo-gpt-emmy') => normalizePullRequest(node({body: `Outcome.\n\n${line}\n`, login}), identities).owner;
+
+        for (const line of [
+            'Authored by `@neo-gpt-emmy` (Emmy, GPT-6, Codex).',
+            'Authored by `Emmy` (GPT-6, Codex).',
+            'Authored by **Emmy** (GPT-6, Codex).',
+            'Authored by _Emmy_ (GPT-6, Codex).',
+            '*Authored by Emmy (GPT-6, Codex).*',
+            '_Authored by Emmy (GPT-6, Codex)._',
+            '*Authored by Emmy*',
+            '**Authored by `@neo-gpt-emmy` (Emmy, GPT-6, Codex).**',
+            'Authored by 🪡 `Emmy` (GPT-6, Codex).'
+        ]) {
+            expect(owner(line), line).toEqual({kind: 'seat', seat: '@neo-gpt-emmy', login: 'neo-gpt-emmy'})
+        }
+
+        for (const line of [
+            '> Authored by `@neo-gpt-emmy` (Emmy, GPT-6, Codex).',
+            '> *Authored by Emmy (GPT-6, Codex).*',
+            'Authored by `@someone-else` (GPT-6, Codex).',
+            'Authored by `Emmy (GPT-6, Codex).',
+            'Authored by `` (GPT-6, Codex).'
+        ]) {
+            expect(owner(line), line).toEqual({kind: 'unowned', seat: null, login: 'neo-gpt-emmy'})
+        }
+        // an outside account claims no seat by a wrapped handle either
+        expect(owner('Authored by `@neo-gpt-emmy` (GPT-6, Codex).', 'contributor')).toEqual({kind: 'outside', seat: null, login: 'contributor'})
+    });
+
     test('outside and bot authors cannot mint seat ownership via an Authored by <Seat> body line, while registered non-bot seats preserve seat ownership across repository associations (#1008)', () => {
         const
             forgedOutside = {
