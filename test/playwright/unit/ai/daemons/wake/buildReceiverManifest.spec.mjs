@@ -997,5 +997,58 @@ test.describe('buildWakeReceiverManifest — session rotation routes', () => {
         } finally {
             await rm(dir, {force: true, recursive: true})
         }
+    });
+
+    test('Antigravity primary-session SESSION_ROTATE publishes with 30 s floor and coexists with wake/digest (#2443)', () => {
+        const agyHome     = '/agents/neo-gemini-maryam/harness/antigravity',
+              agyInstance = {type: 'userDataDir', address: agyHome},
+              agyConfig   = {
+                  agentId     : 'neo-gemini-maryam',
+                  family      : 'antigravity',
+                  instanceHome: agyHome,
+                  appBundle   : '/opt/generation/Antigravity.app',
+                  projectId   : '961a1461-1264-4cd1-84ea-0102a3fdbb9c',
+                  projectRoot : '/agents/neo-gemini-maryam/neomjs/neo'
+              },
+              wakeSub = {
+                  ...webhookSubscription,
+                  id                   : 'WAKE_SUB:11111111-0000-4000-8000-000000000001',
+                  agentIdentity        : '@neo-gemini-maryam',
+                  trigger              : 'SENT_TO_ME',
+                  harnessTargetMetadata: {adapter: 'primary-session', signingKey: webhookSubscription.harnessTargetMetadata.signingKey}
+              },
+              rotSub = {
+                  ...wakeSub,
+                  id     : 'WAKE_SUB:11111111-0000-4000-8000-000000000002',
+                  trigger: 'SESSION_ROTATE'
+              };
+
+        const step1 = buildWakeReceiverManifest({
+            subscriptions    : [wakeSub],
+            callerIdentity   : '@neo-gemini-maryam',
+            instance         : agyInstance,
+            adapterConfigById: {[wakeSub.id]: {primarySession: agyConfig}}
+        });
+        const step2 = buildWakeReceiverManifest({
+            subscriptions    : [wakeSub, rotSub],
+            existingRoutes   : step1.manifest.routes,
+            callerIdentity   : '@neo-gemini-maryam',
+            instance         : agyInstance,
+            adapterConfigById: {[rotSub.id]: {primarySession: agyConfig}}
+        });
+
+        expect(step2.skipped).toEqual([]);
+        expect(step2.manifest.routes[wakeSub.id].admits).toBe('wake/digest');
+        expect(step2.manifest.routes[rotSub.id].admits).toBe('session/rotate');
+        expect(step2.manifest.routes[rotSub.id].adapterConfig.attemptTimeoutMs).toBe(30_000);
+        expect(step2.manifest.routes[rotSub.id].adapterConfig.primarySession).toEqual(agyConfig);
+
+        // Codex Desktop or Antigravity missing projectId/projectRoot fail closed on SESSION_ROTATE.
+        expect(() => buildWakeReceiverManifest({
+            subscriptions    : [rotSub],
+            callerIdentity   : '@neo-gemini-maryam',
+            instance         : agyInstance,
+            adapterConfigById: {[rotSub.id]: {primarySession: {...agyConfig, projectId: ''}}}
+        })).toThrow(/No deliverable subscriptions/);
     })
 });

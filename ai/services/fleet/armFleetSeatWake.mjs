@@ -60,6 +60,13 @@ export const GUI_ROTATION_DISPATCH = Object.freeze({
 });
 
 /**
+ * Families whose `SESSION_ROTATE` route runs over native `primary-session` transport when enrolled,
+ * never falling back to unmeasured `osascript` keystrokes when unenrolled.
+ * @type {ReadonlyArray<String>}
+ */
+export const PRIMARY_SESSION_ROTATION_FAMILIES = Object.freeze(['antigravity']);
+
+/**
  * The route classes this path arms: the dispatch table each reads and the trigger each subscribes.
  * @type {Object}
  */
@@ -107,7 +114,10 @@ export async function armFleetSeatWake({
 
     if (!routeSpec) throw new Error(`armFleetSeatWake: unknown route class '${routeClass}'`);
 
-    const dispatch = routeClass === 'wake' && primarySession ? {adapter: 'primary-session'} : routeSpec.dispatchTable[agent?.harnessType];
+    const supportsPrimary = routeClass === 'wake'
+        ? ['codex-desktop', 'antigravity'].includes(agent?.harnessType)
+        : routeClass === 'rotation' && PRIMARY_SESSION_ROTATION_FAMILIES.includes(agent?.harnessType);
+    const dispatch = primarySession && supportsPrimary ? {adapter: 'primary-session'} : routeSpec.dispatchTable[agent?.harnessType];
 
     if (!dispatch) return null;
 
@@ -116,9 +126,10 @@ export async function armFleetSeatWake({
     if (!address) {
         return {state: 'unarmed', reason: 'the seat has no launched profile to address'}
     }
-    if (primarySession && (routeClass !== 'wake' || primarySession.family !== agent.harnessType ||
+    if (primarySession && (!supportsPrimary || primarySession.family !== agent.harnessType ||
         primarySession.agentId !== agent.id || primarySession.instanceHome !== instanceHome ||
-        !['codex-desktop', 'antigravity'].includes(agent.harnessType))) {
+        (routeClass === 'rotation' && (typeof primarySession.projectId !== 'string' || !primarySession.projectId ||
+            typeof primarySession.projectRoot !== 'string' || !primarySession.projectRoot)))) {
         return {state: 'unarmed', reason: 'primary-session host admission is incomplete or inconsistent'}
     }
 
@@ -234,9 +245,10 @@ export async function armFleetSeatWake({
         if (!published.armed) return unarmed(published.reason);
 
         // `armed` speaks for every route the seat owns; `ready` is a claim about this one.
+        const nativeWake = Boolean(primarySession && routeClass === 'wake');
         result = published.subscriptionIds?.includes(subscriptionId)
-            ? {state: 'ready', reason: primarySession ? 'route published; recipient not yet witnessed' : null, ...route, subscriptionId,
-                ...(primarySession ? {recipientState: 'unknown'} : {})}
+            ? {state: 'ready', reason: nativeWake ? 'route published; recipient not yet witnessed' : null, ...route, subscriptionId,
+                ...(nativeWake ? {recipientState: 'unknown'} : {})}
             : unarmed(`the publish carried no route for ${subscriptionId}`)
     } catch (error) {
         return {

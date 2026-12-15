@@ -43,6 +43,7 @@ import {
     isSpoolPointerActive,
     isUrgentWakeRecord,
     NATIVE_DISPATCH_REASONS,
+    primaryRotationSpoolPath,
     primaryWakeSpoolPath,
     readWakeRecord,
     ROOT_START_CHANGED,
@@ -50,6 +51,12 @@ import {
     STALLED_ACTIVE_TURN_REASON,
     urgentPrimaryWakeSpoolPath
 } from './primaryWakeSpool.mjs';
+import {
+    isSessionRotation,
+    routeAdmits,
+    SESSION_ROTATE_EVENT_TYPE,
+    WAKE_DIGEST_EVENT_TYPE
+} from './sessionRotation.mjs';
 import {TERMINAL_STATES, WakeReceiverState}                      from './receiverState.mjs';
 import {observePrimaryWakeSelection}                             from './primaryWakeSelection.mjs';
 import {readPrivateWakeJson as readPrivate, readNativeWakeOptIn} from './nativeWakeEnrollment.mjs';
@@ -173,7 +180,7 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
     if (!enrollment || enrollment.stateDir !== stateDir) return denied;
     const manifest = await readPrivate(manifestPath);
     const routes   = Object.entries(manifest?.routes ?? {}).filter(([,route]) =>
-        route?.harnessTargetMetadata?.adapter === 'primary-session' &&
+        route?.harnessTargetMetadata?.adapter === 'primary-session' && routeAdmits(route) === WAKE_DIGEST_EVENT_TYPE &&
         route.adapterConfig?.primarySession?.agentId === agentId && route.adapterConfig.primarySession.family === family);
     if (routes.length !== 1) return denied;
     const [subscriptionId,route] = routes[0], config = route.adapterConfig.primarySession;
@@ -705,8 +712,71 @@ export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,e
         await antigravity.initializeAntigravityStarts({databasePath:path.join(appDataDir,'conversation_summaries.db'),
             appDataDir,projectId:config.projectId,generation:live.generation,statePath,stateDir,agentId:config.agentId,
             ...(signal ? {signal} : {})});
-        await drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar:{environment,...(signal ? {signal} : {}),...app}})
+        const sidecarContext = {environment,...(signal ? {signal} : {}),...app};
+        if (routeAdmits(route) === SESSION_ROTATE_EVENT_TYPE) {
+            await drainAntigravityRotationRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar:sidecarContext});
+        } else {
+            await drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar:sidecarContext});
+        }
     }
+}
+
+/** @summary Revalidates host route/resident custody and executes one staged Antigravity `session/rotate` record under the seat rotation effect lock. */
+export async function drainAntigravityRotationRecord({state, stateDir, manifestPath, subscriptionId, route, sidecar,
+    inspectResident = observePrimaryWakeResident, antigravityTransport = antigravity,
+    appDataDir = path.join(os.homedir(), '.gemini', 'antigravity'), now = Date.now}) {
+    const config = route?.adapterConfig?.primarySession;
+    if (route?.harnessTargetMetadata?.adapter !== 'primary-session' || routeAdmits(route) !== SESSION_ROTATE_EVENT_TYPE ||
+        config?.family !== 'antigravity' || !config.projectId || !config.projectRoot || !sidecar) return;
+    if ((await readNativeWakeOptIn({manifestPath, agentId: config.agentId, family: config.family}))?.stateDir !== stateDir) return;
+    const current = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
+    if (!current || current.agentIdentity !== route.agentIdentity || current.harnessTargetMetadata?.adapter !== 'primary-session' ||
+        routeAdmits(current) !== SESSION_ROTATE_EVENT_TYPE || !isDeepStrictEqual(current.adapterConfig?.primarySession, config)) return;
+
+    const seat = route.agentIdentity, pointerPath = primaryRotationSpoolPath(stateDir, seat), pointer = await readPrivate(pointerPath);
+    if (!pointer || !isKey(pointer.recordKey)) return;
+    const record = await readWakeRecord(state, pointer.recordKey);
+    if (!record || record.subscriptionId !== subscriptionId || record.route?.agentIdentity !== seat ||
+        record.envelope?.subscriptionId !== subscriptionId || record.envelope?.agentIdentity !== seat ||
+        !isSessionRotation(record.envelope) || !['pending', 'dispatching'].includes(record.state)) return;
+
+    const statePath = statePathFor(stateDir, seat), attemptPath = statePath + '.rotate.json',
+          databasePath = path.join(appDataDir, 'conversation_summaries.db'),
+          ownerPid = Number.isInteger(sidecar.appPid) && sidecar.appPid > 0 ? sidecar.appPid : null,
+          effectLock = {
+              ttlMs: null, ...(sidecar.signal ? {signal: sidecar.signal} : {}), ...(ownerPid ? {holderMetadata: {ownerPid}} : {}),
+              isHolderStale: (holder, {isAlive}) => Number.isInteger(holder.ownerPid) && holder.ownerPid > 0 ? !isAlive(holder.ownerPid) : false
+          };
+
+    await fs.mkdir(path.dirname(statePath), {recursive: true, mode: 0o700});
+    return withOutboxLock(`${statePath}.rotate.effect`, async () => {
+        const writeStatus = reason => writeFileAtomic(pointerPath + '.status', JSON.stringify({recordKey: record.recordKey, subscriptionId, reason}), {mode: 0o600, fsync: true});
+        const writeResult = async payload => {
+            await writeFileAtomic(pointerPath + '.result', JSON.stringify({recordKey: record.recordKey, subscriptionId, ...payload}), {mode: 0o600, fsync: true});
+            await fs.rm(pointerPath + '.status', {force: true});
+        };
+        const live = await inspectResident(config).catch(() => null);
+        if (!live || live.pid !== sidecar.appPid || live.startedAt !== sidecar.appStart ||
+            live.workspaceRoot !== config.projectRoot || sidecar.instanceHome !== config.instanceHome || sidecar.appBundle !== config.appBundle) {
+            return writeStatus('native-recipient:resident-unavailable');
+        }
+        if (!isDeepStrictEqual((await readPrivate(manifestPath))?.routes?.[subscriptionId], current)) return writeStatus('native-recipient:awaiting-readiness');
+
+        const outcome = await antigravity.executeAntigravitySessionRotation({
+            record, config, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs: resolveClockMs(now),
+            readPriorAttempt: () => readPrivate(attemptPath),
+            writeAttempt    : payload => writeFileAtomic(attemptPath, JSON.stringify(payload), {mode: 0o600, fsync: true}),
+            transport       : antigravityTransport
+        });
+        if (outcome.status === 'delivered') {
+            const {generation, threadId, nonce, observedAt} = outcome.attempt;
+            return writeResult({status: 'delivered', recipient: {seat, generation, threadId, recordKey: record.recordKey, nonce}, recipientObservedAt: observedAt});
+        }
+        if (outcome.status === 'failed' || outcome.status === 'unknown') {
+            return writeResult({status: outcome.status, terminal: true, outcomeReason: outcome.outcomeReason});
+        }
+        return writeStatus(NATIVE_DISPATCH_REASONS.includes(outcome.reason) ? outcome.reason : 'native-recipient:awaiting-readiness');
+    }, effectLock);
 }
 
 /** @summary Revalidates the host route, drains urgent spool pointers before ordinary ones, persists `.status` `holdStartedAt`, and publishes correlated receipt fields. */
@@ -975,7 +1045,8 @@ export function startFleetPrimaryWakePump({manifestPath,verifyCodexRoute = async
                 const manifest = await readPrivate(manifestPath);
                 for (const [subscriptionId,route] of Object.entries(manifest?.routes ?? {})) {
                     const config = route?.adapterConfig?.primarySession;
-                    if (config?.family !== 'codex-desktop' || route.harnessTargetMetadata?.adapter !== 'primary-session') continue;
+                    if (config?.family !== 'codex-desktop' || route.harnessTargetMetadata?.adapter !== 'primary-session' ||
+                        routeAdmits(route) !== WAKE_DIGEST_EVENT_TYPE) continue;
                     try {
                         const enrollment = await readNativeWakeOptIn({manifestPath,agentId:config.agentId,family:config.family});
                         if (!enrollment) continue;

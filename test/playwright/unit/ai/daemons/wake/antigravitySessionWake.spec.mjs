@@ -38,7 +38,13 @@ import {
     handleAntigravityPreInvocation,
     stageAntigravityLaunchCensus,
     bindAntigravityLaunchGeneration,
-    cleanupAntigravityLaunchCensus
+    cleanupAntigravityLaunchCensus,
+    parseAntigravityLoopbackOrigin,
+    readAntigravityLastRunModel,
+    listAntigravityProjectRoots,
+    createAntigravityConversation,
+    findAntigravityRotatedConversation,
+    registerAntigravityRotatedRoot
 } from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
 import {WakeReceiverState}                                                            from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {consumeNativeWakePrompt, dispatchAntigravitySidecarRecords, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
@@ -1399,5 +1405,148 @@ test('Antigravity starts and launch locks reclaim dead-ownerPid orphans so reope
         })).rejects.toMatchObject({code: 'OUTBOX_LOCK_TIMEOUT'});
     } finally {
         fs.rmSync(dir, {recursive: true, force: true})
+    }
+});
+
+test('Antigravity native rotation primitives validate loopback origin, read last-run model, create/reconcile conversations, and register rotated roots (#2443)', async () => {
+    expect(parseAntigravityLoopbackOrigin('127.0.0.1:5387')).toBe('http://127.0.0.1:5387');
+    expect(parseAntigravityLoopbackOrigin('https://localhost:6443/')).toBe('https://localhost:6443');
+    expect(parseAntigravityLoopbackOrigin('[::1]:8080')).toBe('http://[::1]:8080');
+    expect(parseAntigravityLoopbackOrigin('http://example.com:5387')).toBeNull();
+    expect(parseAntigravityLoopbackOrigin('127.0.0.1:5387/')).toBeNull();
+    expect(parseAntigravityLoopbackOrigin('127.0.0.1:70000')).toBeNull();
+
+    const root         = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rotate-prims-'));
+    const appDataDir   = path.join(root, 'appdata');
+    const stateDir     = path.join(root, 'state');
+    const databasePath = path.join(appDataDir, 'conversation_summaries.db');
+    const oldId        = '11111111-1111-4111-8111-111111111111';
+    const newId        = '22222222-2222-4222-8222-222222222222';
+    const forkId       = '33333333-3333-4333-8333-333333333333';
+    const logDir       = path.join(appDataDir, 'brain', oldId, '.system_generated', 'logs');
+    fs.mkdirSync(logDir, {recursive: true});
+    fs.mkdirSync(path.join(stateDir, 'primary-sessions'), {recursive: true});
+
+    const db = new Database(databasePath);
+    try {
+        db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, project_id TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, killed INTEGER, source TEXT, status TEXT)');
+        prepareFixtureDb(db);
+        const nowMs = Date.now();
+        insertFixture(db, oldId,  'proj-maryam', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', nowMs - 60_000);
+        insertFixture(db, forkId, 'proj-maryam', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', nowMs - 10_000, oldId);
+
+        const transcriptFile = path.join(logDir, 'transcript.jsonl');
+        fs.writeFileSync(transcriptFile, [
+            JSON.stringify({step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(nowMs - 60_000).toISOString()}),
+            JSON.stringify({step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', model: 'gemini-4-carbon-high'}),
+            JSON.stringify({step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', model: 'gemini-4-neon-xhigh'}),
+            JSON.stringify({step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', model: 'ignored-system'})
+        ].join('\n') + '\n');
+        expect(readAntigravityLastRunModel({appDataDir, threadId: oldId})).toBe('gemini-4-neon-xhigh');
+        expect(readAntigravityLastRunModel({appDataDir, threadId: newId})).toBeNull();
+
+        const listedRoots = listAntigravityProjectRoots({databasePath, projectId: 'proj-maryam', appDataDir});
+        expect(listedRoots.map(r => r.threadId)).toEqual([oldId]);
+
+        const requests = [];
+        const env      = {ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'csrf-secret-1'};
+        const created  = await createAntigravityConversation({
+            projectId  : 'proj-maryam',
+            model      : 'gemini-4-neon-xhigh',
+            prompt     : '/context-recovery fresh session',
+            tags       : ['neo-session-rotate', 'neo-rotate:abc'],
+            environment: env,
+            fetchFn    : async (url, init) => {
+                requests.push({url, headers: init.headers, body: JSON.parse(init.body)});
+                return {ok: true, status: 200, json: async () => ({conversation: {id: newId, metadata: {projectId: 'proj-maryam'}, state: {runState: 'RUN_STATE_RUNNING'}}})};
+            }
+        });
+        expect(created).toEqual({conversationId: newId, projectId: 'proj-maryam', runState: 'RUN_STATE_RUNNING'});
+        expect(requests[0].url).toBe('http://127.0.0.1:5387/product.v1.ConversationService/CreateConversation');
+        expect(requests[0].headers['x-antigravity-csrf-token']).toBe('csrf-secret-1');
+        expect(requests[0].body).toEqual({
+            projectId: 'proj-maryam',
+            model    : 'gemini-4-neon-xhigh',
+            tags     : ['neo-session-rotate', 'neo-rotate:abc'],
+            prompt   : [{text: '/context-recovery fresh session'}]
+        });
+
+        // Non-loopback refuses before sending CSRF token.
+        let nonLoopbackCalled = false;
+        await expect(createAntigravityConversation({
+            projectId  : 'proj-maryam',
+            model      : 'gemini-4-neon-xhigh',
+            prompt     : 'hi',
+            environment: {ANTIGRAVITY_LS_ADDRESS: 'http://evil.example:5387', ANTIGRAVITY_CSRF_TOKEN: 'csrf-secret-1'},
+            fetchFn    : async () => { nonLoopbackCalled = true; return {ok: true, status: 200, json: async () => ({})} }
+        })).rejects.toMatchObject({code: 'AGY_ROTATE_CAPABILITY'});
+        expect(nonLoopbackCalled).toBe(false);
+
+        // HTTP 403 classifies as definitiveRefusal; HTTP 500 classifies as ambiguous.
+        await expect(createAntigravityConversation({
+            projectId: 'proj-maryam', model: 'gemini-4-neon-xhigh', prompt: 'hi', environment: env,
+            fetchFn  : async () => ({ok: false, status: 403})
+        })).rejects.toMatchObject({code: 'AGY_ROTATE_REFUSED', definitiveRefusal: true, httpStatus: 403});
+        await expect(createAntigravityConversation({
+            projectId: 'proj-maryam', model: 'gemini-4-neon-xhigh', prompt: 'hi', environment: env,
+            fetchFn  : async () => ({ok: false, status: 500})
+        })).rejects.toMatchObject({code: 'AGY_ROTATE_AMBIGUOUS', definitiveRefusal: false, httpStatus: 500});
+
+        // Tag-based ListConversations reconciliation finds only matching top-level project conversation.
+        const reconciled = await findAntigravityRotatedConversation({
+            projectId  : 'proj-maryam',
+            tag        : 'neo-rotate:abc',
+            environment: env,
+            fetchFn    : async () => ({
+                ok  : true,
+                json: async () => ({conversations: [
+                    {id: forkId, metadata: {projectId: 'proj-maryam', parentConversationId: oldId}},
+                    {id: newId,  metadata: {projectId: 'proj-maryam', parentConversationId: ''}}
+                ]})
+            })
+        });
+        expect(reconciled).toEqual({found: true, conversationId: newId});
+
+        // Register rotated root before SQLite flush (deferred), then flush + verify binding + idempotent SessionStart/PreInvocation.
+        const statePath = path.join(stateDir, 'primary-sessions', 'neo-gemini-maryam.json');
+        await initializeAntigravityStarts({databasePath, appDataDir, projectId: 'proj-maryam', generation: '55:start', statePath, baselineAtMs: nowMs - 120_000});
+        const reg = await registerAntigravityRotatedRoot({databasePath, appDataDir, projectId: 'proj-maryam', generation: '55:start', statePath, threadId: newId});
+        expect(reg).toEqual({registered: true, bound: false, threadId: newId});
+
+        insertFixture(db, newId, 'proj-maryam', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', nowMs + 1000);
+        await reconcileAntigravityStarts({databasePath, appDataDir, projectId: 'proj-maryam', generation: '55:start', statePath});
+        expect(latestAntigravityWakeTarget({databasePath, projectId: 'proj-maryam', generation: '55:start', statePath})?.threadId).toBe(newId);
+
+        // Coexistence: SessionStart + PreInvocation hooks still resolve the wake/digest route when a session/rotate route shares manifest.routes.
+        const instanceHome = path.join(root, 'agents', 'neo-gemini-maryam', 'harness', 'antigravity');
+        const appBundle    = path.join(root, 'gen-hash', 'Antigravity.app');
+        const projectRoot  = path.join(root, 'workspace');
+        fs.mkdirSync(instanceHome, {recursive: true});
+        fs.mkdirSync(projectRoot, {recursive: true});
+        fs.writeFileSync(path.join(instanceHome, '.neo-fleet-seat-lease.json'), JSON.stringify({
+            agentId: 'neo-gemini-maryam', harnessType: 'antigravity', pid: 55, pidStartedAt: 'start',
+            cwd: projectRoot, harnessGenerationId: 'gen-hash'
+        }), {mode: 0o600});
+        const manifestPath = path.join(root, 'routes.json');
+        const sharedConfig = {agentId: 'neo-gemini-maryam', family: 'antigravity', instanceHome, appBundle, projectId: 'proj-maryam', projectRoot};
+        fs.writeFileSync(manifestPath, JSON.stringify({
+            schemaVersion: 1,
+            routes       : {
+                'WAKE_SUB:wake': {agentIdentity: '@neo-gemini-maryam', signingKey: 'a'.repeat(64), admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: instanceHome}, adapterConfig: {attemptTimeoutMs: 1000, primarySession: sharedConfig}},
+                'WAKE_SUB:rot' : {agentIdentity: '@neo-gemini-maryam', signingKey: 'b'.repeat(64), admits: 'session/rotate', harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: instanceHome}, adapterConfig: {attemptTimeoutMs: 30000, primarySession: sharedConfig}}
+            }
+        }), {mode: 0o600});
+        const rows = [
+            {pid: 55, ppid: 1, startedAt: 'start', command: `${appBundle}/Contents/MacOS/Antigravity --user-data-dir=${instanceHome}`},
+            {pid: 56, ppid: 55, startedAt: 'start', command: 'node hook'}
+        ];
+        await handleAntigravityWakeHook({
+            event: 'PreInvocation', manifestPath, stateDir, sidecarPid: 56, readRows: () => rows, appDataDir,
+            input: {conversationId: newId, workspacePaths: [projectRoot], invocationNum: 0, lastUserInput: '/context-recovery'}
+        });
+        expect(verifyAntigravityWakeAdmission({databasePath, appDataDir, projectId: 'proj-maryam', threadId: newId, generation: '55:start', statePath})).toEqual({verified: true});
+    } finally {
+        db.close();
+        fs.rmSync(root, {recursive: true, force: true});
     }
 });

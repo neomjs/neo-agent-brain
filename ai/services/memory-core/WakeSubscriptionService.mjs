@@ -1485,8 +1485,8 @@ class WakeSubscriptionService extends Base {
 
         const finalMetadata = this._retireWebCoordinatesForPullBridge({...harnessTargetMetadata});
 
-        if (finalMetadata.adapter === 'primary-session' && trigger !== 'SENT_TO_ME') {
-            throw new Error('primary-session admits only SENT_TO_ME wakes');
+        if (finalMetadata.adapter === 'primary-session' && trigger !== 'SENT_TO_ME' && trigger !== SESSION_ROTATE_TRIGGER) {
+            throw new Error('primary-session admits only SENT_TO_ME or SESSION_ROTATE triggers');
         }
 
         if (harnessTarget === 'a2a-webhook' && !finalMetadata.url) {
@@ -1742,8 +1742,8 @@ class WakeSubscriptionService extends Base {
         if (filters               !== undefined) updated.filters               = filters;
         if (harnessTarget         !== undefined) updated.harnessTarget         = harnessTarget;
         if (harnessTargetMetadata !== undefined) updated.harnessTargetMetadata = this._retireWebCoordinatesForPullBridge({...subscription.harnessTargetMetadata, ...harnessTargetMetadata});
-        if (updated.harnessTargetMetadata?.adapter === 'primary-session' && updated.trigger !== 'SENT_TO_ME') {
-            throw new Error('primary-session admits only SENT_TO_ME wakes');
+        if (updated.harnessTargetMetadata?.adapter === 'primary-session' && updated.trigger !== 'SENT_TO_ME' && updated.trigger !== SESSION_ROTATE_TRIGGER) {
+            throw new Error('primary-session admits only SENT_TO_ME or SESSION_ROTATE triggers');
         }
         this.validateHarnessTargetMetadata(updated.harnessTarget, updated.harnessTargetMetadata || {});
         updated.updatedAt = new Date().toISOString();

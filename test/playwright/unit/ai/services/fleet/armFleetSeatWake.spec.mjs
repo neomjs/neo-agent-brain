@@ -539,10 +539,64 @@ test.describe('armFleetSeatWake — the rotation route class', () => {
         expect(armCalls[0].tuple).toEqual({identity: '@neo-opus-ada', instanceAddress: address.instanceAddress, instanceType: 'userDataDir'})
     });
 
-    test('Claude Desktop arms no wake route, and Codex and Antigravity arm no rotation route until measured', async () => {
+    test('Claude Desktop arms no wake route, and unenrolled Antigravity / Codex arm no rotation route', async () => {
         expect(await arm({agent: CLAUDE_AGENT, instanceHome: CLAUDE_HOME}).result).toBeNull();
         expect(await arm({routeClass: 'rotation'}).result).toBeNull();
         expect(await arm({agent: {...AGENT, harnessType: 'antigravity'}, routeClass: 'rotation'}).result).toBeNull()
+    });
+
+    test('an enrolled Antigravity Start arms one primary-session SESSION_ROTATE route and fails closed on incomplete admission (#2443)', async () => {
+        const agyHome   = '/agents/neo-gemini-maryam/harness/antigravity',
+              agyAgent  = Object.freeze({
+                  id            : 'neo-gemini-maryam',
+                  harnessType   : 'antigravity',
+                  githubUsername: 'neo-gemini-maryam',
+                  mcpTarget     : {kind: 'tenant', tenantId: 'local'}
+              }),
+              agyConfig = {
+                  instanceHome: agyHome,
+                  appBundle   : '/opt/generation/Antigravity.app',
+                  agentId     : agyAgent.id,
+                  family      : 'antigravity',
+                  projectId   : '961a1461-1264-4cd1-84ea-0102a3fdbb9c',
+                  projectRoot : '/agents/neo-gemini-maryam/neomjs/neo'
+              },
+              plane = fakePlane({proof: {ok: true, identity: '@neo-gemini-maryam'}}),
+              run   = arm({agent: agyAgent, instanceHome: agyHome, plane, primarySession: agyConfig, routeClass: 'rotation'});
+
+        expect(await run.result).toEqual({
+            state          : 'ready',
+            reason         : null,
+            adapter        : 'primary-session',
+            addressType    : 'userDataDir',
+            instanceAddress: agyHome,
+            subscriptionId : 'WAKE_SUB:minted'
+        });
+        expect(plane.subscribeCalls()).toEqual([{
+            action               : 'subscribe',
+            trigger              : 'SESSION_ROTATE',
+            filters              : {},
+            harnessTarget        : 'a2a-webhook',
+            harnessTargetMetadata: {adapter: 'primary-session', url: `${RECEIVER}/wake`}
+        }]);
+        expect(run.armCalls[0].adapterConfigById).toEqual({'WAKE_SUB:minted': {primarySession: agyConfig}});
+
+        // Missing projectId/projectRoot fails closed without subscribing.
+        const missingProject = arm({
+            agent         : agyAgent,
+            instanceHome  : agyHome,
+            primarySession: {...agyConfig, projectId: ''},
+            routeClass    : 'rotation'
+        });
+        expect((await missingProject.result).state).toBe('unarmed');
+        expect(missingProject.plane.subscribeCalls()).toHaveLength(0);
+
+        // Codex Desktop rotation stays null even when primarySession is supplied (unsupported for primary-session rotation).
+        const codexRot = arm({
+            primarySession: {instanceHome: HOME, appBundle: '/opt/generation/Codex.app', agentId: AGENT.id, family: 'codex-desktop'},
+            routeClass    : 'rotation'
+        });
+        expect(await codexRot.result).toBeNull();
     });
 
     test('an unknown route class is a programming error, not an unarmed seat', async () => {
