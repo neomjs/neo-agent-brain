@@ -98,7 +98,7 @@
     "dependencies": {
         "@google/generative-ai": "^0.24.1",
         "@modelcontextprotocol/sdk": "^1.32.2",
-        "acorn": "^8.19.0",
+        "acorn": "^8.19.2",
         "ajv": "8.20.0",
         "better-sqlite3": "13.2.0",
         "chromadb": "3.5.0",
@@ -115,7 +115,7 @@
         "neo-agent-skills": "^2.31.6",
         "neo.mjs": "https://github.com/neomjs/neo/archive/18ea8c57cc953f221705da5a0776e2ae293864ed.tar.gz",
         "playwright": "1.66.0",
-        "postcss": "^8.5.34",
+        "postcss": "^8.5.35",
         "protobufjs": "8.8.1",
         "semver": "^7.8.6",
         "smol-toml": "1.9.1",
