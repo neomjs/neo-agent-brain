@@ -27,6 +27,8 @@ export {CODEX_HOOK_ADMISSION_REASONS};
 const run        = promisify(execFile), UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       MAX_HEADER = 1024 * 1024, MAX_TAIL = 4 * 1024 * 1024;
 const HOOK_STATUS = 'Neo Codex wake admission';
+// Compaction can put over 22 MiB in one row. Scan past a match to retain ambiguity detection.
+const MAX_RECEIPT_LINE_BYTES = 32 * 1024 * 1024;
 
 const readPidStart = pid => execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
     encoding: 'utf8', timeout: 1000, env: {LC_ALL: 'C', TZ: 'UTC'}
@@ -535,7 +537,8 @@ function activeTurnReceipt(threadId, turnId, acknowledgement) {
             })) {
                 if (sequence) throw new Error('Codex wake receipt is ambiguous');
                 sequence = metadata.history_sequence
-            } else if (sequence && !observedAt && (p.type === 'function_call' || (p.type === 'message' && p.role === 'assistant')) &&
+            } else if (sequence && !observedAt &&
+                (p.type === 'function_call' || p.type === 'custom_tool_call' || (p.type === 'message' && p.role === 'assistant')) &&
                 Number.isSafeInteger(metadata.sampled_through_sequence) && metadata.sampled_through_sequence >= sequence &&
                 metadata.sampled_through_sequence < metadata.history_sequence && typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) {
                 observedAt = timestamp
@@ -588,7 +591,7 @@ export async function readCodexWakeReceipt({home, threadId, text, receiptOffset,
                 if (chunk[i] !== 10) continue;
                 const part = chunk.subarray(start, i);
                 if (part.length) { pieces.push(part); lineBytes += part.length }
-                if (lineBytes > 8 * 1024 * 1024) return {state: 'unknown'};
+                if (lineBytes > MAX_RECEIPT_LINE_BYTES) return {state: 'unknown'};
                 if (lineBytes) {
                     let record;
                     try { record = JSON.parse(Buffer.concat(pieces, lineBytes).toString('utf8')) } catch { return {state: 'unknown'} }
@@ -619,7 +622,7 @@ export async function readCodexWakeReceipt({home, threadId, text, receiptOffset,
                 pieces = []; lineBytes = 0; start = i + 1
             }
             if (start < length) { const part = chunk.subarray(start); pieces.push(part); lineBytes += part.length }
-            if (lineBytes > 8 * 1024 * 1024) return {state: 'unknown'}
+            if (lineBytes > MAX_RECEIPT_LINE_BYTES) return {state: 'unknown'}
         }
         const after = await handle.stat();
         let current;
