@@ -54,6 +54,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Chroma HTTP heartbeat health probe (`probeChromaHttpHealth`) + TCP port observation (`probeTcpPort`).'
         },
+        'daemons/wake/antigravitySessionWake.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Outbound Antigravity loopback ConversationService RPC transport (`createAntigravityConversation`, `findAntigravityRotatedConversation`).'
+        },
         'daemons/wake/antigravityWakeSidecar.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()'],
