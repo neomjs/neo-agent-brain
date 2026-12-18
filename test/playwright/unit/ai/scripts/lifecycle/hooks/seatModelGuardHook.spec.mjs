@@ -6,10 +6,13 @@ import path            from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 import {
+    ANCESTRY_BUDGET_MS,
     GUARD_DIR,
+    MAX_ANCESTORS,
     MODEL_OK,
     STATE_FILE,
     decideSeatModelGuard,
+    findUserDataDir,
     modelFamily,
     accountSharedWithAnotherSeat,
     readLastRunModel,
@@ -154,6 +157,92 @@ test('an executable named claude-code is no CLI folder, alone or inside a slot',
     expect(resolveUserDataDir('/seat/claude-code-fixed/a/claude-code')).toBe('/seat')
 });
 
+/**
+ * @summary A hook's place in the process tree: a shell below the bundled CLI, below the app, without the
+ * variable Claude Code gives to its Bash tool alone.
+ * @param {String|null} cli The CLI's executable path; `null` for a tree without one.
+ * @returns {{pid: Number, processOf: Function, asked: Number[]}}
+ */
+function tree(cli) {
+    const
+        asked = [],
+        rows  = {40: {ppid: 30, execPath: '/bin/sh'}, 30: {ppid: 20, execPath: cli ?? '/usr/local/bin/claude'}, 20: {ppid: 1, execPath: '/Applications/Claude.app/Contents/MacOS/Claude'}};
+
+    return {asked, pid: 40, processOf: pid => {asked.push(pid); return rows[pid] ?? null}}
+}
+
+test('a live hook has no CLAUDE_CODE_EXECPATH: the CLI above it in the process tree leads to the seat', () => {
+    const
+        {userData, env}                         = seat(),
+        {CLAUDE_CODE_EXECPATH: cli, ...hookEnv} = env,
+        ancestry                                = tree(cli);
+
+    expect(findUserDataDir(hookEnv, ancestry)).toBe(userData);
+    expect(ancestry.asked).toEqual([40, 30]);
+
+    expect(runSeatModelGuard('stop', {transcript_path: transcript(userData, 'claude-opus-5-5')}, hookEnv, ancestry)).toBe(0);
+    expect(readSeatLastRunModel(userData)).toBe('claude-opus-5-5');
+    expect(runSeatModelGuard('prompt', prompt('the partner picked fable'), hookEnv, ancestry)).toBe(2)
+});
+
+test('the process walk fails open and ends: no CLI above, no answer, a loop', () => {
+    const {userData, env} = seat();
+    lastRun(userData, 'claude-opus-5-5');
+
+    const hookEnv = {...env, CLAUDE_CODE_EXECPATH: undefined}, looped = [];
+
+    expect(findUserDataDir(hookEnv, tree(null))).toBeNull();
+    expect(findUserDataDir(hookEnv, {pid: 40, processOf: () => null})).toBeNull();
+    expect(findUserDataDir(hookEnv, {pid: 40, processOf: pid => {looped.push(pid); return {ppid: 40, execPath: '/bin/sh'}}})).toBeNull();
+    expect(looped).toHaveLength(MAX_ANCESTORS);
+    expect(runSeatModelGuard('prompt', prompt('no CLI above'), hookEnv, tree(null))).toBe(0)
+});
+
+test('slow answers share one budget: the walk gives up in time, and the prompt runs', () => {
+    const {userData, env} = seat();
+    lastRun(userData, 'claude-opus-5-5');
+
+    let clock = 0;
+
+    const
+        hookEnv  = {...env, CLAUDE_CODE_EXECPATH: undefined},
+        share    = ANCESTRY_BUDGET_MS / 3,
+        timeouts = [],
+        // Every read answers within its own limit. The CLI is the fourth ancestor.
+        ancestry = {pid: 40, now: () => clock, processOf: (pid, timeout) => {
+            timeouts.push(timeout);
+            clock += share;
+            return {ppid: pid - 1, execPath: pid === 37 ? env.CLAUDE_CODE_EXECPATH : '/bin/sh'}
+        }};
+
+    expect(findUserDataDir(hookEnv, ancestry)).toBeNull();
+    expect(timeouts).toEqual([3 * share, 2 * share, share]);
+    expect(clock).toBe(ANCESTRY_BUDGET_MS);
+    expect(runSeatModelGuard('prompt', prompt('the partner picked fable'), hookEnv, ancestry)).toBe(0)
+});
+
+test('as a process below the bundled CLI, without the variable, stop writes the seat\'s record', () => {
+    // `ps` names the full executable path on macOS, where the seats run; elsewhere it names the bare command.
+    test.skip(process.platform !== 'darwin', 'ps names no executable path here');
+
+    const
+        {userData, env} = seat(),
+        cli             = env.CLAUDE_CODE_EXECPATH,
+        payload         = JSON.stringify({transcript_path: transcript(userData, 'claude-opus-5-5')}),
+        hookEnv         = {...process.env, ...env, HOOK, NODE: process.execPath, PAYLOAD: payload},
+        // The CLI runs a hook's command in a shell and waits for it.
+        runHook         = `process.exit(require('node:child_process').spawnSync('/bin/sh', ['-c', '"$NODE" "$HOOK" stop; exit $?'], {input: process.env.PAYLOAD}).status)`;
+
+    delete hookEnv.CLAUDE_CODE_EXECPATH;
+    fs.mkdirSync(path.dirname(cli), {recursive: true});
+    fs.symlinkSync(process.execPath, cli);
+
+    const run = spawnSync(cli, ['-e', runHook], {env: hookEnv, encoding: 'utf8', timeout: 20_000});
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(readSeatLastRunModel(userData)).toBe('claude-opus-5-5')
+});
+
 test('the record counts only when its cliSessionId joins the hook session and its id is a host session id', () => {
     const {userData} = seat();
 
@@ -283,7 +372,7 @@ test('fails open: a first session, a CLI seat, a missing record and a missing en
 
     lastRun(userData, 'claude-opus-5-5');
     expect(runSeatModelGuard('prompt', prompt('cli'), {...env, CLAUDE_CODE_ENTRYPOINT: 'cli'})).toBe(0);
-    expect(runSeatModelGuard('prompt', prompt('no exec path'), {...env, CLAUDE_CODE_EXECPATH: undefined})).toBe(0);
+    expect(runSeatModelGuard('prompt', prompt('no exec path'), {...env, CLAUDE_CODE_EXECPATH: undefined}, tree(null))).toBe(0);
     expect(runSeatModelGuard('prompt', prompt('no host id'), {...env, CLAUDE_CODE_HOST_SESSION_ID: undefined})).toBe(0);
     expect(runSeatModelGuard('prompt', {session_id: 'someone-else', prompt: 'x'}, env)).toBe(0);
     expect(runSeatModelGuard('prompt', null, env)).toBe(0);
