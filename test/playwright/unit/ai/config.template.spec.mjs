@@ -67,6 +67,19 @@ test.describe('Tier 1 Config Immutability', () => {
         }
     });
 
+    test('the embedding role reads its own host when one is declared, else the chat host (#2454)', () => {
+        const
+            override = process.env.NEO_OPENAI_COMPATIBLE_EMBEDDING_HOST || null,
+            resolve  = RootConfigBase.config.formulas['openAiCompatible.embeddingHost'],
+            chat     = 'http://127.0.0.1:1234';
+
+        expect(Config.openAiCompatible.embeddingHostOverride).toBe(override);
+        expect(Config.openAiCompatible.embeddingHost).toBe(override ?? Config.openAiCompatible.host);
+        // The derivation itself, without writing to any config tree (ADR 0019 §4).
+        expect(resolve({openAiCompatible: {embeddingHostOverride: null, host: chat}})).toBe(chat);
+        expect(resolve({openAiCompatible: {embeddingHostOverride: 'http://127.0.0.1:8090', host: chat}})).toBe('http://127.0.0.1:8090');
+    });
+
     test('mcpHttpHost transport-host leaf owns the HOST env binding', () => {
         // Consumers (TransportService) read the resolved leaf; the env-override-with-default
         // behavior lives here on the leaf, so prove the binding resolves through it.

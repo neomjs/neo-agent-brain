@@ -255,7 +255,7 @@ function buildSingleEmbeddingProviderBlock(cfg, active, configName) {
         case 'openAiCompatible':
             return {
                 active,
-                host : cfg.openAiCompatible?.host || null,
+                host : cfg.openAiCompatible?.embeddingHost || null,
                 model: cfg.openAiCompatible?.embeddingModel || null,
                 dimensions
             };

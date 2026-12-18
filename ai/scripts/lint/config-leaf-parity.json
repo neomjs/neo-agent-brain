@@ -330,6 +330,7 @@
         "openAiCompatible.contentionRetryCount",
         "openAiCompatible.contentionRetryDelayMs",
         "openAiCompatible.contentionTimeoutMs",
+        "openAiCompatible.embeddingHostOverride",
         "openAiCompatible.embeddingModel",
         "openAiCompatible.embeddingQueryInstruction",
         "openAiCompatible.host",

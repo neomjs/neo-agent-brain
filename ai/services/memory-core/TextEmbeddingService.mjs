@@ -1109,7 +1109,7 @@ class TextEmbeddingService extends Base {
         // the LM Studio gate. Normalised to the same row shape so the identity comparison below is
         // one code path rather than two.
         const ids = await helper.fetchOpenAiCompatibleModelIds({
-            host: aiConfig.openAiCompatible.host,
+            host: aiConfig.openAiCompatible.embeddingHost,
             timeoutMs
         });
 
@@ -1192,7 +1192,7 @@ class TextEmbeddingService extends Base {
             return false;
         }
 
-        return Boolean(aiConfig.openAiCompatible.host && aiConfig.openAiCompatible.embeddingModel);
+        return Boolean(aiConfig.openAiCompatible.embeddingHost && aiConfig.openAiCompatible.embeddingModel);
     }
 
     /**
@@ -1220,7 +1220,7 @@ class TextEmbeddingService extends Base {
         }
 
         const
-            host    = aiConfig.openAiCompatible.host,
+            host    = aiConfig.openAiCompatible.embeddingHost,
             lmsPort = aiConfig.orchestrator.lms.port;
 
         let endpointUrl;
@@ -1228,7 +1228,7 @@ class TextEmbeddingService extends Base {
         try {
             endpointUrl = new URL(host);
         } catch (error) {
-            throw new TypeError(`TextEmbeddingService: openAiCompatible.host must be a valid URL for embedding context enforcement, got '${host}': ${error.message}`);
+            throw new TypeError(`TextEmbeddingService: openAiCompatible.embeddingHost must be a valid URL for embedding context enforcement, got '${host}': ${error.message}`);
         }
 
         return endpointUrl.port === lmsPort;
@@ -1480,9 +1480,9 @@ class TextEmbeddingService extends Base {
             contentionRetryDelayMs = 1000
         } = aiConfig.openAiCompatible;
         // Read as an explicit member expression rather than destructured off the config block: a
-        // destructuring read binds a bare `host` that never reads as `openAiCompatible.host`, so it
-        // slips past a grep for the leaf.
-        const host           = aiConfig.openAiCompatible.host;
+        // destructuring read binds a bare `host` that never reads as `openAiCompatible.embeddingHost`,
+        // so it slips past a grep for the leaf.
+        const host           = aiConfig.openAiCompatible.embeddingHost;
         const embeddingModel = aiConfig.openAiCompatible.embeddingModel;
 
         try {

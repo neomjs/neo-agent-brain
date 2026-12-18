@@ -6,7 +6,6 @@ import AiConfig     from '../../../config.mjs';
 import {
     fetchEmbeddingLaneSlots,
     fetchOpenAiCompatibleModelIds,
-    getOpenAiCompatibleHost,
     PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION,
     probeProviderParallelModelCapacity,
     satisfiesRequiredModelIdOnOpenAiCompatibleLane
@@ -1363,7 +1362,7 @@ export class DeploymentStateBridgeService extends Base {
             return this.providerLaneShapeReceipt;
         }
 
-        const host = getOpenAiCompatibleHost(AiConfig);
+        const host = AiConfig.openAiCompatible.embeddingHost;
 
         if (!host) {
             return null;
@@ -1453,7 +1452,7 @@ export class DeploymentStateBridgeService extends Base {
      *     — `null` only when no OpenAI-compatible host is configured at all.
      */
     async collectProviderModelIdentity({observedAt = this.now()} = {}) {
-        const host = getOpenAiCompatibleHost(AiConfig);
+        const host = AiConfig.openAiCompatible.embeddingHost;
 
         if (!host) {
             return null;

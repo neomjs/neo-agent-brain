@@ -1120,6 +1120,9 @@ class ConfigBase extends ConfigProvider {
              */
             openAiCompatible: {
                 host                   : leaf('http://127.0.0.1:11434', 'NEO_OPENAI_COMPATIBLE_HOST', 'string'),
+                // The embedding role's own server, when it runs apart from the chat host (#2454). Unset, the
+                // embedding role reads `host`; readers use the resolved `embeddingHost` formula.
+                embeddingHostOverride  : leaf(null, 'NEO_OPENAI_COMPATIBLE_EMBEDDING_HOST', 'string'),
                 // gemma-4-26b-a4b MoE (~4B active): ~15× faster cold prefill than the dense gemma-4-31b-it
                 // (3s vs ~47s on ~9k tok) at quality parity for summary + tri-vector extraction.
                 // Exact LM Studio identifier — keep the 'google/' org prefix. No-think toggle:
@@ -3088,6 +3091,8 @@ class ConfigBase extends ConfigProvider {
          * Reactive computed config values (`Neo.state.Provider` formulas).
          */
         formulas: {
+            'openAiCompatible.embeddingHost': data => data.openAiCompatible.embeddingHostOverride ??
+                data.openAiCompatible.host,
             'auth.pinFirstProviderSubject': data => data.auth.pinFirstProviderSubjectOverride ??
                 data.auth.mode === 'github-pat',
             'auth.autoProvisionIdentitySources': data => data.auth.autoProvisionIdentitySourcesOverride ??

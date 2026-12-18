@@ -1627,11 +1627,13 @@ test.describe('HealthService #10723/#10773/#10804 — buildEmbeddingProviderBloc
     });
 
     test('openAiCompatible provider surfaces single provider block', () => {
+        // The embedding role reports its own server, never the chat host beside it (#2454).
         const cfg = {
             embeddingProvider: 'openAiCompatible',
             vectorDimension  : 4096,
             openAiCompatible : {
-                host          : 'http://127.0.0.1:8000',
+                host          : 'http://127.0.0.1:1234',
+                embeddingHost : 'http://127.0.0.1:8000',
                 embeddingModel: 'text-embedding-qwen3-embedding-1.5b'
             }
         };
@@ -1679,6 +1681,7 @@ test.describe('HealthService #10723/#10773/#10804 — buildEmbeddingProviderBloc
             vectorDimension : 4096,
             openAiCompatible: {
                 host          : 'http://127.0.0.1:11434',
+                embeddingHost : 'http://127.0.0.1:11434',
                 embeddingModel: 'text-embedding-qwen3-embedding-8b'
             }
         };
