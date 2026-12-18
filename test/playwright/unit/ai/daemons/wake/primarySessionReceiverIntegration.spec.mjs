@@ -8,7 +8,7 @@ import {createWakeReceiver, loadWakeReceiverManifest}                           
 import {formatPrimaryWakeBatch, selectUrgentPrimaryWakeBatch, selectUrgentPrimaryWakeTurn}                                                  from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
 import {projectMessageDelivery}                                                                                                             from '../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs';
 import {WakeReceiverState}                                                                                                                  from '../../../../../../ai/daemons/wake/receiverState.mjs';
-import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, startFleetPrimaryWakePump, consumeNativeWakePrompt, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
+import {dispatchFleetPrimarySessionWake, drainAntigravityRotationRecord, drainFleetPrimaryWakeRecord, startFleetPrimaryWakePump, consumeNativeWakePrompt, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 
 test.describe('signed native wake receiver integration', () => {
     let root, stateDir, manifestPath, state, server, receiver, url, manifest, delivered, sends, consumed, mode, lastNonce, nativeInputs;
@@ -1854,6 +1854,237 @@ test.describe('signed native wake receiver integration', () => {
                 'MESSAGE:timed-delayed-3',
                 'MESSAGE:clockless-4'
             ]);
+        });
+    });
+
+    test.describe('Antigravity native SESSION_ROTATE integration (#2443)', () => {
+        async function setupAntigravityRotation({clockFn, screenLocked = true} = {}) {
+            await new Promise(resolve => server.close(resolve));
+            const rotSub      = 'WAKE_SUB:agy-rot',
+                  wakeSub     = 'WAKE_SUB:agy-wake',
+                  agySeat     = '@neo-gemini-maryam',
+                  agyAgent    = 'neo-gemini-maryam',
+                  agyHome     = path.join(root, 'agents', agyAgent, 'harness', 'antigravity'),
+                  agyBundle   = path.join(root, 'generation', 'Antigravity.app'),
+                  agyDataDir  = path.join(root, 'agy-appdata'),
+                  oldThread   = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                  newThread   = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                  agyConfig   = {
+                      agentId     : agyAgent,
+                      family      : 'antigravity',
+                      instanceHome: agyHome,
+                      appBundle   : agyBundle,
+                      projectId   : 'proj-maryam',
+                      projectRoot : '/fixture/work'
+                  },
+                  agySidecar = {
+                      appPid      : 501,
+                      appStart    : 'birth',
+                      appBundle   : agyBundle,
+                      instanceHome: agyHome,
+                      environment : {
+                          ANTIGRAVITY_AGENTAPI_EXE: '/bin/language_server',
+                          ANTIGRAVITY_LS_ADDRESS  : '127.0.0.1:5387',
+                          ANTIGRAVITY_CSRF_TOKEN  : 'csrf-token-fixture'
+                      }
+                  },
+                  agyResident = async () => ({pid: 501, startedAt: 'birth', generation: '501:birth', workspaceRoot: '/fixture/work'});
+
+            manifest = {
+                schemaVersion: 1,
+                routes       : {
+                    [wakeSub]: {
+                        agentIdentity        : agySeat,
+                        signingKey           : key,
+                        admits               : 'wake/digest',
+                        harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: agyHome},
+                        adapterConfig        : {attemptTimeoutMs: 1000, primarySession: agyConfig}
+                    },
+                    [rotSub]: {
+                        agentIdentity        : agySeat,
+                        signingKey           : key,
+                        admits               : 'session/rotate',
+                        harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: agyHome},
+                        adapterConfig        : {attemptTimeoutMs: 30_000, primarySession: agyConfig}
+                    }
+                }
+            };
+            await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
+            await loadWakeReceiverManifest(manifestPath);
+            await enrollNativeWake({manifestPath, stateDir, agentId: agyAgent, family: 'antigravity'});
+
+            receiver = createWakeReceiver({
+                manifest,
+                state,
+                manifestPath,
+                clock           : clockFn || (() => Date.now()),
+                readScreenLocked: () => screenLocked,
+                rotationRetryMs : 60_000,
+                logger          : {log() {}, warn() {}, error() {}}
+            });
+            server = receiver.server;
+            await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+            url = `http://127.0.0.1:${server.address().port}/wake`;
+
+            const postRotation = async ({receiptId = 'MESSAGE:handover-1', prompt = '/context-recovery fresh', holdUntil} = {}) => {
+                const body = JSON.stringify({
+                    schemaVersion : '1.0',
+                    eventType     : 'session/rotate',
+                    eventId       : `session-rotate:${receiptId}`,
+                    subscriptionId: rotSub,
+                    agentIdentity : agySeat,
+                    payload       : {receiptMessageId: receiptId, oldSessionId: 'old-mc-session', reason: 'sunset_restart', prompt, ...(holdUntil ? {holdUntil} : {})},
+                    emittedAt     : new Date((clockFn || Date.now)()).toISOString()
+                });
+                const signature = crypto.createHmac('sha256', key).update(body).digest('hex');
+                const response  = await fetch(url, {
+                    method : 'POST',
+                    headers: {
+                        'content-type'             : 'application/json',
+                        'x-neo-wake-subscription-id': rotSub,
+                        'x-neo-wake-event-id'      : `session-rotate:${receiptId}`,
+                        'x-neo-wake-schema-version': '1.0',
+                        'x-neo-wake-signature'     : signature
+                    },
+                    body
+                });
+                return {status: response.status, json: await response.json()};
+            };
+
+            return {rotSub, wakeSub, agySeat, agyAgent, agyHome, agyDataDir, oldThread, newThread, agySidecar, agyResident, postRotation};
+        }
+
+        test('delivers native Antigravity rotation under locked screen with last-run model, busy deferral, and root registration', async () => {
+            let now = Date.parse('2026-12-15T09:00:00Z');
+            const ctx        = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
+            let   rootStatus = 'CASCADE_RUN_STATUS_RUNNING';
+            const created    = [], registered = [];
+            const mockTransport = {
+                listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: rootStatus, killed: false, createdAtMs: now - 60_000}],
+                latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: rootStatus, startSequence: 1}),
+                readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation     : async req => { created.push(req); return {conversationId: ctx.newThread, projectId: req.projectId} },
+                registerAntigravityRotatedRoot    : async req => { registered.push(req); return {registered: true, bound: true, threadId: req.threadId} },
+                findAntigravityRotatedConversation: async () => ({found: false})
+            };
+
+            const res = await ctx.postRotation({holdUntil: new Date(now + 60_000).toISOString()});
+            expect(res.status).toBe(202);
+            await receiver.drain();
+
+            // Locked screen does NOT park native rotation; sidecar defers only while bound root is running.
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: mockTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            await receiver.drain();
+            expect(created).toHaveLength(0);
+            expect((await state.list('pending'))[0].deferReason).toBe('native-recipient:rotation-waiting-for-idle');
+
+            // Once idle, creates exactly once with seat's last-run model, registers root, and settles delivered.
+            rootStatus = 'CASCADE_RUN_STATUS_IDLE';
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: mockTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            // Advance clock past holdUntil to prove pre-expiry .result rescue still settles delivered!
+            now += 120_000;
+            await receiver.drain();
+
+            expect(created).toHaveLength(1);
+            expect(created[0]).toMatchObject({projectId: 'proj-maryam', model: 'gemini-4-neon-xhigh', prompt: '/context-recovery fresh'});
+            expect(registered).toHaveLength(1);
+            expect(registered[0].threadId).toBe(ctx.newThread);
+
+            const deliveredRows = await state.list('delivered');
+            expect(deliveredRows).toHaveLength(1);
+            expect(deliveredRows[0].expectedRecipient).toMatchObject({seat: ctx.agySeat, threadId: ctx.newThread, generation: '501:birth'});
+        });
+
+        test('fails closed on supersession, missing model, and reconciles ambiguous creation at-most-once via tag', async () => {
+            let now = Date.parse('2026-12-15T09:00:00Z');
+            const ctx = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
+
+            // 1. Supersession: newer non-fork root after acceptedAt fails closed without CreateConversation.
+            let calls = 0;
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:sup-1', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots  : () => [{threadId: ctx.newThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now + 5000}],
+                    latestAntigravityWakeTarget  : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                    readAntigravityLastRunModel  : () => 'gemini-4-neon-xhigh',
+                    createAntigravityConversation: async () => { calls++; return {conversationId: ctx.newThread, projectId: 'proj-maryam'} }
+                }
+            });
+            await receiver.drain();
+            expect(calls).toBe(0);
+            expect((await state.list('failed'))[0].outcomeReason).toBe('session-rotate-superseded');
+
+            // 2. Missing model fails closed without calling CreateConversation (never silently downgrading to flash).
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:nomodel-2', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots  : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                    latestAntigravityWakeTarget  : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                    readAntigravityLastRunModel  : () => null,
+                    createAntigravityConversation: async () => { calls++; return {conversationId: ctx.newThread, projectId: 'proj-maryam'} }
+                }
+            });
+            await receiver.drain();
+            expect(calls).toBe(0);
+            expect((await state.list('failed')).map(r => r.outcomeReason)).toContain('antigravity-rotation-model-unavailable');
+
+            // 3. Ambiguous CreateConversation timeout/500 reconciles via tag (at-most-once: never calls CreateConversation twice).
+            let createAttempts = 0;
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:ambig-3', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            const ambigTransport = {
+                listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation     : async () => { createAttempts++; throw Object.assign(new Error('timeout'), {code: 'AGY_ROTATE_AMBIGUOUS'}) },
+                findAntigravityRotatedConversation: async () => ({found: false})
+            };
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                antigravityTransport: ambigTransport
+            });
+            // Repeat sidecar drain MUST NOT call createAntigravityConversation again!
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                antigravityTransport: ambigTransport
+            });
+            await receiver.drain();
+            expect(createAttempts).toBe(1);
+            expect((await state.list('unknown')).map(r => r.outcomeReason)).toContain('antigravity-create-ambiguous');
+
+            // 4. Ambiguous CreateConversation recovered when tagged ListConversations confirms creation.
+            let recoveredCreates = 0;
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:recover-4', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                    latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                    readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                    createAntigravityConversation     : async () => { recoveredCreates++; throw Object.assign(new Error('502'), {code: 'AGY_ROTATE_AMBIGUOUS'}) },
+                    findAntigravityRotatedConversation: async () => ({found: true, conversationId: ctx.newThread}),
+                    registerAntigravityRotatedRoot    : async () => ({registered: true, bound: true, threadId: ctx.newThread})
+                }
+            });
+            await receiver.drain();
+            expect(recoveredCreates).toBe(1);
+            expect((await state.list('delivered'))[0].expectedRecipient.threadId).toBe(ctx.newThread);
         });
     });
 });
