@@ -835,7 +835,23 @@ export function verifyAntigravityWakeAdmission({databasePath, appDataDir, projec
     } catch { return {verified: false} }
 }
 
-/** @summary Marks or retains a native PreInvocation observation and reconciles any deferred SessionStart. */
+/**
+ * @summary Whether an earlier chat is the main chat this seat was last proven to own, and still a live root of its project.
+ * An App restart begins a new generation, and its census fences every earlier chat. The seat's selection record outlives the
+ * restart, so this one chat can return. Every other earlier chat stays fenced (#1743).
+ */
+async function isReopenedMain({databasePath, projectId, statePath, threadId}) {
+    const {readPrimaryWakeSelection} = await import('./primaryWakeSelection.mjs');
+    const owned = await readPrimaryWakeSelection({
+        selectionPath: statePath + '.selection.json', seat: '@' + path.basename(statePath, '.json'), family: 'antigravity'
+    });
+    return owned?.threadId === threadId && eligible(inspectConversationRow(databasePath, projectId, threadId));
+}
+
+/**
+ * @summary Marks or retains a native PreInvocation observation and reconciles any deferred SessionStart.
+ * While no chat is bound, the operator's ordinary prompt in the reopened main chat binds it again after an App restart.
+ */
 export async function observeAntigravityPreInvocation({databasePath, appDataDir = null, projectId, projectRoot, generation, statePath, stateDir = null, agentId = null, allowPendingWitness = true, input}) {
     const invocationNum = input?.invocationNum === undefined ? 0 : input.invocationNum;
     if (!Array.isArray(input?.workspacePaths) || !input.workspacePaths.includes(projectRoot) ||
@@ -857,6 +873,10 @@ export async function observeAntigravityPreInvocation({databasePath, appDataDir 
                     changed                = true;
                 }
             }
+        } else if (allowPendingWitness && !state.threadId && await isReopenedMain({databasePath, projectId, statePath, threadId: id})) {
+            state.threadId = id;
+            state.sequence++;
+            changed = true;
         }
         const reconciled = reconcileAntigravityStartsState(state, {databasePath, appDataDir, projectId});
         if (reconciled?.changed) changed = true;

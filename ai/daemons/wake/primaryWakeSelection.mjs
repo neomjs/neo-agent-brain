@@ -39,6 +39,18 @@ function validSelection(row, seat, family) {
 }
 
 /**
+ * @summary Reads the selection this seat proved last. The record outlives an App restart, so its generation can be an earlier one.
+ * @param {Object} options Host-owned path and authenticated seat/family.
+ * @returns {Promise<Object|null>} Null for an absent, unreadable or foreign record.
+ */
+export async function readPrimaryWakeSelection({selectionPath, seat, family}) {
+    try {
+        const row = await readSelection(selectionPath);
+        return validSelection(row, seat, family) ? row : null
+    } catch { return null }
+}
+
+/**
  * @summary Observes one proven root selection without letting an observed successor disappear back to its predecessor.
  * The caller must prove the live Fleet process generation and supply a vendor-start value for Codex or
  * a gap-free, generation-local observer sequence for Antigravity. A native timestamp is not an Antigravity sequence.
