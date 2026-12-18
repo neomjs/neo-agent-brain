@@ -37,7 +37,8 @@ import {
     recordClaudeTurnPresence,
     sessionTurnStore
 } from '../../../../../../../ai/scripts/lifecycle/hooks/claude/turnPresenceHook.mjs';
-import {decideWriterStamp} from '../../../../../../../ai/scripts/lifecycle/hooks/claude/writerStampHook.mjs';
+import {ANCESTRY_BUDGET_MS} from '../../../../../../../ai/scripts/lifecycle/hooks/claude/seatModelGuardHook.mjs';
+import {decideWriterStamp}  from '../../../../../../../ai/scripts/lifecycle/hooks/claude/writerStampHook.mjs';
 
 const
     REPO_ROOT   = path.resolve(process.cwd()),
@@ -634,6 +635,33 @@ test.describe('the Claude hook\'s capacity reading', () => {
 
         expect([...CAPACITY_ACTIONS]).toEqual(['start']);
         expect(calls.map(call => [call.action, call.capacity])).toEqual([['start', capacity], ['progress', undefined]])
+    });
+
+    test('a walk that spends its budget costs the reading, never the registration: start still reaches the writer', async () => {
+        let clock = 0;
+
+        const
+            calls                              = [],
+            {env: {CLAUDE_CODE_EXECPATH: cli}} = makeProfile([{t: Date.parse('2026-06-19T05:00:00.000Z'), u: {sd: 12}}]),
+            // Every read answers within its own limit. The CLI is the fourth ancestor.
+            ancestry                           = {pid: 40, now: () => clock, processOf: pid => {
+                clock += ANCESTRY_BUDGET_MS / 3;
+                return {ppid: pid - 1, execPath: pid === 37 ? cli : '/bin/sh'}
+            }};
+
+        await recordClaudeTurnPresence({
+            actionArg : 'start',
+            ancestry,
+            deadlineMs: 1500,
+            env       : {NEO_AGENT_IDENTITY: 'AGENT:neo-opus-grace'},
+            plane     : {baseUrl: 'http://plane.test/mc/mcp', credential: ''},
+            record    : async args => {calls.push(args); return {status: 'recorded'}}
+        });
+
+        expect(clock).toBe(ANCESTRY_BUDGET_MS);
+        expect(calls.map(({action, capacity, deadlineMs}) => [action, capacity, deadlineMs])).toEqual([['start', undefined, 1500]]);
+        // The walk spends the hook process's own share of the registration, and leaves it room to boot.
+        expect(ANCESTRY_BUDGET_MS).toBeLessThan(HOOK_PROCESS_SHARE_MS / 2)
     });
 
     test('a StopFailure closes the failed turn as aborted and names its error', async () => {

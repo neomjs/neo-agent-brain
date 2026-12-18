@@ -101,14 +101,23 @@ export function resolveUserDataDir(execPath) {
 export const MAX_ANCESTORS = 5;
 
 /**
+ * @summary The wall-clock budget of the whole walk in {@link findUserDataDir}, in ms, however many ancestors it
+ * asks. It comes out of the time a synchronous registration leaves the hook process itself
+ * (`seatConfig.HOOK_PROCESS_SHARE_MS`), so slow answers never cost the presence writer its exchange.
+ * @type {Number}
+ */
+export const ANCESTRY_BUDGET_MS = 150;
+
+/**
  * @summary One process's parent and executable path, as `ps` names them.
  * @param {Number} pid
+ * @param {Number} timeout What the walk has left, in whole ms; `0` would mean no limit.
  * @returns {{ppid: Number, execPath: String}|null} `null` when the process is gone or `ps` does not answer.
  */
-function readProcess(pid) {
+function readProcess(pid, timeout) {
     try {
         const [, ppid, execPath] = /^\s*(\d+)\s+(.+?)\s*$/.exec(execFileSync('/bin/ps', ['-ww', '-o', 'ppid=,comm=', '-p', String(pid)],
-            {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500}));
+            {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout}));
 
         return {ppid: Number(ppid), execPath}
     } catch {
@@ -125,14 +134,17 @@ function readProcess(pid) {
  * @param {Object}   [env=process.env]
  * @param {Object}   [options]
  * @param {Number}   [options.pid=process.ppid] The first ancestor asked.
- * @param {Function} [options.processOf]        `pid => {ppid, execPath}|null`; `ps` by default.
- * @returns {String|null} `null` outside the Desktop app.
+ * @param {Function} [options.processOf]        `(pid, timeout) => {ppid, execPath}|null`; `ps` by default.
+ * @param {Function} [options.now]              The clock {@link ANCESTRY_BUDGET_MS} runs on, in ms.
+ * @returns {String|null} `null` outside the Desktop app, or when the budget is spent.
  */
-export function findUserDataDir(env = process.env, {pid = process.ppid, processOf = readProcess} = {}) {
-    let userDataDir = resolveUserDataDir(env.CLAUDE_CODE_EXECPATH);
+export function findUserDataDir(env = process.env, {pid = process.ppid, processOf = readProcess, now = () => performance.now()} = {}) {
+    const end = now() + ANCESTRY_BUDGET_MS;
 
-    for (let asked = 0; !userDataDir && pid > 1 && asked < MAX_ANCESTORS; asked++) {
-        const ancestor = processOf(pid);
+    let left, userDataDir = resolveUserDataDir(env.CLAUDE_CODE_EXECPATH);
+
+    for (let asked = 0; !userDataDir && pid > 1 && asked < MAX_ANCESTORS && (left = end - now()) > 0; asked++) {
+        const ancestor = processOf(pid, Math.ceil(left));
 
         userDataDir = resolveUserDataDir(ancestor?.execPath);
         pid         = ancestor?.ppid ?? 0

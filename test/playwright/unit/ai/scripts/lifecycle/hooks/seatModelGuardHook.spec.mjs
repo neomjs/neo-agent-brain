@@ -6,6 +6,7 @@ import path            from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 import {
+    ANCESTRY_BUDGET_MS,
     GUARD_DIR,
     MAX_ANCESTORS,
     MODEL_OK,
@@ -195,6 +196,29 @@ test('the process walk fails open and ends: no CLI above, no answer, a loop', ()
     expect(findUserDataDir(hookEnv, {pid: 40, processOf: pid => {looped.push(pid); return {ppid: 40, execPath: '/bin/sh'}}})).toBeNull();
     expect(looped).toHaveLength(MAX_ANCESTORS);
     expect(runSeatModelGuard('prompt', prompt('no CLI above'), hookEnv, tree(null))).toBe(0)
+});
+
+test('slow answers share one budget: the walk gives up in time, and the prompt runs', () => {
+    const {userData, env} = seat();
+    lastRun(userData, 'claude-opus-5-5');
+
+    let clock = 0;
+
+    const
+        hookEnv  = {...env, CLAUDE_CODE_EXECPATH: undefined},
+        share    = ANCESTRY_BUDGET_MS / 3,
+        timeouts = [],
+        // Every read answers within its own limit. The CLI is the fourth ancestor.
+        ancestry = {pid: 40, now: () => clock, processOf: (pid, timeout) => {
+            timeouts.push(timeout);
+            clock += share;
+            return {ppid: pid - 1, execPath: pid === 37 ? env.CLAUDE_CODE_EXECPATH : '/bin/sh'}
+        }};
+
+    expect(findUserDataDir(hookEnv, ancestry)).toBeNull();
+    expect(timeouts).toEqual([3 * share, 2 * share, share]);
+    expect(clock).toBe(ANCESTRY_BUDGET_MS);
+    expect(runSeatModelGuard('prompt', prompt('the partner picked fable'), hookEnv, ancestry)).toBe(0)
 });
 
 test('as a process below the bundled CLI, without the variable, stop writes the seat\'s record', () => {
