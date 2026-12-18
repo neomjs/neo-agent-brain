@@ -262,6 +262,59 @@ export function buildOllamaServeEnv({host, keepAlive, contextLength, requirePara
 }
 
 /**
+ * @summary Reads the port of a server URL that names this machine's loopback with an explicit port.
+ *
+ * Any other host (a container's `host.docker.internal`, a remote server, an implicit port) yields `null`:
+ * a server there is never an orchestrator child.
+ * @param {String|null} host Configured server URL.
+ * @returns {String|null} The port as `URL#port` spells it.
+ */
+export function resolveLoopbackPort(host) {
+    let url;
+
+    try {
+        url = new URL(host);
+    } catch {
+        return null;
+    }
+
+    return (url.hostname === '127.0.0.1' || url.hostname === 'localhost') && url.port ? url.port : null;
+}
+
+/**
+ * @summary Builds the `llama-server` arguments that serve one embedding model on a loopback port.
+ *
+ * `--ctx-size` is the server's total window: `parallel` slots of `contextTokens` each. `--flash-attn`
+ * takes a value and is never passed bare. `--log-verbosity 1` keeps per-request lines out of the
+ * orchestrator log, which records a child's stderr as errors.
+ * @param {Object} options
+ * @param {String} options.modelPath GGUF path.
+ * @param {String} options.alias Model id the server reports and answers to.
+ * @param {String} options.port Loopback port.
+ * @param {Number} options.contextTokens Window of one slot.
+ * @param {Number} options.parallel Slot count.
+ * @param {Number} options.ubatchTokens Physical batch.
+ * @param {String} options.pooling Pooling mode.
+ * @returns {String[]}
+ */
+export function buildLlamaEmbeddingServerArgs({modelPath, alias, port, contextTokens, parallel, ubatchTokens, pooling}) {
+    return [
+        '--model',         modelPath,
+        '--alias',         alias,
+        '--host',          '127.0.0.1',
+        '--port',          String(port),
+        '--embeddings',
+        '--pooling',       pooling,
+        '--ctx-size',      String(contextTokens * parallel),
+        '--parallel',      String(parallel),
+        '--ubatch-size',   String(ubatchTokens),
+        '--flash-attn',    'on',
+        '--slots',
+        '--log-verbosity', '1'
+    ];
+}
+
+/**
  * @summary Builds child-process commands for orchestrator-owned maintenance tasks.
  *
  * Pure function: performs no env-var lookups and carries no embedded local-model

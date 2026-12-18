@@ -377,6 +377,80 @@ test.describe('Orchestrator config getters delegate to AiConfig (data env/parse 
         })
     });
 
+    test('llamaEmbedding spawns llama-server only for a loopback embedding host of its own', async () => {
+        const script = `
+            import 'neo.mjs/src/Neo.mjs';
+            const {buildConfiguredTaskDefinitions} = await import('./ai/daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs');
+
+            const warnings = [];
+            const task     = buildConfiguredTaskDefinitions({
+                scriptDir: '/repo/ai/scripts',
+                nodeBin: '/node',
+                neuralLinkBridgeLivenessTimeoutMs: 100,
+                writeLog: (level, msg) => level === 'WARN' && msg.includes('[llamaEmbedding]') && warnings.push(msg)
+            }).llamaEmbedding;
+
+            process.stdout.write('\\n' + JSON.stringify({warnings, task: task ? {
+                args                   : task.args,
+                command                : task.command,
+                duplicateListenerPolicy: task.duplicateListenerPolicy,
+                expectedCommand        : task.expectedCommand,
+                singletonPort          : task.singletonPort
+            } : null}));
+        `;
+        const compose = async overrides => {
+            const {stdout} = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+                cwd: REPO_ROOT,
+                env: {
+                    ...process.env,
+                    NEO_EMBEDDING_PROVIDER                         : 'openAiCompatible',
+                    NEO_GRAPH_PROVIDER                             : 'gemini',
+                    NEO_LOCAL_MODELS_EMBEDDING_CONTEXT_LIMIT_TOKENS: '32768',
+                    NEO_LOCAL_MODELS_EMBEDDING_PARALLEL            : '1',
+                    NEO_MODEL_PROVIDER                             : 'gemini',
+                    NEO_OPENAI_COMPATIBLE_EMBEDDING_HOST           : 'http://127.0.0.1:8089',
+                    NEO_OPENAI_COMPATIBLE_EMBEDDING_MODEL          : 'embedding-from-config',
+                    NEO_OPENAI_COMPATIBLE_HOST                     : 'http://127.0.0.1:4242',
+                    NEO_ORCHESTRATOR_LLAMA_EMBEDDING_BINARY        : '/opt/llama/llama-server',
+                    NEO_ORCHESTRATOR_LLAMA_EMBEDDING_MODEL_PATH    : '/models/embedding.gguf',
+                    NEO_ORCHESTRATOR_LMS_PORT                      : '4242',
+                    UNIT_TEST_MODE                                 : 'true',
+                    ...overrides
+                },
+                maxBuffer: 1024 * 1024
+            });
+
+            return JSON.parse(stdout.trim().split('\n').pop());
+        };
+
+        const [served, noBinary, chatHost, lmsPort] = await Promise.all([
+            compose({}),
+            compose({NEO_ORCHESTRATOR_LLAMA_EMBEDDING_BINARY: ''}),
+            compose({NEO_OPENAI_COMPATIBLE_EMBEDDING_HOST: 'http://127.0.0.1:4242'}),
+            compose({NEO_ORCHESTRATOR_LMS_PORT: '8089'})
+        ]);
+
+        expect(served.warnings).toEqual([]);
+        expect(served.task).toMatchObject({
+            command                : '/opt/llama/llama-server',
+            duplicateListenerPolicy: 'defer',
+            expectedCommand        : 'llama-server',
+            singletonPort          : 8089
+        });
+        expect(served.task.args.join(' ')).toContain(
+            '--model /models/embedding.gguf --alias embedding-from-config --host 127.0.0.1 --port 8089 --embeddings --pooling last --ctx-size 32768 --parallel 1 --ubatch-size 512'
+        );
+
+        // A configured host with nothing to start says which leaf is missing.
+        expect(noBinary.task).toBeNull();
+        expect(noBinary.warnings).toHaveLength(1);
+        expect(noBinary.warnings[0]).toContain('orchestrator.llamaEmbedding.binary is unset');
+
+        // The chat host and LM Studio's port are served by their own lanes.
+        expect(chatHost).toEqual({warnings: [], task: null});
+        expect(lmsPort).toEqual({warnings: [], task: null});
+    });
+
     test('buildConfiguredTaskDefinitions composes native Ollama from AiConfig provider-role selectors', () => {
         AiConfig.orchestrator.ollama = {enabled: true};
         AiConfig.ollama = {

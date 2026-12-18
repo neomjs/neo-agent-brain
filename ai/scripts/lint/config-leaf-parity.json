@@ -81,7 +81,7 @@
         "census": {
             "profile": "deploy/cloud/docker-compose.yml",
             "baselineUniqueKeys": 45,
-            "remainingUniqueKeys": 75,
+            "remainingUniqueKeys": 76,
             "requiredDeploymentInputs": [
                 "NEO_AI_ORCHESTRATOR_AUTHORITY_PROFILE",
                 "NEO_AUTH_MODE",
@@ -149,6 +149,7 @@
                 "NEO_OLLAMA_MAX_INFLIGHT_EMBEDDINGS",
                 "NEO_OLLAMA_MODEL",
                 "NEO_OLLAMA_REQUIRE_PARALLEL_MODELS",
+                "NEO_OPENAI_COMPATIBLE_EMBEDDING_HOST",
                 "NEO_OPENAI_COMPATIBLE_EMBEDDING_MODEL",
                 "NEO_OPENAI_COMPATIBLE_HOST",
                 "NEO_OPENAI_COMPATIBLE_KEEP_ALIVE",
@@ -458,6 +459,11 @@
         "orchestrator.intervals.swarmHeartbeatMs",
         "orchestrator.intervals.taskExpirySweepMs",
         "orchestrator.intervals.tenantRepoSyncMs",
+        "orchestrator.llamaEmbedding",
+        "orchestrator.llamaEmbedding.binary",
+        "orchestrator.llamaEmbedding.modelPath",
+        "orchestrator.llamaEmbedding.pooling",
+        "orchestrator.llamaEmbedding.ubatchTokens",
         "orchestrator.lms",
         "orchestrator.lms.enabled",
         "orchestrator.lms.loadFailureCircuit",

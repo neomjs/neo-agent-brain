@@ -9,9 +9,15 @@ import {
     checkOpenAiCompatibleEmbeddingServing
 } from '../../../services/graph/providerReadinessHelper.mjs';
 import {
+    evaluateServerResidency,
+    isEmbeddingServedOnChatHost
+} from '../../../services/graph/providerServerResidency.mjs';
+import {
+    buildLlamaEmbeddingServerArgs,
     buildOllamaServeEnv,
     buildTaskDefinitions,
     getMaxOllamaContextLength,
+    resolveLoopbackPort,
     resolveOllamaHostPort
 } from '../taskDefinitions.mjs';
 import {attachTaskAuthority} from '../taskAuthority.mjs';
@@ -79,8 +85,31 @@ export function buildConfiguredTaskDefinitions({
     applyConfiguredMlxTask(tasks, {scriptDir});
     applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn, taskLog});
     applyConfiguredOllamaTask(tasks, {taskLog});
+    applyConfiguredLlamaEmbeddingTask(tasks, {taskLog});
 
     return attachTaskAuthority(tasks);
+}
+
+/**
+ * @summary Reports whether an OpenAI-compatible server answers `GET /v1/models`.
+ * @probeDisposition intervention (abort-in-flight)
+ * @param {String} host Server URL.
+ * @returns {Promise<Boolean>}
+ */
+async function isOpenAiCompatibleServerLive(host) {
+    const {fetchOpenAiCompatibleModelIds} = await import('../../../services/graph/providerReadinessHelper.mjs');
+
+    try {
+        await fetchOpenAiCompatibleModelIds({
+            host,
+            timeoutMs : AiConfig.orchestrator.providerReadiness.timeoutMs,
+            freshness : 'routine',
+            cacheTtlMs: AiConfig.orchestrator.providerReadiness.routineCacheTtlMs
+        });
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -157,21 +186,7 @@ function applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn, taskLog}) {
         // process-liveness check (`!state.running` stays permanently true). Liveness is the
         // HTTP endpoint instead — the supervisor gates the restart on this probe so a healthy
         // server is a silent no-op rather than a re-spawn loop.
-        livenessProbe  : async () => {
-            const {fetchOpenAiCompatibleModelIds} = await import('../../../services/graph/providerReadinessHelper.mjs');
-
-            try {
-                await fetchOpenAiCompatibleModelIds({
-                    host      : AiConfig.openAiCompatible.host,
-                    timeoutMs : AiConfig.orchestrator.providerReadiness.timeoutMs,
-                    freshness : 'routine',
-                    cacheTtlMs: AiConfig.orchestrator.providerReadiness.routineCacheTtlMs
-                });
-                return true;
-            } catch {
-                return false;
-            }
-        },
+        livenessProbe  : () => isOpenAiCompatibleServerLive(AiConfig.openAiCompatible.host),
         postSpawn      : async () => {
             const ensureLmsModelsLoaded = ensureLmsModelsLoadedFn ||
                 (await import('../../../services/graph/providerReadinessHelper.mjs')).ensureLmsModelsLoaded;
@@ -295,6 +310,93 @@ function applyConfiguredOllamaTask(tasks, {taskLog}) {
                 timeoutMs            : AiConfig.orchestrator.providerReadiness.timeoutMs,
                 ...(taskLog ? {log: taskLog} : {})
             });
+        }
+    };
+}
+
+/**
+ * @summary Adds the orchestrator-owned `llama-server` task that serves the embedding role on its own host.
+ * @probeDisposition intervention (abort-in-flight, advance-state)
+ *
+ * It exists only when the embedding role routes through `openAiCompatible` to a host apart from the chat
+ * host, and that host is this machine's loopback with a port other than `orchestrator.lms.port`, the
+ * LM Studio lane `TextEmbeddingService` recognises. An unset `binary` or `modelPath` omits it with a
+ * warning naming the leaf.
+ *
+ * @param {Object} tasks Task table.
+ * @param {Object} options
+ * @param {Object|null} options.taskLog Orchestrator logger.
+ * @returns {void}
+ */
+function applyConfiguredLlamaEmbeddingTask(tasks, {taskLog}) {
+    if (AiConfig.embeddingProvider !== 'openAiCompatible') {
+        return;
+    }
+
+    if (isEmbeddingServedOnChatHost(AiConfig.openAiCompatible)) {
+        return;
+    }
+
+    const port = resolveLoopbackPort(AiConfig.openAiCompatible.embeddingHost);
+
+    if (!port || port === AiConfig.orchestrator.lms.port) {
+        return;
+    }
+
+    const unsetLeaf = ['binary', 'modelPath'].find(key => !AiConfig.orchestrator.llamaEmbedding[key]);
+
+    if (unsetLeaf) {
+        taskLog?.warn(`[llamaEmbedding] orchestrator.llamaEmbedding.${unsetLeaf} is unset, so nothing serves ${AiConfig.openAiCompatible.embeddingHost}.`);
+        return;
+    }
+
+    tasks.llamaEmbedding = {
+        label                  : 'llama-server (embedding)',
+        command                : AiConfig.orchestrator.llamaEmbedding.binary,
+        args                   : buildLlamaEmbeddingServerArgs({
+            modelPath    : AiConfig.orchestrator.llamaEmbedding.modelPath,
+            alias        : AiConfig.openAiCompatible.embeddingModel,
+            port,
+            contextTokens: AiConfig.localModels.embedding.contextLimitTokens,
+            parallel     : AiConfig.localModels.embedding.parallel,
+            ubatchTokens : AiConfig.orchestrator.llamaEmbedding.ubatchTokens,
+            pooling      : AiConfig.orchestrator.llamaEmbedding.pooling
+        }),
+        pidFileName            : 'llama-embedding.pid',
+        expectedCommand        : 'llama-server',
+        singletonPort          : Number(port),
+        duplicateListenerPolicy: 'defer',
+        livenessProbe          : () => isOpenAiCompatibleServerLive(AiConfig.openAiCompatible.embeddingHost),
+        // The server lists its alias only once the model is loaded; until then `/v1/models` answers 503.
+        postSpawn              : async () => {
+            const {fetchOpenAiCompatibleModelIds} = await import('../../../services/graph/providerReadinessHelper.mjs');
+            let verdict = {ready: false};
+
+            for (let attempt = 1; attempt <= AiConfig.orchestrator.providerReadiness.attempts; attempt++) {
+                if (attempt > 1) {
+                    await new Promise(resolve => setTimeout(resolve, AiConfig.orchestrator.providerReadiness.delayMs));
+                }
+
+                try {
+                    verdict = evaluateServerResidency({
+                        provider             : 'openAiCompatible',
+                        requiredModels       : [AiConfig.openAiCompatible.embeddingModel],
+                        availableModels      : await fetchOpenAiCompatibleModelIds({
+                            host     : AiConfig.openAiCompatible.embeddingHost,
+                            timeoutMs: AiConfig.orchestrator.providerReadiness.timeoutMs
+                        }),
+                        requireParallelModels: 1
+                    });
+                } catch (error) {
+                    verdict = {ready: false, error: error.message};
+                }
+
+                if (verdict.ready) {
+                    break;
+                }
+            }
+
+            return verdict;
         }
     };
 }

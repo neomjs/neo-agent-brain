@@ -357,7 +357,15 @@ const
             disposition      : 'intervention',
             effects          : ['abort-in-flight', 'occupy-slot', 'warm-or-evict', 'advance-state'],
             armsDeadlineAbort: false,
-            note             : 'Composes `tasks.lms` and `tasks.ollama` `livenessProbe` and `postSpawn` residency hooks.'
+            note             : 'Composes `tasks.lms`, `tasks.ollama` and `tasks.llamaEmbedding` `livenessProbe` and `postSpawn` residency hooks.'
+        },
+        {
+            module           : 'daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs',
+            symbol           : 'isOpenAiCompatibleServerLive',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: false,
+            note             : 'The `lms` and `llamaEmbedding` liveness probe: one routine `fetchOpenAiCompatibleModelIds` read.'
         },
         {
             module           : 'daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs',
@@ -374,6 +382,14 @@ const
             effects          : ['abort-in-flight', 'occupy-slot', 'warm-or-evict', 'advance-state'],
             armsDeadlineAbort: false,
             note             : 'Wires `tasks.ollama.livenessProbe` and `tasks.ollama.postSpawn` to `ensureOllamaModelsReady`.'
+        },
+        {
+            module           : 'daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs',
+            symbol           : 'applyConfiguredLlamaEmbeddingTask',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight', 'advance-state'],
+            armsDeadlineAbort: false,
+            note             : 'Wires `tasks.llamaEmbedding.postSpawn` to poll `fetchOpenAiCompatibleModelIds` until `evaluateServerResidency` sees the alias; loads and evicts nothing.'
         },
         {
             module           : 'daemons/orchestrator/services/ProcessSupervisorService.mjs',

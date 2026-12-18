@@ -2886,6 +2886,28 @@ class ConfigBase extends ConfigProvider {
                         maxEquivalentFailures: leaf(3, 'NEO_ORCHESTRATOR_LMS_LOAD_FAILURE_MAX_EQUIVALENT', 'number'),
                         halfOpenAfterMs      : leaf(15 * 60 * 1000, 'NEO_ORCHESTRATOR_LMS_LOAD_FAILURE_HALF_OPEN_MS', 'number')
                     }
+                },
+                /**
+                 * Orchestrator-owned `llama-server` that serves the embedding role on its own host.
+                 * Operators set it via gitignored `ai/config.mjs` or `NEO_ORCHESTRATOR_LLAMA_EMBEDDING_*`.
+                 *
+                 * The task exists only when `openAiCompatible.embeddingHost` is this machine's loopback
+                 * with an explicit port, apart from the chat host and from `orchestrator.lms.port`; a
+                 * container's `host.docker.internal` coordinate never spawns it. Window and slots come
+                 * from `localModels.embedding`.
+                 *
+                 * - `binary`, `modelPath`: absolute paths to `llama-server` and the GGUF it serves.
+                 *   Deployment inputs: either one empty omits the task with a warning naming it.
+                 * - `pooling`: `--pooling` mode; `last` for last-token embedding models.
+                 * - `ubatchTokens`: physical batch (`--ubatch-size`). Its compute buffer, not the window,
+                 *   sizes the server's memory.
+                 * @type {Object}
+                 */
+                llamaEmbedding: {
+                    binary      : leaf('', 'NEO_ORCHESTRATOR_LLAMA_EMBEDDING_BINARY', 'string'),
+                    modelPath   : leaf('', 'NEO_ORCHESTRATOR_LLAMA_EMBEDDING_MODEL_PATH', 'string'),
+                    pooling     : leaf('last', 'NEO_ORCHESTRATOR_LLAMA_EMBEDDING_POOLING', 'string'),
+                    ubatchTokens: leaf(512, 'NEO_ORCHESTRATOR_LLAMA_EMBEDDING_UBATCH_TOKENS', 'positiveInt')
                 }
             },
             /**

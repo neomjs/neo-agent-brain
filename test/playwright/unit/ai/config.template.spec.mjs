@@ -636,6 +636,13 @@ test.describe('Tier 1 Config Immutability', () => {
             maxEquivalentFailures: Number(process.env.NEO_ORCHESTRATOR_LMS_LOAD_FAILURE_MAX_EQUIVALENT) || 3,
             halfOpenAfterMs      : Number(process.env.NEO_ORCHESTRATOR_LMS_LOAD_FAILURE_HALF_OPEN_MS)    || 15 * 60 * 1000
         });
+        // Both paths empty: no deployment starts a llama-server it did not name.
+        expect(Config.orchestrator.llamaEmbedding).toEqual({
+            binary      : process.env.NEO_ORCHESTRATOR_LLAMA_EMBEDDING_BINARY     || '',
+            modelPath   : process.env.NEO_ORCHESTRATOR_LLAMA_EMBEDDING_MODEL_PATH || '',
+            pooling     : process.env.NEO_ORCHESTRATOR_LLAMA_EMBEDDING_POOLING    || 'last',
+            ubatchTokens: Number(process.env.NEO_ORCHESTRATOR_LLAMA_EMBEDDING_UBATCH_TOKENS) || 512
+        });
 
         expect(Config.maintenance.backup).toEqual({
             intervalMs: 24 * 60 * 60 * 1000,

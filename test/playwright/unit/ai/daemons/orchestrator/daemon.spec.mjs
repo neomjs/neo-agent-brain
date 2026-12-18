@@ -21,8 +21,10 @@ import {
     authorityLeaseFilename
 } from '../../../../../../ai/daemons/orchestrator/authorityLease.mjs';
 import {
+    buildLlamaEmbeddingServerArgs,
     buildOllamaServeEnv,
     getMaxOllamaContextLength,
+    resolveLoopbackPort,
     resolveOllamaHostPort,
     buildTaskDefinitions
 } from '../../../../../../ai/daemons/orchestrator/taskDefinitions.mjs';
@@ -354,6 +356,39 @@ test.describe('ai/daemons/orchestrator/daemon.mjs (#11006/#11009)', () => {
                 }
             }
         }
+    });
+
+    test('the llama-server embedding helpers spawn only on this machine and size the window by slot', () => {
+        expect(resolveLoopbackPort('http://127.0.0.1:8089')).toBe('8089');
+        expect(resolveLoopbackPort('http://localhost:8089/')).toBe('8089');
+        // A container's coordinate for the same server, a remote host, an implicit port: never a child.
+        expect(resolveLoopbackPort('http://host.docker.internal:8089')).toBeNull();
+        expect(resolveLoopbackPort('http://embedding-model:8080')).toBeNull();
+        expect(resolveLoopbackPort('http://127.0.0.1')).toBeNull();
+        expect(resolveLoopbackPort(null)).toBeNull();
+
+        expect(buildLlamaEmbeddingServerArgs({
+            modelPath    : '/models/qwen3-embedding-8b.gguf',
+            alias        : 'text-embedding-qwen3-embedding-8b',
+            port         : '8089',
+            contextTokens: 32768,
+            parallel     : 2,
+            ubatchTokens : 512,
+            pooling      : 'last'
+        })).toEqual([
+            '--model', '/models/qwen3-embedding-8b.gguf',
+            '--alias', 'text-embedding-qwen3-embedding-8b',
+            '--host', '127.0.0.1',
+            '--port', '8089',
+            '--embeddings',
+            '--pooling', 'last',
+            '--ctx-size', '65536',
+            '--parallel', '2',
+            '--ubatch-size', '512',
+            '--flash-attn', 'on',
+            '--slots',
+            '--log-verbosity', '1'
+        ]);
     });
 
     test('AiConfig.orchestrator.ollama keeps native launch opt-in', () => {

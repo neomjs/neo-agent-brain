@@ -96,7 +96,8 @@ export const TASK_AUTHORITY_BY_NAME = Object.freeze({
     mlx                                    : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
     ollama                                 : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
     lms                                    : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
-    summary                                : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
+    llamaEmbedding                         : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
+    summary                              : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
     'memory-summary-backfill'              : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
     kbSync                                 : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
     'core-corpus-projection'               : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
@@ -142,7 +143,8 @@ export const CONTINUOUS_TASK_REGISTRY = Object.freeze([
     {taskName: 'messageDaemon',    enabledBy: 'messageDaemonEnabled'},
     {taskName: 'mlx'},
     {taskName: 'ollama'},
-    {taskName: 'lms'}
+    {taskName: 'lms'},
+    {taskName: 'llamaEmbedding'}
 ].map(descriptor => Object.freeze({
     ...descriptor,
     authorityClass: getTaskAuthorityClass(descriptor.taskName)
