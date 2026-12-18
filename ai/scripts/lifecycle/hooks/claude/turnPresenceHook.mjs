@@ -8,7 +8,7 @@ import {
 } from '../../../../mcp/server/memory-core/helpers/TurnPresenceHookWriter.mjs';
 import {readPlaneConfig, readSeatConfig, readTurnPresenceDeadlineMs} from '../seatConfig.mjs';
 import {isEntryModule}                                               from '../../../../services/shared/isEntryModule.mjs';
-import {resolveUserDataDir}                                          from './seatModelGuardHook.mjs';
+import {findUserDataDir}                                             from './seatModelGuardHook.mjs';
 
 /**
  * @summary The key derivation's version, which prefixes every key; shared with `writerStampHook.mjs`. A changed
@@ -84,11 +84,12 @@ export function sessionTurnStore(dir = path.join(os.tmpdir(), 'neo-turn-presence
  * no reset instants: those arrive when the seat reports its usage tool's windows itself.
  *
  * @param {Object} [options]
- * @param {Object} [options.env=process.env] Environment source; `CLAUDE_CODE_EXECPATH` locates the app.
+ * @param {Object} [options.env=process.env] Environment source.
+ * @param {Object} [options.ancestry]        The process walk's options, see {@link findUserDataDir}.
  * @returns {Object|null} The reading, or `null` outside the Desktop app or without a usable sample.
  */
-export function readClaudeUsageCapacity({env = process.env} = {}) {
-    const userDataDir = resolveUserDataDir(env.CLAUDE_CODE_EXECPATH);
+export function readClaudeUsageCapacity({env = process.env, ancestry} = {}) {
+    const userDataDir = findUserDataDir(env, ancestry);
 
     if (!userDataDir) return null;
 

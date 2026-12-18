@@ -601,8 +601,16 @@ test.describe('the Claude hook\'s capacity reading', () => {
         expect(JSON.stringify(reading)).not.toContain(account)
     });
 
+    test('a live hook has no CLAUDE_CODE_EXECPATH and finds the sample through the CLI above it', () => {
+        const
+            {env: {CLAUDE_CODE_EXECPATH: cli}} = makeProfile([{t: Date.parse('2026-06-19T05:00:00.000Z'), u: {sd: 12}}]),
+            ancestry                           = {pid: 40, processOf: pid => pid === 40 ? {ppid: 30, execPath: '/bin/sh'} : {ppid: 1, execPath: cli}};
+
+        expect(readClaudeUsageCapacity({env: {}, ancestry}).windows).toEqual([{kind: 'weekly', percentUsed: 12}])
+    });
+
     test('outside the Desktop app, or without a usable sample, the seat sends no reading', () => {
-        expect(readClaudeUsageCapacity({env: {}})).toBeNull();
+        expect(readClaudeUsageCapacity({env: {}, ancestry: {processOf: () => null}})).toBeNull();
         expect(readClaudeUsageCapacity(makeProfile())).toBeNull();
         expect(readClaudeUsageCapacity(makeProfile('{not json'))).toBeNull();
         expect(readClaudeUsageCapacity(makeProfile([]))).toBeNull();
@@ -773,12 +781,12 @@ test.describe('turnPresenceHook — a session names its own turn', () => {
             {target}      = projectInto('writer-key-prod-parity'),
             prodSession   = `prod-parity-${process.pid}`,
             env           = {
-                NEO_AI_DAEMON_DIR      : path.join(path.dirname(target), 'daemon'),
-                NEO_SEAT_PLANE_BASE    : presencePlane.baseUrl,
-                TMPDIR                 : path.dirname(target),
-                UNIT_TEST_MODE         : 'true',
-                NEO_AGENT_IDENTITY     : 'AGENT:neo-opus-grace',
-                NEO_MCP_REMOTE_TOKEN   : 'seat-plane-pat'
+                NEO_AI_DAEMON_DIR   : path.join(path.dirname(target), 'daemon'),
+                NEO_SEAT_PLANE_BASE : presencePlane.baseUrl,
+                TMPDIR              : path.dirname(target),
+                UNIT_TEST_MODE      : 'true',
+                NEO_AGENT_IDENTITY  : 'AGENT:neo-opus-grace',
+                NEO_MCP_REMOTE_TOKEN: 'seat-plane-pat'
             };
 
         try {

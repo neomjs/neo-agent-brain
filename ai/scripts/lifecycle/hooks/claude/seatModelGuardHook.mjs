@@ -1,3 +1,4 @@
+import {execFileSync}  from 'node:child_process';
 import fs              from 'node:fs';
 import path            from 'node:path';
 import {isEntryModule} from '../../../../services/shared/isEntryModule.mjs';
@@ -19,7 +20,7 @@ import {isEntryModule} from '../../../../services/shared/isEntryModule.mjs';
  * - `stop` (Stop) records the family the seat actually ran, read from the transcript.
  *
  * The record is found without any projected path: Desktop starts its bundled CLI from
- * `<userData>/claude-code…/` (`CLAUDE_CODE_EXECPATH`, {@link resolveUserDataDir}) and names the session in
+ * `<userData>/claude-code…/` ({@link findUserDataDir}) and names the session in
  * `CLAUDE_CODE_HOST_SESSION_ID`, and the record is `<userData>/claude-code-sessions/<…>/<…>/<id>.json`.
  * That layout is the app's and undocumented, so every step fails open: anything missing or unexpected
  * lets the prompt run. The guard reads the record's `model` and `cliSessionId` only, writes nothing of the
@@ -91,6 +92,53 @@ export function resolveUserDataDir(execPath) {
         index = parts.slice(0, -1).findLastIndex(part => CLI_FOLDER.test(part));
 
     return index > 0 && parts.slice(0, index).join(path.sep) || null
+}
+
+/**
+ * @summary How many ancestors {@link findUserDataDir} asks. A hook sits one or two processes below the CLI.
+ * @type {Number}
+ */
+export const MAX_ANCESTORS = 5;
+
+/**
+ * @summary One process's parent and executable path, as `ps` names them.
+ * @param {Number} pid
+ * @returns {{ppid: Number, execPath: String}|null} `null` when the process is gone or `ps` does not answer.
+ */
+function readProcess(pid) {
+    try {
+        const [, ppid, execPath] = /^\s*(\d+)\s+(.+?)\s*$/.exec(execFileSync('/bin/ps', ['-ww', '-o', 'ppid=,comm=', '-p', String(pid)],
+            {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500}));
+
+        return {ppid: Number(ppid), execPath}
+    } catch {
+        return null
+    }
+}
+
+/**
+ * @summary The user-data directory of the Desktop app this process runs under.
+ *
+ * Claude Code gives `CLAUDE_CODE_EXECPATH` to its Bash tool and never to a hook, so a hook reads the same path
+ * from the CLI above it in the process tree. A replay from the Bash tool has the variable and proves nothing
+ * about a live hook.
+ * @param {Object}   [env=process.env]
+ * @param {Object}   [options]
+ * @param {Number}   [options.pid=process.ppid] The first ancestor asked.
+ * @param {Function} [options.processOf]        `pid => {ppid, execPath}|null`; `ps` by default.
+ * @returns {String|null} `null` outside the Desktop app.
+ */
+export function findUserDataDir(env = process.env, {pid = process.ppid, processOf = readProcess} = {}) {
+    let userDataDir = resolveUserDataDir(env.CLAUDE_CODE_EXECPATH);
+
+    for (let asked = 0; !userDataDir && pid > 1 && asked < MAX_ANCESTORS; asked++) {
+        const ancestor = processOf(pid);
+
+        userDataDir = resolveUserDataDir(ancestor?.execPath);
+        pid         = ancestor?.ppid ?? 0
+    }
+
+    return userDataDir
 }
 
 /**
@@ -276,12 +324,13 @@ async function readStdin() {
  * @param {String} event   `prompt` or `stop`.
  * @param {Object} payload The hook's parsed stdin.
  * @param {Object} [env=process.env]
+ * @param {Object} [ancestry] The process walk's options, see {@link findUserDataDir}.
  * @returns {Number} `2` blocks the prompt; anything else lets the turn proceed.
  */
-export function runSeatModelGuard(event, payload, env = process.env) {
+export function runSeatModelGuard(event, payload, env = process.env, ancestry) {
     if (env.CLAUDE_CODE_ENTRYPOINT !== 'claude-desktop') return 0;
 
-    const userDataDir = resolveUserDataDir(env.CLAUDE_CODE_EXECPATH);
+    const userDataDir = findUserDataDir(env, ancestry);
 
     if (!userDataDir) return 0;
 
