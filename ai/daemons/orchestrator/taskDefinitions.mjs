@@ -285,8 +285,9 @@ export function resolveLoopbackPort(host) {
  * @summary Builds the `llama-server` arguments that serve one embedding model on a loopback port.
  *
  * `--ctx-size` is the server's total window: `parallel` slots of `contextTokens` each. `--flash-attn`
- * takes a value and is never passed bare. `--log-verbosity 1` keeps per-request lines out of the
- * orchestrator log, which records a child's stderr as errors.
+ * takes a value and is never passed bare. `--cache-ram 0` turns off the prompt cache (8 GiB by default):
+ * embeddings never reuse a prefix, so it would only cost memory. `--log-verbosity 1` keeps per-request
+ * lines out of the orchestrator log, which records a child's stderr as errors.
  * @param {Object} options
  * @param {String} options.modelPath GGUF path.
  * @param {String} options.alias Model id the server reports and answers to.
@@ -309,6 +310,7 @@ export function buildLlamaEmbeddingServerArgs({modelPath, alias, port, contextTo
         '--parallel',      String(parallel),
         '--ubatch-size',   String(ubatchTokens),
         '--flash-attn',    'on',
+        '--cache-ram',     '0',
         '--slots',
         '--log-verbosity', '1'
     ];

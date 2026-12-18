@@ -97,7 +97,7 @@ export const TASK_AUTHORITY_BY_NAME = Object.freeze({
     ollama                                 : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
     lms                                    : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
     llamaEmbedding                         : ORCHESTRATOR_AUTHORITY_CLASS.hostEdge,
-    summary                              : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
+    summary                                : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
     'memory-summary-backfill'              : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
     kbSync                                 : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,
     'core-corpus-projection'               : ORCHESTRATOR_AUTHORITY_CLASS.containerPlane,

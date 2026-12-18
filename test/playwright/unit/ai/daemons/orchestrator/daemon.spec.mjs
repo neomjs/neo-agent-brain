@@ -386,6 +386,7 @@ test.describe('ai/daemons/orchestrator/daemon.mjs (#11006/#11009)', () => {
             '--parallel', '2',
             '--ubatch-size', '512',
             '--flash-attn', 'on',
+            '--cache-ram', '0',
             '--slots',
             '--log-verbosity', '1'
         ]);
