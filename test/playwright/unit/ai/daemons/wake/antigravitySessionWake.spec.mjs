@@ -653,7 +653,8 @@ for (const order of [
     'launch-metadata-start-preinvocation-premanifest-census-repeat',
     'census-start-metadata-preinvocation',
     'census-start-preinvocation-metadata-reconcile',
-    'census-metadata-preinvocation-start'
+    'census-metadata-preinvocation-start',
+    'restart-census-start-preinvocation-in-owned-main'
 ]) {
     test(`first main chat selects, witnesses and redeems signed wake once under order: ${order}`, async () => {
         const root        = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-order-')));
@@ -766,6 +767,17 @@ for (const order of [
                 await firePre();
                 expect(latestAntigravityWakeTarget({databasePath, projectId: 'p', generation, statePath})).toBeNull();
                 await fireStart();
+            } else if (order === 'restart-census-start-preinvocation-in-owned-main') {
+                insertFixture(db, mainRoot, 'p', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', baselineMs - 60_000);
+                fs.writeFileSync(statePath + '.selection.json', JSON.stringify({
+                    version: 1, seat: '@neo-test', family: 'antigravity', generation: '7:Tue Nov 17 08:00:00 2026',
+                    threadId: mainRoot, order: 1, kind: 'antigravity-sequence'
+                }), {mode: 0o600});
+                publishManifest();
+                await runCensus();
+                await fireStart();
+                expect(latestAntigravityWakeTarget({databasePath, projectId: 'p', generation, statePath})).toBeNull();
+                await firePre();
             }
 
             const target = latestAntigravityWakeTarget({databasePath, projectId: 'p', generation, statePath});
@@ -941,6 +953,66 @@ test('fences historical resume, post-census restore/import, untrusted pre-census
         });
         await cleanupAntigravityLaunchCensus({stateDir, agentId: 'neo-test', launchId: cancelLaunchId});
         expect(fs.existsSync(path.join(stateDir, 'primary-session-launches', 'neo-test.json'))).toBe(false);
+    } finally {
+        db.close();
+        fs.rmSync(root, {recursive: true, force: true});
+    }
+});
+
+test('after an App restart only the seat\'s last proven main chat returns, through an ordinary prompt and until a new chat starts (#2458)', async () => {
+    const root         = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-reopened-'));
+    const projectRoot  = path.join(root, 'project'), statePath = path.join(root, 'neo-test.json');
+    const databasePath = path.join(root, 'summary.db'), db = new Database(databasePath);
+    const owned        = '11111111-1111-4111-8111-111111111111', other = '22222222-2222-4222-8222-222222222222';
+    const forked       = '33333333-3333-4333-8333-333333333333', fresh = '44444444-4444-4444-8444-444444444444';
+    const baselineAtMs = Date.parse('Thu Nov 19 18:49:13 2026 UTC');
+    const context      = {databasePath, projectId: 'p', projectRoot, generation: '77:Thu Nov 19 18:49:13 2026', statePath};
+    const input        = conversationId => ({conversationId, workspacePaths: [projectRoot], invocationNum: 0});
+    const prompt       = (id, options) => observeAntigravityPreInvocation({...context, ...options, input: input(id)});
+    const target       = () => latestAntigravityWakeTarget(context)?.threadId ?? null;
+    const restart      = async selection => {
+        for (const suffix of ['.starts.json', '.selection.json']) fs.rmSync(statePath + suffix, {force: true});
+        if (selection) fs.writeFileSync(statePath + '.selection.json', JSON.stringify({
+            version: 1, seat: '@neo-test', family: 'antigravity', generation: '7:Tue Nov 17 08:00:00 2026',
+            threadId: owned, order: 4, kind: 'antigravity-sequence', ...selection
+        }), {mode: selection.mode ?? 0o600});
+        await initializeAntigravityStarts({...context, baselineAtMs});
+    };
+    try {
+        db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, project_id TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, killed INTEGER, source TEXT, status TEXT)');
+        prepareFixtureDb(db);
+        for (const [id, fork] of [[owned], [other], [forked, owned]]) {
+            insertFixture(db, id, 'p', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', baselineAtMs - 60_000, fork);
+        }
+        const kill = (id, killed) => db.prepare('UPDATE conversation_summaries SET killed = ? WHERE conversation_id = ?').run(killed, id);
+
+        // Without this seat's own private record of exactly this chat, the census keeps it fenced.
+        for (const selection of [null, {seat: '@neo-peer'}, {family: 'codex-desktop'}, {threadId: other}, {order: 0}, {mode: 0o644}]) {
+            await restart(selection);
+            expect(await prompt(owned), JSON.stringify(selection)).toBe(false);
+            expect(target()).toBeNull();
+        }
+        await restart({threadId: forked});
+        expect(await prompt(forked)).toBe(false);
+
+        // Neither a start alone, nor a wake, nor a killed chat restores it.
+        await restart({});
+        await observeAntigravitySessionStart({...context, input: input(owned)});
+        expect(await prompt(owned, {allowPendingWitness: false})).toBe(false);
+        kill(owned, 1);
+        expect(await prompt(owned)).toBe(false);
+        kill(owned, 0);
+        expect(target()).toBeNull();
+
+        // The operator's next ordinary prompt does. Another earlier chat cannot take over, a new one does and stays.
+        expect(await prompt(owned)).toBe(true);
+        expect(await prompt(other)).toBe(false);
+        expect(target()).toBe(owned);
+        await observeAntigravitySessionStart({...context, input: input(fresh)});
+        insertFixture(db, fresh, 'p', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', baselineAtMs + 5_000);
+        expect(await prompt(fresh)).toBe(true);
+        expect(await prompt(owned)).toBe(false);
+        expect(target()).toBe(fresh);
     } finally {
         db.close();
         fs.rmSync(root, {recursive: true, force: true});
