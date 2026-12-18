@@ -535,6 +535,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         expect(topicsForFleetMethod('fleetOpenWork')).toEqual([]);
         expect(topicsForFleetMethod('fleetRoster')).toEqual([]);
         expect(topicsForFleetMethod('startAgent')).toEqual(['roster']);
+        expect(topicsForFleetMethod('setSeatSleep')).toEqual(['roster']);
         expect(topicsForFleetMethod('transitionOwnTask')).toEqual(['questions', 'activity']);
 
         const emitted       = [];

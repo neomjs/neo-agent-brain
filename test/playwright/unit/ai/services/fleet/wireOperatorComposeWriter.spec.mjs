@@ -140,13 +140,16 @@ test.describe('Neo.ai.services.fleet.wireOperatorComposeWriter', () => {
             getMessage      = () => ({id: 'MESSAGE:m'}),
             observeMessages = () => ({messages: []});
 
-        wireOperatorComposeWriter({bridge, addMessage: () => ({}), getMessage, observeMessages, markRead: 'not-a-function'});
+        wireOperatorComposeWriter({bridge, addMessage: () => ({}), getMessage, observeMessages, markRead: 'not-a-function', setSeatSleep: 'not-a-function'});
         expect(bridge.composeWriter.getMessage).toBe(getMessage);
         expect(bridge.composeWriter.observeMessages).toBe(observeMessages);
         expect(Object.hasOwn(bridge.composeWriter, 'markRead')).toBe(false);
         expect(Object.hasOwn(bridge.composeWriter, 'transitionTask')).toBe(false);
+        expect(Object.hasOwn(bridge.composeWriter, 'setSeatSleep')).toBe(false);
 
-        wireOperatorComposeWriter({bridge, addMessage: () => ({}), getMessage});
+        const setSeatSleep = () => ({seatSleep: {state: 'asleep'}, changed: true});
+        wireOperatorComposeWriter({bridge, addMessage: () => ({}), getMessage, setSeatSleep});
+        expect(bridge.composeWriter.setSeatSleep).toBe(setSeatSleep);
         expect(Object.hasOwn(bridge.composeWriter, 'observeMessages')).toBe(false);
 
         wireOperatorComposeWriter({addMessage: () => ({}), getMessage});

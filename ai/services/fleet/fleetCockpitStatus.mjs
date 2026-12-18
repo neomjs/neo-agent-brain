@@ -305,6 +305,9 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                         lastSeenAt: null,
                         reason    : 'presence producer not wired'
                     },
+                // Intentional seat sleep window projected from `who_is_online` (`sleepOf`),
+                // orthogonal to presence band: null when awake or when presence is unwired.
+                sleep: presence?.sleep ?? null,
                 // Every fact owns its bounded `reason` at THIS producer boundary — the consumer
                 // renders name+reason for answered-abnormal facts, and a reason invented anywhere
                 // downstream would be a fixture-truth (the review-caught defect this closes).

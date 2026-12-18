@@ -236,7 +236,7 @@ export function identityDisplayOf(row) {
  *     producer timestamp becomes the single snapshot bound for both `beaconFacetAtBound` and `capability.capturedAt`.
  * @returns {Promise<{capability: Object, states: Object[], operatorPresence: Object|null}>} `operatorPresence` is
  *     {@link operatorPresenceOf} of an answered report, else `null`. `states` rows:
- *     `{agentId, presence, beacon, lastSeenAt, confidence, source, identityDisplay, participation, participationRead}`
+ *     `{agentId, presence, beacon, lastSeenAt, confidence, source, identityDisplay, participation, participationRead, sleep}`
  *     (+ `reason` when `presence` is `unknown`, or `{validationState, since}` when the plane vouched stale validation);
  *     `beacon` is one of {@link PRESENCE_BEACON_FACETS}, evaluated at the same bound as the grade.
  *     `identityDisplay` is {@link identityDisplayOf} for the seat's row (`null` when the report never
@@ -245,6 +245,7 @@ export function identityDisplayOf(row) {
  *     band is out of vocabulary. It is `null` with `participationRead: {state: 'read'}` where an answered report
  *     holds no row for the seat (no node), and `null` with `{state: 'unread', reason}` where the report never
  *     answered or the seat's row names no status, so an unanswered read is never mistaken for a seat without a node.
+ *     `sleep` is {@link sleepOf} of the seat's verbose row or top-level `asleep` map (`null` when awake or unanswered).
  */
 export async function readFleetPresenceSnapshot({
     agents = [],
@@ -264,6 +265,8 @@ export async function readFleetPresenceSnapshot({
         byIdentity          = null,
         participationById   = null,
         identityDisplayById = null,
+        sleepById           = null,
+        asleepMap           = null,
         operatorPresence    = null,
         readReasonCode      = null,
         readReason          = hasReader
@@ -289,14 +292,24 @@ export async function readFleetPresenceSnapshot({
                 byIdentity          = new Map()
                 participationById   = new Map()
                 identityDisplayById = new Map()
+                sleepById           = new Map()
+                asleepMap           = payload.asleep && typeof payload.asleep === 'object' && !Array.isArray(payload.asleep)
+                    ? payload.asleep
+                    : null
                 operatorPresence    = operatorPresenceOf(payload)
 
                 for (const row of payload.agents) {
                     if (typeof row?.identity !== 'string') continue
 
-                    // participation and display facts are independent observations, taken before the band check below
+                    // participation, display, and sleep facts are independent observations, taken before the band check below
                     participationById.set(row.identity, participationOf(row))
                     identityDisplayById.set(row.identity, identityDisplayOf(row))
+
+                    const sleep = sleepOf(row, asleepMap, row.identity)
+
+                    if (sleep) {
+                        sleepById.set(row.identity, sleep)
+                    }
 
                     // Out-of-vocabulary rows are skipped, not admitted: a producer emitting a band
                     // this contract does not know must not leak an open enum to every consumer —
@@ -345,7 +358,8 @@ export async function readFleetPresenceSnapshot({
             // a report that never answered leaves every seat's participation unread; an answered one
             // without this seat's row has no identity node for it, the open-set case
             participation     = null,
-            participationRead = byIdentity ? {state: 'read'} : {state: 'unread', reason: readReason || 'presence unreadable'}
+            participationRead = byIdentity ? {state: 'read'} : {state: 'unread', reason: readReason || 'presence unreadable'},
+            sleep             = null
 
         if (byIdentity) {
             const identity = presenceIdentityFor(agent),
@@ -353,6 +367,7 @@ export async function readFleetPresenceSnapshot({
                   observed = participationById.get(identity)
 
             identityDisplay = identityDisplayById.get(identity) ?? null
+            sleep           = sleepById.get(identity) ?? sleepOf(null, asleepMap, identity)
 
             if (observed?.status) {
                 participation = observed
@@ -384,7 +399,8 @@ export async function readFleetPresenceSnapshot({
             source    : PRESENCE_SOURCE_LABEL,
             identityDisplay,
             participation,
-            participationRead
+            participationRead,
+            sleep
         }
 
         if (presence === 'unknown') {
@@ -413,6 +429,72 @@ export async function readFleetPresenceSnapshot({
         states,
         operatorPresence
     }
+}
+
+/**
+ * Closed set of sleep provenance tags the plane's verbose `who_is_online` rows emit.
+ * @type {ReadonlyArray<String>}
+ */
+export const SLEEP_SOURCES = Object.freeze(['seat_sleep', 'sunset_handover'])
+
+/**
+ * @summary Normalizes one seat's intentional sleep projection from a verbose `who_is_online` row
+ * (`row.sleep`), falling back to the terse `payload.asleep[identity]` wake-time map when talking to
+ * an older plane. Returns `null` when the seat is awake or the value is invalid.
+ * @param {Object|null} [row] One `who_is_online` verbose agent row.
+ * @param {Object|null} [asleepMap] Top-level `payload.asleep` map (`{[identity]: wakeAt}`).
+ * @param {String|null} [identity] Canonical `@<login>` identity key for fallback lookup.
+ * @returns {{wakeAt: String, wakeEarly: Boolean|null, since: String|null, reason: String|null, source: String|null}|null}
+ */
+export function sleepOf(row = null, asleepMap = null, identity = null) {
+    const record = row?.sleep
+
+    if (record && typeof record === 'object' && !Array.isArray(record)) {
+        const wakeAt = normalizeSleepWakeAt(record.wakeAt)
+
+        if (wakeAt) {
+            return {
+                wakeAt,
+                wakeEarly: typeof record.wakeEarly === 'boolean' ? record.wakeEarly : (wakeAt === 'operator' ? false : null),
+                since    : typeof record.since === 'string' && record.since.trim() ? record.since.trim() : null,
+                reason   : typeof record.reason === 'string' ? redactReason(record.reason) : null,
+                source   : SLEEP_SOURCES.includes(record.source) ? record.source : null
+            }
+        }
+    }
+
+    if (identity && asleepMap && typeof asleepMap === 'object' && !Array.isArray(asleepMap) && Object.hasOwn(asleepMap, identity)) {
+        const wakeAt = normalizeSleepWakeAt(asleepMap[identity])
+
+        if (wakeAt) {
+            return {
+                wakeAt,
+                wakeEarly: wakeAt === 'operator' ? false : null,
+                since    : null,
+                reason   : null,
+                source   : null
+            }
+        }
+    }
+
+    return null
+}
+
+/**
+ * @summary Normalizes one raw `wakeAt` field from a presence sleep record into `'operator'`,
+ * a trimmed parseable date-time string, or `null` when absent or unparseable.
+ * @param {*} value Raw `wakeAt` value from `row.sleep.wakeAt` or `payload.asleep[identity]`.
+ * @returns {String|null}
+ */
+function normalizeSleepWakeAt(value) {
+    if (typeof value !== 'string') return null
+
+    const trimmed = value.trim()
+
+    if (!trimmed) return null
+    if (trimmed === 'operator') return 'operator'
+
+    return Number.isNaN(Date.parse(trimmed)) ? null : trimmed
 }
 
 /**

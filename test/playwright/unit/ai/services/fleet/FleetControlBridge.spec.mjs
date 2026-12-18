@@ -59,18 +59,19 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         };
 
         managerStub = {
-            startAgent           : async id => { calls.push(['startAgent', id]);   return {id, state: 'running'}; },
-            stopAgent            : async id => { calls.push(['stopAgent', id]);    return {success: true, id, state: 'stopped'}; },
-            restartAgent         : async id => { calls.push(['restartAgent', id]); return {id, state: 'running'}; },
-            skipAgentDependencies: id => { calls.push(['skipAgentDependencies', id]); return {id, skippedStarts: 1}; },
-            removeAgent          : async id => { calls.push(['removeAgent', id]);  return {success: true, id}; },
-            fleetRepoStatus      : ()       => { calls.push(['fleetRepoStatus']);  return [{id: 'alice', repo: 'clean'}]; },
-            setRepo              : payload  => { calls.push(['setRepo', payload]);   return {id: payload.id, metadata: {repo: payload}}; },
-            setRepos             : payload  => { calls.push(['setRepos', payload]);  return {id: payload.id, metadata: {repos: payload.repos}}; },
-            setAvatar            : payload  => { calls.push(['setAvatar', payload]); return {id: payload.id, metadata: {avatarUrl: payload.avatarUrl}}; },
-            adoptAgent           : payload  => { calls.push(['adoptAgent', payload]);   return {id: payload.id, launchOwner: 'fleet'}; },
-            releaseAgent         : payload  => { calls.push(['releaseAgent', payload]); return {id: payload.id, launchOwner: 'external'}; },
-            getLifecycleService  : ()       => ({startGate: () => null})
+            startAgent                   : async id => { calls.push(['startAgent', id]);   return {id, state: 'running'}; },
+            stopAgent                    : async id => { calls.push(['stopAgent', id]);    return {success: true, id, state: 'stopped'}; },
+            restartAgent                 : async id => { calls.push(['restartAgent', id]); return {id, state: 'running'}; },
+            skipAgentDependencies        : id => { calls.push(['skipAgentDependencies', id]); return {id, skippedStarts: 1}; },
+            removeAgent                  : async id => { calls.push(['removeAgent', id]);  return {success: true, id}; },
+            fleetRepoStatus              : ()       => { calls.push(['fleetRepoStatus']);  return [{id: 'alice', repo: 'clean'}]; },
+            setRepo                      : payload  => { calls.push(['setRepo', payload]);   return {id: payload.id, metadata: {repo: payload}}; },
+            setRepos                     : payload  => { calls.push(['setRepos', payload]);  return {id: payload.id, metadata: {repos: payload.repos}}; },
+            setAvatar                    : payload  => { calls.push(['setAvatar', payload]); return {id: payload.id, metadata: {avatarUrl: payload.avatarUrl}}; },
+            adoptAgent                   : payload  => { calls.push(['adoptAgent', payload]);   return {id: payload.id, launchOwner: 'fleet'}; },
+            releaseAgent                 : payload  => { calls.push(['releaseAgent', payload]); return {id: payload.id, launchOwner: 'external'}; },
+            clearRetainedPresenceSnapshot: ()       => { calls.push(['clearRetainedPresenceSnapshot']); },
+            getLifecycleService          : ()       => ({startGate: () => null})
         };
 
         tenantServiceStub = {
@@ -684,6 +685,57 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
             FleetControlBridge.composeWriter = {addMessage: () => ({})};
             expect(await FleetControlBridge.setOperatorPresence({mode: 'away'}))
                 .toEqual({status: 'not-wired', reason: 'fleet: operator presence writer not wired'})
+        } finally {
+            FleetControlBridge.composeWriter = oldWriter
+        }
+    });
+
+    test('setSeatSleep validates whitelisted params, forwards to writer, drops retained presence via manager method, and classifies domain refusals (#2433)', async () => {
+        const oldWriter = FleetControlBridge.composeWriter,
+              writes    = [],
+              sleepRec  = {identity: '@neo-opus-ada', state: 'asleep', wakeAt: '2026-12-14T08:00:00.000Z', wakeEarly: false, reason: 'budget', setBy: '@tobiu'};
+
+        try {
+            FleetControlBridge.composeWriter = {addMessage: () => ({})};
+            expect(await FleetControlBridge.setSeatSleep({action: 'sleep', targetIdentity: '@neo-opus-ada', wakeAt: 'operator'}))
+                .toEqual({status: 'not-wired', reason: 'fleet: seat sleep writer not wired'});
+
+            FleetControlBridge.composeWriter = {
+                addMessage  : () => ({}),
+                setSeatSleep: args => { writes.push(args); return {seatSleep: sleepRec, changed: true} }
+            };
+
+            expect(await FleetControlBridge.setSeatSleep({action: 'sleep', wakeAt: 'operator'}))
+                .toEqual({status: 'rejected', reason: 'targetIdentity is required'});
+            expect(await FleetControlBridge.setSeatSleep({action: 'nap', targetIdentity: '@neo-opus-ada'}))
+                .toEqual({status: 'rejected', reason: "action must be 'sleep' or 'wake'"});
+            expect(await FleetControlBridge.setSeatSleep({action: 'wake', targetIdentity: '@neo-opus-ada', wakeAt: 'operator'}))
+                .toEqual({status: 'rejected', reason: "wakeAt, wakeEarly, and reason apply to action 'sleep' only"});
+            expect(writes).toEqual([]);
+
+            expect(await FleetControlBridge.setSeatSleep({
+                action        : 'sleep',
+                targetIdentity: ' @neo-opus-ada ',
+                wakeAt        : '2026-12-14T08:00:00.000Z',
+                wakeEarly     : false,
+                reason        : 'budget',
+                now           : '1999-01-01T00:00:00.000Z'
+            })).toEqual({seatSleep: sleepRec, changed: true});
+            expect(writes).toEqual([{
+                action        : 'sleep',
+                targetIdentity: '@neo-opus-ada',
+                wakeAt        : '2026-12-14T08:00:00.000Z',
+                wakeEarly     : false,
+                reason        : 'budget'
+            }]);
+            expect(calls).toEqual([['clearRetainedPresenceSnapshot']]);
+
+            FleetControlBridge.composeWriter = {
+                addMessage  : () => ({}),
+                setSeatSleep: () => { throw new Error('internal sqlite error at /private/var/db') }
+            };
+            await expect(FleetControlBridge.setSeatSleep({action: 'wake', targetIdentity: '@neo-opus-ada'}))
+                .rejects.toThrow(/internal sqlite error/)
         } finally {
             FleetControlBridge.composeWriter = oldWriter
         }

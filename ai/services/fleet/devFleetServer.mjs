@@ -175,7 +175,7 @@ const ROSTER_MUTATION_METHODS = new Set([
     'adoptAgent', 'configureAgent', 'connectTenant', 'defineAgent', 'prepareRepos',
     'reconcileFleetRegistration', 'releaseAgent', 'removeAgent', 'removeRepoCheckout', 'replaceSeatCredential',
     'restartAgent', 'setAvatar', 'setPlaneCredential', 'setRepo', 'setRepos',
-    'skipAgentDependencies', 'startAgent', 'stopAgent'
+    'setSeatSleep', 'skipAgentDependencies', 'startAgent', 'stopAgent'
 ]);
 
 const MAILBOX_MUTATION_METHODS = new Set([
@@ -792,7 +792,8 @@ async function boot() {
             // Observer mode is explicit and non-stamping. A Fleet mirror invocation without a scope
             // is this process's own inbox, never an implicit broad read on the plane.
             observeMessages    : args => planeClient.listMessages({...args, observer: args.observer ?? {scope: 'own'}}),
-            setOperatorPresence: args => planeClient.callTool('set_operator_presence', args)
+            setOperatorPresence: args => planeClient.callTool('set_operator_presence', args),
+            setSeatSleep       : args => planeClient.callTool('set_seat_sleep', args)
         });
 
         // Plane mode holds no independently declared remote target (`{planeId, dataRoot}`) on `fleet.*`,
@@ -807,11 +808,13 @@ async function boot() {
             import('../memory-core/MailboxService.mjs'),
             import('../memory-core/GraphService.mjs'),
             import('../memory-core/OperatorPresenceService.mjs'),
+            import('../memory-core/SeatSleepService.mjs'),
             import('../graph/tenantFamilyRoster.mjs')
         ]).then(([
             {default: MailboxService},
             {default: GraphService},
             {default: OperatorPresenceService},
+            {default: SeatSleepService},
             {readTenantFamilyRosterSource}
         ]) => {
             wireFleetActivityReadSource({
@@ -839,7 +842,8 @@ async function boot() {
                 attestPublishRevision : MailboxService.attestPublishRevision.bind(MailboxService),
                 editPublishRequest    : MailboxService.editPublishRequest.bind(MailboxService),
                 observeMessages       : args => MailboxService.listMessages({...args, observer: args.observer ?? {scope: 'own'}}),
-                setOperatorPresence   : OperatorPresenceService.setOperatorPresence.bind(OperatorPresenceService)
+                setOperatorPresence   : OperatorPresenceService.setOperatorPresence.bind(OperatorPresenceService),
+                setSeatSleep          : SeatSleepService.setSeatSleep.bind(SeatSleepService)
             });
 
             // Production injection for Fleet content publishExecutor cross-family checks: one
