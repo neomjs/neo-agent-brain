@@ -75,7 +75,7 @@ test.describe('Tier 1 Config Immutability', () => {
 
         expect(Config.openAiCompatible.embeddingHostOverride).toBe(override);
         expect(Config.openAiCompatible.embeddingHost).toBe(override ?? Config.openAiCompatible.host);
-        // The derivation itself, without writing to any config tree (ADR 0019 §4).
+        // The derivation itself, on plain objects: a test never writes to the shared config tree.
         expect(resolve({openAiCompatible: {embeddingHostOverride: null, host: chat}})).toBe(chat);
         expect(resolve({openAiCompatible: {embeddingHostOverride: 'http://127.0.0.1:8090', host: chat}})).toBe('http://127.0.0.1:8090');
     });

@@ -17,10 +17,20 @@ import {
     isOpenAiCompatibleProvider,
     resolveGraphModelProvider
 } from './providerDispatch.mjs';
+import {
+    evaluateServerResidency,
+    groupProviderRolesByServer,
+    isEmbeddingServedOnChatHost,
+    mergeServerResidencies,
+    resolveRequiredModelId,
+    satisfiesRequiredModelId
+} from './providerServerResidency.mjs';
 import {withLmsEmbeddingInputSuffix}     from '../shared/vector/lmsEmbeddingInputSuffix.mjs';
 import {observeUnqueuedProviderActivity} from '../shared/providerActivityLedger.mjs';
 import {readSecretCarrier}               from '../shared/secretCarrier.mjs';
 import {writeFileAtomicSync}             from '../shared/atomicFileWrite.mjs';
+
+export {resolveRequiredModelId, satisfiesRequiredModelId};
 
 const logger = createLazyLogger(() => import('../../mcp/server/memory-core/logger.mjs').then(mod => mod.default));
 
@@ -67,46 +77,6 @@ const LMS_DEFAULT_BIN_DIR = path.join(os.homedir(), '.lmstudio', 'bin');
  * @returns {Object} execFile options carrying an augmented `PATH` env (caller `extra.env` preserved).
  */
 /**
- * @summary True when an OBSERVED model id satisfies a REQUIRED one. Directional, and Ollama-only.
- *
- * Ollama canonicalises stored models to `name:tag` and reports an untagged pull as `name:latest`.
- * Our config carries the untagged name — `NEO_OLLAMA_EMBEDDING_MODEL=qwen3-embedding` is valid Ollama
- * and what every deployment uses — so an exact comparison reports a **resident** model as missing,
- * permanently: warming it produces the same `:latest` id that already failed to match.
- *
- * That false negative is not cosmetic. It reaches an actuator — `missingModels` becomes
- * `missing-required-model`, which `ContainerHealthDiagnosisService` classes as recoverable and answers
- * with `warmProvider`. The requirement can never be satisfied, so the warm has no exit.
- *
- * **Three bounds, each of which a laxer rule would break:**
- *
- * 1. **Directional.** Only an UNTAGGED requirement accepts a `:latest` observation. A requirement
- *    written `x:latest` is a pin and stays exact — equivalence must not erase which side owns the
- *    requirement, or a config pin silently becomes a suggestion.
- * 2. **Ollama-only.** LM Studio ids carry no implicit tag (`google/gemma-4-26b-a4b` is the whole id),
- *    so folding tags there would accept a model the deployment does not serve.
- * 3. **`:latest` only.** `qwen3-embedding:8b` and `qwen3-embedding:4b` are different models with
- *    different vector dimensions. Collapsing arbitrary tags would let a plane embed against the wrong
- *    model and corrupt a corpus — far worse than the loop this fixes.
- *
- * @param {*} required Configured model id (owns the requirement).
- * @param {*} observed Model id reported by the provider.
- * @param {String} provider Provider key; only `'ollama'` carries the implicit-tag semantics.
- * @returns {Boolean}
- */
-export function satisfiesRequiredModelId(required, observed, provider) {
-    if (typeof required !== 'string' || typeof observed !== 'string' || !required) {
-        return false;
-    }
-
-    if (required === observed) {
-        return true;
-    }
-
-    return provider === 'ollama' && !required.includes(':') && observed === `${required}:latest`;
-}
-
-/**
  * @summary The `openAiCompatible` lane's form of {@link satisfiesRequiredModelId}: it tolerates
  * Ollama's implicit `:latest`, because on this lane Ollama cannot be ruled out.
  *
@@ -136,29 +106,6 @@ export function satisfiesRequiredModelIdOnOpenAiCompatibleLane(required, observe
     return satisfiesRequiredModelId(required, observed, 'ollama');
 }
 
-/**
- * @summary Resolves which REQUIRED id (if any) an observed id satisfies — the keyed-lookup form of
- * `satisfiesRequiredModelId`, for maps whose keys are configured ids.
- *
- * Needed wherever a requirement is looked up BY the observed id: a `Map` keyed on the configured
- * `qwen3-embedding` misses an observed `qwen3-embedding:latest`, and a missed context requirement is
- * a requirement not enforced — a low-context alias would pass the very check meant to reject it.
- *
- * @param {*} observed Model id reported by the provider.
- * @param {Iterable<String>} requiredIds Configured ids.
- * @param {String} provider
- * @returns {String|null} The satisfied required id, or null.
- */
-export function resolveRequiredModelId(observed, requiredIds, provider) {
-    for (const required of requiredIds) {
-        if (satisfiesRequiredModelId(required, observed, provider)) {
-            return required;
-        }
-    }
-
-    return null;
-}
-
 export function lmsExecOptions(extra = {}) {
     // Merge the caller's env (if any) over process.env, then derive + augment PATH from THAT merged env,
     // so a caller-supplied `extra.env` (and its own PATH) is preserved rather than clobbered.
@@ -186,35 +133,12 @@ export function getOpenAiCompatibleHost(config = aiConfig) {
 }
 
 /**
- * @summary Resolves the OpenAI-compatible host that serves the embedding role.
- *
- * Substitutes nothing: the config's `embeddingHost` formula already falls back to the chat host, so a
- * plain-object config must carry the resolved value.
- *
+ * @summary Resolves the OpenAI-compatible host that serves the embedding role, as the config resolved it: no fallback here.
  * @param {Object} config
  * @returns {String|undefined}
  */
 export function getOpenAiCompatibleEmbeddingHost(config = aiConfig) {
     return config.openAiCompatible?.embeddingHost;
-}
-
-/**
- * @summary Drops trailing slashes from a provider host, as the readiness probes do when composing their URLs.
- * @param {String|undefined} host
- * @returns {String|undefined}
- */
-function stripTrailingSlashes(host) {
-    return host ? host.replace(/\/+$/, '') : host;
-}
-
-/**
- * @summary True when the OpenAI-compatible embedding role runs on the same server as the chat roles.
- * @param {Object} config aiConfig-shaped provider config.
- * @returns {Boolean}
- */
-function isEmbeddingServedOnChatHost(config) {
-    return stripTrailingSlashes(getOpenAiCompatibleEmbeddingHost(config)) ===
-        stripTrailingSlashes(getOpenAiCompatibleHost(config));
 }
 
 /**
@@ -1922,15 +1846,14 @@ export function buildLmsContextLengthsMap({
  * Role ownership:
  * - `modelProvider`: session-summary chat role.
  * - `graphProvider`: REM graph-generation chat role.
- * - `embeddingProvider`: vector embedding role, only while it runs on the chat host: LM Studio serves that
- *   host, so an embedding model served on a separate `embeddingHost` is not its to load.
+ * - `embeddingProvider`: vector embedding role, only while it shares the chat host: LM Studio loads what it serves.
  *
  * @param {Object} config aiConfig-shaped provider config.
  * @returns {{models: String[], contextLengths: Object, parallels: Object}} Role-aware LMS preload config.
  */
 export function buildLmsPreloadConfig(config = aiConfig) {
     const openAiCompatibleConfig = config.openAiCompatible,
-          embeddingOnChatHost    = isEmbeddingServedOnChatHost(config),
+          embeddingOnChatHost    = isEmbeddingServedOnChatHost(openAiCompatibleConfig),
           chatModel              = openAiCompatibleConfig.model,
           embeddingModel         = openAiCompatibleConfig.embeddingModel,
           chatContextLength      = config.localModels.chat.contextLimitTokens,
@@ -1993,15 +1916,14 @@ export function buildLmsPreloadConfig(config = aiConfig) {
  *
  * Used by the wrong-resident self-heal (`ensureLmsModelsLoaded`) so per-role replacement failure
  * counters track the role (`'chat'`, `'embedding'`, or `'chat+embedding'` when shared) across
- * model-id reconfigurations and daemon restarts. Like {@link buildLmsPreloadConfig}, it leaves out an
- * embedding role served on a separate `embeddingHost`.
+ * model-id reconfigurations and daemon restarts. A role on a separate `embeddingHost` is left out.
  *
  * @param {Object} [config=aiConfig] aiConfig-shaped provider config.
  * @returns {Object} Map of `{[modelId]: 'chat'|'embedding'|'chat+embedding'}`.
  */
 export function buildLmsRoleByModelMap(config = aiConfig) {
     const openAiCompatibleConfig = config.openAiCompatible,
-          embeddingOnChatHost    = isEmbeddingServedOnChatHost(config),
+          embeddingOnChatHost    = isEmbeddingServedOnChatHost(openAiCompatibleConfig),
           chatModel              = openAiCompatibleConfig.model,
           embeddingModel         = openAiCompatibleConfig.embeddingModel,
           roles                  = [{
@@ -3661,30 +3583,10 @@ export async function repairProviderRoleSetResidency({
 }
 
 /**
- * @summary Groups provider roles into the servers that answer them, chat server first.
- *
- * Hosts compare without trailing slashes, so `http://h:1/` and `http://h:1` are one server, which keeps the
- * host spelling its first role carried.
- *
- * @param {Object[]} roles Readiness roles, each stamped with its `host`, chat roles first.
- * @param {String} endpoint Model-listing path every server of the provider answers.
- * @returns {{host: String|undefined, endpoint: String, url: String|null, roles: Object[]}[]}
- */
-function groupProviderRolesByServer(roles, endpoint) {
-    return [...Map.groupBy(roles, role => stripTrailingSlashes(role.host))].map(([key, serverRoles]) => ({
-        host : serverRoles[0].host,
-        endpoint,
-        url  : serverRoles[0].host ? `${key}${endpoint}` : null,
-        roles: serverRoles
-    }));
-}
-
-/**
  * @summary Builds the provider readiness target for the resolved REM graph provider.
  *
- * `host`, `url` and `model` describe the chat server. Each role carries the `host` that serves it, and
- * `servers` groups the roles by that host: one server unless the OpenAI-compatible embedding role runs on its
- * own `embeddingHost`. Ollama serves every role from its one host.
+ * `host`, `url` and `model` describe the chat server. Each role carries its serving `host`, and `servers` groups
+ * them: one server unless the OpenAI-compatible embedding role runs on its own `embeddingHost` (Ollama never does).
  *
  * @param {Object} config
  * @returns {Object}
@@ -3756,12 +3658,13 @@ export function getRequiredProviderModels(target) {
 }
 
 /**
- * @summary Creates the operator-facing warning for insufficient parallel model residency.
+ * @summary Creates the operator-facing warning for insufficient parallel model residency; `host` names the server when readiness spans several.
  * @param {Object} options
  * @returns {String}
  */
 export function createParallelModelCapacityWarning({
     provider,
+    host,
     model,
     embeddingModel,
     requiredModels,
@@ -3776,7 +3679,7 @@ export function createParallelModelCapacityWarning({
     const missing          = missingModels.length ? missingModels.join(', ') : 'none';
     const extra            = extraModels.length ? extraModels.join(', ') : 'none';
     const requiredObserved = Neo.isNumber(observedRequiredCount) ? observedRequiredCount : observedCount;
-    const base             = `[provider/${provider}] expected ${requireParallelModels}+ required models loaded ` +
+    const base             = `[provider/${provider}] expected ${requireParallelModels}+ required models loaded ${host ? `on ${host} ` : ''}` +
         `(chat=${model || 'unset'}, embedding=${embeddingModel || 'unset'}); observed ${requiredObserved} required / ${observedCount} total loaded ` +
         `(available=${available}, required=${requiredModels.join(', ') || 'none'}, missing=${missing}, extra=${extra}); ` +
         'model swap penalty likely;';
@@ -3788,44 +3691,6 @@ export function createParallelModelCapacityWarning({
     return provider === 'ollama'
         ? `${base} set OLLAMA_MAX_LOADED_MODELS=${requireParallelModels} in the Ollama server environment.`
         : `${base} raise the OpenAI-compatible server loaded-model cap to ${requireParallelModels} and pre-load the required model set.`;
-}
-
-/**
- * @summary Judges one provider server's resident models against the models its own roles require.
- *
- * Pure: the caller supplies what the server reported. Required ids resolve through
- * {@link satisfiesRequiredModelId}, so the Ollama `:latest` rule and LM Studio's exact ids hold per server.
- *
- * @param {Object} options
- * @param {String} options.provider Provider key.
- * @param {String[]} options.requiredModels Models the roles on this server need.
- * @param {String[]} options.availableModels Models the server reported; duplicates are folded.
- * @param {Number} options.requireParallelModels Configured co-residency requirement for the provider.
- * @returns {{ready: Boolean, requiredModels: String[], availableModels: String[], extraModels: String[], missingModels: String[], observedCount: Number, observedRequiredCount: Number, requiredResidentModels: Number}}
- */
-function evaluateServerResidency({provider, requiredModels, availableModels, requireParallelModels}) {
-    const uniqueAvailable = [...new Set(availableModels)];
-    // THE production seam: this result feeds `DeploymentStateBridgeService`, whose residency verdict
-    // licenses `warmProvider`. Comparing exactly here — while the helpers below canonicalise — would
-    // leave the actuator driven by the very false negative this fixes, with green helper tests over it.
-    const satisfiedBy   = model => resolveRequiredModelId(model, requiredModels, provider);
-    const missingModels = requiredModels.filter(required =>
-        !uniqueAvailable.some(observed => satisfiesRequiredModelId(required, observed, provider)));
-    const extraModels            = uniqueAvailable.filter(model => !satisfiedBy(model));
-    const observedCount          = uniqueAvailable.length;
-    const observedRequiredCount  = uniqueAvailable.filter(satisfiedBy).length;
-    const requiredResidentModels = Math.min(requireParallelModels, requiredModels.length);
-
-    return {
-        ready          : observedRequiredCount >= requiredResidentModels && missingModels.length === 0,
-        requiredModels,
-        availableModels: uniqueAvailable,
-        extraModels,
-        missingModels,
-        observedCount,
-        observedRequiredCount,
-        requiredResidentModels
-    };
 }
 
 /**
@@ -3845,10 +3710,9 @@ export const PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION = Object.freeze(
  * not substitute defaults for missing config leaves; callers decide whether to warn
  * or fail based on the returned envelope.
  *
- * Each server the target names is judged against the models its own roles require, so an embedding role on a
- * separate `embeddingHost` is not judged by the chat server's catalog. The envelope's lists are the ordered
- * unions and its counts the sums across servers; `servers` keeps each server's own verdict, and one server
- * reproduces its verdict unchanged.
+ * Each server the target names is judged against the models its own roles require. The envelope's lists are
+ * ordered unions and its counts sums across servers, `servers` keeps each verdict, and the warning is built per
+ * failing server; one server reproduces its own verdict unchanged.
  *
  * @param {Object} options
  * @param {Object} [options.config=aiConfig] Provider-source config (aiConfig-shaped).
@@ -3895,38 +3759,25 @@ export async function probeProviderParallelModelCapacity({
         throw new TypeError(`probeProviderParallelModelCapacity: config.${target.provider}.requireParallelModels must be configured as a number`);
     }
 
-    const servers = await Promise.all(target.servers.map(async server => {
-        const reportedModels = target.provider === 'ollama'
-            ? await fetchOllamaModels({host: server.host, timeoutMs})
-            : await fetchOpenAiCompatibleModels({
-                host      : server.host,
-                timeoutMs,
-                freshness : modelDiscoveryFreshness,
-                cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
-                    ? modelDiscoveryCacheTtlMs
-                    : undefined
-            });
-
-        return {
-            host: server.host,
-            ...evaluateServerResidency({
-                provider       : target.provider,
-                requiredModels : getRequiredProviderModels(server),
-                availableModels: reportedModels,
-                requireParallelModels
-            })
-        };
-    }));
-    const union                  = key => [...new Set(servers.flatMap(server => server[key]))];
-    const sum                    = key => servers.reduce((total, server) => total + server[key], 0);
-    const ready                  = servers.every(server => server.ready);
-    const requiredModels         = union('requiredModels');
-    const availableModels        = union('availableModels');
-    const extraModels            = union('extraModels');
-    const missingModels          = union('missingModels');
-    const observedCount          = sum('observedCount');
-    const observedRequiredCount  = sum('observedRequiredCount');
-    const requiredResidentModels = sum('requiredResidentModels');
+    const servers = await Promise.all(target.servers.map(async server => ({
+        host: server.host,
+        ...evaluateServerResidency({
+            provider       : target.provider,
+            requiredModels : getRequiredProviderModels(server),
+            availableModels: target.provider === 'ollama'
+                ? await fetchOllamaModels({host: server.host, timeoutMs})
+                : await fetchOpenAiCompatibleModels({
+                    host      : server.host,
+                    timeoutMs,
+                    freshness : modelDiscoveryFreshness,
+                    cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
+                        ? modelDiscoveryCacheTtlMs
+                        : undefined
+                }),
+            requireParallelModels
+        })
+    })));
+    const {ready, ...totals} = mergeServerResidencies(servers);
 
     return {
         ready,
@@ -3936,28 +3787,19 @@ export async function probeProviderParallelModelCapacity({
         model             : target.model,
         embeddingModel    : target.embeddingModel,
         requireParallelModels,
-        requiredModels,
-        availableModels,
-        extraModels,
-        missingModels,
-        observedCount,
-        observedRequiredCount,
-        requiredResidentModels,
+        ...totals,
         servers,
         probeDisposition  : PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.probeDisposition,
         interventionEffect: [...PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.interventionEffect],
-        warning           : ready ? null : createParallelModelCapacityWarning({
+        // each hint quotes its own server's count; the host is named only when there is another server to tell it from
+        warning           : ready ? null : servers.filter(server => !server.ready).map(server => createParallelModelCapacityWarning({
             provider             : target.provider,
             model                : target.model,
             embeddingModel       : target.embeddingModel,
-            requiredModels,
-            availableModels,
-            missingModels,
-            extraModels,
-            observedCount,
-            observedRequiredCount,
-            requireParallelModels: requiredResidentModels
-        })
+            ...server,
+            host                 : servers.length > 1 ? server.host : undefined,
+            requireParallelModels: server.requiredResidentModels
+        })).join(' ')
     };
 }
 
@@ -4012,8 +3854,7 @@ export async function warnProviderParallelModelCapacity({
  * @summary Probes the configured graph provider used by the REM pipeline.
  * @probeDisposition intervention (abort-in-flight)
  *
- * Ready means every server the target names answers: an embedding role on its own `embeddingHost` is probed
- * beside the chat server, and one server costs one request.
+ * Ready means every server the target names answers; one server costs one request.
  *
  * @param {Object} options
  * @param {Object} options.config Provider-source config (aiConfig-shaped).

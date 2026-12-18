@@ -1627,7 +1627,7 @@ test.describe('HealthService #10723/#10773/#10804 — buildEmbeddingProviderBloc
     });
 
     test('openAiCompatible provider surfaces single provider block', () => {
-        // The embedding role reports its own server, never the chat host beside it (#2454).
+        // The embedding role reports its own server, never the chat host beside it.
         const cfg = {
             embeddingProvider: 'openAiCompatible',
             vectorDimension  : 4096,

@@ -1160,6 +1160,27 @@ test.describe('provider readiness checks each role on its own server (#2454)', (
         expect(chatSide.servers.map(server => server.missingModels)).toEqual([['chat-model'], []]);
     });
 
+    test('the capacity hint is built per failing server: its own count, and its host only beside another server', async () => {
+        const one  = (await probe(laneConfig(chatHost), {[chatHost]: ['chat-model']})).result,
+              some = (await probe(laneConfig(embedHost), {[chatHost]: ['chat-model'], [embedHost]: []})).result,
+              both = (await probe(laneConfig(embedHost), {[chatHost]: [], [embedHost]: []})).result;
+
+        // one server keeps today's text: its own count of 2, and no host
+        expect(one.warning).toContain('expected 2+ required models loaded (chat=chat-model');
+        expect(one.warning).toContain('loaded-model cap to 2 ');
+
+        // only the short embedding server is named, and it needs 1: the envelope's summed 2 is never quoted
+        expect(some.requiredResidentModels).toBe(2);
+        expect(some.warning).toContain(`expected 1+ required models loaded on ${embedHost} (`);
+        expect(some.warning).toContain('loaded-model cap to 1 ');
+        expect(some.warning).not.toContain(chatHost);
+
+        expect(both.warning.match(/\[provider\/openAiCompatible\]/g)).toHaveLength(2);
+        expect(both.warning).toContain(`loaded on ${chatHost} (`);
+        expect(both.warning).toContain(`loaded on ${embedHost} (`);
+        expect(both.warning).not.toMatch(/2\+|cap to 2/);
+    });
+
     test('only a role served here can add a server: Ollama never splits, nor does an embedding routed elsewhere', async () => {
         const ollamaHost = 'http://ollama-host:11434',
               ollama     = {
