@@ -838,7 +838,7 @@ export function verifyAntigravityWakeAdmission({databasePath, appDataDir, projec
 /**
  * @summary Whether an earlier chat is the main chat this seat was last proven to own, and still a live root of its project.
  * An App restart begins a new generation, and its census fences every earlier chat. The seat's selection record outlives the
- * restart, so this one chat can return. Every other earlier chat stays fenced (#1743).
+ * restart, so this one chat can return. Every other earlier chat stays fenced, because a wake must not revive an old chat.
  */
 async function isReopenedMain({databasePath, projectId, statePath, threadId}) {
     const {readPrimaryWakeSelection} = await import('./primaryWakeSelection.mjs');
