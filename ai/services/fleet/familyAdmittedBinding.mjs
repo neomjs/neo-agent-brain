@@ -16,9 +16,8 @@ import {
     validateAdmittedBindingProjection
 } from './familyAdmittedBindingContract.mjs';
 import {resolveSeatBindingIncarnation} from './familyLifecycleIntent.mjs';
-import {wireManualFamilyActHandler}   from './familyManualAct.mjs';
-import {openFamilyPublicationJournal} from './familyPublicationJournal.mjs';
-import {normalizeExpectedPlaneTarget} from './mcpWireParsing.mjs';
+import {openFamilyPublicationJournal}  from './familyPublicationJournal.mjs';
+import {normalizeExpectedPlaneTarget}  from './mcpWireParsing.mjs';
 
 export {
     parseAdmittedBindingQuery,
@@ -297,10 +296,10 @@ function inspectPendingForSeat({journal, registry, seatId, activeIncarnation, ad
  */
 function projectSeatFamilyDetail({binding, entry, includeKnownFamilies, ownerPrincipal, registry, snapshot, subjectRecord, target}) {
     const {seatId, incarnation, admissionRevision, admittedMembershipRevision: membershipRevision} = binding;
-    const selection = {incarnation, admissionRevision, membershipRevision};
-    const projection = buildSubjectFamilyProjection({
-        subject: subjectRecord.subject,
-        source : subjectRecord.source,
+    const selection                                                                                = {incarnation, admissionRevision, membershipRevision};
+    const projection                                                                               = buildSubjectFamilyProjection({
+        subject : subjectRecord.subject,
+        source  : subjectRecord.source,
         founding: snapshot.founding
     });
     if (!projection.valid) {
@@ -308,20 +307,20 @@ function projectSeatFamilyDetail({binding, entry, includeKnownFamilies, ownerPri
     }
 
     const effective = projection.intervals.at(-1), membership = projection.membership.intervals.at(-1);
-    const members = new Map(membership.members.map(member => [member.bindingId, member]));
-    const seats = subjectRecord.bindings.filter(item => members.has(item.bindingId))
+    const members   = new Map(membership.members.map(member => [member.bindingId, member]));
+    const seats     = subjectRecord.bindings.filter(item => members.has(item.bindingId))
         .map(item => ({seatId: item.currentSeatId, family: members.get(item.bindingId).family}));
-    const selected = members.get(entry.bindingId);
-    const canConfirm = Boolean(ownerPrincipal && registry?.operatesSeat?.(ownerPrincipal, seatId).operates);
-    const declarations = subjectRecord.source.declarations.filter(item => item.bindingId === entry.bindingId);
-    const targets = new Set(declarations.map(item => item.admissionId));
-    const corrections = subjectRecord.source.corrections.filter(item => targets.has(item.targetAdmissionId));
+    const selected         = members.get(entry.bindingId);
+    const canConfirm       = Boolean(ownerPrincipal && registry?.operatesSeat?.(ownerPrincipal, seatId).operates);
+    const declarations     = subjectRecord.source.declarations.filter(item => item.bindingId === entry.bindingId);
+    const targets          = new Set(declarations.map(item => item.admissionId));
+    const corrections      = subjectRecord.source.corrections.filter(item => targets.has(item.targetAdmissionId));
     const latestCorrection = new Map();
     for (const correction of corrections) {
         const previous = latestCorrection.get(correction.targetAdmissionId);
         if (!previous || previous.revision < correction.revision) latestCorrection.set(correction.targetAdmissionId, correction);
     }
-    const active = declarations.find(item => item.admissionId === selected.admissionId);
+    const active    = declarations.find(item => item.admissionId === selected.admissionId);
     const summarize = declaration => {
         const correction = latestCorrection.get(declaration.admissionId);
         return {
@@ -624,7 +623,7 @@ export function createAdmittedBindingReader({target, readSnapshot, journal = nul
             const query = parseSeatFamilyDetailQuery(params);
             if (!query) return seatFamilyDetailUnavailable({code: 'invalid-family-detail-query'});
             const {seatId, incarnation, target, includeKnownFamilies} = query;
-            const unavailable = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
+            const unavailable                                         = (code, state) => seatFamilyDetailUnavailable({seatId, incarnation, target: normalizedTarget, code, state});
             if (target && (target.planeId !== normalizedTarget.planeId || target.dataRoot !== normalizedTarget.dataRoot)) {
                 return unavailable('target-mismatch');
             }
@@ -775,31 +774,6 @@ export function createComposedFamilyPublisher({
         }
         return {expectedLineage: trust.lineage, ok: true};
     }
-
-    const issueManualOperation = async ({authorize, operationId, target: opTarget}) => {
-        const lineage = await readBoundLineage();
-        if (!lineage.ok) {
-            return freeze({code: lineage.code, operationId, state: 'unavailable'});
-        }
-        return issuerInstance.issue({
-            authorityContext: {authorize},
-            expectedIssuer  : issuer,
-            expectedLineage : lineage.expectedLineage,
-            expectedTarget  : opTarget ?? normalizedTarget,
-            operationId
-        });
-    };
-
-    const manualHandler = wireManualFamilyActHandler({
-        bridge,
-        ...(clock ? {clock} : {}),
-        ...(createOperationId ? {createOperationId} : {}),
-        issueOperation: issueManualOperation,
-        journal,
-        readSnapshot,
-        registry,
-        target        : normalizedTarget
-    });
 
     const bindingReader = wireAdmittedBindingReader({
         bridge,
@@ -965,9 +939,6 @@ export function createComposedFamilyPublisher({
         if (typeof registry.un === 'function') {
             registry.un('definitionChange', onDefinitionChange);
         }
-        if (manualHandler && bridge.manualFamilyActHandler === manualHandler) {
-            bridge.manualFamilyActHandler = null;
-        }
         if (bindingReader && bridge.admittedBindingReader === bindingReader) {
             bridge.admittedBindingReader = null;
         }
@@ -980,7 +951,6 @@ export function createComposedFamilyPublisher({
         issuer             : issuerInstance,
         journal,
         lastOutcome        : () => latestOutcome,
-        manualHandler,
         readAdmittedBinding: bindingReader.readAdmittedBinding,
         scheduleAdvance,
         start              : () => scheduleAdvance(),
