@@ -936,6 +936,7 @@ test.describe('provider readiness follows declared lane ownership (#17021)', () 
             },
             openAiCompatible: {
                 host          : 'http://embedding-model:1234',
+                embeddingHost : 'http://embedding-model:1234',
                 embeddingModel: 'qwen3-embedding'
             }
         };
@@ -960,6 +961,314 @@ test.describe('provider readiness follows declared lane ownership (#17021)', () 
             requiredModels: ['gemma4:26b'],
             missingModels : []
         });
+    });
+});
+
+test.describe('provider readiness checks each role on its own server (#2454)', () => {
+    let buildLmsPreloadConfig,
+        buildLmsRoleByModelMap,
+        checkProvider,
+        createProviderFailureDiagnostic,
+        getGraphProviderReadinessTarget,
+        getOpenAiCompatibleEmbeddingHost,
+        probeProviderParallelModelCapacity,
+        repairProviderRoleSetResidency;
+
+    test.beforeAll(async () => {
+        ({
+            buildLmsPreloadConfig,
+            buildLmsRoleByModelMap,
+            checkProvider,
+            createProviderFailureDiagnostic,
+            getGraphProviderReadinessTarget,
+            getOpenAiCompatibleEmbeddingHost,
+            probeProviderParallelModelCapacity,
+            repairProviderRoleSetResidency
+        } = await import('../../../../../../ai/services/graph/providerReadinessHelper.mjs'));
+    });
+
+    const
+        chatHost  = 'http://chat-host:1234',
+        embedHost = 'http://embedding-host:8080',
+        // a plain-object config carries the RESOLVED `embeddingHost`: its fallback to `host` is AiConfig's formula
+        laneConfig = (embeddingHost, openAiCompatible = {}, lane = {}) => ({
+            modelProvider    : 'openAiCompatible',
+            graphProvider    : 'openAiCompatible',
+            embeddingProvider: 'openAiCompatible',
+            openAiCompatible : {
+                host                 : chatHost,
+                embeddingHost,
+                model                : 'chat-model',
+                embeddingModel       : 'embedding-model',
+                requireParallelModels: 2,
+                apiKey               : '',
+                apiKeyFile           : '',
+                ...openAiCompatible
+            },
+            localModels: {
+                chat     : {contextLimitTokens: 131072, parallel: 1},
+                embedding: {contextLimitTokens: 32768, parallel: 1}
+            },
+            orchestrator: {lms: {enabled: true}},
+            ...lane
+        }),
+        // catalogs are keyed by host, so a server the config never named fails the test instead of answering
+        probe = async (config, catalogs) => {
+            const asked  = [],
+                  result = await probeProviderParallelModelCapacity({
+                      config,
+                      timeoutMs                  : 100,
+                      fetchOpenAiCompatibleModels: async ({host}) => {
+                          asked.push(host);
+
+                          if (!Object.hasOwn(catalogs, host)) {
+                              throw new Error(`readiness asked a server the config never named: ${host}`);
+                          }
+
+                          return catalogs[host];
+                      }
+                  });
+
+            return {asked, result};
+        },
+        withServers = async (statuses, run) => {
+            const lanes = await Promise.all(statuses.map(status => new Promise(resolve => {
+                const lane = {hits: 0};
+
+                lane.server = http.createServer((request, response) => {
+                    lane.hits++;
+                    response.writeHead(status, {'content-type': 'application/json'});
+                    response.end(status === 200 ? '{"data":[{"id":"model"}]}' : '{"error":"down"}');
+                });
+                lane.server.listen(0, '127.0.0.1', () => {
+                    lane.host = `http://127.0.0.1:${lane.server.address().port}`;
+                    resolve(lane);
+                });
+            })));
+
+            try {
+                return await run(lanes);
+            } finally {
+                await Promise.all(lanes.map(lane => new Promise(resolve => lane.server.close(resolve))));
+            }
+        },
+        verdict = (host, model) => ({
+            host,
+            ready                 : true,
+            requiredModels        : [model],
+            availableModels       : [model],
+            extraModels           : [],
+            missingModels         : [],
+            observedCount         : 1,
+            observedRequiredCount : 1,
+            requiredResidentModels: 1
+        });
+
+    test('the embedding host is read as resolved: a config without the leaf has none, it is never defaulted to the chat host', () => {
+        expect(getOpenAiCompatibleEmbeddingHost(laneConfig(embedHost))).toBe(embedHost);
+        expect(getOpenAiCompatibleEmbeddingHost({openAiCompatible: {host: chatHost}})).toBeUndefined();
+    });
+
+    test('equal hosts stay one server: one fetch and today\'s envelope, whatever the slash spelling', async () => {
+        for (const [host, embeddingHost] of [[chatHost, chatHost], [chatHost, `${chatHost}/`], [`${chatHost}/`, chatHost]]) {
+            const config = laneConfig(embeddingHost, {host}),
+                  target = getGraphProviderReadinessTarget(config);
+
+            expect(target.url).toBe(`${chatHost}/v1/models`);
+            expect(target.servers).toHaveLength(1);
+            expect(target.servers[0]).toMatchObject({host, url: `${chatHost}/v1/models`, roles: target.roles});
+            expect(target.roles.map(role => role.host)).toEqual([host, host, embeddingHost]);
+
+            const {asked, result} = await probe(config, {[host]: ['chat-model', 'embedding-model']}),
+                  {embeddingHost: reported, servers, ...envelope} = result;
+
+            expect(asked).toEqual([host]);
+            expect(reported).toBe(embeddingHost);
+            expect(servers).toHaveLength(1);
+            expect(envelope).toEqual({
+                ready                 : true,
+                provider              : 'openAiCompatible',
+                host,
+                model                 : 'chat-model',
+                embeddingModel        : 'embedding-model',
+                requireParallelModels : 2,
+                requiredModels        : ['chat-model', 'embedding-model'],
+                availableModels       : ['chat-model', 'embedding-model'],
+                extraModels           : [],
+                missingModels         : [],
+                observedCount         : 2,
+                observedRequiredCount : 2,
+                requiredResidentModels: 2,
+                probeDisposition      : 'intervention',
+                interventionEffect    : ['abort-in-flight'],
+                warning               : null
+            });
+        }
+    });
+
+    test('differing hosts split the roles: the chat target is unchanged and requireParallelModels 2 is met per server', async () => {
+        const config = laneConfig(embedHost),
+              target = getGraphProviderReadinessTarget(config);
+
+        expect(target).toMatchObject({
+            host          : chatHost,
+            url           : `${chatHost}/v1/models`,
+            model         : 'chat-model',
+            embeddingHost : embedHost,
+            embeddingModel: 'embedding-model'
+        });
+        expect(target.servers.map(({host, url, roles}) => ({host, url, roles: roles.map(role => role.providerRole)}))).toEqual([
+            {host: chatHost,  url: `${chatHost}/v1/models`,  roles: ['graphProvider', 'modelProvider']},
+            {host: embedHost, url: `${embedHost}/v1/models`, roles: ['embeddingProvider']}
+        ]);
+
+        const {asked, result} = await probe(config, {[chatHost]: ['chat-model'], [embedHost]: ['embedding-model']});
+
+        expect(asked).toEqual([chatHost, embedHost]);
+        expect(result).toMatchObject({
+            ready                 : true,
+            host                  : chatHost,
+            embeddingHost         : embedHost,
+            requireParallelModels : 2,
+            requiredModels        : ['chat-model', 'embedding-model'],
+            availableModels       : ['chat-model', 'embedding-model'],
+            extraModels           : [],
+            missingModels         : [],
+            observedRequiredCount : 2,
+            requiredResidentModels: 2,
+            warning               : null
+        });
+        expect(result.servers).toEqual([verdict(chatHost, 'chat-model'), verdict(embedHost, 'embedding-model')]);
+    });
+
+    test('NON-VACUITY — a model resident only on the other server is still missing on its own', async () => {
+        const catalogs = {[chatHost]: ['chat-model', 'embedding-model'], [embedHost]: []},
+              {result} = await probe(laneConfig(embedHost), catalogs);
+
+        expect(result.ready).toBe(false);
+        expect(result.missingModels).toEqual(['embedding-model']);
+        expect(result.extraModels).toEqual(['embedding-model']);
+        expect(result.servers.map(server => server.missingModels)).toEqual([[], ['embedding-model']]);
+        expect(result.warning).toContain('missing=embedding-model');
+
+        // the same catalogs on ONE server are ready: the differing host is the only variable
+        expect((await probe(laneConfig(chatHost), {[chatHost]: catalogs[chatHost]})).result.ready).toBe(true);
+
+        const chatSide = (await probe(laneConfig(embedHost), {[chatHost]: [], [embedHost]: ['embedding-model']})).result;
+
+        expect(chatSide.ready).toBe(false);
+        expect(chatSide.servers.map(server => server.missingModels)).toEqual([['chat-model'], []]);
+    });
+
+    test('only a role served here can add a server: Ollama never splits, nor does an embedding routed elsewhere', async () => {
+        const ollamaHost = 'http://ollama-host:11434',
+              ollama     = {
+                  modelProvider    : 'ollama',
+                  graphProvider    : 'ollama',
+                  embeddingProvider: 'ollama',
+                  ollama           : {host: ollamaHost, model: 'gemma4:26b', embeddingModel: 'qwen3-embedding', requireParallelModels: 2},
+                  openAiCompatible : {host: chatHost, embeddingHost: embedHost}
+              },
+              asked      = [],
+              target     = getGraphProviderReadinessTarget(ollama);
+
+        expect(target.servers).toHaveLength(1);
+        expect(target).toMatchObject({host: ollamaHost, embeddingHost: ollamaHost});
+        expect(target.roles.map(role => role.host)).toEqual([ollamaHost, ollamaHost, ollamaHost]);
+
+        const result = await probeProviderParallelModelCapacity({
+            config           : ollama,
+            timeoutMs        : 100,
+            fetchOllamaModels: async ({host}) => {
+                asked.push(host);
+
+                return ['gemma4:26b', 'qwen3-embedding:latest'];
+            }
+        });
+
+        expect(asked).toEqual([ollamaHost]);
+        expect(result.ready).toBe(true);
+
+        const routedElsewhere = laneConfig(embedHost, {}, {embeddingProvider: 'gemini'}),
+              routed          = await probe(routedElsewhere, {[chatHost]: ['chat-model']});
+
+        expect(getGraphProviderReadinessTarget(routedElsewhere)).toMatchObject({embeddingHost: null, embeddingModel: null});
+        expect(getGraphProviderReadinessTarget(routedElsewhere).servers).toHaveLength(1);
+        expect(routed.asked).toEqual([chatHost]);
+        expect(routed.result.ready).toBe(true);
+    });
+
+    test('checkProvider probes each server once and is ready only when all of them answer', async () => {
+        const ready = (chat, embed) => checkProvider({config: laneConfig(embed, {host: chat.host}), timeoutMs: 2000});
+
+        await withServers([200, 200], async ([chat, embed]) => {
+            expect(await ready(chat, embed.host)).toBe(true);
+            expect([chat.hits, embed.hits]).toEqual([1, 1]);
+        });
+
+        await withServers([200, 503], async ([chat, embed]) => {
+            expect(await ready(chat, embed.host)).toBe(false);
+            expect([chat.hits, embed.hits]).toEqual([1, 1]);
+        });
+
+        await withServers([503, 200], async ([chat, embed]) => {
+            expect(await ready(chat, embed.host)).toBe(false);
+            expect([chat.hits, embed.hits]).toEqual([1, 1]);
+        });
+
+        await withServers([200], async ([chat]) => {
+            expect(await ready(chat, `${chat.host}/`)).toBe(true);
+            expect(chat.hits).toBe(1);
+        });
+    });
+
+    test('LM Studio is handed only the roles served on its own host', async () => {
+        const joined = laneConfig(`${chatHost}/`),
+              split  = laneConfig(embedHost);
+
+        expect(buildLmsPreloadConfig(joined)).toEqual({
+            models        : ['chat-model', 'embedding-model'],
+            contextLengths: {'chat-model': 131072, 'embedding-model': 32768},
+            parallels     : {'chat-model': 1, 'embedding-model': 1}
+        });
+        expect(buildLmsRoleByModelMap(joined)).toEqual({'chat-model': 'chat', 'embedding-model': 'embedding'});
+
+        expect(buildLmsPreloadConfig(split)).toEqual({
+            models        : ['chat-model'],
+            contextLengths: {'chat-model': 131072},
+            parallels     : {'chat-model': 1}
+        });
+        expect(buildLmsRoleByModelMap(split)).toEqual({'chat-model': 'chat'});
+
+        // one id on both roles: LM Studio still serves it as the chat model only
+        expect(buildLmsRoleByModelMap(laneConfig(chatHost, {embeddingModel: 'chat-model'}))).toEqual({'chat-model': 'chat+embedding'});
+        expect(buildLmsRoleByModelMap(laneConfig(embedHost, {embeddingModel: 'chat-model'}))).toEqual({'chat-model': 'chat'});
+
+        let repairOptions;
+
+        const result = await repairProviderRoleSetResidency({
+            config     : split,
+            attempts   : 1,
+            delayMs    : 0,
+            timeoutMs  : 50,
+            lmsRepairFn: async options => {
+                repairOptions = options;
+
+                return {ready: true};
+            }
+        });
+
+        expect(result).toMatchObject({ready: true, host: chatHost, action: 'warm-provider'});
+        expect(repairOptions.host).toBe(chatHost);
+        expect(repairOptions.models).toEqual(['chat-model']);
+        expect(repairOptions.contextLengths).toEqual({'chat-model': 131072});
+        expect(repairOptions.parallels).toEqual({'chat-model': 1});
+        expect(repairOptions.roleByModel).toEqual({'chat-model': 'chat'});
+    });
+
+    test('the failure diagnostic names the embedding host beside the chat host', () => {
+        expect(createProviderFailureDiagnostic({config: laneConfig(embedHost)})).toMatchObject({host: chatHost, embeddingHost: embedHost});
+        expect(createProviderFailureDiagnostic({config: laneConfig(embedHost, {}, {embeddingProvider: 'gemini'})}).embeddingHost).toBeNull();
     });
 });
 

@@ -186,6 +186,38 @@ export function getOpenAiCompatibleHost(config = aiConfig) {
 }
 
 /**
+ * @summary Resolves the OpenAI-compatible host that serves the embedding role.
+ *
+ * Substitutes nothing: the config's `embeddingHost` formula already falls back to the chat host, so a
+ * plain-object config must carry the resolved value.
+ *
+ * @param {Object} config
+ * @returns {String|undefined}
+ */
+export function getOpenAiCompatibleEmbeddingHost(config = aiConfig) {
+    return config.openAiCompatible?.embeddingHost;
+}
+
+/**
+ * @summary Drops trailing slashes from a provider host, as the readiness probes do when composing their URLs.
+ * @param {String|undefined} host
+ * @returns {String|undefined}
+ */
+function stripTrailingSlashes(host) {
+    return host ? host.replace(/\/+$/, '') : host;
+}
+
+/**
+ * @summary True when the OpenAI-compatible embedding role runs on the same server as the chat roles.
+ * @param {Object} config aiConfig-shaped provider config.
+ * @returns {Boolean}
+ */
+function isEmbeddingServedOnChatHost(config) {
+    return stripTrailingSlashes(getOpenAiCompatibleEmbeddingHost(config)) ===
+        stripTrailingSlashes(getOpenAiCompatibleHost(config));
+}
+
+/**
  * @summary Clears provider-discovery caches for deterministic tests and explicit diagnostics.
  * @returns {void}
  */
@@ -1890,13 +1922,15 @@ export function buildLmsContextLengthsMap({
  * Role ownership:
  * - `modelProvider`: session-summary chat role.
  * - `graphProvider`: REM graph-generation chat role.
- * - `embeddingProvider`: vector embedding role.
+ * - `embeddingProvider`: vector embedding role, only while it runs on the chat host: LM Studio serves that
+ *   host, so an embedding model served on a separate `embeddingHost` is not its to load.
  *
  * @param {Object} config aiConfig-shaped provider config.
  * @returns {{models: String[], contextLengths: Object, parallels: Object}} Role-aware LMS preload config.
  */
 export function buildLmsPreloadConfig(config = aiConfig) {
     const openAiCompatibleConfig = config.openAiCompatible,
+          embeddingOnChatHost    = isEmbeddingServedOnChatHost(config),
           chatModel              = openAiCompatibleConfig.model,
           embeddingModel         = openAiCompatibleConfig.embeddingModel,
           chatContextLength      = config.localModels.chat.contextLimitTokens,
@@ -1918,7 +1952,8 @@ export function buildLmsPreloadConfig(config = aiConfig) {
               model        : embeddingModel,
               contextRole  : 'embedding',
               contextLength: embeddingContextLength
-          }].filter(role => isOpenAiCompatibleProvider(role.provider) && role.model);
+          }].filter(role => isOpenAiCompatibleProvider(role.provider) && role.model &&
+              (role.contextRole === 'chat' || embeddingOnChatHost));
 
     const models              = [...new Set(roles.map(role => role.model))],
           selectedContextRole = role => roles.some(({contextRole}) => contextRole === role),
@@ -1958,13 +1993,15 @@ export function buildLmsPreloadConfig(config = aiConfig) {
  *
  * Used by the wrong-resident self-heal (`ensureLmsModelsLoaded`) so per-role replacement failure
  * counters track the role (`'chat'`, `'embedding'`, or `'chat+embedding'` when shared) across
- * model-id reconfigurations and daemon restarts.
+ * model-id reconfigurations and daemon restarts. Like {@link buildLmsPreloadConfig}, it leaves out an
+ * embedding role served on a separate `embeddingHost`.
  *
  * @param {Object} [config=aiConfig] aiConfig-shaped provider config.
  * @returns {Object} Map of `{[modelId]: 'chat'|'embedding'|'chat+embedding'}`.
  */
 export function buildLmsRoleByModelMap(config = aiConfig) {
     const openAiCompatibleConfig = config.openAiCompatible,
+          embeddingOnChatHost    = isEmbeddingServedOnChatHost(config),
           chatModel              = openAiCompatibleConfig.model,
           embeddingModel         = openAiCompatibleConfig.embeddingModel,
           roles                  = [{
@@ -1979,7 +2016,8 @@ export function buildLmsRoleByModelMap(config = aiConfig) {
               provider   : config.embeddingProvider,
               model      : embeddingModel,
               contextRole: 'embedding'
-          }].filter(role => isOpenAiCompatibleProvider(role.provider) && role.model),
+          }].filter(role => isOpenAiCompatibleProvider(role.provider) && role.model &&
+              (role.contextRole === 'chat' || embeddingOnChatHost)),
           roleByModel            = {};
 
     for (const {model, contextRole} of roles) {
@@ -3623,7 +3661,31 @@ export async function repairProviderRoleSetResidency({
 }
 
 /**
+ * @summary Groups provider roles into the servers that answer them, chat server first.
+ *
+ * Hosts compare without trailing slashes, so `http://h:1/` and `http://h:1` are one server, which keeps the
+ * host spelling its first role carried.
+ *
+ * @param {Object[]} roles Readiness roles, each stamped with its `host`, chat roles first.
+ * @param {String} endpoint Model-listing path every server of the provider answers.
+ * @returns {{host: String|undefined, endpoint: String, url: String|null, roles: Object[]}[]}
+ */
+function groupProviderRolesByServer(roles, endpoint) {
+    return [...Map.groupBy(roles, role => stripTrailingSlashes(role.host))].map(([key, serverRoles]) => ({
+        host : serverRoles[0].host,
+        endpoint,
+        url  : serverRoles[0].host ? `${key}${endpoint}` : null,
+        roles: serverRoles
+    }));
+}
+
+/**
  * @summary Builds the provider readiness target for the resolved REM graph provider.
+ *
+ * `host`, `url` and `model` describe the chat server. Each role carries the `host` that serves it, and
+ * `servers` groups the roles by that host: one server unless the OpenAI-compatible embedding role runs on its
+ * own `embeddingHost`. Ollama serves every role from its one host.
+ *
  * @param {Object} config
  * @returns {Object}
  */
@@ -3637,9 +3699,11 @@ export function getGraphProviderReadinessTarget(config = aiConfig) {
             supported,
             endpoint      : null,
             host          : null,
+            embeddingHost : null,
             model         : null,
             embeddingModel: null,
             roles         : [],
+            servers       : [],
             url           : null
         };
     }
@@ -3653,25 +3717,28 @@ export function getGraphProviderReadinessTarget(config = aiConfig) {
     const embeddingModel = config.embeddingProvider === provider
         ? (isOllama ? config.ollama?.embeddingModel : config.openAiCompatible?.embeddingModel)
         : null;
-    const roles = [{providerRole: 'graphProvider', role: 'chat', model}];
+    const embeddingHost  = embeddingModel ? (isOllama ? host : getOpenAiCompatibleEmbeddingHost(config)) : null;
+    const roles = [{providerRole: 'graphProvider', role: 'chat', model, host}];
 
     if (config.modelProvider === provider) {
-        roles.push({providerRole: 'modelProvider', role: 'chat', model});
+        roles.push({providerRole: 'modelProvider', role: 'chat', model, host});
     }
     if (embeddingModel) {
-        roles.push({providerRole: 'embeddingProvider', role: 'embedding', model: embeddingModel});
+        roles.push({providerRole: 'embeddingProvider', role: 'embedding', model: embeddingModel, host: embeddingHost});
     }
-    const url = host ? `${host.replace(/\/+$/, '')}${endpoint}` : null;
+    const servers = groupProviderRolesByServer(roles, endpoint);
 
     return {
         provider,
         supported,
         endpoint,
         host,
+        embeddingHost,
         model,
         embeddingModel,
         roles,
-        url
+        servers,
+        url: servers[0].url
     };
 }
 
@@ -3724,6 +3791,44 @@ export function createParallelModelCapacityWarning({
 }
 
 /**
+ * @summary Judges one provider server's resident models against the models its own roles require.
+ *
+ * Pure: the caller supplies what the server reported. Required ids resolve through
+ * {@link satisfiesRequiredModelId}, so the Ollama `:latest` rule and LM Studio's exact ids hold per server.
+ *
+ * @param {Object} options
+ * @param {String} options.provider Provider key.
+ * @param {String[]} options.requiredModels Models the roles on this server need.
+ * @param {String[]} options.availableModels Models the server reported; duplicates are folded.
+ * @param {Number} options.requireParallelModels Configured co-residency requirement for the provider.
+ * @returns {{ready: Boolean, requiredModels: String[], availableModels: String[], extraModels: String[], missingModels: String[], observedCount: Number, observedRequiredCount: Number, requiredResidentModels: Number}}
+ */
+function evaluateServerResidency({provider, requiredModels, availableModels, requireParallelModels}) {
+    const uniqueAvailable = [...new Set(availableModels)];
+    // THE production seam: this result feeds `DeploymentStateBridgeService`, whose residency verdict
+    // licenses `warmProvider`. Comparing exactly here — while the helpers below canonicalise — would
+    // leave the actuator driven by the very false negative this fixes, with green helper tests over it.
+    const satisfiedBy   = model => resolveRequiredModelId(model, requiredModels, provider);
+    const missingModels = requiredModels.filter(required =>
+        !uniqueAvailable.some(observed => satisfiesRequiredModelId(required, observed, provider)));
+    const extraModels            = uniqueAvailable.filter(model => !satisfiedBy(model));
+    const observedCount          = uniqueAvailable.length;
+    const observedRequiredCount  = uniqueAvailable.filter(satisfiedBy).length;
+    const requiredResidentModels = Math.min(requireParallelModels, requiredModels.length);
+
+    return {
+        ready          : observedRequiredCount >= requiredResidentModels && missingModels.length === 0,
+        requiredModels,
+        availableModels: uniqueAvailable,
+        extraModels,
+        missingModels,
+        observedCount,
+        observedRequiredCount,
+        requiredResidentModels
+    };
+}
+
+/**
  * Definition-owned probe disposition metadata for {@link probeProviderParallelModelCapacity}.
  * @type {Readonly<{probeDisposition: 'intervention', interventionEffect: ReadonlyArray<String>}>}
  */
@@ -3739,6 +3844,11 @@ export const PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION = Object.freeze(
  * This is an observability check only. It never mutates provider state and it does
  * not substitute defaults for missing config leaves; callers decide whether to warn
  * or fail based on the returned envelope.
+ *
+ * Each server the target names is judged against the models its own roles require, so an embedding role on a
+ * separate `embeddingHost` is not judged by the chat server's catalog. The envelope's lists are the ordered
+ * unions and its counts the sums across servers; `servers` keeps each server's own verdict, and one server
+ * reproduces its verdict unchanged.
  *
  * @param {Object} options
  * @param {Object} [options.config=aiConfig] Provider-source config (aiConfig-shaped).
@@ -3785,44 +3895,55 @@ export async function probeProviderParallelModelCapacity({
         throw new TypeError(`probeProviderParallelModelCapacity: config.${target.provider}.requireParallelModels must be configured as a number`);
     }
 
-    const requiredModels  = getRequiredProviderModels(target);
-    const availableModels = target.provider === 'ollama'
-        ? await fetchOllamaModels({host: target.host, timeoutMs})
-        : await fetchOpenAiCompatibleModels({
-            host      : target.host,
-            timeoutMs,
-            freshness : modelDiscoveryFreshness,
-            cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
-                ? modelDiscoveryCacheTtlMs
-                : undefined
-        });
-    const uniqueAvailable = [...new Set(availableModels)];
-    // THE production seam: this result feeds `DeploymentStateBridgeService`, whose residency verdict
-    // licenses `warmProvider`. Comparing exactly here — while the helpers below canonicalise — would
-    // leave the actuator driven by the very false negative this fixes, with green helper tests over it.
-    const satisfiedBy   = model => resolveRequiredModelId(model, requiredModels, target.provider);
-    const missingModels = requiredModels.filter(required =>
-        !uniqueAvailable.some(observed => satisfiesRequiredModelId(required, observed, target.provider)));
-    const extraModels            = uniqueAvailable.filter(model => !satisfiedBy(model));
-    const observedCount          = uniqueAvailable.length;
-    const observedRequiredCount  = uniqueAvailable.filter(satisfiedBy).length;
-    const requiredResidentModels = Math.min(requireParallelModels, requiredModels.length);
-    const ready                  = observedRequiredCount >= requiredResidentModels && missingModels.length === 0;
+    const servers = await Promise.all(target.servers.map(async server => {
+        const reportedModels = target.provider === 'ollama'
+            ? await fetchOllamaModels({host: server.host, timeoutMs})
+            : await fetchOpenAiCompatibleModels({
+                host      : server.host,
+                timeoutMs,
+                freshness : modelDiscoveryFreshness,
+                cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
+                    ? modelDiscoveryCacheTtlMs
+                    : undefined
+            });
+
+        return {
+            host: server.host,
+            ...evaluateServerResidency({
+                provider       : target.provider,
+                requiredModels : getRequiredProviderModels(server),
+                availableModels: reportedModels,
+                requireParallelModels
+            })
+        };
+    }));
+    const union                  = key => [...new Set(servers.flatMap(server => server[key]))];
+    const sum                    = key => servers.reduce((total, server) => total + server[key], 0);
+    const ready                  = servers.every(server => server.ready);
+    const requiredModels         = union('requiredModels');
+    const availableModels        = union('availableModels');
+    const extraModels            = union('extraModels');
+    const missingModels          = union('missingModels');
+    const observedCount          = sum('observedCount');
+    const observedRequiredCount  = sum('observedRequiredCount');
+    const requiredResidentModels = sum('requiredResidentModels');
 
     return {
         ready,
         provider          : target.provider,
         host              : target.host,
+        embeddingHost     : target.embeddingHost,
         model             : target.model,
         embeddingModel    : target.embeddingModel,
         requireParallelModels,
         requiredModels,
-        availableModels   : uniqueAvailable,
+        availableModels,
         extraModels,
         missingModels,
         observedCount,
         observedRequiredCount,
         requiredResidentModels,
+        servers,
         probeDisposition  : PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.probeDisposition,
         interventionEffect: [...PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.interventionEffect],
         warning           : ready ? null : createParallelModelCapacityWarning({
@@ -3830,7 +3951,7 @@ export async function probeProviderParallelModelCapacity({
             model                : target.model,
             embeddingModel       : target.embeddingModel,
             requiredModels,
-            availableModels      : uniqueAvailable,
+            availableModels,
             missingModels,
             extraModels,
             observedCount,
@@ -3890,6 +4011,10 @@ export async function warnProviderParallelModelCapacity({
 /**
  * @summary Probes the configured graph provider used by the REM pipeline.
  * @probeDisposition intervention (abort-in-flight)
+ *
+ * Ready means every server the target names answers: an embedding role on its own `embeddingHost` is probed
+ * beside the chat server, and one server costs one request.
+ *
  * @param {Object} options
  * @param {Object} options.config Provider-source config (aiConfig-shaped).
  * @param {Number} options.timeoutMs HTTP probe abandon threshold. Required; no module-level default.
@@ -3915,21 +4040,23 @@ export function checkProvider({
     }
 
     if (target.provider === 'openAiCompatible') {
-        return fetchOpenAiCompatibleModelIds({
-            host      : target.host,
+        // read where it is used; a carrier misconfiguration throws here, never folded into "not ready"
+        const apiKey = readSecretCarrier({
+            value    : source.openAiCompatible.apiKey,
+            file     : source.openAiCompatible.apiKeyFile,
+            valueName: 'openAiCompatible.apiKey',
+            fileName : 'openAiCompatible.apiKeyFile'
+        });
+
+        return Promise.all(target.servers.map(server => fetchOpenAiCompatibleModelIds({
+            host      : server.host,
             timeoutMs,
-            // read where it is used; a carrier misconfiguration throws here, never folded into "not ready"
-            apiKey    : readSecretCarrier({
-                value    : source.openAiCompatible.apiKey,
-                file     : source.openAiCompatible.apiKeyFile,
-                valueName: 'openAiCompatible.apiKey',
-                fileName : 'openAiCompatible.apiKeyFile'
-            }),
+            apiKey,
             freshness : modelDiscoveryFreshness,
             cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
                 ? modelDiscoveryCacheTtlMs
                 : undefined
-        }).then(() => true, () => false);
+        }).then(() => true, () => false))).then(answers => answers.every(Boolean));
     }
 
     return new Promise(resolve => {
@@ -4068,6 +4195,7 @@ export function createProviderFailureDiagnostic({
         graphProvider : target.provider,
         modelProvider : config.modelProvider,
         host          : target.host,
+        embeddingHost : target.embeddingHost,
         endpoint      : target.endpoint,
         url           : target.url,
         supported     : target.supported,

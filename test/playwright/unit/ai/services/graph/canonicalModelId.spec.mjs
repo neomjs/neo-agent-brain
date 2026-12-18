@@ -141,6 +141,7 @@ test.describe('model identity — the production seams that drive recovery', () 
                 embeddingProvider: 'openAiCompatible',
                 openAiCompatible : {
                     host                 : 'http://127.0.0.1:1234',
+                    embeddingHost        : 'http://127.0.0.1:1234',
                     model                : 'google/gemma-4-26b-a4b',
                     embeddingModel       : 'text-embedding-qwen3',
                     requireParallelModels: 2

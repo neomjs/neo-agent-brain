@@ -476,6 +476,7 @@ test.describe('runSandman.mjs provider readiness diagnostics (#10587)', () => {
                 embeddingProvider: 'openAiCompatible',
                 openAiCompatible : {
                     host                 : 'http://oai.test',
+                    embeddingHost        : 'http://oai.test',
                     model                : 'google/gemma-4-26b-a4b',
                     embeddingModel       : 'text-embedding-qwen3-embedding-8b',
                     requireParallelModels: 2
@@ -582,6 +583,7 @@ test.describe('runSandman.mjs provider readiness diagnostics (#10587)', () => {
                 embeddingProvider: 'openAiCompatible',
                 openAiCompatible : {
                     host          : 'http://127.0.0.1:1234',
+                    embeddingHost : 'http://127.0.0.1:1234',
                     model         : 'chat-model',
                     embeddingModel: 'embedding-model'
                 },
