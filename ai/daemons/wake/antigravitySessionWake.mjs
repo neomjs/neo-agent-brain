@@ -5,12 +5,6 @@ import crypto      from 'node:crypto';
 import fs          from 'node:fs';
 import {execFile}  from 'node:child_process';
 import {promisify} from 'node:util';
-import {
-    isRotationExpired,
-    ROTATION_EXPIRED,
-    ROTATION_SUPERSEDED,
-    rotationPrompt
-} from './sessionRotation.mjs';
 
 /** @module ai/daemons/wake/antigravitySessionWake
  * Read-only target validation and sidecar-local Antigravity dispatch. Project membership does not
@@ -937,29 +931,6 @@ export async function handleAntigravityPreInvocation({input,consume,...context})
 
 const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,127}$/i;
 
-/** @summary Validates and normalizes an Antigravity loopback LS address into an HTTP(S) origin, or `null`. */
-export function parseAntigravityLoopbackOrigin(address) {
-    if (typeof address !== 'string') return null;
-    const match = /^(?:(https?):\/\/)?(127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})(?:\/)?$/.exec(address);
-    if (!match || Number(match[3]) > 65535 || (!address.includes('://') && address.endsWith('/'))) return null;
-    return `${match[1] || 'http'}://${match[2]}:${match[3]}`;
-}
-
-/** @summary Combines an optional caller abort signal with a bounded request timeout. */
-function buildRpcSignal(timeoutMs, signal) {
-    const controller = new AbortController();
-    const timer      = setTimeout(() => controller.abort(new Error('Antigravity RPC timed out')), timeoutMs);
-    const onAbort    = () => controller.abort(signal?.reason);
-    if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener('abort', onAbort, {once: true});
-    }
-    return {
-        signal : controller.signal,
-        cleanup: () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort) }
-    };
-}
-
 /** @summary Reads the latest `PLANNER_RESPONSE.model` from a canonical `transcript.jsonl` tail, or `null`. */
 export function readAntigravityLastRunModel({appDataDir, threadId, maxScanBytes = 4 * 1024 * 1024}) {
     let fd;
@@ -1014,99 +985,19 @@ export function listAntigravityProjectRoots({databasePath, projectId, appDataDir
     return roots.sort((a, b) => (b.createdAtMs ?? -1) - (a.createdAtMs ?? -1));
 }
 
-/** @summary Creates a fresh Antigravity conversation in `projectId` on an explicit `model` via loopback `ConversationService`. */
-export async function createAntigravityConversation({projectId, model, prompt, tags = [], title = null,
-    environment = process.env, signal = null, fetchFn = globalThis.fetch, timeoutMs = 15000}) {
-    const origin    = parseAntigravityLoopbackOrigin(environment?.ANTIGRAVITY_LS_ADDRESS);
-    const csrfToken = environment?.ANTIGRAVITY_CSRF_TOKEN;
-    const modelId   = typeof model === 'string' ? model.trim() : '';
-    if (!origin || typeof csrfToken !== 'string' || !csrfToken || /[\r\n]/.test(csrfToken)) {
-        throw Object.assign(new Error('Antigravity loopback RPC credentials unavailable'), {code: 'AGY_ROTATE_CAPABILITY'});
-    }
-    if (typeof projectId !== 'string' || !projectId.trim() || !MODEL_ID_PATTERN.test(modelId) || typeof prompt !== 'string' || !prompt.trim()) {
-        throw Object.assign(new TypeError('Valid projectId, explicit model and prompt required'), {code: 'AGY_ROTATE_PRECHECK', definitiveRefusal: true});
-    }
-    const {signal: rpcSignal, cleanup} = buildRpcSignal(timeoutMs, signal);
-    try {
-        const response = await fetchFn(`${origin}/product.v1.ConversationService/CreateConversation`, {
-            method : 'POST',
-            headers: {
-                'Content-Type'            : 'application/json',
-                'Connect-Protocol-Version': '1',
-                'x-antigravity-csrf-token': csrfToken
-            },
-            body  : JSON.stringify({
-                projectId: projectId.trim(),
-                model    : modelId,
-                ...(Array.isArray(tags) && tags.length ? {tags} : {}),
-                ...(typeof title === 'string' && title.trim() ? {title: title.trim()} : {}),
-                prompt   : [{text: prompt}]
-            }),
-            signal: rpcSignal
-        });
-        if (!response.ok) {
-            const definitive = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
-            throw Object.assign(new Error(`CreateConversation HTTP ${response.status}`), {
-                code             : definitive ? 'AGY_ROTATE_REFUSED' : 'AGY_ROTATE_AMBIGUOUS',
-                httpStatus       : response.status,
-                definitiveRefusal: definitive
-            });
-        }
-        const payload      = await response.json();
-        const conversation = payload?.conversation ?? payload;
-        const id           = conversation?.id;
-        const returnedProj = conversation?.metadata?.projectId;
-        if (!UUID.test(id || '') || (returnedProj !== undefined && returnedProj !== projectId.trim())) {
-            throw Object.assign(new Error('CreateConversation returned invalid conversation metadata'), {code: 'AGY_ROTATE_AMBIGUOUS'});
-        }
-        return {conversationId: id, projectId: returnedProj || projectId.trim(), runState: conversation?.state?.runState || null};
-    } catch (error) {
-        if (error?.code) throw error;
-        throw Object.assign(new Error('CreateConversation transport error', {cause: error}), {code: 'AGY_ROTATE_AMBIGUOUS'});
-    } finally {
-        cleanup();
-    }
-}
-
-/** @summary Reconciles an ambiguous rotation creation by querying `ListConversations` for the deterministic rotation tag. */
-export async function findAntigravityRotatedConversation({projectId, tag, environment = process.env, signal = null, fetchFn = globalThis.fetch, timeoutMs = 10000}) {
-    const origin    = parseAntigravityLoopbackOrigin(environment?.ANTIGRAVITY_LS_ADDRESS);
-    const csrfToken = environment?.ANTIGRAVITY_CSRF_TOKEN;
-    if (!origin || typeof csrfToken !== 'string' || !csrfToken || /[\r\n]/.test(csrfToken) ||
-        typeof projectId !== 'string' || !projectId.trim() || typeof tag !== 'string' || !tag.trim()) {
-        return {found: null};
-    }
-    const {signal: rpcSignal, cleanup} = buildRpcSignal(timeoutMs, signal);
-    try {
-        const response = await fetchFn(`${origin}/product.v1.ConversationService/ListConversations`, {
-            method : 'POST',
-            headers: {
-                'Content-Type'            : 'application/json',
-                'Connect-Protocol-Version': '1',
-                'x-antigravity-csrf-token': csrfToken
-            },
-            body  : JSON.stringify({projectId: projectId.trim(), parentConversationId: '', tags: [tag.trim()], pageSize: 10, includeArchived: true}),
-            signal: rpcSignal
-        });
-        if (!response.ok) return {found: null};
-        const payload = await response.json();
-        const list    = Array.isArray(payload?.conversations) ? payload.conversations : [];
-        const match   = list.find(item => UUID.test(item?.id || '') &&
-            item?.metadata?.projectId === projectId.trim() && !item?.metadata?.parentConversationId);
-        return match ? {found: true, conversationId: match.id} : {found: false};
-    } catch { return {found: null} }
-    finally { cleanup() }
-}
-
 /** @summary Registers a host-created rotated conversation in `.starts.json` so subsequent wakes and hooks bind cleanly. */
-export async function registerAntigravityRotatedRoot({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, threadId}) {
+export async function registerAntigravityRotatedRoot({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, threadId, signal = null}) {
     validateInputs(databasePath, projectId);
     if (!generation || !path.isAbsolute(statePath || '') || !UUID.test(threadId || '')) {
         throw new TypeError('Generation, absolute state path and valid threadId required');
     }
-    return withStartsLocks({statePath, stateDir, agentId}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, signal}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         const {state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, createCensusIfMissing: true});
         let   changed        = dirty;
+        if (dirty && !state.threadId && state.priorThreadIds.includes(threadId)) {
+            state.priorThreadIds = state.priorThreadIds.filter(id => id !== threadId);
+            changed = true;
+        }
         if (!state.priorThreadIds.includes(threadId)) {
             const row = inspectConversationRow(databasePath, projectId, threadId);
             state.pendingStarts = normalizePendingStarts([...state.pendingStarts, {id: threadId, deferred: !row}]);
@@ -1117,92 +1008,4 @@ export async function registerAntigravityRotatedRoot({databasePath, appDataDir =
         if (changed) writeFileAtomicSync(startsFile, JSON.stringify(state), {mode: 0o600, fsync: true});
         return {registered: true, bound: state.threadId === threadId, threadId};
     });
-}
-
-/** @summary Runs pre-checks (expiry, capability, supersession, busy root, model) and invokes at-most-once Antigravity conversation creation with tag reconciliation. */
-export async function executeAntigravitySessionRotation({record, config, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs,
-    readPriorAttempt, writeAttempt, transport = null}) {
-    const ops = {
-        parseAntigravityLoopbackOrigin, reconcileAntigravityStarts, listAntigravityProjectRoots,
-        latestAntigravityWakeTarget, readAntigravityLastRunModel, createAntigravityConversation,
-        findAntigravityRotatedConversation, registerAntigravityRotatedRoot, ...(transport || {})
-    };
-    const prior = await readPriorAttempt();
-    if (prior?.recordKey === record.recordKey) {
-        if (prior.status === 'delivered' && UUID.test(prior.threadId || '') && UUID.test(prior.nonce || '')) {
-            await ops.registerAntigravityRotatedRoot({databasePath, appDataDir, projectId: config.projectId, generation: prior.generation, statePath, stateDir, agentId: config.agentId, threadId: prior.threadId}).catch(() => null);
-            return {status: 'delivered', attempt: prior};
-        }
-        if (prior.status === 'failed') return {status: 'failed', outcomeReason: prior.outcomeReason || 'native-rotation-failed'};
-        if (prior.status === 'unknown') {
-            const found = await ops.findAntigravityRotatedConversation({projectId: config.projectId, tag: prior.tag, environment: sidecar.environment, signal: sidecar.signal}).catch(() => ({found: null}));
-            if (found?.found === true && UUID.test(found.conversationId || '')) {
-                const settled = {...prior, threadId: found.conversationId, status: 'delivered', ambiguous: false, observedAt: new Date(nowMs).toISOString()};
-                await ops.registerAntigravityRotatedRoot({databasePath, appDataDir, projectId: config.projectId, generation: prior.generation, statePath, stateDir, agentId: config.agentId, threadId: found.conversationId}).catch(() => null);
-                await writeAttempt(settled);
-                return {status: 'delivered', attempt: settled};
-            }
-            const ambig = {...prior, status: 'unknown', outcomeReason: 'antigravity-create-ambiguous', ambiguous: true};
-            await writeAttempt(ambig);
-            return {status: 'unknown', outcomeReason: 'antigravity-create-ambiguous'};
-        }
-    }
-
-    const prompt = rotationPrompt(record.envelope);
-    if (!prompt) { await writeAttempt({recordKey: record.recordKey, status: 'failed', outcomeReason: 'session-rotate-without-prompt'}); return {status: 'failed', outcomeReason: 'session-rotate-without-prompt'} }
-    if (isRotationExpired(record, nowMs)) { await writeAttempt({recordKey: record.recordKey, status: 'failed', outcomeReason: ROTATION_EXPIRED}); return {status: 'failed', outcomeReason: ROTATION_EXPIRED} }
-    if (!ops.parseAntigravityLoopbackOrigin(sidecar.environment?.ANTIGRAVITY_LS_ADDRESS) ||
-        typeof sidecar.environment?.ANTIGRAVITY_CSRF_TOKEN !== 'string' || !sidecar.environment.ANTIGRAVITY_CSRF_TOKEN) {
-        return {status: 'pending', reason: 'native-recipient:rotation-capability-unavailable'};
-    }
-
-    await ops.reconcileAntigravityStarts?.({databasePath, appDataDir, projectId: config.projectId, generation: live.generation, statePath, stateDir, agentId: config.agentId}).catch(() => null);
-    const roots      = ops.listAntigravityProjectRoots({databasePath, projectId: config.projectId, appDataDir});
-    const acceptedMs = Date.parse(record.acceptedAt);
-    if (Number.isFinite(acceptedMs) && roots.some(root => Number.isFinite(root.createdAtMs) && root.createdAtMs > acceptedMs)) {
-        await writeAttempt({recordKey: record.recordKey, status: 'failed', outcomeReason: ROTATION_SUPERSEDED});
-        return {status: 'failed', outcomeReason: ROTATION_SUPERSEDED};
-    }
-    const boundTarget = await ops.latestAntigravityWakeTarget({instanceHome: config.instanceHome, appDataDir, databasePath, projectId: config.projectId, projectRoot: live.workspaceRoot, generation: live.generation, statePath});
-    if (boundTarget?.status === 'CASCADE_RUN_STATUS_RUNNING') return {status: 'pending', reason: 'native-recipient:rotation-waiting-for-idle'};
-
-    let model = null;
-    for (const threadId of [...new Set([boundTarget?.threadId, ...roots.map(r => r.threadId)].filter(Boolean))]) {
-        model = ops.readAntigravityLastRunModel({appDataDir, threadId});
-        if (model) break;
-    }
-    if (!model) {
-        await writeAttempt({recordKey: record.recordKey, status: 'failed', outcomeReason: 'antigravity-rotation-model-unavailable'});
-        return {status: 'failed', outcomeReason: 'antigravity-rotation-model-unavailable'};
-    }
-
-    const attempt = {
-        recordKey: record.recordKey, subscriptionId: record.subscriptionId, generation: live.generation,
-        projectId: config.projectId, nonce: crypto.randomUUID(), tag: `neo-rotate:${record.recordKey}`,
-        model, status: 'unknown', ambiguous: true, attemptedAt: new Date(nowMs).toISOString()
-    };
-    await writeAttempt(attempt);
-
-    try {
-        const created = await ops.createAntigravityConversation({projectId: config.projectId, model, prompt, tags: ['neo-session-rotate', attempt.tag], environment: sidecar.environment, signal: sidecar.signal});
-        const settled = {...attempt, threadId: created.conversationId, status: 'delivered', ambiguous: false, observedAt: new Date(nowMs).toISOString()};
-        await ops.registerAntigravityRotatedRoot({databasePath, appDataDir, projectId: config.projectId, generation: live.generation, statePath, stateDir, agentId: config.agentId, threadId: created.conversationId}).catch(() => null);
-        await writeAttempt(settled);
-        return {status: 'delivered', attempt: settled};
-    } catch (error) {
-        if (error?.definitiveRefusal === true) {
-            const outcomeReason = `antigravity-create-refused:${error.httpStatus || 'precheck'}`;
-            await writeAttempt({...attempt, status: 'failed', ambiguous: false, outcomeReason});
-            return {status: 'failed', outcomeReason};
-        }
-        const found = await ops.findAntigravityRotatedConversation({projectId: config.projectId, tag: attempt.tag, environment: sidecar.environment, signal: sidecar.signal}).catch(() => ({found: null}));
-        if (found?.found === true && UUID.test(found.conversationId || '')) {
-            const settled = {...attempt, threadId: found.conversationId, status: 'delivered', ambiguous: false, observedAt: new Date(nowMs).toISOString()};
-            await ops.registerAntigravityRotatedRoot({databasePath, appDataDir, projectId: config.projectId, generation: live.generation, statePath, stateDir, agentId: config.agentId, threadId: found.conversationId}).catch(() => null);
-            await writeAttempt(settled);
-            return {status: 'delivered', attempt: settled};
-        }
-        await writeAttempt({...attempt, status: 'unknown', ambiguous: true, outcomeReason: 'antigravity-create-ambiguous'});
-        return {status: 'unknown', outcomeReason: 'antigravity-create-ambiguous'};
-    }
 }

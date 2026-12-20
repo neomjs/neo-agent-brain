@@ -1999,6 +1999,91 @@ test.describe('signed native wake receiver integration', () => {
             const deliveredRows = await state.list('delivered');
             expect(deliveredRows).toHaveLength(1);
             expect(deliveredRows[0].expectedRecipient).toMatchObject({seat: ctx.agySeat, threadId: ctx.newThread, generation: '501:birth'});
+            expect(deliveredRows[0].bindingState).toBe('bound');
+        });
+
+        test('holds rotation pending on root registration failure, retries same conversationId without re-creating, and distinguishes deferred vs bound results (#2443)', async () => {
+            let now = Date.parse('2026-12-15T09:00:00Z');
+            const ctx = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
+
+            // 1. Registration failure keeps created conversationId durable, never writes .result, and recovers on retry without a second CreateConversation.
+            let createCalls = 0, failReg = true;
+            const regIds    = [];
+            const retryTransport = {
+                listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation     : async req => { createCalls++; return {conversationId: ctx.newThread, projectId: req.projectId} },
+                registerAntigravityRotatedRoot    : async req => {
+                    regIds.push(req.threadId);
+                    if (failReg) throw Object.assign(new Error('starts lock busy'), {code: 'EACCES'});
+                    return {registered: true, bound: true, threadId: req.threadId};
+                },
+                findAntigravityRotatedConversation: async () => ({found: false})
+            };
+
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:reg-retry-1', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: retryTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            await receiver.drain();
+
+            const attemptFile = path.join(stateDir, 'primary-sessions', 'neo-gemini-maryam.json.rotate.json');
+            const resultFile  = path.join(stateDir, 'primary-sessions', 'neo-gemini-maryam.rotate.request.json.result');
+            const durable     = JSON.parse(await fs.readFile(attemptFile, 'utf8'));
+            expect(createCalls).toBe(1);
+            expect(regIds).toEqual([ctx.newThread]);
+            expect(durable).toMatchObject({status: 'pending_registration', threadId: ctx.newThread});
+            await expect(fs.access(resultFile)).rejects.toThrow();
+            expect(await state.list('delivered')).toHaveLength(0);
+            expect((await state.list('pending'))[0].deferReason).toBe('native-recipient:rotation-registration-pending');
+
+            // Even after holdUntil elapses, receiver keeps retrying registration rather than expiring an already-created conversation.
+            now += 120_000;
+            await receiver.drain();
+            expect(await state.list('failed')).toHaveLength(0);
+            expect((await state.list('pending'))[0].deferReason).toBe('native-recipient:rotation-registration-pending');
+
+            // Recovery: registration succeeds for the exact same ID with zero additional CreateConversation calls.
+            failReg = false;
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: retryTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            await receiver.drain();
+
+            expect(createCalls).toBe(1);
+            expect(regIds).toEqual([ctx.newThread, ctx.newThread]);
+            const resultJson = JSON.parse(await fs.readFile(resultFile, 'utf8'));
+            expect(resultJson).toMatchObject({status: 'delivered', bindingState: 'bound', recipient: {threadId: ctx.newThread}});
+            const deliveredBound = await state.list('delivered');
+            expect(deliveredBound).toHaveLength(1);
+            expect(deliveredBound[0].bindingState).toBe('bound');
+
+            // 2. Deferred binding (registered in pendingStarts before SQLite materializes) is explicitly distinguished from a bound result.
+            const deferredThread = '99999999-9999-4999-8999-999999999999';
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:reg-deferred-2', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                    latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                    readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                    createAntigravityConversation     : async req => ({conversationId: deferredThread, projectId: req.projectId}),
+                    registerAntigravityRotatedRoot    : async req => ({registered: true, bound: false, threadId: req.threadId}),
+                    findAntigravityRotatedConversation: async () => ({found: false})
+                }
+            });
+            await receiver.drain();
+
+            const deferredResult = JSON.parse(await fs.readFile(resultFile, 'utf8'));
+            expect(deferredResult).toMatchObject({status: 'delivered', bindingState: 'deferred', recipient: {threadId: deferredThread}});
+            const deliveredDeferred = (await state.list('delivered')).find(r => r.expectedRecipient?.threadId === deferredThread);
+            expect(deliveredDeferred?.bindingState).toBe('deferred');
         });
 
         test('fails closed on supersession, missing model, and reconciles ambiguous creation at-most-once via tag', async () => {

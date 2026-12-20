@@ -52,6 +52,7 @@ import {
     isValidPrimarySessionRoute,
     MAX_PRIMARY_WAKE_BATCH_EVENTS,
     MAX_URGENT_SPOOL_CANDIDATES,
+    ROTATION_REGISTRATION_PENDING_REASON,
     SPOOL_CONTENTION_REASONS,
     isUrgentWakeRecord,
     primaryWakeSpoolPath,
@@ -569,7 +570,8 @@ export function createWakeReceiver({
                         holdStartedAt         : null,
                         lastTranscriptGrowthAt: null,
                         dispatchFinishedAt    : finishedAt,
-                        ...(receipt.acknowledged === false ? {acknowledged:false} : {})
+                        ...(receipt.acknowledged === false ? {acknowledged:false} : {}),
+                        ...(receipt.bindingState ? {bindingState:receipt.bindingState} : {})
                     });
                 } else {
                     remaining.push(record);
@@ -632,8 +634,9 @@ export function createWakeReceiver({
                 // Read once per pass for GUI rotations; native rotations never activate a window.
                 const screenLocked = osascriptRotation ? readScreenLocked() : null;
 
-                // A rotation past its deadline is never opened (`rotationDeadline`).
-                if (isRot && isRotationExpired(dispatching, clock())) {
+                // A rotation past its deadline is never opened (`rotationDeadline`), except when its
+                // conversation was already created and only `.starts.json` root registration is retrying.
+                if (isRot && dispatching.deferReason !== ROTATION_REGISTRATION_PENDING_REASON && isRotationExpired(dispatching, clock())) {
                     await watched.transition(record.recordKey, 'dispatching', 'failed', {
                         outcomeReason     : ROTATION_EXPIRED,
                         dispatchFinishedAt: new Date(clock()).toISOString()
@@ -791,8 +794,7 @@ export function createWakeReceiver({
                 let   outcome          = 'failed';
                 let outcomeReason;
                 let expectedRecipient;
-                let nativeRecipientObservedAt = null;
-                let nativeUnacknowledged      = false;
+                let nativeRecipientObservedAt = null, nativeUnacknowledged = false, nativeBindingState = null;
 
                 // A manifest can change while context probing awaited. Do not let a captured GUI
                 // snapshot type after that route has been cut over to native delivery.
@@ -900,6 +902,7 @@ export function createWakeReceiver({
                         nativeRecipientObservedAt = result.recipientObservedAt
                     }
                     nativeUnacknowledged = native && result?.acknowledged === false;
+                    nativeBindingState   = nativeRotation && (result?.bindingState === 'bound' || result?.bindingState === 'deferred') ? result.bindingState : null;
 
                     if (result && typeof result === 'object' && result.outcomeReason) {
                         outcomeReason = String(result.outcomeReason);
@@ -1016,6 +1019,7 @@ export function createWakeReceiver({
                         waitStage          : 'delivered',
                         recipientObservedAt: nativeRecipientObservedAt || finishedIso,
                         ...(nativeUnacknowledged ? {acknowledged: false} : {}),
+                        ...(nativeBindingState ? {bindingState: nativeBindingState} : {}),
                         ...(isNative ? {hostStagedAt: dispatching.hostStagedAt || finishedIso, namedDependency: null, blockedByWake: null} : {})
                     } : {}),
                     dispatchFinishedAt: finishedIso

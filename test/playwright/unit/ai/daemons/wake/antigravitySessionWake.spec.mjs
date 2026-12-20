@@ -39,13 +39,16 @@ import {
     stageAntigravityLaunchCensus,
     bindAntigravityLaunchGeneration,
     cleanupAntigravityLaunchCensus,
-    parseAntigravityLoopbackOrigin,
     readAntigravityLastRunModel,
     listAntigravityProjectRoots,
-    createAntigravityConversation,
-    findAntigravityRotatedConversation,
     registerAntigravityRotatedRoot
 } from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
+import {
+    parseAntigravityLoopbackOrigin,
+    createAntigravityConversation,
+    findAntigravityRotatedConversation,
+    executeAntigravitySessionRotation
+} from '../../../../../../ai/daemons/wake/antigravitySessionRotation.mjs';
 import {WakeReceiverState}                                                            from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {consumeNativeWakePrompt, dispatchAntigravitySidecarRecords, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {stagePrimaryWake}                                                             from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
@@ -1545,6 +1548,54 @@ test('Antigravity native rotation primitives validate loopback origin, read last
             input: {conversationId: newId, workspacePaths: [projectRoot], invocationNum: 0, lastUserInput: '/context-recovery'}
         });
         expect(verifyAntigravityWakeAdmission({databasePath, appDataDir, projectId: 'proj-maryam', threadId: newId, generation: '55:start', statePath})).toEqual({verified: true});
+
+        // Direct executeAntigravitySessionRotation: tag-reconciled creation holds pending on registration failure and retries without re-creating or re-listing.
+        let storedAttempt = null, createCalls = 0, listCalls = 0, failReg = true;
+        const rotRecord = {
+            recordKey     : 'c'.repeat(64),
+            subscriptionId: 'WAKE_SUB:rot',
+            acceptedAt    : new Date(nowMs).toISOString(),
+            envelope      : {eventType: 'session/rotate', payload: {prompt: '/context-recovery fresh', holdUntil: new Date(nowMs + 60_000).toISOString()}}
+        };
+        const rotArgs = {
+            record          : rotRecord,
+            config          : sharedConfig,
+            live            : {generation: '55:start', workspaceRoot: projectRoot},
+            sidecar         : {environment: env},
+            statePath,
+            stateDir,
+            appDataDir,
+            databasePath,
+            nowMs,
+            readPriorAttempt: async () => storedAttempt,
+            writeAttempt    : async next => { storedAttempt = next },
+            transport       : {
+                reconcileAntigravityStarts        : async () => null,
+                listAntigravityProjectRoots       : () => [{threadId: oldId, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: nowMs - 60_000}],
+                latestAntigravityWakeTarget       : async () => ({root: true, threadId: oldId, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation     : async () => { createCalls++; throw Object.assign(new Error('502'), {code: 'AGY_ROTATE_AMBIGUOUS'}) },
+                findAntigravityRotatedConversation: async () => { listCalls++; return {found: true, conversationId: newId} },
+                registerAntigravityRotatedRoot    : async req => {
+                    if (failReg) return {registered: false, bound: false, threadId: req.threadId};
+                    return {registered: true, bound: false, threadId: req.threadId};
+                }
+            }
+        };
+        const firstTry = await executeAntigravitySessionRotation(rotArgs);
+        expect(firstTry.status).toBe('pending');
+        expect(firstTry.reason).toBe('native-recipient:rotation-registration-pending');
+        expect(storedAttempt).toMatchObject({status: 'pending_registration', threadId: newId});
+        expect(createCalls).toBe(1);
+        expect(listCalls).toBe(1);
+
+        failReg = false;
+        const secondTry = await executeAntigravitySessionRotation(rotArgs);
+        expect(secondTry.status).toBe('delivered');
+        expect(secondTry.bindingState).toBe('deferred');
+        expect(secondTry.attempt).toMatchObject({status: 'delivered', registered: true, bound: false, bindingState: 'deferred', threadId: newId});
+        expect(createCalls).toBe(1);
+        expect(listCalls).toBe(1);
     } finally {
         db.close();
         fs.rmSync(root, {recursive: true, force: true});

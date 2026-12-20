@@ -15,6 +15,7 @@ import {codexWakePullPath}                           from '../../services/fleet/
 import {isUrgentWakeEnvelope}                        from '../../services/memory-core/wakeCoalescePolicy.mjs';
 import {writeFileAtomic}                             from '../../services/shared/atomicFileWrite.mjs';
 import * as antigravity                              from './antigravitySessionWake.mjs';
+import {executeAntigravitySessionRotation}           from './antigravitySessionRotation.mjs';
 import * as codex                                    from './codexSessionWake.mjs';
 import {formatLocalWakeDigest}                       from './localWakeAdapters.mjs';
 import {isIdleOnlyEnvelope}                          from './contextGatePolicy.mjs';
@@ -762,15 +763,20 @@ export async function drainAntigravityRotationRecord({state, stateDir, manifestP
         }
         if (!isDeepStrictEqual((await readPrivate(manifestPath))?.routes?.[subscriptionId], current)) return writeStatus('native-recipient:awaiting-readiness');
 
-        const outcome = await antigravity.executeAntigravitySessionRotation({
+        const outcome = await executeAntigravitySessionRotation({
             record, config, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs: resolveClockMs(now),
             readPriorAttempt: () => readPrivate(attemptPath),
             writeAttempt    : payload => writeFileAtomic(attemptPath, JSON.stringify(payload), {mode: 0o600, fsync: true}),
             transport       : antigravityTransport
         });
         if (outcome.status === 'delivered') {
-            const {generation, threadId, nonce, observedAt} = outcome.attempt;
-            return writeResult({status: 'delivered', recipient: {seat, generation, threadId, recordKey: record.recordKey, nonce}, recipientObservedAt: observedAt});
+            const {generation, threadId, nonce, observedAt, bindingState} = outcome.attempt;
+            return writeResult({
+                status             : 'delivered',
+                recipient          : {seat, generation, threadId, recordKey: record.recordKey, nonce},
+                recipientObservedAt: observedAt,
+                ...(bindingState === 'bound' || bindingState === 'deferred' ? {bindingState} : {})
+            });
         }
         if (outcome.status === 'failed' || outcome.status === 'unknown') {
             return writeResult({status: outcome.status, terminal: true, outcomeReason: outcome.outcomeReason});

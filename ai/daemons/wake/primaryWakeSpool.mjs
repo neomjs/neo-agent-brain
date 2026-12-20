@@ -76,6 +76,8 @@ export const CODEX_HOOK_DIAGNOSTIC_REASONS  = Object.freeze([
 export const ROTATION_WAITING_FOR_IDLE_REASON      = 'native-recipient:rotation-waiting-for-idle';
 /** @summary Diagnostic reason emitted when the sidecar lacks a valid loopback LS address or CSRF token for rotation. */
 export const ROTATION_CAPABILITY_UNAVAILABLE_REASON = 'native-recipient:rotation-capability-unavailable';
+/** @summary Diagnostic reason emitted when a rotated Antigravity conversation exists but `.starts.json` root registration has not durably completed yet. */
+export const ROTATION_REGISTRATION_PENDING_REASON   = 'native-recipient:rotation-registration-pending';
 export const NATIVE_DISPATCH_REASONS        = Object.freeze([
     'native-recipient:resident-unavailable',
     'native-recipient:selection-unavailable',
@@ -84,6 +86,7 @@ export const NATIVE_DISPATCH_REASONS        = Object.freeze([
     STALLED_ACTIVE_TURN_REASON,
     ROTATION_WAITING_FOR_IDLE_REASON,
     ROTATION_CAPABILITY_UNAVAILABLE_REASON,
+    ROTATION_REGISTRATION_PENDING_REASON,
     ...CODEX_HOOK_DIAGNOSTIC_REASONS
 ]);
 export const NATIVE_DIAGNOSTIC_REASONS      = Object.freeze([
@@ -278,10 +281,14 @@ export async function readPrimaryRotationOutcome(record, stateDir) {
     if (outcome?.recordKey === key && outcome.subscriptionId === record.subscriptionId) {
         if ((outcome.status === undefined || outcome.status === 'delivered') &&
             hasPrimaryWakeRecipient(outcome.recipient, {seat, recordKey: key})) {
+            const bindingState = outcome.bindingState === 'bound' || outcome.bindingState === 'deferred'
+                ? outcome.bindingState
+                : undefined;
             return {
                 status   : 'delivered',
                 recipient: outcome.recipient,
-                ...(typeof outcome.recipientObservedAt === 'string' ? {recipientObservedAt: outcome.recipientObservedAt} : {})
+                ...(typeof outcome.recipientObservedAt === 'string' ? {recipientObservedAt: outcome.recipientObservedAt} : {}),
+                ...(bindingState ? {bindingState} : {})
             }
         }
         if (outcome.status === 'failed' || (outcome.status === 'unknown' && outcome.terminal === true)) {
@@ -307,6 +314,7 @@ export async function readPrimaryRotationOutcome(record, stateDir) {
 export async function stagePrimaryRotation(record, {state, stateDir, lockOptions = null}) {
     const seat          = record.route?.agentIdentity,
           key           = record.recordKey,
+          family        = record.route?.adapterConfig?.primarySession?.family ?? null,
           rotatePointer = primaryRotationSpoolPath(stateDir, seat);
 
     if (!keyPattern.test(key)) throw new Error('Invalid rotation record key');
@@ -332,7 +340,7 @@ export async function stagePrimaryRotation(record, {state, stateDir, lockOptions
         await fs.rm(rotatePointer + '.status', {force: true});
         await writeFileAtomic(rotatePointer, JSON.stringify({recordKey: key}), {mode: 0o600, fsync: true});
         return readPrimaryRotationOutcome(record, stateDir)
-    }, lockOptions)
+    }, antigravityOwnerLockOptions({family, stampOwner: false, extra: lockOptions}))
 }
 
 export async function readPrimaryWakeBatchReceipt(record, stateDir, receipts) {
