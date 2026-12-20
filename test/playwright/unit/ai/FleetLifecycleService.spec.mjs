@@ -11,24 +11,24 @@ setup({
     }
 });
 
-import {test, expect}                                                                                from '@playwright/test';
-import {execFile, execFileSync, spawn}                                                               from 'child_process';
-import {EventEmitter}                                                                                from 'events';
-import fs                                                                                            from 'fs';
-import os                                                                                            from 'os';
-import path                                                                                          from 'path';
-import {WebSocketServer}                                                                             from 'ws';
-import {once}                                                                                        from 'node:events';
-import {createHash, generateKeyPairSync, sign as cryptoSign}                                         from 'node:crypto';
-import {verifyBridgeToken}                                                                           from '../../../../ai/mcp/server/neural-link/verifyBridgeToken.mjs';
-import {generateAntigravityMcpFiles}                                                                 from '../../../../ai/services/fleet/generateAntigravityMcpFiles.mjs';
-import {AntigravityProjectBindingRefusal}                                                            from '../../../../ai/services/fleet/antigravityProjectBinding.mjs';
-import {createBridgeVerifierPayload}                                                                 from '../../../../ai/mcp/server/neural-link/BridgeProtocol.mjs';
-import {holdRuntimeGenerationReferences}                                                             from '../../../../ai/services/fleet/runtimeGenerationLease.mjs';
-import {LISTENER_STATE_RELATIVE}                                                                     from '../../../../ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
+import {test, expect}                                                                                                                from '@playwright/test';
+import {execFile, execFileSync, spawn}                                                                                               from 'child_process';
+import {EventEmitter}                                                                                                                from 'events';
+import fs                                                                                                                            from 'fs';
+import os                                                                                                                            from 'os';
+import path                                                                                                                          from 'path';
+import {WebSocketServer}                                                                                                             from 'ws';
+import {once}                                                                                                                        from 'node:events';
+import {createHash, generateKeyPairSync, sign as cryptoSign}                                                                         from 'node:crypto';
+import {verifyBridgeToken}                                                                                                           from '../../../../ai/mcp/server/neural-link/verifyBridgeToken.mjs';
+import {generateAntigravityMcpFiles}                                                                                                 from '../../../../ai/services/fleet/generateAntigravityMcpFiles.mjs';
+import {AntigravityProjectBindingRefusal}                                                                                            from '../../../../ai/services/fleet/antigravityProjectBinding.mjs';
+import {createBridgeVerifierPayload}                                                                                                 from '../../../../ai/mcp/server/neural-link/BridgeProtocol.mjs';
+import {holdRuntimeGenerationReferences}                                                                                             from '../../../../ai/services/fleet/runtimeGenerationLease.mjs';
+import {LISTENER_STATE_RELATIVE}                                                                                                     from '../../../../ai/scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 import {bindCurrentRuntime, formatRuntimeVerificationProof, readRuntimeGeneration, runtimeGenerationArguments, runtimeGenerationPin} from '../../../../ai/services/fleet/runtimeGeneration.mjs';
-import {createRetainedRuntimePrefetch} from '../../../../ai/services/fleet/runtimeGenerationRecovery.mjs';
-import {addEscapingLink, changePayloadBytes, removeSealed, sealRuntimeGeneration}                    from './services/fleet/fixtures/sealedRuntimeGeneration.mjs';
+import {createRetainedRuntimePrefetch}                                                                                               from '../../../../ai/services/fleet/runtimeGenerationRecovery.mjs';
+import {addEscapingLink, changePayloadBytes, removeSealed, sealRuntimeGeneration}                                                    from './services/fleet/fixtures/sealedRuntimeGeneration.mjs';
 
 
 import Neo                                                                                                                 from 'neo.mjs/src/Neo.mjs';
@@ -2129,6 +2129,16 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
         ].includes(key)))).toBe(true);
     });
 
+    test('every resident server receives the tenant family roster with the other plane members', () => {
+        install();
+        FleetLifecycleService.residentMcpEnvSource = null;
+        const records = FleetLifecycleService.resolveResidentMcpEnvironment({id: 'a', harnessType: 'claude-desktop', mcpServers: null});
+        expect(AiConfig.auth.tenantFamilyRosterPath).toMatch(/tenant-family-roster\.json$/);
+        for (const values of Object.values(records)) {
+            expect(values.NEO_TENANT_FAMILY_ROSTER_PATH).toBe(AiConfig.auth.tenantFamilyRosterPath)
+        }
+    });
+
     test('packaged input capture reads one resolved export and keeps only its original config binding', () => {
         install();
         let key = 'original-provider-key', plane = 'original-plane', reads = 0;
@@ -3726,7 +3736,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
     });
 
     test('host-verified boot skips re-hashing current runtime while parallel prefetch isolates a tampered retained runtime', async () => {
-        const fixture = await admittedDesktopSeats(['seat', 'peer', 'third'], {sealed: true}), fullReads = [];
+        const fixture  = await admittedDesktopSeats(['seat', 'peer', 'third'], {sealed: true}), fullReads = [];
         let   prefetch = null;
         try {
             expect(await FleetLifecycleService.handoffRuntimeCustody()).toEqual({state: 'handed-off'});

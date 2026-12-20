@@ -959,7 +959,7 @@ test.describe('composed Fleet S1 server', () => {
             member   = suffix => path.join(dataRoot, suffix),
             aiConfig = {
                 plane                       : {id: 'neo-local-canonical', dataRoot},
-                auth                        : {seatTokenRegistryPath: member('seat-tokens/registry.json')},
+                auth                        : {seatTokenRegistryPath: member('seat-tokens/registry.json'), tenantFamilyRosterPath: member('tenant-family-roster.json')},
                 wakeDaemonHeartbeatAlivePath: member('wake-daemon/heartbeat.alive'),
                 remRunStateDir              : member('rem-runs'),
                 heartbeatConcurrencyLockPath: member('heartbeat-concurrency.lock'),
