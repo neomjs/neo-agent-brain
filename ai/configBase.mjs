@@ -961,9 +961,14 @@ class ConfigBase extends ConfigProvider {
                 // instead of locking every seat out for the incident's duration. Explicitly named
                 // per profile (the wake-receiver-manifest precedent): no hidden default derives it.
                 patDiskCachePath      : leaf('', 'NEO_AUTH_PAT_DISK_CACHE_PATH', 'string'),
-                // Operator-owned Option D tenant family roster JSON file path. Empty leaves family
-                // resolution explicitly unconfigured without blocking provider admission.
-                tenantFamilyRosterPath: leaf('', 'NEO_TENANT_FAMILY_ROSTER_PATH', 'string'),
+                /**
+                 * @summary The operator-owned Option D tenant family roster JSON file. A plane member
+                 * beneath the plane data root, claimed in `PLANE_MEMBER_PATHS`, so the Fleet hands every
+                 * child the same file; a missing file leaves family resolution unavailable
+                 * (`tenant-roster-missing`) without blocking provider admission.
+                 * @type {String}
+                 */
+                tenantFamilyRosterPath: leaf(path.resolve(planeDataRootDefault, 'tenant-family-roster.json'), 'NEO_TENANT_FAMILY_ROSTER_PATH', 'string', {planeMember: true}),
                 // Optional GitLab OAuth app binding for 'gitlab-pat' mode. Empty means no app gate.
                 allowedClientIds  : leaf([], 'NEO_AUTH_ALLOWED_CLIENT_IDS', 'csv'),
                 // Optional user allowlist for PAT modes ('gitlab-pat' / 'github-pat'). Empty means any resolved user.
@@ -3146,6 +3151,7 @@ class ConfigBase extends ConfigProvider {
  */
 export const PLANE_MEMBER_PATHS = Object.freeze([
     'auth.seatTokenRegistryPath',
+    'auth.tenantFamilyRosterPath',
     'wakeDaemonHeartbeatAlivePath',
     'remRunStateDir',
     'heartbeatConcurrencyLockPath',

@@ -938,12 +938,12 @@ test.describe('Admitted Family Routing & Publication (#1513)', () => {
                 });
             }
 
-            // Unprovisioned source: unfiltered projects family: null; family-filtered throws named code
+            // Unprovisioned source (no file at the roster path): unfiltered projects family: null; family-filtered throws named code
             const unprovisionedAll = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
             expect(unprovisionedAll.agents.find(a => a.identity === '@renamed-gemini')?.family).toBeNull();
             await expect(
                 WakeSubscriptionService.whoIsOnline({family: 'gemini', verbose: true, now: new Date(T0)})
-            ).rejects.toMatchObject({code: 'tenant-roster-unconfigured'});
+            ).rejects.toMatchObject({code: 'tenant-roster-missing'});
 
             const obs = {
                 state : 'available',
