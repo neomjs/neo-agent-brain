@@ -1485,11 +1485,11 @@ class ConfigBase extends ConfigProvider {
                 miniSummaryMaxChars            : leaf(280, 'NEO_MC_MINI_SUMMARY_MAX_CHARS', 'number'),
                 generateMiniSummaryTimeoutMs   : leaf(20000, 'NEO_MC_GENERATE_MINI_SUMMARY_TIMEOUT_MS', 'number'),
                 /**
-                 * Consecutive generation failures after which a row is reversibly archived instead of
-                 * deferred again. Without a budget the backfill retries the same rows forever: a CPU-only
-                 * deployment burned ~2.3 cores for days at `0 updated, 30 deferred` per pass, because the
-                 * timeout is per-attempt and nothing counted attempts across passes. Mirrors
-                 * `graphProjectionMaxAttempts`; the exit mirrors the loop's existing `no-content` archive.
+                 * Failed generations after which a turn is no longer retried. It stays in recall, without a
+                 * summary; a provider that fails for every turn costs none of them an attempt. Without a budget
+                 * the backfill retries the same rows forever: a CPU-only deployment burned ~2.3 cores for days
+                 * at `0 updated, 30 deferred` per pass, because the timeout is per-attempt and nothing counted
+                 * attempts across passes. Mirrors `graphProjectionMaxAttempts`.
                  */
                 miniSummaryMaxAttempts        : leaf(5, 'NEO_MC_MINI_SUMMARY_MAX_ATTEMPTS', 'number'),
                 chromaFetchTimeoutMs          : leaf(10000, 'NEO_MC_CHROMA_FETCH_TIMEOUT_MS', 'number'),

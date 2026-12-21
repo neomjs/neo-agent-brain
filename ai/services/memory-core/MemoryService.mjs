@@ -4,6 +4,8 @@ import {resolveRowTimestamp}  from './helpers/resolveRowTimestamp.mjs';
 import {resolveSharingPolicy} from './helpers/resolveSharingPolicy.mjs';
 import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL}
                               from './helpers/rawMemoryGraphIdentity.mjs';
+import {OWES_MINI_SUMMARY, restoreTimedOutArchives}
+                              from './helpers/miniSummaryBacklog.mjs';
 import crypto                         from 'crypto';
 import GraphService                   from './GraphService.mjs';
 import logger                         from '../../mcp/server/memory-core/logger.mjs';
@@ -2185,18 +2187,15 @@ class MemoryService extends Base {
     }
 
     /**
-     * @summary Records a failed attempt and reversibly archives the row once the budget is spent.
+     * @summary Records a failed attempt and ends the retries of a turn once its budget is spent.
      *
-     * The exit mirrors the loop's existing `no-content` archive, deliberately: that path already
-     * established that a row which cannot be summarized should *leave the pending set and count as
-     * progress*, rather than sit in it forever and also misfire the scheduler's no-progress backoff.
-     * A row the provider repeatedly fails on needs the same exit for the same reason.
-     *
-     * Reversible — `archivedAt` / `archivedReason` are markers, and `generation-timeout` names the
-     * cause, so a later pass (or a widened generation window) can restore the row deliberately.
+     * `miniSummaryExhaustedAt` takes the turn out of the summary backlog and nothing else. The turn is
+     * stored and readable, so it must stay in recall: {@link queryRecentTurns} shows the start of its raw
+     * text in place of the summary. Leaving the backlog counts as progress for the scheduler, whose
+     * no-progress backoff would otherwise misfire on a turn that can never be summarized.
      *
      * @param {String} id Memory node id.
-     * @returns {Boolean} `true` when the budget was reached and the row was archived.
+     * @returns {Boolean} `true` when this attempt spent the budget.
      * @protected
      */
     _exhaustMiniSummaryAttempt(id) {
@@ -2204,7 +2203,7 @@ class MemoryService extends Base {
 
         // Budget checked BEFORE the write, deliberately. Recording first made `<= 0` mean "disabled
         // but still counting", so a deployment that ran with the budget off accumulated attempts
-        // invisibly — and re-enabling it later would archive rows on the first pass, from a tally
+        // invisibly — and re-enabling it later would end the retries on the first pass, from a tally
         // nobody knew was being kept. Disabled must mean no mutation, not silent bookkeeping.
         //
         // A non-finite budget cannot reach here: the sweep validates the leaf once at entry and
@@ -2220,8 +2219,11 @@ class MemoryService extends Base {
             return false
         }
 
-        logger.warn(`[MemoryService] miniSummary generation failed ${attempts}x for ${id}; archiving with reason 'generation-timeout'`);
-        this.archiveMemoryNode({id, reason: 'generation-timeout'});
+        logger.warn(`[MemoryService] miniSummary generation failed ${attempts}x for ${id}; the turn keeps its raw text and is not retried`);
+
+        GraphService.db.storage.db.prepare(`
+            UPDATE Nodes SET data = json_set(data, '$.properties.miniSummaryExhaustedAt', ?) WHERE id = ?
+        `).run(new Date().toISOString(), id);
 
         return true
     }
@@ -2237,11 +2239,11 @@ class MemoryService extends Base {
      * Persisted on the node rather than held in memory: the loop's whole failure mode is that
      * consecutive passes cannot see each other, and a process-local counter reproduces that exactly.
      *
-     * **Monotonic by design — there is no reset path, and one must not be added while the generation
-     * window is fixed.** Clearing the tally under a fixed window re-arms the unbounded loop this budget
-     * closes. Once a controller can widen that window, restoring an archived row MUST also clear this
-     * counter, or the row re-archives on its first failure at the widened window — silently turning
-     * "N consecutive failures" into "one". Load-bearing then, not an internal counter.
+     * **Monotonic by design: no recurring reset may be added while the generation window is fixed.**
+     * Clearing the tally under a fixed window re-arms the unbounded loop this budget closes. Once a
+     * controller can widen that window, returning a turn to the backlog MUST clear this counter together
+     * with `miniSummaryExhaustedAt`, or the turn leaves again on its first failure at the widened window —
+     * silently turning "N failures" into "one". Load-bearing then, not an internal counter.
      *
      * @param {Object} opts
      * @param {String} opts.id Memory node id.
@@ -2428,8 +2430,10 @@ class MemoryService extends Base {
      * through a tenant-preserving storage-layer merge, preserving tenant attribution (`userId`,
      * `agentIdentity`) and every other property already present on the row.
      *
-     * Fail-soft by construction: model/provider failures leave the row unmodified so a later batch
-     * can retry it. A failure for one row never aborts the batch.
+     * Fail-soft by construction: a failure for one row never aborts the batch, and a later batch retries
+     * it. A turn that times out or gets no text spends one of its attempts. A provider that fails for
+     * every turn says nothing about the turns, so its failures count only in a sweep that also wrote a
+     * summary. Without one the rows stay unmodified, and the scheduler backs off.
      *
      * @param {Object} [options]
      * @param {Number} [options.limit] Maximum rows to fetch. Defaults to
@@ -2447,23 +2451,23 @@ class MemoryService extends Base {
      * reject inside a test budget — witnessing `timeout-outer` any other way times a different wrapper.
      * @param {Function} [options.buildMiniSummary] Optional summarizer seam. Returns `{summary, cause}`;
      * a bare string / `null` is accepted and its failure is tallied as `unspecified` rather than guessed.
-     * @returns {Promise<Object>} Pass tallies:
+     * @returns {Promise<Object>} Pass tallies, the same fields on **every** exit:
      * `processed` rows attempted · `updated` summaries written · `deferred` failures left pending ·
-     * `missingContent` rows archived as un-summarizable · `exhausted` rows archived on attempt budget ·
+     * `missingContent` rows archived as un-summarizable · `exhausted` rows whose attempt budget is spent
+     * (no longer retried, still recalled) · `restored` rows brought back from an archive ·
      * `runBudgetHit` whether the wall-clock budget stopped the run ·
      * `failedInner` / `failedOuter` failures by **control-flow branch** (falsy return vs escaped throw) —
      * a branch says WHICH path ran, never WHY, so neither may be read as a timeout verdict ·
      * `failureCauses` a per-cause tally (`timeout-inner`, `timeout-outer`, `no-model`, `empty-output`,
      * `provider-error`, `unspecified`) — the only field that carries the reason, and the only one a
      * consumer may use to name a binding timeout.
-     *          `exhausted` counts rows that spent their attempt budget and were reversibly archived.
-     *          Present on **every** exit — including the no-SQLite and zero-row early returns — so a
-     *          caller never sees a shape that sometimes lacks it.
      */
     async backfillMiniSummaries({limit, freshReserve, buildMiniSummary, maxRunMs, shouldYield, outerTimeoutMs = aiConfig.memoryService.miniSummaryTimeoutMs, now = () => Date.now()} = {}) {
-        const sqlite = GraphService.db?.storage?.db;
+        const sqlite = GraphService.db?.storage?.db,
+              tally  = {processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, restored: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}};
+
         if (!sqlite) {
-            return {processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}};
+            return tally;
         }
 
         // Fail loud on an unresolved leaf, before touching a single row. A stale operator overlay
@@ -2489,9 +2493,7 @@ class MemoryService extends Base {
         // LIFO — fresh add_memory rows land at the DESC top, so a newest-only batch re-summarizes
         // inflow forever while the aged tail starves. A fresh reserve (newest — feeds the summary
         // producer→consumer soft-gate + absorbs inflow) + an aged-drain bulk (oldest — converges the
-        // starved tail). Both ends skip rows already archived as un-summarizable so the
-        // drain doesn't burn budget re-archiving them. De-dup: the windows overlap once the backlog
-        // is shallower than the limit.
+        // starved tail). De-dup: the windows overlap once the backlog is shallower than the limit.
         const reserveBudget = Number.isInteger(freshReserve) && freshReserve >= 0 ? freshReserve : aiConfig.memoryService.miniSummaryBackfillFreshReserve;
         const reserve       = Math.min(reserveBudget, boundedLimit);
         const drainLimit    = boundedLimit - reserve;
@@ -2500,8 +2502,7 @@ class MemoryService extends Base {
             SELECT memory.id AS id
             FROM Nodes memory
             WHERE json_extract(memory.data, '$.label') = 'AGENT_MEMORY'
-              AND json_extract(memory.data, '$.properties.miniSummary') IS NULL
-              AND json_extract(memory.data, '$.properties.archivedAt')  IS NULL
+              AND ${OWES_MINI_SUMMARY}
             ORDER BY json_extract(memory.data, '$.properties.timestamp') ${direction}, memory.id ${direction}
             LIMIT ?
         `;
@@ -2509,16 +2510,16 @@ class MemoryService extends Base {
             ? sqlite.prepare(orderedScan(direction)).all(n).map(row => row.id).filter(Boolean)
             : [];
 
+        tally.restored = restoreTimedOutArchives(sqlite);
+
         const rows = [...new Set([...scanIds('DESC', reserve), ...scanIds('ASC', drainLimit)])].map(id => ({id}));
 
         if (rows.length === 0) {
-            return {processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}};
+            return tally;
         }
 
         if (shouldYield?.()) {
-            return {processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, runBudgetHit: false,
-                failedInner: 0, failedOuter: 0, failureCauses: {}, yielded: true,
-                reason     : 'heavy-maintenance-lease-bound', unprocessed: rows.length};
+            return {...tally, yielded: true, reason: 'heavy-maintenance-lease-bound', unprocessed: rows.length};
         }
 
         let byId;
@@ -2542,7 +2543,7 @@ class MemoryService extends Base {
             // Both branch counters stay 0: the content store was unreachable, so no generation was
             // attempted. Attributing these rows to either branch would report generation timeouts that
             // never happened and steer an adaptive consumer toward widening a window that is not the fault.
-            return {processed: rows.length, updated: 0, deferred: rows.length, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}};
+            return {...tally, processed: rows.length, deferred: rows.length};
         }
 
         // `failedInner` / `failedOuter` split the SAME failures the `deferred`/`exhausted` pair already
@@ -2558,19 +2559,8 @@ class MemoryService extends Base {
         // provider and an exceeded window land on it identically — so a consumer that reads a branch as
         // a timeout verdict is asserting something no counter here measured. Causes are reported by the
         // summarizer and tallied verbatim; nothing is inferred from a branch.
-        let updated     = 0, deferred = 0, missingContent = 0, processed = 0, exhausted = 0, runBudgetHit = false, yielded = false,
-            failedInner = 0, failedOuter = 0;
-
-        const failureCauses = {};
-
-        /**
-         * @summary Tallies one reported failure cause.
-         * @param {String} cause
-         * @returns {void}
-         */
-        const recordCause = cause => {
-            failureCauses[cause] = (failureCauses[cause] || 0) + 1
-        };
+        const providerFailures = [];
+        let   yielded          = false;
 
         for (const row of rows) {
             if (shouldYield?.()) {
@@ -2581,19 +2571,19 @@ class MemoryService extends Base {
             // the wall-clock budget is reached and defer the unprocessed remainder to the next
             // scheduled sweep, rather than risk a watchdog SIGKILL that makes zero forward progress.
             if (now() - startedAt >= runBudgetMs) {
-                runBudgetHit = true;
+                tally.runBudgetHit = true;
                 break;
             }
 
-            processed++;
+            tally.processed++;
 
             // Intra-run progress so a long backfill is observable rather than silent. Written
             // directly to stderr — the channel ProcessSupervisor captures into orchestrator.log
             // (child stdout is ignored). Deliberately NOT the Provider-gated logger, whose stderr
             // routing would require mutating the read-only config Provider. The `[INFO]` prefix maps
             // to the supervisor's child-stderr level parser.
-            if (processed % 5 === 0) {
-                console.error(`[INFO] [MemoryService] miniSummary backfill: ${processed}/${rows.length} (${updated} updated, ${deferred} deferred)`);
+            if (tally.processed % 5 === 0) {
+                console.error(`[INFO] [MemoryService] miniSummary backfill: ${tally.processed}/${rows.length} (${tally.updated} updated, ${tally.deferred + providerFailures.length} deferred)`);
             }
 
             const metadata = byId.get(row.id);
@@ -2603,9 +2593,11 @@ class MemoryService extends Base {
                 // skipping it forever (a permanent backlog floor that also misfires the scheduler's
                 // no-progress backoff). The pending + recall queries already exclude `archivedAt`.
                 this.archiveMemoryNode({id: row.id, reason: 'no-content'});
-                missingContent++;
+                tally.missingContent++;
                 continue;
             }
+
+            let cause;
 
             try {
                 const generated = await withTimeout(
@@ -2620,26 +2612,15 @@ class MemoryService extends Base {
                 // exact defect this contract exists to close — a consumer reading a cause that nothing
                 // observed — and `unspecified` correctly denies a downstream timeout verdict.
                 const isContract  = generated !== null && typeof generated === 'object',
-                      miniSummary = isContract ? generated.summary : generated,
-                      cause       = isContract ? generated.cause : (generated ? null : 'unspecified');
+                      miniSummary = isContract ? generated.summary : generated;
 
-                if (!miniSummary) {
-                    failedInner++;
-                    recordCause(cause || 'unspecified');
-
-                    if (this._exhaustMiniSummaryAttempt(row.id)) {
-                        exhausted++;
-                    } else {
-                        deferred++;
-                    }
+                if (miniSummary) {
+                    tally[this.updateMemoryMiniSummary({id: row.id, miniSummary}) ? 'updated' : 'missingContent']++;
                     continue;
                 }
 
-                if (this.updateMemoryMiniSummary({id: row.id, miniSummary})) {
-                    updated++;
-                } else {
-                    missingContent++;
-                }
+                tally.failedInner++;
+                cause = isContract && generated.cause || 'unspecified';
             } catch (error) {
                 logger.warn(`[MemoryService] miniSummary backfill deferred for ${row.id} (fail-soft): ${error.message}`);
 
@@ -2647,7 +2628,7 @@ class MemoryService extends Base {
                 // catches its own inner timeout and returns null, so the observed 20s timeout reaches
                 // the falsy branch above. This covers what escapes that catch — a provider throwing
                 // outside the timeout guard, or an injected summarizer — so neither path can loop.
-                failedOuter++;
+                tally.failedOuter++;
 
                 // The OUTER window, identified by code rather than message. Anything reaching here that
                 // is not this wrapper's own rejection escaped the summarizer's guard entirely, so it is
@@ -2660,33 +2641,40 @@ class MemoryService extends Base {
                 const isOuterWindow = error?.code === WITH_TIMEOUT_CODE &&
                                       error?.label === MINI_SUMMARY_OUTER_LABEL;
 
-                recordCause(isOuterWindow ? 'timeout-outer' : 'provider-error');
+                cause = isOuterWindow ? 'timeout-outer' : 'provider-error';
+            }
 
-                if (this._exhaustMiniSummaryAttempt(row.id)) {
-                    exhausted++;
-                } else {
-                    deferred++;
-                }
+            tally.failureCauses[cause] = (tally.failureCauses[cause] || 0) + 1;
+
+            if (cause === 'provider-error' || cause === 'no-model') {
+                providerFailures.push(row.id);
+            } else {
+                tally[this._exhaustMiniSummaryAttempt(row.id) ? 'exhausted' : 'deferred']++;
             }
         }
 
-        if (runBudgetHit) {
-            logger.info(`[MemoryService] miniSummary backfill hit the ${runBudgetMs}ms run budget after ${processed}/${rows.length} row(s); deferring the remainder to the next sweep`);
+        // Only a summary written in this sweep proves that the provider answers. Without that proof its
+        // failures say nothing about the turns, so the turns keep their attempts.
+        for (const id of providerFailures) {
+            tally[tally.updated && this._exhaustMiniSummaryAttempt(id) ? 'exhausted' : 'deferred']++;
+        }
+
+        if (tally.runBudgetHit) {
+            logger.info(`[MemoryService] miniSummary backfill hit the ${runBudgetMs}ms run budget after ${tally.processed}/${rows.length} row(s); deferring the remainder to the next sweep`);
         }
 
         // Completion line so the run ends with a visible tally, not silence (stderr → captured by the supervisor).
         // The cause tally is appended only when something failed: a starved plane is diagnosed from captured
         // stderr, not by a caller inspecting this return value, so the reason has to reach the log too — while a
         // healthy run keeps its existing shape rather than carrying an empty object every sweep.
-        const causeEntries = Object.entries(failureCauses),
+        const causeEntries = Object.entries(tally.failureCauses),
               causeSuffix  = causeEntries.length
                   ? ` [causes: ${causeEntries.map(([cause, count]) => `${cause}=${count}`).join(', ')}]`
                   : '';
 
-        console.error(`[INFO] [MemoryService] miniSummary backfill ${yielded ? 'yielded' : 'complete'}: ${processed}/${rows.length} processed (${updated} updated, ${deferred} deferred, ${missingContent} missing-content, ${exhausted} exhausted)${causeSuffix}`);
+        console.error(`[INFO] [MemoryService] miniSummary backfill ${yielded ? 'yielded' : 'complete'}: ${tally.processed}/${rows.length} processed (${tally.updated} updated, ${tally.deferred} deferred, ${tally.missingContent} missing-content, ${tally.exhausted} exhausted)${causeSuffix}`);
 
-        return {processed, updated, deferred, missingContent, exhausted, runBudgetHit, failedInner, failedOuter, failureCauses,
-            ...(yielded ? {yielded: true, reason: 'heavy-maintenance-lease-bound', unprocessed: rows.length - processed} : {})};
+        return {...tally, ...(yielded ? {yielded: true, reason: 'heavy-maintenance-lease-bound', unprocessed: rows.length - tally.processed} : {})};
     }
 
     /**

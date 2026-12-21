@@ -9,6 +9,7 @@ import {
     isNoProgressBackoffActive,
     NO_PROGRESS_BACKOFF_MS
 } from '../../../../../../../ai/daemons/orchestrator/scheduling/memorySummaryBackfill.mjs';
+import {OWES_MINI_SUMMARY} from '../../../../../../../ai/services/memory-core/helpers/miniSummaryBacklog.mjs';
 
 test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
     test('buildMemorySummaryBackfillTrigger schedules pending miniSummary rows', () => {
@@ -26,7 +27,7 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
 
     test('getDueTask uses the pending-row finder seam', () => {
         expect(getDueTask({
-            db                                      : {},
+            db                                   : {},
             getPendingMemorySummaryBackfillJobsFn: () => ['mem-1']
         })).toMatchObject({
             taskName: 'memory-summary-backfill',
@@ -57,9 +58,9 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
 
     test('#12809: getDueTask threads the uncapped count into the reason', () => {
         expect(getDueTask({
-            db                                     : {},
-            getPendingMemorySummaryBackfillJobsFn  : () => ['mem-1', 'mem-2'],
-            getPendingMemorySummaryBackfillCountFn : () => 1842
+            db                                    : {},
+            getPendingMemorySummaryBackfillJobsFn : () => ['mem-1', 'mem-2'],
+            getPendingMemorySummaryBackfillCountFn: () => 1842
         })).toMatchObject({
             reason      : 'pending-memory-minisummary:1842',
             pendingCount: 2
@@ -88,16 +89,16 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
 
     test('#12828: getDueTask returns null while the same stuck window is backed off', () => {
         expect(getDueTask({
-            db                                     : {},
-            now                                    : 10_000,
-            state                                  : {
+            db   : {},
+            now  : 10_000,
+            state: {
                 'memory-summary-backfill': {
                     noProgressBackoffUntilMs: 20_000,
                     noProgressPendingIds    : ['mem-1', 'mem-2']
                 }
             },
-            getPendingMemorySummaryBackfillJobsFn  : () => ['mem-1', 'mem-2'],
-            getPendingMemorySummaryBackfillCountFn : () => 3333
+            getPendingMemorySummaryBackfillJobsFn : () => ['mem-1', 'mem-2'],
+            getPendingMemorySummaryBackfillCountFn: () => 3333
         })).toBeNull();
     });
 
@@ -106,24 +107,24 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
         // un-summarizable head, so "run immediately" meant a re-fire every scheduler tick. The
         // backoff now holds for its full window, yielding the heavy lane to session-summary + REM.
         expect(getDueTask({
-            db                                     : {},
-            now                                    : 10_000,
-            state                                  : {
+            db   : {},
+            now  : 10_000,
+            state: {
                 'memory-summary-backfill': {
                     noProgressBackoffUntilMs: 20_000,
                     noProgressPendingIds    : ['old-1', 'old-2']
                 }
             },
-            getPendingMemorySummaryBackfillJobsFn  : () => ['new-1', 'old-1'],
-            getPendingMemorySummaryBackfillCountFn : () => 3334
+            getPendingMemorySummaryBackfillJobsFn : () => ['new-1', 'old-1'],
+            getPendingMemorySummaryBackfillCountFn: () => 3334
         })).toBeNull();
     });
 
     test('getDueTask returns a trigger carrying an onSuccess backoff hook when not backed off', () => {
         const trigger = getDueTask({
-            db                                     : {},
-            getPendingMemorySummaryBackfillJobsFn  : () => ['mem-1', 'mem-2'],
-            getPendingMemorySummaryBackfillCountFn : () => 3334
+            db                                    : {},
+            getPendingMemorySummaryBackfillJobsFn : () => ['mem-1', 'mem-2'],
+            getPendingMemorySummaryBackfillCountFn: () => 3334
         });
 
         expect(trigger).toMatchObject({taskName: 'memory-summary-backfill', pendingCount: 2});
@@ -132,12 +133,12 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
 
     test('#12943: success hook arms the backoff when the run drains NONE of the attempted rows (a fresh row arriving is irrelevant)', () => {
         const taskState = {};
-        const hook = buildNoProgressBackoffHook({
-            db                                         : {},
+        const hook      = buildNoProgressBackoffHook({
+            db          : {},
             taskState,
-            pendingJobs                                : ['mem-1', 'mem-2'],
-            totalPending                               : 3333,
-            nowFn                                      : () => 100_000,
+            pendingJobs : ['mem-1', 'mem-2'],
+            totalPending: 3333,
+            nowFn       : () => 100_000,
             // Both attempted rows are STILL pending after the run = zero progress. A fresh new-3 may
             // have landed at the DESC top — irrelevant; we re-query the specific attempted ids.
             getStillPendingMemorySummaryBackfillJobsFn : () => ['mem-1', 'mem-2']
@@ -159,10 +160,10 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
             noProgressPendingIds    : ['mem-1', 'mem-2']
         };
         const hook = buildNoProgressBackoffHook({
-            db                                         : {},
+            db          : {},
             taskState,
-            pendingJobs                                : ['mem-1', 'mem-2'],
-            totalPending                               : 3283,
+            pendingJobs : ['mem-1', 'mem-2'],
+            totalPending: 3283,
             // mem-1 drained (only mem-2 still pending) = real progress → clear any stale backoff.
             getStillPendingMemorySummaryBackfillJobsFn : () => ['mem-2']
         });
@@ -175,7 +176,7 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
         expect(taskState.noProgressPendingIds).toBeUndefined();
     });
 
-    test('#13566: archived rows are excluded from fetch, count, and the no-progress re-check', () => {
+    test('#13566: fetch, count, and the no-progress re-check read the same backlog as the sweep', () => {
         const captured  = [],
               captureDb = (rows = []) => ({
                   prepare(sql) {
@@ -188,11 +189,11 @@ test.describe('orchestrator/scheduling/memorySummaryBackfill', () => {
         expect(getPendingMemorySummaryBackfillCount(captureDb([{}, {}]))).toBe(2);
         expect(getStillPendingMemorySummaryBackfillJobs(captureDb([{id: 'a'}]), ['a'])).toEqual(['a']);
 
-        // All three pending surfaces must skip rows archived as structurally un-summarizable,
-        // so an archived no-content row stops inflating the metric + counts as backoff progress.
+        // All three pending surfaces must skip the rows the sweep skips, archived or out of attempts,
+        // so such a row stops inflating the metric + counts as backoff progress.
         expect(captured).toHaveLength(3);
         for (const sql of captured) {
-            expect(sql).toContain("'$.properties.archivedAt') IS NULL");
+            expect(sql).toContain(OWES_MINI_SUMMARY);
         }
     });
 });

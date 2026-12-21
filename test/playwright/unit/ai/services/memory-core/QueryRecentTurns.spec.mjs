@@ -23,6 +23,7 @@ import os                                                                       
 import path                                                                                           from 'node:path';
 import {appendWalMemory, appendWalEmbedMarker, appendWalGraphProjectionMarker, readPendingWalRecords} from '../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 import RequestContextService                                                                          from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
+import {getDueTask, getStillPendingMemorySummaryBackfillJobs}                                         from '../../../../../../ai/daemons/orchestrator/scheduling/memorySummaryBackfill.mjs';
 import {acquireHeavyMaintenanceLease, inspectHeavyMaintenanceLease, releaseHeavyMaintenanceLease,
         withHeavyMaintenanceLease}                                                                    from '../../../../../../ai/daemons/orchestrator/services/HeavyMaintenanceLeaseService.mjs';
 
@@ -76,13 +77,14 @@ async function runIsolatedRecencySharingProbe(policy, probe) {
 test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
     test.describe.configure({mode: 'serial'});
 
-    let MemoryService, GraphService, LifecycleService, TextEmbeddingService, StorageRouter, originalGetMemoryCollection, originalEmbedText, memStore, withTimeoutCode, withTimeout, testWalDir, testPlaneId;
+    let MemoryService, GraphService, LifecycleService, TextEmbeddingService, StorageRouter, originalGetMemoryCollection, originalEmbedText, memStore, withTimeoutCode, withTimeout, testWalDir, testPlaneId, attemptBudget;
 
     test.beforeAll(async () => {
         const memoryServiceModule = await import('../../../../../../ai/services/memory-core/MemoryService.mjs');
         const config              = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
-        testWalDir = config.memoryWal.dir;
-        testPlaneId = config.plane.id;
+        testWalDir    = config.memoryWal.dir;
+        testPlaneId   = config.plane.id;
+        attemptBudget = config.memoryService.miniSummaryMaxAttempts;
 
         // Read the code off the module rather than repeating the literal: a rename must break this spec
         // instead of leaving it green while the production classifier matches nothing.
@@ -289,7 +291,7 @@ test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
             }
         });
         expect(calls).toEqual(['new prompt']);
-        expect(result).toEqual({processed: 1, updated: 1, deferred: 0, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}});
+        expect(result).toEqual({processed: 1, updated: 1, deferred: 0, missingContent: 0, exhausted: 0, restored: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}});
 
         const row  = GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('backfill-new');
         const data = JSON.parse(row.data);
@@ -520,7 +522,7 @@ test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
         // failedOuter, not failedInner: this fixture THROWS, so it escapes to the sweep's catch — the
         // same branch the real outer `miniSummaryTimeoutMs` rejection takes. A falsy-returning summarizer
         // would count as failedInner instead, which is the distinction the split exists to make.
-        expect(result).toEqual({processed: 1, updated: 0, deferred: 1, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 1, failureCauses: {'provider-error': 1}});
+        expect(result).toEqual({processed: 1, updated: 0, deferred: 1, missingContent: 0, exhausted: 0, restored: 0, runBudgetHit: false, failedInner: 0, failedOuter: 1, failureCauses: {'provider-error': 1}});
 
         const row  = GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('backfill-failure');
         const data = JSON.parse(row.data);
@@ -842,65 +844,182 @@ test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
         expect(result.failedInner + result.failedOuter).toBe(result.deferred + result.exhausted);
     });
 
-    test('backfillMiniSummaries archives a row once the attempt budget is spent, and tallies it (#16313)', async () => {
-        const ts = '2099-12-31T23:59:54.000Z';
+    /**
+     * @summary Seeds an unsummarized turn that sorts before every other fixture of this file.
+     * @param {String} id
+     * @param {Object} [properties]
+     * @returns {void}
+     */
+    const seedTurn = (id, properties) => {
+        memStore.set(id, {prompt: id, response: 'r'});
+        GraphService.upsertNode({id, type: 'AGENT_MEMORY', name: id, description: id, semanticVectorId: id, properties: {
+            agentIdentity: '@agent-a', userId: 'tenant-a', sessionId: 'budget', timestamp: '2103-01-01T00:00:00.000Z', ...properties
+        }});
+    };
 
-        memStore.set('budget-exhausted', {prompt: 'p', response: 'r'});
-        GraphService.upsertNode({
-            id              : 'budget-exhausted', type: 'AGENT_MEMORY', name: 'Memory: budget', description: 'budget',
-            semanticVectorId: 'budget-exhausted',
-            properties      : {agentIdentity: '@agent-a', userId: 'tenant-a', sessionId: 'budget', timestamp: ts}
-        });
+    /**
+     * @summary Reads a node's persisted properties.
+     * @param {String} id
+     * @returns {Object}
+     */
+    const readTurn = id => JSON.parse(GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get(id).data).properties;
 
-        const budget      = Neo.config.aiConfig?.memoryService?.miniSummaryMaxAttempts ?? 5;
-        const alwaysFails = async () => { throw new Error('provider unavailable'); };
+    /**
+     * @summary Removes fixtures: a pending turn left behind would take a later test's limited batch.
+     * @param {String[]} ids
+     * @returns {void}
+     */
+    const dropTurns = ids => {
+        for (const id of ids) {
+            GraphService.db.storage.db.prepare('DELETE FROM Nodes WHERE id = ?').run(id);
+            GraphService.db.nodes.remove(id);
+            memStore.delete(id);
+        }
+    };
+
+    test('a turn whose attempts are spent leaves the backlog and stays in recent turns (#16313)', async () => {
+        const id    = 'budget-exhausted',
+              asked = [],
+              sweep = () => MemoryService.backfillMiniSummaries({limit: 1, buildMiniSummary: async ({prompt}) => {
+                  asked.push(prompt);
+                  return {summary: null, cause: 'timeout-inner'};
+              }});
         let last;
 
-        // Sweep repeatedly, as the scheduler does. Each pass records ONE attempt; the row must leave
-        // the pending set at the budget instead of being retried forever — the defect is precisely
-        // that consecutive passes cannot see each other, so a single-pass assertion cannot catch it.
-        for (let pass = 0; pass < budget; pass++) {
-            last = await MemoryService.backfillMiniSummaries({limit: 1, buildMiniSummary: alwaysFails});
+        seedTurn(id);
+
+        try {
+            // Sweep repeatedly, as the scheduler does. Each pass records ONE attempt, and consecutive passes
+            // cannot see each other, so a single-pass assertion could not catch an endless retry.
+            for (let pass = 0; pass < attemptBudget; pass++) {
+                last = await sweep();
+            }
+
+            expect(last).toMatchObject({exhausted: 1, deferred: 0});
+            expect(readTurn(id)).toMatchObject({miniSummaryAttempts: attemptBudget, miniSummaryExhaustedAt: expect.any(String)});
+            expect(readTurn(id).archivedAt).toBeUndefined();
+
+            // Out of the backlog, for the sweep and for the scheduler that starts it.
+            await sweep();
+            expect(asked.filter(prompt => prompt === id)).toHaveLength(attemptBudget);
+            expect(getStillPendingMemorySummaryBackfillJobs(GraphService.db.storage.db, [id])).toEqual([]);
+
+            const recent = await RequestContextService.run({userId: 'tenant-a', agentIdentityNodeId: '@agent-a'},
+                () => MemoryService.queryRecentTurns({limit: 1}));
+            expect(recent.turns[0]).toMatchObject({id, summaryFallback: true, summary: expect.stringContaining(id)});
+        } finally {
+            dropTurns([id]);
         }
-
-        expect(last.exhausted).toBe(1);
-        expect(last.deferred).toBe(0);
-
-        const data = JSON.parse(GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('budget-exhausted').data);
-
-        expect(data.properties.archivedAt).toBeTruthy();
-        expect(data.properties.archivedReason).toBe('generation-timeout');
-        expect(data.properties.miniSummaryAttempts).toBe(budget);
-        // Reversible, and distinguishable from the no-content exit — a widened window must be able
-        // to restore exactly these rows.
-        expect(data.properties.archivedReason).not.toBe('no-content');
     });
 
-    test('a THROWN failure counts toward the budget as well (#16313)', async () => {
-        // NOT the dominant path — buildMiniSummary catches its own 20s timeout and returns null, so
+    for (const [name, fails] of Object.entries({
+        'throws'                  : async () => { throw new Error('provider unavailable') },
+        'reports a provider error': async () => ({summary: null, cause: 'provider-error'}),
+        'has no model'            : async () => ({summary: null, cause: 'no-model'})
+    })) test(`a provider that ${name} for every turn costs none an attempt, and the scheduler pauses`, async () => {
+        const ids   = ['provider-down-a', 'provider-down-b'],
+              state = {'memory-summary-backfill': {}},
+              due   = () => getDueTask({db: GraphService.db.storage.db, state}),
+              sweep = buildMiniSummary => MemoryService.backfillMiniSummaries({limit: 2, freshReserve: 2, buildMiniSummary});
+
+        ids.forEach(id => seedTurn(id));
+
+        try {
+            const task = due();
+
+            // One pass more than the budget: the pass that used to hide the turns, and the one after it.
+            for (let pass = 0; pass <= attemptBudget; pass++) {
+                expect(await sweep(fails)).toMatchObject({updated: 0, deferred: 2, exhausted: 0});
+            }
+
+            ids.forEach(id => expect(readTurn(id).miniSummaryAttempts).toBeUndefined());
+
+            task.onSuccess();
+            expect(due()).toBeNull();
+
+            // The provider is back.
+            expect(await sweep(async () => 'summary')).toMatchObject({updated: 2});
+            ids.forEach(id => expect(readTurn(id).miniSummary).toBe('summary'));
+        } finally {
+            dropTurns(ids);
+        }
+    });
+
+    test('a turn the provider refuses beside turns it summarizes still spends its budget (#16313)', async () => {
+        const refused = 'provider-refuses',
+              ids     = [refused];
+        let last;
+
+        seedTurn(refused);
+
+        try {
+            for (let pass = 0; pass < attemptBudget; pass++) {
+                ids.push(`provider-answers-${pass}`);
+                seedTurn(ids.at(-1));
+
+                // The refused turn sorts first, so the sweep fails before it knows that the provider answers.
+                last = await MemoryService.backfillMiniSummaries({limit: 2, freshReserve: 2, buildMiniSummary: async ({prompt}) => {
+                    if (prompt === refused) {
+                        throw new Error('context length exceeded');
+                    }
+                    return 'summary';
+                }});
+            }
+
+            expect(last).toMatchObject({updated: 1, deferred: 0, exhausted: 1});
+            expect(readTurn(refused)).toMatchObject({miniSummaryAttempts: attemptBudget, miniSummaryExhaustedAt: expect.any(String)});
+            expect(readTurn(refused).archivedAt).toBeUndefined();
+        } finally {
+            dropTurns(ids);
+        }
+    });
+
+    test('a sweep restores the turns archived for a spent budget, and no other archive', async () => {
+        const archive    = {archivedAt: '2026-12-20T00:00:00.000Z', archivedReason: 'generation-timeout', miniSummaryAttempts: 5},
+              hidden     = 'archived-for-budget',
+              noContent  = 'archived-no-content',
+              tombstoned = 'archived-with-identity',
+              marker     = 'ARCHIVED_AGENT_IDENTITY:@agent-tombstoned',
+              // The vote stops the sweep right after the restore, so it touches no other turn.
+              sweep      = () => MemoryService.backfillMiniSummaries({limit: 1, shouldYield: () => true});
+
+        seedTurn(hidden, archive);
+        seedTurn(noContent, {...archive, archivedReason: 'no-content'});
+        seedTurn(tombstoned, {...archive, agentIdentity: '@agent-tombstoned'});
+        GraphService.upsertNode({id: marker, type: 'ARCHIVED_AGENT_IDENTITY', name: marker, properties: {archivedAt: archive.archivedAt}});
+
+        const {archivedAt, archivedReason, miniSummaryAttempts, ...visible} = readTurn(hidden),
+              kept                                                          = [noContent, tombstoned].map(id => [id, readTurn(id)]);
+
+        try {
+            expect(await sweep()).toMatchObject({restored: 1, processed: 0, yielded: true});
+            expect(readTurn(hidden)).toEqual(visible);
+            kept.forEach(([id, properties]) => expect(readTurn(id)).toEqual(properties));
+
+            const recent = await RequestContextService.run({userId: 'tenant-a', agentIdentityNodeId: '@agent-a'},
+                () => MemoryService.queryRecentTurns({limit: 1}));
+            expect(recent.turns[0]).toMatchObject({id: hidden, summaryFallback: true});
+
+            expect((await sweep()).restored).toBe(0);
+        } finally {
+            dropTurns([hidden, noContent, tombstoned, marker]);
+        }
+    });
+
+    test('a timeout that escapes the summarizer counts toward the budget as well (#16313)', async () => {
+        // NOT the dominant path — buildMiniSummary catches its own 20s timeout and returns no summary, so
         // the observed production timeout lands on the falsy branch. This covers what escapes that
         // catch, so neither path can loop; both are pinned rather than assumed equivalent.
-        const ts = '2099-12-31T23:59:55.000Z';
+        const id = 'budget-escaped-timeout';
 
-        memStore.set('budget-throws', {prompt: 'p', response: 'r'});
-        GraphService.upsertNode({
-            id              : 'budget-throws', type: 'AGENT_MEMORY', name: 'Memory: throws', description: 'throws',
-            semanticVectorId: 'budget-throws',
-            properties      : {agentIdentity: '@agent-a', userId: 'tenant-a', sessionId: 'budget', timestamp: ts}
-        });
+        seedTurn(id);
 
-        await MemoryService.backfillMiniSummaries({
-            limit           : 1,
-            buildMiniSummary: async () => { throw new Error('timed out'); }
-        });
-
-        const data = JSON.parse(GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('budget-throws').data);
-
-        expect(data.properties.miniSummaryAttempts).toBe(1);
-
-        // Leaves the pending set deliberately, so drop it: a still-pending row with a high timestamp
-        // out-sorts later fixtures and silently steals their limited batch.
-        GraphService.db.storage.db.prepare('DELETE FROM Nodes WHERE id = ?').run('budget-throws');
+        try {
+            await MemoryService.backfillMiniSummaries({limit: 1, outerTimeoutMs: 5, buildMiniSummary: () => new Promise(() => {})});
+            expect(readTurn(id).miniSummaryAttempts).toBe(1);
+        } finally {
+            dropTurns([id]);
+        }
     });
 
     test('a falsy return counts toward the budget too (#16313)', async () => {
@@ -940,8 +1059,8 @@ test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
         expect(data.properties.archivedAt).toBeFalsy();
     });
 
-    test('every exit carries exhausted — including the zero-row and no-SQLite early returns (#16313)', async () => {
-        // The Contract Ledger claims `exhausted` is on EVERY exit so no caller sees a shape that
+    test('every exit carries exhausted and restored — including the zero-row and no-SQLite early returns (#16313)', async () => {
+        // The Contract Ledger claims both counters are on EVERY exit so no caller sees a shape that
         // sometimes lacks it. Both early returns bypass the tally entirely, so they are the two places
         // that claim could be false — and it WAS false when first published. Pinned as exact objects:
         // `toMatchObject` would pass on a missing key and re-open exactly this gap.
@@ -961,7 +1080,7 @@ test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
         // Positive control: the drain did real work, so the zero below is an emptied set rather than a
         // sweep that never ran.
         expect(drain.processed).toBeGreaterThan(0);
-        expect(zeroRow).toEqual({processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}});
+        expect(zeroRow).toEqual({processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, restored: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}});
 
         // No-SQLite: the sweep reads `GraphService.db?.storage?.db` once at entry. Swapped rather than
         // mocked so the real guard runs, and restored in a finally so a failure here cannot cascade
@@ -976,7 +1095,7 @@ test.describe('Neo.ai.services.memory-core.queryRecentTurns', () => {
                 buildMiniSummary: async () => 'unused'
             });
 
-            expect(noSqlite).toEqual({processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}});
+            expect(noSqlite).toEqual({processed: 0, updated: 0, deferred: 0, missingContent: 0, exhausted: 0, restored: 0, runBudgetHit: false, failedInner: 0, failedOuter: 0, failureCauses: {}});
         } finally {
             GraphService.db = realDb;
         }
