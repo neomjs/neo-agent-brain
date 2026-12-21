@@ -17,7 +17,12 @@ import {launchRefusalOf}            from '../../../src/fleet/contract/launchAuth
  * next Start; the job never touches a running seat and never delays a Start.
  */
 
-/** Each family's acquisition, and the candidate version its result names. A family without one has no source yet. */
+/**
+ * Each family's acquisition, and the candidate version its result names. A family without one has no source yet.
+ * For `claude-desktop`, an `update-available` outcome surfaces the newer manifest-announced version while
+ * `admitted`, `rejected`, `already-rejected`, and `up-to-date` keep naming the digest-backed cask candidate so
+ * rejection priority and admitted-build attribution stay exact.
+ */
 export const HARNESS_ACQUIRERS = Object.freeze({
     'antigravity'   : Object.freeze({
         acquire: ({root, installedBundle}) => acquireAntigravityUpdate({root, ...(installedBundle && {appBundle: installedBundle})}),
@@ -25,7 +30,9 @@ export const HARNESS_ACQUIRERS = Object.freeze({
     }),
     'claude-desktop': Object.freeze({
         acquire: ({root, installedBundle}) => acquireClaudeDesktopUpdate({root, ...(installedBundle && {appBundle: installedBundle})}),
-        version: result => result?.check?.candidate?.version ?? null
+        version: result => result?.status === 'update-available'
+            ? result?.check?.announcedCandidate?.version ?? result?.check?.candidate?.version ?? null
+            : result?.check?.candidate?.version ?? null
     }),
     'codex-desktop' : Object.freeze({
         acquire: ({root, installedBundle}) => acquireCodexDesktopUpdate({root, ...(installedBundle && {appBundle: installedBundle})}),
@@ -61,9 +68,10 @@ const
         'archive-length-mismatch', 'plist-key-unavailable', 'invalid-app-bundle-path',
         'unsupported-architecture', 'info-plist-missing', 'update-config-missing',
         'unsupported-bundle-identity', 'update-provider-unsupported', 'update-url-invalid',
-        'update-url-insecure', 'manifest-empty', 'manifest-too-large', 'manifest-version-missing',
-        'manifest-files-missing', 'manifest-url-invalid', 'manifest-url-insecure', 'manifest-size-invalid',
-        'manifest-sha512-invalid', 'sha512-mismatch', 'manifest-fetch-failed', 'binding-refused'
+        'update-url-insecure', 'manifest-empty', 'manifest-invalid', 'manifest-too-large', 'manifest-version-missing',
+        'manifest-version-mismatch', 'manifest-files-missing', 'manifest-url-invalid', 'manifest-url-insecure',
+        'manifest-size-invalid', 'manifest-sha512-invalid', 'sha512-mismatch', 'manifest-fetch-failed',
+        'manifest-fetch-timeout', 'binding-refused'
     ]),
     KNOWN_PROBE_REFUSAL_CODES = new Set([
         'error', 'binary-path-must-be-absolute', 'packaged-main-unavailable',

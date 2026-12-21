@@ -1,7 +1,10 @@
 import {test, expect} from '@playwright/test';
 import {
+    createSeatHarnessProjector,
     HARNESS_ACQUIRERS,
-    wireFleetHarnessAcquisition
+    summarizeHarnessGenerations,
+    wireFleetHarnessAcquisition,
+    wireHarnessReasonCode
 } from '../../../../../../ai/services/fleet/wireFleetHarnessAcquisition.mjs';
 
 const
@@ -254,5 +257,121 @@ test.describe('wireFleetHarnessAcquisition', () => {
         expect(updates).toEqual([
             {family: 'claude-desktop', state: 'checked', outcome: 'admitted', prevState: 'checked'}
         ])
+    });
+
+    test('claude-desktop version selector names the announced release on update-available and preserves cask attribution on rejection', () => {
+        const splitCheck = {
+            candidate         : {version: '19.39161.4'},
+            announcedCandidate: {version: '19.39161.7'}
+        };
+
+        expect(HARNESS_ACQUIRERS['claude-desktop'].version({status: 'update-available', check: splitCheck})).toBe('19.39161.7');
+        expect(HARNESS_ACQUIRERS['claude-desktop'].version({
+            status: 'rejected',
+            check : {candidate: {version: '19.39161.6'}, announcedCandidate: {version: '19.39161.7'}}
+        })).toBe('19.39161.6');
+        expect(HARNESS_ACQUIRERS['claude-desktop'].version({
+            status: 'already-rejected',
+            check : {candidate: {version: '19.39161.6'}, announcedCandidate: {version: '19.39161.7'}}
+        })).toBe('19.39161.6');
+        expect(HARNESS_ACQUIRERS['claude-desktop'].version({status: 'up-to-date', check: splitCheck})).toBe('19.39161.4')
+    });
+
+    test('summarizeHarnessGenerations and seat projector surface .4/.7 update-available and manifest failures without changing selected or running seats', async () => {
+        const
+            gen4Id    = '4'.repeat(64),
+            gen4      = {id: gen4Id, shortVersion: '19.39161.4', buildVersion: '19.39161.4', provenAt: '2026-12-20T00:00:00.000Z'},
+            lifecycle = {
+                harnessGenerationOwnership: family => ({optedIn: family === 'claude-desktop', reason: null}),
+                getHarnessGenerationRoot  : () => ROOT,
+                getHarnessGenerationStore : () => ({
+                    list      : ({family}) => family === 'claude-desktop' ? [gen4] : [],
+                    readLedger: ({family}) => family === 'claude-desktop'
+                        ? {admitted: [{id: gen4Id, at: '2026-12-20T00:00:00.000Z'}], rejected: []}
+                        : {admitted: [], rejected: []}
+                }),
+                selectedHarnessGeneration: family => family === 'claude-desktop' ? gen4 : null,
+                getRegistry              : () => ({getDefinition: () => ({id: 'neo-opus-ada', harnessType: 'claude-desktop'})})
+            };
+
+        let   mode   = 'split';
+        const handle = wire({
+            context  : contextFor(['claude-desktop']),
+            select   : () => gen4,
+            acquirers: {
+                'claude-desktop': {
+                    acquire: async () => {
+                        if (mode === 'split') {
+                            return {
+                                status    : 'update-available',
+                                generation: null,
+                                check     : {candidate: {version: '19.39161.4'}, announcedCandidate: {version: '19.39161.7'}}
+                            }
+                        }
+                        if (mode === 'manifest-timeout') {
+                            throw Object.assign(new Error('manifest timeout'), {code: 'manifest-fetch-timeout'})
+                        }
+                        return {
+                            status    : 'rejected',
+                            generation: null,
+                            reason    : 'bundle-version-mismatch',
+                            check     : {candidate: {version: '19.39161.6'}, announcedCandidate: {version: '19.39161.7'}}
+                        }
+                    },
+                    version: HARNESS_ACQUIRERS['claude-desktop'].version
+                }
+            }
+        });
+
+        handles.push(handle);
+        await handle.pulse();
+
+        const splitSummary = summarizeHarnessGenerations(lifecycle, handle.status).find(entry => entry.family === 'claude-desktop');
+        expect(splitSummary).toMatchObject({
+            family          : 'claude-desktop',
+            optedIn         : true,
+            state           : 'checked',
+            outcome         : 'update-available',
+            selectedVersion : '19.39161.4',
+            candidateVersion: '19.39161.7',
+            selected        : {generationId: gen4Id, shortVersion: '19.39161.4'},
+            reason          : null
+        });
+
+        // Running seat pinned to .4 sees the same selected .4 generation → no restart hint
+        const row = {};
+        createSeatHarnessProjector(lifecycle)(
+            row,
+            {id: 'neo-opus-ada', harnessType: 'claude-desktop'},
+            {running: true, harnessGeneration: {generationId: gen4Id, shortVersion: '19.39161.4', buildVersion: '19.39161.4'}}
+        );
+        expect(row.harnessGeneration.generationId).toBe(gen4Id);
+        expect(row.selectedHarnessGeneration.generationId).toBe(gen4Id);
+
+        // Manifest failure surfaces exact closed wire code without dropping selectedVersion
+        mode = 'manifest-timeout';
+        await handle.pulse();
+        const failedSummary = summarizeHarnessGenerations(lifecycle, handle.status).find(entry => entry.family === 'claude-desktop');
+        expect(failedSummary).toMatchObject({
+            state          : 'failed',
+            outcome        : null,
+            selectedVersion: '19.39161.4',
+            reason         : 'manifest-fetch-timeout'
+        });
+        expect(wireHarnessReasonCode('manifest-invalid')).toBe('manifest-invalid');
+        expect(wireHarnessReasonCode('manifest-version-mismatch')).toBe('manifest-version-mismatch');
+        expect(wireHarnessReasonCode('manifest-fetch-timeout')).toBe('manifest-fetch-timeout');
+
+        // Rejection priority preserves rejected cask version (.6) over announced manifest (.7)
+        mode = 'rejected';
+        await handle.pulse();
+        const rejectedSummary = summarizeHarnessGenerations(lifecycle, handle.status).find(entry => entry.family === 'claude-desktop');
+        expect(rejectedSummary).toMatchObject({
+            state           : 'checked',
+            outcome         : 'rejected',
+            selectedVersion : '19.39161.4',
+            candidateVersion: '19.39161.6',
+            reason          : 'bundle-version-mismatch'
+        })
     })
 });
