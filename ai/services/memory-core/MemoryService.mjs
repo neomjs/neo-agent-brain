@@ -40,7 +40,6 @@ import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/
 import {TRUST_TIERS, TRUST_TIER_ORDER}                          from '../../graph/trustTiers.mjs';
 import {readSafeAgentIdentityNodes, resolveGraphNodeTrustTier}  from '../../graph/agentIdentityTrust.mjs';
 import {normalizeAgentIdentityNodeId}                           from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {isSubjectSelectionActive}                               from './helpers/subjectBinding.mjs';
 
 import {CONCEPT_EXPANSION_EDGE_TYPES, MEMORY_TERMINAL_EDGE_TYPES, enrichWithConceptWalk} from '../graph/conceptAnchoredRetrieval.mjs';
 import {buildMemoryResolveCandidate}                                                     from './conceptWalkMemoryGate.mjs';
@@ -376,16 +375,13 @@ function buildMailboxDelta() {
 }
 
 /**
- * @summary Whether a former login still confers its renamed identity's trust tier: only while selection by
- * subject is known dormant. An unreadable activation confers nothing rather than reading as dormant.
+ * @summary Whether a former login confers its renamed identity's trust tier.
+ * Requires an open SQLite graph database handle so former-login aliases can be resolved.
  * @returns {Boolean}
  */
 function formerLoginsConferTrust() {
-    try {
-        return !isSubjectSelectionActive(GraphService.db?.storage?.db);
-    } catch {
-        return false;
-    }
+    const db = GraphService.db?.storage?.db;
+    return Boolean(db && typeof db.prepare === 'function' && db.open !== false);
 }
 
 /**

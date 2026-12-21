@@ -566,7 +566,7 @@ class Database extends Base {
     }
 
     /**
-     * @summary Persists edge Store mutations and invalidates cache entries after protected-write refusal.
+     * @summary Persists edge Store mutations to attached storage.
      * @param {Object} mutation
      */
     onEdgesMutate(mutation) {
@@ -575,26 +575,19 @@ class Database extends Base {
             return;
         }
         if (this.autoSave && this.storage) {
-            try {
-                this.withStorageWriter(() => {
-                    if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
-                        this.storage.executeTransaction([{type: 'edges', mutation}]);
-                    } else {
-                        if (mutation.addedItems?.length > 0) this.storage.addEdges(mutation.addedItems);
-                        if (mutation.removedItems?.length > 0) this.storage.removeEdges(mutation.removedItems);
-                    }
-                });
-            } catch (error) {
-                if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
-                    this.invalidateRejectedMutations([{type: 'edges', mutation}]);
+            this.withStorageWriter(() => {
+                if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
+                    this.storage.executeTransaction([{type: 'edges', mutation}]);
+                } else {
+                    if (mutation.addedItems?.length > 0) this.storage.addEdges(mutation.addedItems);
+                    if (mutation.removedItems?.length > 0) this.storage.removeEdges(mutation.removedItems);
                 }
-                throw error;
-            }
+            });
         }
     }
 
     /**
-     * @summary Persists node Store mutations and invalidates cache entries after protected-write refusal.
+     * @summary Persists node Store mutations to attached storage.
      * @param {Object} mutation
      */
     onNodesMutate(mutation) {
@@ -609,21 +602,14 @@ class Database extends Base {
             return;
         }
         if (this.autoSave && this.storage) {
-            try {
-                this.withStorageWriter(() => {
-                    if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
-                        this.storage.executeTransaction([{type: 'nodes', mutation}]);
-                    } else {
-                        if (mutation.addedItems?.length > 0) this.storage.addNodes(mutation.addedItems);
-                        if (mutation.removedItems?.length > 0) this.storage.removeNodes(mutation.removedItems);
-                    }
-                });
-            } catch (error) {
-                if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
-                    this.invalidateRejectedMutations([{type: 'nodes', mutation}]);
+            this.withStorageWriter(() => {
+                if (mutation.addedItems?.length > 0 && mutation.removedItems?.length > 0) {
+                    this.storage.executeTransaction([{type: 'nodes', mutation}]);
+                } else {
+                    if (mutation.addedItems?.length > 0) this.storage.addNodes(mutation.addedItems);
+                    if (mutation.removedItems?.length > 0) this.storage.removeNodes(mutation.removedItems);
                 }
-                throw error;
-            }
+            });
         }
     }
 
@@ -637,8 +623,7 @@ class Database extends Base {
 
     /**
      * @summary Removes a node from both cache and attached persistence, including LRU-evicted rows.
-     * Cascades cached incident edges locally while SQLite's `ON DELETE CASCADE` removes stored edge rows
-     * through the same protected-mutation guard used for cached deletes.
+     * Cascades cached incident edges locally while SQLite's `ON DELETE CASCADE` removes stored edge rows.
      * @param {String} nodeId
      */
     removeNode(nodeId) {
@@ -660,14 +645,7 @@ class Database extends Base {
             if (me.isExecutingTransaction) {
                 me.transactionDiff.push({type: 'nodes', mutation: {removedItems: [{id: nodeId}], storageOnly: true}});
             } else if (me.autoSave) {
-                try {
-                    me.withStorageWriter(() => me.storage.removeNodes([nodeId]));
-                } catch (error) {
-                    if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
-                        me.invalidateRejectedMutations([{type: 'nodes', mutation: {removedItems: [{id: nodeId}]}}]);
-                    }
-                    throw error;
-                }
+                me.withStorageWriter(() => me.storage.removeNodes([nodeId]));
             }
         }
 
@@ -761,58 +739,6 @@ class Database extends Base {
     }
 
     /**
-     * @summary Evicts affected cache entries after SQLite refuses a protected publication write.
-     * Collection events include no-op duplicate additions, so their input lists are not an inverse.
-     * Persisted state and the GraphLog cursor stay unchanged; ordinary scoped reads reload the rows.
-     * @param {Object[]} diffLog The complete refused mutation batch.
-     * @protected
-     */
-    invalidateRejectedMutations(diffLog) {
-        const nodeIds = new Set(), edgeIds = new Set(), affectedNodes = new Set(), indexed = new Set();
-        for (const {type, mutation} of diffLog) {
-            for (const item of [...(mutation.addedItems || []), ...(mutation.removedItems || [])]) {
-                (type === 'nodes' ? nodeIds : edgeIds).add(item.id);
-                if (type === 'edges') {
-                    affectedNodes.add(item.source);
-                    affectedNodes.add(item.target);
-                }
-            }
-        }
-        // Include index-only raw objects as well as any lazily hydrated map replacements.
-        const cachedEdges = new Set(this.edges.map.values());
-        for (const map of this.edges.indexMaps.values()) {
-            for (const references of map.values()) {
-                for (const edge of references) cachedEdges.add(edge);
-            }
-        }
-        for (const edge of cachedEdges) {
-            if (nodeIds.has(edge.source) || nodeIds.has(edge.target)) edgeIds.add(edge.id);
-        }
-        for (const edge of cachedEdges) {
-            if (edgeIds.has(edge.id)) {
-                indexed.add(edge);
-                affectedNodes.add(edge.source);
-                affectedNodes.add(edge.target);
-            }
-        }
-        const wasAutoSave = this.autoSave, wasTransacting = this.isExecutingTransaction;
-        this.autoSave = this.isExecutingTransaction = false;
-        try {
-            this.edges.remove([...edgeIds]);
-            this.edges.updateIndexMaps(null, [...indexed]);
-            this.nodes.remove([...nodeIds]);
-            for (const id of new Set([...nodeIds, ...affectedNodes])) {
-                if (id == null) continue;
-                this.vicinityLoadedNodes.delete(id);
-                this.lastAccessMap.delete(id);
-            }
-        } finally {
-            this.autoSave = wasAutoSave;
-            this.isExecutingTransaction = wasTransacting;
-        }
-    }
-
-    /**
      * Parses the identical mutation buffer inversely mapping strict `.splice()` limits natively resolving failures.
      * @param {Object[]} diffLog
      * @protected
@@ -843,8 +769,8 @@ class Database extends Base {
     }
 
     /**
-     * @summary Runs one synchronous logical transaction, invalidating refused protected writes without inverse replay.
-     * Utilizes a rollback buffer erasing local V8 mapped instances correctly if backend SQLite queries detonate cleanly.
+     * @summary Runs one synchronous logical transaction with cache rollback on storage failure.
+     * Utilizes a rollback buffer erasing local V8 mapped instances correctly if backend SQLite queries fail.
      *
      * @param {Function} fn Synchronous logical closure interacting via standard `Database.addNode/removeNode`.
      * @returns {{removedNodes: Number}} Physical (or in-memory when storage-less) node deletion count.
@@ -874,11 +800,7 @@ class Database extends Base {
 
             return stats;
         } catch (error) {
-            if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
-                this.invalidateRejectedMutations(this.transactionDiff);
-            } else {
-                this.rollbackTransaction(this.transactionDiff);
-            }
+            this.rollbackTransaction(this.transactionDiff);
             throw error;
         } finally {
             this.isExecutingTransaction = false;

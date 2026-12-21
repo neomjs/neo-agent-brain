@@ -1,24 +1,18 @@
-import path                                                             from 'path';
-import aiConfig                                                         from '../../mcp/server/memory-core/config.mjs';
-import logger                                                           from '../../mcp/server/memory-core/logger.mjs';
-import Base                                                             from 'neo.mjs/src/core/Base.mjs';
-import CoreDatabase                                                     from '../../../ai/graph/Database.mjs';
-import SQLite                                                           from '../../../ai/graph/storage/SQLite.mjs';
-import {normalizeAgentIdentityNodeId}                                   from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {createGraphBootSeedManifest}                                    from '../../../ai/graph/bootSeedManifest.mjs';
-import {createGraphBootSeedNodeRecord}                                  from '../../../ai/graph/bootSeedManifest.mjs';
-import {getGraphBootSeedNodeSpec}                                       from '../../../ai/graph/bootSeedManifest.mjs';
-import { normalizeUserId }                                              from '../../mcp/server/shared/services/RequestContextService.mjs';
-import fsExtra                                                          from 'fs-extra';
-import {isDeepStrictEqual}                                              from 'node:util';
-import {normalizeNodeDescription, projectNode}                          from './nodeProjection.mjs';
-import {LEGACY_RAW_MEMORY_NODE_LABEL}                                   from './helpers/rawMemoryGraphIdentity.mjs';
-import {assertOrdinaryGraphMutation, IDENTITY_PUBLICATION_EDGE_SQL}     from '../../graph/identityPublicationProtection.mjs';
-import {fenceIdentityPublication}                                       from './helpers/identityPublicationFence.mjs';
-import {consumeIdentityPublicationBoot, readIdentityPublicationLineage} from './helpers/identityPublicationLineage.mjs';
-import {installIdentityFoundingSource}                                  from './helpers/identityFoundingStorage.mjs';
-import {admitIdentityPublication, readIdentityPublicationSnapshot}      from './helpers/identityPublicationAdmission.mjs';
-import {bindAtFirstAdmission, readFoundingIdentities}                   from './helpers/subjectBinding.mjs';
+import path                                    from 'path';
+import aiConfig                                from '../../mcp/server/memory-core/config.mjs';
+import logger                                  from '../../mcp/server/memory-core/logger.mjs';
+import Base                                    from 'neo.mjs/src/core/Base.mjs';
+import CoreDatabase                            from '../../../ai/graph/Database.mjs';
+import SQLite                                  from '../../../ai/graph/storage/SQLite.mjs';
+import {normalizeAgentIdentityNodeId}          from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {createGraphBootSeedManifest}           from '../../../ai/graph/bootSeedManifest.mjs';
+import {createGraphBootSeedNodeRecord}         from '../../../ai/graph/bootSeedManifest.mjs';
+import {getGraphBootSeedNodeSpec}              from '../../../ai/graph/bootSeedManifest.mjs';
+import { normalizeUserId }                     from '../../mcp/server/shared/services/RequestContextService.mjs';
+import fsExtra                                 from 'fs-extra';
+import {isDeepStrictEqual}                     from 'node:util';
+import {normalizeNodeDescription, projectNode} from './nodeProjection.mjs';
+import {LEGACY_RAW_MEMORY_NODE_LABEL}          from './helpers/rawMemoryGraphIdentity.mjs';
 import {
     ANCHORED_ISSUE_EDGE_TYPES,
     MESSAGE_ID_PREFIX,
@@ -494,107 +488,6 @@ class GraphService extends Base {
     }
 
     /**
-     * @summary Runs a typed physical owner, then invalidates caches from its committed GraphLog.
-     * Logical Store transactions cannot carry publication. A cache-sync failure after commit
-     * propagates; retrying the same logical act reconciles its retained receipt.
-     * @param {Function} operation Trusted operation over the mounted SQLite handle.
-     * @returns {Object} Detached physical result after cache synchronization.
-     * @private
-     */
-    #runIdentityPublicationMutation(operation) {
-        if (this.db?.isExecutingTransaction) {
-            return Object.freeze({state: 'unavailable', code: 'publication-transaction-in-progress'});
-        }
-        const result = operation(this.db?.storage?.db);
-        if (['reserved', 'bound', 'installed', 'accepted', 'idempotent'].includes(result.state)) {
-            this.db.syncCache();
-        }
-        return result;
-    }
-
-    /**
-     * @summary Consumes explicitly trusted reservation/public trust on this service's physical source.
-     * @param {String|null} bootText Trusted resolved boot descriptor.
-     * @param {Object} target Independently resolved plane identity and root.
-     * @returns {Object} Committed lineage witness or refusal.
-     */
-    consumeIdentityPublicationBoot(bootText, target) {
-        return this.#runIdentityPublicationMutation(db => consumeIdentityPublicationBoot(db, bootText, target));
-    }
-
-    /**
-     * @summary Installs reviewed founding input once, retaining original provenance on exact retry.
-     * @param {Object} options Trusted input, target, public boot trust and installation provenance.
-     * @returns {Object} Committed source or explicit refusal.
-     */
-    installIdentityFoundingSource(options) {
-        return this.#runIdentityPublicationMutation(db => installIdentityFoundingSource(db, options));
-    }
-
-    /**
-     * @summary Admits signed bytes through the physical owner before invalidating this service's caches.
-     * @param {String} token Original compact signature carrier.
-     * @param {Object} options Trusted verifier composition; trust and target are never request-selected.
-     * @returns {Object} Retained receipt or explicit conflict/refusal/unavailability.
-     */
-    admitIdentityPublication(token, options) {
-        return this.#runIdentityPublicationMutation(db => admitIdentityPublication(db, token, options));
-    }
-
-    /**
-     * @summary Reads complete protected history and an optional retained operation receipt without Store authority.
-     * @param {Object} options Trusted boot/target plus an optional canonical operationId selector.
-     * @returns {Object} Detached physical observation or unavailability; never permission to issue or re-sign.
-     */
-    readIdentityPublicationSnapshot(options) {
-        if (this.db?.isExecutingTransaction) {
-            return Object.freeze({state: 'unavailable', code: 'publication-transaction-in-progress'});
-        }
-        return readIdentityPublicationSnapshot(this.db?.storage?.db, options);
-    }
-
-    /**
-     * @summary Reads committed lineage without provisioning missing state or changing its fence.
-     * @param {String|null} bootText Trusted resolved boot descriptor.
-     * @param {Object} target Independently resolved plane identity and root.
-     * @returns {Object} Detached lineage observation.
-     */
-    readIdentityPublicationLineage(bootText, target) {
-        if (this.db?.isExecutingTransaction) {
-            return Object.freeze({state: 'unavailable', code: 'publication-transaction-in-progress'});
-        }
-        return readIdentityPublicationLineage(this.db?.storage?.db, bootText, target);
-    }
-
-    /**
-     * @summary Reads the identities the qualified founding record maps one provider subject to.
-     * @param {Object} options Trusted `bootText`, the independently resolved `target`, and the `subject`.
-     * @returns {ReadonlyArray<String>} The mapped identity ids, empty when the record maps none.
-     * @throws {Error} During an open graph transaction, or when the founding source is unavailable or unqualified.
-     */
-    readFoundingIdentities(options) {
-        if (this.db?.isExecutingTransaction) {
-            throw Object.assign(new Error('The founding record cannot be read during a graph transaction.'),
-                {code: 'publication-transaction-in-progress'});
-        }
-        return readFoundingIdentities(this.db?.storage?.db, options);
-    }
-
-    /**
-     * @summary Fences publication on this service's exact live mutation handle and resolved target.
-     * @param {Object} options Source-owned {db, operation, source}; db must already be in its transaction.
-     * @returns {Object} Durable fenced disposition; this method cannot clear it.
-     */
-    fenceIdentityPublication({db, operation, source}) {
-        if (db !== this.requireDb('IdentityPublicationFence').storage.db) {
-            throw new Error('Identity publication fence requires the live GraphService connection.');
-        }
-        return fenceIdentityPublication(db, {
-            planeId: aiConfig.plane.id, dataRoot: aiConfig.plane.dataRoot, operation, source
-        });
-    }
-
-    /**
      * Upserts a Node representation into the graph securely linking the ID.
      *
      * @summary Enforces the ADR authority boundary at the graph-write seam: once a node is
@@ -621,10 +514,6 @@ class GraphService extends Base {
         if (!isValidGraphNodeId(id)) {
             throw new Error(`[GraphService] Cannot upsert graph node without a non-empty string id. Received: ${String(id)}`);
         }
-
-        assertOrdinaryGraphMutation(this.db?.storage?.db, {
-            table: 'Nodes', id, record: {id, label: type}, current: this.db?.nodes.get(id)
-        });
 
         // Lazy-load from SQLite before in-memory check — prevents cold-cache stubs from
         // overwriting rich SQLite rows via addNodes' ON CONFLICT DO UPDATE semantics.
@@ -771,54 +660,6 @@ class GraphService extends Base {
      */
     upsertGlobalNode(spec) {
         this.upsertNode({...spec, properties: {...spec.properties, userId: null}});
-    }
-
-    /**
-     * @summary Creates a global `AgentIdentity` and binds its verified provider subject in one physical
-     * transaction, so a first admission never leaves an identity without the subject that created it.
-     * The identity write goes through {@link GraphService#upsertGlobalNode} as every identity write does;
-     * its storage write joins this transaction. A rollback evicts the cached node, so the cache never
-     * holds an identity the store refused, and restores the GraphLog cursor: the upsert acknowledged its
-     * own uncommitted log row, whose id a rolled-back transaction frees for another process's write.
-     *
-     * The decision is made inside the transaction, against what the store holds once the write lock is
-     * taken, never the caller's earlier read: another writer may have created the identity or changed the
-     * subject's eligibility since. A node that exists refuses, so an existing unbound identity is never
-     * overwritten, and the caller's `admit` check runs before any write.
-     * @param {Object} spec The new identity's node spec, as for {@link GraphService#upsertGlobalNode}.
-     * @param {Object} options
-     * @param {Object} options.subject `{authProvider, providerBaseUrl, providerUserId}`.
-     * @param {Function} [options.admit] The caller's eligibility check; it throws to refuse.
-     * @param {Number} [options.at=Date.now()]
-     * @returns {{state: 'bound'|'matching', binding: Object}} The first-admission binding.
-     * @throws {Error} `SUBJECT_BINDING_IDENTITY_EXISTS`, the `admit` refusal, another named subject-binding
-     * refusal or a storage error; nothing is written.
-     */
-    createBoundIdentity(spec, {subject, admit = () => {}, at = Date.now()}) {
-        const sqlite = this.requireDb('AgentIdentity binding').storage.db;
-
-        if (!sqlite || sqlite.inTransaction || this.db.isExecutingTransaction) {
-            throw new Error('GraphService.createBoundIdentity requires its own physical transaction.');
-        }
-
-        const syncId = this.db.lastSyncId;
-
-        try {
-            return sqlite.transaction(() => {
-                if (sqlite.prepare('SELECT 1 FROM Nodes WHERE id = ?').get(spec.id)) {
-                    throw Object.assign(new Error(`${spec.id} exists; a first admission binds only an identity it creates.`),
-                        {code: 'SUBJECT_BINDING_IDENTITY_EXISTS', identityId: spec.id});
-                }
-
-                admit();
-                this.upsertGlobalNode(spec);
-                return bindAtFirstAdmission(sqlite, {subject, identityId: spec.id, at});
-            }).immediate();
-        } catch (error) {
-            this.db.lastSyncId = syncId;
-            this.db.invalidateRejectedMutations([{type: 'nodes', mutation: {addedItems: [{id: spec.id}]}}]);
-            throw error;
-        }
     }
 
     /**
@@ -1155,9 +996,6 @@ class GraphService extends Base {
         }
 
         const persistLink = this.db.storage.db.transaction(() => {
-            assertOrdinaryGraphMutation(this.db.storage.db, {
-                table: 'Edges', id: null, record: {source, target, type: relationship}
-            });
             // Enforce Foreign Key constraints preemptively to prevent SQLite crash from hallucinated paths
             const verifyStmt = this.db.storage.db.prepare('SELECT count(*) as count FROM Nodes WHERE id IN (?, ?)');
             let   count      = verifyStmt.get(source, target).count;
@@ -1189,8 +1027,6 @@ class GraphService extends Base {
                                                            AND target = ?
                                                            AND type = ?`);
             const existing = stmt.get(source, target, relationship);
-
-            if (existing) assertOrdinaryGraphMutation(this.db.storage.db, {table: 'Edges', id: existing.id});
 
             // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
             let currentUserId  = resolveRlsUserId(this.db.storage?.RequestContextService) ?? undefined;
@@ -1427,7 +1263,6 @@ class GraphService extends Base {
                                 MAX(COALESCE(CAST(json_extract(data, '$.properties.weight') AS REAL), 1.0) * ?, 0.1))
             WHERE type NOT IN (${protectedEdgePlaceholders})
               AND substr(source, 1, ${MESSAGE_ID_PREFIX.length}) <> '${MESSAGE_ID_PREFIX}'
-              AND NOT ${IDENTITY_PUBLICATION_EDGE_SQL}
         `);
         decayStmt.run(decayFactor, ...PROTECTED_EDGE_TYPES);
 
@@ -1437,7 +1272,6 @@ class GraphService extends Base {
             FROM Edges
             WHERE type NOT IN (${protectedEdgePlaceholders})
               AND substr(source, 1, ${MESSAGE_ID_PREFIX.length}) <> '${MESSAGE_ID_PREFIX}'
-              AND NOT ${IDENTITY_PUBLICATION_EDGE_SQL}
               AND COALESCE(CAST(json_extract(data, '$.properties.weight') AS REAL), 1.0) < ?
         `);
         const info = pruneStmt.run(...PROTECTED_EDGE_TYPES, pruningThreshold);
@@ -2398,15 +2232,6 @@ class GraphService extends Base {
         // Every step below reads the edges of `frontier` from the cache, which can hold the anchor without them
         this.db.getAdjacentNodes('frontier', 'outbound');
 
-        assertOrdinaryGraphMutation(this.db.storage?.db, {
-            table: 'Nodes', id: targetNodeId, current: this.db.nodes.get(targetNodeId)
-        });
-        assertOrdinaryGraphMutation(this.db.storage?.db, {
-            table: 'Edges', id: null, record: {source: 'frontier', target: targetNodeId, type: relationship}
-        });
-        for (const edge of this.db.edges.getByIndex('source', 'frontier')) {
-            assertOrdinaryGraphMutation(this.db.storage?.db, {table: 'Edges', id: edge.id, record: edge});
-        }
         let frontierNode = this.db.nodes.get('frontier');
         if (!frontierNode) {
             this.upsertGlobalNode({
@@ -2465,19 +2290,12 @@ class GraphService extends Base {
     }
 
     /**
-     * @summary Persists frontier weights and evicts speculative cache state if physical protection refuses.
-     * @param {Object[]} edges Updated cached edges; SQLite rechecks persisted protection under its lock.
+     * @summary Persists updated frontier edge weights to attached storage.
+     * @param {Object[]} edges Updated cached edges.
      * @private
      */
     #persistFrontierEdges(edges) {
-        try {
-            this.db.withStorageWriter(() => this.db.storage.addEdges(edges));
-        } catch (error) {
-            if (error.code === 'IDENTITY_PUBLICATION_WRITE_PROTECTED') {
-                this.db.invalidateRejectedMutations([{type: 'edges', mutation: {addedItems: edges}}]);
-            }
-            throw error;
-        }
+        this.db.withStorageWriter(() => this.db.storage.addEdges(edges));
     }
 
     /**

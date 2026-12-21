@@ -14,10 +14,6 @@ import {
     RESTORE_TARGET_ROLES
 } from './restoreTargetSetContract.mjs';
 import {
-    readSubjectBindingRecords,
-    restoreSubjectBindingRecord
-} from './subjectBinding.mjs';
-import {
     importVectorJsonlToEmptyCollection,
     validateVectorCollectionFromJsonl
 } from './vectorJsonlImport.mjs';
@@ -54,7 +50,7 @@ const ELECTION_KEY_BY_ROLE = Object.freeze({memories: 'mc.memory', summaries: 'm
  * @param {Object} options.chromaClient Raw Chroma client.
  * @param {Object} options.dummyEmbeddingFunction Provider-free EF.
  * @param {Object} options.graphDb Open production better-sqlite3 graph DB.
- * @param {Function} options.beforeGraphMutation Synchronous source-owned fence on the live graph handle.
+ * @param {Function} [options.beforeGraphMutation=()=>{}] Optional synchronous pre-mutation hook on the live graph handle.
  * @param {Object} options.expectedDestinations `{memories,summaries,graph}`.
  * @param {String} options.stagingRoot Gitignored run-owned staging directory.
  * @param {String} [options.electionDir=null] Shared vector-generation election directory (resolved
@@ -70,7 +66,7 @@ export function createRestoreTargetSetStorage({
     chromaClient,
     dummyEmbeddingFunction,
     graphDb,
-    beforeGraphMutation,
+    beforeGraphMutation = () => {},
     expectedDestinations,
     stagingRoot,
     electionDir = null,
@@ -146,12 +142,9 @@ export function createRestoreTargetSetStorage({
             memoryCount    = memories ? await memories.count() : null,
             summaryCount   = summaries ? await summaries.count() : null,
             graphFreshness = inspectGraphBootFreshness(graphDb),
-            // the protected relation occupies a target as surely as its graph rows do
-            relationCount  = readSubjectBindingRecords(graphDb).length,
             fresh          = memoryCount === 0 &&
                 summaryCount === 0 &&
-                graphFreshness.fresh &&
-                relationCount === 0;
+                graphFreshness.fresh;
 
         const reasons = [];
         if (!memories) {
@@ -165,7 +158,6 @@ export function createRestoreTargetSetStorage({
             reasons.push(`summaries count is ${summaryCount}`)
         }
         if (!graphFreshness.fresh) reasons.push(graphFreshness.reason);
-        if (relationCount !== 0) reasons.push(`the live graph holds a subject-binding relation (${relationCount} records)`);
 
         const result = {
             fresh,
@@ -590,8 +582,7 @@ export function createRestoreTargetSetStorage({
             });
 
             if (receipt.counts.nodes.failed !== 0 ||
-                receipt.counts.edges.failed !== 0 ||
-                receipt.counts.subjectBindings.failed !== 0) {
+                receipt.counts.edges.failed !== 0) {
                 throw new Error('restore graph staging importer rejected one or more records')
             }
         } finally {
@@ -674,19 +665,11 @@ export function createRestoreTargetSetStorage({
     }
 
     /**
-     * @summary Fences and replaces the live graph from validated staging in its write transaction. The
-     * staged subject-binding relation moves with the rows, through its restore writer; a live graph that
-     * already holds a relation is no empty target, and promotion refuses it before writing anything.
+     * @summary Replaces the live graph from validated staging in a single write transaction.
      */
     async function promoteGraph({graphPath, component}) {
         await assertDisposableGraphPath(graphPath);
-        const stagedBindings = await withGraphStagingDb(
-            graphPath,
-            db => {
-                validateGraphDatabase({db, component});
-                return readSubjectBindingRecords(db)
-            }
-        );
+        await validateGraphFile({graphPath, component});
 
         const fresh = inspectGraphBootFreshness(graphDb);
         if (!fresh.fresh) {
@@ -703,9 +686,6 @@ export function createRestoreTargetSetStorage({
                 if (fence && typeof fence.then === 'function') {
                     Promise.resolve(fence).catch(() => {});
                     throw new TypeError('restoreTargetSetStorage: graph mutation fence must be synchronous');
-                }
-                if (readSubjectBindingRecords(graphDb).length > 0) {
-                    throw new Error('restore graph live database already holds a subject-binding relation');
                 }
                 graphDb.prepare('DELETE FROM restore_stage.PriorEdges').run();
                 graphDb.prepare('DELETE FROM restore_stage.PriorNodes').run();
@@ -728,10 +708,6 @@ export function createRestoreTargetSetStorage({
                     INSERT INTO main.Edges (id, user_id, source, target, type, data)
                     SELECT id, user_id, source, target, type, data FROM restore_stage.Edges
                 `).run();
-
-                for (const record of stagedBindings) {
-                    restoreSubjectBindingRecord(graphDb, record)
-                }
             }).immediate()
         } finally {
             graphDb.prepare('DETACH DATABASE restore_stage').run()
@@ -833,32 +809,27 @@ function inspectGraphBootFreshness(db) {
 
 function validateGraphDatabase({db, component}) {
     const
-        nodeRows     = db.prepare('SELECT data FROM Nodes ORDER BY id').all(),
-        edgeRows     = db.prepare('SELECT data FROM Edges ORDER BY id').all(),
-        bindings     = readSubjectBindingRecords(db),
-        bindingCount = component.bindingCount ?? 0,
-        result       = {
+        nodeRows = db.prepare('SELECT data FROM Nodes ORDER BY id').all(),
+        edgeRows = db.prepare('SELECT data FROM Edges ORDER BY id').all(),
+        result   = {
             valid      : true,
             rowCount   : nodeRows.length + edgeRows.length,
             nodeCount  : nodeRows.length,
             edgeCount  : edgeRows.length,
             fingerprint: fingerprintGraphRecords({
                 nodes: nodeRows,
-                edges: edgeRows,
-                bindings
+                edges: edgeRows
             })
         };
 
     if (result.rowCount !== component.rowCount ||
         result.nodeCount !== component.nodeCount ||
         result.edgeCount !== component.edgeCount ||
-        bindings.length !== bindingCount ||
         result.fingerprint !== component.recordFingerprint) {
         throw new Error(
             `restore graph validation mismatch: rows=${result.rowCount}/${component.rowCount}, ` +
             `nodes=${result.nodeCount}/${component.nodeCount}, ` +
             `edges=${result.edgeCount}/${component.edgeCount}, ` +
-            `subject-binding records=${bindings.length}/${bindingCount}, ` +
             `fingerprint=${result.fingerprint}/${component.recordFingerprint}`
         )
     }
@@ -868,27 +839,19 @@ function validateGraphDatabase({db, component}) {
 
 function fingerprintGraphDatabase(db) {
     return fingerprintGraphRecords({
-        nodes   : db.prepare('SELECT data FROM Nodes ORDER BY id').all(),
-        edges   : db.prepare('SELECT data FROM Edges ORDER BY id').all(),
-        bindings: readSubjectBindingRecords(db)
+        nodes: db.prepare('SELECT data FROM Nodes ORDER BY id').all(),
+        edges: db.prepare('SELECT data FROM Edges ORDER BY id').all()
     })
 }
 
 /**
- * @summary Fingerprints a graph's record set as admission does: the subject-binding relation's records
- * join only when present, so a graph without the relation keeps the fingerprint it always had.
+ * @summary Fingerprints a graph's canonical node and edge record set.
  */
-function fingerprintGraphRecords({nodes, edges, bindings = []}) {
-    const records = {
+function fingerprintGraphRecords({nodes, edges}) {
+    return fingerprintCanonical({
         nodes: nodes.map(parseGraphRow).map(canonicalJson).sort(),
         edges: edges.map(parseGraphRow).map(canonicalJson).sort()
-    };
-
-    if (bindings.length > 0) {
-        records.bindings = bindings.map(canonicalJson).sort()
-    }
-
-    return fingerprintCanonical(records)
+    })
 }
 
 async function openGraphStagingDatabase(filePath, {create = true} = {}) {
@@ -935,15 +898,6 @@ async function openGraphStagingDatabase(filePath, {create = true} = {}) {
     `);
 
     return db
-}
-
-async function withGraphStagingDb(filePath, callback) {
-    const db = await openGraphStagingDatabase(filePath, {create: false});
-    try {
-        return callback(db)
-    } finally {
-        db.close()
-    }
 }
 
 async function removeGraphStaging(filePath) {

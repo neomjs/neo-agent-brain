@@ -20,10 +20,6 @@ import                     'neo.mjs/src/manager/Instance.mjs';
 import RequestContextService from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
 import mailboxAiConfig       from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
 import {
-    SUBJECT_BINDING_ACTIVATION_TABLE,
-    activateSubjectBinding
-} from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
-import {
     agentIdentitiesOf,
     isMemberIdentityNode
 } from '../../../../../../ai/graph/agentIdentityParticipation.mjs';
@@ -127,7 +123,6 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
             if (GraphService.db.storage?.db) {
                 await GraphService.db.storage.clear();
                 GraphService.db.storage.db.exec('DELETE FROM GraphLog');
-                GraphService.db.storage.db.exec(`DROP TABLE IF EXISTS ${SUBJECT_BINDING_ACTIVATION_TABLE}`);
             }
         }
         fs.removeSync(messageWalDir);
@@ -135,9 +130,6 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
 
     test.afterEach(() => {
         MailboxService.familySourceReader = null;
-        if (GraphService?.db?.storage?.db) {
-            GraphService.db.storage.db.exec(`DROP TABLE IF EXISTS ${SUBJECT_BINDING_ACTIVATION_TABLE}`);
-        }
     });
 
     test('AC-1: MailboxService and its identity helper do not import identityRoots or agentFamilyResolution', async () => {
@@ -226,20 +218,6 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
         );
         expect(absentFromList.messages).toHaveLength(0);
         expect(absentFromList.resolvedIdentityAliases).toBeUndefined();
-
-        // 5. Respects subject-selection activation: @old-orion stops redirecting once active
-        const sqlite = GraphService.db.storage.db;
-        sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-graph-identities', at: 1}))();
-
-        await expect(RequestContextService.run({agentIdentityNodeId: '@lyra'}, () =>
-            MailboxService.addMessage({to: '@old-orion', subject: 'After cutover', body: 'Must not redirect'})
-        )).rejects.toThrow(/Unrecognized 'to' format: '@old-orion'/);
-
-        const afterCutoverList = await RequestContextService.run({agentIdentityNodeId: '@lyra'}, () =>
-            MailboxService.listMessages({box: 'inbox', fromIdentity: '@old-orion', status: 'all'})
-        );
-        expect(afterCutoverList.messages).toHaveLength(0);
-        expect(afterCutoverList.resolvedIdentityAliases).toBeUndefined();
     });
 
     test('AC-3: full graph loss repair restores plane identities from WAL endpointFacts without creating Neo roster seats', async () => {
@@ -702,36 +680,5 @@ test.describe('MailboxService graph-driven identities and WAL endpoint restore',
         } finally {
             sqlite.prepare = originalPrepare;
         }
-
-        // 6. Subject-selection cutover active skips former-login resolution so exact node id works cleanly
-        GraphService.upsertNode({
-            id        : '@acme-shared',
-            type      : 'AgentIdentity',
-            name      : 'Reclaimed Acme Shared',
-            properties: {accountType: 'agent', displayName: 'Reclaimed Acme Shared', githubLogin: '@acme-shared'}
-        });
-        await RequestContextService.run({agentIdentityNodeId: '@acme-shared'}, () =>
-            PermissionService.grantPermission({to: '@sender', scope: 'CAN_REPLY_TO'})
-        );
-        await RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
-            PermissionService.grantPermission({to: '@acme-shared', scope: 'CAN_REPLY_TO'})
-        );
-
-        sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-ra2', at: 1}))();
-
-        const cutoverSend = await RequestContextService.run({agentIdentityNodeId: '@sender'}, () =>
-            MailboxService.addMessage({
-                to     : '@acme-shared',
-                subject: 'Exact canonical post-cutover',
-                body   : 'Delivers to @acme-shared directly'
-            })
-        );
-        expect(cutoverSend.status).toBe('sent');
-        expect(cutoverSend.resolvedRecipientAlias).toBeUndefined();
-
-        const sharedInbox = await RequestContextService.run({agentIdentityNodeId: '@acme-shared'}, () =>
-            MailboxService.listMessages({box: 'inbox', status: 'all'})
-        );
-        expect(sharedInbox.messages.map(m => m.messageId)).toEqual([cutoverSend.messageId]);
     });
 });

@@ -263,10 +263,8 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         expect(postRestartTerse.seats).toBeUndefined()
     });
 
-    test('dispatches publish_host_axes through Memory Core toolService OpenAPI validation without touching class-9 identity publication (AC-2)', async () => {
-        const {callTool, listTools}      = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs');
-        const IdentityPublicationService = (await import('../../../../../../ai/services/memory-core/IdentityPublicationService.mjs')).default;
-        const beforeClass9               = IdentityPublicationService.getIdentityPublicationSnapshot();
+    test('dispatches publish_host_axes through Memory Core toolService OpenAPI validation (AC-2)', async () => {
+        const {callTool, listTools} = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs');
 
         // OpenAPI harnessType enum stays locked to canonical HARNESS_TYPES without drift.
         const toolDef    = listTools({tier: 'all'}).tools.find(t => t.name === 'publish_host_axes');
@@ -285,13 +283,12 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
             seats      : [{identity: '@axes-multi', seatId: 'ok-1', harnessType: 'codex'}]
         }))).rejects.toThrow(/human operator only/);
 
-        // Verified operator succeeds through toolService and leaves class-9 identity publication untouched.
+        // Verified operator succeeds through toolService.
         const receipt = await as(operator, () => callTool('publish_host_axes', {
             publishedAt: new Date().toISOString(),
             seats      : [{identity: '@axes-multi', seatId: 'ok-1', harnessType: 'codex'}]
         }));
         expect(receipt.seatCount).toBe(1);
-        expect(IdentityPublicationService.getIdentityPublicationSnapshot()).toEqual(beforeClass9);
 
         const who = await callTool('who_is_online', {verbose: true});
         expect(who.agents.find(a => a.identity === '@axes-multi')?.seats).toEqual([{seatId: 'ok-1', harnessType: 'codex'}]);

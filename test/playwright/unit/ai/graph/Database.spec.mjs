@@ -1109,7 +1109,7 @@ test.describe('Neo.ai.graph.Database', () => {
         dbB.destroy();
     });
 
-    test('removes uncached nodes and cascaded edges from SQLite inside and outside transactions, enforces protected guards, and rolls back without stub injection (#517)', async () => {
+    test('removes uncached nodes and cascaded edges from SQLite inside and outside transactions, and rolls back without stub injection (#517)', async () => {
         const storage = Neo.create(SQLite, {dbPath: ':memory:'});
         await storage.initAsync();
         const graph = Neo.create(Database, {id: 'uncached-remove-test', storage});
@@ -1166,20 +1166,6 @@ test.describe('Neo.ai.graph.Database', () => {
             })).toThrow('forced rollback');
             expect(graph.nodes.has('uncached-rollback')).toBe(false);
             expect(nodeRow('uncached-rollback')).toBeDefined();
-
-            // 4. Protected identity-publication node remains guarded even when uncached (both direct and transactional).
-            storage.db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(
-                'identity-family-state-plane',
-                JSON.stringify({id: 'identity-family-state-plane', label: 'IDENTITY_FAMILY_STATE', properties: {}})
-            );
-            expect(graph.nodes.has('identity-family-state-plane')).toBe(false);
-
-            expect(() => graph.removeNode('identity-family-state-plane')).toThrow(/protected/i);
-            expect(nodeRow('identity-family-state-plane')).toBeDefined();
-            expect(() => graph.transaction(() => {
-                graph.removeNode('identity-family-state-plane');
-            })).toThrow(/protected/i);
-            expect(nodeRow('identity-family-state-plane')).toBeDefined();
         } finally {
             graph.destroy();
             storage.destroy();

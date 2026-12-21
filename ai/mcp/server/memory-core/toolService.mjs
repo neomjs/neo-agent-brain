@@ -7,7 +7,6 @@ import ToolService                     from '../../ToolService.mjs';
 import PullRequestHistoryService       from '../../../services/github-workflow/PullRequestHistoryService.mjs';
 import GraphService                    from '../../../services/memory-core/GraphService.mjs';
 import {readGraphIdentityTrustByLogin} from '../../../graph/agentIdentityTrust.mjs';
-import IdentityPublicationService      from '../../../services/memory-core/IdentityPublicationService.mjs';
 import HealthService, {
     foldHeavyMaintenanceStarvation,
     foldServiceMemoryPressure,
@@ -348,36 +347,13 @@ async function readCorpusProjectionFreshness(now = Date.now()) {
  * @param {Object} options.health Base HealthService response.
  * @param {Object} options.memoryWalDrain Measured MemoryService drain response.
  * @param {Object} options.plane Observed Memory Core plane identity.
-/**
- * @summary Projects the bounded readiness state of the `identity-publication` dependency.
- * @param {Object|null} snapshot Output of `IdentityPublicationService.getIdentityPublicationSnapshot()`.
- * @returns {{ready: Boolean, state: String, code: String|null}}
- */
-export function describeIdentityPublicationHealth(snapshot) {
-    if (snapshot?.state === 'available') {
-        return {ready: true, state: 'available', code: null};
-    }
-
-    return {
-        ready: false,
-        state: typeof snapshot?.state === 'string' && snapshot.state ? snapshot.state : 'unavailable',
-        code : typeof snapshot?.code === 'string' && snapshot.code ? snapshot.code : 'publication-unavailable'
-    };
-}
-
-/**
- * @summary Composes the full Memory Core healthcheck payload from HealthService and fresh tool-layer state.
- * @param {Object} options
- * @param {Object} options.health Base healthcheck payload.
- * @param {Object} options.memoryWalDrain Current WAL drain projection.
- * @param {Object} options.plane Served plane `{id, dataRoot}`.
  * @param {Object|null} [options.vectorGeneration=null] Vector-generation election health.
  * @param {Object|null} [options.deploymentInspection=null] Current orchestrator bridge inspection.
  * @param {String} [options.serviceKey='mc-server'] Compose service key for the last-death projection.
  * @param {Object|null} [options.corpusProjectionFreshness=null] Shared receipt SLA classification.
  * @param {Number} [options.starvationNow=Date.now()] Receipt-freshness clock.
  * @param {Number|null} [options.starvationStaleAfterMs=null] Receipt-freshness bound.
- * @param {Object|null} [options.identityPublication=null] Request-fresh `identity-publication` readiness state.
+ * @param {Boolean|null} [options.deathChannelEnabled=null] Override for event-channel enablement.
  * @returns {Object}
  */
 export function composeMemoryCoreHealthcheck({
@@ -390,8 +366,7 @@ export function composeMemoryCoreHealthcheck({
     corpusProjectionFreshness = null,
     starvationNow = Date.now(),
     starvationStaleAfterMs = null,
-    deathChannelEnabled = null,
-    identityPublication = null
+    deathChannelEnabled = null
 }) {
     const
         bridgeReceipt   = deploymentInspection?.ok === true
@@ -441,8 +416,7 @@ export function composeMemoryCoreHealthcheck({
                 // "no death" is the expected answer, and only this layer knows whether it is off.
                 channelEnabled: deathChannelEnabled ?? AiConfig.orchestrator.deploymentStateBridge.includeEvents
             }),
-            corpusProjectionFreshness,
-            ...(identityPublication ? {identityPublication} : {})
+            corpusProjectionFreshness
         },
         drainStalled   = memoryWalDrain.state === 'stalled',
         backupDegraded = backupHealth?.status === 'degraded',
@@ -622,13 +596,6 @@ export async function readMemoryCoreHealthcheck(args) {
         }
     }
 
-    let identityPublicationSnapshot = null;
-    try {
-        identityPublicationSnapshot = IdentityPublicationService.getIdentityPublicationSnapshot();
-    } catch {
-        identityPublicationSnapshot = {state: 'unavailable', code: 'publication-probe-error'};
-    }
-
     return composeMemoryCoreHealthcheck({
         health                   : await HealthService.healthcheck(args),
         memoryWalDrain           : await MemoryService.describeDrainState(),
@@ -646,8 +613,7 @@ export async function readMemoryCoreHealthcheck(args) {
         // Generation-cutover acceptance consumes this block.
         vectorGeneration         : await projectVectorGenerationHealth({
             dir: resolveVectorGenerationElectionDir({planeDataRoot: mcConfig.plane.dataRoot})
-        }),
-        identityPublication      : describeIdentityPublicationHealth(identityPublicationSnapshot)
+        })
     })
 }
 
@@ -705,31 +671,29 @@ const serviceMapping = {
     get_rem_pipeline_state                 : HealthService          .getRemPipelineState     .bind(HealthService),
     get_sqlite_holder_diagnostics:
                               HealthService          .getSqliteHolderDiagnostics.bind(HealthService),
-    get_deployment_state_snapshot    : readDeploymentInspection,
-    inspect_deployment               : inspectDeployment,
-    get_sandman_handoff              : readSandmanHandoffTool,
-    get_computed_route               : readComputedRouteTool,
-    get_pr_lane_activity             : readPrLaneActivityTool,
-    mark_read                        : MailboxService         .markRead                .bind(MailboxService),
-    archive_message                  : MailboxService         .archiveMessage          .bind(MailboxService),
-    delete_message                   : MailboxService         .deleteMessage           .bind(MailboxService),
-    transition_task                  : MailboxService         .transitionTask          .bind(MailboxService),
-    grant_permission                 : PermissionService      .grantPermission         .bind(PermissionService),
-    revoke_permission                : PermissionService      .revokePermission        .bind(PermissionService),
-    list_permissions                 : PermissionService      .listPermissions         .bind(PermissionService),
-    get_identity_publication_snapshot: IdentityPublicationService.getIdentityPublicationSnapshot.bind(IdentityPublicationService),
-    get_identity_publication_lineage : IdentityPublicationService.getIdentityPublicationLineage.bind(IdentityPublicationService),
-    manage_wake_subscription         : WakeSubscriptionService.manage                  .bind(WakeSubscriptionService),
-    claim_community_activity_task    : claimCommunityActivityTask,
-    mark_community_activity_seen     : markCommunityActivitySeen,
-    record_turn_presence             : TurnPresenceService    .recordTurnPresence      .bind(TurnPresenceService),
-    set_operator_presence            : OperatorPresenceService.setOperatorPresence     .bind(OperatorPresenceService),
-    set_seat_sleep                   : SeatSleepService       .setSeatSleep            .bind(SeatSleepService),
-    admit_community_batch            : admitCommunityBatch,
-    who_is_online                    : WakeSubscriptionService.whoIsOnline             .bind(WakeSubscriptionService),
-    purge_session                    : SessionService         .purgeSession            .bind(SessionService),
-    resume_session                   : SessionService         .validateSessionForResume.bind(SessionService),
-    set_session_id                   : SessionService         .setSessionId            .bind(SessionService),
+    get_deployment_state_snapshot: readDeploymentInspection,
+    inspect_deployment           : inspectDeployment,
+    get_sandman_handoff          : readSandmanHandoffTool,
+    get_computed_route           : readComputedRouteTool,
+    get_pr_lane_activity         : readPrLaneActivityTool,
+    mark_read                    : MailboxService         .markRead                .bind(MailboxService),
+    archive_message              : MailboxService         .archiveMessage          .bind(MailboxService),
+    delete_message               : MailboxService         .deleteMessage           .bind(MailboxService),
+    transition_task              : MailboxService         .transitionTask          .bind(MailboxService),
+    grant_permission             : PermissionService      .grantPermission         .bind(PermissionService),
+    revoke_permission            : PermissionService      .revokePermission        .bind(PermissionService),
+    list_permissions             : PermissionService      .listPermissions         .bind(PermissionService),
+    manage_wake_subscription     : WakeSubscriptionService.manage                  .bind(WakeSubscriptionService),
+    claim_community_activity_task: claimCommunityActivityTask,
+    mark_community_activity_seen : markCommunityActivitySeen,
+    record_turn_presence         : TurnPresenceService    .recordTurnPresence      .bind(TurnPresenceService),
+    set_operator_presence        : OperatorPresenceService.setOperatorPresence     .bind(OperatorPresenceService),
+    set_seat_sleep               : SeatSleepService       .setSeatSleep            .bind(SeatSleepService),
+    admit_community_batch        : admitCommunityBatch,
+    who_is_online                : WakeSubscriptionService.whoIsOnline             .bind(WakeSubscriptionService),
+    purge_session                : SessionService         .purgeSession            .bind(SessionService),
+    resume_session               : SessionService         .validateSessionForResume.bind(SessionService),
+    set_session_id               : SessionService         .setSessionId            .bind(SessionService),
     // Neural Link's durable data, relocated off the host's own SQLite file onto the one graph.
     // NL itself stays host-resident — it drives a real browser — so every one of these is
     // HOST-INITIATED: the host asks, the container answers. `admit_nl_actions` is additionally WRITE-ONLY

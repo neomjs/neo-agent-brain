@@ -37,7 +37,7 @@ import RequestContextService                  from '../../../../../ai/mcp/server
 import {classifyAuthorTrust}                  from '../../../../../ai/services/shared/contentTrust/authorTrustClassifier.mjs';
 import {projectConversationTrust}             from '../../../../../ai/services/github-workflow/shared/conversationTrust.mjs';
 import {classifyDiscussionRoutingDisposition} from '../../../../../ai/services/github-workflow/shared/discussionRoutingDisposition.mjs';
-import {createIdentityPublicationClient}      from '../../../../../ai/services/shared/identityPublicationClient.mjs';
+import {createIdentityTrustClient}            from '../../../../../ai/services/shared/identityTrustClient.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../../../..');
 
@@ -76,7 +76,7 @@ function seedIdentity(db, id, properties) {
 function createVerboseClient({whoIsOnline, fail = false}) {
     const target = {planeId: 'foreign-plane', dataRoot: '/foreign/root'};
 
-    return createIdentityPublicationClient({
+    return createIdentityTrustClient({
         baseUrl         : 'https://plane.example/mc/mcp',
         credential      : 'fixture-token',
         expectedIdentity: '@acme-alpha',

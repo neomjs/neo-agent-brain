@@ -167,15 +167,6 @@ class BaseServer extends Base {
     }
 
     /**
-     * @summary Composes the optional fixed-purpose publication boundary after custom configuration loads.
-     * MC owns its consumed boot generation and admission callback; this hook never awaits graph readiness.
-     * @returns {Object|null} {audience, issuer, publicKeys: Map, admit: Function}, or null when unprovisioned.
-     */
-    createIdentityPublicationBoundary() {
-        return null;
-    }
-
-    /**
      * @summary Override: tool names exempt from the healthcheck gate (always allowed).
      * Default `['healthcheck']`.
      * @returns {Array<String>}
@@ -861,7 +852,7 @@ class BaseServer extends Base {
         const supportedTransports = typeof this.getSupportedTransports === 'function'
             ? this.getSupportedTransports()
             : ['stdio', 'streamable-http'];
-        const retiredStdioHint    = typeof this.getRetiredStdioHint === 'function'
+        const retiredStdioHint = typeof this.getRetiredStdioHint === 'function'
             ? this.getRetiredStdioHint()
             : '';
 
@@ -887,12 +878,6 @@ class BaseServer extends Base {
             ? this.assertSupportedTransport
             : BaseServer.prototype.assertSupportedTransport).call(this);
 
-        const identityPublication = this.createIdentityPublicationBoundary();
-
-        if (identityPublication !== null && (typeof identityPublication !== 'object' || Array.isArray(identityPublication))) {
-            throw new Error(`[${metadata.name}] identity publication boundary must be null or an object.`);
-        }
-
         if (transport === 'streamable-http') {
             const {default: TransportService} = await import('./shared/services/TransportService.mjs');
 
@@ -900,13 +885,9 @@ class BaseServer extends Base {
                 server      : this,
                 aiConfig    : this.aiConfig,
                 logger      : this.logger,
-                resourceName: `${metadata.name} MCP`,
-                identityPublication
+                resourceName: `${metadata.name} MCP`
             });
         } else {
-            if (identityPublication !== null) {
-                throw new Error(`[${metadata.name}] identity publication requires streamable-http transport.`);
-            }
             const {StdioServerTransport} = await import('@modelcontextprotocol/sdk/server/stdio.js');
 
             this.transport = new StdioServerTransport();

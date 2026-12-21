@@ -1,8 +1,4 @@
 import {closeBundlePayload, openBundlePayload} from '../../shared/bundlePayload.mjs';
-import {
-    SUBJECT_BINDING_RECORD_TYPES,
-    restoreSubjectBindingRelation
-} from './subjectBinding.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/graphJsonlImport
@@ -11,26 +7,19 @@ import {
  */
 
 /**
- * @summary Imports canonical `{type:'node'|'edge', data}` JSONL records, and the
- * subject-binding relation's own records, into an opened graph SQLite database.
+ * @summary Imports canonical `{type:'node'|'edge', data}` JSONL records into an opened graph SQLite database.
  *
  * The caller owns destructive-target admission. `replace` clears graph rows
  * before importing; staging callers use it only on a run-owned disposable DB,
- * while `DatabaseService` applies its production guard first. The source-owned
- * fence runs in the first mutation transaction; disposable staging supplies an
- * explicit no-op. Existing transactions and asynchronous fences are refused.
- *
- * The relation's records are restored after the graph rows, as one unit
- * ({@link restoreSubjectBindingRelation}): a malformed or conflicting record
- * refuses all of them, counted failed, and the target keeps its relation and
- * activation. `replace` swaps the binding rows only when the bundle carries one;
- * an older bundle keeps the target's.
+ * while `DatabaseService` applies its production guard first. An optional
+ * synchronous `beforeMutation` hook runs in the first mutation transaction.
+ * Existing transactions and asynchronous hooks are refused.
  *
  * @param {Object} options
  * @param {Object} options.db Open better-sqlite3 database with Nodes/Edges.
  * @param {String} options.filePath JSONL source, bare or compressed (`.jsonl`, `.jsonl.br`, `.jsonl.gz`).
  * @param {'merge'|'replace'} options.mode Import mode.
- * @param {Function} options.beforeMutation Synchronous source-owned fence receiving {db, operation, source}.
+ * @param {Function} [options.beforeMutation=()=>{}] Optional synchronous pre-mutation hook receiving {db, operation, source}.
  * @param {Number} [options.batchSize=2000] Maximum transaction batch.
  * @param {Function} [options.warn=()=>{}] Bounded warning sink.
  * @returns {Promise<{imported: Number, counts: Object, mode: String, maxBatchSize: Number}>}
@@ -39,7 +28,7 @@ export async function importGraphJsonl({
     db,
     filePath,
     mode,
-    beforeMutation,
+    beforeMutation = () => {},
     batchSize = 2000,
     warn = () => {}
 } = {}) {
@@ -56,21 +45,21 @@ export async function importGraphJsonl({
         throw new TypeError('importGraphJsonl: batchSize must be a positive integer')
     }
     if (typeof beforeMutation !== 'function') {
-        throw new TypeError('importGraphJsonl: a synchronous source-owned mutation fence is required')
+        throw new TypeError('importGraphJsonl: beforeMutation must be a synchronous function')
     }
     if (Object.prototype.toString.call(beforeMutation) === '[object AsyncFunction]') {
-        throw new TypeError('importGraphJsonl: mutation fence must be synchronous')
+        throw new TypeError('importGraphJsonl: beforeMutation must be synchronous')
     }
     if (db.inTransaction) {
         throw new Error('importGraphJsonl: an existing transaction is not supported')
     }
 
-    /** @summary Invokes the owner's fence outside swallowed row errors, in the mutation transaction. */
+    /** @summary Invokes the optional pre-mutation hook outside swallowed row errors, in the mutation transaction. */
     const admitMutation = () => {
         const result = beforeMutation({db, operation: `graph-import-${mode}`, source: filePath});
         if (result && typeof result.then === 'function') {
             Promise.resolve(result).catch(() => {});
-            throw new TypeError('importGraphJsonl: mutation fence must be synchronous')
+            throw new TypeError('importGraphJsonl: beforeMutation must be synchronous')
         }
     };
 
@@ -90,16 +79,13 @@ export async function importGraphJsonl({
             VALUES (?, ?, ?, ?, ?, ?)
         `),
         counts         = {
-            nodes          : {inserted: 0, skippedExisting: 0, failed: 0},
-            edges          : {inserted: 0, skippedExisting: 0, failed: 0},
-            subjectBindings: {inserted: 0, skippedExisting: 0, failed: 0}
+            nodes: {inserted: 0, skippedExisting: 0, failed: 0},
+            edges: {inserted: 0, skippedExisting: 0, failed: 0}
         };
 
     let imported    = 0;
     let maxObserved = 0;
     let mergeFenced = false;
-
-    const relation = [];
 
     const insertBatch = db.transaction(records => {
         if (mode === 'merge' && !mergeFenced) {
@@ -125,6 +111,7 @@ export async function importGraphJsonl({
                         warn(`[importGraphJsonl] node insert failed for id=${record.data?.id}: ${error.message}`)
                     }
                 }
+                imported++
             } else if (record.type === 'edge') {
                 const
                     edgeData = record.data,
@@ -159,11 +146,8 @@ export async function importGraphJsonl({
                         warn(`[importGraphJsonl] edge insert failed for id=${edgeId}: ${error.message}`)
                     }
                 }
-            } else if (SUBJECT_BINDING_RECORD_TYPES.includes(record.type)) {
-                relation.push(record)
+                imported++
             }
-
-            imported++
         }
     });
 
@@ -200,16 +184,6 @@ export async function importGraphJsonl({
         }
     } finally {
         closeBundlePayload(lines)
-    }
-
-    try {
-        Object.assign(counts.subjectBindings, restoreSubjectBindingRelation(db, relation, {
-            mode,
-            admit: () => mode === 'merge' && !mergeFenced && (admitMutation(), mergeFenced = true)
-        }))
-    } catch (error) {
-        counts.subjectBindings.failed = relation.length;
-        warn(`[importGraphJsonl] the bundle's subject-binding relation was refused whole; the target keeps its own: ${error.message}`)
     }
 
     return {

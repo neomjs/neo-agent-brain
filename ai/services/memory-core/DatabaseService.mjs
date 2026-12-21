@@ -10,7 +10,6 @@ import {toChromaRecordSets}                                                  fro
 import {partitionRowsByVectorValidity, summarizeVectorRejections}            from './helpers/vectorWriteInvariant.mjs';
 import {validateJsonlSourceFile}                                             from './helpers/vectorJsonlSourceValidation.mjs';
 import {importGraphJsonl}                                                    from './helpers/graphJsonlImport.mjs';
-import {readSubjectBindingRecords}                                           from './helpers/subjectBinding.mjs';
 import {
     bundlePayloadEncoding,
     bundlePayloadFileName,
@@ -271,15 +270,14 @@ class DatabaseService extends Base {
             throw error
         }
 
-        const bindingRecords = readSubjectBindingRecords(db),
-              totalCount     = nodesCount + edgesCount + bindingRecords.length;
+        const totalCount = nodesCount + edgesCount;
 
         if (totalCount === 0) {
             logger.log(`No nodes or edges found in the native graph to export.`);
             return emptyStats
         }
 
-        logger.log(`Found ${nodesCount} nodes, ${edgesCount} edges and ${bindingRecords.length} subject-binding records to export.`);
+        logger.log(`Found ${nodesCount} nodes and ${edgesCount} edges to export.`);
 
         const fs   = (await import('fs-extra')).default;
         const path = (await import('path')).default;
@@ -328,11 +326,6 @@ class DatabaseService extends Base {
              }
         }
 
-        for (const record of bindingRecords) {
-            writeStream.write(JSON.stringify(record) + '\n');
-            stats.exported++;
-        }
-
         await endBundlePayload(writeStream);
 
         const verdict = classifyExportCompleteness(stats.exported, stats.expected);
@@ -367,11 +360,11 @@ class DatabaseService extends Base {
     }
 
     /**
-     * @summary Imports graph JSONL through the live owner's transactional publication fence.
+     * @summary Imports graph JSONL records into the live SQLite graph store.
      * @param {String} filePath The JSONL file path.
      * @param {String} mode 'merge' or 'replace'.
      * @param {String|Object} [confirmation] Explicit production confirmation token.
-     * @returns {Promise<number>}
+     * @returns {Promise<Object>}
      * @private
      */
     async #importGraph(filePath, mode, confirmation) {
@@ -399,19 +392,11 @@ class DatabaseService extends Base {
             db,
             filePath,
             mode,
-            beforeMutation: info => GraphService.fenceIdentityPublication(info),
-            warn          : message => logger.warn(message)
+            warn: message => logger.warn(message)
         });
 
         const summary = `nodes(inserted=${counts.nodes.inserted}, skipped=${counts.nodes.skippedExisting}, failed=${counts.nodes.failed}) ` +
-                        `edges(inserted=${counts.edges.inserted}, skipped=${counts.edges.skippedExisting}, failed=${counts.edges.failed}) ` +
-                        `subjectBindings(inserted=${counts.subjectBindings.inserted}, skipped=${counts.subjectBindings.skippedExisting}, failed=${counts.subjectBindings.failed})`;
-
-        // the relation is restored as one unit, so a failed count means the bundle's relation was refused
-        if (counts.subjectBindings.failed > 0) {
-            throw Object.assign(new Error(`Graph import refused the bundle's subject-binding relation; the graph rows are imported and the target keeps its own relation: ${summary}`),
-                {code: 'GRAPH_IMPORT_SUBJECT_BINDINGS_REFUSED', imported, counts, mode});
-        }
+                        `edges(inserted=${counts.edges.inserted}, skipped=${counts.edges.skippedExisting}, failed=${counts.edges.failed})`;
 
         logger.log(`Successfully imported ${imported} graph elements: ${summary}`);
         return {imported, counts, mode};
@@ -850,7 +835,7 @@ class DatabaseService extends Base {
             }
 
             if (graph) {
-                const {GraphService, graphDb} = graph;
+                const {graphDb} = graph;
 
                 // Capture-and-truncate in ONE transaction when the caller opts in. A separate SELECT
                 // followed by the DELETE leaves a window in which an acknowledged `mark_read` commits
@@ -858,9 +843,6 @@ class DatabaseService extends Base {
                 // class this preservation exists to prevent, reintroduced inside the operation.
                 // better-sqlite3 transactions are synchronous and serialized, so nothing interleaves.
                 preservedDeliveryState = graphDb.transaction(() => {
-                    GraphService.fenceIdentityPublication({
-                        db: graphDb, operation: 'graph-truncate', source: 'DatabaseService.truncateDatabase'
-                    });
                     const captured = preserveDeliveryReadState
                         ? graphDb.prepare(
                             `SELECT source,
@@ -915,9 +897,7 @@ class DatabaseService extends Base {
      * @summary Decides every refusal of a graph truncation before any store is touched.
      *
      * The destructive-target assertion reads configuration and the open-transaction check reads the
-     * connection. The publication fence runs its own write path inside an immediate transaction that
-     * is then rolled back, so a malformed, wrong-target or unwritable fence refuses here and the probe
-     * leaves nothing behind. The real fence-and-delete transaction is unchanged.
+     * connection before any store mutation begins.
      * @param {String|Object} [confirmation] Explicit production confirmation token.
      * @returns {Promise<Object|null>} `{GraphService, graphDb}`, or null when no graph store is open.
      * @private
@@ -939,21 +919,6 @@ class DatabaseService extends Base {
 
         if (graphDb.inTransaction) {
             throw new Error('Graph truncation cannot join an existing transaction.');
-        }
-
-        const rollback = new Error('graph truncation fence probe');
-
-        try {
-            graphDb.transaction(() => {
-                GraphService.fenceIdentityPublication({
-                    db: graphDb, operation: 'graph-truncate', source: 'DatabaseService.truncateDatabase'
-                });
-                throw rollback
-            }).immediate();
-        } catch (error) {
-            if (error !== rollback) {
-                throw error
-            }
         }
 
         return {GraphService, graphDb}
