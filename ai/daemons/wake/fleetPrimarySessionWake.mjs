@@ -120,7 +120,7 @@ function wakeText(nonce) {
 }
 
 /** @summary Reads the latest real main-session start with the owning harness's native metadata. */
-async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTransport, antigravityTransport, seat, inspectResident) {
+async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTransport, antigravityTransport, seat, inspectResident, signal = null) {
     const {family, instanceHome, projectId} = config;
     const isCodex                           = family === 'codex-desktop';
     const databasePath                      = path.join(appDataDir, 'conversation_summaries.db');
@@ -132,8 +132,9 @@ async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTr
             generation: live.generation,
             statePath,
             stateDir,
-            agentId   : config.agentId
-        }).catch(() => null);
+            agentId   : config.agentId,
+            ...(signal ? {signal} : {})
+        }).catch(error => { if (error?.code === 'ABORT_ERR') throw error; return null });
     }
     const target = isCodex
         ? (await codexTransport.listCodexWakeTargets({home:deriveCodexHome({harnessType:family,instanceHome}),workspaceRoot:live.workspaceRoot}))[0]
@@ -149,7 +150,8 @@ async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTr
             return binding?.seat === seat && binding.family === family && binding.generation === live.generation &&
                 binding.threadId === target.threadId && target.workspaceRoot === live.workspaceRoot
         },
-        verifyGeneration:async () => (await inspectResident(config))?.generation === live.generation
+        verifyGeneration:async () => (await inspectResident(config))?.generation === live.generation,
+        ...(signal ? {signal} : {})
     });
     if (observation.status === 'accepted') return target;
     if (isCodex && observation.reason === 'root start changed') return {root:false, reason:ROOT_START_CHANGED};
@@ -379,13 +381,15 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     if (!live) return pending('harness instance unproven');
     if (config.projectRoot && config.projectRoot !== live.workspaceRoot) return pending('workspace changed');
     const isCodex     = family === 'codex-desktop', home = isCodex && deriveCodexHome({harnessType:family, instanceHome});
+    const lockSignal  = isCodex ? null : sidecar?.signal ?? null;
+    const lockOptions = lockSignal ? {signal: lockSignal} : undefined;
     const generation  = live.generation;
     const recorded    = async key => (await readWakeRecord(state, key))?.state === 'delivered';
     const readBinding = () => readPrimarySessionWake({statePath});
     const select      = async () => {
         const now = await inspectResident(config);
         if (now?.generation !== generation) return null;
-        return latestRoot(config,live,statePath,stateDir,appDataDir,codexTransport,antigravityTransport,seat,inspectResident)
+        return latestRoot(config,live,statePath,stateDir,appDataDir,codexTransport,antigravityTransport,seat,inspectResident,lockSignal)
     };
     let before = await readBinding();
     if ((before.inflight?.status === 'unknown' || before.urgentInflight?.status === 'unknown') && before.binding) {
@@ -399,7 +403,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
             const canWithdrawUrgent = current.urgentInflight?.status === 'unknown' && current.urgentInflight.nonce === before.urgentInflight?.nonce &&
                 !await readPrivate(statePath + '.urgent.claim.json').then(c => c?.nonce === current.urgentInflight.nonce && c.admitted === true);
             if (!canWithdrawNormal && !canWithdrawUrgent) return;
-            const next        = await select().catch(() => null);
+            const next        = await select().catch(error => { if (error?.code === 'ABORT_ERR') throw error; return null });
             const handoff     = next?.root && (current.binding.generation !== generation || current.binding.threadId !== next.threadId);
             let   expiredPull = false;
             if (isCodex && canWithdrawUrgent && current.urgentInflight.deliveryMode === 'active-turn') {
@@ -418,7 +422,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                     ...(canWithdrawUrgent ? {urgentInflight:null} : {})
                 }), {mode:0o600,fsync:true})
             }
-        });
+        }, lockOptions);
         before = await readBinding()
     }
 
@@ -428,11 +432,12 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     const slotReady = async attempt => !attempt || (attempt.status === 'delivered' && await primaryWakeAttemptRecorded(attempt, recorded));
     let selected;
     if (await slotReady(before.inflight) && await slotReady(before.urgentInflight)) {
-        selected = await select().catch(() => null);
+        selected = await select().catch(error => { if (error?.code === 'ABORT_ERR') throw error; return null });
         if (!selected?.root) return pending(selected?.reason ? `native-recipient:${selected.reason}` : 'latest started main session is unproven');
         if (before.binding?.threadId !== selected.threadId || before.binding?.generation !== generation) {
             const result = await bindPrimarySession({statePath,seat,generation,family,threadId:selected.threadId,
-                expectedVersion:before.version,proveTarget:async () => (selected = await select()),isRecordedDelivered:recorded});
+                expectedVersion:before.version,proveTarget:async () => (selected = await select()),isRecordedDelivered:recorded,
+                ...(lockSignal ? {signal: lockSignal} : {})});
             if (result.status !== 'bound') return pending(selected?.root === false ? `native-recipient:${selected.reason}` : result.reason)
         }
     }
@@ -567,8 +572,16 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                 : null
         },
         send: async ({binding,nonce,urgent:slotUrgent,attempt,target}) => {
-            if (binding.generation !== generation || (currentRoute && !await currentRoute())) return {status:'not-sent'};
-            const {threadId} = binding, text = wakeText(nonce), root = await select();
+            if (binding.generation !== generation || (currentRoute && !await currentRoute()) || lockSignal?.aborted) return {status:'not-sent'};
+            const {threadId} = binding, text = wakeText(nonce);
+            let root;
+            try {
+                root = await select();
+            } catch (error) {
+                if (error?.code === 'ABORT_ERR') return {status:'not-sent'};
+                throw error
+            }
+            if (lockSignal?.aborted) return {status:'not-sent'};
             if (root?.threadId !== threadId) {
                 if (root?.root === false) denialReason = root.reason;
                 return {status:'not-sent'}
@@ -690,7 +703,8 @@ export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,e
         const appDataDir = path.join(os.homedir(),'.gemini','antigravity');
         await fs.mkdir(path.dirname(statePath),{recursive:true,mode:0o700});
         await antigravity.initializeAntigravityStarts({databasePath:path.join(appDataDir,'conversation_summaries.db'),
-            appDataDir,projectId:config.projectId,generation:live.generation,statePath,stateDir,agentId:config.agentId});
+            appDataDir,projectId:config.projectId,generation:live.generation,statePath,stateDir,agentId:config.agentId,
+            ...(signal ? {signal} : {})});
         await drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar:{environment,...(signal ? {signal} : {}),...app}})
     }
 }
@@ -783,6 +797,8 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         return plan ? {...plan, eligible, allPoolKeys: [pointer.recordKey, ...poolKeys], effectivePreferFreshTail} : null
     };
 
+    const lockOptions = sidecar?.signal ? {signal: sidecar.signal} : undefined;
+
     /** @summary Re-anchors an uncommitted urgent spool pointer onto the planned turn's anchor record before dispatch. */
     const prepareUrgentPointer = () => withOutboxLock(normalPath, async () => {
         if (!isBatchCapablePrimaryFamily(config.family) || !await currentRoute()) return;
@@ -807,7 +823,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
                 candidates: nextPool
             }), {mode: 0o600, fsync: true})
         }
-    });
+    }, lockOptions);
 
     const commitOrdinary = (recordKey, commit) => withOutboxLock(normalPath, async () => {
         const pointer = await readPrivate(normalPath);
@@ -846,7 +862,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         }
 
         return commit(selectPrimaryWakeBatch(records))
-    });
+    }, lockOptions);
 
     const commitUrgent = (recordKey, commit) => withOutboxLock(normalPath, async () => {
         const pointer = await readPrivate(urgentPath);
@@ -876,7 +892,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
             fallbackPreferFreshTail: planned.effectivePreferFreshTail
         }), {mode: 0o600, fsync: true});
         return commit(members)
-    });
+    }, lockOptions);
 
     const drainPointer = async pointerPath => {
         const pointer = await readPrivate(pointerPath);

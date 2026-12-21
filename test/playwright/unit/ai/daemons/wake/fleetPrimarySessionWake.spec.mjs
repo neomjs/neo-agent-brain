@@ -15,8 +15,10 @@ import {
     STALLED_ACTIVE_TURN_REASON,
     urgentPrimaryWakeSpoolPath
 } from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
-import {readAntigravityTranscriptProgress} from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
-import {runPrimarySessionWakeCli}          from '../../../../../../ai/scripts/fleet/primarySessionWake.mjs';
+import {readAntigravityTranscriptProgress}                            from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
+import {runAntigravitySidecar, runAntigravitySidecarWithShutdown}     from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
+import {readPrimarySessionWake}                                       from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
+import {runPrimarySessionWakeCli}                                     from '../../../../../../ai/scripts/fleet/primarySessionWake.mjs';
 import {withOutboxLock}                    from '../../../../../../ai/daemons/wake/outboxLock.mjs';
 
 let tempDir, state, manifestPath, stateDir;
@@ -1212,4 +1214,179 @@ test('drainFleetPrimaryWakeRecord drains ordinary wakes past archived urgent poi
 
     await expect(runDrain()).rejects.toMatchObject({code: 'ENOENT'});
     expect(sent).toHaveLength(2);
+});
+
+test('aborted pre-transport not-sent clears the slot for retry while possible-send keeps no-duplicate safety, and selection lock honors shutdown signal (#2467)', async () => {
+    const seat         = '@neo-agy-repair',
+          agentId      = 'neo-agy-repair',
+          family       = 'antigravity',
+          sub          = 'WAKE_SUB:agy-repair',
+          workspace    = path.join(tempDir, 'ws'),
+          instanceHome = path.join(tempDir, 'home'),
+          appBundle    = '/Applications/Antigravity.app',
+          generation   = '901:birth',
+          threadId     = randomUUID(),
+          statePath    = path.join(stateDir, 'primary-sessions', 'neo-agy-repair.json');
+
+    await fs.mkdir(workspace, {recursive: true});
+    await fs.mkdir(instanceHome, {recursive: true});
+    await enrollNativeWake({agentId, family, manifestPath, stateDir});
+
+    const route = {
+        agentIdentity        : seat,
+        harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: instanceHome},
+        adapterConfig        : {primarySession: {agentId, family, instanceHome, appBundle, projectId: 'proj', projectRoot: workspace}}
+    };
+    const makeRecord = async id => (await state.accept({
+        subscriptionId: sub,
+        eventId       : id,
+        sourceEventIds: [`MESSAGE:${id}`],
+        acceptedAt    : '2026-12-21T03:00:00.000Z',
+        route,
+        envelope      : {
+            schemaVersion : '1.0',
+            eventType     : 'wake/digest',
+            eventId       : id,
+            subscriptionId: sub,
+            agentIdentity : seat,
+            payload       : {totalEvents: 1, sourceEventIds: [`MESSAGE:${id}`], breakdown: {}}
+        }
+    })).record;
+
+    // 1. Proven not-sent: final currentRoute aborts signal and returns false -> 0 transport calls, slot cleared, next dispatch sends once.
+    const rec1          = await makeRecord('not-sent-retry');
+    let   sendCalls     = 0;
+    const baseTransport = {
+        reconcileAntigravityStarts   : async () => {},
+        latestAntigravityWakeTarget  : async () => ({root: true, threadId, startSequence: 1, status: 'CASCADE_RUN_STATUS_IDLE', workspaceRoot: workspace}),
+        verifyAntigravityWakeAdmission: async () => ({verified: true}),
+        captureAntigravityWakeCursor : () => ({path: 't', offset: 0}),
+        sendAntigravitySessionWake   : async () => { sendCalls++; return {status: 'accepted'} },
+        readAntigravityWakeThreadState: () => ({status: 'CASCADE_RUN_STATUS_IDLE', terminated: false}),
+        readAntigravityWakeReceipt   : () => ({outcome: 'unknown'})
+    };
+    const inspectResident = async () => ({pid: 901, startedAt: 'birth', generation, workspaceRoot: workspace});
+    const makeSidecar     = signal => ({
+        appPid: 901, appStart: 'birth', appBundle, instanceHome,
+        environment: {ANTIGRAVITY_AGENTAPI_EXE: '/bin/echo'},
+        signal
+    });
+
+    const abortedFirst = new AbortController();
+    const res1         = await dispatchFleetPrimarySessionWake({...rec1, route}, {
+        state, stateDir, manifestPath, appDataDir: tempDir,
+        sidecar             : makeSidecar(abortedFirst.signal),
+        antigravityTransport: baseTransport,
+        inspectResident,
+        currentRoute        : async () => { abortedFirst.abort(); return false }
+    });
+    expect(res1).toEqual({status: 'pending', reason: 'effect proven not sent'});
+    expect(sendCalls).toBe(0);
+    expect((await readPrimarySessionWake({statePath})).inflight).toBeNull();
+
+    // Two follow-up passes with fresh signals on the same valid route/root/generation send exactly once.
+    const fresh1 = new AbortController(),
+          fresh2 = new AbortController();
+    const res2   = await dispatchFleetPrimarySessionWake({...rec1, route}, {
+        state, stateDir, manifestPath, appDataDir: tempDir,
+        sidecar             : makeSidecar(fresh1.signal),
+        antigravityTransport: baseTransport,
+        inspectResident,
+        currentRoute        : async () => true
+    });
+    expect(res2.status).toBe('unknown');
+    expect(sendCalls).toBe(1);
+
+    const res3 = await dispatchFleetPrimarySessionWake({...rec1, route}, {
+        state, stateDir, manifestPath, appDataDir: tempDir,
+        sidecar             : makeSidecar(fresh2.signal),
+        antigravityTransport: baseTransport,
+        inspectResident,
+        currentRoute        : async () => true
+    });
+    expect(res3.status).toBe('unknown');
+    expect(sendCalls).toBe(1);
+
+    // 2. Possible-send control: transport throws + aborts after send may have occurred -> slot stays unknown, 0 duplicate sends.
+    await state.transition(rec1.recordKey, 'pending', 'delivered');
+    await fs.writeFile(statePath, JSON.stringify({
+        ...(await readPrimarySessionWake({statePath})),
+        inflight: null
+    }), {mode: 0o600});
+    const rec2        = await makeRecord('possible-send-control');
+    let   possCalls   = 0;
+    const possAbort   = new AbortController();
+    const possTx      = {
+        ...baseTransport,
+        sendAntigravitySessionWake: async () => {
+            possCalls++;
+            possAbort.abort();
+            throw new Error('transport reset after write')
+        }
+    };
+    await expect(dispatchFleetPrimarySessionWake({...rec2, route}, {
+        state, stateDir, manifestPath, appDataDir: tempDir,
+        sidecar             : makeSidecar(possAbort.signal),
+        antigravityTransport: possTx,
+        inspectResident,
+        currentRoute        : async () => true
+    })).rejects.toMatchObject({code: 'ABORT_ERR'});
+    expect(possCalls).toBe(1);
+    expect((await readPrimarySessionWake({statePath})).inflight?.status).toBe('unknown');
+
+    const possRetry = await dispatchFleetPrimarySessionWake({...rec2, route}, {
+        state, stateDir, manifestPath, appDataDir: tempDir,
+        sidecar             : makeSidecar(new AbortController().signal),
+        antigravityTransport: baseTransport,
+        inspectResident,
+        currentRoute        : async () => true
+    });
+    expect(possRetry.status).toBe('unknown');
+    expect(sendCalls).toBe(1);
+
+    // 3. Selection lock honors shutdown signal within 65ms grace without invoking forceExit(143).
+    await state.transition(rec2.recordKey, 'pending', 'delivered');
+    await fs.writeFile(statePath, JSON.stringify({
+        ...(await readPrimarySessionWake({statePath})),
+        inflight: null
+    }), {mode: 0o600});
+    const rec3          = await makeRecord('selection-lock-shutdown');
+    const selectionLock = `${statePath}.selection.json.lock`;
+    await fs.writeFile(selectionLock, JSON.stringify({pid: process.pid, startedAt: Date.now()}), 'utf8');
+
+    let   termHandler = null;
+    const forceExits  = [];
+    const rows        = [
+        {pid: 1,   ppid: 0,   command: '/os',                                                                           startedAt: 'epoch'},
+        {pid: 901, ppid: 1,   command: `${appBundle}/Contents/MacOS/Antigravity --user-data-dir=${path.join(instanceHome, 'antigravity-profile')}`, startedAt: 'birth'},
+        {pid: 902, ppid: 901, command: 'sidecar',                                                                       startedAt: 'later'}
+    ];
+    try {
+        await runAntigravitySidecarWithShutdown({
+            shutdownGraceMs : 65,
+            registerSignal  : (sig, fn) => { if (sig === 'SIGTERM') termHandler = fn },
+            unregisterSignal: () => {},
+            forceExit       : code => forceExits.push(code),
+            run             : signal => runAntigravitySidecar({
+                stateDir, manifestPath, sidecarPid: 902, signal, intervalMs: 500,
+                readRows          : () => rows,
+                validateCapability: () => true,
+                dispatch          : ({signal: tickSignal}) => dispatchFleetPrimarySessionWake({...rec3, route}, {
+                    state, stateDir, manifestPath, appDataDir: tempDir,
+                    sidecar             : makeSidecar(tickSignal),
+                    inspectResident,
+                    antigravityTransport: {
+                        ...baseTransport,
+                        latestAntigravityWakeTarget: async () => {
+                            setTimeout(() => termHandler?.(), 10);
+                            return {root: true, threadId, startSequence: 2, status: 'CASCADE_RUN_STATUS_IDLE', workspaceRoot: workspace}
+                        }
+                    }
+                })
+            })
+        });
+        expect(forceExits).toEqual([]);
+    } finally {
+        await fs.rm(selectionLock, {force: true});
+    }
 });

@@ -537,14 +537,15 @@ function reconcileAntigravityStartsState(state, {databasePath, appDataDir = null
 }
 
 /** @summary Acquires `outboxLock` in fixed `launchFile -> startsFile` order (matching `cleanupAntigravityLaunchCensus`) to prevent deadlock. */
-async function withStartsLocks({statePath, stateDir = null, agentId = null}, fn) {
+async function withStartsLocks({statePath, stateDir = null, agentId = null, signal = null}, fn) {
     const startsFile            = statePath + '.starts.json';
     const {withOutboxLock}      = await import('./outboxLock.mjs');
     const {writeFileAtomicSync} = await import('../../services/shared/atomicFileWrite.mjs');
     const candidateLaunchFile   = stateDir && agentId ? launchCensusPath(stateDir, agentId) : null;
     const launchFile            = candidateLaunchFile && fs.existsSync(path.dirname(candidateLaunchFile)) ? candidateLaunchFile : null;
-    const run                   = () => withOutboxLock(startsFile, () => fn({startsFile, launchFile, writeFileAtomicSync}));
-    return launchFile ? withOutboxLock(launchFile, run) : run();
+    const lockOptions           = signal ? {signal} : undefined;
+    const run                   = () => withOutboxLock(startsFile, () => fn({startsFile, launchFile, writeFileAtomicSync}), lockOptions);
+    return launchFile ? withOutboxLock(launchFile, run, lockOptions) : run();
 }
 
 /**
@@ -753,10 +754,10 @@ export async function observeAntigravityPendingLaunchHook({event, stateDir, appD
 }
 
 /** @summary Initializes or reconciles the generation census and adopts any matching Start baseline. */
-export async function initializeAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, baselineAtMs = null}) {
+export async function initializeAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, baselineAtMs = null, signal = null}) {
     validateInputs(databasePath, projectId);
     if (!generation || !path.isAbsolute(statePath || '')) throw new TypeError('Generation and state path required');
-    return withStartsLocks({statePath, stateDir, agentId}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, signal}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         const {state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, baselineAtMs, createCensusIfMissing: true});
         let   changed        = dirty;
         if (state.pendingStarts.length || state.pendingWitnesses.length) {
@@ -769,9 +770,9 @@ export async function initializeAntigravityStarts({databasePath, appDataDir = nu
 }
 
 /** @summary Reconciles an already-initialized or Start-staged census without inventing an untrusted baseline. */
-export async function reconcileAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null}) {
+export async function reconcileAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, signal = null}) {
     if (!databasePath || !projectId || !generation || !path.isAbsolute(statePath || '')) return null;
-    return withStartsLocks({statePath, stateDir, agentId}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, signal}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         const {state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, createCensusIfMissing: false});
         if (!state) return null;
         let changed = dirty;
@@ -842,7 +843,7 @@ export function verifyAntigravityWakeAdmission({databasePath, appDataDir, projec
  */
 async function isReopenedMain({databasePath, projectId, statePath, threadId}) {
     const {readPrimaryWakeSelection} = await import('./primaryWakeSelection.mjs');
-    const owned = await readPrimaryWakeSelection({
+    const owned                      = await readPrimaryWakeSelection({
         selectionPath: statePath + '.selection.json', seat: '@' + path.basename(statePath, '.json'), family: 'antigravity'
     });
     return owned?.threadId === threadId && eligible(inspectConversationRow(databasePath, projectId, threadId));

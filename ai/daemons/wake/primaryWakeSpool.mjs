@@ -33,6 +33,10 @@ export const ACTIVE_TURN_ADAPTER_DEPENDENCY = '#1741';
 export const STALLED_ACTIVE_TURN_REASON     = 'native-recipient:stalled-active-turn';
 /** @summary Default zero-transcript-growth duration (`15m`) before a busy Antigravity root is flagged as stalled. */
 export const STALLED_ACTIVE_TURN_MS         = 15 * 60 * 1000;
+/** @summary Diagnostic reason emitted when a staged native wake receives no `.status` or `.result` within `SIDECAR_UNRESPONSIVE_MS`. */
+export const SIDECAR_UNRESPONSIVE_REASON    = 'native-recipient:sidecar-unresponsive';
+/** @summary Default elapsed time (`60s`) after `hostStagedAt` with no `.status` or `.result` before flagging an unresponsive native recipient. */
+export const SIDECAR_UNRESPONSIVE_MS        = 60 * 1000;
 export const ROOT_START_CHANGED             = 'selection-root-start-changed';
 /**
  * @summary Closed, secret-free refusal taxonomy returned by `verifyCodexWakeAdmission` when
@@ -67,7 +71,8 @@ export const NATIVE_DISPATCH_REASONS        = Object.freeze([
 export const NATIVE_DIAGNOSTIC_REASONS      = Object.freeze([
     ...NATIVE_DISPATCH_REASONS,
     'native-recipient:receipt-unproven',
-    'native-recipient:awaiting-readiness'
+    'native-recipient:awaiting-readiness',
+    SIDECAR_UNRESPONSIVE_REASON
 ]);
 
 /** @summary Validates a native receipt against the exact signed record and mailbox principal. */
@@ -166,8 +171,8 @@ export async function isSpoolPointerActive(entry, state, attempt) {
     }
 }
 
-/** @summary Projects `.result` delivery receipts or `.status` hold diagnostics (including continuous `holdStartedAt` age) for a staged pointer. */
-async function readSpoolOutcome(pointer, record, seat, key) {
+/** @summary Projects `.result` delivery receipts, `.status` hold diagnostics, or unresponsive-recipient expiry for a staged pointer. */
+async function readSpoolOutcome(pointer, record, seat, key, {now = Date.now, sidecarUnresponsiveMs = SIDECAR_UNRESPONSIVE_MS, justStaged = false} = {}) {
     const outcome = await readPrivateWakeJson(pointer + '.result');
     if (outcome?.recordKey === key && outcome.subscriptionId === record.subscriptionId &&
         hasPrimaryWakeRecipient(outcome.recipient, {seat, recordKey: key})) {
@@ -178,19 +183,32 @@ async function readSpoolOutcome(pointer, record, seat, key) {
             ...(outcome.acknowledged === false ? {acknowledged: false} : {})
         }
     }
+    const markStaged = out => {
+        if (justStaged) Object.defineProperty(out, 'pointerStaged', {value: true, enumerable: false});
+        return out
+    };
     const diagnostic = await readPrivateWakeJson(pointer + '.status');
     if (diagnostic?.recordKey === key && diagnostic.subscriptionId === record.subscriptionId &&
         NATIVE_DIAGNOSTIC_REASONS.includes(diagnostic.reason)) {
         const validIso = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
-        return {
+        return markStaged({
             status: 'pending',
             reason: diagnostic.reason,
             ...(diagnostic.dependency ? {dependency: diagnostic.dependency} : {}),
             ...(validIso(diagnostic.holdStartedAt) ? {holdStartedAt: diagnostic.holdStartedAt} : {}),
             ...(validIso(diagnostic.lastTranscriptGrowthAt) ? {lastTranscriptGrowthAt: diagnostic.lastTranscriptGrowthAt} : {})
+        })
+    }
+    if (!justStaged) {
+        const stagedAtMs = typeof record.hostStagedAt === 'string' ? Date.parse(record.hostStagedAt) : NaN,
+              nowMs      = typeof now === 'function' ? now() : now;
+        if (Number.isFinite(stagedAtMs) && Number.isFinite(nowMs) &&
+            Number.isFinite(sidecarUnresponsiveMs) && sidecarUnresponsiveMs >= 0 &&
+            nowMs - stagedAtMs >= sidecarUnresponsiveMs) {
+            return {status: 'pending', reason: SIDECAR_UNRESPONSIVE_REASON}
         }
     }
-    return {status: 'pending', reason: 'awaiting the native recipient'}
+    return markStaged({status: 'pending', reason: 'awaiting the native recipient'})
 }
 
 /**
@@ -238,7 +256,7 @@ function batchReceipt(record, sessionState) {
 }
 
 /** @summary Stages a signed record for host consumption, preempting unsent ordinary pointers while preserving in-flight ones. */
-export async function stagePrimaryWake(record, {state, stateDir}) {
+export async function stagePrimaryWake(record, {state, stateDir, now = Date.now, sidecarUnresponsiveMs = SIDECAR_UNRESPONSIVE_MS}) {
     const
         seat             = record.route?.agentIdentity,
         key              = record.recordKey,
@@ -260,6 +278,7 @@ export async function stagePrimaryWake(record, {state, stateDir}) {
         if (urgent) {
             const receipt = batchReceipt(record, sessionState);
             if (receipt) return receipt;
+            let justStaged = false;
             if (currentUrgent?.recordKey !== key) {
                 if (await isSpoolPointerActive(currentUrgent, state, urgentAttempt)) {
                     if (isBatchCapablePrimaryFamily(record.route?.adapterConfig?.primarySession?.family) &&
@@ -285,14 +304,15 @@ export async function stagePrimaryWake(record, {state, stateDir}) {
                     await fs.rm(normalPointer + '.status', {force: true});
                 }
                 await fs.rm(urgentPointer + '.status', {force: true});
-                await writeFileAtomic(urgentPointer, JSON.stringify({recordKey: key, urgent: true}), {mode: 0o600, fsync: true})
+                await writeFileAtomic(urgentPointer, JSON.stringify({recordKey: key, urgent: true}), {mode: 0o600, fsync: true});
+                justStaged = true
             }
-            return readSpoolOutcome(urgentPointer, record, seat, key)
+            return readSpoolOutcome(urgentPointer, record, seat, key, {now, sidecarUnresponsiveMs, justStaged})
         }
 
         const receipt = batchReceipt(record, sessionState);
         if (receipt) return receipt;
-        if (currentNormal?.recordKey === key) return readSpoolOutcome(normalPointer, record, seat, key);
+        if (currentNormal?.recordKey === key) return readSpoolOutcome(normalPointer, record, seat, key, {now, sidecarUnresponsiveMs, justStaged: false});
         const attempt = sessionState?.inflight;
 
         if (sessionState?.inflight?.recordKey !== key && currentUrgent?.recordKey !== key) {
@@ -324,7 +344,57 @@ export async function stagePrimaryWake(record, {state, stateDir}) {
             return {status: 'pending', reason: 'earlier native wake outstanding'}
         }
 
+        await fs.rm(normalPointer + '.status', {force: true});
         await writeFileAtomic(normalPointer, JSON.stringify({recordKey: key}), {mode: 0o600, fsync: true});
-        return readSpoolOutcome(normalPointer, record, seat, key)
+        return readSpoolOutcome(normalPointer, record, seat, key, {now, sidecarUnresponsiveMs, justStaged: true})
     })
+}
+
+/**
+ * @summary Builds the pending-state transition patch and one-shot unresponsive warning for a deferred native wake.
+ * @param {Object} options
+ * @param {Object} options.record
+ * @param {Object|null} options.result
+ * @param {'pending'|'unknown'} options.outcome
+ * @param {String} options.attemptIso
+ * @param {String|null} options.blockedByWake
+ * @param {Object|null} [options.expectedRecipient]
+ * @param {Object} [options.pendingGatePatch]
+ * @returns {{patch: Object, unresponsiveWarning: String|null}}
+ */
+export function buildNativePendingTransition({record, result, outcome, attemptIso, blockedByWake, expectedRecipient = null, pendingGatePatch = {}}) {
+    const
+        deferReason     = String(result?.reason || 'primary-session-unresolved'),
+        spoolBlocked    = SPOOL_CONTENTION_REASONS.includes(deferReason),
+        awaitingReceipt = outcome === 'unknown' || deferReason === 'native-recipient:receipt-unproven',
+        waitStage       = awaitingReceipt
+            ? 'waiting-for-receipt'
+            : (spoolBlocked ? 'waiting-for-spool' : 'waiting-for-chat-boundary'),
+        namedDependency = result?.dependency || (deferReason === ACTIVE_TURN_UNAVAILABLE_REASON ? ACTIVE_TURN_ADAPTER_DEPENDENCY : null),
+        validIso        = value => typeof value === 'string' && Number.isFinite(Date.parse(value)),
+        holdStartedAt   = !awaitingReceipt && !spoolBlocked && validIso(result?.holdStartedAt) ? result.holdStartedAt : null,
+        growthAt        = holdStartedAt && validIso(result?.lastTranscriptGrowthAt) ? result.lastTranscriptGrowthAt : null,
+        stagedAt        = spoolBlocked
+            ? record.hostStagedAt
+            : (result?.pointerStaged === true || record.waitStage === 'waiting-for-spool' ? attemptIso : (record.hostStagedAt || attemptIso)),
+        unresponsiveWarning = deferReason === SIDECAR_UNRESPONSIVE_REASON && record.deferReason !== SIDECAR_UNRESPONSIVE_REASON
+            ? `[Wake Receiver] native recipient unresponsive for ${record.subscriptionId} (${record.route?.agentIdentity}): staged since ${stagedAt} with no .status or .result`
+            : null;
+
+    return {
+        patch: {
+            deferReason,
+            nativeStatus          : outcome,
+            ...(stagedAt ? {hostStagedAt: stagedAt} : {}),
+            waitStage,
+            namedDependency       : namedDependency || null,
+            holdStartedAt,
+            lastTranscriptGrowthAt: growthAt,
+            blockedByWake,
+            ...(awaitingReceipt ? {nativeInitiatedAt: record.nativeInitiatedAt || attemptIso} : {}),
+            ...(expectedRecipient ? {expectedRecipient} : {}),
+            ...pendingGatePatch
+        },
+        unresponsiveWarning
+    }
 }

@@ -57,9 +57,10 @@ export async function readPrimaryWakeSelection({selectionPath, seat, family}) {
  * This watermark cannot detect a successor that was never observed before its native record disappeared.
  * @param {Object} options Host-owned path, authenticated seat/family, generation, selected root, order and proof.
  * @param {Function} [options.verifyContinuity] Re-reads the binding for this exact already-selected root under the selection lock.
+ * @param {AbortSignal|null} [options.signal] Cancels waiting on the selection lock during shutdown or tick timeout.
  * @returns {Promise<Object>} Accepted selection or held reason; never guesses on a tie or regression.
  */
-export async function observePrimaryWakeSelection({selectionPath, seat, family, generation, threadId, order, proof, verifyGeneration, verifyContinuity}) {
+export async function observePrimaryWakeSelection({selectionPath, seat, family, generation, threadId, order, proof, verifyGeneration, verifyContinuity, signal = null}) {
     const threadStartMs = proof?.threadStartMs, isCodex = family === 'codex-desktop';
     if (!path.isAbsolute(selectionPath || '') || path.normalize(selectionPath) !== selectionPath ||
         !/^@[a-z0-9][a-z0-9-]*$/.test(seat ?? '') || !KINDS[family] || typeof generation !== 'string' || !generation ||
@@ -111,5 +112,5 @@ export async function observePrimaryWakeSelection({selectionPath, seat, family, 
         if (threadStartMs !== undefined && !matches(witness)) await save(witnessPath);
         if (!matches(prior)) await save(selectionPath);
         return {status: 'accepted', selection}
-    })
+    }, signal ? {signal} : undefined)
 }

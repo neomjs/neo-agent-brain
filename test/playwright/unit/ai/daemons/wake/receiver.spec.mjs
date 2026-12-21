@@ -16,9 +16,12 @@ import {
 import {WakeReceiverState} from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {
     primaryWakeSpoolPath,
+    SIDECAR_UNRESPONSIVE_MS,
+    SIDECAR_UNRESPONSIVE_REASON,
     stagePrimaryWake,
     urgentPrimaryWakeSpoolPath
 } from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
+import {projectWakeRecordStage} from '../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs';
 
 test.describe('ai/daemons/wake/receiver', () => {
     const subscriptionId = 'WAKE_SUB:test';
@@ -2003,5 +2006,268 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
         expect((await state.read(recUrgent.recordKey)).state).toBe('skipped');
         // Both settled normalPointer (recInflight) and settled urgentPointer (recUrgent) read inactive, staging recPulseId
         expect(JSON.parse(await fs.readFile(normalPointer, 'utf8')).recordKey).toBe(recPulseId.recordKey);
+    });
+
+    test('receiver surfaces native-recipient:sidecar-unresponsive past 60s, logs once, resets hostStagedAt after urgent preemption, and clears on response (#2467)', async () => {
+        const seat         = '@neo-gemini-julia',
+              sub          = 'WAKE_SUB:agy-unresponsive',
+              instanceHome = path.join(stateDir, 'agents', 'neo-gemini-julia', 'harness', 'antigravity'),
+              routeDef     = {
+                  signingKey,
+                  agentIdentity        : seat,
+                  admits               : 'wake/digest',
+                  harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: instanceHome},
+                  adapterConfig        : {
+                      attemptTimeoutMs: 100,
+                      primarySession  : {instanceHome, appBundle: '/Applications/Antigravity.app', agentId: 'neo-gemini-julia', family: 'antigravity'}
+                  }
+              },
+              publicRoute = {
+                  agentIdentity        : seat,
+                  harnessTargetMetadata: routeDef.harnessTargetMetadata,
+                  adapterConfig        : routeDef.adapterConfig
+              },
+              warnings    = [];
+
+        let   nowMs  = Date.parse('2026-12-21T02:00:00.000Z');
+        const subDir = path.join(stateDir, 'unresponsive-check'),
+              laneState = new WakeReceiverState({stateDir: subDir});
+        await laneState.init();
+
+        const receiver = createWakeReceiver({
+            manifest       : {schemaVersion: 1, routes: {[sub]: routeDef}},
+            state          : laneState,
+            manifestPath   : path.join(subDir, 'routes.json'),
+            readNativeOptIn: async () => ({agentId: 'neo-gemini-julia', family: 'antigravity', stateDir: subDir}),
+            clock          : () => nowMs,
+            logger         : {log() {}, warn: msg => warnings.push(msg), error() {}}
+        });
+
+        try {
+            const acceptOne = async (id, urgent = false) => (await laneState.accept({
+                subscriptionId: sub,
+                eventId       : id,
+                sourceEventIds: [`MESSAGE:${id}`],
+                acceptedAt    : new Date(nowMs).toISOString(),
+                route         : publicRoute,
+                metadata      : {urgent},
+                envelope      : {
+                    schemaVersion : '1.0',
+                    eventType     : 'wake/digest',
+                    eventId       : id,
+                    agentIdentity : seat,
+                    subscriptionId: sub,
+                    payload       : {totalEvents: 1, sourceEventIds: [`MESSAGE:${id}`], urgent}
+                }
+            })).record.recordKey;
+
+            const ordKey     = await acceptOne('ord-unresp', false),
+                  normalPtr  = primaryWakeSpoolPath(subDir, seat),
+                  urgentPtr  = urgentPrimaryWakeSpoolPath(subDir, seat),
+                  initialIso = new Date(nowMs).toISOString();
+
+            // Pass 1 (t0): staged normally, awaiting recipient.
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+            expect((await laneState.read(ordKey)).hostStagedAt).toBe(initialIso);
+            expect(warnings).toHaveLength(0);
+
+            // Pass 2 (t0 + 59s): still below threshold.
+            nowMs += SIDECAR_UNRESPONSIVE_MS - 1_000;
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+            expect(warnings).toHaveLength(0);
+
+            // Pass 3 (t0 + 60s): transitions to sidecar-unresponsive, projects cleanly, logs once.
+            nowMs += 1_000;
+            await receiver.drain();
+            const unrespRec = await laneState.read(ordKey);
+            expect(unrespRec.deferReason).toBe(SIDECAR_UNRESPONSIVE_REASON);
+            expect(projectWakeRecordStage(unrespRec, {now: nowMs})).toMatchObject({
+                stage  : 'waiting-for-chat-boundary',
+                settled: false,
+                reason : SIDECAR_UNRESPONSIVE_REASON
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain(sub);
+
+            // Pass 4 (t0 + 70s): stays sidecar-unresponsive without repeating the transition warning.
+            nowMs += 10_000;
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe(SIDECAR_UNRESPONSIVE_REASON);
+            expect(warnings).toHaveLength(1);
+
+            // Pass 5 (t0 + 75s): urgent wake preempts unsent ordinary wake -> ordinary moves to waiting-for-spool.
+            nowMs += 5_000;
+            const urgKey = await acceptOne('urg-preempt', true);
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).waitStage).toBe('waiting-for-spool');
+            expect((await laneState.read(ordKey)).deferReason).toBe('urgent native wake outstanding');
+
+            // Pass 6 (t0 + 160s): urgent wake delivers; ordinary re-claims normalPtr with fresh hostStagedAt (zero false positive).
+            nowMs += 85_000;
+            await fs.writeFile(urgentPtr + '.result', JSON.stringify({
+                recordKey     : urgKey,
+                subscriptionId: sub,
+                recipient     : {
+                    seat,
+                    generation: '87827:birth',
+                    recordKey : urgKey,
+                    threadId  : '11111111-1111-4111-8111-111111111111',
+                    nonce     : '22222222-2222-4222-8222-222222222222'
+                }
+            }), {mode: 0o600});
+            const restagedIso = new Date(nowMs).toISOString();
+            await receiver.drain();
+            expect((await laneState.read(urgKey)).state).toBe('delivered');
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+            expect((await laneState.read(ordKey)).hostStagedAt).toBe(restagedIso);
+
+            // Pass 7 (t0 + 170s, 10s after restaging): still awaiting (not false-positive unresponsive).
+            nowMs += 10_000;
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+
+            // Pass 8 (t0 + 225s, 65s after restaging): unresponsive again, then immediately clears once .status arrives.
+            nowMs += 55_000;
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe(SIDECAR_UNRESPONSIVE_REASON);
+            expect(warnings).toHaveLength(2);
+
+            await fs.writeFile(normalPtr + '.status', JSON.stringify({
+                recordKey     : ordKey,
+                subscriptionId: sub,
+                reason        : 'native-recipient:active-turn-adapter-unavailable'
+            }), {mode: 0o600});
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe('native-recipient:active-turn-adapter-unavailable');
+        } finally {
+            receiver.server.closeAllConnections?.();
+            await new Promise(resolve => receiver.server.close(resolve));
+        }
+    });
+
+    test('fresh pointer write resets hostStagedAt even when displaced ordinary wake never persisted waiting-for-spool (#2467)', async () => {
+        const seat         = '@neo-gemini-julia',
+              sub          = 'WAKE_SUB:agy-reclaim-no-spool-label',
+              instanceHome = path.join(stateDir, 'agents', 'neo-gemini-julia', 'harness', 'antigravity'),
+              routeDef     = {
+                  signingKey,
+                  agentIdentity        : seat,
+                  admits               : 'wake/digest',
+                  harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: instanceHome},
+                  adapterConfig        : {
+                      attemptTimeoutMs: 100,
+                      primarySession  : {instanceHome, appBundle: '/Applications/Antigravity.app', agentId: 'neo-gemini-julia', family: 'antigravity'}
+                  }
+              },
+              publicRoute  = {
+                  agentIdentity        : seat,
+                  harnessTargetMetadata: routeDef.harnessTargetMetadata,
+                  adapterConfig        : routeDef.adapterConfig
+              },
+              warnings     = [];
+
+        let   nowMs             = Date.parse('2026-12-21T02:00:00.000Z'),
+              dropOrdinaryOptIn = false,
+              optInCallCount    = 0;
+        const subDir            = path.join(stateDir, 'reclaim-fresh-pointer'),
+              laneState         = new WakeReceiverState({stateDir: subDir});
+        await laneState.init();
+
+        const receiver = createWakeReceiver({
+            manifest       : {schemaVersion: 1, routes: {[sub]: routeDef}},
+            state          : laneState,
+            manifestPath   : path.join(subDir, 'routes.json'),
+            readNativeOptIn: async () => {
+                optInCallCount++;
+                // During the 10s pass, urgent drains first (call 1 -> enrolled), ordinary drains second (call 2 -> null).
+                if (dropOrdinaryOptIn && optInCallCount === 2) return null;
+                return {agentId: 'neo-gemini-julia', family: 'antigravity', stateDir: subDir}
+            },
+            clock          : () => nowMs,
+            logger         : {log() {}, warn: msg => warnings.push(msg), error() {}}
+        });
+
+        try {
+            const acceptOne = async (id, urgent = false) => (await laneState.accept({
+                subscriptionId: sub,
+                eventId       : id,
+                sourceEventIds: [`MESSAGE:${id}`],
+                acceptedAt    : new Date(nowMs).toISOString(),
+                route         : publicRoute,
+                metadata      : {urgent},
+                envelope      : {
+                    schemaVersion : '1.0',
+                    eventType     : 'wake/digest',
+                    eventId       : id,
+                    agentIdentity : seat,
+                    subscriptionId: sub,
+                    payload       : {totalEvents: 1, sourceEventIds: [`MESSAGE:${id}`], urgent}
+                }
+            })).record.recordKey;
+
+            const ordKey    = await acceptOne('ord-0s', false),
+                  urgentPtr = urgentPrimaryWakeSpoolPath(subDir, seat);
+
+            // 0s: stage ordinary wake.
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).waitStage).toBe('waiting-for-chat-boundary');
+            expect((await laneState.read(ordKey)).hostStagedAt).toBe(new Date(nowMs).toISOString());
+
+            // 10s: stage urgent wake (preempts normal pointer) while ordinary enrollment check transiently returns null.
+            nowMs += 10_000;
+            const urgKey = await acceptOne('urg-10s', true);
+            optInCallCount    = 0;
+            dropOrdinaryOptIn = true;
+            await receiver.drain();
+            dropOrdinaryOptIn = false;
+            expect((await laneState.read(ordKey)).deferReason).toBe('primary-session-enrollment-unproven');
+            expect((await laneState.read(ordKey)).waitStage).not.toBe('waiting-for-spool');
+
+            // 85s: feed urgent result, restore enrollment, and reclaim normal pointer via fresh write.
+            nowMs += 75_000;
+            const reclaimIso = new Date(nowMs).toISOString();
+            await fs.writeFile(urgentPtr + '.result', JSON.stringify({
+                recordKey     : urgKey,
+                subscriptionId: sub,
+                recipient     : {
+                    seat,
+                    generation: '87827:birth',
+                    recordKey : urgKey,
+                    threadId  : '11111111-1111-4111-8111-111111111111',
+                    nonce     : '22222222-2222-4222-8222-222222222222'
+                }
+            }), {mode: 0o600});
+            await receiver.drain();
+            expect((await laneState.read(urgKey)).state).toBe('delivered');
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+            expect((await laneState.read(ordKey)).hostStagedAt).toBe(reclaimIso);
+            expect(warnings).toHaveLength(0);
+
+            // 85.001s and 144.999s: must NOT falsely warn or project sidecar-unresponsive.
+            nowMs += 1;
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+            expect(projectWakeRecordStage(await laneState.read(ordKey), {now: nowMs}).reason).toBe('awaiting the native recipient');
+            expect(warnings).toHaveLength(0);
+
+            nowMs += SIDECAR_UNRESPONSIVE_MS - 2;
+            await receiver.drain();
+            expect((await laneState.read(ordKey)).deferReason).toBe('awaiting the native recipient');
+            expect(warnings).toHaveLength(0);
+
+            // 145.000s (exactly 60s after 85s reclaim): first warning and unresponsive projection.
+            nowMs += 1;
+            await receiver.drain();
+            const unresp = await laneState.read(ordKey);
+            expect(unresp.deferReason).toBe(SIDECAR_UNRESPONSIVE_REASON);
+            expect(projectWakeRecordStage(unresp, {now: nowMs}).reason).toBe(SIDECAR_UNRESPONSIVE_REASON);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain(reclaimIso);
+        } finally {
+            receiver.server.closeAllConnections?.();
+            await new Promise(resolve => receiver.server.close(resolve));
+        }
     });
 });
