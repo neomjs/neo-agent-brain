@@ -158,7 +158,7 @@ class HealthService extends Base {
                 sessions        : status.sessions,
                 windows         : status.windows,
                 agents          : status.agents,
-                version         : process.env.npm_package_version || '1.0.0',
+                version         : process.env.npm_package_version || '1.1.0',
                 uptime          : process.uptime(),
                 runtimeFreshness: await this.resolveRuntimeFreshness()
             };

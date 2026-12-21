@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: Neo.mjs Neural Link MCP Server
-  version: 1.0.0
+  version: 1.1.0
 x-neo-harness-tool-projection:
   defaultVisibleTiers:
     - read
