@@ -135,13 +135,13 @@ resident can reach launch.
 
 Cross-family review accounting, mailbox family aliases, `who_is_online` filtering, content publication attestation, and Tier-2 revalidation sweeps resolve account model families from **one operator-owned tenant family roster** (`ai/services/graph/tenantFamilyRoster.mjs`), configured through the ADR 0019 leaf `AiConfig.auth.tenantFamilyRosterPath` (`NEO_TENANT_FAMILY_ROSTER_PATH`, declared in `ai/configBase.mjs`).
 
-This design (graduated in [Brain Discussion #2415](https://github.com/neomjs/neo-agent-brain/discussions/2415) under Epic `#2419` and implemented by `#2420`) replaces the retired Class-9 Ed25519 publication stack with a single transparent, version-controlled or operator-maintained JSON file while preserving every temporal replay invariant and the Agent Detail manual confirmation/correction surface (`#2425`, `#700`).
+This design (graduated in [Brain Discussion #2415](https://github.com/neomjs/neo-agent-brain/discussions/2415) under Epic `#2419` and implemented for all read paths by `#2420`) replaces the retired Class-9 Ed25519 publication stack with a single transparent, version-controlled or operator-maintained JSON file while preserving every temporal replay invariant and targeting the Agent Detail manual confirmation/correction writer onto the tenant roster (`#2425` / PR `#2432` cutover target under `#700`; current `dev` `ai/services/fleet/familyManualAct.mjs` still uses the legacy Class-9 path until `#2432` lands).
 
 ```mermaid
 flowchart TD
     Roster["Tenant Family Roster JSON<br/>(AiConfig.auth.tenantFamilyRosterPath)"] --> Reader["readTenantFamilyRosterSource()<br/>+ validateTenantFamilyRoster()"]
     Reader --> Resolver["createTenantFamilyResolver()<br/>current · asOf · intervalUnion · pair"]
-    Detail["Agent Detail Manual Acts (#2425)<br/>fleetSeatFamilyDetail · confirm · correct"] -.-> Roster
+    Detail["Agent Detail Manual Acts (#2425 / PR #2432 cutover target)<br/>fleetSeatFamilyDetail · confirm · correct"] -.-> Roster
     Resolver --> PR["PullRequestService<br/>review at submittedAt · PR author intervalUnion"]
     Resolver --> Mail["MailboxService & publishExecutor<br/>AGENT:family aliases · classifyPair"]
     Resolver --> Presence["WakeSubscriptionService<br/>who_is_online family projection"]
@@ -177,9 +177,9 @@ Each roster is a JSON object `{version: 1, seats: [...]}` validated whole-file b
 - **Explicit `'unknown'` vs. unavailability (`#700`):** Literal `'unknown'` is stored data (`explicitUnknown: true`, `code: 'family-explicit-unknown'`) and never collapses into a source outage (`status: 'unavailable'`). Unavailability (`tenant-roster-unconfigured`, `tenant-roster-missing`, `tenant-roster-unreadable`, `tenant-roster-invalid`) dominates nested positive signals on cross-family gates. By contrast, Fleet Cockpit `awaitingMerge` visibility is decoupled from seat-family classification (`#2417`) so unrostered or external approved mergeable PRs remain visible to the operator.
 - **Historical alias separation (`lookupHistoricalAlias`):** Live callers (`classifyIdentity`, `classifyPair`, `MailboxService`, `WakeSubscriptionService`, `publishExecutor`) match only current `identityId` or current `login`. Former logins resolve strictly through `lookupHistoricalAlias`, which refuses reclaimed (`family-alias-reclaimed`) or shared (`family-ambiguous-login`) aliases.
 
-### Preserved Agent Detail manual confirmation boundary (`#2425`)
+### Preserved Agent Detail manual confirmation boundary (`#2425` / PR `#2432` cutover target)
 
-Operator-initiated family inspection, confirmation, and correction in the Fleet Cockpit Agent Detail view stay supported over the existing Fleet-surface admission credential (`FleetControlBridge` / `fleetServer.mjs`, `#2425` under `#700`):
+Operator-initiated family inspection, confirmation, and correction in the Fleet Cockpit Agent Detail view remain supported over the existing Fleet-surface admission credential (`FleetControlBridge` / `fleetServer.mjs`, `#2425` under `#700`). Under the accepted Option D design — **the `#2432` cutover target**, while current `dev` `ai/services/fleet/familyManualAct.mjs` still runs the legacy Class-9 snapshot/journal writer until `#2432` lands:
 
 - `fleetSeatFamilyDetail({seatId})` reads the seat's current Option D classification, known family labels, initial segment, rotations, and corrections from the tenant family roster without requiring any Class-9 publication snapshot or signing key.
 - `confirmSeatFamily` and `correctSeatFamily` verify current operator authority (`operatesSeat`) and persist confirmed initial/rotation/correction entries — including explicit `'unknown'` (`#700`) — directly to the operator-owned tenant family roster.
@@ -200,7 +200,7 @@ Operator-initiated family inspection, confirmation, and correction in the Fleet 
 - **`tenant-roster-unconfigured` / `tenant-roster-missing` / `tenant-roster-unreadable`:** Set `AiConfig.auth.tenantFamilyRosterPath` (`NEO_TENANT_FAMILY_ROSTER_PATH`) to a readable operator-owned Option D roster JSON file.
 - **`tenant-roster-invalid`:** Fix the schema violation reported in `reason` (duplicate `identityId`/`login`/`providerUserId`, non-positive GitHub `providerUserId`, out-of-order rotation `effectiveAt`, or dangling correction `targetId`).
 - **`family-actor-unbound` / `family-seat-absent`:** Ensure forge reads supply immutable `User.databaseId` and add the seat's `(provider, providerBaseUrl, providerUserId)` entry to the tenant family roster; reused logins never inherit another subject's history.
-- **`family-explicit-unknown` / `family-before-initial-since`:** Confirm or correct the seat's family via Agent Detail (`confirmSeatFamily` / `correctSeatFamily`) or update its initial/rotation entry in the tenant roster; unclassified spans never certify cross-family approval.
+- **`family-explicit-unknown` / `family-before-initial-since`:** Update the seat's initial/rotation entry in the tenant roster (or confirm/correct via Agent Detail once the `#2432` Option D writer cutover lands); unclassified spans never certify cross-family approval.
 - **`family-alias-reclaimed` / `family-ambiguous-login`:** Resolve historical actors by stable `providerUserId` rather than a reclaimed or shared former login.
 - **`family-source-configuration-unavailable` / `member-population-unavailable`:** Supply valid `AiConfig.seat.{planeBase,planeBearer,planeTarget}` coordinates and an authenticated viewer, and verify `who_is_online` responds cleanly on the bound plane before running `revalidationSweep.mjs`.
 
