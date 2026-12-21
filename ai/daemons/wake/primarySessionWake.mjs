@@ -263,6 +263,9 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
         } else {
             try { receipt = await readReceipt({binding, recordKey, nonce: attempt.nonce, urgent: slotUrgent, attempt}) } catch { /* unresolved */ }
         }
+        const finalLockOptions = signal
+            ? (signal.aborted && receipt?.status === 'not-sent' ? {acquireTimeoutMs: 25, retryIntervalMs: 5} : {signal})
+            : undefined;
         return withOutboxLock(statePath, async () => {
             const state = await readPrimarySessionWake({statePath}), current = state[activeSlotKey];
             if (!current || current.recordKey !== recordKey || current.nonce !== attempt.nonce ||
@@ -284,6 +287,6 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                   };
             await save(statePath, {...state, [activeSlotKey]: settledAttempt});
             return deliveredResult(settledAttempt)
-        }, signal ? {signal} : undefined)
+        }, finalLockOptions)
     }, effectLock)
 }

@@ -761,6 +761,46 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
                 isRecordedDelivered: async () => false
             })).rejects.toMatchObject({code: 'ABORT_ERR'});
             expect(Date.now() - deliverStart).toBeLessThan(2_000);
+            await fs.rm(`${statePath}.lock`, {force: true});
+
+            // 3. Proven not-sent with an already-aborted signal clears a free slot and stays bounded on a contended lock.
+            await fs.writeFile(statePath, JSON.stringify({
+                ...(await readPrimarySessionWake({statePath})),
+                inflight: null
+            }), 'utf8');
+            const freeAbort = new AbortController();
+            const cleared   = await deliverPrimarySessionWake({
+                statePath,
+                ...binding,
+                recordKey : '1'.repeat(64),
+                ownerPid  : 2000,
+                signal    : freeAbort.signal,
+                readTarget: proof,
+                send      : async () => { freeAbort.abort(); return {status: 'not-sent'} },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+            expect(cleared).toEqual({status: 'pending', reason: 'effect proven not sent'});
+            expect((await readPrimarySessionWake({statePath})).inflight).toBeNull();
+
+            const contendedAbort = new AbortController();
+            const contendedStart = Date.now();
+            await expect(deliverPrimarySessionWake({
+                statePath,
+                ...binding,
+                recordKey : '2'.repeat(64),
+                ownerPid  : 2000,
+                signal    : contendedAbort.signal,
+                readTarget: proof,
+                send      : async () => {
+                    await fs.writeFile(`${statePath}.lock`, JSON.stringify({pid: process.pid, startedAt: Date.now()}), 'utf8');
+                    contendedAbort.abort();
+                    return {status: 'not-sent'}
+                },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            })).rejects.toMatchObject({code: OUTBOX_LOCK_TIMEOUT_CODE});
+            expect(Date.now() - contendedStart).toBeLessThan(1_000);
         } finally {
             await fs.rm(dir, {recursive: true, force: true});
         }

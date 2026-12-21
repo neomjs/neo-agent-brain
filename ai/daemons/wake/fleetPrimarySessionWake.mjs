@@ -134,7 +134,7 @@ async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTr
             stateDir,
             agentId   : config.agentId,
             ...(signal ? {signal} : {})
-        }).catch(() => null);
+        }).catch(error => { if (error?.code === 'ABORT_ERR') throw error; return null });
     }
     const target = isCodex
         ? (await codexTransport.listCodexWakeTargets({home:deriveCodexHome({harnessType:family,instanceHome}),workspaceRoot:live.workspaceRoot}))[0]
@@ -150,7 +150,8 @@ async function latestRoot(config, live, statePath, stateDir, appDataDir, codexTr
             return binding?.seat === seat && binding.family === family && binding.generation === live.generation &&
                 binding.threadId === target.threadId && target.workspaceRoot === live.workspaceRoot
         },
-        verifyGeneration:async () => (await inspectResident(config))?.generation === live.generation
+        verifyGeneration:async () => (await inspectResident(config))?.generation === live.generation,
+        ...(signal ? {signal} : {})
     });
     if (observation.status === 'accepted') return target;
     if (isCodex && observation.reason === 'root start changed') return {root:false, reason:ROOT_START_CHANGED};
@@ -402,7 +403,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
             const canWithdrawUrgent = current.urgentInflight?.status === 'unknown' && current.urgentInflight.nonce === before.urgentInflight?.nonce &&
                 !await readPrivate(statePath + '.urgent.claim.json').then(c => c?.nonce === current.urgentInflight.nonce && c.admitted === true);
             if (!canWithdrawNormal && !canWithdrawUrgent) return;
-            const next        = await select().catch(() => null);
+            const next        = await select().catch(error => { if (error?.code === 'ABORT_ERR') throw error; return null });
             const handoff     = next?.root && (current.binding.generation !== generation || current.binding.threadId !== next.threadId);
             let   expiredPull = false;
             if (isCodex && canWithdrawUrgent && current.urgentInflight.deliveryMode === 'active-turn') {
@@ -431,7 +432,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     const slotReady = async attempt => !attempt || (attempt.status === 'delivered' && await primaryWakeAttemptRecorded(attempt, recorded));
     let selected;
     if (await slotReady(before.inflight) && await slotReady(before.urgentInflight)) {
-        selected = await select().catch(() => null);
+        selected = await select().catch(error => { if (error?.code === 'ABORT_ERR') throw error; return null });
         if (!selected?.root) return pending(selected?.reason ? `native-recipient:${selected.reason}` : 'latest started main session is unproven');
         if (before.binding?.threadId !== selected.threadId || before.binding?.generation !== generation) {
             const result = await bindPrimarySession({statePath,seat,generation,family,threadId:selected.threadId,
@@ -571,8 +572,16 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
                 : null
         },
         send: async ({binding,nonce,urgent:slotUrgent,attempt,target}) => {
-            if (binding.generation !== generation || (currentRoute && !await currentRoute())) return {status:'not-sent'};
-            const {threadId} = binding, text = wakeText(nonce), root = await select();
+            if (binding.generation !== generation || (currentRoute && !await currentRoute()) || lockSignal?.aborted) return {status:'not-sent'};
+            const {threadId} = binding, text = wakeText(nonce);
+            let root;
+            try {
+                root = await select();
+            } catch (error) {
+                if (error?.code === 'ABORT_ERR') return {status:'not-sent'};
+                throw error
+            }
+            if (lockSignal?.aborted) return {status:'not-sent'};
             if (root?.threadId !== threadId) {
                 if (root?.root === false) denialReason = root.reason;
                 return {status:'not-sent'}

@@ -183,17 +183,21 @@ async function readSpoolOutcome(pointer, record, seat, key, {now = Date.now, sid
             ...(outcome.acknowledged === false ? {acknowledged: false} : {})
         }
     }
+    const markStaged = out => {
+        if (justStaged) Object.defineProperty(out, 'pointerStaged', {value: true, enumerable: false});
+        return out
+    };
     const diagnostic = await readPrivateWakeJson(pointer + '.status');
     if (diagnostic?.recordKey === key && diagnostic.subscriptionId === record.subscriptionId &&
         NATIVE_DIAGNOSTIC_REASONS.includes(diagnostic.reason)) {
         const validIso = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
-        return {
+        return markStaged({
             status: 'pending',
             reason: diagnostic.reason,
             ...(diagnostic.dependency ? {dependency: diagnostic.dependency} : {}),
             ...(validIso(diagnostic.holdStartedAt) ? {holdStartedAt: diagnostic.holdStartedAt} : {}),
             ...(validIso(diagnostic.lastTranscriptGrowthAt) ? {lastTranscriptGrowthAt: diagnostic.lastTranscriptGrowthAt} : {})
-        }
+        })
     }
     if (!justStaged) {
         const stagedAtMs = typeof record.hostStagedAt === 'string' ? Date.parse(record.hostStagedAt) : NaN,
@@ -204,7 +208,7 @@ async function readSpoolOutcome(pointer, record, seat, key, {now = Date.now, sid
             return {status: 'pending', reason: SIDECAR_UNRESPONSIVE_REASON}
         }
     }
-    return {status: 'pending', reason: 'awaiting the native recipient'}
+    return markStaged({status: 'pending', reason: 'awaiting the native recipient'})
 }
 
 /**
@@ -340,6 +344,7 @@ export async function stagePrimaryWake(record, {state, stateDir, now = Date.now,
             return {status: 'pending', reason: 'earlier native wake outstanding'}
         }
 
+        await fs.rm(normalPointer + '.status', {force: true});
         await writeFileAtomic(normalPointer, JSON.stringify({recordKey: key}), {mode: 0o600, fsync: true});
         return readSpoolOutcome(normalPointer, record, seat, key, {now, sidecarUnresponsiveMs, justStaged: true})
     })
@@ -371,7 +376,7 @@ export function buildNativePendingTransition({record, result, outcome, attemptIs
         growthAt        = holdStartedAt && validIso(result?.lastTranscriptGrowthAt) ? result.lastTranscriptGrowthAt : null,
         stagedAt        = spoolBlocked
             ? record.hostStagedAt
-            : (record.waitStage === 'waiting-for-spool' ? attemptIso : (record.hostStagedAt || attemptIso)),
+            : (result?.pointerStaged === true || record.waitStage === 'waiting-for-spool' ? attemptIso : (record.hostStagedAt || attemptIso)),
         unresponsiveWarning = deferReason === SIDECAR_UNRESPONSIVE_REASON && record.deferReason !== SIDECAR_UNRESPONSIVE_REASON
             ? `[Wake Receiver] native recipient unresponsive for ${record.subscriptionId} (${record.route?.agentIdentity}): staged since ${stagedAt} with no .status or .result`
             : null;
