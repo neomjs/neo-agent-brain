@@ -116,7 +116,7 @@ const
         },
         'services/fleet/claudeDesktopUpdate.mjs': {
             probeSurface     : false,
-            deadlineSpellings: ['new AbortController()'],
+            deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'Bounded-timeout JSON fetch for Homebrew cask and Anthropic Claude Desktop release metadata.'
         },
         'services/fleet/fleetWakeSseConsumer.mjs': {

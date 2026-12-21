@@ -361,6 +361,7 @@ test.describe('wireFleetHarnessAcquisition', () => {
         expect(wireHarnessReasonCode('manifest-invalid')).toBe('manifest-invalid');
         expect(wireHarnessReasonCode('manifest-version-mismatch')).toBe('manifest-version-mismatch');
         expect(wireHarnessReasonCode('manifest-fetch-timeout')).toBe('manifest-fetch-timeout');
+        expect(wireHarnessReasonCode('record-fetch-timeout')).toBe('record-fetch-timeout');
 
         // Rejection priority preserves rejected cask version (.6) over announced manifest (.7)
         mode = 'rejected';

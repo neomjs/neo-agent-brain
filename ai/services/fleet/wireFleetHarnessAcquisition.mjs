@@ -61,7 +61,7 @@ const
         'archive-too-large', 'archive-fetch-failed', 'archive-empty', 'archive-size-mismatch',
         'digest-mismatch', 'extracted-bundle-ambiguous', 'verification-invalid', 'verification-required',
         'archive-acquire-failed', 'record-version-invalid', 'record-url-invalid', 'record-url-mismatch',
-        'record-digest-invalid', 'record-fetch-failed', 'record-too-large', 'record-invalid',
+        'record-digest-invalid', 'record-fetch-failed', 'record-fetch-timeout', 'record-too-large', 'record-invalid',
         'fetch-unavailable', 'invalid-root', 'sparkle-config-invalid', 'sparkle-public-key-mismatch',
         'sparkle-public-key-invalid', 'sparkle-signature-invalid', 'appcast-invalid', 'appcast-fetch-failed',
         'archive-path-must-be-absolute', 'archive-length-invalid', 'archive-unreadable',

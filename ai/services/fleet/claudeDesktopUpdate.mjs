@@ -38,7 +38,7 @@ const
     CASK_RECORD_URL          = 'https://formulae.brew.sh/api/cask/claude.json',
     // Anthropic's public Squirrel macOS manifest: announces `currentRelease` + universal zip URL (no SHA-256)
     RELEASE_MANIFEST_URL     = 'https://downloads.claude.ai/releases/darwin/universal/RELEASES.json',
-    MAX_RECORD_CHARS         = 1024 * 1024,
+    MAX_RECORD_BYTES         = 1024 * 1024,
     DEFAULT_FETCH_TIMEOUT_MS = 15_000,
     DOTTED_VERSION           = /^\d+(?:\.\d+)+$/,
     RELEASE_URL              = /^https:\/\/downloads\.claude\.ai\/releases\/darwin\/universal\/(\d+(?:\.\d+)+)\/Claude-([0-9a-f]{7,64})\.zip$/,
@@ -136,148 +136,45 @@ export function parseClaudeReleaseManifest(manifest) {
 }
 
 /**
- * @summary Reads a response body as UTF-8 text while enforcing a hard byte/character upper bound.
- * @param {Object} response Fetch response or double.
- * @param {Number} maxChars
- * @param {String} tooLargeCode
- * @returns {Promise<String>}
- */
-async function readBoundedText(response, maxChars, tooLargeCode) {
-    const contentLength = typeof response.headers?.get === 'function' ? Number(response.headers.get('content-length')) : NaN;
-
-    if (Number.isFinite(contentLength) && contentLength > maxChars) {
-        throw refusal(tooLargeCode, String(contentLength))
-    }
-
-    if (response.body && typeof response.body.getReader === 'function') {
-        const
-            reader  = response.body.getReader(),
-            decoder = new TextDecoder();
-        let total = 0, text = '';
-
-        try {
-            while (true) {
-                const {done, value} = await reader.read();
-                if (done) break;
-                total += value.byteLength;
-                if (total > maxChars) {
-                    await reader.cancel().catch(() => {});
-                    throw refusal(tooLargeCode, String(total))
-                }
-                text += decoder.decode(value, {stream: true})
-            }
-            text += decoder.decode();
-            return text
-        } finally {
-            reader.releaseLock?.()
-        }
-    }
-
-    const text = await response.text();
-
-    if (text.length > maxChars) throw refusal(tooLargeCode, String(text.length));
-
-    return text
-}
-
-/**
- * @summary Fetches and parses a JSON discovery document with bounded response size and wall-clock timeout.
+ * @summary Fetches and parses a JSON discovery document under a wall-clock timeout and byte limit.
  * @param {Function} fetchImpl
  * @param {String} url
- * @param {Object} options
- * @param {Number} options.maxChars
- * @param {Number} options.timeoutMs
- * @param {{fetchFailed: String, timeout: String, tooLarge: String, empty?: String, invalid: String}} options.codes
+ * @param {'record'|'manifest'} source Refusal-code prefix.
+ * @param {Number} timeoutMs
  * @returns {Promise<Object>}
  */
-async function fetchBoundedJson(fetchImpl, url, {maxChars, timeoutMs, codes}) {
+async function fetchJson(fetchImpl, url, source, timeoutMs) {
     const
         effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_FETCH_TIMEOUT_MS,
-        controller       = new AbortController();
-    let timedOut = false, timer = null;
-
-    const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(refusal(codes.timeout, `${effectiveTimeout}ms`))
-        }, effectiveTimeout);
-        timer.unref?.()
-    });
+        decoder          = new TextDecoder();
+    let size = 0, text = '';
 
     try {
-        const text = await Promise.race([
-            (async () => {
-                let response;
+        const response = await fetchImpl(url, {
+            headers: {Accept: 'application/json'},
+            signal : AbortSignal.timeout(effectiveTimeout)
+        });
 
-                try {
-                    response = await fetchImpl(url, {
-                        headers: {Accept: 'application/json'},
-                        signal : controller.signal
-                    })
-                } catch (error) {
-                    if (timedOut) throw refusal(codes.timeout, `${effectiveTimeout}ms`);
-                    throw refusal(codes.fetchFailed, error?.code ?? error?.message ?? String(error))
-                }
+        if (!response.ok) throw refusal(`${source}-fetch-failed`, `HTTP ${response.status}`);
 
-                if (!response?.ok) throw refusal(codes.fetchFailed, `HTTP ${response?.status ?? 'unknown'}`);
-
-                return readBoundedText(response, maxChars, codes.tooLarge)
-            })(),
-            timeoutPromise
-        ]);
-
-        if (!text.trim()) throw refusal(codes.empty ?? codes.invalid, 'empty body');
-
-        try {
-            return JSON.parse(text)
-        } catch {
-            throw refusal(codes.invalid, 'not JSON')
+        if (response.body) {
+            for await (const chunk of response.body) {
+                size += chunk.byteLength;
+                if (size > MAX_RECORD_BYTES) throw refusal(`${source}-too-large`, `over ${MAX_RECORD_BYTES} bytes`);
+                text += decoder.decode(chunk, {stream: true})
+            }
+            text += decoder.decode()
         }
-    } finally {
-        clearTimeout(timer)
+    } catch (error) {
+        if (error?.code?.startsWith?.(source)) throw error;
+        throw refusal(`${source}-fetch-${error?.name === 'TimeoutError' ? 'timeout' : 'failed'}`, error?.cause?.code ?? error?.message ?? String(error))
     }
-}
 
-/**
- * @summary Fetches and parses the cask record.
- * @param {Function} fetchImpl
- * @param {String} recordUrl
- * @param {Number} timeoutMs
- * @returns {Promise<Object>}
- */
-function fetchCaskRecord(fetchImpl, recordUrl, timeoutMs) {
-    return fetchBoundedJson(fetchImpl, recordUrl, {
-        maxChars: MAX_RECORD_CHARS,
-        timeoutMs,
-        codes   : {
-            fetchFailed: 'record-fetch-failed',
-            timeout    : 'record-fetch-failed',
-            tooLarge   : 'record-too-large',
-            invalid    : 'record-invalid'
-        }
-    })
-}
-
-/**
- * @summary Fetches and parses Anthropic's public release manifest.
- * @param {Function} fetchImpl
- * @param {String} manifestUrl
- * @param {Number} timeoutMs
- * @returns {Promise<Object>}
- */
-function fetchReleaseManifest(fetchImpl, manifestUrl, timeoutMs) {
-    return fetchBoundedJson(fetchImpl, manifestUrl, {
-        maxChars: MAX_RECORD_CHARS,
-        timeoutMs,
-        codes   : {
-            fetchFailed: 'manifest-fetch-failed',
-            timeout    : 'manifest-fetch-timeout',
-            tooLarge   : 'manifest-too-large',
-            empty      : 'manifest-empty',
-            invalid    : 'manifest-invalid'
-        }
-    })
+    try {
+        return JSON.parse(text)
+    } catch {
+        throw refusal(`${source}-invalid`, 'not JSON')
+    }
 }
 
 /**
@@ -320,8 +217,8 @@ export async function checkClaudeDesktopUpdate({
         selected  = storeRoot ? select({root: storeRoot, family: FAMILY}) : null;
 
     const [caskResult, manifestResult] = await Promise.allSettled([
-        fetchCaskRecord(fetchImpl, recordUrl, fetchTimeoutMs).then(parseClaudeCaskRecord),
-        fetchReleaseManifest(fetchImpl, manifestUrl, fetchTimeoutMs).then(parseClaudeReleaseManifest)
+        fetchJson(fetchImpl, recordUrl, 'record', fetchTimeoutMs).then(parseClaudeCaskRecord),
+        fetchJson(fetchImpl, manifestUrl, 'manifest', fetchTimeoutMs).then(parseClaudeReleaseManifest)
     ]);
 
     if (caskResult.status === 'rejected') throw caskResult.reason;

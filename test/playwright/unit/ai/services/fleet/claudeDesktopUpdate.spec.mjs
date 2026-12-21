@@ -69,6 +69,11 @@ const releaseManifest = (version = '5.11492.0', {
     ...overrides
 });
 
+/** @summary A fetch double that stays silent until its `AbortSignal` fires. */
+const silentFetch = (_url, {signal}) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), {once: true})
+});
+
 /**
  * @summary A fetch double serving the cask record, Anthropic's public manifest, and the archive, counting archive downloads.
  * @param {Object} record
@@ -83,11 +88,11 @@ function vendorFetch(record, bytes, {manifest} = {}) {
         defaultManifest = releaseManifest(recordVersion, {commit: recordCommit, url: record?.url ?? zipUrl(recordVersion, recordCommit)});
 
     const fetchImpl = async (url, init) => {
-        if (url === RECORD_URL) return {ok: true, status: 200, text: async () => JSON.stringify(record)};
+        if (url === RECORD_URL) return Response.json(record);
         if (url === MANIFEST_URL) {
             if (typeof manifest === 'function') return manifest(url, init);
             const payload = manifest === undefined ? defaultManifest : manifest;
-            return {ok: true, status: 200, text: async () => JSON.stringify(payload)}
+            return Response.json(payload)
         }
         if (url === record.url) {
             fetchImpl.downloads++;
@@ -294,9 +299,11 @@ test.describe('claudeDesktopUpdate', () => {
     });
 
     test('a record that cannot be read fetches nothing, and a relative store root refuses', async () => {
-        await expect(acquireClaudeDesktopUpdate({root: path.join(root, 'generations'), fetchImpl: async () => ({ok: false, status: 503})}))
+        await expect(acquireClaudeDesktopUpdate({root: path.join(root, 'generations'), fetchImpl: async () => new Response(null, {status: 503})}))
             .rejects.toMatchObject({code: 'record-fetch-failed'});
-        await expect(acquireClaudeDesktopUpdate({root: path.join(root, 'generations'), fetchImpl: async () => ({ok: true, status: 200, text: async () => '<html>'})}))
+        await expect(acquireClaudeDesktopUpdate({root: path.join(root, 'generations'), fetchImpl: silentFetch, fetchTimeoutMs: 25}))
+            .rejects.toMatchObject({code: 'record-fetch-timeout'});
+        await expect(acquireClaudeDesktopUpdate({root: path.join(root, 'generations'), fetchImpl: async () => new Response('<html>', {status: 200})}))
             .rejects.toMatchObject({code: 'record-invalid'});
         await expect(acquireClaudeDesktopUpdate({root: 'relative/store'})).rejects.toMatchObject({code: 'invalid-root'})
     });
@@ -452,8 +459,8 @@ test.describe('claudeDesktopUpdate', () => {
 
         // Manifest failures while cask matches selected must surface uncertainty, never up-to-date
         const manifestFailures = [
-            ['manifest-fetch-failed', async () => ({ok: false, status: 503})],
-            ['manifest-fetch-timeout', () => new Promise(() => {})],
+            ['manifest-fetch-failed', async () => new Response(null, {status: 503})],
+            ['manifest-fetch-timeout', silentFetch],
             ['manifest-too-large', async () => new Response(new ReadableStream({
                 start(controller) {
                     controller.enqueue(new Uint8Array(512 * 1024).fill(65));
@@ -461,8 +468,9 @@ test.describe('claudeDesktopUpdate', () => {
                     controller.close()
                 }
             }), {status: 200})],
-            ['manifest-empty', async () => ({ok: true, status: 200, text: async () => '   '})],
-            ['manifest-invalid', async () => ({ok: true, status: 200, text: async () => '<html>'})],
+            ['manifest-invalid', async () => new Response('', {status: 200})],
+            ['manifest-invalid', async () => new Response('   ', {status: 200})],
+            ['manifest-invalid', async () => new Response('<html>', {status: 200})],
             ['manifest-url-invalid', releaseManifest('19.39161.8', {url: 'https://mirror.example.com/Claude.zip'})],
             ['manifest-version-mismatch', {currentRelease: '19.39161.8', releases: [{version: '19.39161.7', updateTo: {version: '19.39161.7', url: zipUrl('19.39161.7', COMMIT_7)}}]}]
         ];
@@ -477,12 +485,24 @@ test.describe('claudeDesktopUpdate', () => {
             expect(failFetch.downloads, expectedCode).toBe(0)
         }
 
-        // Newer selection (.9 selected > cask .7 and manifest .7) stays up-to-date
+        // Newer selection (.9 selected > cask .7, with manifest equal to cask or between cask and selection at .8) stays up-to-date
         const seed9 = await claudeAdmission({root: store, family: 'claude-desktop', sourceBundle: makeClaudeBundle(path.join(root, 'seed9'), '19.39161.9')});
         expect(seed9.admitted).toBe(true);
         const newerFetch = vendorFetch(cask7, bytes7, {manifest: releaseManifest('19.39161.7', {commit: COMMIT_7})});
         expect(await acquireClaudeDesktopUpdate({root: store, fetchImpl: newerFetch})).toMatchObject({status: 'up-to-date', generation: null});
-        expect(newerFetch.downloads).toBe(0)
+        expect(newerFetch.downloads).toBe(0);
+
+        const betweenFetch = vendorFetch(cask7, bytes7, {manifest: releaseManifest('19.39161.8', {commit: COMMIT_6})});
+        expect(await checkClaudeDesktopUpdate({root: store, fetchImpl: betweenFetch})).toMatchObject({
+            updateAvailable         : false,
+            downloadAvailable       : false,
+            announcedUpdateAvailable: false,
+            currentVersion          : '19.39161.9',
+            candidate               : {version: '19.39161.7'},
+            announcedCandidate      : {version: '19.39161.8'}
+        });
+        expect(await acquireClaudeDesktopUpdate({root: store, fetchImpl: betweenFetch})).toMatchObject({status: 'up-to-date', generation: null});
+        expect(betweenFetch.downloads).toBe(0)
     });
 
     test('preserves digest-backed cask admission through manifest trouble, intermediate builds, rejection priority, and catch-up', async () => {
@@ -535,7 +555,7 @@ test.describe('claudeDesktopUpdate', () => {
         expect(midFetch.downloads).toBe(1);
 
         // 3. Subsequent catch-up: cask moves to .7 even while manifest times out — digest-backed admission still proceeds
-        const catchupFetch = vendorFetch(cask7, bytes7, {manifest: () => new Promise(() => {})});
+        const catchupFetch = vendorFetch(cask7, bytes7, {manifest: silentFetch});
         const admitted7    = await acquireClaudeDesktopUpdate({
             root                 : store,
             fetchImpl            : catchupFetch,
