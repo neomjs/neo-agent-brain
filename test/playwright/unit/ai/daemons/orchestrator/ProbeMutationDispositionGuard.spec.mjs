@@ -114,6 +114,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Credential-owner launch-admission proof (`prove`).'
         },
+        'services/fleet/claudeDesktopUpdate.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Bounded-timeout JSON fetch for Homebrew cask and Anthropic Claude Desktop release metadata.'
+        },
         'services/fleet/fleetWakeSseConsumer.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()'],
@@ -1192,7 +1197,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(27);
+        expect(liveModules.length).toBe(28);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
