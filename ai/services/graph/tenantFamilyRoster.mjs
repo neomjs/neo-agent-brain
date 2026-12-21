@@ -16,12 +16,11 @@ export {normalizeFamilyActor};
  * @module ai/services/graph/tenantFamilyRoster
  * @summary Operator-owned Option D tenant-roster family reader and temporal resolver.
  *
- * Replaces the Class-9 signed `identityPublication` + `SubjectBinding` stack with one
- * tenant-configured roster keyed by stable provider identity (`provider`, `providerBaseUrl`,
- * `providerUserId`), with `formerLogins` isolated to explicit historical alias lookups so a reused
- * login can never inherit another account's live family or history. Supports initial family, dated
- * rotations (`effectiveAt`), targeted retroactive corrections (`targetId`), explicit `'unknown'`
- * seats, `current`, `asOf`, and `[start, end]` `intervalUnion`.
+ * Operator-owned tenant-configured roster keyed by stable provider identity (`provider`,
+ * `providerBaseUrl`, `providerUserId`), with `formerLogins` isolated to explicit historical alias
+ * lookups so a reused login can never inherit another account's live family or history. Supports
+ * initial family, dated rotations (`effectiveAt`), targeted retroactive corrections (`targetId`),
+ * explicit `'unknown'` seats, `current`, `asOf`, and `[start, end]` `intervalUnion`.
  */
 
 const
@@ -779,7 +778,7 @@ export function createTenantFamilyResolver({
         const outcome = seatFamilyAt(seat, time);
         return deepFreeze({
             ...metadata, identityId: seat.identityId, providerUserId: seat.providerUserId, matchedBy: 'former-login',
-            family: outcome.family, status: outcome.status, state: outcome.state, explicitUnknown: outcome.explicitUnknown,
+            family    : outcome.family, status: outcome.status, state: outcome.state, explicitUnknown: outcome.explicitUnknown,
             classified: outcome.status === 'classified', source: 'tenant-roster', reason: outcome.reason, code: outcome.code
         });
     };

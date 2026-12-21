@@ -1,7 +1,7 @@
 /**
  * @module ai/services/graph/outsideCommitRepair
  * @summary Pure outside-PR commit-repair classification and approval-eligibility contract shared by
- * `admittedFamilyResolution`, `agentFamilyResolution`, `PullRequestService`, and Fleet `openWork*`.
+ * `tenantFamilyRoster`, `agentFamilyResolution`, `PullRequestService`, and Fleet `openWork*`.
  *
  * Enforces outside-PR repair eligibility: a seat that pushes a content repair cannot approve that PR and its family joins
  * the PR's author-family union; base-only merges without semantic choices and verified mechanical
@@ -623,7 +623,7 @@ export function resolveOutsideAuthorContext({
 /**
  * @summary Shared browser-safe outside-PR approval eligibility predicate used by Fleet's
  * `openWorkHolder` and `openWorkWakes`, applying the same author-family union, repairing-seat
- * exclusion, and fail-closed evidence rule as `admittedFamilyResolution#resolveVerdict`.
+ * exclusion, and fail-closed evidence rule as `tenantFamilyRoster#resolveVerdict`.
  * @param {Object} options
  * @returns {Readonly<Object>}
  */

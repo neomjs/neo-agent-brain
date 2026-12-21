@@ -13,11 +13,10 @@ setup({
     }
 });
 
-import {test, expect}             from '@playwright/test';
-import Database                   from 'better-sqlite3';
-import Neo                        from 'neo.mjs/src/Neo.mjs';
-import * as core                  from 'neo.mjs/src/core/_export.mjs';
-import {activateSubjectBinding}   from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
+import {test, expect} from '@playwright/test';
+import Database       from 'better-sqlite3';
+import Neo            from 'neo.mjs/src/Neo.mjs';
+import * as core      from 'neo.mjs/src/core/_export.mjs';
 
 test.describe('computedGoldenPathRouting — the contradiction guard (routing-decision surface, #14588)', () => {
     let buildComputedRouteFromPass, findComputedFocusContradiction, isRoutingConflictFocusCandidate,
@@ -453,12 +452,11 @@ test.describe('computedGoldenPathRouting — community-multiplier internal-autho
             {id: '@their-owner',      label: 'AgentIdentity', properties: {accountType: 'human', githubLogin: '@owner-login'}},
             {id: '@fixture-leftover', label: 'AgentIdentity', properties: {}}
         ],
-        graphOf  = (nodes, {activated = false} = {}) => {
+        graphOf  = nodes => {
             const db = new Database(':memory:');
 
             db.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT)');
             nodes.forEach(node => db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(node.id, JSON.stringify(node)));
-            if (activated) db.transaction(() => activateSubjectBinding(db, {cutoverRevision: 'cutover-fixture', at: 1}))();
 
             return {db: {storage: {db}}};
         },
@@ -471,12 +469,8 @@ test.describe('computedGoldenPathRouting — community-multiplier internal-autho
         } = await import('../../../../../../ai/services/graph/computedGoldenPathRouting.mjs'));
     });
 
-    test('readInternalAuthorLogins reads the plane\'s members as bare logins, former logins included while the cutover is dormant', () => {
+    test('readInternalAuthorLogins reads the plane\'s members as bare logins including former logins', () => {
         expect([...readInternalAuthorLogins(graphOf(members))]).toEqual(['their-agent', 'their-old-handle', 'owner-login']);
-    });
-
-    test('readInternalAuthorLogins: after the cutover a former login confers no member weight (#1814)', () => {
-        expect([...readInternalAuthorLogins(graphOf(members, {activated: true}))]).toEqual(['their-agent', 'owner-login']);
     });
 
     test('readInternalAuthorLogins answers an empty set and notifies onError when the plane cannot be read', () => {

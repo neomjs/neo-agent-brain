@@ -116,14 +116,13 @@ async function bootFleet({
             tenantFamilyRosterPath : rosterFile
         },
         fleet: {
-            agentsRoot                   : agentsDir,
-            cockpitOrigins               : ['http://localhost:8080', 'http://127.0.0.1:8080'],
-            dataDir                      : fleetDir,
-            identityPublicationSignerFile: '',
-            planeBase                    : '',
-            planeInternalHosts           : [],
-            port                         : 8083,
-            wakeSelfBase                 : ''
+            agentsRoot        : agentsDir,
+            cockpitOrigins    : ['http://localhost:8080', 'http://127.0.0.1:8080'],
+            dataDir           : fleetDir,
+            planeBase         : '',
+            planeInternalHosts: [],
+            port              : 8083,
+            wakeSelfBase      : ''
         },
         mcpHttpHost  : '127.0.0.1',
         mcpListenHost: '127.0.0.1',

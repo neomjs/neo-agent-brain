@@ -1,12 +1,12 @@
-import BaseServer                        from '../BaseServer.mjs';
-import aiConfig                          from './config.mjs';
-import logger                            from './logger.mjs';
-import HealthService                     from '../../../services/github-workflow/HealthService.mjs';
-import RepositoryService                 from '../../../services/github-workflow/RepositoryService.mjs';
-import SyncService                       from '../../../services/github-workflow/SyncService.mjs';
-import {createGitHubToolService}         from './toolService.mjs';
-import {createIdentityPublicationClient} from '../../../services/shared/identityPublicationClient.mjs';
-import {readTenantFamilyRosterSource}    from '../../../services/graph/tenantFamilyRoster.mjs';
+import BaseServer                     from '../BaseServer.mjs';
+import aiConfig                       from './config.mjs';
+import logger                         from './logger.mjs';
+import HealthService                  from '../../../services/github-workflow/HealthService.mjs';
+import RepositoryService              from '../../../services/github-workflow/RepositoryService.mjs';
+import SyncService                    from '../../../services/github-workflow/SyncService.mjs';
+import {createGitHubToolService}      from './toolService.mjs';
+import {createIdentityTrustClient}    from '../../../services/shared/identityTrustClient.mjs';
+import {readTenantFamilyRosterSource} from '../../../services/graph/tenantFamilyRoster.mjs';
 import {normalizeAgentIdentity, normalizeSeatPlaneTarget, normalizeSecureMcpEndpoint, planeMcpResources}
     from '../../../services/fleet/mcpWireParsing.mjs';
 
@@ -35,14 +35,10 @@ class Server extends BaseServer {
     aiConfig = aiConfig
     logger   = logger
 
-    /** @member {Object|null} identityPublicationClient One Server-owned, explicitly bound MC reader. */
-    identityPublicationClient = null;
-    /** @member {Promise|null} identityPublicationClosing Shared close barrier for this reader epoch. @private */
-    identityPublicationClosing = null;
-    /** @member {Promise|null} identityPublicationConnection Observed optional proof, never a server boot dependency. @private */
-    identityPublicationConnection = null;
-    /** @member {Object} identityPublicationState Connection/refusal state, never retained family history. */
-    identityPublicationState = familySourceUnavailable('family-source-uninitialized');
+    /** @member {Object|null} identityTrustClient One Server-owned, explicitly bound MC trust reader. */
+    identityTrustClient = null;
+    /** @member {Promise|null} identityTrustClosing Shared close barrier for this reader epoch. @private */
+    identityTrustClosing = null;
     /** @member {Object|null} familyToolService Per-Server dispatch registry with this reader's lifetime. @private */
     familyToolService = null;
 
@@ -104,15 +100,13 @@ class Server extends BaseServer {
     }
 
     /**
-     * @summary Fetches the current authenticated viewer, then constructs its independently bound MC reader.
-     * GitHub startup does not await the optional family connection. The fresh API response owns
-     * expected identity; neither a stale viewer cache nor local RequestContext proves a remote caller.
+     * @summary Fetches the current authenticated viewer, then constructs its independently bound MC trust reader.
+     * GitHub startup does not await the optional connection. The fresh API response owns expected identity.
      * @param {Object} health
      */
     async afterHealthcheck(health) {
-        await this.closeIdentityPublicationClient();
+        await this.closeIdentityTrustClient();
         if (this.isDestroying || this.isDestroyed) return;
-        this.identityPublicationState = familySourceUnavailable('family-source-viewer-unavailable');
         if (health?.status === 'unhealthy') return;
 
         const permission = await RepositoryService.fetchAndCacheViewerPermission();
@@ -123,72 +117,31 @@ class Server extends BaseServer {
         const expectedTarget = normalizeSeatPlaneTarget(this.aiConfig.seat.planeTarget),
               endpoint       = normalizeSecureMcpEndpoint(this.aiConfig.seat.planeBase);
         if (!expectedTarget || !endpoint || !this.aiConfig.seat.planeBearer.trim()) {
-            this.identityPublicationState = familySourceUnavailable('family-source-configuration-unavailable');
             return;
         }
         try {
-            this.identityPublicationClosing = null;
-            const client = this.identityPublicationClient = createIdentityPublicationClient({
+            this.identityTrustClosing = null;
+            const client = this.identityTrustClient = createIdentityTrustClient({
                 baseUrl   : planeMcpResources(endpoint)['memory-core'].url,
                 credential: this.aiConfig.seat.planeBearer,
                 expectedIdentity,
                 expectedTarget
             });
-            this.identityPublicationState = familySourceUnavailable('family-source-connecting');
-            this.identityPublicationConnection = this.observeIdentityPublicationClient(client);
+            client.connect().catch(() => {});
         } catch {
-            await this.closeIdentityPublicationClient();
-            if (!this.isDestroying && !this.isDestroyed) {
-                this.identityPublicationState = familySourceUnavailable('family-source-unavailable');
-            }
-        }
-    }
-
-    /**
-     * @summary Observes a reader's proof without holding the ordinary GitHub transport.
-     * Family reads await the client's shared initialization themselves. A retired reader's late
-     * completion cannot overwrite its successor or resurrect a destroyed Server.
-     * @param {Object} client This Server's newly constructed reader.
-     * @returns {Promise<Object>} Connection or bounded refusal state, including teardown failure.
-     */
-    async observeIdentityPublicationClient(client) {
-        try {
-            const state = await client.connect();
-            if (this.identityPublicationClient === client && !this.isDestroying && !this.isDestroyed) {
-                this.identityPublicationState = state;
-            }
-            return state;
-        } catch {
-            if (this.identityPublicationClient !== client || this.isDestroying || this.isDestroyed) {
-                return familySourceUnavailable('family-source-closed');
-            }
-            try {await this.closeIdentityPublicationClient();} catch {}
-            const state = familySourceUnavailable('family-source-unavailable');
-            if (!this.identityPublicationClient && !this.isDestroying && !this.isDestroyed) {
-                this.identityPublicationState = state;
-            }
-            return state;
+            await this.closeIdentityTrustClient();
         }
     }
 
     /** @summary Supplies live graph-backed author trust tiers from Memory Core, or `null` when unavailable. @returns {Promise<Map<String, String>|null>} */
     async readTrustByLogin() {
-        if (this.isDestroying || this.isDestroyed || !this.identityPublicationClient) return null;
-        return this.identityPublicationClient.readIdentityTrustByLogin();
-    }
-
-    /** @summary Supplies a fresh qualified observation to family consumers without caching history. @returns {Promise<Object>} */
-    async readIdentityPublicationSnapshot() {
-        if (this.isDestroying || this.isDestroyed) return familySourceUnavailable('family-source-closed');
-        return this.identityPublicationClient
-            ? this.identityPublicationClient.readSnapshot()
-            : this.identityPublicationState;
+        if (this.isDestroying || this.isDestroyed || !this.identityTrustClient) return null;
+        return this.identityTrustClient.readIdentityTrustByLogin();
     }
 
     /**
      * @summary Supplies one fresh Option D tenant-roster source for GitHub family decisions.
-     * Always reads `this.aiConfig.auth.tenantFamilyRosterPath` at decision time and never falls
-     * back to the legacy `identityPublicationClient` snapshot payload.
+     * Always reads `this.aiConfig.auth.tenantFamilyRosterPath` at decision time.
      * @returns {Promise<Object>} One fresh tenant-roster source or named unavailability.
      */
     async readFamilySourceForViewer() {
@@ -196,23 +149,21 @@ class Server extends BaseServer {
         return readTenantFamilyRosterSource({aiConfig: this.aiConfig});
     }
 
-    /** @summary Detaches the owned reader before awaiting its terminal resource barrier. @returns {Promise<void>} */
-    closeIdentityPublicationClient() {
-        const client = this.identityPublicationClient;
-        this.identityPublicationClient = null;
-        this.identityPublicationConnection = null;
-        this.identityPublicationState = familySourceUnavailable('family-source-closed');
-        this.identityPublicationClosing ??= (async () => {
+    /** @summary Detaches the owned trust reader before awaiting its terminal resource barrier. @returns {Promise<void>} */
+    closeIdentityTrustClient() {
+        const client = this.identityTrustClient;
+        this.identityTrustClient = null;
+        this.identityTrustClosing ??= (async () => {
             if (client) {
                 try {await client.close();} finally {client.destroy();}
             }
         })();
-        return this.identityPublicationClosing;
+        return this.identityTrustClosing;
     }
 
     /** @summary Retires the optional reader with its Server owner. @param {...*} args */
     destroy(...args) {
-        this.closeIdentityPublicationClient().catch(() => {});
+        this.closeIdentityTrustClient().catch(() => {});
         this.familyToolService?.destroy();
         this.familyToolService = null;
         super.destroy(...args);

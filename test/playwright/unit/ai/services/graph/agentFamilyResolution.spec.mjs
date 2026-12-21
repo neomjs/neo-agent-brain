@@ -15,9 +15,8 @@ import {
     resolveResidentFamily,
     resolveReviewerFamily
 } from '../../../../../../ai/services/graph/agentFamilyResolution.mjs';
-import {IDENTITIES}                                               from '../../../../../../ai/graph/identityRoots.mjs';
-import {migrateResident}                                          from '../../../../../../ai/graph/identityRootsMigration.mjs';
-import {identityFamilyComparisonKey, isIdentityPublicationFamily} from '../../../../../../ai/services/shared/identityPublicationOperation.mjs';
+import {IDENTITIES}      from '../../../../../../ai/graph/identityRoots.mjs';
+import {migrateResident} from '../../../../../../ai/graph/identityRootsMigration.mjs';
 
 /**
  * Compatibility coverage for legacy family readers while admitted-source consumers migrate.
@@ -25,17 +24,6 @@ import {identityFamilyComparisonKey, isIdentityPublicationFamily} from '../../..
  * reviewed founding input rather than a field an era backfill may silently retire.
  */
 test.describe('ai/services/graph/agentFamilyResolution — hydration-index family reads', () => {
-    test('the reviewed founding catalog contains no distinct labels with the same comparison key', () => {
-        const labels = IDENTITIES.filter(row => row.type === 'AgentIdentity' && row.properties?.accountType === 'agent')
-            .map(row => row.properties.modelFamily), known = new Map();
-        expect(labels.length).toBeGreaterThan(0);
-        for (const label of labels) {
-            expect(isIdentityPublicationFamily(label)).toBe(true);
-            const key = identityFamilyComparisonKey(label);
-            if (known.has(key)) expect(label).toBe(known.get(key));
-            else known.set(key, label);
-        }
-    });
     test('#17702 pure consumers import without bootstrapping Neo or AiConfig', () => {
         const child = spawnSync(process.execPath, ['--input-type=module', '--eval', [
             'await import("./ai/services/graph/agentFamilyResolution.mjs");',

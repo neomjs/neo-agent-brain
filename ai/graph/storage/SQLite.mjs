@@ -2,8 +2,6 @@ import Base                                           from './Base.mjs';
 import { SQLITE_IN_CLAUSE_BATCH_SIZE }                from './constants.mjs';
 import { ensureIndexes }                              from './ensureIndexes.mjs';
 import { isDisposableStorePath, isTestRunnerContext } from '../../services/shared/storeWriteGuard.mjs';
-import {assertIdentityPublicationAbsent, assertOrdinaryGraphMutation, IDENTITY_PUBLICATION_CENSUS_INDEXES}
-    from '../identityPublicationProtection.mjs';
 
 const GRAPH_SCHEMA_VERSION                   = 1;
 const GRAPH_SCHEMA_VERSION_ID                = 'graph';
@@ -208,7 +206,7 @@ class SQLite extends Base {
         `);
 
         this.migrateLegacyGraphColumns();
-        ensureIndexes(this.db, [...GRAPH_INDEXES, ...IDENTITY_PUBLICATION_CENSUS_INDEXES]);
+        ensureIndexes(this.db, GRAPH_INDEXES);
 
         // The Delta Log Hardware Mechanism mimicking Global Broadcast matrices securely natively without network payloads cleanly!
         this.db.exec(`
@@ -440,7 +438,7 @@ class SQLite extends Base {
     }
 
     /**
-     * @summary Resets graph schema only under the maintenance gate and without durable publication state.
+     * @summary Resets graph schema only under the explicit maintenance gate.
      * @param {String} reason Operator-facing reset reason.
      * @protected
      */
@@ -453,8 +451,6 @@ class SQLite extends Base {
         }
 
         this.db.transaction(() => {
-            assertIdentityPublicationAbsent(this.db);
-
             console.warn(
                 `[SQLite] ${GRAPH_SCHEMA_WIPE_ENV}=true; resetting graph schema at ` +
                 `${this.dbPath || ':memory:'}. Reason: ${reason}`
@@ -579,7 +575,6 @@ class SQLite extends Base {
                     throw new Error(`SQLite graph node writes require a non-empty string id. Received: ${String(nodeData.id)}`);
                 }
 
-                assertOrdinaryGraphMutation(this.db, {table: 'Nodes', id: nodeData.id, record: nodeData});
                 stmt.run(nodeData.id, nodeData.properties?.userId || null, JSON.stringify(nodeData));
             }
         });
@@ -639,7 +634,6 @@ class SQLite extends Base {
         if (!path) return false;
 
         return this.db.transaction(() => {
-            assertOrdinaryGraphMutation(this.db, {table, id});
             return narrowWriteResult(this.db.prepare(`
                 UPDATE ${table}
                 SET   data = json_set(data, '${path}', ?)
@@ -667,7 +661,6 @@ class SQLite extends Base {
         if (!path) return false;
 
         return this.db.transaction(() => {
-            assertOrdinaryGraphMutation(this.db, {table, id});
             return narrowWriteResult(this.db.prepare(`
                 UPDATE ${table}
                 SET   data = json_set(data, '${path}', ?)
@@ -698,7 +691,6 @@ class SQLite extends Base {
                 updated = [];
 
             for (const id of ids) {
-                assertOrdinaryGraphMutation(this.db, {table, id});
                 if (narrowWriteResult(stmt.run(value, id))) updated.push(id);
             }
 
@@ -735,7 +727,6 @@ class SQLite extends Base {
                     type      : isRecord ? edge.get('type') : edge.type,
                     properties: isRecord ? edge.get('properties') : edge.properties
                 };
-                assertOrdinaryGraphMutation(this.db, {table: 'Edges', id: edgeData.id, record: edgeData});
                 stmt.run(edgeData.id, edgeData.properties?.userId || null, edgeData.source, edgeData.target, edgeData.type || null, JSON.stringify(edgeData));
             }
         });
@@ -758,7 +749,6 @@ class SQLite extends Base {
             let removedNodes = 0;
             for (const node of nodesList) {
                 let resolvedId = typeof node === 'object' ? node.id : node;
-                assertOrdinaryGraphMutation(this.db, {table: 'Nodes', id: resolvedId, remove: true});
                 removedNodes += stmt.run(resolvedId).changes;
             }
             return removedNodes;
@@ -814,7 +804,6 @@ class SQLite extends Base {
                 ? Number(requiredPropertyValue)
                 : requiredPropertyValue,
             result        = this.db.transaction(() => {
-                assertOrdinaryGraphMutation(this.db, {table: 'Nodes', id: nodeId, remove: true});
                 return requiredPropertyPath == null
                     ? statement.run(nodeId)
                     : statement.run(nodeId, requiredPropertyPath, propertyValue);
@@ -836,7 +825,6 @@ class SQLite extends Base {
         const removeMany = this.db.transaction((edgesList) => {
             for (const edge of edgesList) {
                 let resolvedId = typeof edge === 'object' ? edge.id : edge;
-                assertOrdinaryGraphMutation(this.db, {table: 'Edges', id: resolvedId, remove: true});
                 stmt.run(resolvedId);
             }
         });
@@ -868,16 +856,6 @@ class SQLite extends Base {
 
         const batchCommit = this.db.transaction((logs) => {
             let removedNodes = 0;
-            for (const {type, mutation} of logs) {
-                const table = type === 'nodes' ? 'Nodes' : type === 'edges' ? 'Edges' : null;
-                if (!table) continue;
-                for (const record of mutation.addedItems || []) {
-                    assertOrdinaryGraphMutation(this.db, {table, id: record.id, record});
-                }
-                for (const record of mutation.removedItems || []) {
-                    assertOrdinaryGraphMutation(this.db, {table, id: record.id, remove: true});
-                }
-            }
             for (const trace of logs) {
                 const storeType = trace.type;
                 const mutation  = trace.mutation;
@@ -905,8 +883,7 @@ class SQLite extends Base {
     }
 
     /**
-     * @summary Clears ordinary disposable graph rows only when publication history and its fence are absent.
-     * This raw owner has no served plane identity; publication-bearing graphs require qualified truncation.
+     * @summary Clears disposable graph rows inside one physical transaction.
      */
     clear() {
         if (!this.db) return;
@@ -922,7 +899,6 @@ class SQLite extends Base {
         }
 
         this.db.transaction(() => {
-            assertIdentityPublicationAbsent(this.db);
             this.db.exec('DELETE FROM Edges');
             this.db.exec('DELETE FROM Nodes');
         }).immediate();

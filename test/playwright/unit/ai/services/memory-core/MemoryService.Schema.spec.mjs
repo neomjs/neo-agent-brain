@@ -22,7 +22,6 @@ import {TRUST_TIERS, TRUST_TIER_ORDER} from '../../../../../../ai/graph/trustTie
 import MemoryService                   from '../../../../../../ai/services/memory-core/MemoryService.mjs';
 import StorageRouter                   from '../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
 import RequestContextService           from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
-import {activateSubjectBinding}        from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 import {drainMemoryWal}                from './util.mjs';
 
 /**
@@ -223,8 +222,8 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
 
         let originals;
 
-        /** Points GraphService at a physical connection whose activation the arm decides; the graph holds the roster and the reclaimed node. */
-        function useGraph({activated}) {
+        /** Points GraphService at a physical connection holding the roster and the reclaimed node. */
+        function useGraph() {
             const sqlite = new Database(':memory:');
             sqlite.exec('CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL); CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, \'$.label\'));');
             const insert = sqlite.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)');
@@ -242,8 +241,6 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
                 properties: reclaimed.properties
             }));
 
-            if (activated) sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-fixture', at: 1}))();
-
             GraphService.db                    = {storage: {db: sqlite}, nodes: new Map()};
             GraphService.getNodeRecord         = ({id}) => id === reclaimed.id ? reclaimed : (IDENTITIES.find(identity => identity.id === id) ?? null);
             GraphService.listNodeRecordsByType = () => ({records: []});
@@ -257,8 +254,8 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
             Object.assign(GraphService, originals);
         });
 
-        test('while dormant, every formerLogins alias resolves to its owning resident ahead of a reclaimed spelling', () => {
-            useGraph({activated: false});
+        test('every formerLogins alias resolves to its owning resident ahead of a reclaimed spelling', () => {
+            useGraph();
 
             expect(resolve('@neo-gemini-julia')).toBe(TRUST_TIERS.PEER_TRUSTED);
             expect(resolve('@neo-gemini-maryam')).toBe(TRUST_TIERS.PEER_TRUSTED);
@@ -267,17 +264,7 @@ test.describe('MemoryService — AGENT_MEMORY Schema (#10620)', () => {
             }
         });
 
-        test('after the cutover, the exact node comes first and a former spelling confers no tier', () => {
-            useGraph({activated: true});
-
-            expect(resolve('@neo-gemini-julia')).toBe(TRUST_TIERS.PEER_TRUSTED);
-            expect(resolve('@neo-gpt')).toBe(TRUST_TIERS.INTERNAL_AUTHORED);
-            for (const formerLogin of FORMER_LOGINS.filter(login => login.replace(/^@/, '') !== 'neo-gpt')) {
-                expect(resolve(formerLogin), `formerLogin ${formerLogin}`).toBe(TRUST_TIERS.UNCLASSIFIED);
-            }
-        });
-
-        test('an unreadable activation confers no former tier, never the dormant answer', () => {
+        test('an unavailable graph confers no former tier', () => {
             GraphService.db = null;
 
             expect(resolve('@neo-gemini-julia')).toBe(TRUST_TIERS.UNCLASSIFIED);

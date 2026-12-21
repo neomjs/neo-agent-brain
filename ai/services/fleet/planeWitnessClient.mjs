@@ -17,8 +17,8 @@
  * run (the target endpoint and the consented file).
  */
 
-import {Client}                        from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {Client}                                                                       from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport}                                                from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {PLANE_MEMORY_CORE_PATH, normalizeSecureMcpEndpoint, readMcpToolResultPayload} from './mcpWireParsing.mjs';
 
 /**
@@ -135,17 +135,6 @@ export function createPlaneWitnessClient({endpoint, credential = '', timeoutMs =
          * @returns {Promise<{count: Number, results: Object[]}>}
          */
         recall: ({query, limit}) => callTool('query_raw_memories', {query, nResults: limit}),
-        /**
-         * @summary Reads Memory Core's current class-9 identity publication lineage witness.
-         * @returns {Promise<Object>} Lineage state `{state, target?, issuer?, reservation?, head?, fingerprint?, code?}`.
-         */
-        publicationLineage: () => callTool('get_identity_publication_lineage', {}),
-        /**
-         * @summary Reads Memory Core's identity publication snapshot: class 9 is complete only when its founding
-         * digest and source revision match the setup input, since lineage stays healthy through a founding refusal.
-         * @returns {Promise<Object>} The snapshot, or the plane's named refusal.
-         */
-        publicationSnapshot: () => callTool('get_identity_publication_snapshot', {}),
         async close() {
             const candidate = session;
 

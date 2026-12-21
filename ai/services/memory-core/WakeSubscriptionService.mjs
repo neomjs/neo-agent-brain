@@ -12,7 +12,7 @@ import WebhookDeliveryService                                                   
 import {DELIVERABLE_HARNESS_TARGET, PULL_HARNESS_TARGET, wakeRouteWithdrawalReasonFor}          from '../../daemons/wake/buildReceiverManifest.mjs';
 import {buildWakeDigest, getHighestWakePriority}                                                from '../../daemons/wake/wakeDigestBuilder.mjs';
 import {SESSION_ROTATE_TRIGGER}                                                                 from '../../daemons/wake/sessionRotation.mjs';
-import {hasDeliverableWakeRoute}                                                              from '../../daemons/wake/seatSleep.mjs';
+import {hasDeliverableWakeRoute}                                                                from '../../daemons/wake/seatSleep.mjs';
 import {describeSeatWakeHold, readSleepingSeatsProjection}                                      from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
@@ -1155,13 +1155,12 @@ class WakeSubscriptionService extends Base {
 
     /**
      * @summary Reads live member `AgentIdentity` nodes for the liveness projection (authoritative,
-     * runtime-mutable `participationStatus`), optionally filtered by current admitted model family
-     * from one coherent qualified observation + protected `SubjectBinding`. Uses the same
-     * `json_extract($.label)` SQLite pattern as the presence reads so the projection reflects the
-     * durable node row, not a possibly-stripped in-memory cache stub, and applies
-     * {@link isMemberIdentityNode} so nodes without a member `accountType` are excluded.
+     * runtime-mutable `participationStatus`), optionally filtered by current model family from the
+     * tenant family roster. Uses the same `json_extract($.label)` SQLite pattern as the presence reads
+     * so the projection reflects the durable node row, not a possibly-stripped in-memory cache stub,
+     * and applies {@link isMemberIdentityNode} so nodes without a member `accountType` are excluded.
      * @param {String} [family] Optional model-family filter.
-     * @param {Object} [familyResolver] Prebuilt coherent {@link createAdmittedIdentityFamilyResolver}.
+     * @param {Object} [familyResolver] Prebuilt {@link createTenantFamilyResolver}.
      * @returns {Object[]} Parsed member AgentIdentity node objects.
      * @protected
      */
@@ -2920,7 +2919,7 @@ class WakeSubscriptionService extends Base {
      */
     async _deliverSettlements(owner, batches) {
         const subscriptions = this._getActiveWebhookWakeSubscriptions(owner);
-        let settledRoutes = 0;
+        let   settledRoutes = 0;
 
         for (const subscription of subscriptions) {
             const deliveryTarget = {

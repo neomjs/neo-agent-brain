@@ -48,8 +48,8 @@ test('proves identity and both target fields before content, retaining a detache
     try {
         expect(await client.init({expectedIdentity: identity, expectedTarget: supplied})).toMatchObject({ok: true});
         supplied.dataRoot = '/changed-after-init';
-        expect(await client.callTool('get_identity_publication_snapshot')).toEqual({read: true});
-        expect(calls.map(call => call.name)).toEqual(['connect', 'list_permissions', 'healthcheck', 'get_identity_publication_snapshot']);
+        expect(await client.callTool('who_is_online')).toEqual({read: true});
+        expect(calls.map(call => call.name)).toEqual(['connect', 'list_permissions', 'healthcheck', 'who_is_online']);
         expect(calls[2].args).toEqual({scope: 'plane'});
     } finally {await client.close();}
 });
@@ -79,8 +79,8 @@ test('a reconnect re-proves the original root before any replay', async () => {
     }});
     try {
         expect(await client.init({expectedIdentity: identity, expectedTarget: target})).toMatchObject({ok: true});
-        await expect(client.callTool('get_identity_publication_snapshot')).rejects.toMatchObject({planeBlockerCode: 'plane-binding-unavailable'});
-        expect(calls.filter(call => call.name === 'get_identity_publication_snapshot')).toHaveLength(1);
+        await expect(client.callTool('who_is_online')).rejects.toMatchObject({planeBlockerCode: 'plane-binding-unavailable'});
+        expect(calls.filter(call => call.name === 'who_is_online')).toHaveLength(1);
         expect(calls.filter(call => call.name === 'healthcheck')).toHaveLength(2);
     } finally {await client.close();}
 });
@@ -90,7 +90,7 @@ test('rotation to another root refuses while the prior proven session keeps serv
     try {
         expect(await client.init({expectedIdentity: identity, expectedTarget: target})).toMatchObject({ok: true});
         expect(await client.rotate({credential: 'successor-token'})).toMatchObject({ok: false, blockerCode: 'plane-binding-unavailable'});
-        expect(await client.callTool('get_identity_publication_snapshot')).toEqual({read: true});
+        expect(await client.callTool('who_is_online')).toEqual({read: true});
         expect(calls.at(-1).ordinal).toBe(0);
         expect(sessions[1]).toMatchObject({terminated: 1, closed: 1});
     } finally {await client.close();}
@@ -108,5 +108,5 @@ test('terminal close wins while target proof is awaiting its response', async ()
     expect(await initializing).toMatchObject({ok: false});
     await closing;
     expect(sessions[0]).toMatchObject({terminated: 1, closed: 1});
-    await expect(client.callTool('get_identity_publication_snapshot')).rejects.toThrow('not initialized');
+    await expect(client.callTool('who_is_online')).rejects.toThrow('not initialized');
 });

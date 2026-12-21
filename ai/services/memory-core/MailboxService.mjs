@@ -53,7 +53,6 @@ import {normalizeAgentIdentityNodeId}                             from '../../gr
 import {SQLITE_IN_CLAUSE_BATCH_SIZE}                              from '../../graph/storage/constants.mjs';
 import {createTenantFamilyResolver, readTenantFamilyRosterSource} from '../graph/tenantFamilyRoster.mjs';
 import {getMissingMemoryWalLeaves}                                from './helpers/memoryWalStore.mjs';
-import {isSubjectSelectionActive}                                 from './helpers/subjectBinding.mjs';
 import {sunsetProperties, writerStamp}                            from '../../daemons/wake/sunsetReceipt.mjs';
 import {
     buildUnreadMailboxSnapshotQueries,
@@ -724,14 +723,10 @@ function getCanonicalTaskAssigneeForTarget(target, db = GraphService.requireDb('
 }
 
 /**
- * @summary Enumerates bounded legacy storage spellings equivalent to one direct identity.
- *
- * Until the cutover activates selection by subject, a former login also stands for its renamed
- * identity, both ways. After it, a former spelling is nobody's but its own node's: the rename
- * migrations re-keyed the stored rows, so no history is stranded.
+ * @summary Enumerates bounded legacy storage spellings equivalent to one direct identity,
+ * including former logins mapped onto its renamed identity.
  * @param {*} identity Direct identity or mailbox sentinel.
  * @returns {Array<*>} De-duplicated values suitable for SQLite `IN (...)` predicates.
- * @throws {Error} `SUBJECT_BINDING_UNAVAILABLE` when the activation cannot be read for a direct identity.
  * @private
  */
 function getMailboxIdentityStorageVariants(identity, {nodes = null} = {}) {
@@ -739,8 +734,7 @@ function getMailboxIdentityStorageVariants(identity, {nodes = null} = {}) {
         normalized                = normalizeMailboxIdentityForComparison(identity),
         direct                    = typeof normalized === 'string' && normalized.startsWith('@') && !normalized.includes(':'),
         sqlite                    = GraphService.db?.storage?.db,
-        former                    = direct && !isSubjectSelectionActive(sqlite),
-        {canonical, formerLogins} = former
+        {canonical, formerLogins} = direct
             ? resolveGraphIdentityStorageParts(sqlite, normalized, nodes !== null ? {nodes} : {})
             : {canonical: normalized, formerLogins: []};
     if (!direct) {
@@ -777,16 +771,13 @@ function hasGraphNode(db, id) {
  *
  * Resolution policy:
  * - `'AGENT:*'` and `role:` / `human:` prefixes pass through unchanged.
- * - Once the cutover has activated selection by subject, a former login is provenance only: an exact
- *   canonical id addresses its own node, so a reclaimed login's new identity keeps its own mail, and
- *   a former spelling without a node of its own no longer redirects. Before that, a former-login
- *   alias resolves first, as it always has.
+ * - Former-login aliases resolve to their current renamed identity node when present.
  * - Targets that already match a registered graph node ID pass through.
  * - `AGENT:<family>/<model>` patterns resolve to the single AgentIdentity node whose current
- *   admitted family (from one coherent MC family snapshot joined through the protected
- *   `SubjectBinding` relation) matches `'<family>'` and `accountType === 'agent'` when the match is
- *   unambiguous; reject when zero or more-than-one candidate matches, and fail closed by code when
- *   the admitted family source is unavailable. No static roster or flat-property fallback exists.
+ *   family (from the tenant family roster) matches `'<family>'` and `accountType === 'agent'`
+ *   when the match is unambiguous; reject when zero or more-than-one candidate matches, and fail
+ *   closed by code when the tenant family roster is unavailable. No static roster or flat-property
+ *   fallback exists.
  * - All other unresolvable forms reject with a clear error naming both the original
  *   and normalized values.
  *
@@ -795,13 +786,13 @@ function hasGraphNode(db, id) {
  *   Needed for alias-resolve on `AGENT:<family>/<model>` patterns and for error messaging.
  * @param {Object} [db] Graph database facade.
  * @param {Object} [options]
- * @param {Function} [options.readFamilySource] Qualified MC family observation reader.
+ * @param {Function} [options.readFamilySource] Tenant family roster source reader.
  * @param {Number} [options.observedAt=Date.now()] Evaluation timestamp.
  * @param {Function} [options.onFormerAlias] Optional callback receiving the resolved former-login alias.
  * @returns {String} A canonical target guaranteed to resolve to an existing graph node
  *   OR the `'AGENT:*'` broadcast sentinel OR a `role:` / `human:` prefixed target.
  * @throws {Error} When the target neither matches a registered AgentIdentity node nor
- *   resolves unambiguously via known alias patterns, or when the admitted family source is unavailable.
+ *   resolves unambiguously via known alias patterns, or when the tenant family roster is unavailable.
  * @private
  */
 function validateMailboxTarget(
@@ -823,12 +814,7 @@ function validateMailboxTarget(
     // validator focuses on the @<identity> + AGENT:<family>/<model> failure surface.
     if (normalizedTo.startsWith('role:') || normalizedTo.startsWith('human:')) return normalizedTo;
 
-    // an unreadable activation throws by name instead of reading as dormant, alias-first addressing
-    const active = isSubjectSelectionActive(db.storage?.db);
-
-    if (active && hasGraphNode(db, normalizedTo)) return normalizedTo;
-
-    const formerAlias = active ? null : resolveGraphFormerLoginAlias(db.storage?.db, [originalTo, normalizedTo]);
+    const formerAlias = resolveGraphFormerLoginAlias(db.storage?.db, [originalTo, normalizedTo]);
     if (formerAlias && hasGraphNode(db, formerAlias.id)) {
         onFormerAlias?.(formerAlias);
         return formerAlias.id;
@@ -838,10 +824,9 @@ function validateMailboxTarget(
     // that exist in WAL but have not reached this connection's in-memory cache yet.
     if (hasGraphNode(db, normalizedTo)) return normalizedTo;
 
-    // Attempt alias resolution: AGENT:<family>/<model> → AgentIdentity whose current admitted
-    // family matches `<family>` from one coherent qualified observation + protected SubjectBinding.
-    // Looks at the ORIGINAL caller-supplied value to preserve the `AGENT:` prefix that normalize
-    // already stripped. Never falls back to identityRoots or flat node family properties.
+    // Attempt alias resolution: AGENT:<family>/<model> → AgentIdentity whose current tenant
+    // family matches `<family>`. Looks at the ORIGINAL caller-supplied value to preserve the
+    // `AGENT:` prefix that normalize already stripped. Never falls back to identityRoots or flat node family properties.
     if (typeof originalTo === 'string' && originalTo.startsWith('AGENT:') && originalTo !== 'AGENT:*') {
         const aliasPart = originalTo.slice('AGENT:'.length);
         const slashIdx  = aliasPart.indexOf('/');
@@ -4629,11 +4614,10 @@ class MailboxService extends Base {
         const normalizedSince = resolveSinceInstant(since, 'MailboxService.listMessages');
 
         const
-            me        = normalizeMailboxIdentityForComparison(boundIdentity),
-            rawTarget = normalizeMailboxIdentityForComparison(to || me),
-            // a former login names its renamed identity only until the cutover activates selection by subject
+            me                      = normalizeMailboxIdentityForComparison(boundIdentity),
+            rawTarget               = normalizeMailboxIdentityForComparison(to || me),
             aliasDb                 = GraphService.db?.storage?.db,
-            formerLogins            = Boolean(to || fromIdentity) && !isSubjectSelectionActive(aliasDb),
+            formerLogins            = Boolean(to || fromIdentity),
             identityNodes           = formerLogins && typeof aliasDb?.prepare === 'function' ? readAgentIdentityNodes(aliasDb) : null,
             toAlias                 = to && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawTarget, {nodes: identityNodes}) : null,
             target                  = toAlias?.id ?? rawTarget,

@@ -31,11 +31,6 @@ import {buildOutputZodSchema, toOpenApiJsonSchema} from '../../../../../../ai/mc
 import {collisionPreventionTag} from '../../../../../../ai/services/shared/a2aCollisionTags.mjs';
 // Pure as well: identity normalization only.
 import {admissionWhere}         from '../../../../../../ai/services/memory-core/helpers/messageAdmission.mjs';
-// Pure as well: SQL over the connection it is handed.
-import {
-    SUBJECT_BINDING_ACTIVATION_TABLE,
-    activateSubjectBinding
-} from '../../../../../../ai/services/memory-core/helpers/subjectBinding.mjs';
 // Pure as well: storage constants only.
 import {SQLITE_IN_CLAUSE_BATCH_SIZE} from '../../../../../../ai/graph/storage/constants.mjs';
 
@@ -3059,112 +3054,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                 notice      : '@neo-fable resolved to @neo-fable-mnemosyne (Mnemosyne)'
             }
         });
-    });
-
-    test('once activated, an exact canonical id keeps its own mail before a former-login alias', async () => {
-        const sqlite = GraphService.db.storage.db;
-
-        GraphService.upsertNode({id: '@neo-fable-mnemosyne', type: 'AgentIdentity', name: 'Mnemosyne',
-            properties: {accountType: 'agent', githubLogin: '@neo-fable-mnemosyne', formerLogins: ['@neo-fable']}});
-        // A newcomer whose login reclaimed the former spelling
-        GraphService.upsertNode({id: '@neo-fable', type: 'AgentIdentity', name: 'Newcomer', properties: {accountType: 'agent'}});
-
-        for (const [grantor, grantee] of [['@neo-fable', '@alice'], ['@alice', '@neo-fable'], ['@neo-fable-mnemosyne', '@alice'], ['@alice', '@neo-fable-mnemosyne']]) {
-            await RequestContextService.run({agentIdentityNodeId: grantor}, () => PermissionService.grantPermission({to: grantee, scope: 'CAN_REPLY_TO'}));
-        }
-
-        const send = () => RequestContextService.run({agentIdentityNodeId: '@alice'},
-            () => MailboxService.addMessage({to: '@neo-fable', subject: 'exact or alias', body: 'routing probe'}));
-
-        try {
-            // Dormant: the former-login alias still resolves first
-            expect((await send()).resolvedRecipientAlias?.id).toBe('@neo-fable-mnemosyne');
-
-            sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-fixture', at: 1}))();
-
-            // Active: the exact id addresses the newcomer, with no alias rewriting
-            const active = await send();
-            expect(active.status).toBe('sent');
-            expect(active.resolvedRecipientAlias).toBeUndefined();
-
-            const newcomerInbox = await RequestContextService.run({agentIdentityNodeId: '@neo-fable'},
-                () => MailboxService.listMessages({box: 'inbox', status: 'all'}));
-            expect(newcomerInbox.messages.map(message => message.to)).toContain('@neo-fable');
-
-            // An activation the graph cannot read refuses by name, never the dormant alias-first resolution
-            sqlite.exec(`DROP TABLE ${SUBJECT_BINDING_ACTIVATION_TABLE}`);
-            sqlite.exec(`CREATE TABLE ${SUBJECT_BINDING_ACTIVATION_TABLE} (gate TEXT PRIMARY KEY, cutoverRevision TEXT, activatedAt INTEGER)`);
-            sqlite.prepare(`INSERT INTO ${SUBJECT_BINDING_ACTIVATION_TABLE} VALUES ('acting-identity', '', 1)`).run();
-            await expect(send()).rejects.toMatchObject({code: 'SUBJECT_BINDING_UNAVAILABLE'});
-        } finally {
-            sqlite.exec(`DROP TABLE IF EXISTS ${SUBJECT_BINDING_ACTIVATION_TABLE}`);
-        }
-    });
-
-    test('once activated, a former login with no identity of its own no longer redirects', async () => {
-        const sqlite = GraphService.db.storage.db;
-
-        GraphService.upsertNode({id: '@neo-gemini-julia', type: 'AgentIdentity', name: 'Julia',
-            properties: {accountType: 'agent', githubLogin: '@neo-gemini-julia', formerLogins: ['@neo-gemini-pro']}});
-
-        for (const [grantor, grantee] of [['@neo-gemini-julia', '@alice'], ['@alice', '@neo-gemini-julia']]) {
-            await RequestContextService.run({agentIdentityNodeId: grantor}, () => PermissionService.grantPermission({to: grantee, scope: 'CAN_REPLY_TO'}));
-        }
-
-        const send = () => RequestContextService.run({agentIdentityNodeId: '@alice'},
-            () => MailboxService.addMessage({to: '@neo-gemini-pro', subject: 'former spelling', body: 'routing probe'}));
-
-        try {
-            // Dormant: the former spelling still reaches the identity that left it
-            expect((await send()).resolvedRecipientAlias?.id).toBe('@neo-gemini-julia');
-
-            sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-fixture', at: 1}))();
-
-            // Active: the spelling is provenance only, so it addresses nobody
-            await expect(send()).rejects.toThrow(/Unrecognized 'to' format: '@neo-gemini-pro'/);
-        } finally {
-            sqlite.exec(`DROP TABLE IF EXISTS ${SUBJECT_BINDING_ACTIVATION_TABLE}`);
-        }
-    });
-
-    test('once activated, a former spelling neither widens a mailbox read nor names its renamed identity in a filter', async () => {
-        const sqlite = GraphService.db.storage.db;
-
-        GraphService.upsertNode({id: '@neo-gemini-julia', type: 'AgentIdentity', name: 'Julia',
-            properties: {accountType: 'agent', githubLogin: '@neo-gemini-julia', formerLogins: ['@neo-gemini-pro']}});
-
-        for (const [grantor, grantee] of [['@neo-gemini-julia', '@alice'], ['@alice', '@neo-gemini-julia']]) {
-            await RequestContextService.run({agentIdentityNodeId: grantor}, () => PermissionService.grantPermission({to: grantee, scope: 'CAN_REPLY_TO'}));
-        }
-        await RequestContextService.run({agentIdentityNodeId: '@neo-gemini-julia'},
-            () => MailboxService.addMessage({to: '@alice', subject: 'from the renamed seat', body: 'history probe'}));
-
-        const
-            asAlice     = fn => RequestContextService.run({agentIdentityNodeId: '@alice'}, fn),
-            fromFormer  = () => asAlice(() => MailboxService.listMessages({box: 'inbox', fromIdentity: '@neo-gemini-pro'})),
-            countFormer = () => asAlice(() => MailboxService.countMessages({box: 'inbox', fromIdentity: '@neo-gemini-pro'})),
-            ownByFormer = () => RequestContextService.run({agentIdentityNodeId: '@neo-gemini-julia'},
-                () => MailboxService.listMessages({box: 'inbox', to: '@neo-gemini-pro'}));
-
-        try {
-            // Dormant: the former spelling still names the renamed identity, in the filter and in storage
-            const dormant = await fromFormer();
-            expect(dormant.resolvedIdentityAliases?.fromIdentity?.id).toBe('@neo-gemini-julia');
-            expect(dormant.messages.map(message => message.subject)).toContain('from the renamed seat');
-            expect((await countFormer()).count).toBeGreaterThanOrEqual(1);
-            await expect(ownByFormer()).resolves.toBeTruthy();
-
-            sqlite.transaction(() => activateSubjectBinding(sqlite, {cutoverRevision: 'cutover-fixture', at: 1}))();
-
-            // Active: the spelling is provenance only, in the filter (`listMessages`) and in storage (`countMessages`)
-            const active = await fromFormer();
-            expect(active.resolvedIdentityAliases).toBeUndefined();
-            expect(active.messages).toHaveLength(0);
-            expect((await countFormer()).count).toBe(0);
-            await expect(ownByFormer()).rejects.toThrow(/no CAN_READ_INBOX_OF permission for @neo-gemini-pro/);
-        } finally {
-            sqlite.exec(`DROP TABLE IF EXISTS ${SUBJECT_BINDING_ACTIVATION_TABLE}`);
-        }
     });
 
     test('markRead updates the readAt property', async () => {
@@ -6782,7 +6671,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                     const res = await MailboxService.addMessage({
                         to     : 'AGENT:gemini/pro',
                         subject: 'admitted-family resolution',
-                        body   : 'The admitted family snapshot + SubjectBinding, not the node property, owns the family fact.'
+                        body   : 'The tenant family roster, not the node property, owns the family fact.'
                     });
                     expect(res.status).toBe('sent');
 

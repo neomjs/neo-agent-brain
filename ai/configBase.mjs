@@ -559,14 +559,6 @@ class ConfigBase extends ConfigProvider {
                  */
                 signingKey     : leaf('', 'NEO_FLEET_SIGNING_KEY', 'string'),
                 /**
-                 * @summary Owner-only secret-file path for composed Fleet's dedicated class-9 Ed25519
-                 * family-publication signing custody (`{version: 1, target, issuer, kid, privateKey}`).
-                 * Empty means unprovisioned; only composed Fleet may load this custody, and never a
-                 * bootstrap, bridge, or launch credential. Not a plane member or exported to seats.
-                 * @type {string}
-                 */
-                identityPublicationSignerFile: leaf('', 'NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE', 'string'),
-                /**
                  * Arms the transport's browser bearer-handshake redemption (`GET /fleet/handshake`):
                  * while armed, an exact-allowlisted cockpit ORIGIN may fetch the process bearer once
                  * per page boot, which is how the Agent Institution launcher hands the secret to a
@@ -1697,19 +1689,6 @@ class ConfigBase extends ConfigProvider {
                      * @type {Number}
                      */
                     buildCacheWarmFloorBytes: leaf(2 * 1024 * 1024 * 1024, 'NEO_DISK_PRESSURE_BUILD_CACHE_WARM_FLOOR_BYTES', 'positiveInt')
-                },
-                /**
-                 * Sustained non-ready grace window for the `identity-publication` dependency alarm.
-                 * Keeps transient restarts or boot-time admission quiet while ensuring an unprovisioned
-                 * or degraded plane emits one P0 defect-note once the grace window elapses. `<= 0` disables.
-                 * @type {Object}
-                 */
-                identityPublicationAlarm: {
-                    /**
-                     * Minimum continuous non-ready duration (ms) before emitting the P0 defect-note (default 5 min).
-                     * @type {Number}
-                     */
-                    graceWindowMs: leaf(5 * 60 * 1000, 'NEO_ORCHESTRATOR_IDENTITY_PUBLICATION_GRACE_WINDOW_MS', 'number')
                 },
                 authorityProfile: leaf('', 'NEO_AI_ORCHESTRATOR_AUTHORITY_PROFILE', 'string', {
                     requiredFor: [{
