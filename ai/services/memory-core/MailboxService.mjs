@@ -4751,11 +4751,8 @@ class MailboxService extends Base {
             };
 
             if (box === 'inbox' && status === 'unread' && sameMailboxIdentity(target, me) &&
-                !fromIdentity && !threadId && !requestedTaggedConceptGroups.length && !taskView && !normalizedSince &&
-                countsResult.unreadCount === 0) {
-                void WakeSubscriptionService.reconcileHistoricalPendingWakes(me, {
-                    resolveHandledSources: (candidateIds, owner) => this._resolveHandledWakeSources(candidateIds, owner)
-                }).catch(error => logger.warn?.(`[MailboxService] historical wake settle skipped: ${error.message}`));
+                !fromIdentity && !threadId && !requestedTaggedConceptGroups.length && !taskView && !normalizedSince) {
+                this._settleWakeReads(me);
             }
 
             return countsResult;
@@ -5613,8 +5610,7 @@ class MailboxService extends Base {
 
                 if (boundIdentity && settledIds.length > 0) {
                     const me = normalizeMailboxIdentityForComparison(boundIdentity);
-                    void WakeSubscriptionService.settleHandledSources(me, settledIds)
-                        .catch(error => logger.warn?.(`[MailboxService] wake settle skipped: ${error.message}`));
+                    this._settleWakeReads(me, settledIds);
                 }
             }
 
@@ -5672,8 +5668,7 @@ class MailboxService extends Base {
             const receipt = receiptWithDurability({ messageId, readAt, status: 'read' }, durable, 'mark_read');
 
             if (!_skipSettle && receipt.durable !== false) {
-                void WakeSubscriptionService.settleHandledSources(me, [messageId])
-                    .catch(error => logger.warn?.(`[MailboxService] wake settle skipped: ${error.message}`));
+                this._settleWakeReads(me, [messageId]);
             }
 
             return receipt;
@@ -5726,6 +5721,19 @@ class MailboxService extends Base {
         const durable = await setMessageNodeReadAt(messageNode, readAt);
 
         return finishMarkRead(readAt, durable);
+    }
+
+    /**
+     * @summary Send newly handled IDs immediately, then join separate reads against whole pending digests.
+     * A burst shares one short, non-sliding window per recipient. Only durable source state decides a skip.
+     * @param {String} owner Recipient identity.
+     * @param {String[]} [ids] Newly committed read or task IDs.
+     * @private
+     */
+    _settleWakeReads(owner, ids) {
+        WakeSubscriptionService.scheduleWakeSettlement(owner, ids, (candidates, recipient) =>
+            this._resolveHandledWakeSources(candidates, recipient)
+        );
     }
 
     /**
@@ -5917,11 +5925,6 @@ class MailboxService extends Base {
             }
         }
 
-        if (settledIds.length > 0) {
-            void WakeSubscriptionService.settleHandledSources(me, settledIds)
-                .catch(error => logger.warn?.(`[MailboxService] wake settle skipped: ${error.message}`));
-        }
-
         const
             durableCount = readCount - nonDurable.length,
             status       = targets.length === 0
@@ -5936,12 +5939,7 @@ class MailboxService extends Base {
                 ? (sqlite.prepare(withheldSql).get(...withheldParams)?.count ?? 0)
                 : 0;
 
-        if ((status === 'read' || status === 'noop') && withheldUnseenCount === 0 &&
-            failures.length === 0 && nonDurable.length === 0 && notApplied.length === 0) {
-            void WakeSubscriptionService.reconcileHistoricalPendingWakes(me, {
-                resolveHandledSources: (candidateIds, owner) => this._resolveHandledWakeSources(candidateIds, owner)
-            }).catch(error => logger.warn?.(`[MailboxService] historical wake settle skipped: ${error.message}`));
-        }
+        if (settledIds.length || status === 'noop') this._settleWakeReads(me, settledIds);
 
         return {
             status,
@@ -7069,10 +7067,7 @@ class MailboxService extends Base {
                     ...(rawTaskId ? [rawTaskId] : []),
                     ...(readBackgroundDeliveryState(taskId, recipient)?.readAt ? [taskId] : [])
                 ];
-                if (settledIds.length > 0) {
-                    void WakeSubscriptionService.settleHandledSources(recipient, settledIds)
-                        .catch(error => logger.warn?.(`[MailboxService] task wake settle skipped: ${error.message}`));
-                }
+                if (settledIds.length) this._settleWakeReads(recipient, settledIds);
             }
         }
 

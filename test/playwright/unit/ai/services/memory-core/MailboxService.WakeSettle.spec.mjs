@@ -22,6 +22,7 @@ import RequestContextService from '../../../../../../ai/mcp/server/shared/servic
 import {createWakeReceiver}  from '../../../../../../ai/daemons/wake/receiver.mjs';
 import {WakeReceiverState}   from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {readWakeDelivery}    from '../../../../../../ai/services/memory-core/wakeDeliveryReader.mjs';
+import {SETTLEMENT_RETRY_MS} from '../../../../../../ai/services/memory-core/wakeCoalescePolicy.mjs';
 
 test.describe.configure({mode: 'serial'});
 
@@ -110,6 +111,7 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
     });
 
     test.afterEach(async () => {
+        await WakeSubscriptionService._pendingSettlements.get(RECIPIENT)?.promise;
         GraphService.removeNodes([subscriptionId]);
         await new Promise(resolve => receiver.server.close(resolve));
         await fs.rm(stateDir, {recursive: true, force: true});
@@ -119,11 +121,11 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
     const sendDirect  = (subject, extra = {}) => RequestContextService.run({agentIdentityNodeId: SENDER}, () =>
         MailboxService.addMessage({to: RECIPIENT, subject, body: 'fixture', ...extra}));
 
-    const acceptPendingDigest = async (eventId, sourceEventIds) => (await state.accept({
+    const acceptPendingDigest = async (eventId, sourceEventIds, adapter = 'tmux') => (await state.accept({
         subscriptionId,
         eventId,
         sourceEventIds,
-        route   : {agentIdentity: RECIPIENT, harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'settle-spec'}, adapterConfig: {attemptTimeoutMs: 100}},
+        route   : {agentIdentity: RECIPIENT, harnessTargetMetadata: {adapter, tmuxSession: 'settle-spec'}, adapterConfig: {attemptTimeoutMs: 100}},
         envelope: {
             schemaVersion: '1.0',
             eventType    : 'wake/digest',
@@ -173,6 +175,128 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
         await receiver.drain();
     });
 
+    test('separate reads settle the complete digest while an unrelated message remains unread', async () => {
+        const a = await sendDirect('first read'), b = await sendDirect('second read'), c = await sendDirect('leave unread'),
+              complete = await acceptPendingDigest('wake-digest:split', [a.messageId, b.messageId]),
+              mixed    = await acceptPendingDigest('wake-digest:mixed', [a.messageId, c.messageId]);
+
+        await asRecipient(() => MailboxService.markRead({messageId: a.messageId}));
+        await WakeSubscriptionService._pendingSettlements.get(RECIPIENT).promise;
+        expect((await state.read(complete.recordKey)).state).toBe('pending');
+
+        await asRecipient(() => MailboxService.markRead({messageId: b.messageId}));
+        await expect.poll(async () => (await state.read(complete.recordKey)).state).toBe('skipped');
+        const counts = await asRecipient(() => MailboxService.listMessages({status: 'unread', projection: 'counts'}));
+        expect(counts.unreadCount).toBe(1);
+
+        expect((await state.read(mixed.recordKey)).state).toBe('pending');
+        expect(MailboxService._resolveHandledWakeSources([c.messageId], RECIPIENT).size).toBe(0);
+        await asRecipient(() => MailboxService.markRead({messageId: c.messageId}));
+        await expect.poll(async () => (await state.read(mixed.recordKey)).state).toBe('skipped');
+    });
+
+    test('a nonempty inbox still reconciles an earlier broadcast for this recipient only', async () => {
+        const other = '@wake-settle-other';
+        GraphService.upsertNode({id: other, type: 'AgentIdentity', name: 'Other recipient', properties: {accountType: 'agent'}});
+        try {
+            const {messageId} = await sendDirect('broadcast', {to: 'AGENT:*'}),
+                  unrelated   = await sendDirect('unrelated unread'),
+                  counts      = () => asRecipient(() => MailboxService.listMessages({status: 'unread', projection: 'counts'}));
+
+            await RequestContextService.run({agentIdentityNodeId: other}, () => MailboxService.markRead({messageId}));
+            await WakeSubscriptionService._pendingSettlements.get(other).promise;
+            const record = await acceptPendingDigest('wake-digest:broadcast', [messageId, messageId]);
+
+            expect((await counts()).unreadCount).toBe(2);
+            await WakeSubscriptionService._pendingSettlements.get(RECIPIENT).promise;
+            expect((await state.read(record.recordKey)).state).toBe('pending');
+
+            // Simulate a read committed while the receiver was unavailable.
+            await asRecipient(() => MailboxService.markRead({messageId}, {_skipSettle: true}));
+            expect((await counts()).unreadCount).toBe(1);
+            await expect.poll(async () => (await state.read(record.recordKey)).state).toBe('skipped');
+            await asRecipient(() => MailboxService.markRead({messageId: unrelated.messageId}));
+        } finally {
+            GraphService.removeNodes([other]);
+        }
+    });
+
+    test('a protected record is eligible again after release with no change to its source IDs', async () => {
+        const {messageId} = await sendDirect('protected'),
+              record      = await acceptPendingDigest('wake-digest:protected', [messageId], 'primary-session'),
+              directory   = path.join(stateDir, 'primary-sessions'),
+              slot        = path.join(directory, RECIPIENT.slice(1) + '.json'),
+              sweep       = now => WakeSubscriptionService.reconcileHistoricalPendingWakes(RECIPIENT, {
+                  now, resolveHandledSources: (ids, owner) => MailboxService._resolveHandledWakeSources(ids, owner)
+              });
+
+        await asRecipient(() => MailboxService.markRead({messageId}, {_skipSettle: true}));
+        await fs.mkdir(directory, {recursive: true, mode: 0o700});
+        const binding = {seat: RECIPIENT, generation: '100:boot', family: 'codex-desktop', threadId: '11111111-1111-4111-8111-111111111111'};
+        await fs.writeFile(slot, JSON.stringify({
+            version: 1, binding, inflight: {recordKey: record.recordKey, status: 'unknown', nonce: '22222222-2222-4222-8222-222222222222'}
+        }), {mode: 0o600});
+        expect((await sweep(0)).settledRoutes).toBe(1);
+        expect((await state.read(record.recordKey)).state).toBe('pending');
+
+        await fs.writeFile(slot, JSON.stringify({version: 2, binding, inflight: null, urgentInflight: null}));
+        expect((await sweep(1)).settledRoutes).toBe(0);
+        expect((await sweep(SETTLEMENT_RETRY_MS)).settledRoutes).toBe(1);
+        expect((await state.read(record.recordKey)).state).toBe('skipped');
+    });
+
+    test('retry after failure preserves shared IDs across the 500-source boundary', async () => {
+        const ids      = Array.from({length: 501}, (_, i) => 'MESSAGE:' + String(i).padStart(3, '0')),
+              records  = [await acceptPendingDigest('wake-digest:many', ids.slice(0, 500)),
+                          await acceptPendingDigest('wake-digest:pair', [ids[0], ids[500]])],
+              original = WebhookDeliveryService.deliverSettle,
+              sweep    = now => WakeSubscriptionService.reconcileHistoricalPendingWakes(RECIPIENT, {
+                  now, resolveHandledSources: () => ids
+              });
+        try {
+            WebhookDeliveryService.deliverSettle = async () => 'failed';
+            expect((await sweep(0)).settledRoutes).toBe(0);
+        } finally {
+            WebhookDeliveryService.deliverSettle = original;
+        }
+        expect((await sweep(1)).settledRoutes).toBe(0);
+        expect((await sweep(SETTLEMENT_RETRY_MS)).settledRoutes).toBe(1);
+        for (const record of records) expect((await state.read(record.recordKey)).state).toBe('skipped');
+    });
+
+    test('a burst shares one read and a change during an unavailable read gets one trailing pass', async () => {
+        const service  = WakeSubscriptionService,
+              original = service.wakeDeliveryReadFn,
+              started  = Promise.withResolvers(),
+              first    = Promise.withResolvers(),
+              read     = () => service.scheduleWakeSettlement(RECIPIENT, [], () => {
+                  resolutions++;
+                  return [];
+              });
+        let calls = 0, resolutions = 0;
+        service.wakeDeliveryReadFn = () => {
+            calls++;
+            started.resolve();
+            return first.promise;
+        };
+        try {
+            const pass = read();
+            expect(read()).toBe(pass);
+            await started.promise;
+            expect(calls).toBe(1);
+            expect(read()).toBe(pass);
+            expect(read()).toBe(pass);
+            first.resolve({deliveryReadable: false});
+            await pass;
+            expect(calls).toBe(2);
+            expect(resolutions).toBe(0);
+            expect(service._pendingSettlements.has(RECIPIENT)).toBe(false);
+        } finally {
+            first.resolve({deliveryReadable: false});
+            service.wakeDeliveryReadFn = original;
+        }
+    });
+
     test('historical 189-record pending backlog settles on unreadCount === 0 while unhandled records stay pending', async () => {
         const settledIds = [];
         for (let bit = 0; bit < 8; bit++) {
@@ -181,6 +305,7 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
         }
         // Mark read BEFORE the 189 historical pending records are written (simulating pre-existing queue)
         await asRecipient(() => MailboxService.markRead({messageId: settledIds}));
+        await WakeSubscriptionService._pendingSettlements.get(RECIPIENT).promise;
         await receiver.drain();
 
         const historicalKeys = [];
@@ -208,13 +333,11 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
         await acceptPendingDigest('wake-digest:off-path', [msg.messageId]);
 
         const originalDeliverSettle = WebhookDeliveryService.deliverSettle;
-        let releaseSettle;
+        const {promise, resolve} = Promise.withResolvers();
         let settleInvocations = 0;
         WebhookDeliveryService.deliverSettle = () => {
             settleInvocations++;
-            return new Promise(resolve => {
-                releaseSettle = () => resolve('skipped');
-            });
+            return promise;
         };
 
         try {
@@ -233,7 +356,7 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
             await expect.poll(() => settleInvocations).toBeGreaterThanOrEqual(1);
         } finally {
             WebhookDeliveryService.deliverSettle = originalDeliverSettle;
-            releaseSettle?.();
+            resolve('skipped');
         }
     });
 
@@ -257,6 +380,7 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
         await asRecipient(() => MailboxService.transitionTask({taskId: taskMsgA.messageId, newState: 'Completed'}));
         await asRecipient(() => MailboxService.transitionTask({taskId: taskMsgB.messageId, newState: 'Working'}));
         await asRecipient(() => MailboxService.transitionTask({taskId: taskMsgB.messageId, newState: 'Failed'}));
+        await WakeSubscriptionService._pendingSettlements.get(RECIPIENT).promise;
 
         // Seed 4 pending records:
         // 1. Non-settleable pulse breakdown (receiver would refuse)
