@@ -13,26 +13,24 @@ setup({
     }
 });
 
-import {test, expect}                from '@playwright/test';
-import {execFileSync}                from 'node:child_process';
-import fs                            from 'node:fs';
-import os                            from 'node:os';
-import path                          from 'node:path';
-import {fileURLToPath}               from 'node:url';
-import Neo                           from 'neo.mjs/src/Neo.mjs';
-import * as core                     from 'neo.mjs/src/core/_export.mjs';
-import {createPlaneFleetClient}      from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
-import {dispatchFleetS1Request}      from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
-import {relayManualFamilyAct}        from '../../../../../../ai/services/fleet/familyManualAct.mjs';
-import FleetLifecycleService         from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
-import McpLaunchAdmissionService     from '../../../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
+import {test, expect}                    from '@playwright/test';
+import {execFileSync}                    from 'node:child_process';
+import fs                                from 'node:fs';
+import os                                from 'node:os';
+import path                              from 'node:path';
+import {fileURLToPath}                   from 'node:url';
+import Neo                               from 'neo.mjs/src/Neo.mjs';
+import * as core                         from 'neo.mjs/src/core/_export.mjs';
+import {createPlaneFleetClient}          from '../../../../../../ai/services/fleet/planeFleetClient.mjs';
+import {dispatchFleetS1Request}          from '../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import {relayManualFamilyAct}            from '../../../../../../ai/services/fleet/familyManualAct.mjs';
+import McpLaunchAdmissionService         from '../../../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
 import {createManagedAgentWorkspacePlan} from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
 import {
     materializeCodexWakeAdmission,
     verifyCodexWakeAdmission
 } from '../../../../../../ai/daemons/wake/codexSessionWake.mjs';
 import {writePrimaryWakePresence}    from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
-import {familyMembershipKey}         from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
 
@@ -144,17 +142,15 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
         expect(source).not.toMatch(/createPlaneFleetClient\(\{[^}]*assertFleetPlaneBearerClass/)
     });
 
-    test('ratchet: the dev fleet entry wires admitted-binding reads without unconditionally refusing pre-migration seat launches', () => {
+    test('ratchet: the dev fleet entry wires readStartBindingTarget without Class-9 admitted-binding launch gating', () => {
         const source = fs.readFileSync(path.join(repoRoot, 'ai/services/fleet/devFleetServer.mjs'), 'utf8');
 
         expect(source).toMatch(/lifecycle\.readStartBindingTarget\s*=/);
-        expect(source).toMatch(/launchAdmission\.readAdmittedBinding\s*=/);
-        expect(source).not.toMatch(/launchAdmission\.requireAdmittedBinding\s*=\s*true\b/)
+        expect(source).not.toMatch(/launchAdmission\.readAdmittedBinding\s*=/);
+        expect(source).not.toMatch(/launchAdmission\.requireAdmittedBinding\b/)
     });
 
-    // Two-Phase Cutover Invariant: no fail-closed Start/Wake refusal may default true in devFleetServer.mjs
-    // until both historical host backfill and Fleet Manager operator UI are merged and live-verified.
-    test('pre-migration host seat boots through default launch admission and verifies non-UTC Codex wake timestamps', async () => {
+    test('host seat boots through launch admission and verifies non-UTC Codex wake timestamps', async () => {
         const
             legacySeat = {
                 id                     : 'legacy-gpt-seat',
@@ -165,19 +161,11 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
                 planeBindingIncarnation: null,
                 mcpServers             : {'memory-core': false, 'knowledge-base': false, 'neural-link': true, 'github-workflow': false, 'gitlab-workflow': false}
             },
-            target   = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
-            subject  = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '2191'},
             registry = {
-                getDefinition                : id => id === legacySeat.id ? legacySeat : null,
-                captureSeatPublicationSubject: async () => ({state: 'available', subject})
+                getDefinition: id => id === legacySeat.id ? legacySeat : null
             },
             issuer    = Object.assign(Object.create(McpLaunchAdmissionService), {
                 generations: new Map(), grants: new Map(), revocations: new Map(), unattributed: []
-            }),
-            lifecycle = Object.assign(Object.create(FleetLifecycleService), {
-                getLaunchAdmission    : () => issuer,
-                getRegistry           : () => registry,
-                readStartBindingTarget: () => target
             }),
             plan = createManagedAgentWorkspacePlan({
                 agent    : {id: legacySeat.id, harnessType: legacySeat.harnessType},
@@ -192,11 +180,7 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
             tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'premigration-seat-smoke-')));
 
         try {
-            // Default launch admission allows frozen pre-migration host seats without an admitted plane binding.
-            expect(issuer.requireAdmittedBinding).toBe(false);
-            expect(await lifecycle.verifyStartBinding(legacySeat.id)).toBeNull();
-
-            const reservation = await issuer.reserve({agent: legacySeat, registry, admittedBinding: null, servers: ['neural-link']});
+            const reservation = await issuer.reserve({agent: legacySeat, registry, servers: ['neural-link']});
             const active      = await issuer.activate({
                 generation: reservation.generation,
                 agentId   : legacySeat.id,
@@ -211,12 +195,6 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
             });
             expect(active.state).toBe('active');
             expect(active.servers).toEqual([{key: 'neural-link', state: 'active', reason: null}]);
-
-            // Falsifier: flipping requireAdmittedBinding = true immediately refuses the exact same pre-migration seat.
-            issuer.requireAdmittedBinding = true;
-            await expect(lifecycle.verifyStartBinding(legacySeat.id)).rejects.toMatchObject({code: 'admitted-binding-missing'});
-            await expect(issuer.reserve({agent: legacySeat, registry, admittedBinding: null, servers: ['neural-link']}))
-                .rejects.toMatchObject({code: 'admitted-binding-missing'});
 
             // Non-UTC Codex wake-receipt verification against real /bin/ps (no readProcessStart mock).
             const
@@ -253,7 +231,7 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
 
             const verify = () => verifyCodexWakeAdmission({
                 home, workspaceRoot: repoRoot, binary: process.execPath, threadId, stateDir,
-                agentId: legacySeat.id, nodePath: process.execPath, modulePath, manifestPath: manifest, runtimePid,
+                agentId      : legacySeat.id, nodePath: process.execPath, modulePath, manifestPath: manifest, runtimePid,
                 readInventory: async () => ({data: [{cwd: repoRoot, errors: [], hooks: [{
                     sourcePath : materialized.sourcePath,
                     eventName  : 'userPromptSubmit',
@@ -274,84 +252,6 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
             if (issuer.httpServer) await new Promise(resolve => issuer.httpServer.close(resolve));
             fs.rmSync(tempRoot, {recursive: true, force: true})
         }
-    });
-
-    test('readAdmittedBinding authenticates with the fleet-surface credential, validates exact target/seat/incarnation/subject, and refuses forged, mismatched, unauthorized, or missing-credential calls', async () => {
-        const
-            target          = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
-            providerSubject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '1001'},
-            incarnation     = 'inc-active-1',
-            bindingId       = familyMembershipKey({planeId: target.planeId, subject: providerSubject, incarnation}),
-            admittedAnswer  = {
-                binding: {
-                    admissionRevision         : 1,
-                    admittedMembershipRevision: 2,
-                    bindingId,
-                    incarnation,
-                    planeRevision             : 3,
-                    providerSubject,
-                    seatId                    : 'seat-one'
-                },
-                code   : null,
-                pending: null,
-                seatId : 'seat-one',
-                status : 'admitted',
-                target
-            };
-
-        const fixture = plane(null, {fleetAdmittedBinding: () => admittedAnswer});
-        const client  = createPlaneFleetClient({baseUrl: BASE, credential: CREDENTIAL, fetchImpl: fixture.fetchImpl});
-
-        const result = await client.readAdmittedBinding({seatId: 'seat-one', target, incarnation, providerSubject});
-        expect(result).toEqual(admittedAnswer);
-        expect(fixture.exchanges[0]).toMatchObject({
-            authorization: `Bearer ${CREDENTIAL}`,
-            request      : {method: 'fleetAdmittedBinding', params: {seatId: 'seat-one', target, incarnation, providerSubject}},
-            url          : 'http://127.0.0.1:3102/fleet'
-        });
-
-        // Client-side validation refuses mismatched incarnation, target, or subject even if a compromised server answers admitted
-        expect(await client.readAdmittedBinding({seatId: 'seat-one', target, incarnation: 'inc-stale-0'})).toMatchObject({
-            status: 'refused', code: 'incarnation-mismatch', binding: null
-        });
-        expect(await client.readAdmittedBinding({seatId: 'seat-one', target: {planeId: 'other-plane', dataRoot: '/served/other'}})).toMatchObject({
-            status: 'refused', code: 'target-mismatch', binding: null
-        });
-        expect(await client.readAdmittedBinding({
-            seatId         : 'seat-one',
-            target,
-            providerSubject: {...providerSubject, providerUserId: '9999'}
-        })).toMatchObject({status: 'refused', code: 'subject-mismatch', binding: null});
-
-        // Forged query fields or empty fleet-surface credential refuse unsent
-        const emptyFixture = plane(null, {fleetAdmittedBinding: () => admittedAnswer});
-        const emptyClient  = createPlaneFleetClient({baseUrl: BASE, credential: '', fetchImpl: emptyFixture.fetchImpl});
-        expect(await emptyClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-            status: 'refused', code: 'fleet-credential-unavailable'
-        });
-        expect(await client.readAdmittedBinding({seatId: 'seat-one', target, admitted: true})).toMatchObject({
-            status: 'refused', code: 'invalid-binding-query'
-        });
-        expect(emptyFixture.exchanges).toEqual([]);
-
-        // HTTP 401/403 refusal and unreachable plane stay closed
-        const unauthorizedClient = createPlaneFleetClient({
-            baseUrl   : BASE,
-            credential: 'wrong-bearer',
-            fetchImpl : async () => ({status: 401, json: async () => ({error: 'unauthorized'})})
-        });
-        expect(await unauthorizedClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-            status: 'refused', code: 'fleet-credential-refused', binding: null
-        });
-
-        const unreachableClient = createPlaneFleetClient({
-            baseUrl   : BASE,
-            credential: CREDENTIAL,
-            fetchImpl : async () => { throw new TypeError('fetch failed') }
-        });
-        expect(await unreachableClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-            status: 'unavailable', code: 'plane-unreachable', binding: null
-        });
     });
 
     test('the family relay distinguishes an HTTP credential denial from a plane outage', async () => {
@@ -421,28 +321,6 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
     });
 
     test('non-success HTTP status codes (401/403/4xx/5xx/ok:false) refuse or report unavailable even when response bodies spoof an ok wire envelope', async () => {
-        const
-            target          = {planeId: 'fleet-plane', dataRoot: '/served/fleet-plane'},
-            providerSubject = {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '1001'},
-            incarnation     = 'inc-active-1',
-            bindingId       = familyMembershipKey({planeId: target.planeId, subject: providerSubject, incarnation}),
-            spoofedBinding  = {
-                binding: {
-                    admissionRevision         : 1,
-                    admittedMembershipRevision: 2,
-                    bindingId,
-                    incarnation,
-                    planeRevision             : 3,
-                    providerSubject,
-                    seatId                    : 'seat-one'
-                },
-                code   : null,
-                pending: null,
-                seatId : 'seat-one',
-                status : 'admitted',
-                target
-            };
-
         const spoofedOkEnvelope = (request, result) => ({
             ok      : true,
             protocol: {capabilities: request.protocol?.capabilities ?? [], version: request.protocol?.versions?.[0] ?? 1},
@@ -459,12 +337,9 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
                     return {
                         ok  : false,
                         status,
-                        json: async () => spoofedOkEnvelope(req, req.method === 'defineAgent' ? {id: 'seat-one', harnessType: 'codex'} : spoofedBinding)
+                        json: async () => spoofedOkEnvelope(req, {id: 'seat-one', harnessType: 'codex'})
                     };
                 }
-            });
-            expect(await client.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-                binding: null, code: 'fleet-credential-refused', status: 'refused'
             });
             expect(await client.defineAgent(DEFINITION)).toEqual({
                 reason: expect.stringContaining('unauthorized'),
@@ -481,12 +356,9 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
                     return {
                         ok  : false,
                         status,
-                        json: async () => spoofedOkEnvelope(req, req.method === 'defineAgent' ? {id: 'seat-one', harnessType: 'codex'} : spoofedBinding)
+                        json: async () => spoofedOkEnvelope(req, {id: 'seat-one', harnessType: 'codex'})
                     };
                 }
-            });
-            expect(await spoofed5xxClient.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-                binding: null, code: 'plane-unavailable', status: 'unavailable'
             });
             expect(await spoofed5xxClient.defineAgent(DEFINITION)).toEqual({
                 reason: 'the plane did not answer at http://127.0.0.1:3102/fleet',
@@ -503,9 +375,6 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
                 json  : async () => { throw new SyntaxError('Unexpected token <'); }
             })
         });
-        expect(await html502Client.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-            binding: null, code: 'plane-unavailable', status: 'unavailable'
-        });
         expect(await html502Client.defineAgent(DEFINITION)).toEqual({
             reason: 'the plane did not answer at http://127.0.0.1:3102/fleet',
             status: 'unavailable'
@@ -519,12 +388,9 @@ test.describe('createPlaneFleetClient — the plane defines a seat first', () =>
                 return {
                     ok    : false,
                     status: 404,
-                    json  : async () => spoofedOkEnvelope(req, spoofedBinding)
+                    json  : async () => spoofedOkEnvelope(req, {id: 'seat-one', harnessType: 'codex'})
                 };
             }
-        });
-        expect(await spoofed404Client.readAdmittedBinding({seatId: 'seat-one', target})).toMatchObject({
-            binding: null, code: 'binding-projection-refused', status: 'refused'
         });
         expect(await spoofed404Client.defineAgent(DEFINITION)).toEqual({
             reason: expect.stringContaining('HTTP 404'),

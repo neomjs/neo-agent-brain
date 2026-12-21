@@ -5,20 +5,7 @@ import {
     readTenantFamilyRosterSource,
     validateTenantFamilyRoster
 }                                       from '../graph/tenantFamilyRoster.mjs';
-import {
-    FAMILY_VOCABULARY_LIMIT,
-    parseSeatFamilyDetailQuery,
-    seatFamilyDetailUnavailable,
-    validateSeatFamilyDetail
-}                                       from './familyAdmittedBindingContract.mjs';
 import {normalizeExpectedPlaneTarget}   from './mcpWireParsing.mjs';
-
-export {
-    FAMILY_VOCABULARY_LIMIT,
-    parseSeatFamilyDetailQuery,
-    seatFamilyDetailUnavailable,
-    validateSeatFamilyDetail
-};
 
 /**
  * @module ai/services/fleet/familyManualAct
@@ -108,6 +95,89 @@ const isSeatFamilyName = value => typeof value === 'string' && FAMILY_NAME_RE.te
 
 /** @summary Validates a nullable model attestation string. */
 const isSeatFamilyModel = value => value === null || isBoundedText(value, MAX_MODEL_BYTES, true);
+
+/** @summary Validates an exact family label accepted on wire-level seat-family Detail reports. */
+const isDetailFamilyLabel = value => isBoundedText(value, MAX_ID_BYTES, false) &&
+    !/[\p{Cc}\p{Cf}]/u.test(value) &&
+    Boolean(value.normalize('NFKC').replace(/\s/gu, '').toLowerCase().toUpperCase().toLowerCase().normalize('NFKC'));
+
+/** @summary Maximum exact family labels returned to the Detail chooser in one observation. */
+export const FAMILY_VOCABULARY_LIMIT = 128;
+
+/** @summary Validates an exact seat observation, an optional plane target and vocabulary opt-in. */
+export function parseSeatFamilyDetailQuery(params) {
+    const includeKnownFamilies = isPlainObject(params) && Object.hasOwn(params, 'includeKnownFamilies');
+    const keys                 = includeKnownFamilies ? ['seatId', 'incarnation', 'target', 'includeKnownFamilies'] : ['seatId', 'incarnation', 'target'];
+    if (!hasExactKeys(params, keys) || (includeKnownFamilies && params.includeKnownFamilies !== true) ||
+        !isSeatFamilyIdentifier(params.seatId) || !isSeatFamilyIdentifier(params.incarnation)) return null;
+    const target = params.target === null ? null : normalizeExpectedPlaneTarget(params.target);
+    return params.target === null || target ? {
+        seatId: params.seatId, incarnation: params.incarnation, target, ...(includeKnownFamilies ? {includeKnownFamilies: true} : {})
+    } : null;
+}
+
+/** @summary Produces the same closed Detail shape for pending, incomplete and unavailable data. */
+export function seatFamilyDetailUnavailable({seatId = null, incarnation = null, target = null, code, state = 'unavailable'}) {
+    return freeze({
+        seatId, incarnation, target, state, code, selection: null, classification: null,
+        affectedSeats    : seatId ? [{seatId, family: null}] : [], affectedSeatCount: seatId ? 1 : 0,
+        activeDeclaration: null, declarationHistory: [], declarationCount: 0,
+        correctionHistory: [], correctionCount: 0, canConfirm: false
+    });
+}
+
+/** @summary Validates a family and nullable attested model on a selected declaration or amendment. */
+const detailFact = row => isSeatFamilyIdentifier(row.admissionId) &&
+    isDetailFamilyLabel(row.family) && isSeatFamilyModel(row.model);
+
+/** @summary Validates the bounded report against the host-controlled request and exact wire shape. */
+export function validateSeatFamilyDetail(value, query) {
+    const fallback      = () => seatFamilyDetailUnavailable({...query, code: 'invalid-family-detail-result'});
+    const keys          = Object.keys(seatFamilyDetailUnavailable({code: null}));
+    const hasVocabulary = isPlainObject(value) && Object.hasOwn(value, 'knownFamilies');
+    if (hasVocabulary) keys.push('knownFamilies', 'knownFamilyCount');
+    if (!hasExactKeys(value, keys) || value.seatId !== query.seatId || value.incarnation !== query.incarnation) return fallback();
+    const target = normalizeExpectedPlaneTarget(value.target);
+    if (!target) return fallback();
+    if (query.target && (query.target.planeId !== target.planeId || query.target.dataRoot !== target.dataRoot)) {
+        return seatFamilyDetailUnavailable({...query, code: 'target-mismatch'});
+    }
+    const {state, code, selection, classification, affectedSeats, affectedSeatCount, activeDeclaration,
+        declarationHistory, declarationCount, correctionHistory, correctionCount, canConfirm} = value;
+
+    if (['membership-unknown', 'proposed', 'retirement-pending', 'unavailable'].includes(state)) {
+        return !hasVocabulary && selection === null && safeCode(code, null)
+            ? seatFamilyDetailUnavailable({...query, target, code, state}) : fallback();
+    }
+
+    const amendment   = row => hasExactKeys(row, ['admissionId', 'revision', 'family', 'model']) && detailFact(row) && isNonNegInt(row.revision);
+    const declaration = row => hasExactKeys(row, ['admissionId', 'since', 'family', 'model', 'canCorrect', 'correction']) &&
+        detailFact(row) && isNonNegInt(row.since) && typeof row.canCorrect === 'boolean' &&
+        (row.correction === null || amendment(row.correction));
+    const list = (rows, max, total, valid) => Array.isArray(rows) && rows.length <= max &&
+        isNonNegInt(total) && rows.length === Math.min(total, max) && rows.every(valid);
+    const nullableFamily  = family => family === null || isDetailFamilyLabel(family);
+    const needsVocabulary = query.includeKnownFamilies === true && canConfirm === true;
+    if (hasVocabulary !== needsVocabulary || (hasVocabulary &&
+        (!list(value.knownFamilies, FAMILY_VOCABULARY_LIMIT, value.knownFamilyCount, isDetailFamilyLabel) ||
+            new Set(value.knownFamilies).size !== value.knownFamilies.length))) return fallback();
+
+    if (code !== null || !['classified', 'unconfirmed-seat', 'ambiguous-seats'].includes(state) || typeof canConfirm !== 'boolean' ||
+        !hasExactKeys(selection, ['incarnation', 'admissionRevision', 'membershipRevision']) || selection.incarnation !== query.incarnation ||
+        !isNonNegInt(selection.admissionRevision) || !isNonNegInt(selection.membershipRevision) || selection.membershipRevision < 1 ||
+        !hasExactKeys(classification, ['state', 'family', 'origin']) ||
+        !['classified', 'unconfirmed-seat', 'ambiguous-seats', 'ambiguous-founders'].includes(classification.state) ||
+        !['admitted', 'founding'].includes(classification.origin) ||
+        (classification.state === 'classified' ? !isDetailFamilyLabel(classification.family) : classification.family !== null) ||
+        !list(affectedSeats, MAX_AFFECTED_SEATS, affectedSeatCount, row => hasExactKeys(row, ['seatId', 'family']) &&
+            isSeatFamilyIdentifier(row.seatId) && nullableFamily(row.family)) || affectedSeats[0]?.seatId !== query.seatId ||
+        (activeDeclaration !== null && !declaration(activeDeclaration)) ||
+        !list(declarationHistory, MAX_HISTORY_ROWS, declarationCount, declaration) ||
+        !list(correctionHistory, MAX_HISTORY_ROWS, correctionCount, row => hasExactKeys(row, ['admissionId', 'targetAdmissionId', 'revision', 'family', 'model']) &&
+            detailFact(row) && isNonNegInt(row.revision) && isSeatFamilyIdentifier(row.targetAdmissionId))) return fallback();
+
+    return freeze(structuredClone(value));
+}
 
 /** @summary Validates a bounded non-empty reason string. */
 const isBoundedReason = value => isBoundedText(value, MAX_REASON_BYTES, true);
@@ -442,22 +512,6 @@ export function createTenantRosterSeatFamilyService({
         return [];
     }
 
-    /** @summary Checks whether `seatId` or `incarnation` currently holds a pending removal. */
-    function isPendingRemoval(seatId, incarnation) {
-        try {
-            const pending = typeof registry.readPublicationPendingState === 'function'
-                ? registry.readPublicationPendingState()
-                : {state: 'available', pendingRemovals: registry.getPendingRemovals?.() ?? []};
-            if (pending?.state !== 'available' || !Array.isArray(pending.pendingRemovals)) {
-                return {ok: false, code: 'registry-unavailable'};
-            }
-            const retiring = pending.pendingRemovals.some(row => row.seatId === seatId || row.incarnation === incarnation);
-            return {ok: true, retiring};
-        } catch {
-            return {ok: false, code: 'registry-unavailable'};
-        }
-    }
-
     /** @summary Resolves the current seat definition, incarnation, stable subject, and registry seat conflicts. */
     async function inspectSeat(seatId) {
         let def;
@@ -471,13 +525,7 @@ export function createTenantRosterSeatFamilyService({
         }
 
         const incarnation = resolveLocalSeatIncarnation(seatId, def);
-        const removal     = isPendingRemoval(seatId, incarnation);
-        if (!removal.ok) return {ok: false, status: 'unavailable', code: removal.code, detailState: 'unavailable', incarnation};
-        if (removal.retiring) {
-            return {ok: false, status: 'conflict', code: 'pending-retirement', detailState: 'retirement-pending', incarnation};
-        }
-
-        let subject = normalizeProviderSubject(def.publicationSubject);
+        let   subject     = normalizeProviderSubject(def.publicationSubject);
         if (!subject && typeof registry.captureSeatPublicationSubject === 'function') {
             try {
                 const captured = await registry.captureSeatPublicationSubject(seatId, fetchFn ? {fetchFn} : {});

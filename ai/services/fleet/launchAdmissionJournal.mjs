@@ -4,7 +4,6 @@ import path                                                                     
 import {acquireFileLease, holdFileLease}                                        from '../../daemons/shared/fileLease.mjs';
 import {writeFileAtomicSync}                                                    from '../shared/atomicFileWrite.mjs';
 import {LAUNCH_ADMISSION_REASONS as REASONS, LAUNCH_ADMISSION_STATES as STATES} from '../../../src/fleet/contract/launchAdmission.mjs';
-import {isAdmittedBindingFloor, normalizeAdmittedBindingReference}                                    from './familyAdmittedBindingContract.mjs';
 import {isRuntimeGenerationPin}                                                 from './runtimeGeneration.mjs';
 import {isSeatRuntimeSnapshot}                                                  from './seatRuntimeRecord.mjs';
 import {isLaunchCredentialBinding, isResidentMcpBinding}                        from './launchCredentialOwners.mjs';
@@ -18,11 +17,11 @@ import {isAdmissibleEnvName, isLaunchIdentity}                                  
  * The closed non-secret snapshot format is shared by the issuer and read-only consumers; this module
  * owns publication and inspection, never the grants or their recovery.
  */
-const VERSION  = 1, MAX_BYTES = 8 * 1024 * 1024;
-/** @summary First snapshot version published under runtime-reference exclusion. */
+const VERSION = 1, MAX_BYTES = 8 * 1024 * 1024;
+/** @summary Current snapshot version published under runtime-reference exclusion. */
 const RUNTIME_REFERENCE_SNAPSHOT_VERSION = 7;
-/** @summary Current snapshot version, with each generation's expected admitted seat binding. */
-export const ADMISSION_SNAPSHOT_VERSION = 8;
+/** @summary Current snapshot version. */
+export const ADMISSION_SNAPSHOT_VERSION = 7;
 const isId     = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 const isOrigin = value => typeof value === 'string' && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(value) && Number(value.split(':').at(-1)) <= 65535;
 
@@ -154,23 +153,18 @@ export function isAdmissionSnapshot(value) {
     const phase     = row => Object.values(STATES).includes(row.state) &&
         (row.reason === null || Object.values(REASONS).includes(row.reason));
     if (!exact(value, ['version', 'generations', 'seats']) ||
-        ![6, RUNTIME_REFERENCE_SNAPSHOT_VERSION, ADMISSION_SNAPSHOT_VERSION].includes(value.version)) return false;
+        ![6, RUNTIME_REFERENCE_SNAPSHOT_VERSION].includes(value.version)) return false;
 
-    const hasBinding = value.version === ADMISSION_SNAPSHOT_VERSION;
     const generationKeys = [
         'id', 'agentId', 'identity', 'state', 'reason', 'reservedAt', 'activatedAt', 'revokedAt',
         'definitionHash', 'runtime', 'credentialBindings', 'residentBindings', 'servers'
     ];
-    if (hasBinding) generationKeys.push('admittedBinding', 'admittedBindingFloor');
 
     return Array.isArray(value.generations) &&
         Array.isArray(value.seats) && value.seats.every(isSeatRuntimeSnapshot) &&
         new Set(value.seats.map(row => row.start.agentId)).size === value.seats.length &&
         value.generations.every(row => exact(row, generationKeys) &&
             text(row.id) && text(row.agentId) && isLaunchIdentity(row.identity) && phase(row) && hash(row.definitionHash) &&
-            (!hasBinding || (row.admittedBinding === null ? row.admittedBindingFloor === null
-                : normalizeAdmittedBindingReference(row.admittedBinding)?.seatId === row.agentId &&
-                    (row.admittedBindingFloor === null ? row.state !== STATES.ACTIVE : isAdmittedBindingFloor(row.admittedBindingFloor)))) &&
             (row.runtime === null || isRuntimeGenerationPin(row.runtime)) &&
             row.credentialBindings && typeof row.credentialBindings === 'object' && !Array.isArray(row.credentialBindings) &&
             Object.entries(row.credentialBindings).every(([name, binding]) => isAdmissibleEnvName(name) &&

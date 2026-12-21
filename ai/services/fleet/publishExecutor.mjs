@@ -354,10 +354,10 @@ async function findPublishedRecordByProviderId(mailbox, providerId) {
 /**
  * @summary Builds a coherent admitted-family resolver for outbound content publication checks.
  * Both `resolvePair(requester, reviewer)` and single-identity calls read a fresh qualified
- * MC family observation (`{state, snapshot, subjectBindings}`), never falling back to static
- * rosters, mutable logins, or flat graph properties.
+ * tenant family roster observation (`{state, roster}`), never falling back to static
+ * host-family labels, mutable logins, or flat graph properties.
  * @param {Object} [options={}]
- * @param {Function} [options.readFamilySource] Returns a qualified MC snapshot+subjectBindings observation.
+ * @param {Function} [options.readFamilySource] Returns a qualified tenant family roster observation.
  * @param {Function} [options.now] Clock function returning epoch milliseconds.
  * @returns {Function} `(identityId, {observedAt}?) => Promise<String|null>` with `.resolvePair(a, b, {observedAt}?)`.
  */

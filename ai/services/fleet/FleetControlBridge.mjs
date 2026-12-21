@@ -31,8 +31,6 @@ import {
     createPublishExecutor,
     createPublishSwitchStore
 } from './publishExecutor.mjs';
-import {admittedBindingRefusalReason, unwiredAdmittedBindingResponse} from './familyAdmittedBindingContract.mjs';
-import {parseManagedRemovalRequest}                                   from './familyLifecycleIntent.mjs';
 import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery,
         relayManualFamilyAct, seatFamilyDetailUnavailable,
         unwiredManualFamilyActResponse}                                    from './familyManualAct.mjs';
@@ -456,8 +454,6 @@ async function startOutcome(start) {
             return {status: 'rejected', reason: error.message, code: error.code}
         }
 
-        const bindingRefusal = admittedBindingRefusalReason(error?.code) ?? null;
-        if (bindingRefusal) return {status: 'rejected', code: error.code, reason: bindingRefusal};
         if (error?.isCodexHookRefusal) return {status: 'rejected', code: error.code, reason: error.message};
 
         const rejection = rejectionOf(error, START_REFUSAL_CALLERS);
@@ -1258,16 +1254,7 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>} `{success, id}` (`success` ⇒ the agent existed and was deregistered).
      */
     removeAgent(id) {
-        return this.getManager().removeAgent(id, {planeFleet: this.planeFleet});
-    }
-
-    /**
-     * @summary Host operator action to inspect or explicitly confirm a historical relay registration.
-     * @param {Object} request Closed `{id, expectedIncarnation?}` form.
-     * @returns {Promise<Object>} Candidate, confirmation or refusal from the registration owner.
-     */
-    reconcileFleetRegistration(request) {
-        return this.getManager().reconcileFleetRegistration(request, () => this.planeFleet);
+        return this.getManager().removeAgent(id);
     }
 
     /**
@@ -2424,17 +2411,6 @@ class FleetControlBridge extends Base {
     }
 
     /**
-     * @summary Authenticated host-facing projection of a seat's current admitted membership binding
-     * and pending replacement/retirement state, backed by a qualified Memory Core snapshot.
-     * @param {Object} params Closed `{seatId, target, incarnation?, providerSubject?}` query.
-     * @returns {Promise<Readonly<Object>>|Readonly<Object>}
-     */
-    fleetAdmittedBinding(params) {
-        return this.admittedBindingReader?.readAdmittedBinding?.(params)
-            ?? unwiredAdmittedBindingResponse(params)
-    }
-
-    /**
      * @summary Reads seat family Detail over the canonical transport, fencing a relayed result to
      * the same local mirror, connection and independently held target.
      * @param {Object} params Host request `{seatId}` or canonical exact binding query.
@@ -2445,7 +2421,6 @@ class FleetControlBridge extends Base {
         const client = this.planeFleet;
         if (!client) {
             return this.manualFamilyActHandler?.readSeatFamilyDetail?.(params, admission) ??
-                this.admittedBindingReader?.readSeatFamilyDetail(params, admission) ??
                 seatFamilyDetailUnavailable({code: 'family-detail-not-wired'});
         }
         if (!params || !Object.hasOwn(params, 'seatId') || !isSeatFamilyIdentifier(params.seatId) ||
@@ -2469,50 +2444,6 @@ class FleetControlBridge extends Base {
             return seatFamilyDetailUnavailable({...query, code: 'selection-changed'});
         }
         return result;
-    }
-
-    /** @member {Object|null} managedRemovalOwner Canonical registry and exactly bound publication target. @private */
-    managedRemovalOwner = null
-
-    /**
-     * @summary Accepts the relay's exact pending tuple or typed completed Stop through Fleet transport admission.
-     * The remote operator relation is checked on this plane and receipt replay keeps the original operator.
-     * @param {Object} params Closed phase, target and pending tuple or completed removal result.
-     * @param {Object|null} admission Server-resolved operator authority.
-     * @returns {Promise<Object>} Bounded pending, retired or refused result.
-     */
-    async fleetManagedRemoval(params, admission) {
-        const parsed = parseManagedRemovalRequest(params);
-        if (!parsed) return {state: 'refused', code: 'removal-result-invalid'};
-        const {target, registry} = this.managedRemovalOwner ?? {};
-        if (!target || !registry) return {state: 'refused', code: 'removal-publication-unavailable'};
-        if (parsed.target && (target.planeId !== parsed.target.planeId || target.dataRoot !== parsed.target.dataRoot)) {
-            return {state: 'refused', code: 'removal-target-mismatch'};
-        }
-
-        const {phase, removal} = parsed, {seatId, incarnation, removalId} = removal;
-        const ownerPrincipal   = admission?.ownerPrincipal ?? null;
-        if (!ownerPrincipal) return {state: 'refused', code: 'removal-operator-refused'};
-
-        let result;
-        if (phase === 'prepare') {
-            result = registry.beginAgentRemoval(seatId, {removalId, expectedIncarnation: incarnation, ownerPrincipal});
-        } else {
-            const pending = registry.getPendingRemovals().find(row => row.removalId === removalId && row.incarnation === incarnation && row.seatId === seatId);
-            if (pending && !pending.subject && pending.ownerPrincipal === ownerPrincipal && registry.operatesSeat(ownerPrincipal, seatId).operates) {
-                try {
-                    const captured = await registry.captureSeatPublicationSubject(seatId);
-                    if (captured?.state !== 'available') return {state: 'refused', code: 'removal-subject-unproved'};
-                } catch {
-                    return {state: 'refused', code: 'removal-subject-unproved'};
-                }
-            }
-            result = registry.completeAgentRemoval(removal, {ownerPrincipal});
-        }
-
-        return result?.state === 'pending' || result?.state === 'retired'
-            ? {state: result.state, seatId, incarnation, removalId, target}
-            : {state: 'refused', code: result?.code ?? 'removal-result-invalid'};
     }
 }
 

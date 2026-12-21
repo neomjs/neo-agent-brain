@@ -4,13 +4,10 @@ import {
 } from '../../../src/fleet/contract/wire.mjs';
 import {createFleetRegistryBridge}  from './createFleetRegistryBridge.mjs';
 import {
-    parseAdmittedBindingQuery,
     parseSeatFamilyDetailQuery,
     seatFamilyDetailUnavailable,
-    validateAdmittedBindingProjection,
     validateSeatFamilyDetail
-} from './familyAdmittedBindingContract.mjs';
-import {parseManagedRemovalRequest}                               from './familyLifecycleIntent.mjs';
+} from './familyManualAct.mjs';
 import {normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from './mcpWireParsing.mjs';
 
 /**
@@ -281,33 +278,6 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
         },
 
         /**
-         * @summary Submits a typed removal stage through the same authenticated Fleet surface as registration.
-         * @param {Object} request Closed phase, target and pending tuple or completed Stop.
-         * @returns {Promise<Object>} Exact pending or retired state, or bounded refusal.
-         */
-        async managedRemoval(request) {
-            const parsed = parseManagedRemovalRequest(request);
-            if (!parsed || !credential) return {state: 'refused', code: 'removal-publication-unavailable'};
-            const {seatId, incarnation, removalId} = parsed.removal;
-            try {
-                const result        = await timedBridge().fleetManagedRemoval(parsed);
-                const target        = normalizeExpectedPlaneTarget(result?.target);
-                const matchesTarget = target && (!parsed.target ||
-                    (target.planeId === parsed.target.planeId && target.dataRoot === parsed.target.dataRoot));
-                if (matchesTarget && result.seatId === seatId && result.incarnation === incarnation && result.removalId === removalId &&
-                    (result.state === 'retired' || (parsed.phase === 'prepare' && result.state === 'pending'))) {
-                    return {state: result.state, seatId, incarnation, removalId, target};
-                }
-                if (result?.state === 'refused' && typeof result.code === 'string' && /^removal-[a-z-]{1,48}$/.test(result.code)) {
-                    return {state: 'refused', code: result.code};
-                }
-                return {state: 'refused', code: 'removal-result-invalid'};
-            } catch {
-                return {state: 'refused', code: 'removal-publication-unavailable'};
-            }
-        },
-
-        /**
          * @summary Reads the selected family projection from the connected plane's Fleet surface.
          * @param {Object} request Closed exact binding query.
          * @returns {Promise<Readonly<Object>>}
@@ -323,63 +293,6 @@ export function createPlaneFleetClient({baseUrl, credential, fetchImpl = globalT
             } catch (error) {
                 const code = isFamilyAdmissionRefusal(error, meta) ? 'fleet-credential-refused' : 'family-detail-unavailable';
                 return seatFamilyDetailUnavailable({...query, code});
-            }
-        },
-
-        /**
-         * @summary Reads a seat's admitted membership binding and pending transition state through
-         * the registered Fleet projection using the fleet-surface credential. Validates the returned
-         * target, seatId, incarnation, and providerSubject client-side; wrong credentials, wrong
-         * targets, stale incarnations, malformed envelopes, and unreachable planes fail closed.
-         * @param {Object} query Closed `{seatId, target, incarnation?, providerSubject?}`.
-         * @returns {Promise<Readonly<Object>>}
-         */
-        async readAdmittedBinding(query) {
-            const parsed = parseAdmittedBindingQuery(query);
-            if (!parsed.ok) {
-                return Object.freeze({binding: null, code: parsed.code, pending: null, seatId: null, status: 'refused', target: null});
-            }
-            const {seatId, target, incarnation, providerSubject} = parsed.query;
-
-            if (!credential) {
-                return Object.freeze({
-                    binding: null,
-                    code   : 'fleet-credential-unavailable',
-                    pending: null,
-                    seatId,
-                    status : 'refused',
-                    target
-                });
-            }
-
-            const params = {
-                seatId,
-                target,
-                ...(incarnation !== null ? {incarnation} : {}),
-                ...(providerSubject !== null ? {providerSubject} : {})
-            };
-
-            const meta = {failedHttp: false, status: null};
-            try {
-                const answer = await timedBridge(meta).fleetAdmittedBinding(params);
-                return validateAdmittedBindingProjection(answer, parsed.query);
-            } catch (error) {
-                if (meta.status !== null && meta.status >= 500) {
-                    return Object.freeze({binding: null, code: 'plane-unavailable', pending: null, seatId, status: 'unavailable', target});
-                }
-                if (error.message === UNREACHABLE) {
-                    return Object.freeze({binding: null, code: 'plane-unreachable', pending: null, seatId, status: 'unavailable', target});
-                }
-                return Object.freeze({
-                    binding: null,
-                    code   : isHttpAuthRefusal(meta.status) || /unauthorized|forbidden|authentication required|provider identity required|401|403/i.test(error.message)
-                        ? 'fleet-credential-refused'
-                        : 'binding-projection-refused',
-                    pending: null,
-                    seatId,
-                    status : 'refused',
-                    target
-                });
             }
         }
     }

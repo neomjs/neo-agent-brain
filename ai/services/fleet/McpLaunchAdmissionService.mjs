@@ -10,17 +10,13 @@ import {
     LAUNCH_ADMISSION_STATES   as STATES,
     isLaunchAdmissionProofReason
 }                                 from '../../../src/fleet/contract/launchAdmission.mjs';
-import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                        from '../../../src/fleet/contract/mcpServers.mjs';
-import {launchRowEnvNames}                                                                   from './managedAgentWorkspacePlan.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                                                       from './mcpServers.mjs';
-import {ADMISSION_SNAPSHOT_VERSION, isAdmissionSnapshot, openLaunchAdmissionJournal}        from './launchAdmissionJournal.mjs';
-import {
-    admittedBindingError, admittedBindingStatus, isAdmittedBindingFloor,
-    normalizeAdmittedBindingReference, validateAdmittedBindingProjection
-} from './familyAdmittedBindingContract.mjs';
-import {runtimeGenerationPin}                                                                from './runtimeGeneration.mjs';
-import {assertRuntimeGenerationReferences}                                                   from './runtimeGenerationLease.mjs';
-import {isLaunchCredentialBinding, isResidentMcpBinding}                                     from './launchCredentialOwners.mjs';
+import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                from '../../../src/fleet/contract/mcpServers.mjs';
+import {launchRowEnvNames}                                                           from './managedAgentWorkspacePlan.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                                               from './mcpServers.mjs';
+import {ADMISSION_SNAPSHOT_VERSION, isAdmissionSnapshot, openLaunchAdmissionJournal} from './launchAdmissionJournal.mjs';
+import {runtimeGenerationPin}                                                        from './runtimeGeneration.mjs';
+import {assertRuntimeGenerationReferences}                                           from './runtimeGenerationLease.mjs';
+import {isLaunchCredentialBinding, isResidentMcpBinding}                             from './launchCredentialOwners.mjs';
 import {
     LAUNCH_ADMISSION_MAX_BYTES,
     LAUNCH_ADMISSION_PATH,
@@ -200,12 +196,6 @@ class McpLaunchAdmissionService extends Base {
     /** @member {Function|null} readSeatStarts Projection supplied by the existing lifecycle owner. @private */
     readSeatStarts = null
 
-    /** @member {Function|null} readAdmittedBinding Authenticated projection reader supplied by Fleet. @private */
-    readAdmittedBinding = null
-
-    /** @member {Boolean} requireAdmittedBinding Plane publication governs this Fleet's launch generations. @private */
-    requireAdmittedBinding = false
-
     /**
      * @summary Attaches exclusive durable custody before this issuer has minted any generations.
      * Previous records are evidence only; the lifecycle must separately validate clean succession.
@@ -270,7 +260,6 @@ class McpLaunchAdmissionService extends Base {
                 ? current : null;
             this.generations.set(saved.agentId, {
                 ...structuredClone(saved), definition, generationRoot: saved.runtime?.runtimeRoot ?? null,
-                admittedBinding: normalizeAdmittedBindingReference(saved.admittedBinding), admittedBindingFloor: saved.admittedBindingFloor ?? null,
                 state  : saved.state === STATES.REVOKED ? STATES.REVOKED : STATES.STALE,
                 reason : saved.state === STATES.REVOKED ? saved.reason : REASONS.RECOVERY_UNVERIFIED,
                 detail : saved.state === STATES.REVOKED || previous.handoffProved ? null : previous.reason,
@@ -292,7 +281,6 @@ class McpLaunchAdmissionService extends Base {
                     if (saved.state !== STATES.ACTIVE) return null;
                     const seat = previous.snapshot.seats.find(row => row.start.agentId === saved.agentId);
                     try {
-                        if (this.requireAdmittedBinding && !generation.admittedBinding) throw admittedBindingError('missing');
                         // Each check names itself: the one that fails is what the seat's row will say.
                         const unproved = !seat ? 'no seat record' : seat.state !== 'running' ? `seat state '${seat.state}'`
                             : seat.ownershipUnresolved ? 'seat ownership unresolved' : seat.cleanupUnresolved ? 'seat cleanup unresolved'
@@ -324,15 +312,11 @@ class McpLaunchAdmissionService extends Base {
                 recoveredGenerations.push(...restored.filter(Boolean));
                 if (previous.origin !== null) await this.listen({origin: previous.origin});
             }
-            const bindingObservations = await Promise.all(recoveredGenerations.map(generation => generation.admittedBinding
-                ? this.observeAdmittedBinding(generation.admittedBinding) : null));
             assertReferences();
             this.journal.assertOwner();
-            for (const [index, generation] of recoveredGenerations.entries()) {
+            for (const generation of recoveredGenerations) {
                 if (generation.state === STATES.REVOKED) continue;
-                const status = this.acceptBindingObservation(generation, bindingObservations[index]);
-                const detail = status !== 'admitted' ? 'admitted-binding-' + status
-                    : observeProcess(generation.probe) !== 'live' ? 'process not live after recovery' : null;
+                const detail = observeProcess(generation.probe) !== 'live' ? 'process not live after recovery' : null;
                 if (detail) {
                     Object.assign(generation, {detail, owners: {}, residentInputs: {}, probe: null});
                     generation.servers.forEach(server => { server.secret = null; });
@@ -510,8 +494,6 @@ class McpLaunchAdmissionService extends Base {
                 reservedAt        : generation.reservedAt, activatedAt: generation.activatedAt, revokedAt: generation.revokedAt,
                 definitionHash    : generation.definition ? crypto.createHash('sha256').update(canonicalJson(generation.definition)).digest('hex') : generation.definitionHash,
                 runtime           : generation.runtime ? {...generation.runtime} : null,
-                admittedBinding   : generation.admittedBinding,
-                admittedBindingFloor: generation.admittedBindingFloor,
                 credentialBindings: structuredClone(generation.credentialBindings),
                 residentBindings  : structuredClone(generation.residentBindings),
                 servers           : [...generation.servers.values()].map(server => ({
@@ -562,15 +544,13 @@ class McpLaunchAdmissionService extends Base {
      * @param {AbortSignal} [options.startSignal] The owning managed Start's cancellation signal.
      * @param {Object|null} [options.runtimeGeneration] The verified packaged runtime selected for this Start.
      * @param {Object} [options.runtimeReferenceGuard] Live parent exclusion for a packaged reservation.
-     * @param {Object|null} [options.admittedBinding] The independently established exact seat binding, when governed by publication.
-     * @param {Object|null} [options.bindingFloor] Revisions proved before the provisioner began preparing this Start.
      * @param {String[]|null} [options.servers] The enabled servers this seat starts through the issuer, when not
      *     all of them: a Codex Desktop seat starts only Neural Link this way and its other rows from its own env.
      * @returns {Promise<{generation: String, issuer: String, identity: String, grants: Object<String, String>}>}
      *     `grants` maps each such server to the capability its profile row carries; `identity` is the
      *     validated login the rows must name.
      */
-    async reserve({agent, registry = null, since = null, startSignal = null, runtimeGeneration = null, runtimeReferenceGuard = null, admittedBinding = null, bindingFloor = null, servers = null}) {
+    async reserve({agent, registry = null, since = null, startSignal = null, runtimeGeneration = null, runtimeReferenceGuard = null, servers = null}) {
         if (this.continuityPhase !== 'ready') throw new Error('Fleet launch continuity is not ready.');
         if (this.journalFailed) throw new Error('Launch admission issuer is frozen after a failed durable transition.');
         if (startSignal && (
@@ -588,13 +568,6 @@ class McpLaunchAdmissionService extends Base {
 
         if (!isLaunchIdentity(identity)) {
             throw new Error(`McpLaunchAdmissionService.reserve: agent '${agent?.id}' has no valid githubUsername identity.`)
-        }
-
-        const binding = normalizeAdmittedBindingReference(admittedBinding);
-        if (this.requireAdmittedBinding && admittedBinding === null) throw admittedBindingError('missing');
-        if ((admittedBinding !== null && binding?.seatId !== agent.id) ||
-            (bindingFloor !== null && (!binding || !isAdmittedBindingFloor(bindingFloor)))) {
-            throw new TypeError('McpLaunchAdmissionService.reserve: expected an exact admitted binding for this seat.');
         }
 
         const runtime = runtimeGeneration === null ? null : runtimeGenerationPin(runtimeGeneration);
@@ -615,8 +588,6 @@ class McpLaunchAdmissionService extends Base {
                 revokedAt         : null,
                 definition,
                 runtime,
-                admittedBinding   : binding,
-                admittedBindingFloor: bindingFloor ? {...bindingFloor} : null,
                 generationRoot    : null,
                 servers           : new Map(),
                 owners            : {},
@@ -661,12 +632,6 @@ class McpLaunchAdmissionService extends Base {
 
             registry?.getDefinition && this.onDefinitionChange({id: agent.id, next: registry.getDefinition(agent.id)});
             issuer = await this.listen();
-            if (binding) {
-                const observation = await this.observeAdmittedBinding(binding);
-                if (generation.state !== STATES.RESERVED) throw new Error('Launch reservation ended during admitted binding verification.');
-                const status = this.acceptBindingObservation(generation, observation);
-                if (status !== 'admitted') throw admittedBindingError(status);
-            }
             if (runtime) assertRuntimeGenerationReferences(runtimeReferenceGuard, path.dirname(runtime.directory));
             this.persistAdmission()
         } catch (error) {
@@ -705,22 +670,6 @@ class McpLaunchAdmissionService extends Base {
         const generation = this.generations.get(agentId);
 
         if (generation?.id !== id || generation.state !== STATES.RESERVED) return this.statusOf(agentId);
-        if (this.requireAdmittedBinding && !generation.admittedBinding) throw admittedBindingError('missing');
-        return generation.admittedBinding ? this.activateBoundReservation(generation, options) : this.activateReserved(generation, options);
-    }
-
-    /** @summary Verifies the original binding once more before upgrading a reserved generation. @protected */
-    async activateBoundReservation(generation, options) {
-        const observation = await this.observeAdmittedBinding(generation.admittedBinding);
-        if (this.continuityPhase !== 'ready' || this.journalFailed || generation.state !== STATES.RESERVED ||
-            this.generations.get(generation.agentId) !== generation) {
-            throw new Error('Launch reservation ended during admitted binding verification.');
-        }
-        const status = this.acceptBindingObservation(generation, observation);
-        if (status !== 'admitted') {
-            this.revoke(generation.agentId, REASONS.START_FAILED, {generation: generation.id});
-            throw admittedBindingError(status);
-        }
         return this.activateReserved(generation, options);
     }
 
@@ -1000,7 +949,6 @@ class McpLaunchAdmissionService extends Base {
         const revoked = () => generation.state !== STATES.ACTIVE || server.state !== STATES.ACTIVE;
 
         if (revoked()) return refuse(REFUSALS.REVOKED, server.reason ?? generation.reason);
-        if (this.requireAdmittedBinding && !generation.admittedBinding) return refuse(REFUSALS.BINDING_UNPROVEN);
 
         const resident         = generation.residentInputs[server.key];
         const residentSnapshot = resident ? resident.read() : {};
@@ -1023,7 +971,6 @@ class McpLaunchAdmissionService extends Base {
         const port     = typeof childEnv.NEO_NL_PORT === 'string' && /^[1-9][0-9]{0,4}$/.test(childEnv.NEO_NL_PORT)
             ? Number(childEnv.NEO_NL_PORT) : null;
         const proofs = await Promise.all(server.owned.map((name, index) => this.prove(generation, name, credentials[index], port)));
-        const binding = generation.admittedBinding ? await this.observeAdmittedBinding(generation.admittedBinding) : null;
         if (this.journalFailed) return refuse(REFUSALS.ISSUER_UNAVAILABLE, REASONS.DURABILITY_FAILED);
         if (revoked()) return refuse(REFUSALS.REVOKED, server.reason ?? generation.reason);
         if (this.continuityPhase !== 'ready') return refuse(REFUSALS.ISSUER_UNAVAILABLE, REASONS.RECOVERY_UNVERIFIED);
@@ -1047,11 +994,6 @@ class McpLaunchAdmissionService extends Base {
         }
 
         if (observed !== 'live') return refuse(REFUSALS.PROCESS_UNKNOWN);
-        const bindingStatus = this.acceptBindingObservation(generation, binding);
-        if (bindingStatus === 'unavailable' || bindingStatus === 'pending') {
-            return refuse(REFUSALS.PROOF_UNAVAILABLE, 'admitted-binding-' + bindingStatus);
-        }
-        if (bindingStatus === 'refused') return refuse(REFUSALS.BINDING_UNPROVEN);
 
         try { this.journal?.assertOwner() } catch {
             this.freezeAdmission();
@@ -1166,32 +1108,6 @@ class McpLaunchAdmissionService extends Base {
             this.httpServer = this.listening = null;
             await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
         }
-    }
-
-    /**
-     * @summary Observes the exact original binding before further authority can leave this issuer.
-     * @param {Object} reference Complete, independently held binding reference.
-     * @returns {Promise<Object>} Closed status and the revision pair present only on a proved binding.
-     * @protected
-     */
-    async observeAdmittedBinding(reference) {
-        try {
-            const observed = validateAdmittedBindingProjection(await this.readAdmittedBinding(reference), reference);
-            const binding = observed.status === 'admitted' ? observed.binding : null;
-            return {status: observed.status, floor: binding ? Object.freeze({
-                membership: binding.admittedMembershipRevision, plane: binding.planeRevision
-            }) : null};
-        } catch {
-            return {status: 'unavailable', floor: null};
-        }
-    }
-
-    /** @summary Checks and advances a generation's floor after the last asynchronous boundary. @protected */
-    acceptBindingObservation(generation, observation) {
-        if (!observation) return 'admitted';
-        const status = admittedBindingStatus(observation, generation.admittedBindingFloor);
-        if (status === 'admitted') generation.admittedBindingFloor = observation.floor;
-        return status;
     }
 
     /**

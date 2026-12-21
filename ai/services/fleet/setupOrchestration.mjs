@@ -18,30 +18,20 @@
 
 import path                                                                                 from 'node:path';
 import {composeCredentialEffects, credentialEnvEntries, presetEnvRefusals, secretFileNames} from './credentialStep.mjs';
+import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                            from './firstRunRecipe.mjs';
 import {
-    EMPTY_FOUNDING_TEXT,
-    UNFOUNDED_SNAPSHOT_CODES,
-    classifyFoundingObservation,
-    foundingCarrierText,
-    inspectPreservedPublicationEnv,
-    observePlaneLineage,
-    provisionFamilyPublicationTrust
-}                                                                                             from './familyPublicationProvisioning.mjs';
-import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                                                                 from './firstRunRecipe.mjs';
-import {
-    EFFECT_IDS, applyEffect, effectInputKey, patchEnvFile, persistSetupRecord, readForgeStatus, renderEnvFile, runFleetPublicationJournal, runSubjectBindings, settleReceipt, writeOwnerOnly
+    EFFECT_IDS, applyEffect, effectInputKey, readForgeStatus, renderEnvFile, settleReceipt
 } from './hostEffects.mjs';
-import {presets}                                                                                                                        from './placementPresets.mjs';
-import {createPlaneWitnessClient}                                                                                                       from './planeWitnessClient.mjs';
-import {PRIMARY_VOLUME_STATE, observePrimaryStoreVolume}                                                                                from './primaryStoreVolume.mjs';
-import {RECEIPT_OUTCOMES, compositionKey, contentDigest, describeBinding, findConsent, findReceipt, readSetupRecord, withClass9Failure} from './setupRunRecord.mjs';
-import {performVerify, verifyExits}                                                                                                     from './verifyEffect.mjs';
+import {presets}                                                                   from './placementPresets.mjs';
+import {createPlaneWitnessClient}                                                  from './planeWitnessClient.mjs';
+import {RECEIPT_OUTCOMES, compositionKey, contentDigest, findConsent, findReceipt} from './setupRunRecord.mjs';
+import {performVerify, verifyExits}                                                from './verifyEffect.mjs';
 import {
     resolveWakeSetupPaths,
     selectWakeRecordsStateDir
 } from './wakeReceiverSetup.mjs';
 
-export {compositionKey, inspectPreservedPublicationEnv};
+export {compositionKey};
 
 /**
  * The order the effects run in, whichever renderer runs them: the recipe's effect steps as it lists them,
@@ -85,10 +75,9 @@ export function composeContextOf(layout) {
  * @param {Object}      options.layout `{envFile, secretsDir, composeDir, composeFiles, composeProject, wakeStateDir, receiverlessWakeStateDir}`.
  * @param {Object}      options.target `{planeId, dataRoot}`.
  * @param {Boolean}     [options.supported=true] Whether the host platform supports the desktop wake receiver.
- * @param {Object|null} [options.publicationEnv=null] Optional explicit class-9 publication env entries (public boot descriptor + signer mount paths, never private key material).
  * @returns {Object|null} `null` until a known preset is consented.
  */
-export function consentedInputs({record, layout, target, supported = true, publicationEnv = null}) {
+export function consentedInputs({record, layout, target, supported = true}) {
     const preset = presets.find(row => row.id === (record ? findConsent(record, 'preset')?.answer : null));
 
     if (!preset || !layout?.envFile || !layout?.secretsDir) {
@@ -112,13 +101,6 @@ export function consentedInputs({record, layout, target, supported = true, publi
             planeCredential: record ? findConsent(record, 'plane-credential')?.answer ?? null : null,
             providerKey    : needsProviderKey ? (record ? findConsent(record, 'provider-key')?.answer ?? null : null) : null
         },
-        preserved        = publicationEnv === null
-            ? inspectPreservedPublicationEnv({envFile: layout.envFile, record, secretsDir: layout.secretsDir, target})
-            : {code: null, env: publicationEnv, reason: null, state: 'bound'},
-        pubCustodyRefusal = preserved.state === 'refused'
-            ? {code: preserved.code, reason: preserved.reason}
-            : null,
-        activePubEnv     = preserved.env,
         carrier          = {
             path   : layout.envFile,
             entries: {
@@ -126,8 +108,7 @@ export function consentedInputs({record, layout, target, supported = true, publi
                 ...credentialEnvEntries({preset, secretsDir: layout.secretsDir}),
                 NEO_PLANE_ID       : target?.planeId ?? null,
                 NEO_PLANE_DATA_ROOT: target?.dataRoot ?? null,
-                ...(recordsStateDir ? {NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(recordsStateDir, 'records')} : {}),
-                ...(activePubEnv ?? {})
+                ...(recordsStateDir ? {NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(recordsStateDir, 'records')} : {})
             },
             ...(recordsStateDir ? {recordsStateDir} : {})
         },
@@ -138,12 +119,12 @@ export function consentedInputs({record, layout, target, supported = true, publi
         carrierKey       = effectInputKey(EFFECT_IDS.writeEnv, carrier);
 
     let envDigest      = null,
-        carrierProblem = pubCustodyRefusal?.reason ?? null;
+        carrierProblem = null;
 
     try {
         envDigest = contentDigest(renderEnvFile(carrier.entries));
     } catch (error) {
-        carrierProblem = carrierProblem ?? (error?.message ?? String(error));
+        carrierProblem = error?.message ?? String(error);
     }
 
     const
@@ -154,10 +135,8 @@ export function consentedInputs({record, layout, target, supported = true, publi
         carrier,
         carrierProblem,
         composition,
-        publicationCustodyRefusal: pubCustodyRefusal,
-        publicationState         : preserved.state,
         secretSources,
-        keys                     : {
+        keys: {
             [EFFECT_IDS.writeSecrets]: secretsKey,
             [EFFECT_IDS.writeEnv]    : carrierKey,
             [EFFECT_IDS.composeUp]   : canCompose ? effectInputKey(EFFECT_IDS.composeUp, composition) : null
@@ -179,12 +158,7 @@ export function consentedInputs({record, layout, target, supported = true, publi
  * not `ok` yet halts the run before anything after it, so a selected effect never runs past an unfinished
  * predecessor — and the halt says which step the selected effect waits for, the same step its evaluated row
  * names in `waitsFor`. An effect behind an unanswered question says so too. An empty selection does nothing;
- * an unknown id is refused through `report`. When `publication` is provided, class-9 trust provisioning runs
- * after `compose-up` (including when `compose-up` is already observed `ok`) either when `effectIds` is
- * omitted, when both `write-env` and `compose-up` are selected, or when `compose-up` is selected after an
- * `accepted` `write-env` receipt in the same bound run matches the current carrier input key (so single-row
- * renderers keep `effectIds: ['compose-up']` while observed-only foreign hosts, legacy receipts with
- * unrecorded input, mismatched carrier keys, unbound records, and `verify`-only calls stay read-only).
+ * an unknown id is refused through `report`.
  *
  * `verify` (`verifyEffect.mjs`) is the one effect performed through the served plane rather than on the
  * host: it runs only when every {@link VERIFY_GATES} step reads `ok` in `evaluation` (else the run halts
@@ -204,11 +178,11 @@ export function consentedInputs({record, layout, target, supported = true, publi
  * @param {String[]} [options.effectIds] The effects to run now; every effect when absent.
  * @param {Boolean}  [options.newAttempt=false] The operator's explicit consent to write the witness again.
  * @param {Function} [options.evaluate=null] Optional `(record) → Promise<evaluation>` to refresh gated observations after preceding effects apply.
- * @param {Function} [options.createPlaneClient=createPlaneWitnessClient] `({endpoint, credential}) → {addMemory, recentTurns, recall, publicationSnapshot, close}`; a renderer without a plane (a fake host) passes `null` and `verify` is reported, not run.
- * @param {Object}   [options.publication] `{setupRoot, readLineage, readSnapshot?, founding?}` for {@link provisionPublicationInSetup}; without `readSnapshot` the snapshot is read through `createPlaneClient` with the consented plane credential.
+ * @param {Function} [options.createPlaneClient=createPlaneWitnessClient] `({endpoint, credential}) → {addMemory, recentTurns, recall, close}`; a renderer without a plane (a fake host) passes `null` and `verify` is reported, not run.
+ * @param {Object}   [options.publication=null] Retired Class-9 option accepted as a compatibility no-op until host brokers drop it.
  * @returns {Promise<Object>} The record after the run.
  */
-export async function performEffects({record, recordPath, host, layout, target, evaluation, report, configSourcePath, effectIds, newAttempt = false, evaluate = null, createPlaneClient = createPlaneWitnessClient, publication = null}) {
+export async function performEffects({record, recordPath, host, layout, target, evaluation, report, configSourcePath, effectIds, newAttempt = false, evaluate = null, createPlaneClient = createPlaneWitnessClient, publication: _retiredPublication = null}) {
     const selected = effectIds ? new Set(effectIds) : null;
 
     if (selected) {
@@ -315,163 +289,7 @@ export async function performEffects({record, recordPath, host, layout, target, 
             [EFFECT_IDS.composeUp]: consented.composition
         };
 
-    if (consented?.publicationCustodyRefusal &&
-        (!selected || selected.has(EFFECT_IDS.writeEnv) || selected.has(EFFECT_IDS.composeUp) || selected.has(EFFECT_IDS.verify))) {
-        const reason = `existing publication custody refused before replacing carrier or composing (${consented.publicationCustodyRefusal.code}): ${consented.publicationCustodyRefusal.reason}`;
-        report(reason);
-
-        return persistClass9Failure({
-            record: current,
-            recordPath,
-            host,
-            state : 'refused',
-            code  : consented.publicationCustodyRefusal.code,
-            reason
-        });
-    }
-
-    const
-        writeEnvStep        = stepOf(EFFECT_IDS.writeEnv),
-        writeEnvReceipt     = findReceipt(current, EFFECT_IDS.writeEnv),
-        writeEnvRecordedKey = writeEnvReceipt?.inputKey ?? writeEnvReceipt?.inputDigest ?? null,
-        currentCarrierKey   = consented?.keys?.[EFFECT_IDS.writeEnv] ?? null,
-        recordBound         = activeEvaluation?.binding === 'bound' &&
-            Number.isInteger(activeEvaluation?.recipeVersion) &&
-            describeBinding(current, {recipeVersion: activeEvaluation.recipeVersion, target}) === 'bound',
-        writeEnvAcceptedForCurrentCarrier = Boolean(
-            recordBound &&
-            writeEnvStep?.status === STEP_STATUSES.ok &&
-            writeEnvReceipt?.outcome === RECEIPT_OUTCOMES.accepted &&
-            typeof currentCarrierKey === 'string' &&
-            currentCarrierKey.length > 0 &&
-            writeEnvRecordedKey === currentCarrierKey
-        ),
-        publicationAdmitted               = Boolean(
-            publication && (
-                !selected ||
-                (selected.has(EFFECT_IDS.composeUp) && (selected.has(EFFECT_IDS.writeEnv) || writeEnvAcceptedForCurrentCarrier))
-            )
-        );
-
-    let envMutated = false, publicationProvisioned = false, absentCarrierLineageChecked = false;
-
-    const planeIsUp = () => {
-        const composeUpStep = stepOf(EFFECT_IDS.composeUp), servedPlaneStep = stepOf('served-plane');
-        return composeUpStep?.status === STEP_STATUSES.ok || composeUpStep?.observed?.present === true || composeUpStep?.observed?.running === true ||
-            servedPlaneStep?.status === STEP_STATUSES.ok || servedPlaneStep?.observed?.present === true || servedPlaneStep?.observed?.reachable === true;
-    };
-    // only a plane this setup creates may imply the empty founding seed: nothing running yet, no carrier but the one
-    // this record wrote (a renderer may run write-env and compose-up as separate calls), and no primary store. A stopped
-    // plane keeps its volume and answers no lineage, so only the volume's measured absence proves a first install. A
-    // request that cannot provision measures nothing.
-    const primaryStore = publicationAdmitted && consented?.publicationState === 'absent' && !planeIsUp()
-        ? await observePrimaryStoreVolume({composeProject: layout.composeProject, execFileFn: host.run})
-        : null;
-    const freshPlane = primaryStore?.state === PRIMARY_VOLUME_STATE.ABSENT && (writeEnvAcceptedForCurrentCarrier ||
-        await host.fsModule.readFile(layout.envFile, 'utf8').then(() => false, error => error?.code === 'ENOENT'));
-
-    const verifyAbsentCarrierBeforeWrite = async () => {
-        if (absentCarrierLineageChecked || !publication || consented?.publicationState !== 'absent') {
-            return true;
-        }
-        absentCarrierLineageChecked = true;
-        const
-            planeAlreadyUp = planeIsUp(),
-            expectedTarget = target?.planeId && target?.dataRoot
-                ? {dataRoot: target.dataRoot, planeId: target.planeId}
-                : null;
-
-        const preWriteLineage = typeof publication.readLineage === 'function' && expectedTarget
-            ? await observePlaneLineage(publication.readLineage, expectedTarget)
-            : null;
-
-        if (preWriteLineage && preWriteLineage.kind !== 'unprovisioned' && preWriteLineage.kind !== 'unavailable') {
-            const reason = `existing plane publication state (${preWriteLineage.kind}: ${preWriteLineage.code ?? 'bound'}) refused before replacing absent carrier or recomposing`;
-            report(reason);
-            current = await persistClass9Failure({
-                record: current,
-                recordPath,
-                host,
-                state : preWriteLineage.kind,
-                code  : preWriteLineage.code ?? 'bound',
-                reason
-            });
-            return false;
-        }
-
-        if (planeAlreadyUp && preWriteLineage?.kind !== 'unprovisioned') {
-            const reason = `existing running plane publication lineage could not be proved unprovisioned (${preWriteLineage?.code ?? 'plane-lineage-unavailable'}) with absent carrier; refusing before write-env or compose-up`;
-            report(reason);
-            current = await persistClass9Failure({
-                record: current,
-                recordPath,
-                host,
-                state : preWriteLineage?.kind ?? 'unavailable',
-                code  : preWriteLineage?.code ?? 'plane-lineage-unavailable',
-                reason
-            });
-            return false;
-        }
-
-        // when class 9 runs in this call, nothing answers for a stopped plane: without proof of a first install,
-        // only the reviewed founding may write
-        if (publicationAdmitted && !planeAlreadyUp && !freshPlane && (publication.founding ?? null) === null) {
-            const reason = `no running plane answers for its lineage and this run cannot prove a first install (primary store ${primaryStore?.state ?? 'unobserved'}: ${primaryStore?.reason ?? 'not observed'}); refusing before write-env or compose-up until the reviewed founding input is given (founding-input-required)`;
-            report(reason);
-            current = await persistClass9Failure({record: current, recordPath, host, state: 'refused', code: 'founding-input-required', reason});
-            return false;
-        }
-
-        return true;
-    };
-
-    // a renderer that brings no snapshot reader gets one through the run's consented plane credential, as `verify` does
-    const readSnapshot = publication?.readSnapshot ?? (typeof createPlaneClient === 'function' && patPath ? async () => {
-        const plane = createPlaneClient({endpoint: target.endpoint, credential: (await host.fsModule.readFile(patPath, 'utf8')).trim()});
-        try {
-            return await plane.publicationSnapshot();
-        } finally {
-            await plane.close?.();
-        }
-    } : null);
-
-    const runPublicationProvisioning = async () => {
-        if (!publicationAdmitted || publicationProvisioned) return {ok: true};
-        publicationProvisioned = true;
-        const pubResult = await provisionPublicationInSetup({
-            ...publication,
-            freshPlane,
-            readSnapshot,
-            host,
-            layout,
-            record   : current,
-            recordPath,
-            supported: desktopWakeStep?.capability?.supported !== false,
-            target
-        });
-        if (pubResult.record) {
-            current = pubResult.record;
-        }
-        if (pubResult.state !== 'bound') {
-            const reason = `family publication trust provisioning stopped (${pubResult.state}: ${pubResult.code})`;
-            report(reason);
-            if (!pubResult.recordUnproved) {
-                current = await persistClass9Failure({
-                    record: current,
-                    recordPath,
-                    host,
-                    target,
-                    state : pubResult.state,
-                    code  : pubResult.code,
-                    reason
-                });
-            }
-            return {ok: false};
-        }
-        current = await clearClass9Failure({record: current, recordPath, host});
-        mutated = true;
-        return {ok: true};
-    };
+    let envMutated = false;
 
     for (const effectId of EFFECT_ORDER) {
         const stepDef = RECIPE_STEPS.find(row => row.effectId === effectId);
@@ -484,10 +302,6 @@ export async function performEffects({record, recordPath, host, layout, target, 
         const step = stepOf(effectId), stepStatus = step?.status;
 
         if (stepStatus === STEP_STATUSES.ok && !(effectId === EFFECT_IDS.verify && newAttempt) && !(effectId === EFFECT_IDS.composeUp && envMutated)) {
-            if (effectId === EFFECT_IDS.composeUp && publicationAdmitted) {
-                const pub = await runPublicationProvisioning();
-                if (!pub.ok) break;
-            }
             continue;
         }
 
@@ -545,10 +359,6 @@ export async function performEffects({record, recordPath, host, layout, target, 
             break;
         }
 
-        if ((effectId === EFFECT_IDS.writeEnv || effectId === EFFECT_IDS.composeUp) && !(await verifyAbsentCarrierBeforeWrite())) {
-            break;
-        }
-
         const reapplyAccepted = [
             EFFECT_IDS.writeSecrets,
             EFFECT_IDS.writeEnv,
@@ -577,467 +387,9 @@ export async function performEffects({record, recordPath, host, layout, target, 
         }
 
         mutated = true;
-
-        if (effectId === EFFECT_IDS.composeUp && publicationAdmitted) {
-            const pub = await runPublicationProvisioning();
-            if (!pub.ok) break;
-        }
     }
 
     return current;
-}
-
-/**
- * @summary Runs resumable two-phase class-9 publication trust provisioning through the existing trusted
- * `write-env` and `compose-up` host-effect owners, preserving `record.class9` generation evidence across
- * same-effect receipt replacements and never clearing an already-bound trust set. FOUNDING travels with
- * BOOT from the first write, so a resumed run keeps the input it started with; the run completes only when
- * Memory Core's snapshot shows that input installed.
- *
- * The founding input is, in order: the operator's reviewed `founding`, the one the carrier already holds,
- * and the empty seed for a `freshPlane`. A plane with none of them refuses `founding-input-required` before
- * any write, since the empty seed on a plane with history would be a one-way mistake; an input whose seed
- * differs from the one Memory Core installed refuses `founding-source-conflict`, as that install is immutable.
- * @param {Object} options
- * @param {String} options.setupRoot Canonical host setup records directory.
- * @param {Object} options.record Current run setup record.
- * @param {String} options.recordPath Absolute path of `record`.
- * @param {Object} options.host Host effect adapter (`{fsModule, now, run}`).
- * @param {Object} options.layout Host layout (`{envFile, secretsDir, composeDir, composeFiles, composeProject, ...}`).
- * @param {Object} options.target `{planeId, dataRoot, endpoint?}`.
- * @param {Function} options.readLineage Async observer returning live MC `get_identity_publication_lineage`.
- * @param {Function} options.readSnapshot Async observer returning live MC `get_identity_publication_snapshot`.
- * @param {Object|String|null} [options.founding=null] The operator's reviewed `{seed, sourceRevision}`.
- * @param {Boolean} [options.freshPlane=false] Whether this run proved a first install: no carrier but its own, no
- * running plane, and no primary store volume ({@link observePrimaryStoreVolume}).
- * @param {Boolean} [options.handManaged=false] The operator composes this plane by hand: only the publication
- * keys of its carrier change, and the plane recomposes through its own compose context (`layout`).
- * @param {Boolean} [options.supported=true] Whether the host supports the desktop wake receiver.
- * @param {String} [options.issuer] Optional stable issuer override.
- * @param {Function} [options.generateKeyPair] Optional Ed25519 key generator seam.
- * @param {Function} [options.mintAttemptId] Optional attempt-ID generator seam.
- * @param {Function} [options.mintKid] Optional kid generator seam.
- * @param {Number} [options.uid] Optional numeric owner UID override.
- * @returns {Promise<Readonly<Object>>} Result from {@link provisionFamilyPublicationTrust}, with the founding
- * observation; a bound lineage whose founding is not installed carries the founding refusal instead.
- */
-/** @summary Collects exact singleton `(identityId, subject)` pairs from a validated founding seed. */
-function singletonFoundingPairs(entries) {
-    const bySubject = new Map();
-    for (const entry of entries) {
-        const key = JSON.stringify([entry.subject.authProvider, entry.subject.providerBaseUrl, entry.subject.providerUserId]);
-        if (!bySubject.has(key)) bySubject.set(key, []);
-        bySubject.get(key).push(entry);
-    }
-    return [...bySubject.values()]
-        .filter(group => group.length === 1)
-        .map(([entry]) => ({identityId: entry.identityKey, subject: entry.subject}));
-}
-
-/** @summary Whether two exact subject tuples match verbatim without normalization. */
-function sameExactSubject(a, b) {
-    return Boolean(a && b) &&
-        a.authProvider === b.authProvider &&
-        a.providerBaseUrl === b.providerBaseUrl &&
-        a.providerUserId === b.providerUserId;
-}
-
-/** @summary Lists expected singleton founding pairs missing from a binding map (`identityId -> subject`). */
-function missingExpectedBindings(expectedPairs, bindingByIdentity) {
-    return expectedPairs
-        .filter(({identityId, subject}) => !sameExactSubject(bindingByIdentity.get(identityId), subject))
-        .map(({identityId}) => identityId);
-}
-
-/** @summary Builds a bounded secret-free summary of a Class-9 subject-binding inventory/seed outcome. */
-function summarizeSubjectBindingOutcome({mode, applied, foundingRevision = null, bound = [], matching = [], held = [], refused = [], unresolved = [], verifiedBindings = 0, missingBindings = []}) {
-    return Object.freeze({
-        mode,
-        applied,
-        foundingRevision,
-        counts: Object.freeze({
-            bound     : bound.length,
-            matching  : matching.length,
-            held      : held.length,
-            refused   : refused.length,
-            unresolved: unresolved.length,
-            verifiedBindings
-        }),
-        ...(held.length ? {held: held.map(item => item.identityId ?? item.row ?? item)} : {}),
-        ...(refused.length ? {refused: refused.map(item => ({identityId: item.identityId ?? item.row ?? null, code: item.code ?? null}))} : {}),
-        ...(unresolved.length ? {unresolved: unresolved.map(item => ({identityIds: item.identityIds ?? (item.row ? [item.row] : []), reason: item.reason ?? item.state ?? null}))} : {}),
-        ...(missingBindings.length ? {missingBindings} : {})
-    });
-}
-
-/**
- * @summary Extracts the writer's authoritative dry-run founding dispositions (`foundingPlan`) from a
- * read-only `subjectBindings.mjs inventory` answer so existing-binding conflicts (`refused`) and endpoint
- * moves (`held`) are never masked behind cutover `identities[].state === 'bound'`.
- */
-function partitionFoundingInventory(inventory, expectedPairs) {
-    const plan = inventory?.foundingPlan;
-    if (plan && typeof plan === 'object' && !Array.isArray(plan)) {
-        return {
-            bound     : Array.isArray(plan.matching) ? plan.matching : [],
-            seedable  : Array.isArray(plan.bound) ? plan.bound : [],
-            held      : Array.isArray(plan.held) ? plan.held : [],
-            refused   : Array.isArray(plan.refused) ? plan.refused : [],
-            unresolved: Array.isArray(plan.unresolved) ? plan.unresolved : []
-        };
-    }
-
-    return {
-        bound     : [],
-        seedable  : [],
-        held      : [],
-        refused   : [],
-        unresolved: expectedPairs.map(({identityId}) => ({identityIds: [identityId], reason: 'founding-plan-missing'}))
-    };
-}
-
-/**
- * @summary Proves expected exact singleton founding binding coverage against fresh post-step reads:
- * - On an already-baselined plane (`freshSnapshot.state === 'available'`), verifies every expected pair
- *   is present verbatim in `freshSnapshot.subjectBindings`.
- * - Only on an explicit, qualified pre-baseline response (`freshSnapshot.state === 'unavailable'` and
- *   `freshSnapshot.code === 'membership-unknown'`), verifies via a fresh read-only `inventory` inside
- *   `mc-server` that every expected pair is `bound` with exact subject match.
- * - Any missing, rejected, or non-`membership-unknown` snapshot read fails closed as `unavailable`.
- */
-async function verifyExpectedSubjectBindings({expectedPairs, readSnapshot, readInventory}) {
-    if (typeof readSnapshot !== 'function') {
-        return {ok: false, state: 'unavailable', code: 'publication-snapshot-unavailable', missingBindings: []};
-    }
-
-    let freshSnapshot;
-    try {
-        freshSnapshot = await readSnapshot();
-    } catch (error) {
-        return {
-            ok             : false,
-            state          : 'unavailable',
-            code           : typeof error?.code === 'string' && error.code ? error.code : 'publication-snapshot-unavailable',
-            missingBindings: []
-        };
-    }
-
-    if (freshSnapshot?.state === 'available') {
-        if (!Array.isArray(freshSnapshot.subjectBindings)) {
-            return {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: expectedPairs.map(({identityId}) => identityId)};
-        }
-        const byId    = new Map(freshSnapshot.subjectBindings.map(row => [row.identityId, row.subject]));
-        const missing = missingExpectedBindings(expectedPairs, byId);
-        return missing.length === 0
-            ? {ok: true, verifiedBindings: expectedPairs.length}
-            : {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: missing};
-    }
-
-    if (freshSnapshot?.state !== 'unavailable' || freshSnapshot?.code !== 'membership-unknown') {
-        return {
-            ok             : false,
-            state          : 'unavailable',
-            code           : typeof freshSnapshot?.code === 'string' && freshSnapshot.code ? freshSnapshot.code : 'publication-snapshot-unavailable',
-            missingBindings: []
-        };
-    }
-
-    let freshInventory;
-    try {
-        freshInventory = await readInventory();
-    } catch (error) {
-        return {ok: false, state: 'unavailable', code: typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-inventory-unavailable', missingBindings: []};
-    }
-    if (freshInventory?.ok !== true || freshInventory.founding?.state !== 'qualified') {
-        return {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: expectedPairs.map(({identityId}) => identityId)};
-    }
-    const byId = new Map(
-        (Array.isArray(freshInventory.identities) ? freshInventory.identities : [])
-            .filter(item => item.state === 'bound' && item.binding)
-            .map(item => [item.id, item.binding])
-    );
-    const missing = missingExpectedBindings(expectedPairs, byId);
-    return missing.length === 0
-        ? {ok: true, verifiedBindings: expectedPairs.length}
-        : {ok: false, state: 'refused', code: 'subject-binding-verification-incomplete', missingBindings: missing};
-}
-
-/**
- * @summary Reconciles protected `SubjectBinding` rows for a non-empty installed founding seed:
- * 1. Runs the read-only `inventory` prerequisite via Memory Core's in-container provider (`--configured-graph`).
- * 2. Performs zero writes on an already-bound resume (`matching` only) or when blocked/refused ahead of seed.
- * 3. Runs `seed --configured-graph --apply` only when free singleton founding pairs are seedable, carrying distinct
- *    `refused` / `partial` / `blocked` / `unavailable` outcomes rather than treating `ok: true` with `held`/`unresolved`
- *    as complete.
- * 4. Proves expected exact singleton binding coverage on a fresh qualified read before reporting `bound`.
- */
-async function reconcileFoundingSubjectBindings({context, foundingInput, host, observed, readSnapshot, result, seedSubjectBindings, target}) {
-    const entries = foundingInput?.seed?.entries;
-    if (!Array.isArray(entries) || entries.length === 0) {
-        return Object.freeze({...result, founding: observed});
-    }
-
-    const
-        expectedPairs = singletonFoundingPairs(entries),
-        invoke        = (command, extra = []) => {
-            const args = [command, '--configured-graph', '--plane-id', target.planeId, '--data-root', target.dataRoot, ...extra];
-            return typeof seedSubjectBindings === 'function'
-                ? seedSubjectBindings({args, command, context, host, target})
-                : runSubjectBindings(context, args, host);
-        };
-
-    let inventory;
-    try {
-        inventory = await invoke('inventory');
-    } catch (error) {
-        return Object.freeze({
-            ...result,
-            code    : typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-inventory-unavailable',
-            founding: observed,
-            state   : 'unavailable'
-        });
-    }
-
-    if (inventory?.ok !== true || inventory.founding?.state !== 'qualified') {
-        return Object.freeze({
-            ...result,
-            code           : 'subject-binding-founding-unqualified',
-            founding       : observed,
-            state          : 'refused',
-            subjectBindings: summarizeSubjectBindingOutcome({mode: 'inventory', applied: false, unresolved: [{identityIds: [], reason: inventory?.founding?.code ?? 'founding-unavailable'}]})
-        });
-    }
-
-    const
-        foundingRevision = inventory.founding.foundingRevision ?? null,
-        pre              = partitionFoundingInventory(inventory, expectedPairs);
-
-    if (pre.refused.length > 0) {
-        return Object.freeze({
-            ...result,
-            code           : 'subject-binding-seed-refused',
-            founding       : observed,
-            state          : 'refused',
-            subjectBindings: summarizeSubjectBindingOutcome({mode: 'inventory', applied: false, foundingRevision, matching: pre.bound, held: pre.held, refused: pre.refused, unresolved: pre.unresolved})
-        });
-    }
-
-    if (pre.seedable.length === 0) {
-        if (pre.held.length > 0 || pre.unresolved.length > 0) {
-            return Object.freeze({
-                ...result,
-                code           : 'subject-binding-seed-blocked',
-                founding       : observed,
-                state          : 'blocked',
-                subjectBindings: summarizeSubjectBindingOutcome({mode: 'inventory', applied: false, foundingRevision, matching: pre.bound, held: pre.held, unresolved: pre.unresolved})
-            });
-        }
-
-        const verified = await verifyExpectedSubjectBindings({
-            expectedPairs,
-            readSnapshot,
-            readInventory: () => invoke('inventory')
-        });
-        if (!verified.ok) {
-            return Object.freeze({
-                ...result,
-                code           : verified.code,
-                founding       : observed,
-                state          : verified.state,
-                subjectBindings: summarizeSubjectBindingOutcome({mode: 'verified-no-write', applied: false, foundingRevision, matching: pre.bound, missingBindings: verified.missingBindings})
-            });
-        }
-
-        return Object.freeze({
-            ...result,
-            founding       : observed,
-            subjectBindings: summarizeSubjectBindingOutcome({mode: 'verified-no-write', applied: false, foundingRevision, matching: pre.bound, verifiedBindings: verified.verifiedBindings})
-        });
-    }
-
-    let seedOutcome;
-    try {
-        seedOutcome = await invoke('seed', ['--apply']);
-    } catch (error) {
-        return Object.freeze({
-            ...result,
-            code    : typeof error?.code === 'string' && error.code ? error.code : 'subject-binding-seed-unavailable',
-            founding: observed,
-            state   : 'unavailable'
-        });
-    }
-
-    const
-        bound      = Array.isArray(seedOutcome?.bound) ? seedOutcome.bound : [],
-        matching   = Array.isArray(seedOutcome?.matching) ? seedOutcome.matching : [],
-        held       = Array.isArray(seedOutcome?.held) ? seedOutcome.held : [],
-        refused    = Array.isArray(seedOutcome?.refused) ? seedOutcome.refused : [],
-        unresolved = Array.isArray(seedOutcome?.unresolved) ? seedOutcome.unresolved : [],
-        rev        = seedOutcome?.foundingRevision ?? foundingRevision;
-
-    if (seedOutcome?.ok !== true || refused.length > 0) {
-        return Object.freeze({
-            ...result,
-            code           : 'subject-binding-seed-refused',
-            founding       : observed,
-            state          : 'refused',
-            subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, held, refused, unresolved})
-        });
-    }
-
-    if (held.length > 0 || unresolved.length > 0) {
-        return Object.freeze({
-            ...result,
-            code           : 'subject-binding-seed-incomplete',
-            founding       : observed,
-            state          : 'partial',
-            subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, held, refused, unresolved})
-        });
-    }
-
-    const verified = await verifyExpectedSubjectBindings({
-        expectedPairs,
-        readSnapshot,
-        readInventory: () => invoke('inventory')
-    });
-    if (!verified.ok) {
-        return Object.freeze({
-            ...result,
-            code           : verified.code,
-            founding       : observed,
-            state          : verified.state,
-            subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, missingBindings: verified.missingBindings})
-        });
-    }
-
-    return Object.freeze({
-        ...result,
-        founding       : observed,
-        subjectBindings: summarizeSubjectBindingOutcome({mode: 'seed', applied: Boolean(seedOutcome?.applied), foundingRevision: rev, bound, matching, verifiedBindings: verified.verifiedBindings})
-    });
-}
-
-export async function provisionPublicationInSetup({
-    setupRoot, record, recordPath, host, layout, target, readLineage, readSnapshot, founding = null, freshPlane = false, handManaged = false,
-    journalDirectory = null, seedSubjectBindings = null, supported = true, issuer, generateKeyPair, mintAttemptId, mintKid, uid
-} = {}) {
-    const
-        refused      = code => Object.freeze({code, record, state: 'refused'}),
-        preserved    = inspectPreservedPublicationEnv({envFile: layout.envFile, record, secretsDir: layout.secretsDir, target}),
-        carried      = preserved.env?.NEO_IDENTITY_PUBLICATION_FOUNDING ?? null,
-        foundingText = founding === null ? carried ?? (freshPlane ? EMPTY_FOUNDING_TEXT : null) : foundingCarrierText(founding);
-
-    // a carrier the protocol refuses keeps its own refusal: the protocol stops on it before any write
-    if (founding !== null && !foundingText) return refused('founding-input-invalid');
-    if (preserved.state !== 'refused' && !foundingText) return refused('founding-input-required');
-
-    // the installed founding is immutable: an input other than it (seed, or source once a baseline shows it) or
-    // than a bound carrier's line refuses here, before a write could restart the plane on it
-    if (foundingText) {
-        const
-            input    = JSON.parse(foundingText),
-            snapshot = typeof readSnapshot === 'function' ? await readSnapshot().catch(() => null) : null,
-            digest   = snapshot?.publicationObservation?.founding?.digest,
-            revision = snapshot?.snapshot?.foundingProvenance?.sourceRevision;
-
-        if ((digest && digest !== input.seed.digest) || (revision && revision !== input.sourceRevision) ||
-            (preserved.state === 'bound' && carried && carried !== foundingText)) {
-            return refused('founding-source-conflict');
-        }
-        // a bound carrier without its line retains no proof: the plane must show its founding, or that it holds none
-        if (preserved.state === 'bound' && !carried && !digest && !UNFOUNDED_SNAPSHOT_CODES.includes(snapshot?.code)) {
-            return Object.freeze({code: snapshot?.code ?? 'publication-snapshot-unavailable', record, state: snapshot ? 'refused' : 'unavailable'});
-        }
-    }
-
-    const context           = composeContextOf(layout);
-    const runJournalCommand = async (command, {issuer: resolvedIssuer, target: resolvedTarget}) => {
-        const answer = await runFleetPublicationJournal(context, [
-            command,
-            '--plane-id', resolvedTarget.planeId,
-            '--data-root', resolvedTarget.dataRoot,
-            '--issuer', resolvedIssuer
-        ], host);
-        if (answer?.ok !== true) {
-            const fallback = command === 'init' ? 'journal-initialization-failed' : 'journal-custody-unproved';
-            throw Object.assign(new Error(`Fleet publication journal ${command} refused`), {
-                code: typeof answer?.code === 'string' && answer.code ? answer.code : fallback
-            });
-        }
-        return answer;
-    };
-    const journalCustody = journalDirectory
-        ? {journalDirectory}
-        : {
-            initializeJournalCustody: args => runJournalCommand('init', args),
-            verifyJournalCustody    : args => runJournalCommand('verify', args)
-        };
-    const fail           = (msg, code, updatedRecord = null) => Object.assign(new Error(msg), {code, ...(updatedRecord ? {record: updatedRecord} : {})});
-    const applyPhaseBoot = async ({bootJson, phase, record: phaseRecord, signerContainerFile, signerHostFile}) => {
-        if (!foundingText) throw fail('a bind needs the founding input', 'founding-input-required');
-        const publicationEnv = {
-            ...(phase === 'bind' ? {NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_FILE: signerContainerFile, NEO_FLEET_IDENTITY_PUBLICATION_SIGNER_HOST_FILE: signerHostFile} : {}),
-            NEO_IDENTITY_PUBLICATION_BOOT    : bootJson,
-            NEO_IDENTITY_PUBLICATION_FOUNDING: foundingText
-        };
-        let composition, envRecord = phaseRecord;
-        if (handManaged) {
-            // the operator's own carrier keeps every line but the publication keys
-            try {
-                const text = patchEnvFile(await host.fsModule.readFile(layout.envFile, 'utf8'), publicationEnv);
-                composition = {...composeContextOf(layout), envDigest: await writeOwnerOnly(layout.envFile, text, host)};
-            } catch (error) {
-                throw fail(`hand-managed carrier not written: ${error?.message ?? error}`, 'publication-env-write-failed');
-            }
-        } else {
-            const rendered = consentedInputs({layout, publicationEnv, record: phaseRecord, supported, target});
-            if (!rendered || rendered.carrierProblem) throw fail(rendered?.carrierProblem ?? 'consented inputs unavailable', 'publication-env-invalid');
-
-            const envRes = await applyEffect({effectId: EFFECT_IDS.writeEnv, host, input: rendered.carrier, reapplyAccepted: true, record: phaseRecord, recordPath});
-            if (envRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) throw fail(`write-env failed (${envRes.receipt.outcome})`, 'publication-env-write-failed', envRes.record);
-            composition = rendered.composition;
-            envRecord   = envRes.record;
-        }
-
-        const composeRes = await applyEffect({effectId: EFFECT_IDS.composeUp, host, input: composition, reapplyAccepted: true, record: envRecord, recordPath});
-        if (composeRes.receipt.outcome !== RECEIPT_OUTCOMES.accepted) throw fail(`compose-up failed (${composeRes.receipt.outcome})`, 'publication-compose-failed', composeRes.record);
-        return {record: composeRes.record};
-    };
-
-    const result = await provisionFamilyPublicationTrust({
-        applyVerifierBoot: applyPhaseBoot,
-        host,
-        ...journalCustody,
-        needsBootSync: async bootJson => {
-            const lines = new Set((await host.fsModule.readFile(layout.envFile, 'utf8').catch(() => '')).split('\n'));
-            return !lines.has(`NEO_IDENTITY_PUBLICATION_BOOT=${bootJson}`) || !lines.has(`NEO_IDENTITY_PUBLICATION_FOUNDING=${foundingText}`);
-        },
-        readLineage,
-        record,
-        recordPath,
-        secretsDir   : layout.secretsDir,
-        setupRoot,
-        target,
-        ...(generateKeyPair ? {generateKeyPair} : {}), ...(issuer ? {issuer} : {}),
-        ...(mintAttemptId ? {mintAttemptId} : {}), ...(mintKid ? {mintKid} : {}), ...(uid !== undefined ? {uid} : {})
-    });
-    if (result.state !== 'bound') return result;
-
-    const observed = classifyFoundingObservation(typeof readSnapshot === 'function' ? await readSnapshot().catch(() => null) : null, foundingText);
-    if (observed.kind !== 'installed') {
-        return Object.freeze({...result, code: observed.code, founding: observed, state: observed.kind});
-    }
-
-    return reconcileFoundingSubjectBindings({
-        context,
-        foundingInput: foundingText ? JSON.parse(foundingText) : null,
-        host,
-        observed,
-        readSnapshot,
-        result,
-        seedSubjectBindings,
-        target
-    });
 }
 
 /**
@@ -1248,56 +600,4 @@ export async function settlePending({record, recordPath, host, evaluation}) {
     }
 
     return current;
-}
-
-/**
- * @summary Persists a bounded `class9.failure` disposition onto the setup record so terminal evaluation fails closed.
- * @param {Object} options
- * @returns {Promise<Object>}
- * @private
- */
-async function persistClass9Failure({record, recordPath, host, target = null, state, code, reason}) {
-    const disk = await readSetupRecord(recordPath, {fsModule: host.fsModule}).catch(() => ({record: null, problem: 'unreadable'}));
-
-    if (disk.problem) {
-        return record;
-    }
-
-    if (disk.record && (disk.record.runId !== record.runId ||
-        (target && describeBinding(disk.record, {recipeVersion: record.recipeVersion, target}) !== 'bound'))) {
-        return record;
-    }
-
-    const base    = disk.record ?? record;
-    const updated = withClass9Failure(base, {
-        state,
-        code    : code ?? null,
-        reason,
-        failedAt: new Date(host.now()).toISOString()
-    });
-
-    try {
-        await persistSetupRecord(recordPath, updated, host);
-        return updated;
-    } catch {
-        return base;
-    }
-}
-
-/**
- * @summary Clears any previously persisted `class9.failure` disposition once publication trust is bound.
- * @param {Object} options
- * @returns {Promise<Object>}
- * @private
- */
-async function clearClass9Failure({record, recordPath, host}) {
-    if (!record?.class9?.failure) {
-        return record;
-    }
-
-    const updated = withClass9Failure(record, null);
-
-    await persistSetupRecord(recordPath, updated, host);
-
-    return updated;
 }
