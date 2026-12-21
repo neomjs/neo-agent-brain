@@ -1023,11 +1023,8 @@ class CoalescingEngineService extends Base {
     }
 
     /**
-     * Builds the digest envelope per ADR §6.4.2. The structured payload reports counts
-     * per trigger type plus the latest-of-each for context. Wraps in the standard
-     * notification envelope (schemaVersion / eventType=`wake/digest` / eventId / etc.)
-     * so Shape A and Shape B consumers can dispatch with the same shape they expect for
-     * single events.
+     * @summary Builds one push digest per subscription. Replayed messages count once in first-seen
+     * order. All admitted observations still inform priority, recency and the trailing log cursor.
      *
      * Each bucket's `latest` resolves by the truest clock its payload carries:
      * `sent_to_me` by the message's `sentAt`, `permission_granted` by the delivery-time
@@ -1070,10 +1067,21 @@ class CoalescingEngineService extends Base {
             earliestSentAtMs   = null,
             latestUrgentSentAt = null,
             latestUrgentMs     = null;
-        const messageSentAt = Object.create(null);
+        const
+            messageSentAt  = Object.create(null),
+            seenMessages   = new Set(),
+            sourceEventIds = [];
 
         for (const evt of events) {
-            const bucketKey = bucketOf[evt.eventType];
+            const
+                bucketKey  = bucketOf[evt.eventType],
+                sourceId   = this._getSourceEventId(evt),
+                messageId  = bucketKey === 'sent_to_me' ? evt.payload?.messageId : null,
+                identified = typeof messageId === 'string' && messageId.trim() !== '',
+                repeated   = identified && seenMessages.has(sourceId);
+
+            if (!repeated) sourceEventIds.push(sourceId);
+            if (identified) seenMessages.add(sourceId);
 
             if (!bucketKey) {
                 continue
@@ -1081,7 +1089,7 @@ class CoalescingEngineService extends Base {
 
             const bucket = breakdown[bucketKey];
 
-            bucket.count++;
+            if (!repeated) bucket.count++;
 
             const ts = resolveEventTimestamp(evt);
 
@@ -1118,9 +1126,8 @@ class CoalescingEngineService extends Base {
                     const sentMs = Date.parse(sentAt);
 
                     if (Number.isFinite(sentMs)) {
-                        const messageId = this._getSourceEventId(evt);
-                        if (messageId && messageId !== 'unknown') {
-                            messageSentAt[messageId] = sentAt;
+                        if (sourceId && sourceId !== 'unknown') {
+                            messageSentAt[sourceId] = sentAt;
                         }
                         if (earliestSentAtMs === null || sentMs < earliestSentAtMs) {
                             earliestSentAtMs = sentMs;
@@ -1140,7 +1147,6 @@ class CoalescingEngineService extends Base {
         const
             emittedAt      = new Date(now),
             isUrgent       = urgent ?? events.some(evt => !unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now)),
-            sourceEventIds = events.map(event => this._getSourceEventId(event)),
             eventId        = `wake-digest:${crypto
                 .createHash('sha256')
                 .update(JSON.stringify([subscription.id, sourceEventIds]))
@@ -1154,7 +1160,7 @@ class CoalescingEngineService extends Base {
             agentIdentity : subscription.agentIdentity,
             subscriptionId: subscription.id,
             payload       : {
-                totalEvents  : events.length,
+                totalEvents  : sourceEventIds.length,
                 breakdown,
                 sourceEventIds,
                 windowMs     : Number.isFinite(firstQueuedAt) ? Math.max(0, emittedAt.getTime() - firstQueuedAt) : 0,
