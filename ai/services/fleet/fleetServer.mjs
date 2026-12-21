@@ -29,7 +29,7 @@ import {
     createComposedFamilyPublisher,
     wireAdmittedBindingReader
 }                                                             from './familyAdmittedBinding.mjs';
-import {wireManualFamilyActHandler}                         from './familyManualAct.mjs';
+import {wireTenantRosterSeatFamilyService}                  from './familyManualAct.mjs';
 import {FORGE_PROVIDER_NAMES}                               from './forgeProviders.mjs';
 import {createFleetWakeFanout}                              from './fleetWakeFanout.mjs';
 import {createFleetWakeReceiver}                            from './fleetWakeReceiver.mjs';
@@ -1402,21 +1402,27 @@ export async function startFleetServer(options={}) {
     // the listener can dispatch, so a refused composition never mutates the singleton's runtime root.
     FleetManager.managedRoot = aiConfig.fleet.agentsRoot;
 
-    // Compose the Fleet family publisher (journal, baseline/lifecycle retention, manual acts, and
-    // host-facing admitted binding projection) over one qualified Memory Core source when class-9
-    // custody is provisioned. Explicit test seams (`options.manualFamilyAct`, `options.admittedBinding`)
-    // remain supported without duplicating handlers.
+    // Wire the Option D tenant-roster seat-family service (`fleetSeatFamilyDetail`, `confirmSeatFamily`,
+    // `correctSeatFamily`) directly over `aiConfig.auth.tenantFamilyRosterPath`. Legacy Class-9
+    // `composedPublisher` / `admittedBindingReader` stay intact for launch-binding tests until retired.
     const
         manualFamilyAct   = options.manualFamilyAct ?? null,
         familyPublication = options.familyPublication ?? null,
         admittedBinding   = options.admittedBinding ?? null,
         manualBridge      = options.bridge ?? FleetControlBridge,
+        rosterPath        = typeof options.tenantFamilyRosterPath === 'string'
+            ? options.tenantFamilyRosterPath.trim()
+            : typeof manualFamilyAct?.rosterPath === 'string'
+                ? manualFamilyAct.rosterPath.trim()
+                : typeof aiConfig.auth.tenantFamilyRosterPath === 'string'
+                    ? aiConfig.auth.tenantFamilyRosterPath.trim()
+                    : '',
         journalDir        = familyPublication?.journalDirectory
             ?? (typeof aiConfig.fleet.dataDir === 'string' && path.isAbsolute(aiConfig.fleet.dataDir)
                 ? path.join(aiConfig.fleet.dataDir, 'family-publication')
                 : null);
 
-    let composedPublisher = null, manualHandler = null, bindingReader = null;
+    let composedPublisher = null, bindingReader = null;
 
     if (!manualFamilyAct && publicationCustody && publicationSource && journalDir) {
         composedPublisher = createComposedFamilyPublisher({
@@ -1435,19 +1441,8 @@ export async function startFleetServer(options={}) {
             registry                  : familyPublication?.registry ?? FleetRegistryService,
             target                    : publicationCustody.target
         });
-        manualHandler = composedPublisher.manualHandler;
         bindingReader = composedPublisher.bindingReader;
     } else {
-        manualHandler = wireManualFamilyActHandler({
-            bridge           : manualBridge,
-            clock            : manualFamilyAct?.clock,
-            createOperationId: manualFamilyAct?.createOperationId,
-            issueOperation   : manualFamilyAct?.issueOperation ?? null,
-            journal          : manualFamilyAct?.journal ?? null,
-            readSnapshot     : manualFamilyAct?.readSnapshot ?? null,
-            registry         : manualFamilyAct?.registry ?? FleetRegistryService,
-            target           : observedTarget
-        });
         bindingReader = wireAdmittedBindingReader({
             bridge      : manualBridge,
             journal     : admittedBinding?.journal ?? manualFamilyAct?.journal ?? null,
@@ -1456,6 +1451,16 @@ export async function startFleetServer(options={}) {
             target      : observedTarget
         });
     }
+
+    const manualHandler = wireTenantRosterSeatFamilyService({
+        bridge           : manualBridge,
+        clock            : manualFamilyAct?.clock,
+        createOperationId: manualFamilyAct?.createOperationId,
+        fetchFn          : manualFamilyAct?.fetchFn ?? options.fetchImpl,
+        registry         : manualFamilyAct?.registry ?? FleetRegistryService,
+        rosterPath,
+        target           : observedTarget
+    });
 
     app.familyPublication      = composedPublisher;
     app.manualFamilyActHandler = manualHandler;
