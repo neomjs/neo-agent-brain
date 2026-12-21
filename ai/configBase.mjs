@@ -801,6 +801,42 @@ class ConfigBase extends ConfigProvider {
                      * @type {number}
                      */
                     checkIntervalHours: leaf(6, 'NEO_FLEET_HARNESS_CHECK_INTERVAL_HOURS', 'number')
+                },
+                /**
+                 * Host volume disk-pressure monitoring (`hostDiskPressure.mjs`, `wireFleetHostDiskPressure.mjs`).
+                 * Measures real free space on the host volume holding `fleet.agentsRoot` via `statfs`, wakes each
+                 * seat whose private root meets or exceeds `seatFloorBytes` once per pressure episode (with bounded
+                 * top-folder, worktree, and shared-tree details), and emits a summary `defect-note:` when asleep/dark
+                 * seats or above-floor shared hotspots need attention. Never deletes anything automatically.
+                 * @type {Object}
+                 */
+                hostDiskPressure: {
+                    /**
+                     * Host volume free-space floor in bytes below which a disk-pressure episode opens, and at or
+                     * above which an active episode closes (`50 GiB` default).
+                     * @type {number}
+                     */
+                    minFreeBytes: leaf(50 * 1024 * 1024 * 1024, 'NEO_FLEET_HOST_DISK_MIN_FREE_BYTES', 'number'),
+                    /**
+                     * Per-seat private-root allocated byte floor at or above which a seat receives a disk-pressure
+                     * wake during an active episode (`25 GiB` default). Seats whose private root is under this floor
+                     * receive no wake.
+                     * @type {number}
+                     */
+                    seatFloorBytes: leaf(25 * 1024 * 1024 * 1024, 'NEO_FLEET_HOST_DISK_SEAT_FLOOR_BYTES', 'number'),
+                    /**
+                     * Minimum milliseconds between host disk-pressure probes on the Fleet pulse loop (`15 min` default).
+                     * Healthy pulses check `statfs` only; seat roots are scanned only when free space drops below `minFreeBytes`.
+                     * @type {number}
+                     */
+                    intervalMs: leaf(15 * 60 * 1000, 'NEO_FLEET_HOST_DISK_INTERVAL_MS', 'number'),
+                    /**
+                     * Optional host shared-scratch root scanned alongside each seat's private root (`<sharedRoot>/<shortName>`)
+                     * and for unowned shared hotspots (e.g. legacy backups). Empty string disables shared-root scanning;
+                     * a missing path on non-macOS hosts degrades silently without failing the probe.
+                     * @type {string}
+                     */
+                    sharedRoot: leaf('/Users/Shared', 'NEO_FLEET_HOST_DISK_SHARED_ROOT', 'string', {planeMember: false, planeMemberReason: 'host shared scratch root outside the plane, never plane data'})
                 }
             },
             /**

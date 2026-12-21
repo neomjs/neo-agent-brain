@@ -104,6 +104,7 @@ import {fileStore, seatReaders, wireFleetOpenWorkSource}                 from '.
 import {createExternalIssueReplyRound}                                   from './externalIssueReplyWakes.mjs';
 import {wireFleetOpenWorkWakes}                                          from './wireFleetOpenWorkWakes.mjs';
 import {wireFleetHostAxes}                                               from './wireFleetHostAxes.mjs';
+import {wireFleetHostDiskPressure}                                       from './wireFleetHostDiskPressure.mjs';
 import {wireFleetOpenWorkCopy}                                           from './wireFleetOpenWorkCopy.mjs';
 import {wireFleetRecentTurnsSource}                                      from './wireFleetRecentTurnsSource.mjs';
 import {wireFleetSessionMemoriesSource}                                  from './wireFleetSessionMemoriesSource.mjs';
@@ -356,6 +357,7 @@ async function boot() {
         openWork                = null,
         harnessAcquisition      = null,
         hostAxesRound           = null,
+        hostDiskPressureRound   = null,
         nativeWakePump          = null,
         wakeRound               = null,
         server                  = null,
@@ -490,6 +492,7 @@ async function boot() {
             Promise.resolve().then(() => fleetWakeStreamConsumer?.stop()),
             Promise.resolve().then(() => openWork?.stop()),
             Promise.resolve().then(() => hostAxesRound?.stop()),
+            Promise.resolve().then(() => hostDiskPressureRound?.stop()),
             Promise.resolve().then(() => wakeRound?.stop()),
             Promise.resolve().then(() => harnessAcquisition?.stop()),
             Promise.resolve().then(() => { FleetManager.harnessAcquisitionStatusReader = null }),
@@ -1042,12 +1045,23 @@ async function boot() {
             isEnabled: () => AiConfig.fleet.openWorkWakes
         }) : null;
 
+        hostDiskPressureRound = wakeRound ? wireFleetHostDiskPressure({
+            registry : FleetRegistryService,
+            store    : fileStore(path.join(FleetRegistryService.getDataDir(), 'host-disk-pressure-episode.json'), {fsync: true}),
+            admitWake: observation => planeClient.callTool('admit_open_work_wake', observation),
+            readPresence,
+            isEnabled: () => AiConfig.fleet.openWorkWakes
+        }) : null;
+
         openWork = wireFleetOpenWorkSource({registry: FleetRegistryService, readPresence,
             onPulse: state => {
                 recordOpenWorkPulse(state);
                 const externalIssueRead = externalIssueRound?.().catch(() => {
                     console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
                 });
+                // Trigger off the awaited GitHub pulse so a slow recursive disk walk never stalls review wakes;
+                // `wireFleetHostDiskPressure` owns its single-flight lifetime and `closeObservedWorkAndPlane` drains it.
+                void hostDiskPressureRound?.pulse();
                 return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead])
             }});
 

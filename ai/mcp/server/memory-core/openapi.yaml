@@ -3587,20 +3587,22 @@ paths:
               properties:
                 repo:
                   type: string
-                  description: "`owner/name`."
+                  nullable: true
+                  description: "`owner/name`, or `null` for `host-disk-pressure` and `host-disk-pressure-summary`."
                 number:
                   type: integer
-                  description: "The pull request or issue number named by the observation."
+                  nullable: true
+                  description: "The pull request or issue number named by the observation, or `null` for `host-disk-pressure` and `host-disk-pressure-summary`."
                 head:
                   type: string
                   nullable: true
-                  description: "The full 40-character head commit id, or `null` for `closeout` and `external-issue-reply`."
+                  description: "The full 40-character head commit id, or `null` for `closeout`, `external-issue-reply`, `host-disk-pressure`, and `host-disk-pressure-summary`."
                 kind:
                   type: string
-                  description: "The producer's action kind, such as `repair-ci`, `post-merge` or `closeout`; `openWorkWakeMessage.mjs` lists them."
+                  description: "The producer's action kind, such as `repair-ci`, `post-merge`, `closeout`, or `host-disk-pressure`; `openWorkWakeMessage.mjs` lists them."
                 to:
                   type: string
-                  description: The recipient `@identity`.
+                  description: "The recipient `@identity` (or `AGENT:*` for `host-disk-pressure-summary` only)."
                 episode:
                   type: string
                   description: "The ISO instant the action was first observed (for `closeout`, the completing sub-issue's `closedAt`); for `post-merge`, the producer's merge transition id of this pull request and head; for `unblocked`, that id, then `|` and the unblocked issue; for `external-issue-reply`, the GitHub comment anchor `issuecomment-N`."
@@ -3641,6 +3643,135 @@ paths:
                   type: string
                   nullable: true
                   description: "`holder-unreachable` and `holder-silent` only: the escalated holder's `@identity`, never the recipient."
+                hostDisk:
+                  type: object
+                  additionalProperties: false
+                  required: [freeBytes, thresholdBytes, seatBytes, sharedBytes, apfsClonesPossible, topFolders, omittedFolders, extraWorktrees, omittedWorktrees]
+                  description: "`host-disk-pressure` only: bounded host volume and per-seat root/worktree measurements."
+                  properties:
+                    freeBytes:
+                      type: integer
+                      minimum: 0
+                    thresholdBytes:
+                      type: integer
+                      minimum: 1
+                    seatBytes:
+                      type: integer
+                      minimum: 0
+                    sharedBytes:
+                      type: integer
+                      nullable: true
+                      minimum: 0
+                    apfsClonesPossible:
+                      type: boolean
+                    topFolders:
+                      type: array
+                      maxItems: 5
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [name, bytes, modifiedAt]
+                        properties:
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          bytes:
+                            type: integer
+                            minimum: 0
+                          modifiedAt:
+                            type: string
+                    omittedFolders:
+                      type: integer
+                      minimum: 0
+                    extraWorktrees:
+                      type: array
+                      maxItems: 20
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [repo, path, branch, prunable]
+                        properties:
+                          repo:
+                            type: string
+                            minLength: 1
+                            maxLength: 80
+                          path:
+                            type: string
+                            minLength: 1
+                            maxLength: 200
+                          branch:
+                            type: string
+                            nullable: true
+                            minLength: 1
+                            maxLength: 120
+                          prunable:
+                            type: boolean
+                    omittedWorktrees:
+                      type: integer
+                      minimum: 0
+                hostDiskSummary:
+                  type: object
+                  additionalProperties: false
+                  required: [state, freeBytes, thresholdBytes, apfsClonesPossible, wokenSeats, asleepSeats, sharedHotspots, omittedHotspots]
+                  description: "`host-disk-pressure-summary` only: episode open/recovered defect-note tokens for asleep seats and shared hotspots."
+                  properties:
+                    state:
+                      type: string
+                      enum: [opened, recovered]
+                    freeBytes:
+                      type: integer
+                      minimum: 0
+                    thresholdBytes:
+                      type: integer
+                      minimum: 1
+                    apfsClonesPossible:
+                      type: boolean
+                    wokenSeats:
+                      type: array
+                      maxItems: 50
+                      items:
+                        type: string
+                    asleepSeats:
+                      type: array
+                      maxItems: 50
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [seat, seatBytes, sharedBytes, extraWorktreeCount]
+                        properties:
+                          seat:
+                            type: string
+                          seatBytes:
+                            type: integer
+                            minimum: 0
+                          sharedBytes:
+                            type: integer
+                            nullable: true
+                            minimum: 0
+                          extraWorktreeCount:
+                            type: integer
+                            minimum: 0
+                    sharedHotspots:
+                      type: array
+                      maxItems: 10
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [name, bytes, modifiedAt]
+                        properties:
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 120
+                          bytes:
+                            type: integer
+                            minimum: 0
+                          modifiedAt:
+                            type: string
+                    omittedHotspots:
+                      type: integer
+                      minimum: 0
       responses:
         '200':
           description: The `add_message` receipt of the composed wake.

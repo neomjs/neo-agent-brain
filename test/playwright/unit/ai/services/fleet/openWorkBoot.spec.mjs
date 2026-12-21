@@ -19,7 +19,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
     const begin = source.indexOf('        // Claim the transport before starting an observer'),
         end     = source.indexOf('        // AWAITED plane teardown', begin);
     if (begin < 0 || end < 0) throw new Error('Fleet boot statement anchors changed');
-    let wakeOptions, replyOptions, acquireOptions, onPulse;
+    let wakeOptions, replyOptions, hostDiskOptions, acquireOptions, onPulse;
     const events = [], pulses = [], topics = [], round = state => { pulses.push(['wake', state]) },
         seams    = {
             startFleetBridgeServer: async options => { events.push('listen'); return start?.(options) ?? {close() {}} },
@@ -58,6 +58,16 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
                     if (options.isEnabled()) pulses.push(['watch-replies'])
                 }
             },
+            wireFleetHostDiskPressure: options => {
+                hostDiskOptions = options;
+                events.push('host-disk');
+                return {
+                    pulse: async () => {
+                        if (options.isEnabled()) pulses.push(['host-disk'])
+                    },
+                    stop() { events.push('host-disk-stop') }
+                }
+            },
             wireFleetOpenWorkWakes               : options => { wakeOptions = options; events.push('wake'); return round },
             wireFleetOpenWorkCopy                : () => { events.push('copy'); return state => { pulses.push(['copy', state]) } },
             wireFleetHostAxes                    : () => { events.push('host-axes'); return {publishNow: () => { pulses.push(['host-axes']) }, stop() {}} },
@@ -71,9 +81,9 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             emitFleetTopic                       : topic => topics.push(topic),
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
         },
-        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, nativeWakePump; ${source.slice(begin, end)} })()`);
+        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, hostDiskPressureRound, nativeWakePump; ${source.slice(begin, end)} })()`);
     return {events, pulses, topics, manager: seams.FleetManager, config: seams.AiConfig, wakeOptions: () => wakeOptions,
-        replyOptions: () => replyOptions, acquireOptions: () => acquireOptions,
+        replyOptions: () => replyOptions, hostDiskOptions: () => hostDiskOptions, acquireOptions: () => acquireOptions,
         pulse       : state => onPulse(state), run: () => run(...Object.values(seams))}
 }
 
@@ -111,14 +121,15 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             await h.run();
             // the harness acquisition is wired after the observer in every mode, reading the lifecycle's context
             const acquire = ['acquire', {family: 'codex-desktop', optedIn: false}, 6 * 3_600_000];
-            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy', 'host-axes'] : [], ...wakes ? ['watch-replies'] : [], 'observe', acquire]);
+            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy', 'host-axes'] : [], ...wakes ? ['watch-replies', 'host-disk'] : [], 'observe', acquire]);
             expect(h.manager.harnessAcquisitionStatusReader?.()).toEqual([{family: 'claude-desktop', state: 'checked', outcome: 'rejected'}]);
             h.acquireOptions().onUpdate();
             expect(h.topics).toEqual(['health', 'roster']);
             // one pulse reaches the wake round when it is wired and the copy + host-axes publisher whenever a plane session exists
             await h.pulse(state);
-            expect(h.pulses.filter(([kind]) => kind !== 'watch-replies')).toEqual([...plane ? [['host-axes']] : [], ...wakes ? [['wake', state]] : [], ...plane ? [['copy', state], ['host-axes']] : []]);
+            expect(h.pulses.filter(([kind]) => kind !== 'watch-replies' && kind !== 'host-disk')).toEqual([...plane ? [['host-axes']] : [], ...wakes ? [['wake', state]] : [], ...plane ? [['copy', state], ['host-axes']] : []]);
             expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(wakes ? 1 : 0);
+            expect(h.pulses.filter(([kind]) => kind === 'host-disk')).toHaveLength(wakes ? 1 : 0);
             if (wakes) {
                 // the round reads routes from the shared verbose presence read, never a terse-only field
                 expect(typeof h.wakeOptions().readPresence).toBe('function');
@@ -134,9 +145,12 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 h.config.fleet.openWorkWakes = false;
                 expect(h.wakeOptions().isEnabled()).toBe(false);
                 await h.pulse(state);
-                expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(1)
+                expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(1);
+                expect(h.pulses.filter(([kind]) => kind === 'host-disk')).toHaveLength(1);
+                expect(h.hostDiskOptions().store).toEqual({file: path.join('/fixture/fleet', 'host-disk-pressure-episode.json'), options: {fsync: true}})
             } else {
-                expect(h.replyOptions()).toBeUndefined()
+                expect(h.replyOptions()).toBeUndefined();
+                expect(h.hostDiskOptions()).toBeUndefined()
             }
         }
     });
@@ -150,6 +164,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 fleetWakeStreamConsumer: {stop() { events.push('stream') }},
                 openWork               : {stop: () => { events.push('observer'); return active }},
                 hostAxesRound          : {stop() { events.push('host-axes') }},
+                hostDiskPressureRound  : {stop() { events.push('host-disk') }},
                 wakeRound              : {stop: async () => { events.push('wake'); throw new Error('stop failure') }},
                 harnessAcquisition     : {stop() { events.push('acquisition') }},
                 FleetManager           : manager,
@@ -158,7 +173,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             }),
             running = stop();
         await Promise.resolve();
-        expect(events).toEqual(['stream', 'observer', 'host-axes', 'wake', 'acquisition', 'native-pump']);
+        expect(events).toEqual(['stream', 'observer', 'host-axes', 'host-disk', 'wake', 'acquisition', 'native-pump']);
         expect(manager.harnessAcquisitionStatusReader).toBeNull();
         release();
         await expect(running).rejects.toThrow('stop failure');

@@ -82,14 +82,16 @@ export async function admitOpenWorkWake(args) {
         throw new Error(`Refused open-work observation: ${errors.join('; ')}.`)
     }
 
-    if (!['agent', 'human'].includes(resolvePrincipalClass(db, observation.to)) || !MailboxService.isReachableTarget(observation.to)) {
+    if (observation.kind !== 'host-disk-pressure-summary' &&
+        (!['agent', 'human'].includes(resolvePrincipalClass(db, observation.to)) || !MailboxService.isReachableTarget(observation.to))) {
         throw new Error(`Refused open-work observation: ${observation.to} is not a registered agent or human identity.`)
     }
 
     const
         {task, ...message} = composeOpenWorkWake(observation),
-        admissionKey       = task?.id ?? JSON.stringify(['external-issue-reply', observation.to, observation.repo,
-            observation.number, observation.episode]);
+        admissionKey       = task?.id ?? (observation.kind === 'host-disk-pressure-summary'
+            ? JSON.stringify(['host-disk-pressure-summary', observation.hostDiskSummary.state, observation.episode])
+            : JSON.stringify(['external-issue-reply', observation.to, observation.repo, observation.number, observation.episode]));
 
     // A repeat answers the first receipt, even while that write is in flight; a failed write keeps nothing
     if (admissions.has(admissionKey)) return admissions.get(admissionKey);
