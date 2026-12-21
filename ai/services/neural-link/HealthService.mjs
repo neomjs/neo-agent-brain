@@ -130,7 +130,7 @@ class HealthService extends Base {
                           : status.bridgeConnecting
                               ? 'starting'
                               : 'unreachable';
-            let   health      = 'healthy';
+            let health = 'healthy';
 
             if (!status.bridgeConnected) {
                 health = 'unhealthy'
@@ -158,7 +158,7 @@ class HealthService extends Base {
                 sessions        : status.sessions,
                 windows         : status.windows,
                 agents          : status.agents,
-                version         : process.env.npm_package_version || '1.1.0',
+                version         : '1.1.0',
                 uptime          : process.uptime(),
                 runtimeFreshness: await this.resolveRuntimeFreshness()
             };
