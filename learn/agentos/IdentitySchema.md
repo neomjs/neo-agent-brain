@@ -131,405 +131,82 @@ runtime checkout, or unreachable graph fails the activation/status-flip gate; it
 to a warning. `ai/scripts/fleet/onboardPeer.mjs` applies the same fail-closed comparison before a
 resident can reach launch.
 
-## Pure family protocol and projection
+## Option D Tenant Family Roster
 
-Family operations need stable bytes across signatures and retries, and complete history when a reader
-classifies an account. These modules validate or derive a supplied value without reading credentials,
-writing storage or selecting a running seat. Their caller still establishes source authority,
-completeness, plane binding and admission in the owning transaction.
+Cross-family review accounting, mailbox family aliases, `who_is_online` filtering, content publication attestation, and Tier-2 revalidation sweeps resolve account model families from **one operator-owned tenant family roster** (`ai/services/graph/tenantFamilyRoster.mjs`), configured through the ADR 0019 leaf `AiConfig.auth.tenantFamilyRosterPath` (`NEO_TENANT_FAMILY_ROSTER_PATH`, declared in `ai/configBase.mjs`).
 
-| Boundary | Source owner | Result |
+This design (graduated in [Brain Discussion #2415](https://github.com/neomjs/neo-agent-brain/discussions/2415) under Epic `#2419` and implemented for all read paths by `#2420`) replaces the retired Class-9 Ed25519 publication stack with a single transparent, version-controlled or operator-maintained JSON file while preserving every temporal replay invariant and targeting the Agent Detail manual confirmation/correction writer onto the tenant roster (`#2425` / PR `#2432` cutover target under `#700`; current `dev` `ai/services/fleet/familyManualAct.mjs` still uses the legacy Class-9 path until `#2432` lands).
+
+```mermaid
+flowchart TD
+    Roster["Tenant Family Roster JSON<br/>(AiConfig.auth.tenantFamilyRosterPath)"] --> Reader["readTenantFamilyRosterSource()<br/>+ validateTenantFamilyRoster()"]
+    Reader --> Resolver["createTenantFamilyResolver()<br/>current · asOf · intervalUnion · pair"]
+    Detail["Agent Detail Manual Acts (#2425 / PR #2432 cutover target)<br/>fleetSeatFamilyDetail · confirm · correct"] -.-> Roster
+    Resolver --> PR["PullRequestService<br/>review at submittedAt · PR author intervalUnion"]
+    Resolver --> Mail["MailboxService & publishExecutor<br/>AGENT:family aliases · classifyPair"]
+    Resolver --> Presence["WakeSubscriptionService<br/>who_is_online family projection"]
+    Resolver --> Sweep["revalidationSweep.mjs<br/>active same-family target fan-out"]
+```
+
+### Roster document schema (`version: 1`)
+
+Each roster is a JSON object `{version: 1, seats: [...]}` validated whole-file by `validateTenantFamilyRoster` before any single seat is returned. Malformed entries or duplicate keys reject the entire roster as `tenant-roster-invalid` rather than returning a partial positive set.
+
+| Seat field | Type | Contract |
 | --- | --- | --- |
-| Deterministic JSON | [canonicalJson.mjs](../../ai/services/shared/canonicalJson.mjs) | A detached ordered value, or strict serialization that refuses unsupported JSON data before it disappears. |
-| Stable record identities | [identityPublicationKeys.mjs](../../ai/services/shared/identityPublicationKeys.mjs) | Domain-separated keys bound to plane, provider/API-base/stable-user ID and the applicable incarnation or logical operation. Login changes do not rename membership. |
-| Closed logical operations | [identityPublicationOperation.mjs](../../ai/services/shared/identityPublicationOperation.mjs) | A frozen validated operation and delivery-independent digest, or a field-addressed refusal. |
-| Signed delivery | [identityPublicationSignature.mjs](../../ai/services/shared/identityPublicationSignature.mjs) | An authenticated immutable envelope, or refusal. Authentication does not admit its operation. |
-| Exact family vocabulary | [identityPublicationVocabulary.mjs](../../ai/services/memory-core/helpers/identityPublicationVocabulary.mjs) | Introduction-intent and collision checks over the complete caller-supplied catalog, retaining exact labels. |
-| Founding input | [identityFoundingSeed.mjs](../../ai/graph/identityFoundingSeed.mjs) | A complete provider-bound payload and content digest from explicit source inputs; a matching digest establishes content consistency. |
-| Temporal account families | [identityFamilyProjection.mjs](../../ai/graph/identityFamilyProjection.mjs) | Membership and effective family intervals, point reads and complete author-window unions from one supplied source revision. |
+| `identityId` | `String` | Required canonical `@handle` (unique case-insensitively). |
+| `provider` | `String` | Auth provider scope; defaults to `'github'` (lowercased). |
+| `providerBaseUrl` | `String` | Validated HTTP(S) provider API base without trailing slashes; defaults to `'https://api.github.com'`. |
+| `providerUserId` | `String \| Number` | Required immutable provider user ID. Together `(provider, providerBaseUrl, providerUserId)` forms the canonical subject key. GitHub enforces canonical positive decimal IDs (`User.databaseId`). |
+| `login` | `String` | Current bare forge login (defaults to `identityId` without `@`). Unique across seats. |
+| `formerLogins` | `String[]` | Optional retired logins kept strictly out of live identity resolution; queried only via `lookupHistoricalAlias` so a reused login can never inherit a prior account's live family or history. |
+| `initialFamily` | `String` | Required lowercase family token (`/^[a-z0-9][a-z0-9._-]{0,63}$/`) or literal `'unknown'` (explicitly unclassified per `#700`). |
+| `initialSince` | `ISO 8601 \| Number` | Start boundary of the initial segment; defaults to epoch `0`. |
+| `initialFamilyId` | `String` | Stable segment identifier for retroactive corrections; defaults to `'init'`. |
+| `initialModel` | `String \| null` | Optional descriptive model label recorded alongside the initial segment. |
+| `rotations` | `Object[]` | Strictly ascending dated family changes `{id, effectiveAt, family, model?}` (`effectiveAt > prev.since`). Each rotation closes the preceding segment (`prev.until = effectiveAt`) and opens the new one. |
+| `corrections` | `Object[]` | Targeted retroactive amendments `{id, targetId, family, model?}` referencing an existing segment (`initialFamilyId` or rotation `id`). Applied in place at the target segment's original time boundary so historical replays reflect the corrected truth without shifting timestamps. |
 
-The fixed v1 profile defines six operation shapes: `baseline`, `bind`, `retire`, `rekey`, `confirm` and `correct`.
-The complete baseline supports 128 bindings within a derived 588,887-byte compact carrier limit.
-An excess binding refuses the whole input and reports its index, available seat identity, count,
-limit and remedy. An empty array is explicit input; the validator does not establish that a live
-census is empty or complete.
+### Five-replay temporal contract
 
-The signed carrier binds its purpose, audience, stable issuer, key ID, delivery times and complete
-operation using Ed25519 and the `neo.identity-family-publication.v1` domain followed by one zero byte.
-The caller supplies current trust and the shared-clock reading. Validity is exactly 300,000 ms with
-`issuedAt <= now < expiresAt`; re-signing preserves logical operation identity while rechecking trust
-and time. The [credential and membership decision](https://github.com/neomjs/neo-agent-institution/blob/dev/learn/agentos/decisions/0038-fm-client-topology.md)
-owns the service, custody and recovery requirements beyond this pure boundary.
+`createTenantFamilyResolver({source, provider, providerBaseUrl, observedAt})` compiles one immutable, deeply frozen view bounded at `observedAt` (history is never projected into the future) and exposes:
 
-Family comparison derives a collision key using NFKC, removal of JavaScript whitespace,
-lower/upper/lower case conversion and NFKC again. Exact labels remain unchanged; control/format
-characters and empty keys refuse. Cross-script visual confusables remain distinct. The literal
-family `unknown` is data; unavailable, unconfirmed, empty and ambiguous results are separate states.
+- **Current & point-in-time reads:** `current(target)` and `asOf(target, at)` classify a seat at a specific instant. `classifyActor(actor, at)` requires a stable `databaseId` (returning `family-actor-unbound` when missing) so login renames or handle reuse never misattribute a review.
+- **Review charging (`classifyReviewer`, `groupReviews`):** Every submitted PR review is charged to its author's family at `review.submittedAt`, never to the reviewer's current family after a later rotation. Incomplete or unclassifiable review rows stay visible in `unclassified`.
+- **Full author interval union (`intervalUnion`, `resolveVerdict`):** Cross-family merge readiness unions **every** family active for the PR author across `[createdAt, observedAt]`, catching intermediate switches followed by a return (e.g. `gpt -> claude -> gpt`). Anchored `Authored by ... @handle` self-ID declarations (`parseBoundSelfIdKey`) union the bound identity's interval only when the exact canonical `@identity` exists in the roster; outside-author model disclosures and repair-commit attribution (`outsideCommitRepair.mjs`) keep their dedicated rules.
+- **Explicit `'unknown'` vs. unavailability (`#700`):** Literal `'unknown'` is stored data (`explicitUnknown: true`, `code: 'family-explicit-unknown'`) and never collapses into a source outage (`status: 'unavailable'`). Unavailability (`tenant-roster-unconfigured`, `tenant-roster-missing`, `tenant-roster-unreadable`, `tenant-roster-invalid`) dominates nested positive signals on cross-family gates. By contrast, Fleet Cockpit `awaitingMerge` visibility is decoupled from seat-family classification (`#2417`) so unrostered or external approved mergeable PRs remain visible to the operator.
+- **Historical alias separation (`lookupHistoricalAlias`):** Live callers (`classifyIdentity`, `classifyPair`, `MailboxService`, `WakeSubscriptionService`, `publishExecutor`) match only current `identityId` or current `login`. Former logins resolve strictly through `lookupHistoricalAlias`, which refuses reclaimed (`family-alias-reclaimed`) or shared (`family-ambiguous-login`) aliases.
 
-The temporal reader validates the complete retained payload before selecting a subject. Corrections
-apply at the target declaration's original admission boundary. A consistent founding family governs
-until the earliest corrected different-family declaration, including retired incarnations; a
-correction may move or remove that cutoff. Conflicting founders remain ambiguous until the first
-admitted declaration at its original admission time, then the admitted aggregate governs, including
-its unconfirmed or ambiguous states. All founding rows and membership diagnostics remain visible.
-`familiesDuring` includes every overlapping family and refuses an unclassified span without returning
-a partial positive set.
+### Preserved Agent Detail manual confirmation boundary (`#2425` / PR `#2432` cutover target)
 
-The retained founding residual is an undeclared different-family seat on a rostered identity: the
-effective family remains the founding family while the membership view reports `unconfirmed-seat`.
-An observed case where that seat passes the cross-family gate reopens the founding-precedence policy.
-The projection preserves the missing-declaration evidence and does not infer the seat's family.
+Operator-initiated family inspection, confirmation, and correction in the Fleet Cockpit Agent Detail view remain supported over the existing Fleet-surface admission credential (`FleetControlBridge` / `fleetServer.mjs`, `#2425` under `#700`). Under the accepted Option D design — **the `#2432` cutover target**, while current `dev` `ai/services/fleet/familyManualAct.mjs` still runs the legacy Class-9 snapshot/journal writer until `#2432` lands:
 
-The publication helper re-exports the shared deterministic canonicalizer. Ordinary publication bytes,
-field projection, scheduling and read-back APIs retain their contracts. Own `__proto__` keys remain
-data in raw canonicalized objects; `computePublishRevisionDigest` continues projecting media onto its
-declared fields first. The strict serializer is the separate entry point for signed protocol data.
+- `fleetSeatFamilyDetail({seatId})` reads the seat's current Option D classification, known family labels, initial segment, rotations, and corrections from the tenant family roster without requiring any Class-9 publication snapshot or signing key.
+- `confirmSeatFamily` and `correctSeatFamily` verify current operator authority (`operatesSeat`) and persist confirmed initial/rotation/correction entries — including explicit `'unknown'` (`#700`) — directly to the operator-owned tenant family roster.
 
-## Physical family source
+### Consumers and read surfaces
 
-[GraphService](../../ai/services/memory-core/GraphService.mjs) exposes typed owners over its mounted
-SQLite connection. Trusted composition supplies the public boot descriptor and independently resolved
-`{planeId, dataRoot}`; ordinary graph properties cannot grant admission authority.
-
-| Method | Physical contract |
-| --- | --- |
-| `consumeIdentityPublicationBoot(bootText, target)` | Reserve the original attempt, then bind its public key once. |
-| `installIdentityFoundingSource(options)` | Install the complete founding payload with its original source reference and lineage provenance. |
-| `admitIdentityPublication(token, options)` | Verify the original signed bytes and atomically commit the operation, counters and receipt. |
-| `readIdentityPublicationSnapshot(options)` | Read complete founding and admitted populations in one SQLite snapshot. |
-| `readIdentityPublicationLineage(bootText, target)` | Observe retained lineage without reserving or repairing it. |
-| `fenceIdentityPublication({db, operation, source})` | Fence the service's exact live mutation connection; never clear its fence. |
-
-First installation has an explicit order:
-
-1. Consume the reservation with `trust: null`, then bind matching public trust to that same attempt.
-2. Install a reviewed, complete founding seed, including an explicitly empty seed when appropriate.
-   At first install, lineage must be the only protected node and no protected edge may exist.
-3. Admit the complete signed baseline, including an explicit empty binding set. Until then, the
-   snapshot reports `membership-unknown`; founding data alone does not establish a membership census.
-
-The [founding owner](../../ai/services/memory-core/helpers/identityFoundingStorage.mjs) treats complete
-seed content as immutable installation identity. An identical-content retry retains the original
-`sourceRevision`, `installedAt`, `issuer` and `lineageHead`, even when supplied a newer source reference.
-Changed content returns `founding-source-conflict` with `reviewed-reconciliation`; missing founding
-source amid protected history returns `founding-history-unreconciled` rather than reseeding it.
-New installations and admission attempts sample their clocks under serialization and reject values
-outside the nonnegative safe-integer and finite `Date` range.
-
-The [snapshot owner](../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs) returns a
-detached, deeply frozen `snapshot` with these separate coordinates:
-
-| Field | Meaning |
-| --- | --- |
-| `revision`, `baselineSince` | Admitted plane revision and the baseline's original admission time. |
-| `founding`, `foundingRevision`, `foundingProvenance` | Complete retained compiler payload, its own revision, and original installation provenance. |
-| `counts` | `subjects` counts the founding/admitted union; `admittedSubjects` counts the persisted admitted subjects. `memberships`, `declarations` and `corrections` count retained history. |
-| `subjects` | Stable provider tuples, per-subject counters, binding incarnations and complete temporal `source` arrays. Founding-only subjects have zero counters and empty binding/history arrays. |
-
-Beside `snapshot` and `publicationObservation`, `readIdentityPublicationSnapshot` projects the
-protected `SubjectBinding` rows (`subjectBindings`: `{identityId, subject, formerBaseUrls}`) inside
-the same physical SQLite transaction. Routing and publication consumers join graph `AgentIdentity`
-ids solely through that protected relation (never through mutable logins, `founding.entries[].identityKey`,
-`currentSeatId`, `identityRoots.mjs` or flat `modelFamily`/`family` properties); a corrupt `SubjectBinding`
-row fails closed as `subject-binding-unavailable`.
-
-Consumers compose each subject's `source` with the same response's `founding` through
-`buildSubjectFamilyProjection`. The reader validates every protected row before returning any subject;
-this node-based protocol refuses unexpected protected edges. Missing or malformed history, mismatched
-lineage/target, unavailable current trust and existing caller transactions produce explicit refusal,
-never a smaller positive set. A retained receipt makes an identical signed retry idempotent after
-current trust and delivery validity checks; reusing its operation ID for different content conflicts.
-Successful mutations synchronize caches from committed GraphLog rows; a later cache error does not
-undo the physical commit.
-
-[Publication fences](../../ai/services/memory-core/helpers/identityPublicationFence.mjs) live outside
-Nodes/Edges and retain their first cause. Live imports fence before their first mutation; replacement
-fences and deletes share a transaction, while a committed merge fence survives later import failure.
-Fenced reads/admissions require separately admitted recovery; neither graph rows, ordinary boot nor
-the schema-wipe flag clears that boundary.
-[Raw migration preservation](../../ai/graph/identityPublicationProtection.mjs) captures protected rows
-and required historical endpoints before mutation and checks their bytes again before commit.
-`runWithIdentityPublicationPreserved` rolls back the whole migration and its GraphLog effects on a
-mismatch; ordinary identity convergence cannot rewrite or cascade away protected history.
-Every new raw Nodes/Edges writer must either prove that its namespace cannot reach protected rows,
-incident edges or historical endpoints, or use this preservation boundary.
-
-### Memory Core service composition
-
-[IdentityPublicationService](../../ai/services/memory-core/IdentityPublicationService.mjs) binds those
-physical methods to one configured MC boot generation. After custom configuration loads, the server
-validates the public descriptor against its own resolved plane identity and root. The supported
-provisioned profile is Streamable HTTP with the standard GitHub-PAT authentication composition;
-unsupported custom/proxy or stdio profiles fail before storage consumption. Unprovisioned servers
-keep their ordinary startup behavior.
-
-Two atomic canonical-JSON configuration leaves supply trusted inputs:
-
-| MC input | Purpose |
-| --- | --- |
-| `identityPublicationBoot` / `NEO_IDENTITY_PUBLICATION_BOOT` | The public reservation and trust descriptor validated by the [boot compiler](../../ai/services/memory-core/helpers/identityPublicationBoot.mjs). Null is unprovisioned; `trust: null` reserves without a signing key. |
-| `identityPublicationFounding` / `NEO_IDENTITY_PUBLICATION_FOUNDING` | `{sourceRevision, seed}`, where `seed` is the complete validated founding compiler payload. After bound lineage, boot invokes the existing immutable installer. Null installs nothing and never falls back to the current roster. |
-
-The trusted host provisioning composition supplies these inputs; the ordinary MCP caller cannot.
-Neither leaf contains a private key. A changed founding payload refuses as `founding-source-conflict`;
-an exact retry retains its original installation provenance. A failed boot consumption keeps
-publication and snapshot reads unavailable, while the read-only lineage witness remains available
-for reconciliation. Graph failures do not remove the server's WAL-local tools.
-
-Setup's class 9 writes the founding line beside BOOT from its first carrier write, so a resumed run
-keeps its input, and every later rewrite preserves a valid line. The input is the operator's reviewed
-file (`--identity-founding <file>`), else the line the carrier holds, else the empty seed on a plane
-setup itself creates. Only the measured absence of the plane's primary store volume proves that: a
-stopped plane keeps its volume and answers no lineage. Any other plane refuses
-`founding-input-required` before writing, and a seed other than the installed one refuses
-`founding-source-conflict`, because the install is one-way.
-Compose passes the line with a `:-null` default. Class 9 completes when the snapshot shows the input's
-founding digest and—for non-empty founding seeds—after taking `#1814`'s read-only `inventory` prerequisite
-inside `mc-server` via `ai/scripts/maintenance/subjectBindings.mjs inventory|seed --configured-graph --plane-id <id> --data-root <root>`
-(resolving the effective graph path through Memory Core's in-container provider without re-deriving a default
-filename), seeding free singleton `SubjectBinding` rows only when needed (no-write retry when already bound,
-distinct `partial`/`blocked`/`refused`/`unavailable` outcomes when `held`, `unresolved`, or `refused` rows
-remain), and proving exact singleton binding coverage on a fresh qualified read (leaving `SubjectBindingActivation`
-untouched). Until the Fleet publisher admits a baseline that digest is all the snapshot shows, so an installed
-founding never means restored reviews. A plane its operator composes by hand gets the same trust and founding
-subject bindings through `firstRun.mjs --publication-only`, which changes only the carrier's publication keys
-and recomposes through the running plane's own compose files.
-
-[AuthService](../../ai/mcp/server/shared/services/AuthService.mjs) owns
-`POST /identity/family-publications`, after the common host/origin/CORS guards and before ordinary
-bearer middleware. Its fixed vendor-media parser admits the complete bounded compact carrier without
-changing the ordinary JSON limit. It checks the boot trust, then passes the **original signed bytes**
-to the physical owner, which rechecks consumed trust, the restore fence and delivery time inside its
-transaction. An earlier authentication result is not publication authority.
-
-The registered read operations are `get_identity_publication_snapshot` and
-`get_identity_publication_lineage`. They take no target, clock or trust arguments and bypass the
-embedding health gate because their source is the protected SQLite owner. The snapshot carries the
-admission revision and the founding digest/provenance as distinct coordinates; the founding digest
-does not claim to hash all admitted history. Lineage reports the original attempt, issuer and consumed
-fingerprint without provisioning or repairing state.
-
-### Publisher observations
-
-`get_identity_publication_snapshot` accepts an optional canonical `operationId` selector. Its
-`publicationObservation` is read in the same protected transaction as the family snapshot: target,
-publication revision, baseline presence, consumed lineage, founding revision/digest and the selected
-original receipt. An unselected read reports `not-requested`; a complete read without that operation
-reports `not-found`; a found operation carries its stored logical digest and exact original result.
-
-Before the baseline, a complete lineage-and-founding-only census can report `baseline: absent` at
-revision zero. Family state still returns `unavailable` / `membership-unknown`. Missing founding,
-orphan records or edges, incomplete receipts, a restore fence or an unreadable transaction supply no
-positive observation. Generic unavailability is never an absence certificate.
-
-The bound client's `readPublicationObservation({operationId, expectedLineage})` uses the existing
-registered read. It captures the independently held lineage before asynchronous proof, validates the
-exact target and lineage, and checks the observation against any accompanying family snapshot. Its
-ordinary `readSnapshot()` retains the family contract and stays unavailable before a baseline.
-
-The publisher compares the returned digest with its retained canonical intent before accepting a
-recovered receipt. A baseline-absent or not-found observation does not replace intact original-run
-history, a complete Fleet census, or fresh authority to issue/re-sign. Expired delivery and lost
-authority therefore need no signing bypass to read an already-accepted result. A lineage mismatch
-requires original-run reconciliation; malformed or fenced evidence follows the source remedies below.
-
-The [physical-owner controls](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/memory-core/helpers/identityPublicationAdmission.spec.mjs)
-retain the rejected reconstruction strategy: different baseline operation IDs, and different valid
-confirmation reason bytes, can yield identical family projections but different receipt identities or
-digests. The tests exercise the complete census and WAL read boundary; the
-[registered composition](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/mcp/server/memory-core/IdentityPublicationComposition.spec.mjs)
-recovers the original receipt after the signed HTTP carrier expires. These disposable source witnesses
-do not establish live provisioning or installed publisher acceptance.
-
-`publication-not-provisioned` calls for the trusted provisioning path; `publication-trust-unavailable`
-means the reservation has not consumed its matching public trust. `membership-unknown` requires the
-publisher's complete admitted baseline. `founding-source-conflict` requires reviewed reconciliation,
-and `publication-restore-fenced` requires the separately admitted recovery path, which ordinary
-setup and retry cannot provide. Unknown or corrupt storage is unavailable, not a promise that a retry
-will repair it. These source contracts and their fixtures do not establish installed acceptance.
-
-## Review consumers
-
-[PullRequestService](../../ai/services/github-workflow/PullRequestService.mjs) acquires original
-GitHub `User.databaseId` values and timestamps through a captured
-[GraphqlService operation](../../ai/services/github-workflow/GraphqlService.mjs). Its token and
-GraphQL/REST endpoint pair stay fixed through retries and review creation. The API base is part of
-the subject key; an opaque GraphQL node id, a login or a cached viewer cannot replace the stable id.
-Missing actor fields and partially injected acquisitions refuse before a decision.
-
-Each decision reads one complete qualified family snapshot. The
-[admitted resolver](../../ai/services/graph/admittedFamilyResolution.mjs) classifies submitted reviews
-at `submittedAt`, including prior-head and repair re-entry accounting. For readiness it unions every
-author family from PR creation through the observation, including an intermediate switch followed
-by a return. An unclassified author span remains uncertifiable. An unclassified approval supplies no
-qualifying family; the literal family `unknown` is still ordinary data.
-
-An anchored literal `@identity` in an `Authored by` line selects a subject only when the protected
-founding source binds that exact identity key. A social name, alias, model label or current seat key
-does not create that binding. Without it, use the immutable opener; with a distinct bound self-id,
-union both subjects' complete author intervals. Outside-author model disclosures retain their separate
-policy, including all named families and unread-commit uncertainty.
-
-The GitHub Server passes its own reader into its own dispatch registry and checks the captured viewer
-against that reader's MC identity proof. Shared handoff renderers consume qualified results rather
-than recomputing from logins. The running MC server uses its boot-owned source; a separate orchestrator
-uses an explicitly bound registered client and closes it after the read. Missing plane inputs produce
-unavailability. A host observation has no maintainer-bound B-prime certificate. Body-only review
-updates preserve their existing transport and do not acquire family history.
-
-The bootstrap environment carries `NEO_SEAT_PLANE_TARGET` as JSON. Its leaf decodes that once into
-the atomic `[planeId, dataRoot]` value at `seat.planeTarget`; `null` is unconfigured and `[]` marks
-malformed input. Consumers validate the complete tuple. Resolved overlays and runtime overrides use
-the tuple, not raw JSON text. Replace or clear the whole value: a partial tuple refuses, while the
-Provider's existing object-patch behavior can retain the previous whole tuple rather than retarget it.
-
-Adopting these consumers requires a qualified source for the reviewing seats first. Without it,
-managed Request Changes on post-cutover PRs refuses and merge readiness is unavailable; approval
-remains unaffected. The provisioning/census witness and each seat's qualified read are the rollout
-gate. Source tests cannot substitute for those observations.
-
-For `family-source-configuration-unavailable`, restore the declared remote credential and plane target;
-do not borrow the forge token or local data root. For a viewer mismatch, reconcile the owner’s captured
-credential bindings. Malformed or fenced sources follow the source remedies above. Unclassified
-history needs an authorized correction where its provenance allows one, or a PR created after that
-interval; a first confirmation is not backdated. Review history that cannot be classified cannot grant
-an extra budget round.
-
-### Consumer regression witnesses
-
-These source-only controls retain the rejected strategies and their next consumer. They prove neither
-installed provisioning nor the complete live Fleet census.
-
-| Question and input | Decisive counterexample and disposition | Next consumer |
+| Consumer | Source owner | Unavailability & refusal contract |
 | --- | --- | --- |
-| Can current family charge old reviews? A reviewer switches after an RC. | Current lookup charges the wrong family and rewrites re-entry/head eligibility. Use the original submission time. | [Managed decision controls](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/github-workflow/PullRequestFamilyDecisions.spec.mjs) |
-| Do equal endpoint families certify an author? GPT → Claude → GPT during one PR. | Endpoint-only comparison misses Claude. Use the full interval union. | [Temporal resolver controls](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/graph/admittedFamilyResolution.spec.mjs) |
-| Does a positive nested boolean override unavailable evidence? | Focus printed ready despite an unavailable enclosing verdict. Explicit unavailability now dominates. | [Focus rendering controls](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/graph/focusV1Section.spec.mjs) |
-| Can separate authenticated calls form one decision? Change endpoints and credentials during a retry. | The old retry/read/mutation sequence switched acquisitions. Capture one endpoint pair and credential. | [Operation transport controls](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/github-workflow/GraphqlService.spec.mjs) |
-| Does a missing row mean an empty source? Omit commit messages or supply null/unknown-state review rows. | The old readers could discard them and authorize from the smaller population. Reject incomplete disclosure/history; preserve a truly complete zero-approval population as a known negative. | [Decision controls](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/github-workflow/PullRequestFamilyDecisions.spec.mjs) and temporal resolver controls above |
-
-## Routing and publication consumers
-
-All five routing, presence, revalidation and content-publication consumers resolve current model
-families through [`createAdmittedIdentityFamilyResolver`](../../ai/services/graph/admittedFamilyResolution.mjs)
-from one coherent qualified observation (`{state: 'available', snapshot, subjectBindings}`):
-
-| Consumer | Resolution surface | Unavailability & refusal contract |
-| --- | --- | --- |
-| [MailboxService](../../ai/services/memory-core/MailboxService.mjs) family aliases (`AGENT:<family>/<model>`) | Reads one coherent MC observation (`IdentityPublicationService.getIdentityPublicationSnapshot()`) against durable `AgentIdentity` rows (`accountType === 'agent'`). | Fails closed with the named source code when unavailable; preserves exact family vocabulary and zero/multiple-match refusals. |
-| [MailboxService](../../ai/services/memory-core/MailboxService.mjs) `requestPublish` & `attestPublishRevision` | Classifies author and reviewer together (`classifyPair`) from one coherent observation on both initial admission and revision attestation. | Refuses `refused: attestation` on unavailable/unbound/unconfirmed/ambiguous/empty history and `refused: same-family` when both resolve to the same admitted family. |
-| [WakeSubscriptionService](../../ai/services/memory-core/WakeSubscriptionService.mjs) `who_is_online` | Classifies member `AgentIdentity` rows from one coherent MC observation per call. | Family-filtered calls (`{family}`) throw the named unavailability code instead of returning an empty population; unfiltered calls project `family: null` for unclassified or unavailable rows without falling back to flat fields or `identityRoots.mjs`. |
-| [FleetControlBridge](../../ai/services/fleet/FleetControlBridge.mjs) / [publishExecutor](../../ai/services/fleet/publishExecutor.mjs) (`devFleetServer.mjs`) | Injects `createAdmittedPublishFamilyResolver` (`resolvePair`) into `createPublishExecutor`; host mode binds `IdentityPublicationService.getIdentityPublicationSnapshot()`, while untargeted plane mode stays explicitly unavailable (`family-source-configuration-unavailable`). | Refuses `refused: attestation` on unavailable/unclassified/same-family comparisons without altering publish permission rules. |
-| [revalidationSweep.mjs](../../ai/scripts/lifecycle/revalidationSweep.mjs) | Acquires one qualified remote MC snapshot + live member participation via `IdentityPublicationClient` (`AiConfig.seat.{planeBase,planeBearer,planeTarget}` + authenticated viewer) and resolves active same-family targets. | Fails closed with the named unavailability code (`family-source-configuration-unavailable`, `subject-binding-unavailable`, `member-population-unavailable`, etc.); never falls back to static `identityRoots.mjs`. |
+| PR review decisions & merge readiness | [PullRequestService.mjs](../../ai/services/github-workflow/PullRequestService.mjs) + [tenantFamilyRoster.mjs](../../ai/services/graph/tenantFamilyRoster.mjs) | Captures immutable GitHub `User.databaseId` and `submittedAt` timestamps; evaluates `resolveVerdict` / `groupReviews` against one Option D roster read. Missing or invalid roster fails closed on cross-family decisions without falling back to logins or `identityRoots.mjs`. |
+| Mailbox aliases (`AGENT:<family>/<model>`) & publish attestation | [MailboxService.mjs](../../ai/services/memory-core/MailboxService.mjs) | Resolves live agent identities (`accountType === 'agent'`) and `classifyPair` from one Option D roster read; refuses `refused: attestation` when unavailable/unclassified and `refused: same-family` on matching families. |
+| Fleet publish execution | [devFleetServer.mjs](../../ai/services/fleet/devFleetServer.mjs) + [publishExecutor.mjs](../../ai/services/fleet/publishExecutor.mjs) | Injects Option D `classifyPair` resolution; refuses `refused: attestation` on unavailable, unclassified, or same-family pairs without altering publish permission rules. |
+| Live presence & family filtering | [WakeSubscriptionService.mjs](../../ai/services/memory-core/WakeSubscriptionService.mjs) | `who_is_online` classifies active seats from one Option D roster read; family-filtered calls fail closed on roster unavailability, while unfiltered calls project `family: null` for unclassified or unavailable rows without static fallbacks. |
+| Fleet open-work projections | [fleetOpenWorkSource.mjs](../../ai/services/fleet/fleetOpenWorkSource.mjs) | Uses `toSeatFamilyMaps` (`{seatFamilies, unclassifiedSeats}`) to preserve the 3-way split between known families, explicit `'unknown'`, and unavailable source while keeping `awaitingMerge` PR visibility intact (`#2417`). |
+| Tier-2 revalidation sweep | [revalidationSweep.mjs](../../ai/scripts/lifecycle/revalidationSweep.mjs) | Combines `readTenantFamilyRosterSource` with live `who_is_online({verbose: true})` over the bound remote Memory Core plane (`AiConfig.seat.{planeBase,planeBearer,planeTarget}` + authenticated viewer); fails closed with zero static `identityRoots.mjs` fallback. |
 
 ### Routing and publication remedies
 
-- **`subject-binding-unavailable`:** Inspect and repair the protected `SubjectBinding` relation (`ai/scripts/maintenance/subjectBindings.mjs`) or upgrade the target plane so `get_identity_publication_snapshot` serves validated `subjectBindings` beside `snapshot`.
-- **`family-subject-unbound` / `family-membership-unknown`:** Bind the `AgentIdentity` to its verified provider subject through the protected binding path (`subjectBindings.mjs`) and admit its baseline/declaration through the protected family publisher; a reused login never inherits a prior subject's family.
-- **`family-unconfirmed-seat` / `family-ambiguous-seats` / `family-empty-membership`:** Confirm the active seat's family, reconcile conflicting simultaneous seats (including across `formerBaseUrls` moves), or bind an active seat; unclassified identities never match aliases, filters, or cross-family attestations.
-- **`family-source-uninitialized` / `family-source-configuration-unavailable`:** Provision MC identity publication (`NEO_IDENTITY_PUBLICATION_BOOT` + `NEO_IDENTITY_PUBLICATION_FOUNDING`) and supply explicit remote plane coordinates (`NEO_SEAT_PLANE_BASE`, `NEO_MCP_REMOTE_TOKEN`, `NEO_SEAT_PLANE_TARGET`) with an authenticated viewer.
-- **`member-population-unavailable`:** Restore healthy `who_is_online` member reads on the bound plane before running `revalidationSweep.mjs`.
+- **`tenant-roster-unconfigured` / `tenant-roster-missing` / `tenant-roster-unreadable`:** Set `AiConfig.auth.tenantFamilyRosterPath` (`NEO_TENANT_FAMILY_ROSTER_PATH`) to a readable operator-owned Option D roster JSON file.
+- **`tenant-roster-invalid`:** Fix the schema violation reported in `reason` (duplicate `identityId`/`login`/`providerUserId`, non-positive GitHub `providerUserId`, out-of-order rotation `effectiveAt`, or dangling correction `targetId`).
+- **`family-actor-unbound` / `family-seat-absent`:** Ensure forge reads supply immutable `User.databaseId` and add the seat's `(provider, providerBaseUrl, providerUserId)` entry to the tenant family roster; reused logins never inherit another subject's history.
+- **`family-explicit-unknown` / `family-before-initial-since`:** Update the seat's initial/rotation entry in the tenant roster (or confirm/correct via Agent Detail once the `#2432` Option D writer cutover lands); unclassified spans never certify cross-family approval.
+- **`family-alias-reclaimed` / `family-ambiguous-login`:** Resolve historical actors by stable `providerUserId` rather than a reclaimed or shared former login.
+- **`family-source-configuration-unavailable` / `member-population-unavailable`:** Supply valid `AiConfig.seat.{planeBase,planeBearer,planeTarget}` coordinates and an authenticated viewer, and verify `who_is_online` responds cleanly on the bound plane before running `revalidationSweep.mjs`.
 
-## Fleet publisher and admitted host binding
+### Historical note: retired Class-9 publication stack
 
-The Fleet control plane composes publication custody, issuance, manual family acts, and the host-facing admitted binding projection over one qualified Memory Core source ([`familyAdmittedBinding.mjs`](../../ai/services/fleet/familyAdmittedBinding.mjs), wired in [`fleetServer.mjs`](../../ai/services/fleet/fleetServer.mjs)).
-
-### Authority boundaries
-
-| Surface | Authority owner | Enforcement and refusal contract |
-| --- | --- | --- |
-| Current admitted membership & family history | Memory Core protected SQLite ([`IdentityPublicationService.mjs`](../../ai/services/memory-core/IdentityPublicationService.mjs), [`identityPublicationAdmission.mjs`](../../ai/services/memory-core/helpers/identityPublicationAdmission.mjs)) | Sole truth for active/retired incarnations, `admittedMembershipRevision`, and temporal family projections. |
-| Durable intent & dispatch custody | Fleet publication journal ([`familyPublicationJournal.mjs`](../../ai/services/fleet/familyPublicationJournal.mjs), [`familyPublicationJournalCustody.mjs`](../../ai/services/fleet/familyPublicationJournalCustody.mjs), [`ai/scripts/fleet/familyPublicationJournal.mjs`](../../ai/scripts/fleet/familyPublicationJournal.mjs), `publication-intents.json`) | Provisioned inside the composed `fleet-server` service's mounted `fleet-data` root (`AiConfig.fleet.dataDir/family-publication`, `/app/.neo-ai-data/fleet/family-publication`) via `provisionPublicationInSetup` → `runFleetPublicationJournal` (`docker compose exec -T fleet-server node ai/scripts/fleet/familyPublicationJournal.mjs init\|verify`), so setup and composed `fleetServer.mjs` open the exact same volume custody and UID while preserving existing Fleet data. First-time bind initializes custody once via `initializeFamilyPublicationJournal` before phase-2 bind; previously bound runs verify custody read-only via `verifyFamilyPublicationJournalCustody` (refusing `journal-missing` without recreating files), and runtime `openFamilyPublicationJournal` fails closed (`journal-missing`, `journal-custody-unproved`, `journal-invalid`). |
-| Authenticated host-facing binding projection | Fleet `/fleet` verb `fleetAdmittedBinding` ([`FleetControlBridge.mjs`](../../ai/services/fleet/FleetControlBridge.mjs), [`familyAdmittedBindingContract.mjs`](../../ai/services/fleet/familyAdmittedBindingContract.mjs), [`planeFleetClient.mjs`](../../ai/services/fleet/planeFleetClient.mjs)) | Binds exact `target`, `providerSubject`, `seatId`/`incarnation`, and `admittedMembershipRevision` from a fresh qualified MC snapshot joined with positively readable Fleet journal and registry pending state (`FleetRegistryService.readPublicationPendingState()` → `pending-retirement`, `pending-replacement`, `pending-bind`, `baseline-pending`). Pending `rekey` transitions clear only once an accepted journal receipt is proved reflected by the current snapshot's monotonic `membershipRevision` (never by seat-name match alone across `A -> B -> A` rename cycles or unaccepted entries). Absent or unreadable journal/registry custody (`journal-unavailable`, `registry-unavailable`), non-success HTTP statuses, local registry presence, unreflected historical journal receipts, wrong credentials, wrong targets, and stale or retired incarnations never upgrade present authority. |
-| Host spawn and recovery | Plane-connected Fleet host ([`devFleetServer.mjs`](../../ai/services/fleet/devFleetServer.mjs), [`FleetLifecycleService.mjs`](../../ai/services/fleet/FleetLifecycleService.mjs), [`McpLaunchAdmissionService.mjs`](../../ai/services/fleet/McpLaunchAdmissionService.mjs)) | The registered Fleet client observes the exact admitted binding before preparation, final spawn, restart, issuer activation, recovery and credential handoff. The launch journal retains the expected binding and its revision floor. |
-
-### When Fleet allows a new Start
-
-A running process and permission to launch another process are separate observations. If the Fleet plane stops answering while a seat runs, its process status remains readable. A restart checks registration before issuing Stop. An older process can stay visible after Fleet restarts, while its old launch record may lack the admitted binding needed to recover MCP launch authority.
-
-The host joins three sources before a new launch. The accepted plane definition supplies the original incarnation, verified seat credentials establish the stable forge subject and stored plane identity, and the authenticated Fleet projection confirms the exact tuple. A first default-plane Start can establish the ordinary seat credential binding before checkout or workspace preparation. A hosted MCP tenant remains separate from the seat's Fleet registration. A hosted seat needs a binding to the registration plane even when its MCP servers use another tenant. Relay definitions written before the host recorded the plane-issued incarnation need explicit registration repair before a new Start or Remove. Fleet retains the earlier observation's revision floor through preparation and in the launch journal, so a response behind it cannot authorize a launch or handoff.
-
-- `admitted-binding-missing` means the host lacks a proven registration or stored registration-plane binding. Use the existing seat plane credential action for a missing binding. Repair an older mirror as described below.
-- `admitted-binding-pending` means identity publication or local removal is pending. Recheck after the owning operation settles.
-- `admitted-binding-changed` or `admitted-binding-refused` means the attempt no longer matches an admitted binding. Inspect the current registration before trying another Start.
-- `admitted-binding-unavailable` means Fleet could not complete its read. Restore the plane's Fleet and identity-publication services before retrying.
-
-In plane mode, **Remove** first records the pending operation on the registration plane through the authenticated Fleet client. A refused prepare leaves the local registration usable. The relay retries a lost reply using the same operation ID. After canonical prepare succeeds, the lifecycle owner binds successful cleanup to the same operation and the process it observed. The composed Fleet verifies the authenticated operator, target and canonical incarnation before recording retirement. A seat that has never started can obtain its removal target from the authenticated prepare response. Completion requires that exact target. If the reply is lost, the original operator can recover the exact retained retirement while the host still holds its pending operation. An unresolved lease, a still-running process or unresolved helper cleanup leaves removal pending. Fleet clears a held lease after it verifies that the recorded PID exited or belongs to a later process and the seat profile has no live process or helpers. If Fleet cannot parse the lease, confirm that the harness and its profile helpers have stopped, move the invalid lease aside, and restart Fleet. The publisher consumes the completed registry transition.
-
-### Repair an older host registration
-
-Use this action on the relay host that owns the existing mirror. Establish its registration-plane credential through the existing seat credential action, then stop the seat and resolve any pending cleanup before confirmation.
-
-1. Call the authenticated local Fleet API method `reconcileFleetRegistration` with `{"id":"<seat-id>"}`. The `candidate` response names the current canonical incarnation, plane target, and forge subject.
-2. Check that the plane and forge account are the registration you intend to use. Call the same method with `{"id":"<seat-id>","expectedIncarnation":"<candidate-incarnation>"}`. Fleet checks the exact incarnation again and saves it only if the mirror has stayed current and stopped.
-3. After `reconciled`, retry Start or Remove. If the candidate disappeared or changed, inspect again and confirm the intended registration explicitly.
-
-Use the same versioned request and local authorization as the Fleet cockpit. For example, from a Brain checkout with the relay's configured `NEO_FLEET_BEARER` already in your environment, invoke the following with `SEAT_ID` set. Set `EXPECTED_INCARNATION` only after inspecting the candidate.
-
-```bash
-node --input-type=module - "$SEAT_ID" "${EXPECTED_INCARNATION:-}" <<'JS'
-import {createFleetWireRequest, createFleetWireOffer} from './src/fleet/contract/wire.mjs';
-
-const [id, incarnation] = process.argv.slice(2);
-const bearer = process.env.NEO_FLEET_BEARER;
-const port = Number(process.env.NEO_FLEET_PORT ?? 8083);
-if (!bearer || !id || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('Set the local Fleet bearer, port and seat id.');
-}
-const params = incarnation ? {id, expectedIncarnation: incarnation} : {id};
-const response = await fetch(`http://127.0.0.1:${port}/fleet`, {
-    method: 'POST',
-    headers: {Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json'},
-    body: JSON.stringify(createFleetWireRequest('reconcileFleetRegistration', params, createFleetWireOffer()))
-});
-if (!response.ok) throw new Error(`Fleet returned HTTP ${response.status}.`);
-const envelope = await response.json();
-console.log(envelope.result ?? {state: envelope.state});
-JS
-```
-
-### Read and confirm a seat family from Agent Detail
-
-Send `fleetSeatFamilyDetail({seatId})` through the local Fleet bridge. The host resolves the
-registered mirror's canonical incarnation and supplies the connection's Fleet credential. The
-composed plane reads one qualified Memory Core snapshot and joins Fleet's pending lifecycle state.
-The result distinguishes `unconfirmed-seat`, `ambiguous-seats`, `membership-unknown`, `proposed`,
-and `retirement-pending`. It includes the affected seats, the effective classification and its
-origin, and the selected seat's original declaration and amendments. A Detail caller can send
-`includeKnownFamilies: true` to get the plane's exact known labels for the chooser while it can
-confirm. The qualified observation supplies the founding, declaration and correction labels. The
-result returns up to 128 labels and the complete count. Admission still checks the exact value and
-explicit introduction intent. The founding classification
-retains its precedence while the membership state can still identify an unconfirmed seat.
-
-Use the returned `target` and `selection` (`incarnation`, `admissionRevision`, `membershipRevision`)
-with the existing `confirmSeatFamily` or `correctSeatFamily` request. Both require the current
-operating principal. The original confirming principal can correct that declaration while they
-still operate its seat. With no bound model proposal, send `model: null` and an explicit
-`unattestedReason`. On a lost reply, retry the same selection and intent with the same
-`retryToken`, then read Detail again. A receipt records an admitted act. A fresh Detail read
-supplies the current classification. The result includes every affected active seat within the
-publication capacity limit. It includes the latest 16 declarations and the latest 16 amendments
-for the selected seat, with counts for the complete retained history.
-
-### Retry and recovery limits
-
-- **Complete baseline capture:** `preparePublicationBaseline` admits one plane-wide baseline up to `IDENTITY_PUBLICATION_LIMITS.baselineBindings` (`128` seats). Any overflow (`> 128`) or unresolvable/invalid seat refuses the entire capture (`remedy: 'correct-or-retire'`) while leaving Memory Core unbaselined.
-- **Per-subject FIFO ordering & manual idempotency:** Lifecycle (`bind`, `rekey`, `retire`) and manual (`confirm`, `correct`) intents serialize FIFO per `(planeId, subject)` queue after baseline acceptance. Manual acts require fresh `operatesSeat` authority; repeating the same `(principal, seatId, retryToken)` recovers the original operation idempotently, while differing payload reuses refuse with `intent-conflict`.
-- **Read-only reconciliation & bounded redelivery:** `journal.reconcile` reads qualified MC observations without re-signing, replaying, or preparing replacement operations. Re-signing/redelivery is bounded to `delivery-expired` and `key-rotated` within the issuer's `300000 ms` delivery window; missing/corrupt custody or `publication-restore-fenced` fails closed without minting replacement keys or clearing history.
-
-### Credential direction
-
-| Hop | Credential class & transport | Boundary rule |
-| --- | --- | --- |
-| Host / cockpit → Fleet `/fleet` (`fleetAdmittedBinding`, `fleetSeatFamilyDetail`, `confirmSeatFamily`, `correctSeatFamily`) | Fleet-surface credential (`fleet.planeAdmissionBearer` or forge-PAT class via `createPlaneFleetClient`) | Ordinary MC bearers never authenticate `/fleet` (`fleet-credential-refused`). |
-| Fleet publisher → MC `POST /mc/identity/family-publications` | Dedicated class-9 Ed25519 signing custody (`fleet.identityPublicationSignerFile`, provisioned verifier-first by [`familyPublicationProvisioning.mjs`](../../ai/services/fleet/familyPublicationProvisioning.mjs)) | Only class-9 signatures authorize publication admission; forge PATs and MC bearers never do. |
-| Fleet publisher → MC qualified reads (`get_identity_publication_snapshot`, `get_identity_publication_lineage`) | Distinct class-3 plane bearer (`fleet.planeBearer`) with viewer-bound session proof via [`identityPublicationClient.mjs`](../../ai/services/shared/identityPublicationClient.mjs) | Private keys, forge PATs, and bearer tokens are excluded from wire responses, logs, and `publication-intents.json`. |
-
-### Source vs installed witnesses
-
-- **Source witness ([`familyAdmittedBinding.spec.mjs`](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/services/fleet/familyAdmittedBinding.spec.mjs)):** Exercises the real SQLite Memory Core admission/snapshot/lineage owners via the shared explicit composition fixture ([`identityPublicationCompositionFixture.mjs`](https://github.com/neomjs/neo-agent-brain/blob/dev/test/playwright/unit/ai/mcp/server/memory-core/fixtures/identityPublicationCompositionFixture.mjs)), HTTP `AuthService` and MCP Streamable HTTP transport, `hostLayout` + `provisionPublicationInSetup` two-phase verifier-first provisioning invoking the real plane-local `ai/scripts/fleet/familyPublicationJournal.mjs` CLI against the composed `fleet-data` volume (`NEO_FLEET_DATA_DIR`, preserving existing Fleet data and refusing missing custody read-only on previously bound runs), startup-driven full `128`-seat baseline admission in `startFleetServer` over that same volume root, typed manual `confirmSeatFamily`/`correctSeatFamily`, owner-driven `rekey`/`retire`/`bind` lifecycle advancement (`renameAgent`, `FleetManager.removeAgent`, `/fleet` `defineAgent` → `definitionChange`), authenticated host binding projections, missing-journal and whole-capture refusals, and secret exclusion in isolated fixture processes.
-- **Installed witness (retained on [Institution #414](https://github.com/neomjs/neo-agent-institution/issues/414)):** Source witnesses do not substitute for installed container/host runtime verification. End-to-end installed **Add → ownership → confirmation → required managed review** acceptance stays on Institution #414.
+Prior to 2026-12-13, family classification used a Class-9 Ed25519 signed protocol (`identityPublication` envelopes over `POST /identity/family-publications`, protected SQLite `SubjectBinding` rows, Fleet `familyPublication` journals, and `get_identity_publication_snapshot` / `get_identity_publication_lineage` MCP tools). That stack was retired by [Brain Discussion #2415](https://github.com/neomjs/neo-agent-brain/discussions/2415) and Epic `#2419` (`#2420`–`#2425`) in favor of the Option D tenant family roster above. See [ADR 0041 §2.11](decisions/0041-bootstrap-record-verified-plane-handoff.md) and companion [Institution #1244](https://github.com/neomjs/neo-agent-institution/issues/1244) (`neomjs/neo-agent-institution#adr:0038-fm-client-topology` row 9, `§2.5.3`–`§2.5.4`) for the ADR retirement records.
 
 ## Test Pollution Hazard
 
