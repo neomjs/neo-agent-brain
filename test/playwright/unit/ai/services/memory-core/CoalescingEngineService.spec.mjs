@@ -22,6 +22,7 @@ import {fileURLToPath} from 'url';
 // Pure policy modules (no Neo dependency) — safe as static imports ahead of the dynamic service loads.
 import {MESSAGE_WAKE_MAX_AGE_MS} from '../../../../../../ai/services/memory-core/wakeCoalescePolicy.mjs';
 import {isIdleOnlyEnvelope}      from '../../../../../../ai/daemons/wake/contextGatePolicy.mjs';
+import {selectPrimaryWakeBatch}  from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../../');
 
@@ -142,6 +143,60 @@ test.describe('CoalescingEngineService', () => {
         expect(digest.payload.breakdown.sent_to_me.count).toBe(2);
         expect(digest.payload.breakdown.task_state_changed.count).toBe(1);
         expect(digest.payload.breakdown.permission_granted.count).toBe(0);
+    });
+
+    test('a repeated message can batch with a later digest and remains visible on other subscriptions and flushes', async () => {
+        const
+            sub     = buildSubscription(),
+            other   = buildSubscription({id: 'WAKE_SUB:other'}),
+            message = buildEnvelope('wake/sent_to_me', {messageId: 'MESSAGE:A'}, 10),
+            replay  = buildEnvelope('wake/sent_to_me', {...message.payload}, 11),
+            record  = (envelope, key) => ({envelope, recordKey: key.repeat(64), sourceEventIds: envelope.payload.sourceEventIds});
+
+        CoalescingEngineService.enqueue(sub, message);
+        CoalescingEngineService.enqueue(sub, replay);
+        CoalescingEngineService.enqueue(other, message);
+        await CoalescingEngineService.flushAll();
+
+        expect(deliverCalls).toHaveLength(2);
+        const first = deliverCalls.find(call => call.subscription.id === sub.id).eventData;
+        expect(first.payload.sourceEventIds).toEqual(['MESSAGE:A']);
+        expect(first.payload.totalEvents).toBe(1);
+        expect(first.payload.breakdown.sent_to_me.count).toBe(1);
+        expect(first.logId).toBe(11);
+        expect(deliverCalls.find(call => call.subscription.id === other.id).eventData.payload.sourceEventIds).toEqual(['MESSAGE:A']);
+
+        CoalescingEngineService.enqueue(sub, message);
+        await CoalescingEngineService.flushAll();
+        expect(deliverCalls[2].eventData.eventId).toBe(first.eventId);
+
+        CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {messageId: 'MESSAGE:C'}, 12));
+        await CoalescingEngineService.flushAll();
+        expect(selectPrimaryWakeBatch([record(first, 'a'), record(deliverCalls[3].eventData, 'c')])).toHaveLength(2)
+    });
+
+    test('distinct messages with the same subject and transitions on the same task survive a replayed tail', async () => {
+        const
+            sub     = buildSubscription(),
+            now     = Date.now(),
+            earlier = {messageId: 'MESSAGE:A', subject: 'update', sentAt: new Date(now - 1000).toISOString(), priority: 'high'},
+            later   = {messageId: 'MESSAGE:B', subject: 'update', sentAt: new Date(now).toISOString(), priority: 'normal'};
+
+        CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', earlier, 10));
+        CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', later, 11));
+        for (const [logId, newState] of [[12, 'Working'], [13, 'Completed']]) {
+            const event = buildEnvelope('wake/task_state_changed', {taskId: 'T1', newState}, logId);
+            CoalescingEngineService.enqueue(sub, {...event, sourceEventId: 'transition-' + logId})
+        }
+        CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {...earlier}, 14));
+        await CoalescingEngineService.flushAll();
+
+        const {logId, payload} = deliverCalls[0].eventData;
+        expect(logId).toBe(14);
+        expect(payload.totalEvents).toBe(4);
+        expect(payload.sourceEventIds).toEqual(['MESSAGE:A', 'MESSAGE:B', 'transition-12', 'transition-13']);
+        expect(payload.breakdown.sent_to_me).toMatchObject({count: 2, latest: later, highestPriority: 'high'});
+        expect(payload.breakdown.task_state_changed.count).toBe(2)
     });
 
     test('immediate-flush (coalesceWindow=0) dispatches synchronously', async () => {
@@ -577,6 +632,7 @@ test.describe('CoalescingEngineService', () => {
 
         CoalescingEngineService.enqueue(sub, unread);
         CoalescingEngineService.enqueue(sub, read);
+        CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {...read.payload}, 12));
 
         await new Promise(resolve => setTimeout(resolve, 100));
 
