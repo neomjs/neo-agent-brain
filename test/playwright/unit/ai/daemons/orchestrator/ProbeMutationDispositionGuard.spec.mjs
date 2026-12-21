@@ -139,6 +139,11 @@ const
             deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'GitHub `/user` and `/user/emails` lookup during seat git-identity provisioning.'
         },
+        'services/fleet/wireFleetHostDiskPressure.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Fleet host disk-pressure lifecycle shutdown cancels an in-flight filesystem walk on `stop()`.'
+        },
         'services/fleet/wireFleetOpenWorkSource.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],
@@ -1187,7 +1192,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(26);
+        expect(liveModules.length).toBe(27);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
