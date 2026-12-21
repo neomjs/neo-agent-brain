@@ -71,6 +71,12 @@ export const MESSAGE_WAKE_MAX_AGE_MS = 60 * 60 * 1000;
  */
 export const WAKE_SETTLE_EVENT_TYPE = 'wake/settle';
 
+/** @summary Maximum source IDs in a settlement request. @type {Number} */
+export const MAX_SETTLEMENT_IDS = 500;
+
+/** @summary Minimum time between retries of the same still-pending set, in milliseconds. @type {Number} */
+export const SETTLEMENT_RETRY_MS = 60000;
+
 /**
  * Outcome reason stamped on a receiver record skipped via `POST /wake/settle`. Transparent to both
  * `consecutiveFailures` and `consecutiveSkips` in `wakeDeliveryProjection`.
@@ -282,6 +288,38 @@ export function isSettleableWakeRecord(record) {
     }
 
     return true
+}
+
+/**
+ * @summary Pack complete records into bounded requests. The receiver checks one request at a time,
+ * so a shared source may need to travel in more than one batch. Never attest a partial record.
+ * @param {Object[]} records Eligible pending records from the recipient's active subscriptions.
+ * @param {Set<String>} handled Positive read and terminal task evidence for this recipient.
+ * @returns {Object} Batches, distinct ID count and an order-independent retry key.
+ */
+export function planWakeSettlement(records, handled) {
+    const batches = [], keys = [], ids = new Set(), batch = new Set();
+
+    for (const {recordKey, subscriptionId, eventId, acceptedAt, sourceEventIds} of records) {
+        if (!sourceEventIds.every(id => handled.has(id))) continue;
+
+        const group = new Set(sourceEventIds);
+        if (group.size > MAX_SETTLEMENT_IDS) continue;
+
+        const extra = [...group].filter(id => !batch.has(id)).length;
+        if (batch.size + extra > MAX_SETTLEMENT_IDS) {
+            batches.push([...batch]);
+            batch.clear();
+        }
+        for (const id of group) {
+            batch.add(id);
+            ids.add(id);
+        }
+        keys.push([recordKey, subscriptionId, eventId, acceptedAt]);
+    }
+
+    if (batch.size) batches.push([...batch]);
+    return {batches, count: ids.size, signature: JSON.stringify([keys.sort(), [...ids].sort()])};
 }
 
 /**

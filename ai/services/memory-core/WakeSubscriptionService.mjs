@@ -38,7 +38,9 @@ import {
     unobservedComposedAxes
 } from './hostAxesStore.mjs';
 import {
-    WAKE_SETTLE_EVENT_TYPE, groupWakeEventsByBucket, isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent, partitionSupersededOpenWorkWakes, resolveCoalesceWindowMs
+    MAX_SETTLEMENT_IDS, SETTLEMENT_RETRY_MS, WAKE_SETTLE_EVENT_TYPE, groupWakeEventsByBucket,
+    isPullDigestDue, isSettleableSourceEventId, isSettleableWakeRecord, isUrgentWakeEvent,
+    partitionSupersededOpenWorkWakes, planWakeSettlement, resolveCoalesceWindowMs
 } from './wakeCoalescePolicy.mjs';
 import {
     activeWakeSubscriptionStatusSql,
@@ -210,13 +212,14 @@ class WakeSubscriptionService extends Base {
     subscriptionCache = new Map()
 
     /**
-     * Per-owner signature of the last historical pending-record candidate set sent to `/wake/settle`,
-     * preventing repeated settlement requests across back-to-back zero-unread count calls when pending
-     * records remain unchanged on disk.
-     * @member {Map<String, String>} _lastHistoricalSettleSignatures
+     * Per-owner retry guard. An accepted request can leave protected records pending.
+     * @member {Map<String, Object>} _lastHistoricalSettleSignatures
      * @protected
      */
     _lastHistoricalSettleSignatures = new Map()
+
+    /** @member {Map<String, Object>} _pendingSettlements One coalesced sweep per recipient. @private */
+    _pendingSettlements = new Map()
 
     /**
      * @member {String[]} validHarnessPresenceStates
@@ -2853,6 +2856,40 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Settle individual reads without waiting for a sweep. A burst shares one directory
+     * read. A new read during delivery schedules one trailing pass against fresh durable state.
+     * @param {String} owner Recipient identity.
+     * @param {String[]|undefined} ids Newly handled sources, absent on a counts read.
+     * @param {Function} resolveHandledSources Batch resolver for the recipient.
+     * @returns {Promise<void>} The background sweep, independent of the mailbox response.
+     */
+    scheduleWakeSettlement(owner, ids, resolveHandledSources) {
+        const warn = error => logger.warn?.(`[WakeSubscriptionService] wake settle skipped: ${error.message}`),
+              jobs = this._pendingSettlements,
+              job  = jobs.get(owner) ?? {};
+
+        if (ids?.length) void this.settleHandledSources(owner, ids).catch(warn);
+        if (job.promise) {
+            job.again = true;
+            return job.promise;
+        }
+
+        jobs.set(owner, job);
+        job.promise = (async () => {
+            try {
+                do {
+                    await new Promise(resolve => setTimeout(resolve, 100).unref());
+                    job.again = false;
+                    await this.reconcileHistoricalPendingWakes(owner, {resolveHandledSources}).catch(warn);
+                } while (job.again);
+            } finally {
+                jobs.delete(owner);
+            }
+        })();
+        return job.promise;
+    }
+
+    /**
      * @summary Publishes signed `wake/settle` envelopes for handled message/task source IDs across
      * the recipient's active `a2a-webhook` wake subscriptions.
      * @param {String} owner AgentIdentity node id.
@@ -2867,11 +2904,23 @@ class WakeSubscriptionService extends Base {
 
         if (validIds.length === 0) return {settledRoutes: 0};
 
-        const subscriptions = this._getActiveWebhookWakeSubscriptions(owner);
-        if (subscriptions.length === 0) return {settledRoutes: 0};
+        const batches = [];
+        for (let i = 0; i < validIds.length; i += MAX_SETTLEMENT_IDS) {
+            batches.push(validIds.slice(i, i + MAX_SETTLEMENT_IDS));
+        }
+        return this._deliverSettlements(owner, batches);
+    }
 
-        const chunkSize     = 500;
-        let   settledRoutes = 0;
+    /**
+     * @summary Send pre-grouped settlements without splitting a digest between requests.
+     * @param {String} owner Recipient identity.
+     * @param {String[][]} batches Validated source IDs per request.
+     * @returns {Promise<Object>}
+     * @private
+     */
+    async _deliverSettlements(owner, batches) {
+        const subscriptions = this._getActiveWebhookWakeSubscriptions(owner);
+        let settledRoutes = 0;
 
         for (const subscription of subscriptions) {
             const deliveryTarget = {
@@ -2883,8 +2932,7 @@ class WakeSubscriptionService extends Base {
             };
             let routeSettled = false;
 
-            for (let offset = 0; offset < validIds.length; offset += chunkSize) {
-                const chunk    = validIds.slice(offset, offset + chunkSize);
+            for (const chunk of batches) {
                 const envelope = {
                     schemaVersion : '1.0',
                     eventType     : WAKE_SETTLE_EVENT_TYPE,
@@ -2905,95 +2953,55 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Scans readable host-receiver `pending` records for an agent identity and emits one
-     * bounded `wake/settle` batch containing only source IDs from records the receiver can actually
-     * settle (`isSettleableWakeRecord` with every `sourceEventId` durably handled), skipping the send
-     * when the owner's settleable candidate set is unchanged since its previous sweep.
+     * @summary Reconcile whole pending digests independently of unrelated unread mail. Give a
+     * protected record another opportunity on a later pass without repeating adjacent sends.
      * @param {String} owner AgentIdentity node id.
      * @param {Object} [options={}]
      * @param {Function} [options.resolveHandledSources] `(candidateIds, owner) => Set<String>|Iterable<String>` batch resolver.
      * @param {Function} [options.isSourceHandled] `(sourceId, owner) => Boolean` single-ID fallback predicate.
+     * @param {Number} [options.now] Clock in milliseconds for retry suppression.
      * @returns {Promise<{settledCount: Number, settledRoutes: Number}>}
      */
-    async reconcileHistoricalPendingWakes(owner, {resolveHandledSources, isSourceHandled} = {}) {
+    async reconcileHistoricalPendingWakes(owner, {resolveHandledSources, isSourceHandled, now = Date.now()} = {}) {
+        const none = {settledCount: 0, settledRoutes: 0};
         if (typeof owner !== 'string' || !owner ||
-            (typeof resolveHandledSources !== 'function' && typeof isSourceHandled !== 'function')) {
-            return {settledCount: 0, settledRoutes: 0};
-        }
+            (typeof resolveHandledSources !== 'function' && typeof isSourceHandled !== 'function')) return none;
 
-        const subscriptions = this._getActiveWebhookWakeSubscriptions(owner);
-        if (subscriptions.length === 0) {
+        const subscriptions = new Set(this._getActiveWebhookWakeSubscriptions(owner).map(sub => sub.id));
+        if (!subscriptions.size) {
             this._lastHistoricalSettleSignatures.delete(owner);
-            return {settledCount: 0, settledRoutes: 0};
+            return none;
         }
 
         const delivery = await (this.wakeDeliveryReadFn || readWakeDelivery)({includePendingRecords: true});
-        if (!delivery?.deliveryReadable || !Array.isArray(delivery.pendingRecords) || delivery.pendingRecords.length === 0) {
-            this._lastHistoricalSettleSignatures.delete(owner);
-            return {settledCount: 0, settledRoutes: 0};
-        }
+        if (!delivery?.deliveryReadable || !Array.isArray(delivery.pendingRecords)) return none;
 
-        const subscriptionIds = new Set(subscriptions.map(sub => sub.id));
-        const eligibleRecords = [];
-        const candidateIds    = new Set();
-
-        for (const record of delivery.pendingRecords) {
-            if (!subscriptionIds.has(record?.subscriptionId) || !isSettleableWakeRecord(record)) {
-                continue;
-            }
-
-            eligibleRecords.push(record);
-            for (const id of record.sourceEventIds) {
-                candidateIds.add(id);
-            }
-        }
-
-        if (eligibleRecords.length === 0 || candidateIds.size === 0) {
-            this._lastHistoricalSettleSignatures.delete(owner);
-            return {settledCount: 0, settledRoutes: 0};
-        }
-
-        let handledSet;
-        if (typeof resolveHandledSources === 'function') {
-            const resolved = resolveHandledSources([...candidateIds], owner);
-            handledSet     = resolved instanceof Set ? resolved : new Set(resolved || []);
-        } else {
-            handledSet = new Set();
-            for (const sourceId of candidateIds) {
-                if (isSourceHandled(sourceId, owner) === true) {
-                    handledSet.add(sourceId);
-                }
-            }
-        }
-
-        const settleableRecords = eligibleRecords.filter(record =>
-            record.sourceEventIds.every(id => handledSet.has(id))
+        const records = delivery.pendingRecords.filter(record =>
+            subscriptions.has(record?.subscriptionId) && isSettleableWakeRecord(record)
         );
-
-        if (settleableRecords.length === 0) {
+        if (!records.length) {
             this._lastHistoricalSettleSignatures.delete(owner);
-            return {settledCount: 0, settledRoutes: 0};
+            return none;
         }
 
-        const handledIds = [...new Set(settleableRecords.flatMap(record => record.sourceEventIds))].sort();
-        const signature  = settleableRecords
-            .map(record => `${record.recordKey || `${record.subscriptionId}:${record.eventId || ''}`}@${record.acceptedAt || ''}`)
-            .sort()
-            .join('|') + `::${handledIds.join(',')}`;
+        const candidates = [...new Set(records.flatMap(record => record.sourceEventIds))],
+              handled    = typeof resolveHandledSources === 'function'
+                  ? resolveHandledSources(candidates, owner)
+                  : candidates.filter(id => isSourceHandled(id, owner) === true),
+              plan       = planWakeSettlement(records, new Set(handled || [])),
+              previous   = this._lastHistoricalSettleSignatures.get(owner);
 
-        if (this._lastHistoricalSettleSignatures.get(owner) === signature) {
-            return {settledCount: 0, settledRoutes: 0};
-        }
-
-        this._lastHistoricalSettleSignatures.set(owner, signature);
-
-        try {
-            const {settledRoutes} = await this.settleHandledSources(owner, handledIds);
-            return {settledCount: handledIds.length, settledRoutes};
-        } catch (error) {
+        if (!plan.count) {
             this._lastHistoricalSettleSignatures.delete(owner);
-            throw error;
+            return none;
         }
+        if (previous?.signature === plan.signature && now >= previous.at && now - previous.at < SETTLEMENT_RETRY_MS) {
+            return none;
+        }
+
+        this._lastHistoricalSettleSignatures.set(owner, {signature: plan.signature, at: now});
+        const {settledRoutes} = await this._deliverSettlements(owner, plan.batches);
+        return {settledCount: plan.count, settledRoutes};
     }
 
     /**
