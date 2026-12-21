@@ -1322,3 +1322,82 @@ test('sidecar bounds ps timeout, trips AGY_TICK_STALLED on hung dispatch, hard-k
         fs.rmSync(root, {recursive: true, force: true})
     }
 });
+
+test('Antigravity starts and launch locks reclaim dead-ownerPid orphans so reopened main chats bind across restarts (#2479)', async () => {
+    const dir          = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-orphan-starts-'));
+    const stateDir     = path.join(dir, 'state');
+    const sessionsDir  = path.join(stateDir, 'primary-sessions');
+    const launchesDir  = path.join(stateDir, 'primary-session-launches');
+    const dataDir      = path.join(dir, 'data');
+    const projectRoot  = path.join(dir, 'repo');
+    const statePath    = path.join(sessionsDir, 'neo-test.json');
+    const launchFile   = path.join(launchesDir, 'neo-test.json');
+    const databasePath = path.join(dataDir, 'conversation_summaries.db');
+    const mainRoot     = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const oldGen       = '1000:Sat Dec 19 21:43:00 2026';
+    const newGen       = '2000:Mon Dec 21 16:43:08 2026';
+    const alivePids    = new Set([9001, 2000, process.pid]);
+    const lockOptions  = {isAlive: pid => alivePids.has(pid), acquireTimeoutMs: 120, retryIntervalMs: 10};
+
+    try {
+        for (const d of [sessionsDir, launchesDir, dataDir, projectRoot]) fs.mkdirSync(d, {recursive: true, mode: 0o700});
+        const db = new Database(databasePath);
+        try {
+            db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, project_id TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, killed INTEGER, source TEXT, status TEXT)');
+            prepareFixtureDb(db);
+            insertFixture(db, mainRoot, 'p', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', Date.now() - 60_000);
+        } finally { db.close() }
+
+        fs.writeFileSync(`${statePath}.selection.json`, JSON.stringify({
+            version : 1, seat: '@neo-test', family: 'antigravity', generation: oldGen,
+            threadId: mainRoot, order: 1, kind: 'antigravity-sequence'
+        }), {mode: 0o600});
+
+        // 1. Live orphan PID 9001 holds BOTH launchFile.lock and .starts.json.lock with dead ownerPid 1000.
+        const orphanDescriptor = JSON.stringify({pid: 9001, ownerPid: 1000, token: 'orphan-435', startedAt: Date.now() - 300_000});
+        fs.writeFileSync(`${launchFile}.lock`, orphanDescriptor);
+        fs.writeFileSync(`${statePath}.starts.json.lock`, orphanDescriptor);
+
+        const starts = await initializeAntigravityStarts({
+            databasePath, appDataDir: dataDir, projectId: 'p', generation: newGen,
+            statePath, stateDir, agentId: 'neo-test', lockOptions
+        });
+        expect(starts.generation).toBe(newGen);
+        expect(fs.existsSync(`${launchFile}.lock`)).toBe(false);
+        expect(fs.existsSync(`${statePath}.starts.json.lock`)).toBe(false);
+
+        // 2. Re-plant orphan lock before PreInvocation: reopened-main binding reclaims it and binds mainRoot.
+        fs.writeFileSync(`${launchFile}.lock`, orphanDescriptor);
+        fs.writeFileSync(`${statePath}.starts.json.lock`, orphanDescriptor);
+        const observed = await observeAntigravityPreInvocation({
+            databasePath, appDataDir: dataDir, projectId: 'p', projectRoot, generation: newGen,
+            statePath, stateDir, agentId: 'neo-test',
+            input: {conversationId: mainRoot, workspacePaths: [projectRoot], invocationNum: 0},
+            lockOptions
+        });
+        expect(observed).toBe(true);
+        expect(latestAntigravityWakeTarget({databasePath, projectId: 'p', generation: newGen, statePath})?.threadId).toBe(mainRoot);
+
+        // 3. Fleet launch-census staging/cleanup reclaims dead-ownerPid orphan without stamping ownerPid.
+        fs.writeFileSync(`${launchFile}.lock`, orphanDescriptor);
+        const staged = await stageAntigravityLaunchCensus({
+            stateDir, databasePath, appDataDir: dataDir, launchId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            agentId: 'neo-test', instanceHome: dir, projectId: 'p', projectRoot, authorized: true, lockOptions
+        });
+        expect(staged?.authorized).toBe(true);
+        await cleanupAntigravityLaunchCensus({
+            stateDir, agentId: 'neo-test', launchId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', lockOptions
+        });
+
+        // 4. Live ownerPid 2000 stays strictly excluded until timeout.
+        fs.writeFileSync(`${statePath}.starts.json.lock`, JSON.stringify({
+            pid: 9001, ownerPid: 2000, token: 'live-gen', startedAt: Date.now()
+        }));
+        await expect(initializeAntigravityStarts({
+            databasePath, appDataDir: dataDir, projectId: 'p', generation: newGen,
+            statePath, stateDir, agentId: 'neo-test', lockOptions
+        })).rejects.toMatchObject({code: 'OUTBOX_LOCK_TIMEOUT'});
+    } finally {
+        fs.rmSync(dir, {recursive: true, force: true})
+    }
+});

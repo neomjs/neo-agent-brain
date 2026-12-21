@@ -18,6 +18,7 @@ import {
     RECORD_RETENTION_MS,
     WakeReceiverState
 } from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {OUTBOX_LOCK_TIMEOUT_CODE} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -303,6 +304,48 @@ test.describe('archived spool pointers (#2117)', () => {
             }), {mode: 0o600});
             expect((await stagePrimaryWake(aged, {state, stateDir, now: () => t0 + SIDECAR_UNRESPONSIVE_MS + 15_000})).status).toBe('delivered');
             await state.transition(rec.recordKey, 'pending', 'delivered');
+        }
+    });
+
+    test('stagePrimaryWake reclaims dead-ownerPid Antigravity orphan locks on normalPointer without stamping ownerPid, while Codex stays dead-PID-only (#2479)', async () => {
+        const localDir  = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-spool-orphan-'));
+        const localSt   = new WakeReceiverState({stateDir: localDir});
+        const alivePids = new Set([9001, 2000, process.pid]);
+        const lockOpts  = {isAlive: pid => alivePids.has(pid), acquireTimeoutMs: 100, retryIntervalMs: 10};
+        const orphan    = JSON.stringify({pid: 9001, ownerPid: 1000, token: 'orphan', startedAt: Date.now()});
+
+        try {
+            await localSt.init();
+            const agySeat    = '@neo-agy',
+                  agyPointer = primaryWakeSpoolPath(localDir, agySeat),
+                  agyRecord  = await localSt.accept({
+                      subscriptionId: 'WAKE_SUB:agy',
+                      eventId       : 'evt-agy-orphan',
+                      sourceEventIds: ['MESSAGE:agy-orphan'],
+                      envelope      : {eventId: 'evt-agy-orphan', agentIdentity: agySeat, payload: {totalEvents: 1}},
+                      route         : {agentIdentity: agySeat, adapterConfig: {primarySession: {family: 'antigravity'}}}
+                  });
+            await fs.mkdir(path.dirname(agyPointer), {recursive: true, mode: 0o700});
+            await fs.writeFile(`${agyPointer}.lock`, orphan, 'utf8');
+
+            const staged = await stagePrimaryWake(agyRecord.record, {state: localSt, stateDir: localDir, lockOptions: lockOpts});
+            expect(staged).toEqual({status: 'pending', reason: 'awaiting the native recipient'});
+            expect(await exists(`${agyPointer}.lock`)).toBe(false);
+
+            const codexSeat    = '@neo-codex',
+                  codexPointer = primaryWakeSpoolPath(localDir, codexSeat),
+                  codexRecord  = await localSt.accept({
+                      subscriptionId: 'WAKE_SUB:codex',
+                      eventId       : 'evt-codex-orphan',
+                      sourceEventIds: ['MESSAGE:codex-orphan'],
+                      envelope      : {eventId: 'evt-codex-orphan', agentIdentity: codexSeat, payload: {totalEvents: 1}},
+                      route         : {agentIdentity: codexSeat, adapterConfig: {primarySession: {family: 'codex-desktop'}}}
+                  });
+            await fs.writeFile(`${codexPointer}.lock`, orphan, 'utf8');
+            await expect(stagePrimaryWake(codexRecord.record, {state: localSt, stateDir: localDir, lockOptions: lockOpts}))
+                .rejects.toMatchObject({code: OUTBOX_LOCK_TIMEOUT_CODE});
+        } finally {
+            await fs.rm(localDir, {recursive: true, force: true});
         }
     });
 });

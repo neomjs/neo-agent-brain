@@ -2,10 +2,10 @@
  * @module ai/daemons/wake/primarySessionWake
  * @summary Durable native wake binding, dispatch serialization and receipt reconciliation.
  */
-import fs                from 'node:fs/promises';
-import {randomUUID}      from 'node:crypto';
-import {withOutboxLock}  from './outboxLock.mjs';
-import {writeFileAtomic} from '../../services/shared/atomicFileWrite.mjs';
+import fs                                            from 'node:fs/promises';
+import {randomUUID}                                  from 'node:crypto';
+import {antigravityOwnerLockOptions, withOutboxLock} from './outboxLock.mjs';
+import {writeFileAtomic}                             from '../../services/shared/atomicFileWrite.mjs';
 
 const UUID     = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SEAT     = /^@[a-z0-9][a-z0-9-]*$/;
@@ -78,7 +78,7 @@ async function retireRecordedSlot(statePath, state, slotKey, isRecordedDelivered
  * @summary Binds an explicitly selected root under version CAS after the host proves its identity.
  * `proveTarget` is a host authority boundary, not an agent claim or a most-recent-thread heuristic.
  */
-export async function bindPrimarySession({statePath, seat, generation, family, threadId, expectedVersion, proveTarget, isRecordedDelivered, signal = null}) {
+export async function bindPrimarySession({statePath, seat, generation, family, threadId, expectedVersion, proveTarget, isRecordedDelivered, signal = null, lockOptions = null}) {
     const binding = {seat, generation, family, threadId};
     if (!validBinding(binding) || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0 || typeof proveTarget !== 'function') {
         return {status: 'pending', reason: 'invalid binding'}
@@ -98,11 +98,11 @@ export async function bindPrimarySession({statePath, seat, generation, family, t
         const next = {version: state.version + 1, binding, inflight: null, urgentInflight: null};
         await save(statePath, next);
         return {status: 'bound', version: next.version, binding}
-    }, signal ? {signal} : undefined)
+    }, antigravityOwnerLockOptions({family, generation, signal, extra: lockOptions}))
 }
 
 /** @summary Revokes the selected binding only after every prior effect is reconciled. */
-export async function revokePrimarySession({statePath, seat, expectedVersion}) {
+export async function revokePrimarySession({statePath, seat, expectedVersion, family = 'antigravity', lockOptions = null}) {
     return withOutboxLock(statePath, async () => {
         const state = await readPrimarySessionWake({statePath});
         if (state.version !== expectedVersion || state.binding?.seat !== seat) return {status: 'pending', reason: 'binding changed', version: state.version};
@@ -110,7 +110,7 @@ export async function revokePrimarySession({statePath, seat, expectedVersion}) {
         const next = {version: state.version + 1, binding: null, inflight: null, urgentInflight: null};
         await save(statePath, next);
         return {status: 'revoked', version: next.version}
-    })
+    }, antigravityOwnerLockOptions({family, stampOwner: false, extra: lockOptions}))
 }
 
 function receiptMatches(receipt, binding, attempt) {
@@ -139,26 +139,14 @@ function deliveredResult(attempt) {
  * or dead-App-generation orphans (`!isAlive(holder.ownerPid)`) under `fileMutex` guarded unlink.
  */
 export async function deliverPrimarySessionWake({statePath, seat, generation, family, recordKey, urgent = false,
-    ownerPid = null, signal = null, effectLockOptions = {},
+    ownerPid = null, signal = null, effectLockOptions = {}, lockOptions = null,
     readTarget, send, readReceipt, isRecordedDelivered, commitNormalAttempt, commitUrgentAttempt}) {
     if (!/^[a-f0-9]{64}$/.test(recordKey ?? '') ||
         ![readTarget, send, readReceipt, isRecordedDelivered].every(fn => typeof fn === 'function')) {
         return {status: 'pending', reason: 'invalid delivery'}
     }
-    const isAntigravity = family === 'antigravity';
-    const validOwnerPid = isAntigravity && Number.isInteger(ownerPid) && ownerPid > 0 ? ownerPid : null;
-    const effectLock    = {
-        ...effectLockOptions,
-        ttlMs: null,
-        ...(signal ? {signal} : {}),
-        ...(isAntigravity ? {
-            ...(validOwnerPid ? {holderMetadata: {ownerPid: validOwnerPid}} : {}),
-            isHolderStale: (holder, {isAlive}) =>
-                Number.isInteger(holder.ownerPid) && holder.ownerPid > 0
-                    ? !isAlive(holder.ownerPid)
-                    : false
-        } : {})
-    };
+    const effectLock = antigravityOwnerLockOptions({family, ownerPid, generation, signal, extra: effectLockOptions});
+    const stateLock  = antigravityOwnerLockOptions({family, ownerPid, generation, signal, extra: lockOptions});
     // The effect mutex serializes send/reconcile callers without blocking the owner lock that
     // the recipient hook needs. Codex relies strictly on dead-PID reclaim; Antigravity also
     // reclaims proven dead-App-generation orphans via fileMutex's guarded unlink fence, never
@@ -249,7 +237,7 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                 return activeSlotKey === 'inflight' && commitNormalAttempt ? commitNormalAttempt(commit) : commit()
             }
             return {binding, attempt, activeSlotKey, target: null, initiate: false}
-        }, signal ? {signal} : undefined);
+        }, stateLock);
         if (!phase.attempt) return phase;
         const {binding, attempt, activeSlotKey, target} = phase,
               slotUrgent                                = activeSlotKey === 'urgentInflight';
@@ -263,9 +251,9 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
         } else {
             try { receipt = await readReceipt({binding, recordKey, nonce: attempt.nonce, urgent: slotUrgent, attempt}) } catch { /* unresolved */ }
         }
-        const finalLockOptions = signal
-            ? (signal.aborted && receipt?.status === 'not-sent' ? {acquireTimeoutMs: 25, retryIntervalMs: 5} : {signal})
-            : undefined;
+        const finalLockOptions = signal?.aborted && receipt?.status === 'not-sent'
+            ? antigravityOwnerLockOptions({family, ownerPid, generation, extra: {...(lockOptions ?? {}), acquireTimeoutMs: 25, retryIntervalMs: 5}})
+            : stateLock;
         return withOutboxLock(statePath, async () => {
             const state = await readPrimarySessionWake({statePath}), current = state[activeSlotKey];
             if (!current || current.recordKey !== recordKey || current.nonce !== attempt.nonce ||

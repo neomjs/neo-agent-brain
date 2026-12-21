@@ -60,7 +60,7 @@ import {
     urgentPrimaryWakeSpoolPath
 } from './primaryWakeSpool.mjs';
 import {readNativeWakeOptIn, readPrivateWakeJson}          from './nativeWakeEnrollment.mjs';
-import {withOutboxLock}                                    from './outboxLock.mjs';
+import {antigravityOwnerLockOptions, withOutboxLock}       from './outboxLock.mjs';
 import {readPrimarySessionWake}                            from './primarySessionWake.mjs';
 import {hasValidPrimarySessionHookFields, isCanonicalPath} from '../../services/fleet/codexHookLauncher.mjs';
 import {
@@ -1146,7 +1146,7 @@ export function createWakeReceiver({
             if (protectedKeys === null) return 0;
 
             return applyTransitions(protectedKeys)
-        })
+        }, antigravityOwnerLockOptions({family: route.adapterConfig?.primarySession?.family ?? null, stampOwner: false}))
     });
 
     const server = http.createServer(async (request, response) => {

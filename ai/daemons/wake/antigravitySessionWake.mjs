@@ -537,15 +537,15 @@ function reconcileAntigravityStartsState(state, {databasePath, appDataDir = null
 }
 
 /** @summary Acquires `outboxLock` in fixed `launchFile -> startsFile` order (matching `cleanupAntigravityLaunchCensus`) to prevent deadlock. */
-async function withStartsLocks({statePath, stateDir = null, agentId = null, signal = null}, fn) {
-    const startsFile            = statePath + '.starts.json';
-    const {withOutboxLock}      = await import('./outboxLock.mjs');
-    const {writeFileAtomicSync} = await import('../../services/shared/atomicFileWrite.mjs');
-    const candidateLaunchFile   = stateDir && agentId ? launchCensusPath(stateDir, agentId) : null;
-    const launchFile            = candidateLaunchFile && fs.existsSync(path.dirname(candidateLaunchFile)) ? candidateLaunchFile : null;
-    const lockOptions           = signal ? {signal} : undefined;
-    const run                   = () => withOutboxLock(startsFile, () => fn({startsFile, launchFile, writeFileAtomicSync}), lockOptions);
-    return launchFile ? withOutboxLock(launchFile, run, lockOptions) : run();
+async function withStartsLocks({statePath, stateDir = null, agentId = null, generation = null, signal = null, lockOptions = null}, fn) {
+    const startsFile                                    = statePath + '.starts.json';
+    const {antigravityOwnerLockOptions, withOutboxLock} = await import('./outboxLock.mjs');
+    const {writeFileAtomicSync}                         = await import('../../services/shared/atomicFileWrite.mjs');
+    const candidateLaunchFile                           = stateDir && agentId ? launchCensusPath(stateDir, agentId) : null;
+    const launchFile                                    = candidateLaunchFile && fs.existsSync(path.dirname(candidateLaunchFile)) ? candidateLaunchFile : null;
+    const resolvedLockOptions                           = antigravityOwnerLockOptions({generation, signal, extra: lockOptions});
+    const run                                           = () => withOutboxLock(startsFile, () => fn({startsFile, launchFile, writeFileAtomicSync}), resolvedLockOptions);
+    return launchFile ? withOutboxLock(launchFile, run, resolvedLockOptions) : run();
 }
 
 /**
@@ -613,7 +613,7 @@ function loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, gen
  * @returns {Promise<Object|null>} The staged launch census, or null when native wake is not authorized.
  */
 export async function stageAntigravityLaunchCensus({stateDir, databasePath, appDataDir, launchId, agentId, instanceHome,
-    projectId, projectRoot, generation = null, resetGeneration = false, authorized = false, baselineAtMs = Date.now()}) {
+    projectId, projectRoot, generation = null, resetGeneration = false, authorized = false, baselineAtMs = Date.now(), lockOptions = null}) {
     if (!authorized) return null;
     if (!UUID.test(launchId || '') || !path.isAbsolute(instanceHome || '') || !path.isAbsolute(projectRoot || '')) {
         throw new TypeError('Valid launchId, instanceHome and projectRoot required');
@@ -621,8 +621,8 @@ export async function stageAntigravityLaunchCensus({stateDir, databasePath, appD
     const dbFile = databasePath || path.join(appDataDir || '', 'conversation_summaries.db');
     const file   = launchCensusPath(stateDir, agentId);
     fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
-    const {withOutboxLock}      = await import('./outboxLock.mjs');
-    const {writeFileAtomicSync} = await import('../../services/shared/atomicFileWrite.mjs');
+    const {antigravityOwnerLockOptions, withOutboxLock} = await import('./outboxLock.mjs');
+    const {writeFileAtomicSync}                         = await import('../../services/shared/atomicFileWrite.mjs');
     return withOutboxLock(file, async () => {
         const priorThreadIds = censusRootIds(dbFile, projectId, {allowMissingDb: true});
         const record         = {
@@ -642,7 +642,7 @@ export async function stageAntigravityLaunchCensus({stateDir, databasePath, appD
         };
         writeFileAtomicSync(file, JSON.stringify(record), {mode: 0o600, fsync: true});
         return record;
-    });
+    }, antigravityOwnerLockOptions({stampOwner: false, extra: lockOptions}));
 }
 
 /**
@@ -650,12 +650,12 @@ export async function stageAntigravityLaunchCensus({stateDir, databasePath, appD
  * @param {Object} options Launch and live child generation coordinates.
  * @returns {Promise<Object|null>} Updated launch record, or null when already adopted.
  */
-export async function bindAntigravityLaunchGeneration({stateDir, agentId, launchId, instanceHome, projectId, projectRoot, generation}) {
+export async function bindAntigravityLaunchGeneration({stateDir, agentId, launchId, instanceHome, projectId, projectRoot, generation, lockOptions = null}) {
     if (!generation || !UUID.test(launchId || '')) return null;
     const file = launchCensusPath(stateDir, agentId);
     if (!fs.existsSync(path.dirname(file))) return null;
-    const {withOutboxLock}      = await import('./outboxLock.mjs');
-    const {writeFileAtomicSync} = await import('../../services/shared/atomicFileWrite.mjs');
+    const {antigravityOwnerLockOptions, withOutboxLock} = await import('./outboxLock.mjs');
+    const {writeFileAtomicSync}                         = await import('../../services/shared/atomicFileWrite.mjs');
     return withOutboxLock(file, async () => {
         const launch = readPrivateStartsJson(file);
         if (!launch || launch.launchId !== launchId) return null;
@@ -670,7 +670,7 @@ export async function bindAntigravityLaunchGeneration({stateDir, agentId, launch
             writeFileAtomicSync(file, JSON.stringify(launch), {mode: 0o600, fsync: true});
         }
         return launch;
-    });
+    }, antigravityOwnerLockOptions({stampOwner: false, extra: lockOptions}));
 }
 
 /**
@@ -678,15 +678,16 @@ export async function bindAntigravityLaunchGeneration({stateDir, agentId, launch
  * @param {Object} options Receiver state directory, agentId and attempt launchId.
  * @returns {Promise<void>}
  */
-export async function cleanupAntigravityLaunchCensus({stateDir, agentId, launchId}) {
+export async function cleanupAntigravityLaunchCensus({stateDir, agentId, launchId, lockOptions = null}) {
     if (!path.isAbsolute(stateDir || '') || !AGENT_ID.test(agentId || '') || !UUID.test(launchId || '')) return;
-    const file             = launchCensusPath(stateDir, agentId);
-    const {withOutboxLock} = await import('./outboxLock.mjs');
+    const file                                          = launchCensusPath(stateDir, agentId);
+    const {antigravityOwnerLockOptions, withOutboxLock} = await import('./outboxLock.mjs');
+    const resolvedLockOptions                           = antigravityOwnerLockOptions({stampOwner: false, extra: lockOptions});
     if (fs.existsSync(path.dirname(file))) {
         await withOutboxLock(file, async () => {
             const launch = readPrivateStartsJson(file);
             if (launch?.launchId === launchId) fs.rmSync(file, {force: true});
-        });
+        }, resolvedLockOptions);
     }
     const sessionsDir = path.join(stateDir, 'primary-sessions');
     let   entries     = [];
@@ -697,7 +698,7 @@ export async function cleanupAntigravityLaunchCensus({stateDir, agentId, launchI
         await withOutboxLock(startsFile, async () => {
             const state = readPrivateStartsJson(startsFile);
             if (state?.launchId === launchId) fs.rmSync(startsFile, {force: true});
-        });
+        }, resolvedLockOptions);
     }
 }
 
@@ -707,7 +708,7 @@ export async function cleanupAntigravityLaunchCensus({stateDir, agentId, launchI
  * @returns {Promise<Boolean>} True only when matched to an active Fleet Start census.
  */
 export async function observeAntigravityPendingLaunchHook({event, stateDir, appDataDir = null, databasePath = null,
-    agentId, instanceHome, projectId, projectRoot, generation, input}) {
+    agentId, instanceHome, projectId, projectRoot, generation, input, lockOptions = null}) {
     if ((event !== 'SessionStart' && event !== 'PreInvocation') || !generation ||
         !Array.isArray(input?.workspacePaths) || !input.workspacePaths.includes(projectRoot) ||
         !UUID.test(input?.conversationId || '')) return false;
@@ -717,8 +718,8 @@ export async function observeAntigravityPendingLaunchHook({event, stateDir, appD
     }
     const file = launchCensusPath(stateDir, agentId);
     if (!fs.existsSync(path.dirname(file))) return false;
-    const {withOutboxLock}      = await import('./outboxLock.mjs');
-    const {writeFileAtomicSync} = await import('../../services/shared/atomicFileWrite.mjs');
+    const {antigravityOwnerLockOptions, withOutboxLock} = await import('./outboxLock.mjs');
+    const {writeFileAtomicSync}                         = await import('../../services/shared/atomicFileWrite.mjs');
     return withOutboxLock(file, async () => {
         const launch = readPrivateStartsJson(file);
         if (!launch || launch.version !== 1 || launch.authorized !== true || launch.agentId !== agentId ||
@@ -750,14 +751,14 @@ export async function observeAntigravityPendingLaunchHook({event, stateDir, appD
         }
         writeFileAtomicSync(file, JSON.stringify(launch), {mode: 0o600, fsync: true});
         return true;
-    });
+    }, antigravityOwnerLockOptions({generation, extra: lockOptions}));
 }
 
 /** @summary Initializes or reconciles the generation census and adopts any matching Start baseline. */
-export async function initializeAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, baselineAtMs = null, signal = null}) {
+export async function initializeAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, baselineAtMs = null, signal = null, lockOptions = null}) {
     validateInputs(databasePath, projectId);
     if (!generation || !path.isAbsolute(statePath || '')) throw new TypeError('Generation and state path required');
-    return withStartsLocks({statePath, stateDir, agentId, signal}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, generation, signal, lockOptions}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         const {state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, baselineAtMs, createCensusIfMissing: true});
         let   changed        = dirty;
         if (state.pendingStarts.length || state.pendingWitnesses.length) {
@@ -770,9 +771,9 @@ export async function initializeAntigravityStarts({databasePath, appDataDir = nu
 }
 
 /** @summary Reconciles an already-initialized or Start-staged census without inventing an untrusted baseline. */
-export async function reconcileAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, signal = null}) {
+export async function reconcileAntigravityStarts({databasePath, appDataDir = null, projectId, generation, statePath, stateDir = null, agentId = null, signal = null, lockOptions = null}) {
     if (!databasePath || !projectId || !generation || !path.isAbsolute(statePath || '')) return null;
-    return withStartsLocks({statePath, stateDir, agentId, signal}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, generation, signal, lockOptions}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         const {state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, createCensusIfMissing: false});
         if (!state) return null;
         let changed = dirty;
@@ -786,9 +787,9 @@ export async function reconcileAntigravityStarts({databasePath, appDataDir = nul
 }
 
 /** @summary Records an authenticated SessionStart after census/Start baseline and reconciles readable root metadata. */
-export async function observeAntigravitySessionStart({databasePath, appDataDir = null, projectId, projectRoot, generation, statePath, stateDir = null, agentId = null, input}) {
+export async function observeAntigravitySessionStart({databasePath, appDataDir = null, projectId, projectRoot, generation, statePath, stateDir = null, agentId = null, input, lockOptions = null}) {
     if (!Array.isArray(input?.workspacePaths) || !input.workspacePaths.includes(projectRoot) || !UUID.test(input?.conversationId || '')) return null;
-    return withStartsLocks({statePath, stateDir, agentId}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, generation, lockOptions}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         let state, dirty;
         try { ({state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, createCensusIfMissing: false})) }
         catch { return null }
@@ -853,11 +854,11 @@ async function isReopenedMain({databasePath, projectId, statePath, threadId}) {
  * @summary Marks or retains a native PreInvocation observation and reconciles any deferred SessionStart.
  * While no chat is bound, the operator's ordinary prompt in the reopened main chat binds it again after an App restart.
  */
-export async function observeAntigravityPreInvocation({databasePath, appDataDir = null, projectId, projectRoot, generation, statePath, stateDir = null, agentId = null, allowPendingWitness = true, input}) {
+export async function observeAntigravityPreInvocation({databasePath, appDataDir = null, projectId, projectRoot, generation, statePath, stateDir = null, agentId = null, allowPendingWitness = true, input, lockOptions = null}) {
     const invocationNum = input?.invocationNum === undefined ? 0 : input.invocationNum;
     if (!Array.isArray(input?.workspacePaths) || !input.workspacePaths.includes(projectRoot) ||
         !Number.isSafeInteger(invocationNum) || invocationNum < 0 || !UUID.test(input?.conversationId || '')) return false;
-    return withStartsLocks({statePath, stateDir, agentId}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
+    return withStartsLocks({statePath, stateDir, agentId, generation, lockOptions}, async ({startsFile, launchFile, writeFileAtomicSync}) => {
         let state, dirty;
         try { ({state, dirty} = loadOrAdoptStarts({startsFile, launchFile, databasePath, projectId, generation, createCensusIfMissing: false})) }
         catch { return false }
