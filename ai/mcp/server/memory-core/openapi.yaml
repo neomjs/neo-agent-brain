@@ -3583,7 +3583,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [kind, episode, to]
+              required: [repo, number, head, kind, episode, to]
               properties:
                 repo:
                   type: string
@@ -3646,7 +3646,7 @@ paths:
                 hostDisk:
                   type: object
                   additionalProperties: false
-                  required: [freeBytes, thresholdBytes, seatBytes, sharedBytes, apfsClonesPossible, topFolders, extraWorktrees]
+                  required: [freeBytes, thresholdBytes, seatBytes, sharedBytes, apfsClonesPossible, topFolders, omittedFolders, extraWorktrees, omittedWorktrees]
                   description: "`host-disk-pressure` only: bounded host volume and per-seat root/worktree measurements."
                   properties:
                     freeBytes:
@@ -3681,6 +3681,9 @@ paths:
                             minimum: 0
                           modifiedAt:
                             type: string
+                    omittedFolders:
+                      type: integer
+                      minimum: 0
                     extraWorktrees:
                       type: array
                       maxItems: 20
@@ -3704,10 +3707,13 @@ paths:
                             maxLength: 120
                           prunable:
                             type: boolean
+                    omittedWorktrees:
+                      type: integer
+                      minimum: 0
                 hostDiskSummary:
                   type: object
                   additionalProperties: false
-                  required: [state, freeBytes, thresholdBytes, apfsClonesPossible, wokenSeats, asleepSeats, sharedHotspots]
+                  required: [state, freeBytes, thresholdBytes, apfsClonesPossible, wokenSeats, asleepSeats, sharedHotspots, omittedHotspots]
                   description: "`host-disk-pressure-summary` only: episode open/recovered defect-note tokens for asleep seats and shared hotspots."
                   properties:
                     state:
@@ -3763,6 +3769,9 @@ paths:
                             minimum: 0
                           modifiedAt:
                             type: string
+                    omittedHotspots:
+                      type: integer
+                      minimum: 0
       responses:
         '200':
           description: The `add_message` receipt of the composed wake.

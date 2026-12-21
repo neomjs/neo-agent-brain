@@ -805,9 +805,9 @@ class ConfigBase extends ConfigProvider {
                 /**
                  * Host volume disk-pressure monitoring (`hostDiskPressure.mjs`, `wireFleetHostDiskPressure.mjs`).
                  * Measures real free space on the host volume holding `fleet.agentsRoot` via `statfs`, wakes each
-                 * seat exceeding `seatFloorBytes` or holding extra/prunable git worktrees once per pressure episode,
-                 * and emits a summary `defect-note:` when asleep/dark seats or shared hotspots need attention.
-                 * Never deletes anything automatically.
+                 * seat whose private root meets or exceeds `seatFloorBytes` once per pressure episode (with bounded
+                 * top-folder, worktree, and shared-tree details), and emits a summary `defect-note:` when asleep/dark
+                 * seats or above-floor shared hotspots need attention. Never deletes anything automatically.
                  * @type {Object}
                  */
                 hostDiskPressure: {
@@ -818,9 +818,9 @@ class ConfigBase extends ConfigProvider {
                      */
                     minFreeBytes: leaf(50 * 1024 * 1024 * 1024, 'NEO_FLEET_HOST_DISK_MIN_FREE_BYTES', 'number'),
                     /**
-                     * Per-seat allocated byte floor (`private + shared` tree) at or above which a seat receives a
-                     * disk-pressure wake during an active episode (`25 GiB` default). Seats under this floor with
-                     * zero extra/prunable git worktrees receive no wake.
+                     * Per-seat private-root allocated byte floor at or above which a seat receives a disk-pressure
+                     * wake during an active episode (`25 GiB` default). Seats whose private root is under this floor
+                     * receive no wake.
                      * @type {number}
                      */
                     seatFloorBytes: leaf(25 * 1024 * 1024 * 1024, 'NEO_FLEET_HOST_DISK_SEAT_FLOOR_BYTES', 'number'),

@@ -187,7 +187,9 @@ test.describe('openWorkWakeIntake', () => {
                     sharedBytes       : null,
                     apfsClonesPossible: true,
                     topFolders        : [{name: 'harness/codex-desktop', bytes: 380 * 1024 ** 3, modifiedAt: episode}],
-                    extraWorktrees    : [{repo: 'neomjs/neo', path: '/agents/seat/neomjs/neo-wt-1', branch: 'seat/test', prunable: false}]
+                    omittedFolders    : 0,
+                    extraWorktrees    : [{repo: 'neomjs/neo', path: '/agents/seat/neomjs/neo-wt-1', branch: 'seat/test', prunable: false}],
+                    omittedWorktrees  : 0
                 }
             },
             summaryObs = {
@@ -204,7 +206,8 @@ test.describe('openWorkWakeIntake', () => {
                     apfsClonesPossible: true,
                     wokenSeats        : [seat],
                     asleepSeats       : [{seat: '@intake-agent', seatBytes: 50 * 1024 ** 3, sharedBytes: null, extraWorktreeCount: 1}],
-                    sharedHotspots    : [{name: 'neo-harness-backups', bytes: 49 * 1024 ** 3, modifiedAt: episode}]
+                    sharedHotspots    : [{name: 'neo-harness-backups', bytes: 49 * 1024 ** 3, modifiedAt: episode}],
+                    omittedHotspots   : 0
                 }
             };
 
@@ -229,7 +232,10 @@ test.describe('openWorkWakeIntake', () => {
         expect(storedSeat.subject).toContain('33.0 GiB free');
         expect(storedSum).toMatchObject({from: SYSTEM_SENDER.id, to: 'AGENT:*', senderPrincipalClass: 'system', priority: 'normal', wakeSuppressed: true});
         expect(storedSum.subject).toMatch(/^defect-note: fleet-host disk-pressure/);
-        expect(storedRec.subject).toBe(`defect-note: [recovered] ${storedSum.subject.slice('defect-note: '.length)}`)
+        expect(storedRec.subject).toBe(`defect-note: [recovered] ${storedSum.subject.slice('defect-note: '.length)}`);
+        // OpenAPI schema and validator both require explicit repo/number/head (null for host-disk kinds)
+        const {repo: _omitRepo, ...missingRepo} = seatObs;
+        await expect(as(operator, () => callTool('admit_open_work_wake', missingRepo))).rejects.toThrow()
     });
 
     test('a malformed token or a recipient that is not a registered agent or human is refused before anything is written', async () => {

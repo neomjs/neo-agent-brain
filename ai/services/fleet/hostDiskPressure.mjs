@@ -1,8 +1,9 @@
-import {execFile}                          from 'node:child_process';
-import fs                                  from 'node:fs';
-import path                                from 'node:path';
-import {promisify}                         from 'node:util';
-import {presenceIdentityForAgent, sleepOf} from './fleetPresenceStateAdapter.mjs';
+import {execFile}                                                from 'node:child_process';
+import fs                                                        from 'node:fs';
+import path                                                      from 'node:path';
+import {promisify}                                               from 'node:util';
+import {presenceIdentityForAgent, sleepOf}                       from './fleetPresenceStateAdapter.mjs';
+import {HOST_DISK_LIMITS, isBoundedDiskToken, isIsoInstantToken} from './openWorkWakeMessage.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -13,18 +14,17 @@ const execFileAsync = promisify(execFile);
  * Measures the host data volume via `fs.promises.statfs` (`bavail * bsize`, immune to APFS clone double-counting).
  * Only when free space drops below `minFreeBytes` does it inspect each managed seat's private root (`<agentsRoot>/<id>`),
  * optional shared root (`<sharedRoot>/<shortName>`), and extra/prunable git worktrees (`git worktree list --porcelain`).
- * Never deletes anything automatically. Follows `DiskPressureDefectService`'s episode pattern: opens once per drop, wakes each qualifying seat
- * at most once per episode (including asleep seats through the existing wake carrier), emits one `defect-note:` episode
- * summary when asleep/dark seats or unowned shared hotspots need attention, and closes cleanly on recovery above threshold.
+ * Preserves the strict private-root floor exclusion: seats whose private root is below `seatFloorBytes` receive no
+ * per-seat wake; qualifying seats receive their root size, top folders, and extra worktree/shared-tree enrichment at most
+ * once per episode. Tracks successful recipients across ticks so failed admissions retry and newly eligible or previously
+ * unreadable roots are reconsidered under the same episode, while never deleting anything automatically.
  */
 
 const
-    DEFAULT_MAX_FOLDERS    = 5,
-    DEFAULT_MAX_WORKTREES  = 20,
-    DEFAULT_MAX_HOTSPOTS   = 10,
+    DEFAULT_MAX_FOLDERS    = HOST_DISK_LIMITS.maxFolders,
     DEFAULT_GIT_TIMEOUT_MS = 5000,
     // Depth-1 container directories whose immediate children carry actionable folder names (e.g. `neomjs/neo-stage`, `harness/codex-desktop`).
-    EXPAND_TOP_CONTAINERS    = new Set(['neomjs', 'harness']);
+    EXPAND_TOP_CONTAINERS  = new Set(['neomjs', 'harness']);
 
 /**
  * @summary Extracts a safe non-negative integer byte count.
@@ -97,6 +97,124 @@ export async function measureVolumeFreeBytes(volumePath, {statfsFn = fs.promises
 }
 
 /**
+ * @summary Returns allocated bytes for one non-directory stat record, counting each `(dev, ino)` inode strictly once.
+ * @param {Object} stat `lstat` record.
+ * @param {Set<String>} seenInodes Shared seen-inode set for the measured root.
+ * @returns {Number}
+ * @private
+ */
+function allocatedFileBytes(stat, seenInodes) {
+    const inodeKey = Number.isFinite(stat.dev) && Number.isFinite(stat.ino) && stat.ino > 0
+        ? `${stat.dev}:${stat.ino}` : null;
+
+    if (inodeKey && seenInodes.has(inodeKey)) return 0;
+    if (inodeKey) seenInodes.add(inodeKey);
+
+    const allocated = Number.isFinite(stat.blocks) && stat.blocks > 0
+        ? stat.blocks * 512
+        : toSafeBytes(stat.size);
+
+    return toSafeBytes(allocated)
+}
+
+/**
+ * @summary Bounds raw folder entries to the plane's token limits without ever shortening folder names.
+ * @param {Array<Object>} rawFolders Candidate top-folder records.
+ * @returns {{topFolders: Array<Object>, omittedFolders: Number}}
+ * @private
+ */
+function boundTopFolders(rawFolders) {
+    const
+        candidates = Array.isArray(rawFolders) ? rawFolders.slice(0, HOST_DISK_LIMITS.maxFolders) : [],
+        topFolders = [];
+    let omittedFolders = 0;
+
+    for (const folder of candidates) {
+        if (folder && typeof folder === 'object' &&
+            isBoundedDiskToken(folder.name, HOST_DISK_LIMITS.maxFolderNameLen) &&
+            isIsoInstantToken(folder.modifiedAt)) {
+            topFolders.push({
+                name      : folder.name,
+                bytes     : toSafeBytes(folder.bytes),
+                modifiedAt: folder.modifiedAt
+            })
+        } else {
+            omittedFolders++
+        }
+    }
+
+    return {topFolders, omittedFolders}
+}
+
+/**
+ * @summary Bounds raw extra worktrees to the plane's list and token limits without shortening paths or branch names.
+ * @param {Array<Object>} rawWorktrees Candidate extra worktree records.
+ * @returns {{extraWorktrees: Array<Object>, omittedWorktrees: Number}}
+ * @private
+ */
+function boundExtraWorktrees(rawWorktrees) {
+    const extraWorktrees   = [];
+    let   omittedWorktrees = 0;
+
+    for (const wt of Array.isArray(rawWorktrees) ? rawWorktrees : []) {
+        const valid = Boolean(
+            wt && typeof wt === 'object' &&
+            isBoundedDiskToken(wt.repo, HOST_DISK_LIMITS.maxRepoLen) &&
+            isBoundedDiskToken(wt.path, HOST_DISK_LIMITS.maxWorktreePathLen) &&
+            (wt.branch === null || isBoundedDiskToken(wt.branch, HOST_DISK_LIMITS.maxBranchLen)) &&
+            typeof wt.prunable === 'boolean'
+        );
+
+        if (valid && extraWorktrees.length < HOST_DISK_LIMITS.maxWorktrees) {
+            extraWorktrees.push({
+                repo    : wt.repo,
+                path    : wt.path,
+                branch  : wt.branch,
+                prunable: wt.prunable
+            })
+        } else {
+            omittedWorktrees++
+        }
+    }
+
+    return {extraWorktrees, omittedWorktrees}
+}
+
+/**
+ * @summary Bounds shared hotspot entries to the plane's list and token limits without shortening directory names.
+ * @param {Array<Object>} rawHotspots Candidate shared hotspot records.
+ * @returns {{sharedHotspots: Array<Object>, omittedHotspots: Number}}
+ * @private
+ */
+function boundSharedHotspots(rawHotspots) {
+    const
+        sorted         = (Array.isArray(rawHotspots) ? [...rawHotspots] : [])
+            .sort((a, b) => toSafeBytes(b?.bytes) - toSafeBytes(a?.bytes) || String(a?.name ?? '').localeCompare(String(b?.name ?? ''))),
+        sharedHotspots = [];
+    let omittedHotspots = 0;
+
+    for (const hotspot of sorted) {
+        const valid = Boolean(
+            hotspot && typeof hotspot === 'object' &&
+            isBoundedDiskToken(hotspot.name, HOST_DISK_LIMITS.maxHotspotNameLen) &&
+            isIsoInstantToken(hotspot.modifiedAt)
+        );
+
+        if (valid && sharedHotspots.length < HOST_DISK_LIMITS.maxHotspots) {
+            sharedHotspots.push({
+                name      : hotspot.name,
+                bytes     : toSafeBytes(hotspot.bytes),
+                modifiedAt: hotspot.modifiedAt
+            })
+        } else {
+            omittedHotspots++
+        }
+    }
+
+    return {sharedHotspots, omittedHotspots}
+}
+
+/**
  * @summary Recursively sums allocated bytes (`blocks * 512`, fallback `size`) and latest mtime under `dirPath` without following symlinks.
  * Tracks seen `(dev, ino)` pairs so hardlinks are counted once. Fail-soft on unreadable or concurrently-deleted entries.
  * @param {String} dirPath Absolute directory path.
@@ -104,10 +222,13 @@ export async function measureVolumeFreeBytes(volumePath, {statfsFn = fs.promises
  * @param {Function} deps.readdirFn
  * @param {Function} deps.lstatFn
  * @param {Set<String>} deps.seenInodes
+ * @param {AbortSignal|null} [deps.signal=null]
  * @returns {Promise<{bytes: Number, maxMtimeMs: Number}>}
  * @private
  */
-async function sumSubtree(dirPath, {readdirFn, lstatFn, seenInodes}) {
+async function sumSubtree(dirPath, {readdirFn, lstatFn, seenInodes, signal = null}) {
+    if (signal?.aborted) return {bytes: 0, maxMtimeMs: 0};
+
     let bytes = 0, maxMtimeMs = 0;
 
     let entries;
@@ -118,6 +239,8 @@ async function sumSubtree(dirPath, {readdirFn, lstatFn, seenInodes}) {
     }
 
     for (const entry of entries) {
+        if (signal?.aborted) return {bytes, maxMtimeMs};
+
         const childPath = path.join(dirPath, entry.name);
         let stat;
         try {
@@ -132,19 +255,11 @@ async function sumSubtree(dirPath, {readdirFn, lstatFn, seenInodes}) {
         if (stat.isSymbolicLink?.()) continue;
 
         if (stat.isDirectory?.()) {
-            const sub = await sumSubtree(childPath, {readdirFn, lstatFn, seenInodes});
+            const sub = await sumSubtree(childPath, {readdirFn, lstatFn, seenInodes, signal});
             bytes += sub.bytes;
             if (sub.maxMtimeMs > maxMtimeMs) maxMtimeMs = sub.maxMtimeMs
         } else {
-            const inodeKey = Number.isFinite(stat.dev) && Number.isFinite(stat.ino) && stat.ino > 0
-                ? `${stat.dev}:${stat.ino}` : null;
-            if (inodeKey && seenInodes.has(inodeKey)) continue;
-            if (inodeKey) seenInodes.add(inodeKey);
-
-            const allocated = Number.isFinite(stat.blocks) && stat.blocks > 0
-                ? stat.blocks * 512
-                : toSafeBytes(stat.size);
-            bytes += toSafeBytes(allocated)
+            bytes += allocatedFileBytes(stat, seenInodes)
         }
     }
 
@@ -154,12 +269,14 @@ async function sumSubtree(dirPath, {readdirFn, lstatFn, seenInodes}) {
 /**
  * @summary Measures a seat's private root and identifies its largest folders with last-modified timestamps.
  * Expands `neomjs/` and `harness/` one level so actionable folders (e.g. `neomjs/neo-stage`, `harness/codex-desktop`)
- * surface instead of a single top-level bucket. Returns `null` when the root does not exist or cannot be read.
+ * surface instead of a single top-level bucket. Counts every `(dev, ino)` inode strictly once across root files,
+ * expanded container files, and recursive subtrees. Returns `null` when the root does not exist or cannot be read.
  * @param {String} rootPath Absolute path to the seat's private root.
  * @param {Object} [options]
  * @param {Function} [options.readdirFn=fs.promises.readdir]
  * @param {Function} [options.lstatFn=fs.promises.lstat]
  * @param {Number} [options.maxFolders=5]
+ * @param {AbortSignal|null} [options.signal=null]
  * @param {Object} [options.log=console]
  * @returns {Promise<{bytes: Number, topFolders: Array<{name: String, bytes: Number, modifiedAt: String}>}|null>}
  */
@@ -167,8 +284,11 @@ export async function measureSeatRoot(rootPath, {
     readdirFn  = fs.promises.readdir,
     lstatFn    = fs.promises.lstat,
     maxFolders = DEFAULT_MAX_FOLDERS,
+    signal     = null,
     log        = console
 } = {}) {
+    if (signal?.aborted) return null;
+
     let rootStat;
     try {
         rootStat = await lstatFn(rootPath);
@@ -192,6 +312,8 @@ export async function measureSeatRoot(rootPath, {
     let totalBytes = 0;
 
     for (const entry of topEntries) {
+        if (signal?.aborted) return null;
+
         const entryPath = path.join(rootPath, entry.name);
         let stat;
         try {
@@ -203,8 +325,7 @@ export async function measureSeatRoot(rootPath, {
         if (stat.isSymbolicLink?.()) continue;
 
         if (!stat.isDirectory?.()) {
-            const allocated = Number.isFinite(stat.blocks) && stat.blocks > 0 ? stat.blocks * 512 : toSafeBytes(stat.size);
-            totalBytes += toSafeBytes(allocated);
+            totalBytes += allocatedFileBytes(stat, seenInodes);
             continue
         }
 
@@ -217,6 +338,8 @@ export async function measureSeatRoot(rootPath, {
             }
 
             for (const child of children) {
+                if (signal?.aborted) return null;
+
                 const childPath = path.join(entryPath, child.name);
                 let childStat;
                 try {
@@ -228,7 +351,8 @@ export async function measureSeatRoot(rootPath, {
                 if (childStat.isSymbolicLink?.()) continue;
 
                 if (childStat.isDirectory?.()) {
-                    const sub = await sumSubtree(childPath, {readdirFn, lstatFn, seenInodes});
+                    const sub = await sumSubtree(childPath, {readdirFn, lstatFn, seenInodes, signal});
+                    if (signal?.aborted) return null;
                     totalBytes += sub.bytes;
                     const mtime = Math.max(sub.maxMtimeMs, Number.isFinite(childStat.mtimeMs) ? childStat.mtimeMs : 0);
                     folders.push({
@@ -237,12 +361,12 @@ export async function measureSeatRoot(rootPath, {
                         modifiedAt: new Date(mtime > 0 ? mtime : Date.now()).toISOString()
                     })
                 } else {
-                    const allocated = Number.isFinite(childStat.blocks) && childStat.blocks > 0 ? childStat.blocks * 512 : toSafeBytes(childStat.size);
-                    totalBytes += toSafeBytes(allocated)
+                    totalBytes += allocatedFileBytes(childStat, seenInodes)
                 }
             }
         } else {
-            const sub = await sumSubtree(entryPath, {readdirFn, lstatFn, seenInodes});
+            const sub = await sumSubtree(entryPath, {readdirFn, lstatFn, seenInodes, signal});
+            if (signal?.aborted) return null;
             totalBytes += sub.bytes;
             const mtime = Math.max(sub.maxMtimeMs, Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0);
             folders.push({
@@ -312,9 +436,12 @@ export async function listSeatExtraWorktrees(seatRoot, {
     readdirFn    = fs.promises.readdir,
     lstatFn      = fs.promises.lstat,
     execFileFn   = execFileAsync,
-    maxWorktrees = DEFAULT_MAX_WORKTREES,
-    timeoutMs    = DEFAULT_GIT_TIMEOUT_MS
+    maxWorktrees = Infinity,
+    timeoutMs    = DEFAULT_GIT_TIMEOUT_MS,
+    signal       = null
 } = {}) {
+    if (signal?.aborted) return [];
+
     const results = [];
     let orgDirs;
 
@@ -325,6 +452,7 @@ export async function listSeatExtraWorktrees(seatRoot, {
     }
 
     for (const org of orgDirs) {
+        if (signal?.aborted) return [];
         if (org.name === 'harness' || org.name === 'memory' || org.name.startsWith('.')) continue;
 
         const orgPath = path.join(seatRoot, org.name);
@@ -344,6 +472,8 @@ export async function listSeatExtraWorktrees(seatRoot, {
         }
 
         for (const repo of repoDirs) {
+            if (signal?.aborted) return [];
+
             const
                 repoPath = path.join(orgPath, repo.name),
                 gitPath  = path.join(repoPath, '.git');
@@ -356,20 +486,21 @@ export async function listSeatExtraWorktrees(seatRoot, {
             }
 
             try {
-                const {stdout} = await execFileFn('git', ['-C', repoPath, 'worktree', 'list', '--porcelain'], {timeout: timeoutMs});
+                const execOpts = signal ? {timeout: timeoutMs, signal} : {timeout: timeoutMs};
+                const {stdout} = await execFileFn('git', ['-C', repoPath, 'worktree', 'list', '--porcelain'], execOpts);
                 results.push(...parsePorcelainWorktrees(stdout, `${org.name}/${repo.name}`))
             } catch {
-                // Skip unreadable or non-git directories fail-soft
+                // Skip unreadable, aborted, or non-git directories fail-soft
             }
         }
     }
 
     results.sort((a, b) => Number(b.prunable) - Number(a.prunable) || a.repo.localeCompare(b.repo) || a.path.localeCompare(b.path));
-    return results.slice(0, maxWorktrees)
+    return Number.isFinite(maxWorktrees) ? results.slice(0, maxWorktrees) : results
 }
 
 /**
- * @summary Measures `<sharedRoot>/<entry>` directories, attributing matching short seat names to their seat and
+ * @summary Measures `<sharedRoot>/<entry>` directories, recording matching short seat entries in `bySeatName` and
  * returning unowned directories at or above `floorBytes` as shared hotspots.
  * @param {String} sharedRoot Configured shared directory root (empty string disables).
  * @param {Set<String>} managedShortNames Lowercased short names owned by managed seats.
@@ -377,20 +508,20 @@ export async function listSeatExtraWorktrees(seatRoot, {
  * @param {Number} [options.floorBytes=0]
  * @param {Function} [options.readdirFn=fs.promises.readdir]
  * @param {Function} [options.lstatFn=fs.promises.lstat]
- * @param {Number} [options.maxHotspots=10]
- * @returns {Promise<{bySeatName: Map<String, Number>, hotspots: Array<{name: String, bytes: Number, modifiedAt: String}>}>}
+ * @param {AbortSignal|null} [options.signal=null]
+ * @returns {Promise<{bySeatName: Map<String, {name: String, bytes: Number, modifiedAt: String}>, hotspots: Array<{name: String, bytes: Number, modifiedAt: String}>}>}
  */
 export async function measureSharedRoot(sharedRoot, managedShortNames, {
-    floorBytes  = 0,
-    readdirFn   = fs.promises.readdir,
-    lstatFn     = fs.promises.lstat,
-    maxHotspots = DEFAULT_MAX_HOTSPOTS
+    floorBytes = 0,
+    readdirFn  = fs.promises.readdir,
+    lstatFn    = fs.promises.lstat,
+    signal     = null
 } = {}) {
     const
         bySeatName = new Map(),
         hotspots   = [];
 
-    if (typeof sharedRoot !== 'string' || !sharedRoot.trim()) {
+    if (signal?.aborted || typeof sharedRoot !== 'string' || !sharedRoot.trim()) {
         return {bySeatName, hotspots}
     }
 
@@ -402,6 +533,7 @@ export async function measureSharedRoot(sharedRoot, managedShortNames, {
     }
 
     for (const entry of entries) {
+        if (signal?.aborted) return {bySeatName, hotspots};
         if (entry.name.startsWith('.')) continue;
 
         const entryPath = path.join(sharedRoot, entry.name);
@@ -414,23 +546,22 @@ export async function measureSharedRoot(sharedRoot, managedShortNames, {
         }
 
         const
-            sub   = await sumSubtree(entryPath, {readdirFn, lstatFn, seenInodes: new Set()}),
-            lower = entry.name.toLowerCase();
+            sub        = await sumSubtree(entryPath, {readdirFn, lstatFn, seenInodes: new Set(), signal}),
+            mtime      = Math.max(sub.maxMtimeMs, Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0),
+            modifiedAt = new Date(mtime > 0 ? mtime : Date.now()).toISOString(),
+            lower      = entry.name.toLowerCase();
+
+        if (signal?.aborted) return {bySeatName, hotspots};
 
         if (managedShortNames.has(lower)) {
-            bySeatName.set(lower, sub.bytes)
+            bySeatName.set(lower, {name: entry.name, bytes: sub.bytes, modifiedAt})
         } else if (sub.bytes >= floorBytes) {
-            const mtime = Math.max(sub.maxMtimeMs, Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0);
-            hotspots.push({
-                name      : entry.name,
-                bytes     : sub.bytes,
-                modifiedAt: new Date(mtime > 0 ? mtime : Date.now()).toISOString()
-            })
+            hotspots.push({name: entry.name, bytes: sub.bytes, modifiedAt})
         }
     }
 
     hotspots.sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
-    return {bySeatName, hotspots: hotspots.slice(0, maxHotspots)}
+    return {bySeatName, hotspots}
 }
 
 /**
@@ -478,27 +609,30 @@ export function normalizeEpisodeState(raw) {
 
 /**
  * @summary Reconciles one host disk-pressure check against the persisted episode state.
- * Never deletes any file or directory. Opens at most one episode per drop below `minFreeBytes`,
- * wakes every qualifying seat once per episode (through `admitWake`, including asleep seats),
- * emits one episode-scoped `defect-note:` summary when asleep/dark seats or unowned shared hotspots
- * need attention, and closes cleanly once free space recovers at or above `minFreeBytes`.
+ * Never deletes any file or directory. Opens a stable episode when free space drops below `minFreeBytes` and keeps
+ * reconciling across ticks while pressure persists: already-woken recipients are never repeated in the same episode,
+ * failed admissions are retried, and newly eligible or previously unreadable private roots are reconsidered.
+ * Preserves the private-root floor exclusion: seats whose private root is under `seatFloorBytes` receive no wake;
+ * qualifying seats (`>= seatFloorBytes`) receive their root size, bounded top folders, and worktree/shared enrichment.
+ * Closes cleanly on recovery at or above `minFreeBytes`.
  * @param {Object} options
  * @param {String} options.volumePath Host volume path (typically `agentsRoot`).
  * @param {Array<{id: String, identity?: String, githubUsername?: String, rootPath?: String}>} options.seats Managed seats.
  * @param {String} [options.sharedRoot=''] Optional shared root directory (e.g. `/Users/Shared`).
  * @param {Number} options.minFreeBytes Threshold in bytes below which pressure opens and at/above which it recovers.
- * @param {Number} options.seatFloorBytes Per-seat byte floor above which a seat is woken.
+ * @param {Number} options.seatFloorBytes Private-root byte floor at or above which a seat is woken.
  * @param {Object|null} [options.state=null] Persisted episode state.
  * @param {Object|null} [options.presence=null] Optional `who_is_online` payload for asleep/dark seat escalation.
  * @param {Number} [options.now=Date.now()] Current epoch milliseconds.
  * @param {String} [options.platform=process.platform] Host platform string (`'darwin'` flags APFS clone caveat).
+ * @param {AbortSignal|null} [options.signal=null] Optional shutdown/abort signal.
  * @param {Function} [options.measureVolume=measureVolumeFreeBytes]
  * @param {Function} [options.measureRoot=measureSeatRoot]
  * @param {Function} [options.measureWorktrees=listSeatExtraWorktrees]
  * @param {Function} [options.measureShared=measureSharedRoot]
  * @param {Function} options.admitWake `(observation) => Promise<Object>` plane intake callback.
  * @param {Object} [options.log=console]
- * @returns {Promise<{action: String, state: Object, freeBytes?: Number, wokenSeats?: String[], asleepSeats?: Object[], sharedHotspots?: Object[]}>}
+ * @returns {Promise<{action: String, state: Object, persistedProgress?: Boolean, freeBytes?: Number, wokenSeats?: String[], newlyWokenSeats?: String[], asleepSeats?: Object[], sharedHotspots?: Object[]}>}
  */
 export async function reconcileHostDiskPressure({
     volumePath,
@@ -510,6 +644,7 @@ export async function reconcileHostDiskPressure({
     presence         = null,
     now              = Date.now(),
     platform         = process.platform,
+    signal           = null,
     measureVolume    = measureVolumeFreeBytes,
     measureRoot      = measureSeatRoot,
     measureWorktrees = listSeatExtraWorktrees,
@@ -519,8 +654,17 @@ export async function reconcileHostDiskPressure({
 }) {
     const
         current            = normalizeEpisodeState(state),
-        apfsClonesPossible = platform === 'darwin',
-        volume             = await measureVolume(volumePath, {log});
+        apfsClonesPossible = platform === 'darwin';
+
+    if (signal?.aborted) {
+        return {action: 'aborted', state: current}
+    }
+
+    const volume = await measureVolume(volumePath, {log});
+
+    if (signal?.aborted) {
+        return {action: 'aborted', state: current}
+    }
 
     if (!volume) {
         return {action: 'unmeasurable', state: current}
@@ -528,56 +672,58 @@ export async function reconcileHostDiskPressure({
 
     const isoNow = new Date(now).toISOString();
 
-    if (current.active) {
-        if (volume.freeBytes >= minFreeBytes) {
-            if (current.summaryPublished) {
-                try {
-                    await admitWake({
-                        repo           : null,
-                        number         : null,
-                        head           : null,
-                        kind           : 'host-disk-pressure-summary',
-                        episode        : current.episode,
-                        to             : 'AGENT:*',
-                        hostDiskSummary: {
-                            state         : 'recovered',
-                            freeBytes     : volume.freeBytes,
-                            thresholdBytes: minFreeBytes,
-                            apfsClonesPossible,
-                            wokenSeats    : current.wokenSeats,
-                            asleepSeats   : [],
-                            sharedHotspots: []
-                        }
-                    })
-                } catch (error) {
-                    log.warn(`[fleet:host-disk] recovery summary failed: ${error?.message ?? error}`)
-                }
-            }
+    if (volume.freeBytes >= minFreeBytes) {
+        if (!current.active) {
+            return {action: 'healthy', freeBytes: volume.freeBytes, state: current}
+        }
 
-            return {
-                action   : 'recovered',
-                freeBytes: volume.freeBytes,
-                state    : {
-                    active          : false,
-                    recoveredAt     : isoNow,
-                    lastEpisode     : current.episode,
-                    wokenSeats      : [],
-                    summaryPublished: false
-                }
+        if (current.summaryPublished) {
+            try {
+                await admitWake({
+                    repo           : null,
+                    number         : null,
+                    head           : null,
+                    kind           : 'host-disk-pressure-summary',
+                    episode        : current.episode,
+                    to             : 'AGENT:*',
+                    hostDiskSummary: {
+                        state          : 'recovered',
+                        freeBytes      : volume.freeBytes,
+                        thresholdBytes : minFreeBytes,
+                        apfsClonesPossible,
+                        wokenSeats     : current.wokenSeats.slice(0, HOST_DISK_LIMITS.maxSeats),
+                        asleepSeats    : [],
+                        sharedHotspots : [],
+                        omittedHotspots: 0
+                    }
+                })
+            } catch (error) {
+                log.warn(`[fleet:host-disk] recovery summary failed: ${error?.message ?? error}`)
             }
         }
 
-        return {action: 'still-active', freeBytes: volume.freeBytes, state: current}
-    }
-
-    if (volume.freeBytes >= minFreeBytes) {
-        return {action: 'healthy', freeBytes: volume.freeBytes, state: current}
+        return {
+            action           : 'recovered',
+            persistedProgress: true,
+            freeBytes        : volume.freeBytes,
+            state            : {
+                active          : false,
+                recoveredAt     : isoNow,
+                lastEpisode     : current.episode,
+                wokenSeats      : [],
+                summaryPublished: false
+            }
+        }
     }
 
     const
-        episode         = isoNow,
-        normalizedSeats = [],
-        shortNameSet    = new Set();
+        isNewEpisode            = !current.active,
+        episode                 = isNewEpisode ? isoNow : current.episode,
+        openedAt                = current.openedAt ?? episode,
+        alreadyWoken            = new Set(current.wokenSeats),
+        summaryAlreadyPublished = current.summaryPublished === true,
+        normalizedSeats         = [],
+        shortNameSet            = new Set();
 
     for (const seat of Array.isArray(seats) ? seats : []) {
         if (!seat || typeof seat !== 'object') continue;
@@ -599,47 +745,119 @@ export async function reconcileHostDiskPressure({
         normalizedSeats.push({id, identity, rootPath, shortName})
     }
 
+    const buildActiveState = (summaryPublished) => ({
+        active        : true,
+        episode,
+        openedAt,
+        freeBytes     : volume.freeBytes,
+        thresholdBytes: minFreeBytes,
+        wokenSeats    : [...alreadyWoken],
+        summaryPublished
+    });
+
     const
-        shared         = await measureShared(sharedRoot, shortNameSet, {floorBytes: seatFloorBytes}),
-        wokenSeats     = [],
-        asleepSeats    = [],
-        sharedHotspots = shared.hotspots;
+        shared           = await measureShared(sharedRoot, shortNameSet, {floorBytes: seatFloorBytes, signal}),
+        sharedBySeat     = shared?.bySeatName instanceof Map ? shared.bySeatName : new Map(),
+        candidateHotspot = Array.isArray(shared?.hotspots) ? [...shared.hotspots] : [],
+        newlyWokenSeats  = [],
+        asleepSeats      = [];
+
+    if (signal?.aborted) {
+        return {action: 'aborted', persistedProgress: false, state: current}
+    }
+
+    const
+        abortedResult = () => {
+            const progressed = newlyWokenSeats.length > 0;
+            return {
+                action           : 'aborted',
+                persistedProgress: progressed,
+                freeBytes        : volume.freeBytes,
+                wokenSeats       : [...alreadyWoken],
+                newlyWokenSeats,
+                state            : progressed ? buildActiveState(summaryAlreadyPublished) : current
+            }
+        },
+        resolveSharedEntry = shortName => {
+            if (!shortName || !sharedBySeat.has(shortName)) return null;
+            const entry = sharedBySeat.get(shortName);
+            if (typeof entry === 'number') {
+                return {name: shortName, bytes: toSafeBytes(entry), modifiedAt: isoNow}
+            }
+            return entry && typeof entry === 'object'
+                ? {name: entry.name ?? shortName, bytes: toSafeBytes(entry.bytes), modifiedAt: entry.modifiedAt ?? isoNow}
+                : null
+        };
 
     for (const seat of normalizedSeats) {
-        const measured = await measureRoot(seat.rootPath, {log});
-        if (!measured) continue;
+        if (signal?.aborted) return abortedResult();
 
         const
-            extraWorktrees = await measureWorktrees(seat.rootPath),
-            sharedBytes    = seat.shortName && shared.bySeatName.has(seat.shortName)
-                ? shared.bySeatName.get(seat.shortName) : null,
-            combinedBytes  = measured.bytes + (sharedBytes ?? 0);
+            wasWoken    = alreadyWoken.has(seat.identity),
+            sharedEntry = resolveSharedEntry(seat.shortName),
+            sharedBytes = sharedEntry ? sharedEntry.bytes : null;
 
-        if (combinedBytes < seatFloorBytes && extraWorktrees.length === 0) {
+        if (wasWoken) {
+            // Never repeat a wake for an already-woken recipient in this episode.
+            // Only re-measure if a summary defect-note has not yet been published and this seat is asleep/dark.
+            if (!summaryAlreadyPublished && isSeatAsleepOrDark(seat.identity, presence)) {
+                const measured = await measureRoot(seat.rootPath, {log, signal});
+                if (signal?.aborted) return abortedResult();
+                if (measured && measured.bytes >= seatFloorBytes) {
+                    const rawWorktrees = await measureWorktrees(seat.rootPath, {signal});
+                    asleepSeats.push({
+                        seat              : seat.identity,
+                        seatBytes         : toSafeBytes(measured.bytes),
+                        sharedBytes,
+                        extraWorktreeCount: Array.isArray(rawWorktrees) ? rawWorktrees.length : 0
+                    })
+                }
+            }
             continue
         }
 
-        const observation = {
-            repo    : null,
-            number  : null,
-            head    : null,
-            kind    : 'host-disk-pressure',
-            episode,
-            to      : seat.identity,
-            hostDisk: {
-                freeBytes     : volume.freeBytes,
-                thresholdBytes: minFreeBytes,
-                seatBytes     : measured.bytes,
-                sharedBytes,
-                apfsClonesPossible,
-                topFolders    : measured.topFolders,
-                extraWorktrees
+        const measured = await measureRoot(seat.rootPath, {log, signal});
+        if (signal?.aborted) return abortedResult();
+
+        if (!measured || toSafeBytes(measured.bytes) < seatFloorBytes) {
+            // Preserve private-root floor exclusion: seats under floor or unreadable get no wake.
+            // If they own a shared directory at/above floor, surface it in the episode summary instead.
+            if (sharedEntry && sharedEntry.bytes >= seatFloorBytes) {
+                candidateHotspot.push(sharedEntry)
             }
-        };
+            continue
+        }
+
+        const rawWorktrees = await measureWorktrees(seat.rootPath, {signal});
+        if (signal?.aborted) return abortedResult();
+
+        const
+            {topFolders, omittedFolders}       = boundTopFolders(measured.topFolders),
+            {extraWorktrees, omittedWorktrees} = boundExtraWorktrees(rawWorktrees),
+            observation                        = {
+                repo    : null,
+                number  : null,
+                head    : null,
+                kind    : 'host-disk-pressure',
+                episode,
+                to      : seat.identity,
+                hostDisk: {
+                    freeBytes     : volume.freeBytes,
+                    thresholdBytes: minFreeBytes,
+                    seatBytes     : toSafeBytes(measured.bytes),
+                    sharedBytes,
+                    apfsClonesPossible,
+                    topFolders,
+                    omittedFolders,
+                    extraWorktrees,
+                    omittedWorktrees
+                }
+            };
 
         try {
             await admitWake(observation);
-            wokenSeats.push(seat.identity)
+            alreadyWoken.add(seat.identity);
+            newlyWokenSeats.push(seat.identity)
         } catch (error) {
             log.warn(`[fleet:host-disk] failed to admit disk-pressure wake for ${seat.identity}: ${error?.message ?? error}`)
         }
@@ -647,16 +865,19 @@ export async function reconcileHostDiskPressure({
         if (isSeatAsleepOrDark(seat.identity, presence)) {
             asleepSeats.push({
                 seat              : seat.identity,
-                seatBytes         : measured.bytes,
+                seatBytes         : toSafeBytes(measured.bytes),
                 sharedBytes,
-                extraWorktreeCount: extraWorktrees.length
+                extraWorktreeCount: extraWorktrees.length + omittedWorktrees
             })
         }
     }
 
-    let summaryPublished = false;
+    const
+        {sharedHotspots, omittedHotspots} = boundSharedHotspots(candidateHotspot),
+        wokenSeats                        = [...alreadyWoken];
+    let summaryPublished = summaryAlreadyPublished;
 
-    if (asleepSeats.length > 0 || sharedHotspots.length > 0) {
+    if (!summaryPublished && !signal?.aborted && (asleepSeats.length > 0 || sharedHotspots.length > 0 || omittedHotspots > 0)) {
         try {
             await admitWake({
                 repo           : null,
@@ -670,9 +891,10 @@ export async function reconcileHostDiskPressure({
                     freeBytes     : volume.freeBytes,
                     thresholdBytes: minFreeBytes,
                     apfsClonesPossible,
-                    wokenSeats,
-                    asleepSeats,
-                    sharedHotspots
+                    wokenSeats    : wokenSeats.slice(0, HOST_DISK_LIMITS.maxSeats),
+                    asleepSeats   : asleepSeats.slice(0, HOST_DISK_LIMITS.maxSeats),
+                    sharedHotspots,
+                    omittedHotspots
                 }
             });
             summaryPublished = true
@@ -681,21 +903,19 @@ export async function reconcileHostDiskPressure({
         }
     }
 
+    const
+        persistedProgress = isNewEpisode || newlyWokenSeats.length > 0 || (summaryPublished && !summaryAlreadyPublished),
+        action            = isNewEpisode ? 'opened' : (persistedProgress ? 'updated' : 'still-active');
+
     return {
-        action   : 'opened',
+        action,
+        persistedProgress,
         freeBytes: volume.freeBytes,
         wokenSeats,
+        newlyWokenSeats,
         asleepSeats,
         sharedHotspots,
-        state    : {
-            active        : true,
-            episode,
-            openedAt      : episode,
-            freeBytes     : volume.freeBytes,
-            thresholdBytes: minFreeBytes,
-            wokenSeats,
-            summaryPublished
-        }
+        state    : buildActiveState(summaryPublished)
     }
 }
 

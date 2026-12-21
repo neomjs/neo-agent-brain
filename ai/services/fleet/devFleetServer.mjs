@@ -357,6 +357,7 @@ async function boot() {
         openWork                = null,
         harnessAcquisition      = null,
         hostAxesRound           = null,
+        hostDiskPressureRound   = null,
         nativeWakePump          = null,
         wakeRound               = null,
         server                  = null,
@@ -491,6 +492,7 @@ async function boot() {
             Promise.resolve().then(() => fleetWakeStreamConsumer?.stop()),
             Promise.resolve().then(() => openWork?.stop()),
             Promise.resolve().then(() => hostAxesRound?.stop()),
+            Promise.resolve().then(() => hostDiskPressureRound?.stop()),
             Promise.resolve().then(() => wakeRound?.stop()),
             Promise.resolve().then(() => harnessAcquisition?.stop()),
             Promise.resolve().then(() => { FleetManager.harnessAcquisitionStatusReader = null }),
@@ -1043,7 +1045,7 @@ async function boot() {
             isEnabled: () => AiConfig.fleet.openWorkWakes
         }) : null;
 
-        const hostDiskPressureRound = wakeRound ? wireFleetHostDiskPressure({
+        hostDiskPressureRound = wakeRound ? wireFleetHostDiskPressure({
             registry : FleetRegistryService,
             store    : fileStore(path.join(FleetRegistryService.getDataDir(), 'host-disk-pressure-episode.json'), {fsync: true}),
             admitWake: observation => planeClient.callTool('admit_open_work_wake', observation),
@@ -1057,10 +1059,10 @@ async function boot() {
                 const externalIssueRead = externalIssueRound?.().catch(() => {
                     console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
                 });
-                const hostDiskRead = hostDiskPressureRound?.().catch(() => {
-                    console.warn('[fleet] host disk-pressure check failed for this pulse.');
-                });
-                return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead, hostDiskRead])
+                // Trigger off the awaited GitHub pulse so a slow recursive disk walk never stalls review wakes;
+                // `wireFleetHostDiskPressure` owns its single-flight lifetime and `closeObservedWorkAndPlane` drains it.
+                void hostDiskPressureRound?.pulse();
+                return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead])
             }});
 
         // Nothing but the Fleet ever updates a seat's harness: it fetches and admits every opted-in family's

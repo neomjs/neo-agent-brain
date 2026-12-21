@@ -34,7 +34,9 @@ const
             sharedBytes       : null,
             apfsClonesPossible: true,
             topFolders        : [{name: 'harness/codex-desktop', bytes: 380 * 1024 ** 3, modifiedAt: INSTANT}],
-            extraWorktrees    : [{repo: 'neomjs/neo', path: '/agents/ada/neomjs/neo-wt-1', branch: 'ada/test', prunable: false}]
+            omittedFolders    : 0,
+            extraWorktrees    : [{repo: 'neomjs/neo', path: '/agents/ada/neomjs/neo-wt-1', branch: 'ada/test', prunable: false}],
+            omittedWorktrees  : 0
         },
         ...overrides
     }),
@@ -52,7 +54,8 @@ const
             apfsClonesPossible: true,
             wokenSeats        : [SEAT],
             asleepSeats       : [{seat: HOLDER, seatBytes: 100 * 1024 ** 3, sharedBytes: 50 * 1024 ** 3, extraWorktreeCount: 2}],
-            sharedHotspots    : [{name: 'neo-harness-backups', bytes: 49 * 1024 ** 3, modifiedAt: INSTANT}]
+            sharedHotspots    : [{name: 'neo-harness-backups', bytes: 49 * 1024 ** 3, modifiedAt: INSTANT}],
+            omittedHotspots   : 0
         },
         ...overrides
     }),
@@ -350,8 +353,10 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
 
     test('host-disk-pressure and host-disk-pressure-summary validate strict token payloads and compose @system messages (#2451)', () => {
         expect(refusals(hostDisk({repo: 'acme/app'}))).toEqual(['repo must be null for host-disk-pressure']);
+        expect(refusals(hostDisk({repo: undefined}))).toEqual(['repo must be null for host-disk-pressure']);
         expect(refusals(hostDisk({hostDisk: {...hostDisk().hostDisk, topFolders: Array(6).fill({name: 'x', bytes: 1, modifiedAt: INSTANT})}}))).toHaveLength(1);
         expect(refusals(hostDisk({hostDisk: {...hostDisk().hostDisk, topFolders: [{name: 'bad\nline', bytes: 1, modifiedAt: INSTANT}]}}))).toHaveLength(1);
+        expect(refusals(hostDisk({hostDisk: {...hostDisk().hostDisk, omittedWorktrees: -1}}))).toHaveLength(1);
         expect(refusals(open({hostDisk: hostDisk().hostDisk}))).toEqual(['hostDisk belongs to host-disk-pressure only']);
         expect(refusals(hostDiskSummary({to: SEAT}))).toEqual(['to must be AGENT:* for host-disk-pressure-summary']);
 
@@ -362,6 +367,13 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
         expect(wake.body).toContain('harness/codex-desktop');
         expect(wake.body).toContain('neomjs/neo-wt-1');
         expect(wake.task.id).toBe(`host-disk-pressure:${JSON.stringify([SEAT, INSTANT])}`);
+
+        const omittedWake = composeOpenWorkWake(validateOpenWorkObservation(hostDisk({
+            hostDisk: {...hostDisk().hostDisk, topFolders: [], omittedFolders: 1, extraWorktrees: [], omittedWorktrees: 2}
+        })).observation);
+        expect(omittedWake.subject).toContain('2 extra worktrees');
+        expect(omittedWake.body).toContain('1 top folder omitted');
+        expect(omittedWake.body).toContain('2 additional worktrees omitted');
 
         const opened = composeOpenWorkWake(validateOpenWorkObservation(hostDiskSummary()).observation);
         const rec    = composeOpenWorkWake(validateOpenWorkObservation(hostDiskSummary({

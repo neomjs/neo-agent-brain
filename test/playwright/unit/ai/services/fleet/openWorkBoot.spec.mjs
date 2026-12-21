@@ -61,8 +61,11 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             wireFleetHostDiskPressure: options => {
                 hostDiskOptions = options;
                 events.push('host-disk');
-                return async () => {
-                    if (options.isEnabled()) pulses.push(['host-disk'])
+                return {
+                    pulse: async () => {
+                        if (options.isEnabled()) pulses.push(['host-disk'])
+                    },
+                    stop() { events.push('host-disk-stop') }
                 }
             },
             wireFleetOpenWorkWakes               : options => { wakeOptions = options; events.push('wake'); return round },
@@ -78,7 +81,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             emitFleetTopic                       : topic => topics.push(topic),
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
         },
-        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, nativeWakePump; ${source.slice(begin, end)} })()`);
+        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, hostDiskPressureRound, nativeWakePump; ${source.slice(begin, end)} })()`);
     return {events, pulses, topics, manager: seams.FleetManager, config: seams.AiConfig, wakeOptions: () => wakeOptions,
         replyOptions: () => replyOptions, hostDiskOptions: () => hostDiskOptions, acquireOptions: () => acquireOptions,
         pulse       : state => onPulse(state), run: () => run(...Object.values(seams))}
@@ -161,6 +164,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 fleetWakeStreamConsumer: {stop() { events.push('stream') }},
                 openWork               : {stop: () => { events.push('observer'); return active }},
                 hostAxesRound          : {stop() { events.push('host-axes') }},
+                hostDiskPressureRound  : {stop() { events.push('host-disk') }},
                 wakeRound              : {stop: async () => { events.push('wake'); throw new Error('stop failure') }},
                 harnessAcquisition     : {stop() { events.push('acquisition') }},
                 FleetManager           : manager,
@@ -169,7 +173,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             }),
             running = stop();
         await Promise.resolve();
-        expect(events).toEqual(['stream', 'observer', 'host-axes', 'wake', 'acquisition', 'native-pump']);
+        expect(events).toEqual(['stream', 'observer', 'host-axes', 'host-disk', 'wake', 'acquisition', 'native-pump']);
         expect(manager.harnessAcquisitionStatusReader).toBeNull();
         release();
         await expect(running).rejects.toThrow('stop failure');
