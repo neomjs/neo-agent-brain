@@ -18,17 +18,13 @@ import {
     collectPlaneMembers,
     resolvePlaneDataRoot
 }                                          from '../../planeConfig.mjs';
-import AuthService                    from '../../mcp/server/shared/services/AuthService.mjs';
-import RequestContextService          from '../../mcp/server/shared/services/RequestContextService.mjs';
-import TransportService               from '../../mcp/server/shared/services/TransportService.mjs';
-import FleetControlBridge             from './FleetControlBridge.mjs';
-import FleetManager                   from './FleetManager.mjs';
-import FleetRegistryService           from './FleetRegistryService.mjs';
-import ForgeConnectionRegistryService from './ForgeConnectionRegistryService.mjs';
-import {
-    createComposedFamilyPublisher,
-    wireAdmittedBindingReader
-}                                                             from './familyAdmittedBinding.mjs';
+import AuthService                                          from '../../mcp/server/shared/services/AuthService.mjs';
+import RequestContextService                                from '../../mcp/server/shared/services/RequestContextService.mjs';
+import TransportService                                     from '../../mcp/server/shared/services/TransportService.mjs';
+import FleetControlBridge                                   from './FleetControlBridge.mjs';
+import FleetManager                                         from './FleetManager.mjs';
+import FleetRegistryService                                 from './FleetRegistryService.mjs';
+import ForgeConnectionRegistryService                       from './ForgeConnectionRegistryService.mjs';
 import {wireTenantRosterSeatFamilyService}                  from './familyManualAct.mjs';
 import {FORGE_PROVIDER_NAMES}                               from './forgeProviders.mjs';
 import {createFleetWakeFanout}                              from './fleetWakeFanout.mjs';
@@ -38,12 +34,6 @@ import {normalizeAgentIdentity}                             from './mcpWireParsi
 import {isEntryModule}                                      from '../shared/isEntryModule.mjs';
 import {resolveFleetViewerClaim}                            from './fleetLaunchContract.mjs';
 import {dispatchFleetS1Request, FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
-import {
-    createComposedVerifierTrustReader,
-    createFamilyPublicationIssuer,
-    resolveComposedFleetPublicationCustody,
-    resolveFamilyPublicationEndpoint
-}                                                            from './familyPublicationIssuer.mjs';
 import {wireDeploymentStateReadSource}                      from './wireDeploymentStateReadSource.mjs';
 import {
     createFleetWireResponse,
@@ -865,36 +855,6 @@ export function assertFleetViewerMcAuthorizationClass({aiConfig = AiConfig, read
 }
 
 /**
- * @summary Resolves composed Fleet's dedicated class-9 family-publication signing custody from the
- * resolved Tier-1 config tree, enforcing non-alias teeth against bootstrap, bridge, bearer, and
- * launch credentials. Returns `null` when `fleet.identityPublicationSignerFile` is empty.
- * @param {Object} [options]
- * @param {Object} [options.aiConfig=AiConfig] Resolved Tier-1 config tree.
- * @param {Object|null} [options.expectedTarget=null] Independently observed `{planeId, dataRoot}`.
- * @param {String|null} [options.expectedIssuer=null] Optional independently expected stable issuer.
- * @param {Function|null} [options.readFile=null] Optional file-read seam for non-alias checks.
- * @param {Number} [options.uid=process.getuid?.()] Expected numeric file owner UID.
- * @returns {Readonly<Object>|null} Sealed secret-free custody handle, or null when unprovisioned.
- */
-export function resolveFleetFamilyPublicationCustody({
-    aiConfig       = AiConfig,
-    expectedTarget = null,
-    expectedIssuer = null,
-    readFile       = null,
-    uid            = process.getuid?.()
-} = {}) {
-    if (!aiConfig.fleet.identityPublicationSignerFile.trim()) return null;
-
-    return resolveComposedFleetPublicationCustody({
-        aiConfig,
-        expectedIssuer,
-        expectedTarget: expectedTarget ?? {planeId: aiConfig.plane.id, dataRoot: aiConfig.plane.dataRoot},
-        readFile,
-        uid
-    })
-}
-
-/**
  * @summary Derives the ONE stream/limiter key for an admitted viewer, from immutable facts only.
  *
  * The plane-proven canonical identity (`@login`, MC's own subject for the arming caller) is the
@@ -1312,78 +1272,9 @@ export async function startFleetServer(options={}) {
 
     const app = await createFleetServerApp({...options, aiConfig, logger});
 
-    // Only composed Fleet receives class-9 family-publication signing custody. An empty leaf stays
-    // honestly unprovisioned (interim composition); a configured file must pass owner-only file
-    // checks, target binding, and non-alias teeth against bootstrap, bridge, bearer, and launch
-    // credentials before the listener binds. Status and logs never expose private key bytes.
     const observedTarget = app.fleetObservedPlane?.planeId && app.fleetObservedPlane?.dataRoot
         ? {planeId: app.fleetObservedPlane.planeId, dataRoot: app.fleetObservedPlane.dataRoot}
         : null;
-    const publicationCustody = resolveFleetFamilyPublicationCustody({
-        aiConfig,
-        expectedTarget: observedTarget
-    });
-    const publicationStatus = publicationCustody
-        ? Object.freeze({
-            fingerprint: publicationCustody.fingerprint,
-            issuer     : publicationCustody.issuer,
-            kid        : publicationCustody.kid,
-            provisioned: true,
-            target     : publicationCustody.target
-        })
-        : Object.freeze({provisioned: false});
-
-    const publicationSource = observedTarget
-        ? createComposedVerifierTrustReader({
-            planeBase             : aiConfig.fleet.planeBase,
-            allowPlainHttpHosts   : aiConfig.fleet.planeInternalHosts,
-            target                : publicationCustody?.target ?? observedTarget,
-            resolvePlaneCredential: () => assertFleetPlaneBearerClass({aiConfig}),
-            resolveViewerClaim    : options.resolveViewerClaim ?? resolveFleetViewerClaim,
-            fetchImpl             : options.fetchImpl ?? globalThis.fetch,
-            createSession         : options.createSession ?? null
-        })
-        : null;
-
-    app.familyPublicationStatus = publicationStatus;
-    app.createFamilyPublicationIssuer = publicationCustody
-        ? ({
-            journal,
-            authorize,
-            resolveVerifierTrust = options.resolveVerifierTrust ?? publicationSource.read,
-            deliveryEvidence = options.deliveryEvidence ?? null,
-            endpoint = null,
-            fetchImpl = options.fetchImpl ?? globalThis.fetch,
-            clock = Date.now
-        } = {}) => {
-            const resolvedEndpoint = endpoint ?? resolveFamilyPublicationEndpoint(aiConfig.fleet.planeBase.trim(), {
-                allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts
-            });
-
-            return createFamilyPublicationIssuer({
-                allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts,
-                authorize,
-                clock,
-                composedFleet      : true,
-                deliveryEvidence,
-                endpoint           : resolvedEndpoint,
-                fetchImpl,
-                issuer             : publicationCustody.issuer,
-                journal,
-                resolveSigner      : () => resolveFleetFamilyPublicationCustody({
-                    aiConfig,
-                    expectedIssuer: publicationCustody.issuer,
-                    expectedTarget: publicationCustody.target
-                }),
-                resolveVerifierTrust,
-                target              : publicationCustody.target
-            })
-        }
-        : null;
-
-    logger.info(publicationCustody
-        ? `[FleetServer] class-9 family publication signer loaded (issuer=${publicationCustody.issuer}, kid=${publicationCustody.kid}, fingerprint=${publicationCustody.fingerprint})`
-        : '[FleetServer] class-9 family publication signer unprovisioned');
 
     // The composed service reads the orchestrator's deployment-state snapshot from the shared
     // read-only plane mount: the three leaves resolve here, at the entrypoint, and the wiring owns
@@ -1403,54 +1294,17 @@ export async function startFleetServer(options={}) {
     FleetManager.managedRoot = aiConfig.fleet.agentsRoot;
 
     // Wire the Option D tenant-roster seat-family service (`fleetSeatFamilyDetail`, `confirmSeatFamily`,
-    // `correctSeatFamily`) directly over `aiConfig.auth.tenantFamilyRosterPath`. Legacy Class-9
-    // `composedPublisher` / `admittedBindingReader` stay intact for launch-binding tests until retired.
+    // `correctSeatFamily`) directly over `aiConfig.auth.tenantFamilyRosterPath`.
     const
-        manualFamilyAct   = options.manualFamilyAct ?? null,
-        familyPublication = options.familyPublication ?? null,
-        admittedBinding   = options.admittedBinding ?? null,
-        manualBridge      = options.bridge ?? FleetControlBridge,
-        rosterPath        = typeof options.tenantFamilyRosterPath === 'string'
+        manualFamilyAct = options.manualFamilyAct ?? null,
+        manualBridge    = options.bridge ?? FleetControlBridge,
+        rosterPath      = typeof options.tenantFamilyRosterPath === 'string'
             ? options.tenantFamilyRosterPath.trim()
             : typeof manualFamilyAct?.rosterPath === 'string'
                 ? manualFamilyAct.rosterPath.trim()
                 : typeof aiConfig.auth.tenantFamilyRosterPath === 'string'
                     ? aiConfig.auth.tenantFamilyRosterPath.trim()
-                    : '',
-        journalDir        = familyPublication?.journalDirectory
-            ?? (typeof aiConfig.fleet.dataDir === 'string' && path.isAbsolute(aiConfig.fleet.dataDir)
-                ? path.join(aiConfig.fleet.dataDir, 'family-publication')
-                : null);
-
-    let composedPublisher = null, bindingReader = null;
-
-    if (!manualFamilyAct && publicationCustody && publicationSource && journalDir) {
-        composedPublisher = createComposedFamilyPublisher({
-            bridge                  : manualBridge,
-            ...(familyPublication?.clock ? {clock: familyPublication.clock} : {}),
-            ...(familyPublication?.createOperationId ? {createOperationId: familyPublication.createOperationId} : {}),
-            createIssuer            : app.createFamilyPublicationIssuer,
-            ...(familyPublication?.fetchFn ? {fetchFn: familyPublication.fetchFn} : {}),
-            issuer          : publicationCustody.issuer,
-            journalDirectory: journalDir,
-            ...(familyPublication?.lifecycleAuthorize ? {lifecycleAuthorize: familyPublication.lifecycleAuthorize} : {}),
-            logger,
-            readLineage               : familyPublication?.readLineage ?? options.resolveVerifierTrust ?? publicationSource.read,
-            readPublicationObservation: familyPublication?.readPublicationObservation ?? publicationSource.readPublicationObservation,
-            readSnapshot              : familyPublication?.readSnapshot ?? publicationSource.readSnapshot,
-            registry                  : familyPublication?.registry ?? FleetRegistryService,
-            target                    : publicationCustody.target
-        });
-        bindingReader = composedPublisher.bindingReader;
-    } else {
-        bindingReader = wireAdmittedBindingReader({
-            bridge      : manualBridge,
-            journal     : admittedBinding?.journal ?? manualFamilyAct?.journal ?? null,
-            readSnapshot: admittedBinding?.readSnapshot ?? manualFamilyAct?.readSnapshot ?? publicationSource?.readSnapshot ?? null,
-            registry    : admittedBinding?.registry ?? manualFamilyAct?.registry ?? FleetRegistryService,
-            target      : observedTarget
-        });
-    }
+                    : '';
 
     const manualHandler = wireTenantRosterSeatFamilyService({
         bridge           : manualBridge,
@@ -1462,21 +1316,11 @@ export async function startFleetServer(options={}) {
         target           : observedTarget
     });
 
-    app.familyPublication      = composedPublisher;
     app.manualFamilyActHandler = manualHandler;
-    app.admittedBindingReader  = bindingReader;
-    const managedRemovalOwner = composedPublisher ? {
-        target: publicationCustody.target, registry: familyPublication?.registry ?? FleetRegistryService
-    } : null;
-    if (managedRemovalOwner) manualBridge.managedRemovalOwner = managedRemovalOwner;
 
     logger.info(manualHandler
         ? `[FleetServer] manual family act handler wired (${observedTarget.planeId})`
         : '[FleetServer] manual family act handler unwired — confirmSeatFamily/correctSeatFamily answer unavailable');
-
-    logger.info(bindingReader
-        ? `[FleetServer] admitted binding projection wired (${observedTarget.planeId})`
-        : '[FleetServer] admitted binding projection unwired — fleetAdmittedBinding answers unavailable');
 
     app.fleetWakeArming = options.wakeArmingContext ?? createWakeArmingContext({
         fanout: app.fleetWakeFanout,
@@ -1494,18 +1338,8 @@ export async function startFleetServer(options={}) {
                 logger.warn(`[FleetServer] wake push lane arming crashed: ${error?.message ?? error}`)
             });
 
-            if (composedPublisher && familyPublication?.autoStart !== false) {
-                composedPublisher.start().catch(error => {
-                    logger.warn(`[FleetServer] family publication startup pass crashed: ${error?.message ?? error}`)
-                });
-            }
-
             resolve(server)
         });
-
-        server.familyPublication             = app.familyPublication;
-        server.familyPublicationStatus       = app.familyPublicationStatus;
-        server.createFamilyPublicationIssuer = app.createFamilyPublicationIssuer;
 
         // Held SSE responses would keep `server.close()` waiting forever: disposal of the
         // fan-out (which ENDS every held stream) and the proven plane session must precede the
@@ -1513,19 +1347,11 @@ export async function startFleetServer(options={}) {
         const originalClose = server.close.bind(server);
 
         server.close = callback => {
-            composedPublisher?.close();
             if (manualHandler && manualBridge.manualFamilyActHandler === manualHandler) {
                 manualBridge.manualFamilyActHandler = null;
             }
-            if (managedRemovalOwner && manualBridge.managedRemovalOwner === managedRemovalOwner) {
-                manualBridge.managedRemovalOwner = null;
-            }
-            if (bindingReader && manualBridge.admittedBindingReader === bindingReader) {
-                manualBridge.admittedBindingReader = null;
-            }
             app.fleetWakeFanout.dispose();
             app.fleetWakeArming.close().catch(() => {/* session teardown is best-effort on shutdown */});
-            publicationSource?.close().catch(() => {/* publication source teardown is best-effort on shutdown */});
             return originalClose(callback)
         };
 

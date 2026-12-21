@@ -1,37 +1,25 @@
-import crypto                                                         from 'crypto';
-import fs                                                             from 'fs';
-import path                                                           from 'path';
-import {isDeepStrictEqual}                                            from 'node:util';
-import AiConfig                                                       from '../../config.mjs';
-import Base                                                           from 'neo.mjs/src/core/Base.mjs';
-import Observable                                                     from 'neo.mjs/src/core/Observable.mjs';
-import {HARNESS_TYPES}                                                from '../../../src/fleet/contract/harnessTypes.mjs';
-import {holdFileLease}                                                from '../../daemons/shared/fileLease.mjs';
-import {writeFileAtomicSync}                                          from '../shared/atomicFileWrite.mjs';
-import {IDENTITY_PUBLICATION_LIMITS, isIdentityPublicationIdentifier} from '../shared/identityPublicationOperation.mjs';
-import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}       from '../../../src/fleet/contract/mcpServers.mjs';
-import {REPO_FORGES, assertSeatSegment}                               from './deriveAgentRepoPath.mjs';
-import {mcpDeclarationRefusal}                                        from './managedAgentWorkspacePlan.mjs';
-import {sameSubject}                                                   from './familyAdmittedBindingContract.mjs';
-import {normalizeMcpTarget}                                           from './mcpServers.mjs';
-import {normalizeMemoryImport}                                        from './seatMemoryImport.mjs';
-import {normalizeGitIdentityDeclaration, readSeatForgeSubject}        from './seatGitIdentity.mjs';
-import {normalizeSeatModelDeclaration}                                from './seatModelDeclaration.mjs';
-import {
-    normalizeStoredPendingRemoval,
-    normalizeStoredSubject,
-    normalizeStoredTransition,
-    parseRegistryPendingTables,
-    readRegistryPendingState,
-    resolveSeatBindingIncarnation,
-    retainLifecycleIntents,
-    validateCompletedRemovalResult
-}                                                                     from './familyLifecycleIntent.mjs';
-import SeatOperatorRegistryService, {isOwnerPrincipal}                from './SeatOperatorRegistryService.mjs';
+import crypto                                                   from 'crypto';
+import fs                                                       from 'fs';
+import path                                                     from 'path';
+import {isDeepStrictEqual}                                      from 'node:util';
+import AiConfig                                                 from '../../config.mjs';
+import Base                                                     from 'neo.mjs/src/core/Base.mjs';
+import Observable                                               from 'neo.mjs/src/core/Observable.mjs';
+import {HARNESS_TYPES}                                          from '../../../src/fleet/contract/harnessTypes.mjs';
+import {holdFileLease}                                          from '../../daemons/shared/fileLease.mjs';
+import {writeFileAtomicSync}                                    from '../shared/atomicFileWrite.mjs';
+import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix} from '../../../src/fleet/contract/mcpServers.mjs';
+import {REPO_FORGES, assertSeatSegment}                         from './deriveAgentRepoPath.mjs';
+import {isSeatFamilyIdentifier}                                 from './familyManualAct.mjs';
+import {mcpDeclarationRefusal}                                  from './managedAgentWorkspacePlan.mjs';
+import {normalizeMcpTarget}                                     from './mcpServers.mjs';
+import {normalizeMemoryImport}                                  from './seatMemoryImport.mjs';
+import {normalizeGitIdentityDeclaration, readSeatForgeSubject}  from './seatGitIdentity.mjs';
+import {normalizeSeatModelDeclaration}                          from './seatModelDeclaration.mjs';
+import SeatOperatorRegistryService, {isOwnerPrincipal}          from './SeatOperatorRegistryService.mjs';
 
 const
-    CENSUS_PROOF_CONCURRENCY = 8,
-    CENSUS_STAMP_FIELDS      = Object.freeze(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']),
+    REGISTRY_STAMP_FIELDS   = Object.freeze(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']),
     // a refused operator claim in the operator's words: the store's own reason can name a host path
     CLAIM_REFUSALS          = Object.freeze({
         busy               : "another change to the seats' operators is in progress; try again",
@@ -138,11 +126,21 @@ function isPublicSensitiveKey(key) {
     return PUBLIC_SENSITIVE_KEY_RE.test(normalized)
 }
 
-/** @summary Names the failed row and the remedy without disclosing its definition or credential. */
-function censusRefusal(code, seatCount, seatId, entryIndex) {
-    const entry = isIdentityPublicationIdentifier(seatId) ? {seatId} : {seatId: null, entryIndex};
-    return {state: 'refused', code, details: {...entry, seatCount, limit: IDENTITY_PUBLICATION_LIMITS.baselineBindings,
-        remedy: 'correct-or-retire'}};
+/** @summary Validates and detaches a proved forge provider subject stored on a seat definition. */
+function normalizeStoredSubject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const {authProvider, providerBaseUrl, providerUserId, providerUsername} = value;
+    if (!['github', 'gitlab'].includes(authProvider) ||
+        typeof providerBaseUrl !== 'string' || !providerBaseUrl.trim() ||
+        typeof providerUserId !== 'string' || !/^[1-9][0-9]*$/.test(providerUserId)) {
+        return null;
+    }
+    return {
+        authProvider,
+        providerBaseUrl: providerBaseUrl.trim(),
+        providerUserId,
+        ...(typeof providerUsername === 'string' && providerUsername.trim() ? {providerUsername: providerUsername.trim()} : {})
+    };
 }
 
 /**
@@ -402,22 +400,6 @@ class FleetRegistryService extends Base {
     agents = new Map()
 
     /**
-     * Durable binding lifecycle transitions (`bind`, `rekey`, `retire`) persisted atomically alongside
-     * `agents` in `registry.json` so restart and retry boundaries preserve exact operation identity.
-     * @member {Object[]} publicationTransitions
-     * @private
-     */
-    publicationTransitions = []
-
-    /**
-     * Durable pending managed removals waiting on a supported completed cleanup result before a
-     * `retire` transition can be admitted.
-     * @member {Object[]} pendingRemovals
-     * @private
-     */
-    pendingRemovals = []
-
-    /**
      * The resolved `dataDir` the in-memory `agents` cache was last loaded from; guards transparent
      * reloads when `dataDir` changes (e.g. across tests / tenants).
      * @member {String|null} loadedDir=null
@@ -477,7 +459,7 @@ class FleetRegistryService extends Base {
      * @returns {Object} The public agent definition (no credential).
      */
     defineAgent(options={}, admission={}, planeBindingIncarnation=null) {
-        if (planeBindingIncarnation !== null && !isIdentityPublicationIdentifier(planeBindingIncarnation)) {
+        if (planeBindingIncarnation !== null && !isSeatFamilyIdentifier(planeBindingIncarnation)) {
             throw new TypeError('FleetRegistryService.defineAgent: the plane binding incarnation is invalid.');
         }
         if (Object.hasOwn(options || {}, RETIRED_TARGET_FIELD)) {
@@ -596,7 +578,6 @@ class FleetRegistryService extends Base {
 
         const
             bindingIncarnation = crypto.randomUUID(),
-            effectiveAt        = Date.parse(now),
             def                = {
                 id            : agentId,
                 bindingIncarnation,
@@ -624,19 +605,7 @@ class FleetRegistryService extends Base {
                 createdAt: now,
                 updatedAt: now
             },
-            nextAgents         = new Map(this.agents),
-            nextTransitions    = [
-                ...this.publicationTransitions,
-                {
-                    effectiveAt,
-                    id                 : crypto.randomUUID(),
-                    incarnation        : bindingIncarnation,
-                    kind               : 'bind',
-                    retainedOperationId: null,
-                    seatId             : agentId,
-                    subject            : null
-                }
-            ];
+            nextAgents         = new Map(this.agents);
 
         nextAgents.set(agentId, def);
 
@@ -648,7 +617,7 @@ class FleetRegistryService extends Base {
         this.writeCredentials(Object.assign(Object.create(null), previousCredentials, {[agentId]: credential}));
 
         try {
-            this.writeRegistry(nextAgents, mutation, {transitions: nextTransitions})
+            this.writeRegistry(nextAgents, mutation)
         } catch (error) {
             try {
                 this.writeCredentials(previousCredentials)
@@ -657,8 +626,7 @@ class FleetRegistryService extends Base {
             throw error
         }
 
-        this.agents                 = nextAgents;
-        this.publicationTransitions = nextTransitions;
+        this.agents = nextAgents;
         this.announceDefinition(agentId, null, def);
 
         return this.toPublic(def);
@@ -704,28 +672,6 @@ class FleetRegistryService extends Base {
         this.announceDefinition(id, existing, def);
 
         return this.toPublic(def);
-    }
-
-    /**
-     * @summary Commits a confirmed current plane registration to the unchanged historical mirror.
-     * @param {Object} proof Exact local birth, expected canonical birth and proved stable subject.
-     * @returns {Boolean} Whether the mirror was registered.
-     * @protected
-     */
-    reconcilePlaneBinding({id, localIncarnation, incarnation, providerSubject}) {
-        using mutation = this.acquireRegistryMutation('reconcilePlaneBinding');
-        const current = this.agents.get(id);
-        if (!current || current.planeBindingIncarnation != null || !isIdentityPublicationIdentifier(incarnation) ||
-            resolveSeatBindingIncarnation(id, current) !== localIncarnation ||
-            !sameSubject(current.publicationSubject, providerSubject) || this.pendingRemovals.some(row => row.seatId === id)) return false;
-
-        const nextAgent = {...current, bindingIncarnation: localIncarnation, planeBindingIncarnation: incarnation};
-        const nextAgents = new Map(this.agents);
-        nextAgents.set(id, nextAgent);
-        this.writeRegistry(nextAgents, mutation);
-        this.agents = nextAgents;
-        this.announceDefinition(id, current, nextAgent);
-        return true;
     }
 
     /**
@@ -1000,10 +946,6 @@ class FleetRegistryService extends Base {
 
         if (renamed) throw new Error(`FleetRegistryService.renameAgent: '${to}' already names a seat.`);
 
-        if (this.pendingRemovals.some(item => item.seatId === id && (!existing.bindingIncarnation || item.incarnation === existing.bindingIncarnation))) {
-            throw new Error(`FleetRegistryService.renameAgent: seat '${id}' has a pending removal.`)
-        }
-
         if ((existing.seatHome ?? null) !== (from ?? null)) {
             throw new Error(`FleetRegistryService.renameAgent: agent '${id}' records seat home '${existing.seatHome ?? 'none'}', not '${from ?? 'none'}'.`)
         }
@@ -1012,7 +954,9 @@ class FleetRegistryService extends Base {
 
         const
             updatedAt          = new Date().toISOString(),
-            bindingIncarnation = resolveSeatBindingIncarnation(id, existing),
+            bindingIncarnation = isSeatFamilyIdentifier(existing.bindingIncarnation)
+                ? existing.bindingIncarnation
+                : crypto.randomUUID(),
             def                = {
                 ...existing,
                 bindingIncarnation,
@@ -1022,24 +966,10 @@ class FleetRegistryService extends Base {
                 previousId      : id,
                 updatedAt
             },
-            nextAgents         = new Map([...this.agents].map(([key, value]) => key === id ? [to, def] : [key, value])),
-            nextTransitions    = [
-                ...this.publicationTransitions,
-                {
-                    effectiveAt        : Date.parse(updatedAt),
-                    id                 : crypto.randomUUID(),
-                    incarnation        : bindingIncarnation,
-                    kind               : 'rekey',
-                    newSeatId          : to,
-                    retainedOperationId: null,
-                    seatId             : id,
-                    subject            : existing.publicationSubject ?? null
-                }
-            ];
+            nextAgents         = new Map([...this.agents].map(([key, value]) => key === id ? [to, def] : [key, value]));
 
-        this.writeRegistry(nextAgents, mutation, {transitions: nextTransitions});
-        this.agents                 = nextAgents;
-        this.publicationTransitions = nextTransitions;
+        this.writeRegistry(nextAgents, mutation);
+        this.agents = nextAgents;
         this.announceDefinition(id, existing, null);
         this.announceDefinition(to, null, def);
         this.completeRename(id, to);
@@ -1225,172 +1155,7 @@ class FleetRegistryService extends Base {
     }
 
     /**
-     * @summary Captures and retains the complete Fleet-owned baseline. This is an internal plane-owner method.
-     * Forge proofs run outside the lease. The final read/compare and journal write exclude registry mutations.
-     * @param {Object} options
-     * @param {Object} options.journal Independently bound, provisioned family publication journal.
-     * @param {Object} options.expectedLineage Independently held Memory Core consumed lineage.
-     * @param {Function} [options.fetchFn] Isolated forge transport seam.
-     * @returns {Promise<Object>} Retained baseline or a bounded refusal with its census evidence.
-     */
-    async preparePublicationBaseline({journal, expectedLineage, fetchFn}) {
-        if (journal.readBaseline()) return journal.prepareBaseline({expectedLineage});
-
-        const directory = this.getDataDir();
-        const census    = this.readPublicationCensus();
-        if (census.state !== 'available') return census;
-
-        const bindings = [];
-        for (let offset = 0; offset < census.rows.length; offset += CENSUS_PROOF_CONCURRENCY) {
-            const batch = await Promise.all(census.rows.slice(offset, offset + CENSUS_PROOF_CONCURRENCY).map(async ({seatId, agent, credential}) => ({
-                seatId,
-                subject    : await readSeatForgeSubject({agent, credential, fetchFn}),
-                incarnation: resolveSeatBindingIncarnation(seatId, agent)
-            })));
-            const unavailable = batch.find(binding => !binding.subject);
-            if (unavailable) return censusRefusal('baseline-subject-unavailable', census.rows.length, unavailable.seatId);
-            bindings.push(...batch);
-        }
-
-        return journal.prepareBaseline({expectedLineage, capture: retain => {
-            if (this.getDataDir() !== directory) return {state: 'unavailable', code: 'registry-changed'};
-            using lease = this.acquireRegistryLease();
-            if (!isDeepStrictEqual(census.stamp, this.publicationCensusStamp())) {
-                return {state: 'unavailable', code: 'registry-changed'};
-            }
-            lease.assertCurrent();
-            return retain(bindings);
-        }});
-    }
-
-    /**
-     * @summary Durably records a pending managed removal bound to the seat's exact incarnation without
-     * retaining any retirement operation. Retrying while the same incarnation's removal is pending
-     * returns the original pending removal identity rather than minting a duplicate.
-     * @param {String} id Seat identifier.
-     * @param {Object} [options]
-     * @param {String|null} [options.removalId=null] Optional caller-supplied pending removal identifier.
-     * @param {Object|null} [options.subject=null] Optional already-proved forge provider subject.
-     * @param {String|null} [options.expectedIncarnation] The original registry birth to fence through remote prepare.
-     * @param {String|null} [options.expectedPlaneIncarnation] The canonical incarnation prepared for a local mirror.
-     * @param {String|null} [options.ownerPrincipal] Stamped operator authority when called on the registration plane.
-     * @returns {Readonly<Object>|null} Pending removal, previous completion, typed refusal or absence.
-     */
-    beginAgentRemoval(id, {removalId = null, subject = null, expectedIncarnation = null, expectedPlaneIncarnation = null, ownerPrincipal = null} = {}) {
-        using mutation = this.acquireRegistryMutation('beginAgentRemoval');
-        const existing = this.agents.get(id);
-
-        if (ownerPrincipal !== null) {
-            const retired = this.publicationTransitions.find(item => item.kind === 'retire' && item.removal.operationId === removalId);
-            if (retired) {
-                if (retired.ownerPrincipal === ownerPrincipal && isOwnerPrincipal(ownerPrincipal) &&
-                    retired.incarnation === expectedIncarnation && retired.seatId === id) {
-                    return Object.freeze({state: 'retired', seatId: id, incarnation: expectedIncarnation, removalId});
-                }
-                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
-            }
-            if (!this.operatesSeat(ownerPrincipal, id).operates) return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
-        }
-
-        if ((expectedIncarnation !== null && (!existing || resolveSeatBindingIncarnation(id, existing) !== expectedIncarnation)) ||
-            (expectedPlaneIncarnation !== null && existing?.planeBindingIncarnation !== expectedPlaneIncarnation)) {
-            return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
-        }
-        if (expectedIncarnation !== null && this.pendingRemovals.some(item => item.removalId === removalId && item.seatId !== id)) {
-            return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
-        }
-
-        if (!existing) {
-            const existingPending = this.pendingRemovals.find(item => item.seatId === id);
-            return existingPending ? Object.freeze({
-                incarnation: existingPending.incarnation,
-                removalId  : existingPending.removalId,
-                seatId     : existingPending.seatId,
-                state      : 'pending',
-                subject    : existingPending.subject ?? null
-            }) : null;
-        }
-
-        if (removalId !== null && !isIdentityPublicationIdentifier(removalId)) {
-            throw new TypeError("FleetRegistryService.beginAgentRemoval: 'removalId' must be a valid publication identifier.");
-        }
-
-        const
-            incarnation     = resolveSeatBindingIncarnation(id, existing),
-            existingPending = this.pendingRemovals.find(item => item.seatId === id && item.incarnation === incarnation);
-
-        if (existingPending) {
-            if ((ownerPrincipal !== null || existingPending.ownerPrincipal) && existingPending.ownerPrincipal !== ownerPrincipal) {
-                return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
-            }
-            if (removalId !== null && existingPending.removalId !== removalId) {
-                if (expectedIncarnation !== null) return Object.freeze({state: 'refused', code: 'removal-operation-conflict'});
-                throw new Error(`FleetRegistryService.beginAgentRemoval: seat '${id}' already has pending removal '${existingPending.removalId}'.`);
-            }
-            const provedNow = existingPending.subject ?? normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject) ??
-                this.publicationTransitions.find(item => item.incarnation === incarnation && item.subject)?.subject ?? null;
-            if (provedNow && !existingPending.subject) {
-                const nextPendingRemovals = this.pendingRemovals.map(item =>
-                    item.removalId === existingPending.removalId ? {...item, subject: provedNow} : item);
-                const nextTransitions = this.publicationTransitions.map(item =>
-                    item.incarnation === incarnation && !item.subject ? {...item, subject: provedNow} : item);
-                this.writeRegistry(this.agents, mutation, {pendingRemovals: nextPendingRemovals, transitions: nextTransitions});
-                this.pendingRemovals        = nextPendingRemovals;
-                this.publicationTransitions = nextTransitions;
-            }
-            return Object.freeze({
-                incarnation: existingPending.incarnation,
-                removalId  : existingPending.removalId,
-                seatId     : existingPending.seatId,
-                state      : 'pending',
-                subject    : provedNow
-            });
-        }
-
-        const
-            priorSubject  = this.publicationTransitions.find(item => item.incarnation === incarnation && item.subject)?.subject ?? null,
-            storedSubject = normalizeStoredSubject(subject) ?? normalizeStoredSubject(existing.publicationSubject) ?? priorSubject,
-            pending       = {
-                createdAt        : Date.now(),
-                incarnation,
-                removalId        : removalId ?? crypto.randomUUID(),
-                ...(ownerPrincipal ? {ownerPrincipal} : {}),
-                retireOperationId: crypto.randomUUID(),
-                seatId           : id,
-                subject          : storedSubject
-            },
-            nextAgents      = new Map(this.agents),
-            nextTransitions = storedSubject
-                ? this.publicationTransitions.map(item =>
-                    item.incarnation === incarnation && !item.subject ? {...item, subject: storedSubject} : item)
-                : this.publicationTransitions;
-
-        if (existing.bindingIncarnation !== incarnation || (storedSubject && !existing.publicationSubject)) {
-            nextAgents.set(id, {
-                ...existing,
-                bindingIncarnation: incarnation,
-                ...(storedSubject && !existing.publicationSubject ? {publicationSubject: storedSubject} : {})
-            });
-        }
-
-        const nextPendingRemovals = [...this.pendingRemovals, pending];
-        this.writeRegistry(nextAgents, mutation, {pendingRemovals: nextPendingRemovals, transitions: nextTransitions});
-        this.agents                 = nextAgents;
-        this.pendingRemovals        = nextPendingRemovals;
-        this.publicationTransitions = nextTransitions;
-
-        return Object.freeze({
-            incarnation: pending.incarnation,
-            removalId  : pending.removalId,
-            seatId     : pending.seatId,
-            state      : 'pending',
-            subject    : pending.subject
-        });
-    }
-
-    /**
-     * @summary Proves and durably caches a seat's non-secret forge provider subject onto its registry row
-     * and any matching pending removal or lifecycle transition before PAT removal.
+     * @summary Proves and durably caches a seat's non-secret forge provider subject onto its registry row.
      * @param {String} id Seat identifier.
      * @param {Object} [options]
      * @param {Function} [options.fetchFn] Isolated forge transport seam.
@@ -1427,247 +1192,12 @@ class FleetRegistryService extends Base {
             return {state: 'unavailable', code: 'lifecycle-subject-changed'};
         }
 
-        const
-            incarnation     = current.bindingIncarnation,
-            nextAgents      = new Map(this.agents),
-            nextTransitions = this.publicationTransitions.map(item =>
-                item.incarnation === incarnation && !item.subject ? {...item, subject} : item),
-            nextPendingRemovals = this.pendingRemovals.map(item =>
-                item.incarnation === incarnation && !item.subject ? {...item, subject} : item);
-
+        const nextAgents = new Map(this.agents);
         nextAgents.set(id, {...current, publicationSubject: subject});
-        this.writeRegistry(nextAgents, mutation, {pendingRemovals: nextPendingRemovals, transitions: nextTransitions});
-        this.agents                 = nextAgents;
-        this.publicationTransitions = nextTransitions;
-        this.pendingRemovals        = nextPendingRemovals;
+        this.writeRegistry(nextAgents, mutation);
+        this.agents = nextAgents;
 
         return {state: 'available', subject};
-    }
-
-    /**
-     * @summary Admits one durable `retire` transition and deregisters the seat ONLY when a supported
-     * completed managed removal result proves the exact pending removal ID, seat, and incarnation with
-     * resolved cleanup. Wrong, old, unresolved, or grant-revocation outcomes fail closed and leave the
-     * pending removal untouched.
-     * @param {Object} result Completed managed removal result `{removalId, seatId, incarnation, outcome, completedAt, cleanupUnresolved}`.
-     * @returns {Readonly<Object>} `{state: 'retired', ...}` or `{state: 'refused', code}`.
-     */
-    completeAgentRemoval(result, {ownerPrincipal = null} = {}) {
-        const checked = validateCompletedRemovalResult(result);
-        if (!checked.valid) {
-            return Object.freeze({state: 'refused', code: checked.code});
-        }
-
-        using mutation = this.acquireRegistryMutation('completeAgentRemoval');
-
-        const priorRetire = this.publicationTransitions.find(
-            item => item.kind === 'retire' && item.removal.operationId === checked.removalId
-        );
-        if (priorRetire) {
-            if ((ownerPrincipal !== null || priorRetire.ownerPrincipal) && priorRetire.ownerPrincipal !== ownerPrincipal) {
-                return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
-            }
-            if (priorRetire.seatId === checked.seatId &&
-                priorRetire.incarnation === checked.incarnation &&
-                priorRetire.removal.completedAt === checked.completedAt) {
-                return Object.freeze({
-                    id         : priorRetire.seatId,
-                    incarnation: priorRetire.incarnation,
-                    operationId: priorRetire.id,
-                    removalId  : checked.removalId,
-                    state      : 'retired',
-                    success    : true
-                });
-            }
-            return Object.freeze({state: 'refused', code: 'removal-already-completed'});
-        }
-
-        const pendingById   = this.pendingRemovals.find(item => item.removalId === checked.removalId);
-        const pendingBySeat = this.pendingRemovals.find(item => item.seatId === checked.seatId);
-        const pending       = pendingById ?? pendingBySeat ?? null;
-
-        if (!pending) {
-            return Object.freeze({state: 'refused', code: 'removal-not-pending'});
-        }
-        if (pending.removalId !== checked.removalId) {
-            return Object.freeze({state: 'refused', code: 'removal-id-mismatch'});
-        }
-        if (pending.seatId !== checked.seatId) {
-            return Object.freeze({state: 'refused', code: 'removal-seat-mismatch'});
-        }
-        if (pending.incarnation !== checked.incarnation) {
-            return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
-        }
-        if (ownerPrincipal !== null || pending.ownerPrincipal) {
-            if (pending.ownerPrincipal !== ownerPrincipal || !this.operatesSeat(ownerPrincipal, pending.seatId).operates) {
-                return Object.freeze({state: 'refused', code: 'removal-operator-refused'});
-            }
-            const current = this.agents.get(pending.seatId);
-            if (!current || resolveSeatBindingIncarnation(pending.seatId, current) !== checked.incarnation) {
-                return Object.freeze({state: 'refused', code: 'removal-incarnation-mismatch'});
-            }
-        }
-
-        const
-            existing          = this.agents.get(pending.seatId) ?? null,
-            matchesActiveSeat = Boolean(existing && (!existing.bindingIncarnation || existing.bindingIncarnation === pending.incarnation)),
-            priorSubject      = this.publicationTransitions.find(item => item.incarnation === pending.incarnation && item.subject)?.subject ?? null,
-            resolvedSubject   = pending.subject ?? (matchesActiveSeat ? normalizeStoredSubject(existing.publicationSubject) : null) ?? priorSubject;
-
-        // Do not erase the seat row and PAT while its generation still lacks proved subject evidence;
-        // leave the removal pending with its proof source intact so retention can succeed after recovery.
-        if (!resolvedSubject) {
-            return Object.freeze({state: 'refused', code: 'removal-subject-unproved'});
-        }
-
-        const
-            nextAgents          = new Map(this.agents),
-            nextPendingRemovals = this.pendingRemovals.filter(item => item.removalId !== pending.removalId),
-            retireTransition    = {
-                effectiveAt: Math.max(checked.completedAt, Date.now()),
-                id         : pending.retireOperationId,
-                incarnation: pending.incarnation,
-                kind       : 'retire',
-                removal    : {
-                    completedAt: checked.completedAt,
-                    operationId: pending.removalId,
-                    outcome    : 'removed'
-                },
-                ...(pending.ownerPrincipal ? {ownerPrincipal: pending.ownerPrincipal} : {}),
-                retainedOperationId: null,
-                seatId             : pending.seatId,
-                subject            : resolvedSubject
-            },
-            nextTransitions     = [
-                ...this.publicationTransitions.map(item =>
-                    resolvedSubject && item.incarnation === pending.incarnation && !item.subject
-                        ? {...item, subject: resolvedSubject}
-                        : item),
-                retireTransition
-            ];
-
-        if (matchesActiveSeat) {
-            nextAgents.delete(pending.seatId);
-        }
-
-        this.writeRegistry(nextAgents, mutation, {pendingRemovals: nextPendingRemovals, transitions: nextTransitions});
-        this.agents                 = nextAgents;
-        this.pendingRemovals        = nextPendingRemovals;
-        this.publicationTransitions = nextTransitions;
-
-        if (matchesActiveSeat) {
-            this.announceDefinition(pending.seatId, existing, null);
-            const released = SeatOperatorRegistryService.release({seatId: pending.seatId});
-            released.ok || console.warn(`[FleetRegistryService] seat '${pending.seatId}' was removed; its operator record stays until the id is created again: ${released.reason}`);
-            this.removeCredential(pending.seatId);
-        }
-
-        return Object.freeze({
-            id         : pending.seatId,
-            incarnation: pending.incarnation,
-            operationId: retireTransition.id,
-            removalId  : pending.removalId,
-            state      : 'retired',
-            success    : matchesActiveSeat
-        });
-    }
-
-    /**
-     * @summary Returns detached copies of durable pending managed removals currently waiting on cleanup.
-     * @returns {Object[]}
-     */
-    getPendingRemovals() {
-        this.ensureLoaded();
-        return structuredClone(this.pendingRemovals);
-    }
-
-    /**
-     * @summary Returns detached copies of durable registry lifecycle transitions (`bind`, `rekey`, `retire`).
-     * @returns {Object[]}
-     */
-    getPublicationTransitions() {
-        this.ensureLoaded();
-        return structuredClone(this.publicationTransitions);
-    }
-
-    /**
-     * @summary Reads Fleet's current pending removals and lifecycle transitions with explicit
-     * unavailability when `registry.json` is unreadable, corrupt, malformed, or vanished beneath
-     * loaded seats (never downgrading unreadable state to empty arrays).
-     * @returns {Readonly<{state: 'available', pendingRemovals: Object[], transitions: Object[]}|{state: 'unavailable', code: String}>}
-     */
-    readPublicationPendingState() {
-        this.ensureLoaded();
-        return readRegistryPendingState(this.registryPath(), {
-            loadedAgentsSize  : this.agents.size,
-            registryUnreadable: this.registryUnreadable
-        });
-    }
-
-    /**
-     * @summary Projects durable registry lifecycle transitions (`bind`, `rekey`, `retire`) into the
-     * provisioned family publication journal in exact per-subject queue order (including behind pending
-     * manual family acts). Idempotent across crash and retry boundaries without duplicating operation IDs.
-     * @param {Object} options
-     * @param {Object} options.journal Provisioned journal from `openFamilyPublicationJournal`.
-     * @param {Function|null} [options.readSnapshot=null] Optional qualified admitted snapshot reader.
-     * @param {Function} [options.fetchFn] Isolated forge transport seam.
-     * @returns {Promise<Object>} Retained operations `{state: 'retained', operations}` or bounded unavailability.
-     */
-    async retainPublicationLifecycleIntents({journal, readSnapshot = null, fetchFn} = {}) {
-        const directory = this.getDataDir();
-
-        return retainLifecycleIntents({
-            fetchFn,
-            journal,
-            persistMetadata: ({provedUpdates, retainedIds}) => {
-                if (this.getDataDir() !== directory) return;
-                using mutation = this.acquireRegistryMutation('retainPublicationLifecycleIntents');
-                const nextAgents = new Map(this.agents);
-                for (const [seatId, agent] of nextAgents) {
-                    const proved = agent.bindingIncarnation ? provedUpdates.get(agent.bindingIncarnation) : null;
-                    if (proved && !agent.publicationSubject) {
-                        nextAgents.set(seatId, {...agent, publicationSubject: proved});
-                    }
-                }
-                const nextTransitions = this.publicationTransitions.map(item => {
-                    const proved     = provedUpdates.get(item.incarnation) ?? null;
-                    const retainedId = retainedIds.get(item.id) ?? null;
-                    if ((proved && !item.subject) || (retainedId && !item.retainedOperationId)) {
-                        return {
-                            ...item,
-                            ...(proved && !item.subject ? {subject: proved} : {}),
-                            ...(retainedId && !item.retainedOperationId ? {retainedOperationId: retainedId} : {})
-                        };
-                    }
-                    return item;
-                });
-                const nextPending = this.pendingRemovals.map(item => {
-                    const proved = provedUpdates.get(item.incarnation) ?? null;
-                    return proved && !item.subject ? {...item, subject: proved} : item;
-                });
-                this.writeRegistry(nextAgents, mutation, {pendingRemovals: nextPending, transitions: nextTransitions});
-                this.agents                 = nextAgents;
-                this.publicationTransitions = nextTransitions;
-                this.pendingRemovals        = nextPending;
-            },
-            readForgeSubject: readSeatForgeSubject,
-            readSnapshot,
-            readState       : () => {
-                try {
-                    using lease = this.acquireRegistryLease();
-                    const definitions = this.readRegistry(true);
-                    if (this.registryUnreadable) return {state: 'unavailable', code: 'registry-unavailable'};
-                    const transitions = structuredClone(this.publicationTransitions);
-                    const credentials = this.readCredentials();
-                    lease.assertCurrent();
-                    return {credentials, definitions, state: 'available', transitions};
-                } catch {
-                    return {state: 'unavailable', code: 'registry-unavailable'};
-                }
-            },
-            resolveAccount: forgeAccount
-        });
     }
 
     /**
@@ -1813,9 +1343,7 @@ class FleetRegistryService extends Base {
     readRegistry(requireTable = false) {
         const file = this.registryPath();
 
-        this.registryUnreadable     = null;
-        this.publicationTransitions = [];
-        this.pendingRemovals        = [];
+        this.registryUnreadable = null;
 
         if (!fs.existsSync(file)) {
             if (requireTable) this.registryUnreadable = 'the seat registry is missing';
@@ -1840,14 +1368,6 @@ class FleetRegistryService extends Base {
             return new Map();
         }
 
-        const pendingTables = parseRegistryPendingTables(data);
-        if (!pendingTables.ok) {
-            this.registryUnreadable = pendingTables.reason;
-            return new Map();
-        }
-        this.publicationTransitions = pendingTables.transitions;
-        this.pendingRemovals        = pendingTables.pendingRemovals;
-
         return new Map(Object.entries(data.agents || {}))
     }
 
@@ -1855,35 +1375,28 @@ class FleetRegistryService extends Base {
      * Persist the in-memory registry to `registry.json` (no secrets).
      * @param {Map<String, Object>} agents
      * @param {Object} lease
-     * @param {Object} [options]
-     * @param {Object[]} [options.transitions=this.publicationTransitions]
-     * @param {Object[]} [options.pendingRemovals=this.pendingRemovals]
      * @private
      */
-    writeRegistry(agents, lease, {transitions = this.publicationTransitions, pendingRemovals = this.pendingRemovals} = {}) {
+    writeRegistry(agents, lease) {
         lease.assertCurrent();
-        const payload = {
-            agents: Object.fromEntries(agents),
-            ...(transitions.length ? {publicationTransitions: transitions} : {}),
-            ...(pendingRemovals.length ? {pendingRemovals} : {})
-        };
+        const payload = {agents: Object.fromEntries(agents)};
 
         writeFileAtomicSync(this.registryPath(), JSON.stringify(payload, null, 2))
     }
 
-    /** @summary Shares exclusion among the plane registry, its local administration CLI and baseline capture. */
+    /** @summary Shares exclusion among the plane registry and its local administration CLI. */
     acquireRegistryLease() {
         const lease = holdFileLease({directory: fs.realpathSync(this.getDataDir()),
             filename: 'registry-mutation.lock', owner: 'fleet-registry'});
         return {assertCurrent: lease.assertCurrent, [Symbol.dispose]: lease.release};
     }
 
-    /** @summary Refreshes a writer's state under the same lease used by the baseline's final capture. */
+    /** @summary Refreshes a writer's state under the registry mutation lease. */
     acquireRegistryMutation(operation) {
         this.ensureDataDir();
         const lease = this.acquireRegistryLease();
         try {
-            const dir      = this.getDataDir(), stamp = this.publicationCensusStamp();
+            const dir      = this.getDataDir(), stamp = this.registryFileStamp();
             const existing = stamp.some(Boolean) || (this.loadedDir === dir && this.agents.size > 0);
             this.agents = this.readRegistry(existing);
             this.loadedDir = dir;
@@ -1902,46 +1415,13 @@ class FleetRegistryService extends Base {
     }
 
     /** @summary Identifies each durable registry and credential file generation, including an atomic replace. */
-    publicationCensusStamp() {
+    registryFileStamp() {
         return [this.registryPath(), this.credentialsPath()].map(file => {
             const stat = fs.lstatSync(file, {bigint: true, throwIfNoEntry: false});
             if (!stat) return null;
-            if (!stat.isFile()) throw new Error('FleetRegistryService: census file custody unavailable.');
-            return CENSUS_STAMP_FIELDS.map(field => stat[field]);
+            if (!stat.isFile()) throw new Error('FleetRegistryService: registry file custody unavailable.');
+            return REGISTRY_STAMP_FIELDS.map(field => stat[field]);
         });
-    }
-
-    /** @summary Reads every current, locally authoritative definition along with its own forge credential. */
-    readPublicationCensus() {
-        try {
-            using lease = this.acquireRegistryLease();
-            const stamp = this.publicationCensusStamp(), definitions = this.readRegistry(true);
-            if (!stamp[0] || this.registryUnreadable) return {state: 'unavailable', code: 'registry-unavailable'};
-
-            const entries = [...definitions].sort(([a], [b]) => Number(a > b) - Number(a < b));
-            const limit   = IDENTITY_PUBLICATION_LIMITS.baselineBindings;
-            if (entries.length > limit) return censusRefusal('baseline-capacity-exceeded', entries.length, entries[limit][0], limit);
-
-            const credentials = this.readCredentialsForMutation(), rows = [];
-            for (const [index, [seatId, agent]] of entries.entries()) {
-                if (!isIdentityPublicationIdentifier(seatId) || agent?.id !== seatId ||
-                    typeof agent.githubUsername !== 'string' || !agent.githubUsername.trim()) {
-                    return censusRefusal('baseline-definition-invalid', entries.length, seatId, index);
-                }
-                let account;
-                try { account = forgeAccount(agent.forge ?? 'github', agent.forgeHost); }
-                catch { return censusRefusal('baseline-definition-invalid', entries.length, seatId); }
-                const credential = credentials[seatId];
-                if (typeof credential !== 'string' || !credential.trim()) {
-                    return censusRefusal('baseline-subject-unavailable', entries.length, seatId);
-                }
-                rows.push({seatId, agent: {...agent, ...account}, credential: credential.trim()});
-            }
-            lease.assertCurrent();
-            return {state: 'available', rows, stamp};
-        } catch {
-            return {state: 'unavailable', code: 'registry-unavailable'};
-        }
     }
 
     /**

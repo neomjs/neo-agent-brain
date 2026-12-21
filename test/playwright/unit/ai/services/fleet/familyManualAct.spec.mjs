@@ -227,7 +227,6 @@ test.describe('familyManualAct — Option D tenant-roster seat-family Detail and
         fs.writeFileSync(rosterPath, JSON.stringify({version: 1, seats: []}, null, 2) + '\n', {mode: 0o600});
 
         savedState = {
-            bridgeAdmitted       : FleetControlBridge.admittedBindingReader,
             bridgeDeploymentState: FleetControlBridge.deploymentStateSource,
             bridgeHandler        : FleetControlBridge.manualFamilyActHandler,
             bridgeManager        : FleetControlBridge.manager,
@@ -246,7 +245,6 @@ test.describe('familyManualAct — Option D tenant-roster seat-family Detail and
         FleetRegistryService.loadedDir            = null;
         SeatOperatorRegistryService.dataDir       = fleetDir;
         ForgeConnectionRegistryService.dataDir    = fleetDir;
-        FleetControlBridge.admittedBindingReader  = null;
         FleetControlBridge.deploymentStateSource  = null;
         FleetControlBridge.manualFamilyActHandler = null;
         FleetControlBridge.manager                = null;
@@ -256,7 +254,6 @@ test.describe('familyManualAct — Option D tenant-roster seat-family Detail and
 
     test.afterEach(() => {
         globalThis.fetch                          = nativeFetch;
-        FleetControlBridge.admittedBindingReader  = savedState.bridgeAdmitted;
         FleetControlBridge.deploymentStateSource  = savedState.bridgeDeploymentState;
         FleetControlBridge.manualFamilyActHandler = savedState.bridgeHandler;
         FleetControlBridge.manager                = savedState.bridgeManager;

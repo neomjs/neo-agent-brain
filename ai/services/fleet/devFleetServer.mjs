@@ -74,7 +74,6 @@ import {FORGE_PAT_BEARER_CLASSES,
         assertFleetPlaneBearerClass,
         assertFleetViewerMcAuthorizationClass,
         declaresFleetPlaneBearer}                                         from './fleetServer.mjs';
-import {assertNonComposedFleetHasNoPublicationCustody}     from './familyPublicationIssuer.mjs';
 import {assertLoopbackPlaneBase}                           from './loopbackPlaneIngress.mjs';
 import {createOwnModeSeatTokenProvisioner}                 from './ownModeSeatTokenProvisioner.mjs';
 import {openPlaneCredentialChannel, planeCredentialAnswer} from './planeCredentialChannel.mjs';
@@ -173,7 +172,7 @@ export function formatPlaneModeRefusedLine({planeBase, admission, credentialSour
 
 const ROSTER_MUTATION_METHODS = new Set([
     'adoptAgent', 'configureAgent', 'connectTenant', 'defineAgent', 'prepareRepos',
-    'reconcileFleetRegistration', 'releaseAgent', 'removeAgent', 'removeRepoCheckout', 'replaceSeatCredential',
+    'releaseAgent', 'removeAgent', 'removeRepoCheckout', 'replaceSeatCredential',
     'restartAgent', 'setAvatar', 'setPlaneCredential', 'setRepo', 'setRepos',
     'setSeatSleep', 'skipAgentDependencies', 'startAgent', 'stopAgent'
 ]);
@@ -303,9 +302,6 @@ export function createPresenceStateOptions({readPresence, emitTopic}) {
  * @private
  */
 async function boot() {
-    // Only composed Fleet (`fleetServer.mjs`) may hold class-9 family-publication signing custody.
-    assertNonComposedFleetHasNoPublicationCustody({aiConfig: AiConfig});
-
     const runtimeBindStartedAt = Date.now();
     const runtime              = await bindCurrentRuntime({
         args          : process.argv.slice(2),
@@ -616,17 +612,6 @@ async function boot() {
         lifecycle.readStartBindingTarget = agentId => {
             const binding = seatPlaneRegistry.resolveSeatPlaneCredential({planeBase, agentId});
             return binding ? {planeId: binding.plane.id, dataRoot: binding.plane.dataRoot} : null;
-        };
-        const launchAdmission = lifecycle.getLaunchAdmission();
-        launchAdmission.readAdmittedBinding = async reference => {
-            const client = FleetControlBridge.planeFleet;
-            const local  = lifecycle.readStartBindingIdentity(reference.seatId);
-            if (local.planeIncarnation !== reference.incarnation) throw new Error('The local seat registration changed.');
-            lifecycle.assertStartBindingCurrent(reference.seatId, {local, reference});
-            const observation = await client.readAdmittedBinding(reference);
-            lifecycle.assertStartBindingCurrent(reference.seatId, {local, reference});
-            if (client !== FleetControlBridge.planeFleet) throw new Error('Fleet credential changed during the binding observation.');
-            return observation;
         };
 
         FleetManager.wakeStateOptions = {

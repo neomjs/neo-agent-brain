@@ -10,8 +10,6 @@ import Base                                                                     
 import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                             from '../../../src/fleet/contract/mcpServers.mjs';
 import {listHarnessTypes, resolveHarnessSeatSettings}                                             from '../../../src/fleet/contract/harnessTypes.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                                   from './mcpServers.mjs';
-import {admittedBindingError, admittedBindingStatus, normalizeAdmittedBindingReference}           from './familyAdmittedBindingContract.mjs';
-import {isIdentityPublicationIdentifier}                                                          from '../shared/identityPublicationOperation.mjs';
 import {normalizeExpectedPlaneTarget}                                                             from './mcpWireParsing.mjs';
 import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}                               from './operatorPresenceRecord.mjs';
 import {deriveAgentInstanceHome}                                                                  from './deriveAgentInstanceHome.mjs';
@@ -821,88 +819,6 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * @summary Proves the exact admitted binding of the registry seat being started. The registered
-     * attempt keeps its original local definition and reference through preparation and the final check.
-     * @param {String} id Registry seat id.
-     * @param {Object} [options]
-     * @param {AbortSignal|null} [options.startSignal] Existing lifecycle attempt, required for Start.
-     * @param {Object|null} [options.agent] The registry snapshot the provisioner started preparing.
-     * @param {Boolean} [options.allowFirstPlaneBind] Let provisioning establish the ordinary seat credential binding before verification.
-     * @param {Object|null} [options.expected] Exact binding and local identity held by a managed Restart before Stop.
-     * @returns {Promise<Object|null>} Frozen reference and local identity, or null until the supported first plane bind.
-     */
-    async verifyStartBinding(id, {startSignal = null, agent = null, allowFirstPlaneBind = false, expected = null} = {}) {
-        const issuer = this.getLaunchAdmission();
-        if (!issuer.requireAdmittedBinding) return null;
-
-        startSignal?.throwIfAborted();
-        const registry = this.getRegistry(),
-              attempt  = startSignal ? this.pendingStarts.get(id)?.get(startSignal) : null,
-              local    = this.readStartBindingIdentity(id);
-        if ((startSignal && !attempt) || (agent && !isDeepStrictEqual(local, startBindingIdentity(agent))) ||
-            attempt?.bindingIdentity && !isDeepStrictEqual(local, attempt.bindingIdentity) ||
-            expected && !isDeepStrictEqual(local, expected.local)) throw admittedBindingError('changed');
-        if (attempt) attempt.bindingIdentity = local;
-
-        const target = normalizeExpectedPlaneTarget(this.readStartBindingTarget?.(id));
-        if (!target) {
-            if (allowFirstPlaneBind && attempt && !attempt.verifiedBinding && !expected) return null;
-            throw admittedBindingError('missing');
-        }
-
-        const prior = attempt?.verifiedBinding ?? expected;
-        if (prior && !isDeepStrictEqual(target, prior.reference.target)) throw admittedBindingError('changed');
-
-        let reference = prior?.reference;
-        if (!reference) {
-            const captured = await registry.captureSeatPublicationSubject(id);
-            startSignal?.throwIfAborted();
-            if (captured?.state !== 'available' || !captured.subject) throw admittedBindingError('unavailable');
-            const {authProvider, providerBaseUrl, providerUserId} = captured.subject;
-            reference = normalizeAdmittedBindingReference({
-                seatId         : id, target, incarnation: local.planeIncarnation,
-                providerSubject: {authProvider, providerBaseUrl, providerUserId}
-            });
-            if (!reference) throw admittedBindingError('missing');
-        }
-
-        const proof = Object.freeze({local, reference});
-        this.assertStartBindingCurrent(id, proof);
-        const observation = await issuer.observeAdmittedBinding(reference);
-        startSignal?.throwIfAborted();
-        this.assertStartBindingCurrent(id, proof);
-        const status = admittedBindingStatus(observation, attempt?.verifiedBinding?.floor ?? prior?.floor);
-        if (status !== 'admitted') throw admittedBindingError(status);
-        const verified = Object.freeze({...proof, floor: observation.floor});
-        if (attempt) attempt.verifiedBinding = verified;
-        return verified;
-    }
-
-    /** @summary Reads the underlying registry identity, excluding a seat with pending local removal. @protected */
-    readStartBindingIdentity(id) {
-        const registry = this.getRegistry(),
-              local    = startBindingIdentity(registry.getDefinition(id));
-        if (!isIdentityPublicationIdentifier(local?.incarnation) ||
-            !isIdentityPublicationIdentifier(local?.planeIncarnation)) throw admittedBindingError('missing');
-        if (registry.getPendingRemovals().some(removal => removal.seatId === id && removal.incarnation === local.incarnation)) {
-            throw admittedBindingError('pending');
-        }
-        return local;
-    }
-
-    /** @summary Synchronously fences an observation against the current local birth, subject and target. @protected */
-    assertStartBindingCurrent(id, {local, reference}) {
-        if (!isDeepStrictEqual(local, this.readStartBindingIdentity(id)) ||
-            !isDeepStrictEqual(reference.target, normalizeExpectedPlaneTarget(this.readStartBindingTarget?.(id)))) {
-            throw admittedBindingError('changed');
-        }
-        const subject = this.getRegistry().getDefinition(id)?.publicationSubject;
-        if (subject?.authProvider !== reference.providerSubject.authProvider ||
-            subject.providerBaseUrl !== reference.providerSubject.providerBaseUrl ||
-            subject.providerUserId !== reference.providerSubject.providerUserId) throw admittedBindingError('changed');
-    }
-
-    /**
      * @summary One pending Start's Skip fence: {@link skipDependencies} aborts it, which ends that attempt's dependency
      * install and lets its launch go on.
      * @param {String} id Seat id.
@@ -1018,23 +934,6 @@ class FleetLifecycleService extends Base {
      * @returns {Object|Promise<Object>} status (see {@link status}); the trusted Antigravity binding path and Codex Desktop helper re-proof are async.
      */
     start(id, opts = {}) {
-        return this.getLaunchAdmission().requireAdmittedBinding && !opts.startSignal
-            ? this.startRegistered(id, opts) : this.startSeat(id, opts);
-    }
-
-    /** @summary Registers a direct checkout Start so Stop also cancels it while waiting or retrying cleanup. @protected */
-    async startRegistered(id, opts, expected = null) {
-        const startSignal = this.beginStart(id);
-        try {
-            if (expected) await this.verifyStartBinding(id, {startSignal, expected});
-            return await this.startSeat(id, {...opts, startSignal});
-        } finally {
-            this.finishStart(id, startSignal);
-        }
-    }
-
-    /** @summary Resolves and spawns one Start after matching its proof to the lifecycle-owned attempt. @protected */
-    startSeat(id, opts, bindingProof = null) {
         const bindAntigravityProject = opts.bindAntigravityProject ?? null;
         if (bindAntigravityProject !== null && typeof bindAntigravityProject !== 'function') {
             throw new Error('FleetLifecycleService.start: Antigravity project binding callback is invalid.')
@@ -1051,7 +950,6 @@ class FleetLifecycleService extends Base {
             return this.status(id)
         }
         if (this.getLaunchAdmission().journalFailed) throw new Error('Fleet Start refused: runtime custody is frozen.');
-        this.assertNoPendingRemoval(id);
 
         if (this.installedRuntime && !opts.runtimeGeneration) {
             throw new Error('Fleet Start refused: a packaged Start requires its prepared runtime.');
@@ -1107,13 +1005,6 @@ class FleetLifecycleService extends Base {
         // override — reads through the registry's definition surface instead.
         const agent = this.getRegistry().getDefinition(id);
         if (!agent) throw new Error(`FleetLifecycleService.start: unknown agent '${id}'.`);
-
-        if (this.getLaunchAdmission().requireAdmittedBinding && !bindingProof) {
-            return this.verifyStartBinding(id, {agent, startSignal: opts.startSignal}).then(proof => this.startSeat(id, opts, proof), error => {
-                if (opts.startSignal?.aborted) return this.canceledStart(id);
-                throw error;
-            });
-        }
 
         const resolvedMcpTarget = Object.hasOwn(opts, 'resolvedMcpTarget')
             ? normalizeExpectedPlaneTarget(opts.resolvedMcpTarget) : null;
@@ -1417,11 +1308,6 @@ class FleetLifecycleService extends Base {
             if (preset.status !== 'unchanged') {
                 console.info(`[FleetLifecycleService] seat '${id}' session preset ${preset.status} for '${preset.cwd}'.`);
             }
-        }
-
-        if (bindingProof) {
-            if (this.pendingStarts.get(id)?.get(opts.startSignal)?.verifiedBinding !== bindingProof) throw admittedBindingError('changed');
-            this.assertStartBindingCurrent(id, bindingProof);
         }
 
         let child;
@@ -1799,54 +1685,6 @@ class FleetLifecycleService extends Base {
         throw error
     }
 
-    /** @summary A pending removal fences every new Start, including service paths without a plane relay. */
-    assertNoPendingRemoval(id) {
-        if (this.getRegistry().getPendingRemovals?.().some(removal => removal.seatId === id)) {
-            throw admittedBindingError('pending');
-        }
-    }
-
-    /**
-     * @summary Stop the exact registered incarnation for one pending removal. Keep the original process
-     * observation bound to the completion while the caller proves and retains its publication subject.
-     * @param {Object} removal Registry-owned pending removal.
-     * @returns {Promise<{result: Readonly<Object>, assertCurrent: Function}>} A completed, locally verified Stop.
-     */
-    async stopForRemoval(removal) {
-        const {seatId, incarnation, removalId} = removal,
-              registry                         = this.getRegistry(),
-              refusal                          = () => new Error(`FleetManager.removeAgent: cleanup failed for agent '${seatId}'; refusing to deregister without the exact completed Stop.`),
-              assertPending                    = () => {
-                  const current = registry.getDefinition(seatId);
-                  if (current?.bindingIncarnation !== incarnation || !registry.getPendingRemovals().some(row =>
-                      row.seatId === seatId && row.incarnation === incarnation && row.removalId === removalId)) throw refusal();
-              };
-
-        assertPending();
-        this.adoptLeasedSeats();
-        const record = this.processes.get(seatId);
-        this.refreshInvalidSeatLease(record);
-        if (record?.cleanupObservationUnknown ||
-            (record?.bindingIncarnation && record.bindingIncarnation !== incarnation) ||
-            (record?.state === 'running' && record.bindingIncarnation !== incarnation)) throw refusal();
-
-        const stopped = await this.stop(seatId);
-        if (stopped.id !== seatId || stopped.state !== 'stopped' || stopped.cleanupUnresolved) throw refusal();
-
-        const assertCurrent = () => {
-            assertPending();
-            const current = this.processes.get(seatId);
-            if (current !== record || current && (current.state !== 'stopped' || current.child ||
-                current.ownershipUnresolved || current.cleanupUnresolved || current.cleanupObservationUnknown)) throw refusal();
-        };
-        assertCurrent();
-
-        return {
-            assertCurrent,
-            result: Object.freeze({seatId, incarnation, removalId, outcome: 'removed', completedAt: Date.now(), cleanupUnresolved: false})
-        };
-    }
-
     /**
      * @summary Cancel pending Starts immediately, then gracefully stop an existing process:
      * `SIGTERM`, then `SIGKILL` after `sigkillTimeoutMs`.
@@ -1970,17 +1808,15 @@ class FleetLifecycleService extends Base {
      */
     async restart(id) {
         if (this.installedRuntime) throw new Error('Fleet restart refused: a packaged seat requires a prepared managed restart.');
-        const guarded  = this.getLaunchAdmission().requireAdmittedBinding;
-        const binding  = guarded ? await this.verifyStartBinding(id) : null;
         const priorCwd = this.processes.get(id)?.cwd ?? null;
         const stopped  = await this.stop(id);
 
-        if (stopped.cleanupUnresolved || (guarded && stopped.state !== 'stopped')) {
+        if (stopped.cleanupUnresolved) {
             throw new Error(`FleetLifecycleService.restart: cleanup failed for agent '${id}'; refusing to spawn a replacement over ambiguous residual processes.`);
         }
 
         const opts = priorCwd != null ? {cwd: priorCwd} : {};
-        return binding ? this.startRegistered(id, opts, binding) : this.start(id, opts);
+        return this.start(id, opts);
     }
 
     /**
@@ -4690,17 +4526,6 @@ class FleetLifecycleService extends Base {
 
         return null;
     }
-}
-
-/** @summary Selects the exact local birth and remote registration the Start is preparing. */
-function startBindingIdentity(agent) {
-    return agent ? Object.freeze({
-        incarnation     : agent.bindingIncarnation,
-        planeIncarnation: agent.planeBindingIncarnation,
-        login           : agent.githubUsername,
-        forge           : agent.forge,
-        forgeHost       : agent.forgeHost
-    }) : null;
 }
 
 export default Neo.setupClass(FleetLifecycleService);

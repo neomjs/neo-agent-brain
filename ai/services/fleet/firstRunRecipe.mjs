@@ -497,43 +497,6 @@ function evaluateDone(step, read, {steps, record, bound, observers, observedAt})
         return status(step, STEP_STATUSES.failed, read.value.reason, {observedAt});
     }
 
-    if (bound && record?.class9?.failure) {
-        const
-            value         = read.ok ? (read.value ?? {}) : {},
-            at            = value.at ? `witnessed at ${value.at}; ` : '',
-            failureReason = record.class9.failure.reason
-                ?? `family publication trust provisioning stopped (${record.class9.failure.state ?? 'refused'}: ${record.class9.failure.code ?? 'unknown'})`;
-
-        return status(
-            step,
-            STEP_STATUSES.failed,
-            `${at}${failureReason}`,
-            {observedAt, ...(value.at ? {witnessedAt: value.at} : {})}
-        );
-    }
-
-    if (bound && record?.class9?.current && record.class9.current.consume?.outcome !== 'consumed') {
-        const
-            current      = record.class9.current,
-            value        = read.ok ? (read.value ?? {}) : {},
-            at           = value.at ? `witnessed at ${value.at}; ` : '',
-            failedStage  = [current.reserve, current.generate, current.consume].find(stage => stage?.outcome === 'failed'),
-            pendingStage = current.consume
-                ? `consume (${current.consume.outcome ?? 'dispatched'})`
-                : current.generate
-                    ? `generate (${current.generate.outcome ?? 'dispatched'})`
-                    : `reserve (${current.reserve?.outcome ?? 'dispatched'})`;
-
-        return status(
-            step,
-            failedStage ? STEP_STATUSES.failed : STEP_STATUSES.reconcileRequired,
-            failedStage
-                ? `${at}family publication trust provisioning failed at ${pendingStage} (${failedStage.failureCode ?? 'unknown'})`
-                : `${at}family publication trust provisioning interrupted before bound completion at ${pendingStage}`,
-            {observedAt, ...(value.at ? {witnessedAt: value.at} : {})}
-        );
-    }
-
     if (!read.ok) {
         return status(step, STEP_STATUSES.unknown, read.reason, {observedAt});
     }

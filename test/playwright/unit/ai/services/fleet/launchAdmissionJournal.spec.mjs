@@ -5,7 +5,7 @@ import path                                                                     
 import {spawn}                                                                                                                               from 'node:child_process';
 import {once}                                                                                                                                from 'node:events';
 import {holdLaunchAdmissionHandoff, holdLaunchAdmissionVacancy, isAdmissionSnapshot, openLaunchAdmissionJournal, readLaunchAdmissionJournal} from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
-import {ADMISSION_SNAPSHOT_VERSION, isRuntimeReferenceSnapshot}                                                                      from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
+import {ADMISSION_SNAPSHOT_VERSION, isRuntimeReferenceSnapshot}                                                                              from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
 import {writeFileAtomicSync}                                                                                                                 from '../../../../../../ai/services/shared/atomicFileWrite.mjs';
 import {acquireFileLease}                                                                                                                    from '../../../../../../ai/daemons/shared/fileLease.mjs';
 
@@ -17,11 +17,18 @@ const origin        = 'http://127.0.0.1:47123';
 test('legacy snapshots remain recoverable but only the guarded producer version authorizes retirement', () => {
     const legacy  = {version: 6, generations: [], seats: []};
     const guarded = {...legacy, version: 7};
+    const v8      = {...legacy, version: 8};
     const current = {...legacy, version: ADMISSION_SNAPSHOT_VERSION};
+    expect(ADMISSION_SNAPSHOT_VERSION).toBe(9);
     expect(isAdmissionSnapshot(legacy)).toBe(true);
+    expect(isAdmissionSnapshot(guarded)).toBe(true);
+    expect(isAdmissionSnapshot(v8)).toBe(true);
+    expect(isAdmissionSnapshot(current)).toBe(true);
     expect(isRuntimeReferenceSnapshot(legacy)).toBe(false);
     expect(isRuntimeReferenceSnapshot(guarded)).toBe(true);
+    expect(isRuntimeReferenceSnapshot(v8)).toBe(true);
     expect(isRuntimeReferenceSnapshot(current)).toBe(true);
+    expect(isAdmissionSnapshot({...current, version: 5})).toBe(false);
     expect(isAdmissionSnapshot({...current, version: ADMISSION_SNAPSHOT_VERSION + 1})).toBe(false);
     const old = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: legacy});
     old.handoff(legacy);
@@ -29,6 +36,223 @@ test('legacy snapshots remain recoverable but only the guarded producer version 
     expect(next.previous.snapshot).toEqual(legacy);
     next.write(current);
     expect(isRuntimeReferenceSnapshot(readLaunchAdmissionJournal({directory: root}).state.snapshot)).toBe(true);
+});
+
+/** @summary Fixed valid runtime pin for v8 upgrade-migration controls. */
+function runtimePin(letter = 'a') {
+    const id = letter.repeat(64), directory = `/runtime/${id}`;
+    return {
+        id, directory, payloadDigest: 'b'.repeat(64),
+        runtimeRoot: `${directory}/host.runtime/organism`,
+        executable : `${directory}/host.runtime/node`
+    };
+}
+
+/** @summary Fixed valid legacy v8 generation row covering both null and populated admitted-binding shapes. */
+function v8Generation({agentId, state, reason = null, binding = null, floor = null, runtime = runtimePin('a')}) {
+    return {
+        id                : `gen-${agentId}`,
+        agentId,
+        identity          : 'neo-gpt-euclid',
+        state,
+        reason,
+        reservedAt        : '2026-12-21T16:00:00.000Z',
+        activatedAt       : state === 'active' ? '2026-12-21T16:00:01.000Z' : null,
+        revokedAt         : state === 'revoked' ? '2026-12-21T16:05:00.000Z' : null,
+        definitionHash    : 'c'.repeat(64),
+        runtime,
+        credentialBindings: {},
+        residentBindings  : {},
+        servers           : [{
+            key           : 'github-workflow',
+            grantId       : `grant-${agentId}`,
+            state         : state === 'revoked' ? 'revoked' : 'active',
+            reason,
+            capabilityHash: 'd'.repeat(64)
+        }],
+        admittedBinding     : binding,
+        admittedBindingFloor: floor
+    };
+}
+
+/** @summary Fixed valid legacy v8 admittedBinding reference for strict codec controls. */
+function v8Binding(seatId = 'active-seat') {
+    return {
+        seatId,
+        incarnation    : 'incarnation-1',
+        target         : {planeId: 'plane-alpha', dataRoot: '/var/lib/neo-plane'},
+        providerSubject: {
+            authProvider   : 'github',
+            providerBaseUrl: 'https://api.github.com',
+            providerUserId : '12345'
+        }
+    };
+}
+
+test('empty v8 handoff migrates cleanly across read, hold, open, write, handoff, and reopen', () => {
+    const emptyV8 = {version: 8, generations: [], seats: []};
+    const emptyV9 = {version: ADMISSION_SNAPSHOT_VERSION, generations: [], seats: []};
+    const old     = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV8});
+    old.handoff(emptyV8, origin);
+
+    const observed = readLaunchAdmissionJournal({directory: root});
+    expect(observed).toMatchObject({handoffProved: true, reason: null, state: {origin, snapshot: emptyV8}});
+    expect(isRuntimeReferenceSnapshot(observed.state.snapshot)).toBe(true);
+
+    const guard = holdLaunchAdmissionHandoff({
+        directory: root,
+        expected : {issuer: observed.state.issuer, epoch: observed.state.epoch}
+    });
+    try {
+        expect(guard.evidence.handoffProved).toBe(true);
+        guard.assertCurrent();
+    } finally { expect(guard.release()).toBe(true); }
+
+    const next = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV9});
+    expect(next.previous).toEqual({handoffProved: true, reason: null, origin, snapshot: emptyV8});
+    expect(fs.readJsonSync(path.join(root, 'fence.json')).epoch).toBe(observed.fence.epoch + 1);
+    next.write(emptyV9, origin);
+    next.handoff(emptyV9, origin);
+
+    const reopened = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV9});
+    expect(reopened.previous).toEqual({handoffProved: true, reason: null, origin, snapshot: emptyV9});
+    expect(fs.readJsonSync(path.join(root, 'fence.json')).epoch).toBe(observed.fence.epoch + 2);
+});
+
+test('populated v8 handoff preserves runtime pins, revocations, and fences across migration and replay', () => {
+    const revokedPin  = runtimePin('a');
+    const activePin   = runtimePin('e');
+    const populatedV8 = {
+        version    : 8,
+        seats      : [],
+        generations: [
+            v8Generation({agentId: 'revoked-seat', state: 'revoked', reason: 'stop-requested', runtime: revokedPin}),
+            v8Generation({
+                agentId: 'active-seat', state: 'active', runtime: activePin,
+                binding: v8Binding('active-seat'), floor: {membership: 2, plane: 3}
+            })
+        ]
+    };
+    const migratedV9 = {
+        version    : ADMISSION_SNAPSHOT_VERSION,
+        seats      : [],
+        generations: populatedV8.generations.map(({admittedBinding: _b, admittedBindingFloor: _f, ...core}) => core)
+    };
+    const emptyV9 = {version: ADMISSION_SNAPSHOT_VERSION, generations: [], seats: []};
+
+    const old = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: populatedV8});
+    old.handoff(populatedV8, origin);
+    const sealedBytes = fs.readFileSync(path.join(root, 'issuer.json'));
+
+    const observed = readLaunchAdmissionJournal({directory: root});
+    expect(observed.handoffProved).toBe(true);
+    expect(isRuntimeReferenceSnapshot(observed.state.snapshot)).toBe(true);
+
+    const guard = holdLaunchAdmissionHandoff({
+        directory: root,
+        expected : {issuer: observed.state.issuer, epoch: observed.state.epoch}
+    });
+    try {
+        expect(guard.evidence.state.snapshot).toEqual(populatedV8);
+        guard.assertCurrent();
+    } finally { expect(guard.release()).toBe(true); }
+
+    const next = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV9});
+    expect(next.previous).toEqual({handoffProved: true, reason: null, origin, snapshot: populatedV8});
+    next.write(migratedV9, origin);
+    next.handoff(migratedV9, origin);
+
+    const reopened = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV9});
+    expect(reopened.previous).toEqual({handoffProved: true, reason: null, origin, snapshot: migratedV9});
+    expect(reopened.previous.snapshot.generations.map(row => [row.agentId, row.state, row.reason, row.runtime.id])).toEqual([
+        ['revoked-seat', 'revoked', 'stop-requested', revokedPin.id],
+        ['active-seat', 'active', null, activePin.id]
+    ]);
+    expect(reopened.previous.snapshot.generations.every(row => !('admittedBinding' in row) && !('admittedBindingFloor' in row))).toBe(true);
+    reopened.close();
+
+    // Replaying the original sealed v8 issuer bytes against the consumed fence never regains handoff authority.
+    fs.writeFileSync(path.join(root, 'issuer.json'), sealedBytes, {mode: 0o600});
+    expect(readLaunchAdmissionJournal({directory: root})).toMatchObject({handoffProved: false, reason: 'handoff-replayed'});
+    expect(() => holdLaunchAdmissionHandoff({directory: root})).toThrow(/handoff-incomplete/);
+    expect(open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV9}).previous)
+        .toMatchObject({handoffProved: false, reason: 'handoff-replayed', snapshot: populatedV8});
+});
+
+test('unclean v8 exit refuses update hold and preserves runtime pins and revocations without recovery authority', () => {
+    const populatedV8 = {
+        version    : 8,
+        seats      : [],
+        generations: [
+            v8Generation({agentId: 'revoked-seat', state: 'revoked', reason: 'stop-requested', runtime: runtimePin('a')}),
+            v8Generation({
+                agentId: 'active-seat', state: 'active', runtime: runtimePin('e'),
+                binding: v8Binding('active-seat'), floor: {membership: 1, plane: 1}
+            })
+        ]
+    };
+    const emptyV9 = {version: ADMISSION_SNAPSHOT_VERSION, generations: [], seats: []};
+
+    const old = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: populatedV8});
+    old.write(populatedV8, origin);
+    old.close();
+
+    expect(readLaunchAdmissionJournal({directory: root})).toMatchObject({handoffProved: false, reason: 'handoff-not-completed'});
+    expect(() => holdLaunchAdmissionHandoff({directory: root})).toThrow(/handoff-incomplete/);
+    const next = open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: emptyV9});
+    expect(next.previous).toEqual({handoffProved: false, reason: 'unclean-issuer-exit', origin, snapshot: populatedV8});
+});
+
+test('strict v8 codec rejects malformed bindings, floor violations, version-shape mismatches, and unknown versions', () => {
+    const validActive   = v8Generation({agentId: 'seat', state: 'active', binding: v8Binding('seat'), floor: {membership: 1, plane: 2}});
+    const validReserved = v8Generation({agentId: 'seat', state: 'reserved', binding: v8Binding('seat'), floor: null});
+    const validRevoked  = v8Generation({agentId: 'seat', state: 'revoked', reason: 'stop-requested', binding: null, floor: null});
+    const coreRow       = (({admittedBinding: _b, admittedBindingFloor: _f, ...core}) => core)(validRevoked);
+
+    expect(isAdmissionSnapshot({version: 8, seats: [], generations: [validActive]})).toBe(true);
+    expect(isAdmissionSnapshot({version: 8, seats: [], generations: [validReserved]})).toBe(true);
+    expect(isAdmissionSnapshot({version: 8, seats: [], generations: [validRevoked]})).toBe(true);
+
+    const invalidSnapshots = [
+        // v8 missing binding keys
+        {version: 8, seats: [], generations: [coreRow]},
+        // v8 null binding paired with non-null floor
+        {version: 8, seats: [], generations: [{...validRevoked, admittedBindingFloor: {membership: 1, plane: 1}}]},
+        // v8 active generation with non-null binding and null floor
+        {version: 8, seats: [], generations: [{...validActive, admittedBindingFloor: null}]},
+        // v8 mismatched binding seatId
+        {version: 8, seats: [], generations: [{...validActive, admittedBinding: v8Binding('other-seat')}]},
+        // v8 floor membership === 0 or plane < membership or extra key
+        {version: 8, seats: [], generations: [{...validActive, admittedBindingFloor: {membership: 0, plane: 1}}]},
+        {version: 8, seats: [], generations: [{...validActive, admittedBindingFloor: {membership: 3, plane: 2}}]},
+        {version: 8, seats: [], generations: [{...validActive, admittedBindingFloor: {membership: 1, plane: 1, extra: 1}}]},
+        // v8 malformed binding target or subject or extra key
+        {version: 8, seats: [], generations: [{...validActive, admittedBinding: {...v8Binding('seat'), target: {planeId: 'p', dataRoot: 'relative/path'}}}]},
+        {version: 8, seats: [], generations: [{...validActive, admittedBinding: {...v8Binding('seat'), incarnation: ''}}]},
+        {version: 8, seats: [], generations: [{...validActive, admittedBinding: {...v8Binding('seat'), providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com'}}}]},
+        {version: 8, seats: [], generations: [{...validActive, admittedBinding: {...v8Binding('seat'), extra: true}}]},
+        // v7 / v9 carrying retired v8 keys must refuse
+        {version: 7, seats: [], generations: [validRevoked]},
+        {version: ADMISSION_SNAPSHOT_VERSION, seats: [], generations: [validRevoked]},
+        // Unknown / future versions must refuse
+        {version: 5, seats: [], generations: []},
+        {version: ADMISSION_SNAPSHOT_VERSION + 1, seats: [], generations: []},
+        {version: 999, seats: [], generations: []}
+    ];
+    for (const bad of invalidSnapshots) {
+        expect(isAdmissionSnapshot(bad), JSON.stringify(bad)).toBe(false);
+    }
+
+    // Tampering a persisted v8 journal on disk refuses across read, hold, and open.
+    const validV8 = {version: 8, seats: [], generations: [validActive]};
+    open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: validV8}).handoff(validV8, origin);
+    const file  = path.join(root, 'issuer.json');
+    const saved = fs.readJsonSync(file);
+    fs.writeJsonSync(file, {...saved, snapshot: invalidSnapshots[2]}, {mode: 0o600});
+    expect(() => readLaunchAdmissionJournal({directory: root})).toThrow(/record-invalid/);
+    expect(() => holdLaunchAdmissionHandoff({directory: root})).toThrow(/record-invalid/);
+    expect(() => open({validateSnapshot: isAdmissionSnapshot, emptySnapshot: {version: ADMISSION_SNAPSHOT_VERSION, generations: [], seats: []}}))
+        .toThrow(/record-invalid/);
 });
 
 /** @summary A closed fixture schema; production supplies the issuer's non-secret record codec. */

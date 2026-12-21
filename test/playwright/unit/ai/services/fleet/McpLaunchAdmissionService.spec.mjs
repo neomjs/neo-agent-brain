@@ -31,8 +31,7 @@ import * as core       from 'neo.mjs/src/core/_export.mjs';
 import McpLaunchAdmissionService                                               from '../../../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
 import FleetTenantService                                                      from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
 import aiConfig                                                                from '../../../../../../ai/config.template.mjs';
-import {ADMISSION_SNAPSHOT_VERSION}                                             from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
-import {familyMembershipKey}                                                   from '../../../../../../ai/services/shared/identityPublicationKeys.mjs';
+import {ADMISSION_SNAPSHOT_VERSION, isRuntimeReferenceSnapshot}                from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
 import {writeFileAtomicSync}                                                   from '../../../../../../ai/services/shared/atomicFileWrite.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createResidentMcpInputOwner} from '../../../../../../ai/services/fleet/launchCredentialOwners.mjs';
 import {createManagedAgentWorkspacePlan}                                       from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
@@ -108,26 +107,6 @@ function seatDefinition(overrides = {}) {
     return {id: 'seat', githubUsername: LOGIN, harnessType: 'claude-desktop', launchOwner: 'fleet', mcpServers: null, ...overrides}
 }
 
-/** @summary Exact original binding held independently of a later publication read. */
-function bindingReference(dataRoot) {
-    return {
-        seatId: 'seat', incarnation: 'birth-one', target: {planeId: 'fixture-plane', dataRoot},
-        providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '101'}
-    };
-}
-
-/** @summary An admitted projection can name the original identity or a later incarnation. */
-function admittedProjection(reference, incarnation = reference.incarnation) {
-    const {seatId, target, providerSubject} = reference;
-    return {
-        binding: {
-            incarnation, providerSubject, seatId, admissionRevision: 3, admittedMembershipRevision: 4, planeRevision: 4,
-            bindingId: familyMembershipKey({incarnation, planeId: target.planeId, subject: providerSubject})
-        },
-        code: null, pending: null, seatId, status: 'admitted', target
-    };
-}
-
 /** @summary The bound plan preparation returns: tenant MC/KB on `url`, the rest resident under `root`. */
 function boundPlan({url = 'https://plane.example.test', root = '/installed/neo', matrix = {}} = {}) {
     const mcpMatrix = {'memory-core': true, 'knowledge-base': true, 'neural-link': true, 'github-workflow': true, 'gitlab-workflow': false, ...matrix};
@@ -180,8 +159,6 @@ test.beforeEach(() => {
     service.proofTimeoutMs   = 10000;
     service.continuityPhase = 'ready';
     service.handoffPromise = null;
-    service.readAdmittedBinding = null;
-    service.requireAdmittedBinding = false;
 });
 
 test.describe('McpLaunchAdmissionService — original generation recovery', () => {
@@ -206,7 +183,7 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
     });
 
     /** @summary Produces original records through reserve/activate, then opens a real fenced successor journal. */
-    async function predecessor({clean = true, revoke = false, familySource = false, familyEnv, admittedBinding = null} = {}) {
+    async function predecessor({clean = true, revoke = false, familySource = false, familyEnv} = {}) {
         const matrix = {'memory-core': false, 'knowledge-base': false, 'neural-link': false, 'github-workflow': true, 'gitlab-workflow': false};
         const agent  = seatDefinition({mcpServers: matrix});
         const state  = {agent, credential: PAT, observed: 'live', seats: [],
@@ -230,7 +207,7 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
         const plan    = boundPlan({root: runtime.runtimeRoot, matrix}).map(row => ({...row, command: runtime.executable}));
         const custody = path.join(directory, 'custody');
         service.openJournal({directory: custody, readSeatStarts: () => state.seats});
-        const reservation = await reserveWithRuntimeReferences({agent, registry, admittedBinding, runtimeGeneration: runtime});
+        const reservation = await reserveWithRuntimeReferences({agent, registry, runtimeGeneration: runtime});
         const profile     = createDesktopLaunchBinding({identity: LOGIN, issuer: reservation.issuer, rows: {
             'neo-mjs-github-workflow': {env: {NEO_AGENT_IDENTITY: LOGIN, NEO_FLEET_LAUNCH_ISSUER: reservation.issuer,
                 NEO_FLEET_LAUNCH_GRANT: reservation.grants['github-workflow']}}
@@ -270,36 +247,128 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
         expect(raw).not.toContain(f.reservation.grants['github-workflow']);
     });
 
-    test('enabling publication leaves an older running seat without recovery authority', async () => {
-        const f = await predecessor();
-        service.requireAdmittedBinding = true;
-        const restoreSeat = () => { throw Error('recovery attempted to rebuild a grant without its binding'); };
+    test('populated v8 clean handoff recovers active seat, keeps revocations and runtime pins, and migrates disk to v9', async () => {
+        const f              = await predecessor({clean: true});
+        const file           = path.join(f.custody, 'issuer.json');
+        const revokedRuntime = {
+            id           : 'd'.repeat(64),
+            directory    : path.join(directory, 'd'.repeat(64)),
+            payloadDigest: 'e'.repeat(64),
+            runtimeRoot  : path.join(directory, 'd'.repeat(64), 'host.runtime/organism'),
+            executable   : path.join(directory, 'd'.repeat(64), 'host.runtime/node')
+        };
+        const revokedV8 = {
+            id                  : 'revoked-v8-gen',
+            agentId             : 'revoked-seat',
+            identity            : LOGIN,
+            state               : 'revoked',
+            reason              : 'stop-requested',
+            reservedAt          : '2026-12-21T16:00:00.000Z',
+            activatedAt         : null,
+            revokedAt           : '2026-12-21T16:01:00.000Z',
+            definitionHash      : 'f'.repeat(64),
+            runtime             : revokedRuntime,
+            credentialBindings  : {},
+            residentBindings    : {},
+            servers             : [{key: 'github-workflow', grantId: 'revoked-grant', state: 'revoked', reason: 'stop-requested', capabilityHash: '1'.repeat(64)}],
+            admittedBinding     : null,
+            admittedBindingFloor: null
+        };
 
-        expect(await recoverWithRuntimeReferences({...f, restoreSeat})).toEqual([
-            {agentId: 'seat', state: 'stale', reason: 'recovery-unverified', detail: 'admitted-binding-missing'}
+        // Re-stage the sealed predecessor record as an exact pre-cut v8 handoff before the successor opens it.
+        service.journal.close();
+        service.journal = null;
+        const fence      = fs.readJsonSync(path.join(f.custody, 'fence.json'));
+        const saved      = fs.readJsonSync(file);
+        const v8Snapshot = {
+            version    : 8,
+            seats      : saved.snapshot.seats,
+            generations: [
+                {
+                    ...saved.snapshot.generations[0],
+                    admittedBinding     : {
+                        seatId         : 'seat',
+                        incarnation    : 'incarnation-v8',
+                        target         : {planeId: 'plane-v8', dataRoot: path.join(directory, 'plane')},
+                        providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '777'}
+                    },
+                    admittedBindingFloor: {membership: 2, plane: 3}
+                },
+                revokedV8
+            ]
+        };
+        fs.writeJsonSync(file, {
+            ...saved, issuer: fence.issuer, epoch: fence.epoch, phase: 'handoff',
+            handoff: '11111111-1111-1111-1111-111111111111', origin: f.reservation.issuer, snapshot: v8Snapshot
+        }, {mode: 0o600});
+
+        const previous = service.openJournal({directory: f.custody, readSeatStarts: () => f.state.seats});
+        expect(previous).toMatchObject({handoffProved: true, reason: null, snapshot: v8Snapshot});
+
+        const dispositions = await recoverWithRuntimeReferences(f);
+        expect(dispositions).toEqual([
+            {agentId: 'seat', state: 'active', reason: null, detail: null},
+            {agentId: 'revoked-seat', state: 'revoked', reason: 'stop-requested', detail: null}
         ]);
-        expect(f.state.observed).toBe('live');
-        expect(service.grants.size).toBe(0);
-        await expect(service.reserve({agent: f.state.agent})).rejects.toThrow('admitted-binding-missing');
+        expect('admittedBinding' in service.generations.get('seat')).toBe(false);
+        expect('admittedBindingFloor' in service.generations.get('seat')).toBe(false);
+        expect(await redeem(f.reservation.grants['github-workflow'], {server: 'github-workflow'}))
+            .toMatchObject({outcome: 'admitted', generationRoot: f.runtime.runtimeRoot});
+
+        const migrated = fs.readJsonSync(file).snapshot;
+        expect(migrated.version).toBe(ADMISSION_SNAPSHOT_VERSION);
+        expect(isRuntimeReferenceSnapshot(migrated)).toBe(true);
+        expect(migrated.generations.map(row => [row.agentId, row.state, row.reason, row.runtime.id])).toEqual([
+            ['seat', 'active', null, f.runtime.id],
+            ['revoked-seat', 'revoked', 'stop-requested', revokedRuntime.id]
+        ]);
+        expect(migrated.generations.every(row => !('admittedBinding' in row) && !('admittedBindingFloor' in row))).toBe(true);
+
+        await service.handoff({verifySeats: async () => {}});
+        service.httpServer = service.listening = service.issuerOrigin = null;
+        service.journal = null;
+        service.generations.clear(); service.grants.clear();
+        service.continuityPhase = 'ready'; service.handoffPromise = null;
+        const reopened = service.openJournal({directory: f.custody, readSeatStarts: () => f.state.seats});
+        expect(reopened).toMatchObject({handoffProved: true, reason: null, snapshot: {version: ADMISSION_SNAPSHOT_VERSION}});
     });
 
-    test('clean recovery observes the retained binding before admitting the original capability', async () => {
-        const admittedBinding = bindingReference(directory);
-        const entered = deferred(), observation = deferred();
-        service.readAdmittedBinding = async () => admittedProjection(admittedBinding);
-        const f = await predecessor({admittedBinding});
-        service.readAdmittedBinding = expected => {
-            expect(expected).toEqual(admittedBinding);
-            entered.resolve();
-            return observation.promise;
+    test('unclean populated v8 exit denies recovery authority while preserving runtime pins and revocations in v9', async () => {
+        const f    = await predecessor({clean: false});
+        const file = path.join(f.custody, 'issuer.json');
+        service.journal.close();
+        service.journal = null;
+        const fence      = fs.readJsonSync(path.join(f.custody, 'fence.json'));
+        const saved      = fs.readJsonSync(file);
+        const v8Snapshot = {
+            version    : 8,
+            seats      : saved.snapshot.seats,
+            generations: saved.snapshot.generations.map(row => ({
+                ...row,
+                admittedBinding     : {
+                    seatId         : row.agentId,
+                    incarnation    : 'incarnation-v8',
+                    target         : {planeId: 'plane-v8', dataRoot: path.join(directory, 'plane')},
+                    providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '777'}
+                },
+                admittedBindingFloor: {membership: 1, plane: 2}
+            }))
         };
-        const recovery = recoverWithRuntimeReferences(f);
-        await entered.promise;
-        expect(service.statusOf('seat').state).toBe('stale');
+        fs.writeJsonSync(file, {
+            ...saved, issuer: fence.issuer, epoch: fence.epoch, phase: 'active',
+            handoff: null, origin: f.reservation.issuer, snapshot: v8Snapshot
+        }, {mode: 0o600});
+
+        const previous = service.openJournal({directory: f.custody, readSeatStarts: () => f.state.seats});
+        expect(previous).toMatchObject({handoffProved: false, reason: 'unclean-issuer-exit', snapshot: v8Snapshot});
+        expect(await recoverWithRuntimeReferences(f)).toEqual([
+            {agentId: 'seat', state: 'stale', reason: 'recovery-unverified', detail: 'unclean-issuer-exit'}
+        ]);
         expect(service.grants.size).toBe(0);
-        observation.resolve(admittedProjection(admittedBinding, 'replacement-birth'));
-        expect(await recovery).toEqual([{agentId: 'seat', state: 'stale', reason: 'recovery-unverified', detail: 'admitted-binding-refused'}]);
-        expect(service.grants.size).toBe(0);
+        const migrated = fs.readJsonSync(file).snapshot;
+        expect(migrated.version).toBe(ADMISSION_SNAPSHOT_VERSION);
+        expect(migrated.generations[0].runtime).toEqual(f.runtime);
+        expect('admittedBinding' in migrated.generations[0]).toBe(false);
     });
 
     test('clean recovery reconstructs the original family endpoint and target for the same GitHub capability', async () => {
@@ -494,8 +563,8 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
     }
 
     test('multi-seat recovery verifies retained runtimes concurrently and isolates a tampered runtime to its seat', async () => {
-        const matrix = {'memory-core': false, 'knowledge-base': false, 'neural-link': false, 'github-workflow': true, 'gitlab-workflow': false};
-        const custody = path.join(directory, 'custody-multi');
+        const matrix   = {'memory-core': false, 'knowledge-base': false, 'neural-link': false, 'github-workflow': true, 'gitlab-workflow': false};
+        const custody  = path.join(directory, 'custody-multi');
         const makeSeat = (id, login, hex, pid) => {
             const runtimeDir = path.join(directory, hex.repeat(64));
             const runtime    = {id: hex.repeat(64), directory: runtimeDir, payloadDigest: hex.repeat(64),
@@ -510,9 +579,9 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
             return {id, login, runtime, agent, plan, owners, pid};
         };
 
-        const seatA = makeSeat('seat-a', 'neo-opus-ada', 'a', 101);
-        const seatB = makeSeat('seat-b', 'neo-opus-vega', 'b', 102);
-        const seats = [];
+        const seatA    = makeSeat('seat-a', 'neo-opus-ada', 'a', 101);
+        const seatB    = makeSeat('seat-b', 'neo-opus-vega', 'b', 102);
+        const seats    = [];
         const registry = {
             getDataDir       : () => directory,
             getDefinition    : id => (id === seatA.id ? seatA.agent : id === seatB.id ? seatB.agent : null),
@@ -715,92 +784,6 @@ test.describe('McpLaunchAdmissionService — durable phase transitions', () => {
         expect(() => service.journal.write({...snapshot, env: {GH_TOKEN: PAT}})).toThrow(/snapshot-invalid/);
         expect(() => service.journal.write({...snapshot, generations: [...snapshot.generations, snapshot.generations[0]]}))
             .toThrow(/snapshot-invalid/);
-    });
-
-    test('a durable launch binding keeps the original seat, target, incarnation and stable subject', async () => {
-        service.openJournal({directory});
-        const reference = bindingReference(directory);
-        service.readAdmittedBinding = async () => admittedProjection(reference);
-        await expect(service.reserve({agent: seatDefinition({id: 'another'}), admittedBinding: reference}))
-            .rejects.toThrow('expected an exact admitted binding for this seat');
-        await service.reserve({agent: seatDefinition(), admittedBinding: reference});
-        const snapshot = fs.readJsonSync(path.join(directory, 'issuer.json')).snapshot;
-        expect(snapshot.generations[0].admittedBinding).toEqual(reference);
-        expect(snapshot.generations[0].admittedBindingFloor).toEqual({membership: 4, plane: 4});
-        reference.incarnation = 'different-birth';
-        expect(service.admissionSnapshot().generations[0].admittedBinding.incarnation).toBe('birth-one');
-
-        for (const invalid of [
-            {...reference, seatId: 'another'},
-            {...reference, incarnation: null},
-            {...reference, providerSubject: {...reference.providerSubject, credential: PAT}}
-        ]) {
-            snapshot.generations[0].admittedBinding = invalid;
-            expect(() => service.journal.write(snapshot)).toThrow(/snapshot-invalid/);
-        }
-        delete snapshot.generations[0].admittedBinding;
-        expect(() => service.journal.write(snapshot)).toThrow(/snapshot-invalid/);
-        delete snapshot.generations[0].admittedBindingFloor;
-        expect(() => service.journal.write({...snapshot, version: 7})).not.toThrow();
-    });
-
-    test('an unobserved binding refuses reservation before a grant is returned', async () => {
-        const admittedBinding = bindingReference(directory);
-        await expect(service.reserve({agent: seatDefinition(), admittedBinding})).rejects.toThrow('admitted-binding-unavailable');
-        expect(service.statusOf('seat')).toMatchObject({state: 'revoked', reason: 'start-failed'});
-    });
-
-    test('activation refuses a replacement binding after reserving the original', async () => {
-        const admittedBinding = bindingReference(directory);
-        service.readAdmittedBinding = async () => admittedProjection(admittedBinding);
-        const reservation = await service.reserve({agent: seatDefinition(), admittedBinding});
-
-        service.readAdmittedBinding = async () => admittedProjection(admittedBinding, 'replacement-birth');
-        await expect(service.activate({generation: reservation.generation, agentId: 'seat', plan: boundPlan(),
-            env: START_ENV, owners: makeOwners().owners, probe: () => 'live'})).rejects.toThrow('admitted-binding-refused');
-        expect(await redeem(reservation.grants['github-workflow'], {server: 'github-workflow'}))
-            .toMatchObject({outcome: 'refused', code: 'revoked'});
-    });
-
-    test('a child must see the exact current binding, and Stop wins while the reader is pending', async () => {
-        const admittedBinding = bindingReference(directory);
-        const projection = incarnation => admittedProjection(admittedBinding, incarnation);
-        service.readAdmittedBinding = async () => projection();
-        const reservation = await service.reserve({agent: seatDefinition(), admittedBinding});
-        await service.activate({generation: reservation.generation, agentId: 'seat', plan: boundPlan(),
-            env: START_ENV, owners: makeOwners().owners, probe: () => 'live'});
-        const github = () => redeem(reservation.grants['github-workflow'], {server: 'github-workflow'});
-
-        service.readAdmittedBinding = null;
-        expect(await github()).toEqual({outcome: 'refused', code: 'proof-unavailable', reason: 'admitted-binding-unavailable'});
-        service.readAdmittedBinding = async () => { throw Error('unreachable'); };
-        expect(await github()).toEqual({outcome: 'refused', code: 'proof-unavailable', reason: 'admitted-binding-unavailable'});
-        service.readAdmittedBinding = async () => projection('birth-two');
-        expect(await github()).toEqual({outcome: 'refused', code: 'admitted-binding-unproven'});
-        expect(service.statusOf('seat').state).toBe('active');
-
-        service.readAdmittedBinding = async expected => {
-            expect(expected).toEqual(admittedBinding);
-            return projection('birth-one');
-        };
-        expect(await github()).toMatchObject({outcome: 'admitted', env: {GH_TOKEN: PAT}});
-        service.readAdmittedBinding = async () => {
-            const previous = projection();
-            previous.binding.admittedMembershipRevision = 3;
-            return previous;
-        };
-        expect(await github()).toEqual({outcome: 'refused', code: 'admitted-binding-unproven'});
-
-        const entered = deferred(), observation = deferred();
-        service.readAdmittedBinding = () => {
-            entered.resolve();
-            return observation.promise;
-        };
-        const inFlight = github();
-        await entered.promise;
-        service.revoke('seat', 'stop-requested');
-        observation.resolve(projection('birth-one'));
-        expect(await inFlight).toEqual({outcome: 'refused', code: 'revoked', reason: 'stop-requested'});
     });
 
     test('a reservation names only the servers a seat starts through the issuer, and only catalog ones', async () => {
