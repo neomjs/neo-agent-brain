@@ -170,6 +170,68 @@ test.describe('openWorkWakeIntake', () => {
             .rejects.toThrow(/issue comment anchor/)
     });
 
+    test('host-disk-pressure and host-disk-pressure-summary pass strict tool validation and store from @system (#2451)', async () => {
+        const
+            episode = '2026-12-21T01:30:00.000Z',
+            seatObs = {
+                repo    : null,
+                number  : null,
+                head    : null,
+                kind    : 'host-disk-pressure',
+                episode,
+                to      : seat,
+                hostDisk: {
+                    freeBytes         : 33 * 1024 ** 3,
+                    thresholdBytes    : 50 * 1024 ** 3,
+                    seatBytes         : 400 * 1024 ** 3,
+                    sharedBytes       : null,
+                    apfsClonesPossible: true,
+                    topFolders        : [{name: 'harness/codex-desktop', bytes: 380 * 1024 ** 3, modifiedAt: episode}],
+                    extraWorktrees    : [{repo: 'neomjs/neo', path: '/agents/seat/neomjs/neo-wt-1', branch: 'seat/test', prunable: false}]
+                }
+            },
+            summaryObs = {
+                repo           : null,
+                number         : null,
+                head           : null,
+                kind           : 'host-disk-pressure-summary',
+                episode,
+                to             : 'AGENT:*',
+                hostDiskSummary: {
+                    state             : 'opened',
+                    freeBytes         : 33 * 1024 ** 3,
+                    thresholdBytes    : 50 * 1024 ** 3,
+                    apfsClonesPossible: true,
+                    wokenSeats        : [seat],
+                    asleepSeats       : [{seat: '@intake-agent', seatBytes: 50 * 1024 ** 3, sharedBytes: null, extraWorktreeCount: 1}],
+                    sharedHotspots    : [{name: 'neo-harness-backups', bytes: 49 * 1024 ** 3, modifiedAt: episode}]
+                }
+            };
+
+        const
+            seatWake     = await as(operator, () => callTool('admit_open_work_wake', seatObs)),
+            seatRepeat   = await as(operator, () => callTool('admit_open_work_wake', seatObs)),
+            summaryWake  = await as(operator, () => callTool('admit_open_work_wake', summaryObs)),
+            recoveredObs = {...summaryObs, hostDiskSummary: {...summaryObs.hostDiskSummary, state: 'recovered', freeBytes: 120 * 1024 ** 3, asleepSeats: [], sharedHotspots: []}},
+            recWake      = await as(operator, () => callTool('admit_open_work_wake', recoveredObs));
+
+        owned.add(seatWake.messageId).add(summaryWake.messageId).add(recWake.messageId);
+        expect(seatRepeat.messageId).toBe(seatWake.messageId);
+        expect(recWake.messageId).not.toBe(summaryWake.messageId);
+
+        await MailboxService.drainPendingMessageGraphProjections({ids: [seatWake.messageId, summaryWake.messageId, recWake.messageId]});
+        const
+            storedSeat = GraphService.db.nodes.get(seatWake.messageId).properties,
+            storedSum  = GraphService.db.nodes.get(summaryWake.messageId).properties,
+            storedRec  = GraphService.db.nodes.get(recWake.messageId).properties;
+
+        expect(storedSeat).toMatchObject({from: SYSTEM_SENDER.id, to: seat, senderPrincipalClass: 'system', priority: 'normal', wakeSuppressed: false});
+        expect(storedSeat.subject).toContain('33.0 GiB free');
+        expect(storedSum).toMatchObject({from: SYSTEM_SENDER.id, to: 'AGENT:*', senderPrincipalClass: 'system', priority: 'normal', wakeSuppressed: true});
+        expect(storedSum.subject).toMatch(/^defect-note: fleet-host disk-pressure/);
+        expect(storedRec.subject).toBe(`defect-note: [recovered] ${storedSum.subject.slice('defect-note: '.length)}`)
+    });
+
     test('a malformed token or a recipient that is not a registered agent or human is refused before anything is written', async () => {
         await expect(as(operator, () => admitOpenWorkWake(observation({episode: 'merge it now'})))).rejects.toThrow(/episode must be/);
         await expect(as(operator, () => admitOpenWorkWake(observation({repo: 'acme/app\nsecond line'})))).rejects.toThrow(/repo must be/);

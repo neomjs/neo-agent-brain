@@ -20,9 +20,45 @@ const
     unblocked  = (overrides = {}) => open({kind: 'unblocked', unblocks: 'acme/app#12', episode: unblockedEpisodeOf(MERGE, 'acme/app#12'), ...overrides}),
     closeout   = (overrides = {}) => open({head: null, kind: 'closeout', ...overrides}),
     issueReply = (overrides = {}) => open({head: null, kind: 'external-issue-reply', episode: 'issuecomment-7000000001', ...overrides}),
+    hostDisk   = (overrides = {}) => ({
+        repo    : null,
+        number  : null,
+        head    : null,
+        kind    : 'host-disk-pressure',
+        episode : INSTANT,
+        to      : SEAT,
+        hostDisk: {
+            freeBytes         : 33 * 1024 ** 3,
+            thresholdBytes    : 50 * 1024 ** 3,
+            seatBytes         : 400 * 1024 ** 3,
+            sharedBytes       : null,
+            apfsClonesPossible: true,
+            topFolders        : [{name: 'harness/codex-desktop', bytes: 380 * 1024 ** 3, modifiedAt: INSTANT}],
+            extraWorktrees    : [{repo: 'neomjs/neo', path: '/agents/ada/neomjs/neo-wt-1', branch: 'ada/test', prunable: false}]
+        },
+        ...overrides
+    }),
+    hostDiskSummary = (overrides = {}) => ({
+        repo           : null,
+        number         : null,
+        head           : null,
+        kind           : 'host-disk-pressure-summary',
+        episode        : INSTANT,
+        to             : 'AGENT:*',
+        hostDiskSummary: {
+            state             : 'opened',
+            freeBytes         : 33 * 1024 ** 3,
+            thresholdBytes    : 50 * 1024 ** 3,
+            apfsClonesPossible: true,
+            wokenSeats        : [SEAT],
+            asleepSeats       : [{seat: HOLDER, seatBytes: 100 * 1024 ** 3, sharedBytes: 50 * 1024 ** 3, extraWorktreeCount: 2}],
+            sharedHotspots    : [{name: 'neo-harness-backups', bytes: 49 * 1024 ** 3, modifiedAt: INSTANT}]
+        },
+        ...overrides
+    }),
     stranded   = (overrides = {}) => open({kind: 'holder-unreachable', holder: HOLDER, ...overrides}),
     ESCALATED  = ['holder-unreachable', 'holder-silent'],
-    valid      = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
+    valid      = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : kind === 'host-disk-pressure' ? hostDisk() : kind === 'host-disk-pressure-summary' ? hostDiskSummary() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
     refusals   = args => validateOpenWorkObservation(args).errors;
 
 test.describe('openWorkWakeMessage — the plane admits tokens, never text (#1607)', () => {
@@ -162,7 +198,7 @@ test.describe('openWorkWakeMessage — the plane admits tokens, never text (#160
         for (const head of [HEAD, 'a1', '', undefined]) {
             expect(refusals(closeout({head})), String(head)).toEqual(['head must be null for closeout'])
         }
-        for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS).filter(item => !['closeout', 'external-issue-reply'].includes(item))) {
+        for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS).filter(item => !['closeout', 'external-issue-reply', 'host-disk-pressure', 'host-disk-pressure-summary'].includes(item))) {
             expect(refusals({...valid(kind), head: null})[0], kind).toBe('head must be a full 40-character lowercase commit id')
         }
     });
@@ -237,7 +273,7 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
     test('every kind wakes its recipient at normal priority: a system observation is not operator steering', () => {
         for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS)) {
             const wake = composeOpenWorkWake(validateOpenWorkObservation(valid(kind)).observation);
-            expect([kind, wake.priority, wake.wakeSuppressed]).toEqual([kind, 'normal', false])
+            expect([kind, wake.priority, wake.wakeSuppressed]).toEqual([kind, 'normal', kind === 'host-disk-pressure-summary'])
         }
     });
 
@@ -310,5 +346,30 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
             head        : null,
             episode     : INSTANT
         })
+    });
+
+    test('host-disk-pressure and host-disk-pressure-summary validate strict token payloads and compose @system messages (#2451)', () => {
+        expect(refusals(hostDisk({repo: 'acme/app'}))).toEqual(['repo must be null for host-disk-pressure']);
+        expect(refusals(hostDisk({hostDisk: {...hostDisk().hostDisk, topFolders: Array(6).fill({name: 'x', bytes: 1, modifiedAt: INSTANT})}}))).toHaveLength(1);
+        expect(refusals(hostDisk({hostDisk: {...hostDisk().hostDisk, topFolders: [{name: 'bad\nline', bytes: 1, modifiedAt: INSTANT}]}}))).toHaveLength(1);
+        expect(refusals(open({hostDisk: hostDisk().hostDisk}))).toEqual(['hostDisk belongs to host-disk-pressure only']);
+        expect(refusals(hostDiskSummary({to: SEAT}))).toEqual(['to must be AGENT:* for host-disk-pressure-summary']);
+
+        const wake = composeOpenWorkWake(validateOpenWorkObservation(hostDisk()).observation);
+        expect(wake.to).toBe(SEAT);
+        expect(wake.wakeSuppressed).toBe(false);
+        expect(wake.subject).toContain('33.0 GiB free');
+        expect(wake.body).toContain('harness/codex-desktop');
+        expect(wake.body).toContain('neomjs/neo-wt-1');
+        expect(wake.task.id).toBe(`host-disk-pressure:${JSON.stringify([SEAT, INSTANT])}`);
+
+        const opened = composeOpenWorkWake(validateOpenWorkObservation(hostDiskSummary()).observation);
+        const rec    = composeOpenWorkWake(validateOpenWorkObservation(hostDiskSummary({
+            hostDiskSummary: {...hostDiskSummary().hostDiskSummary, state: 'recovered', freeBytes: 120 * 1024 ** 3, asleepSeats: [], sharedHotspots: []}
+        })).observation);
+        expect(opened.to).toBe('AGENT:*');
+        expect(opened.wakeSuppressed).toBe(true);
+        expect(opened.subject).toMatch(/^defect-note: fleet-host disk-pressure/);
+        expect(rec.subject).toBe(`defect-note: [recovered] ${opened.subject.slice('defect-note: '.length)}`)
     })
 });

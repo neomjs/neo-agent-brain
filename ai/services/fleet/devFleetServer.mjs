@@ -104,6 +104,7 @@ import {fileStore, seatReaders, wireFleetOpenWorkSource}                 from '.
 import {createExternalIssueReplyRound}                                   from './externalIssueReplyWakes.mjs';
 import {wireFleetOpenWorkWakes}                                          from './wireFleetOpenWorkWakes.mjs';
 import {wireFleetHostAxes}                                               from './wireFleetHostAxes.mjs';
+import {wireFleetHostDiskPressure}                                       from './wireFleetHostDiskPressure.mjs';
 import {wireFleetOpenWorkCopy}                                           from './wireFleetOpenWorkCopy.mjs';
 import {wireFleetRecentTurnsSource}                                      from './wireFleetRecentTurnsSource.mjs';
 import {wireFleetSessionMemoriesSource}                                  from './wireFleetSessionMemoriesSource.mjs';
@@ -1042,13 +1043,24 @@ async function boot() {
             isEnabled: () => AiConfig.fleet.openWorkWakes
         }) : null;
 
+        const hostDiskPressureRound = wakeRound ? wireFleetHostDiskPressure({
+            registry : FleetRegistryService,
+            store    : fileStore(path.join(FleetRegistryService.getDataDir(), 'host-disk-pressure-episode.json'), {fsync: true}),
+            admitWake: observation => planeClient.callTool('admit_open_work_wake', observation),
+            readPresence,
+            isEnabled: () => AiConfig.fleet.openWorkWakes
+        }) : null;
+
         openWork = wireFleetOpenWorkSource({registry: FleetRegistryService, readPresence,
             onPulse: state => {
                 recordOpenWorkPulse(state);
                 const externalIssueRead = externalIssueRound?.().catch(() => {
                     console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
                 });
-                return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead])
+                const hostDiskRead = hostDiskPressureRound?.().catch(() => {
+                    console.warn('[fleet] host disk-pressure check failed for this pulse.');
+                });
+                return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead, hostDiskRead])
             }});
 
         // Nothing but the Fleet ever updates a seat's harness: it fetches and admits every opted-in family's

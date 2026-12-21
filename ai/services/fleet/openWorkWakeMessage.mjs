@@ -15,22 +15,24 @@
  * @member {Object<String,String>} OPEN_WORK_WAKE_REASONS
  */
 export const OPEN_WORK_WAKE_REASONS = Object.freeze({
-    'repair-ci'           : 'CI is red on your head',
-    'address-changes'     : 'changes are requested on your head',
-    rebase                : 'your approved head has conflicts to rebase',
-    review                : 'your review is due on the current head',
-    'route-review'        : 'no check holds your head: settle what its reviewers left open, then mark a draft ready and request a reviewer',
-    'await-prerequisite'  : 'your approved head closes an issue that is still blocked, so it waits off the merge',
-    'triage-outside'      : 'an untouched outside contributor pull request has finished CI',
-    'approve-runs'        : 'an outside contributor pull request has workflow runs awaiting approval',
-    'respond-comment'     : 'an outside comment on the pull request awaits a reply',
-    'external-issue-reply': 'a new reply on an enrolled external issue',
-    'post-merge'          : 'your pull request was merged',
-    unblocked             : 'a merge unblocked your ticket',
-    closeout              : 'every sub of this issue is closed: close it, or file the missing subs',
-    unowned               : "no seat owns this pull request's next action",
-    'holder-unreachable'  : "the seat holding this pull request's next action has no deliverable wake route",
-    'holder-silent'       : "the seat holding this pull request's next action has not acted on its delivered wake"
+    'repair-ci'                 : 'CI is red on your head',
+    'address-changes'           : 'changes are requested on your head',
+    rebase                      : 'your approved head has conflicts to rebase',
+    review                      : 'your review is due on the current head',
+    'route-review'              : 'no check holds your head: settle what its reviewers left open, then mark a draft ready and request a reviewer',
+    'await-prerequisite'        : 'your approved head closes an issue that is still blocked, so it waits off the merge',
+    'triage-outside'            : 'an untouched outside contributor pull request has finished CI',
+    'approve-runs'              : 'an outside contributor pull request has workflow runs awaiting approval',
+    'respond-comment'           : 'an outside comment on the pull request awaits a reply',
+    'external-issue-reply'      : 'a new reply on an enrolled external issue',
+    'post-merge'                : 'your pull request was merged',
+    unblocked                   : 'a merge unblocked your ticket',
+    closeout                    : 'every sub of this issue is closed: close it, or file the missing subs',
+    unowned                     : "no seat owns this pull request's next action",
+    'holder-unreachable'        : "the seat holding this pull request's next action has no deliverable wake route",
+    'holder-silent'             : "the seat holding this pull request's next action has not acted on its delivered wake",
+    'host-disk-pressure'        : 'host disk free space fell below the configured threshold',
+    'host-disk-pressure-summary': 'host disk pressure includes asleep seats or shared hotspots'
 });
 
 /**
@@ -65,9 +67,119 @@ const
     INSTANT       = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/,
     IDENTITY      = /^@[A-Za-z0-9._-]{1,100}$/,
     // One printable line: no control character, line breaks and tabs included
-    PRINTABLE     = /^[^\p{Cc}\p{Zl}\p{Zp}]+$/u,
-    MAX_CHECKS    = 50,
-    MAX_CHECK_LEN = 120;
+    PRINTABLE          = /^[^\p{Cc}\p{Zl}\p{Zp}]+$/u,
+    MAX_CHECKS         = 50,
+    MAX_CHECK_LEN      = 120,
+    MAX_DISK_FOLDERS   = 5,
+    MAX_DISK_WORKTREES = 20,
+    MAX_DISK_HOTSPOTS  = 10,
+    MAX_DISK_SEATS     = 50,
+    HOST_DISK_NOTE_CORE = 'fleet-host disk-pressure dropped below threshold: asleep seats or shared hotspots need attention';
+
+/**
+ * @summary Formats a byte count into a compact human-readable GiB/MiB string.
+ * @param {Number} bytes Non-negative byte count.
+ * @returns {String}
+ * @private
+ */
+const
+    BYTES_PER_KIB = 1024,
+    BYTES_PER_MIB = 1024 * 1024,
+    BYTES_PER_GIB = 1024 * 1024 * 1024;
+
+function formatBytes(bytes) {
+    if (bytes >= BYTES_PER_GIB) return `${(bytes / BYTES_PER_GIB).toFixed(1)} GiB`;
+    if (bytes >= BYTES_PER_MIB) return `${(bytes / BYTES_PER_MIB).toFixed(1)} MiB`;
+    if (bytes >= BYTES_PER_KIB) return `${(bytes / BYTES_PER_KIB).toFixed(1)} KiB`;
+    return `${bytes} B`
+}
+
+/** @summary Checks a non-negative safe integer byte count. */
+function isSafeBytes(value) {
+    return Number.isSafeInteger(value) && value >= 0
+}
+
+/** @summary Checks a dense array bounded to at most `max` elements. */
+function isDenseArray(value, max) {
+    return Array.isArray(value) && value.length <= max && Object.keys(value).length === value.length
+}
+
+/** @summary Checks a printable single-line string within `[1, maxLen]`. */
+function isBoundedPrintable(value, maxLen) {
+    return typeof value === 'string' && value.length >= 1 && value.length <= maxLen && PRINTABLE.test(value)
+}
+
+/**
+ * @summary Validates a bounded per-seat `host-disk-pressure` token payload.
+ * @param {*} value Candidate `hostDisk` object.
+ * @returns {Boolean}
+ */
+export function isHostDiskPayload(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+
+    const allowed = ['freeBytes', 'thresholdBytes', 'seatBytes', 'sharedBytes', 'apfsClonesPossible', 'topFolders', 'extraWorktrees'];
+    if (!Object.keys(value).every(k => allowed.includes(k)) || !allowed.every(k => Object.hasOwn(value, k))) return false;
+    if (!isSafeBytes(value.freeBytes) || !Number.isSafeInteger(value.thresholdBytes) || value.thresholdBytes < 1) return false;
+    if (!isSafeBytes(value.seatBytes)) return false;
+    if (value.sharedBytes !== null && !isSafeBytes(value.sharedBytes)) return false;
+    if (typeof value.apfsClonesPossible !== 'boolean') return false;
+    if (!isDenseArray(value.topFolders, MAX_DISK_FOLDERS)) return false;
+    if (!isDenseArray(value.extraWorktrees, MAX_DISK_WORKTREES)) return false;
+
+    for (const folder of value.topFolders) {
+        if (!folder || typeof folder !== 'object' || Array.isArray(folder)) return false;
+        const keys = ['name', 'bytes', 'modifiedAt'];
+        if (!Object.keys(folder).every(k => keys.includes(k)) || !keys.every(k => Object.hasOwn(folder, k))) return false;
+        if (!isBoundedPrintable(folder.name, 160) || !isSafeBytes(folder.bytes) || typeof folder.modifiedAt !== 'string' || !INSTANT.test(folder.modifiedAt)) return false
+    }
+
+    for (const wt of value.extraWorktrees) {
+        if (!wt || typeof wt !== 'object' || Array.isArray(wt)) return false;
+        const keys = ['repo', 'path', 'branch', 'prunable'];
+        if (!Object.keys(wt).every(k => keys.includes(k)) || !keys.every(k => Object.hasOwn(wt, k))) return false;
+        if (!isBoundedPrintable(wt.repo, 80) || !isBoundedPrintable(wt.path, 200)) return false;
+        if (wt.branch !== null && !isBoundedPrintable(wt.branch, 120)) return false;
+        if (typeof wt.prunable !== 'boolean') return false
+    }
+
+    return true
+}
+
+/**
+ * @summary Validates a bounded `host-disk-pressure-summary` token payload.
+ * @param {*} value Candidate `hostDiskSummary` object.
+ * @returns {Boolean}
+ */
+export function isHostDiskSummaryPayload(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+
+    const allowed = ['state', 'freeBytes', 'thresholdBytes', 'apfsClonesPossible', 'wokenSeats', 'asleepSeats', 'sharedHotspots'];
+    if (!Object.keys(value).every(k => allowed.includes(k)) || !allowed.every(k => Object.hasOwn(value, k))) return false;
+    if (!['opened', 'recovered'].includes(value.state)) return false;
+    if (!isSafeBytes(value.freeBytes) || !Number.isSafeInteger(value.thresholdBytes) || value.thresholdBytes < 1) return false;
+    if (typeof value.apfsClonesPossible !== 'boolean') return false;
+    if (!isDenseArray(value.wokenSeats, MAX_DISK_SEATS) || value.wokenSeats.some(s => typeof s !== 'string' || !IDENTITY.test(s))) return false;
+    if (!isDenseArray(value.asleepSeats, MAX_DISK_SEATS)) return false;
+    if (!isDenseArray(value.sharedHotspots, MAX_DISK_HOTSPOTS)) return false;
+
+    for (const item of value.asleepSeats) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+        const keys = ['seat', 'seatBytes', 'sharedBytes', 'extraWorktreeCount'];
+        if (!Object.keys(item).every(k => keys.includes(k)) || !keys.every(k => Object.hasOwn(item, k))) return false;
+        if (typeof item.seat !== 'string' || !IDENTITY.test(item.seat) || !isSafeBytes(item.seatBytes)) return false;
+        if (item.sharedBytes !== null && !isSafeBytes(item.sharedBytes)) return false;
+        if (!Number.isSafeInteger(item.extraWorktreeCount) || item.extraWorktreeCount < 0) return false
+    }
+
+    for (const hotspot of value.sharedHotspots) {
+        if (!hotspot || typeof hotspot !== 'object' || Array.isArray(hotspot)) return false;
+        const keys = ['name', 'bytes', 'modifiedAt'];
+        if (!Object.keys(hotspot).every(k => keys.includes(k)) || !keys.every(k => Object.hasOwn(hotspot, k))) return false;
+        if (!isBoundedPrintable(hotspot.name, 120) || !isSafeBytes(hotspot.bytes) || typeof hotspot.modifiedAt !== 'string' || !INSTANT.test(hotspot.modifiedAt)) return false
+    }
+
+    return true
+}
 
 /**
  * @summary Validates the bounded outside-repair state; a mechanical classification requires exact evidence.
@@ -150,18 +262,29 @@ function validEpisode({repo, number, head, kind, episode, unblocks}) {
  */
 export function validateOpenWorkObservation(args) {
     const
-        {repo, number, head, kind, episode, to, failedChecks = null, ciRepair, unblocks = null, holder = null} = args ?? {},
-        errors = [];
+        {repo, number, head, kind, episode, to, failedChecks = null, ciRepair, unblocks = null, holder = null, hostDisk, hostDiskSummary} = args ?? {},
+        errors     = [],
+        isHostDisk = kind === 'host-disk-pressure' || kind === 'host-disk-pressure-summary';
 
-    if (typeof repo !== 'string' || !REPO.test(repo)) errors.push('repo must be owner/name');
-    if (!Number.isSafeInteger(number) || number < 1) errors.push('number must be a positive integer');
-    if (kind === 'closeout' || kind === 'external-issue-reply') {
+    if (isHostDisk) {
+        if (repo !== null) errors.push(`repo must be null for ${kind}`);
+        if (number !== null) errors.push(`number must be null for ${kind}`);
         if (head !== null) errors.push(`head must be null for ${kind}`);
-    } else if (typeof head !== 'string' || !OID.test(head)) {
-        errors.push('head must be a full 40-character lowercase commit id');
+    } else {
+        if (typeof repo !== 'string' || !REPO.test(repo)) errors.push('repo must be owner/name');
+        if (!Number.isSafeInteger(number) || number < 1) errors.push('number must be a positive integer');
+        if (kind === 'closeout' || kind === 'external-issue-reply') {
+            if (head !== null) errors.push(`head must be null for ${kind}`);
+        } else if (typeof head !== 'string' || !OID.test(head)) {
+            errors.push('head must be a full 40-character lowercase commit id');
+        }
     }
     if (!Object.hasOwn(OPEN_WORK_WAKE_REASONS, kind)) errors.push(`kind must be one of ${Object.keys(OPEN_WORK_WAKE_REASONS).join(', ')}`);
-    if (typeof to !== 'string' || !IDENTITY.test(to)) errors.push('to must be one @identity');
+    if (kind === 'host-disk-pressure-summary') {
+        if (to !== 'AGENT:*') errors.push('to must be AGENT:* for host-disk-pressure-summary')
+    } else if (typeof to !== 'string' || !IDENTITY.test(to)) {
+        errors.push('to must be one @identity')
+    }
     if (kind === 'unblocked' && (typeof unblocks !== 'string' || !ISSUE.test(unblocks))) {
         errors.push('unblocks must be the unblocked issue as owner/name#N')
     } else if (kind !== 'unblocked' && unblocks !== null) {
@@ -198,13 +321,38 @@ export function validateOpenWorkObservation(args) {
             errors.push('ciRepair must contain evidenceKey (64 lowercase hex or null) and kind (unclassified or mechanical); mechanical requires a known key');
         }
     }
+    if (kind === 'host-disk-pressure') {
+        if (!isHostDiskPayload(hostDisk)) {
+            errors.push('hostDisk must contain valid freeBytes, thresholdBytes, seatBytes, sharedBytes, apfsClonesPossible, topFolders (<=5), and extraWorktrees (<=20)')
+        }
+    } else if (Object.hasOwn(args ?? {}, 'hostDisk') && hostDisk !== undefined) {
+        errors.push('hostDisk belongs to host-disk-pressure only')
+    }
+    if (kind === 'host-disk-pressure-summary') {
+        if (!isHostDiskSummaryPayload(hostDiskSummary)) {
+            errors.push('hostDiskSummary must contain valid state (opened|recovered), freeBytes, thresholdBytes, apfsClonesPossible, wokenSeats, asleepSeats, and sharedHotspots')
+        }
+    } else if (Object.hasOwn(args ?? {}, 'hostDiskSummary') && hostDiskSummary !== undefined) {
+        errors.push('hostDiskSummary belongs to host-disk-pressure-summary only')
+    }
 
     return errors.length
         ? {observation: null, errors}
         : {observation: {repo, number, head, kind, episode, to, failedChecks: kind === 'repair-ci' ? failedChecks : null,
             ...(ciRepair ? {ciRepair: {...ciRepair,
                 ...(ciRepair.incompleteReads ? {incompleteReads: [...ciRepair.incompleteReads]} : {})}} : {}),
-            ...(kind === 'unblocked' ? {unblocks} : {}), ...(OPEN_WORK_HOLDER_KINDS.has(kind) ? {holder} : {})}, errors}
+            ...(kind === 'unblocked' ? {unblocks} : {}), ...(OPEN_WORK_HOLDER_KINDS.has(kind) ? {holder} : {}),
+            ...(kind === 'host-disk-pressure' ? {hostDisk: {
+                ...hostDisk,
+                topFolders    : hostDisk.topFolders.map(folder => ({...folder})),
+                extraWorktrees: hostDisk.extraWorktrees.map(wt => ({...wt}))
+            }} : {}),
+            ...(kind === 'host-disk-pressure-summary' ? {hostDiskSummary: {
+                ...hostDiskSummary,
+                wokenSeats    : [...hostDiskSummary.wokenSeats],
+                asleepSeats   : hostDiskSummary.asleepSeats.map(item => ({...item})),
+                sharedHotspots: hostDiskSummary.sharedHotspots.map(hotspot => ({...hotspot}))
+            }} : {})}, errors}
 }
 
 /** @summary Gives the outside repair owner bounded, evidence-specific classification and handback instructions. */
@@ -248,6 +396,89 @@ function failingOf(names, snapshot = false) {
  * @returns {Object} An `addMessage` payload.
  */
 export function composeOpenWorkWake(observation) {
+    if (observation.kind === 'host-disk-pressure') {
+        const
+            {episode, to, hostDisk}                                                                             = observation,
+            {freeBytes, thresholdBytes, seatBytes, sharedBytes, apfsClonesPossible, topFolders, extraWorktrees} = hostDisk,
+            wtSuffix                                                                                            = extraWorktrees.length ? ` · ${extraWorktrees.length} extra worktree${extraWorktrees.length === 1 ? '' : 's'}` : '',
+            lines                                                                                               = [
+                `Host volume free space is ${formatBytes(freeBytes)} (threshold: ${formatBytes(thresholdBytes)}).`,
+                `Your private tree: ${formatBytes(seatBytes)}${sharedBytes !== null ? ` · shared tree: ${formatBytes(sharedBytes)}` : ''}.`,
+                ...(apfsClonesPossible ? ['APFS note: folder sizes may include clone-shared extents; confirm actual reclaimed space with `df -h`.'] : []),
+                `Episode: ${episode}`
+            ];
+
+        if (topFolders.length) {
+            lines.push('', 'Largest folders (name · size · last modified):');
+            for (const folder of topFolders) {
+                lines.push(`- ${folder.name} · ${formatBytes(folder.bytes)} · ${folder.modifiedAt}`)
+            }
+        }
+
+        if (extraWorktrees.length) {
+            lines.push('', 'Extra / prunable git worktrees:');
+            for (const wt of extraWorktrees) {
+                lines.push(`- ${wt.repo} · ${wt.path} · ${wt.branch ? `[${wt.branch}]` : '(detached HEAD)'}${wt.prunable ? ' [prunable]' : ''}`)
+            }
+        }
+
+        lines.push('', 'Inspect and remove only your own outdated studies, scratch, and merged/prunable worktrees; never delete another seat\'s files or active pinned inputs. The Fleet host deletes nothing automatically.');
+
+        return {
+            to,
+            subject       : `[host-disk-pressure] ${formatBytes(freeBytes)} free · your tree is ${formatBytes(seatBytes)}${wtSuffix}`,
+            body          : lines.join('\n'),
+            taggedConcepts: ['disk-pressure', 'host-disk'],
+            priority      : 'normal',
+            wakeSuppressed: false,
+            task          : {
+                id          : `host-disk-pressure:${JSON.stringify([to, episode])}`,
+                state       : 'Submitted',
+                producerRole: 'fleet-host-disk',
+                kind        : 'host-disk-pressure',
+                episode
+            }
+        }
+    }
+
+    if (observation.kind === 'host-disk-pressure-summary') {
+        const
+            {episode, hostDiskSummary}                                                                      = observation,
+            {state, freeBytes, thresholdBytes, apfsClonesPossible, wokenSeats, asleepSeats, sharedHotspots} = hostDiskSummary,
+            recovered                                                                                       = state === 'recovered',
+            lines                                                                                           = [
+                recovered
+                    ? `Host volume free space recovered to ${formatBytes(freeBytes)} (threshold: ${formatBytes(thresholdBytes)}).`
+                    : `Host volume free space dropped to ${formatBytes(freeBytes)} (threshold: ${formatBytes(thresholdBytes)}).`,
+                ...(apfsClonesPossible ? ['APFS note: folder sizes may include clone-shared extents; confirm reclaimed space with `df -h`.'] : []),
+                `Episode: ${episode}`,
+                `Woken seats: ${wokenSeats.length ? wokenSeats.join(', ') : 'none'}`
+            ];
+
+        if (!recovered && asleepSeats.length) {
+            lines.push('', 'Asleep or dark seats above floor / holding extra worktrees:');
+            for (const item of asleepSeats) {
+                lines.push(`- ${item.seat} · private ${formatBytes(item.seatBytes)}${item.sharedBytes !== null ? ` · shared ${formatBytes(item.sharedBytes)}` : ''} · ${item.extraWorktreeCount} extra worktree${item.extraWorktreeCount === 1 ? '' : 's'}`)
+            }
+        }
+
+        if (!recovered && sharedHotspots.length) {
+            lines.push('', 'Unowned shared hotspots:');
+            for (const hotspot of sharedHotspots) {
+                lines.push(`- ${hotspot.name} · ${formatBytes(hotspot.bytes)} · ${hotspot.modifiedAt}`)
+            }
+        }
+
+        return {
+            to            : 'AGENT:*',
+            subject       : recovered ? `defect-note: [recovered] ${HOST_DISK_NOTE_CORE}` : `defect-note: ${HOST_DISK_NOTE_CORE}`,
+            body          : lines.join('\n'),
+            taggedConcepts: ['defect-note', 'disk-pressure', 'host-disk'],
+            priority      : 'normal',
+            wakeSuppressed: true
+        }
+    }
+
     if (observation.kind === 'external-issue-reply') {
         const {repo, number, episode, to} = observation;
 
