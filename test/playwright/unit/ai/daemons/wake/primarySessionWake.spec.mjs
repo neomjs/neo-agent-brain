@@ -8,8 +8,9 @@ import {
     readPrimarySessionWake,
     revokePrimarySession
 } from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
-import {OUTBOX_LOCK_TIMEOUT_CODE, withOutboxLock} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
-import {randomUUID}                               from 'node:crypto';
+import {OUTBOX_LOCK_TIMEOUT_CODE, withOutboxLock}        from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {codexThreadStartMs, observePrimaryWakeSelection} from '../../../../../../ai/daemons/wake/primaryWakeSelection.mjs';
+import {randomUUID}                                      from 'node:crypto';
 import {
     primaryWakeSpoolPath,
     SPOOL_CONTENTION_REASONS,
@@ -772,11 +773,11 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
             const cleared   = await deliverPrimarySessionWake({
                 statePath,
                 ...binding,
-                recordKey : '1'.repeat(64),
-                ownerPid  : 2000,
-                signal    : freeAbort.signal,
-                readTarget: proof,
-                send      : async () => { freeAbort.abort(); return {status: 'not-sent'} },
+                recordKey          : '1'.repeat(64),
+                ownerPid           : 2000,
+                signal             : freeAbort.signal,
+                readTarget         : proof,
+                send               : async () => { freeAbort.abort(); return {status: 'not-sent'} },
                 readReceipt        : async () => null,
                 isRecordedDelivered: async () => false
             });
@@ -801,6 +802,113 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
                 isRecordedDelivered: async () => false
             })).rejects.toMatchObject({code: OUTBOX_LOCK_TIMEOUT_CODE});
             expect(Date.now() - contendedStart).toBeLessThan(1_000);
+        } finally {
+            await fs.rm(dir, {recursive: true, force: true});
+        }
+    });
+
+    test('Antigravity selection and statePath locks reclaim dead-ownerPid orphans while Codex stays dead-PID-only (#2479)', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-primary-owner-locks-'));
+        try {
+            const agyState     = path.join(dir, 'neo-agy.json'),
+                  agySelection = `${agyState}.selection.json`,
+                  codexState   = path.join(dir, 'neo-codex.json'),
+                  codexSelect  = `${codexState}.selection.json`,
+                  alivePids    = new Set([9001, 2000, process.pid]),
+                  lockOptions  = {isAlive: pid => alivePids.has(pid), acquireTimeoutMs: 100, retryIntervalMs: 10},
+                  deadOrphan   = JSON.stringify({pid: 9001, ownerPid: 1000, token: 'orphan', startedAt: Date.now()}),
+                  liveOwner    = JSON.stringify({pid: 9001, ownerPid: 2000, token: 'live', startedAt: Date.now()}),
+                  agyThread    = '11111111-1111-4111-8111-111111111111',
+                  codexThread  = '01950000-0000-7000-8000-000000000001',
+                  codexStartMs = codexThreadStartMs(codexThread);
+
+            // 1. Antigravity observePrimaryWakeSelection reclaims dead-ownerPid orphan on .selection.json.lock.
+            await fs.writeFile(`${agySelection}.lock`, deadOrphan, 'utf8');
+            const selected = await observePrimaryWakeSelection({
+                selectionPath   : agySelection,
+                seat            : '@neo-agy',
+                family          : 'antigravity',
+                generation      : '2000:Mon Dec 21 16:43:08 2026',
+                threadId        : agyThread,
+                order           : 1,
+                proof           : {verified: true, kind: 'antigravity-sequence'},
+                verifyGeneration: async () => true,
+                lockOptions
+            });
+            expect(selected.status).toBe('accepted');
+
+            // 2. Live ownerPid stays excluded on .selection.json.lock.
+            await fs.writeFile(`${agySelection}.lock`, liveOwner, 'utf8');
+            await expect(observePrimaryWakeSelection({
+                selectionPath   : agySelection,
+                seat            : '@neo-agy',
+                family          : 'antigravity',
+                generation      : '2000:Mon Dec 21 16:43:08 2026',
+                threadId        : agyThread,
+                order           : 1,
+                proof           : {verified: true, kind: 'antigravity-sequence'},
+                verifyGeneration: async () => true,
+                lockOptions
+            })).rejects.toMatchObject({code: OUTBOX_LOCK_TIMEOUT_CODE});
+            await fs.rm(`${agySelection}.lock`, {force: true});
+
+            // 3. Antigravity bindPrimarySession and deliverPrimarySessionWake reclaim dead-ownerPid orphan on statePath.lock.
+            await fs.writeFile(`${agyState}.lock`, deadOrphan, 'utf8');
+            const bound = await bindPrimarySession({
+                statePath          : agyState,
+                seat               : '@neo-agy',
+                generation         : '2000:Mon Dec 21 16:43:08 2026',
+                family             : 'antigravity',
+                threadId           : agyThread,
+                expectedVersion    : 0,
+                proveTarget        : async () => ({root: true, threadId: agyThread}),
+                isRecordedDelivered: async () => false,
+                lockOptions
+            });
+            expect(bound.status).toBe('bound');
+
+            await fs.writeFile(`${agyState}.lock`, deadOrphan, 'utf8');
+            const delivered = await deliverPrimarySessionWake({
+                statePath          : agyState,
+                seat               : '@neo-agy',
+                generation         : '2000:Mon Dec 21 16:43:08 2026',
+                family             : 'antigravity',
+                recordKey          : 'd'.repeat(64),
+                ownerPid           : 2000,
+                lockOptions,
+                readTarget         : async () => ({root: true, threadId: agyThread}),
+                send               : async () => ({status: 'not-sent'}),
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            });
+            expect(delivered).toEqual({status: 'pending', reason: 'effect proven not sent'});
+
+            // 4. Codex Desktop does NOT reclaim live PIDs even if lock carries a dead ownerPid.
+            await fs.writeFile(`${codexSelect}.lock`, deadOrphan, 'utf8');
+            await expect(observePrimaryWakeSelection({
+                selectionPath   : codexSelect,
+                seat            : '@neo-codex',
+                family          : 'codex-desktop',
+                generation      : '2000:Mon Dec 21 16:43:08 2026',
+                threadId        : codexThread,
+                order           : 1,
+                proof           : {verified: true, kind: 'codex-start', threadStartMs: codexStartMs},
+                verifyGeneration: async () => true,
+                lockOptions
+            })).rejects.toMatchObject({code: OUTBOX_LOCK_TIMEOUT_CODE});
+
+            await fs.writeFile(`${codexState}.lock`, deadOrphan, 'utf8');
+            await expect(bindPrimarySession({
+                statePath          : codexState,
+                seat               : '@neo-codex',
+                generation         : '2000:Mon Dec 21 16:43:08 2026',
+                family             : 'codex-desktop',
+                threadId           : codexThread,
+                expectedVersion    : 0,
+                proveTarget        : async () => ({root: true, threadId: codexThread}),
+                isRecordedDelivered: async () => false,
+                lockOptions
+            })).rejects.toMatchObject({code: OUTBOX_LOCK_TIMEOUT_CODE});
         } finally {
             await fs.rm(dir, {recursive: true, force: true});
         }

@@ -4,21 +4,21 @@
  * The signed event identifies a peer. Only the host manifest, admitted bundle and live process lease
  * supply local paths. An opt-in is scoped to one Fleet agent and one receiver state directory.
  */
-import {execFile}                       from 'node:child_process';
-import {randomUUID}                     from 'node:crypto';
-import fs                               from 'node:fs/promises';
-import os                               from 'node:os';
-import path                             from 'node:path';
-import {isDeepStrictEqual, promisify}   from 'node:util';
-import {deriveCodexHome, guiProfileDir} from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
-import {codexWakePullPath}              from '../../services/fleet/codexHookLauncher.mjs';
-import {isUrgentWakeEnvelope}           from '../../services/memory-core/wakeCoalescePolicy.mjs';
-import {writeFileAtomic}                from '../../services/shared/atomicFileWrite.mjs';
-import * as antigravity                 from './antigravitySessionWake.mjs';
-import * as codex                       from './codexSessionWake.mjs';
-import {formatLocalWakeDigest}          from './localWakeAdapters.mjs';
-import {isIdleOnlyEnvelope}             from './contextGatePolicy.mjs';
-import {withOutboxLock}                 from './outboxLock.mjs';
+import {execFile}                                    from 'node:child_process';
+import {randomUUID}                                  from 'node:crypto';
+import fs                                            from 'node:fs/promises';
+import os                                            from 'node:os';
+import path                                          from 'node:path';
+import {isDeepStrictEqual, promisify}                from 'node:util';
+import {deriveCodexHome, guiProfileDir}              from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
+import {codexWakePullPath}                           from '../../services/fleet/codexHookLauncher.mjs';
+import {isUrgentWakeEnvelope}                        from '../../services/memory-core/wakeCoalescePolicy.mjs';
+import {writeFileAtomic}                             from '../../services/shared/atomicFileWrite.mjs';
+import * as antigravity                              from './antigravitySessionWake.mjs';
+import * as codex                                    from './codexSessionWake.mjs';
+import {formatLocalWakeDigest}                       from './localWakeAdapters.mjs';
+import {isIdleOnlyEnvelope}                          from './contextGatePolicy.mjs';
+import {antigravityOwnerLockOptions, withOutboxLock} from './outboxLock.mjs';
 import {
     formatPrimaryWakeBatch,
     isBatchCapablePrimaryFamily,
@@ -272,7 +272,7 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
             return matches ? {admitted:true,digest:(records ? formatPrimaryWakeBatch(records) : formatLocalWakeDigest(record.envelope))+
                 '\n[NEO_WAKE_RECEIVED:'+receiptToken+']'} : denied
         }, active ? {acquireTimeoutMs: 250} : {})
-    }, pull ? {acquireTimeoutMs: 250} : {})
+    }, antigravityOwnerLockOptions({family, generation: expectedGeneration, extra: pull ? {acquireTimeoutMs: 250} : null}))
 }
 
 function resolveClockMs(now) {
@@ -382,8 +382,8 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
     if (config.projectRoot && config.projectRoot !== live.workspaceRoot) return pending('workspace changed');
     const isCodex     = family === 'codex-desktop', home = isCodex && deriveCodexHome({harnessType:family, instanceHome});
     const lockSignal  = isCodex ? null : sidecar?.signal ?? null;
-    const lockOptions = lockSignal ? {signal: lockSignal} : undefined;
     const generation  = live.generation;
+    const lockOptions = antigravityOwnerLockOptions({family, ownerPid: isCodex ? null : sidecar?.appPid ?? null, generation, signal: lockSignal});
     const recorded    = async key => (await readWakeRecord(state, key))?.state === 'delivered';
     const readBinding = () => readPrimarySessionWake({statePath});
     const select      = async () => {
@@ -797,7 +797,11 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         return plan ? {...plan, eligible, allPoolKeys: [pointer.recordKey, ...poolKeys], effectivePreferFreshTail} : null
     };
 
-    const lockOptions = sidecar?.signal ? {signal: sidecar.signal} : undefined;
+    const lockOptions = antigravityOwnerLockOptions({
+        family  : config.family,
+        ownerPid: config.family === 'antigravity' ? sidecar?.appPid ?? null : null,
+        signal  : sidecar?.signal ?? null
+    });
 
     /** @summary Re-anchors an uncommitted urgent spool pointer onto the planned turn's anchor record before dispatch. */
     const prepareUrgentPointer = () => withOutboxLock(normalPath, async () => {

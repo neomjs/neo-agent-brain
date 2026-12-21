@@ -3,9 +3,9 @@
  * @summary Exchanges record keys and receipted outcomes across the receiver/Fleet boundary.
  * The graphless receiver persists the signed envelope. Fleet alone inspects harness databases.
  */
-import fs               from 'node:fs/promises';
-import path             from 'node:path';
-import {withOutboxLock} from './outboxLock.mjs';
+import fs                                            from 'node:fs/promises';
+import path                                          from 'node:path';
+import {antigravityOwnerLockOptions, withOutboxLock} from './outboxLock.mjs';
 import {
     isBatchCapablePrimaryFamily,
     matchesPrimaryWakeMember,
@@ -256,10 +256,11 @@ function batchReceipt(record, sessionState) {
 }
 
 /** @summary Stages a signed record for host consumption, preempting unsent ordinary pointers while preserving in-flight ones. */
-export async function stagePrimaryWake(record, {state, stateDir, now = Date.now, sidecarUnresponsiveMs = SIDECAR_UNRESPONSIVE_MS}) {
+export async function stagePrimaryWake(record, {state, stateDir, now = Date.now, sidecarUnresponsiveMs = SIDECAR_UNRESPONSIVE_MS, lockOptions = null}) {
     const
         seat             = record.route?.agentIdentity,
         key              = record.recordKey,
+        family           = record.route?.adapterConfig?.primarySession?.family ?? null,
         normalPointer    = primaryWakeSpoolPath(stateDir, seat),
         urgentPointer    = urgentPrimaryWakeSpoolPath(stateDir, seat),
         sessionStatePath = path.join(stateDir, 'primary-sessions', seat.slice(1) + '.json');
@@ -347,7 +348,7 @@ export async function stagePrimaryWake(record, {state, stateDir, now = Date.now,
         await fs.rm(normalPointer + '.status', {force: true});
         await writeFileAtomic(normalPointer, JSON.stringify({recordKey: key}), {mode: 0o600, fsync: true});
         return readSpoolOutcome(normalPointer, record, seat, key, {now, sidecarUnresponsiveMs, justStaged: true})
-    })
+    }, antigravityOwnerLockOptions({family, stampOwner: false, extra: lockOptions}))
 }
 
 /**
