@@ -5,8 +5,12 @@ import path           from 'node:path';
 import {
     hasPrimaryWakeRecipient,
     isSpoolPointerActive,
+    NATIVE_DIAGNOSTIC_REASONS,
+    NATIVE_DISPATCH_REASONS,
     primaryWakeSeatForAddress,
     primaryWakeSpoolPath,
+    SIDECAR_UNRESPONSIVE_MS,
+    SIDECAR_UNRESPONSIVE_REASON,
     stagePrimaryWake,
     urgentPrimaryWakeSpoolPath
 } from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
@@ -36,9 +40,9 @@ test('native profiles bind the canonical seat and exact family layout', () => {
 });
 
 test.describe('archived spool pointers (#2117)', () => {
-    const seat    = '@fixture',
-          sub     = 'WAKE_SUB:spool-archive',
-          route   = {
+    const seat  = '@fixture',
+          sub   = 'WAKE_SUB:spool-archive',
+          route = {
               agentIdentity        : seat,
               harnessTargetMetadata: {adapter: 'primary-session'},
               adapterConfig        : {primarySession: {agentId: 'fixture', family: 'codex-desktop'}}
@@ -51,7 +55,7 @@ test.describe('archived spool pointers (#2117)', () => {
         eventId,
         sourceEventIds,
         acceptedAt,
-        envelope: {
+        envelope      : {
             eventType     : 'wake/digest',
             agentIdentity : seat,
             subscriptionId: sub,
@@ -228,5 +232,77 @@ test.describe('archived spool pointers (#2117)', () => {
         });
         expect(await exists(urgentPointer)).toBe(true);
         expect(await exists(urgentPointer + '.status')).toBe(true);
+    });
+
+    test('stagePrimaryWake surfaces native-recipient:sidecar-unresponsive past 60s without .status/.result and clears on response (#2467)', async () => {
+        expect(SIDECAR_UNRESPONSIVE_MS).toBe(60_000);
+        expect(SIDECAR_UNRESPONSIVE_REASON).toBe('native-recipient:sidecar-unresponsive');
+        expect(NATIVE_DIAGNOSTIC_REASONS).toContain(SIDECAR_UNRESPONSIVE_REASON);
+        expect(NATIVE_DISPATCH_REASONS).not.toContain(SIDECAR_UNRESPONSIVE_REASON);
+
+        const t0 = Date.parse('2026-12-21T02:00:00.000Z');
+
+        for (const urgent of [false, true]) {
+            const pointerPath = urgent ? urgentPrimaryWakeSpoolPath(stateDir, seat) : primaryWakeSpoolPath(stateDir, seat);
+            const rec         = await accept({
+                eventId       : urgent ? 'unresp-urgent' : 'unresp-normal',
+                sourceEventIds: [urgent ? 'MESSAGE:unresp-u' : 'MESSAGE:unresp-n'],
+                acceptedAt    : new Date(t0).toISOString(),
+                urgent
+            });
+            const aged = {...rec, hostStagedAt: new Date(t0).toISOString()};
+
+            // Fresh pointer write never false-positives even if record already carried an older hostStagedAt.
+            expect(await stagePrimaryWake(aged, {state, stateDir, now: () => t0 + SIDECAR_UNRESPONSIVE_MS + 5_000})).toEqual({
+                status: 'pending',
+                reason: 'awaiting the native recipient'
+            });
+            expect(JSON.parse(await fs.readFile(pointerPath, 'utf8'))).toEqual(
+                urgent ? {recordKey: rec.recordKey, urgent: true} : {recordKey: rec.recordKey}
+            );
+
+            // Below threshold stays awaiting; at/past 60s with no matching .status or .result flags sidecar-unresponsive.
+            expect(await stagePrimaryWake(aged, {state, stateDir, now: () => t0 + SIDECAR_UNRESPONSIVE_MS - 1})).toEqual({
+                status: 'pending',
+                reason: 'awaiting the native recipient'
+            });
+
+            // A stale .status for another recordKey does not mask an unresponsive recipient.
+            await fs.writeFile(pointerPath + '.status', JSON.stringify({
+                recordKey     : '9'.repeat(64),
+                subscriptionId: sub,
+                reason        : 'native-recipient:awaiting-readiness'
+            }), {mode: 0o600});
+            expect(await stagePrimaryWake(aged, {state, stateDir, now: () => t0 + SIDECAR_UNRESPONSIVE_MS})).toEqual({
+                status: 'pending',
+                reason: SIDECAR_UNRESPONSIVE_REASON
+            });
+
+            // Matching .status immediately clears sidecar-unresponsive.
+            await fs.writeFile(pointerPath + '.status', JSON.stringify({
+                recordKey     : rec.recordKey,
+                subscriptionId: sub,
+                reason        : 'native-recipient:awaiting-readiness'
+            }), {mode: 0o600});
+            expect(await stagePrimaryWake(aged, {state, stateDir, now: () => t0 + SIDECAR_UNRESPONSIVE_MS + 10_000})).toEqual({
+                status: 'pending',
+                reason: 'native-recipient:awaiting-readiness'
+            });
+
+            // Matching .result settles as delivered.
+            await fs.writeFile(pointerPath + '.result', JSON.stringify({
+                recordKey     : rec.recordKey,
+                subscriptionId: sub,
+                recipient     : {
+                    seat,
+                    generation: '10:birth',
+                    recordKey : rec.recordKey,
+                    threadId  : '11111111-1111-4111-8111-111111111111',
+                    nonce     : '22222222-2222-4222-8222-222222222222'
+                }
+            }), {mode: 0o600});
+            expect((await stagePrimaryWake(aged, {state, stateDir, now: () => t0 + SIDECAR_UNRESPONSIVE_MS + 15_000})).status).toBe('delivered');
+            await state.transition(rec.recordKey, 'pending', 'delivered');
+        }
     });
 });

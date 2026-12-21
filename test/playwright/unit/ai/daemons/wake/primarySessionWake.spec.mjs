@@ -716,4 +716,53 @@ test.describe('stagePrimaryWake & deliverPrimarySessionWake urgent guards (RA-1 
             await fs.rm(dir, {recursive: true, force: true});
         }
     });
+
+    test('bindPrimarySession and deliverPrimarySessionWake final settlement lock abort promptly on signal (#2467)', async () => {
+        const dir       = await fs.mkdtemp(path.join(os.tmpdir(), 'primary-signal-abort-'));
+        const statePath = path.join(dir, 'agy.json');
+        const threadId  = randomUUID();
+        const binding   = {seat: '@agy-abort', generation: '2000:birth', family: 'antigravity', threadId};
+        const proof     = async () => ({root: true, threadId});
+
+        try {
+            // 1. bindPrimarySession aborts promptly when statePath.lock is contested.
+            await fs.writeFile(`${statePath}.lock`, JSON.stringify({pid: process.pid, startedAt: Date.now()}), 'utf8');
+            const bindAbort = new AbortController();
+            setTimeout(() => bindAbort.abort(), 25);
+            const bindStarted = Date.now();
+            await expect(bindPrimarySession({
+                statePath,
+                ...binding,
+                expectedVersion    : 0,
+                proveTarget        : proof,
+                isRecordedDelivered: async () => false,
+                signal             : bindAbort.signal
+            })).rejects.toMatchObject({code: 'ABORT_ERR'});
+            expect(Date.now() - bindStarted).toBeLessThan(2_000);
+            await fs.rm(`${statePath}.lock`, {force: true});
+
+            // 2. deliverPrimarySessionWake final settlement lock aborts promptly when contested after send().
+            await bindPrimarySession({statePath, ...binding, expectedVersion: 0, proveTarget: proof, isRecordedDelivered: async () => false});
+            const deliverAbort = new AbortController();
+            const deliverStart = Date.now();
+            await expect(deliverPrimarySessionWake({
+                statePath,
+                ...binding,
+                recordKey : 'f'.repeat(64),
+                ownerPid  : 2000,
+                signal    : deliverAbort.signal,
+                readTarget: proof,
+                send      : async () => {
+                    await fs.writeFile(`${statePath}.lock`, JSON.stringify({pid: process.pid, startedAt: Date.now()}), 'utf8');
+                    setTimeout(() => deliverAbort.abort(), 25);
+                    return {status: 'accepted'}
+                },
+                readReceipt        : async () => null,
+                isRecordedDelivered: async () => false
+            })).rejects.toMatchObject({code: 'ABORT_ERR'});
+            expect(Date.now() - deliverStart).toBeLessThan(2_000);
+        } finally {
+            await fs.rm(dir, {recursive: true, force: true});
+        }
+    });
 });

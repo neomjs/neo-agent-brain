@@ -78,7 +78,7 @@ async function retireRecordedSlot(statePath, state, slotKey, isRecordedDelivered
  * @summary Binds an explicitly selected root under version CAS after the host proves its identity.
  * `proveTarget` is a host authority boundary, not an agent claim or a most-recent-thread heuristic.
  */
-export async function bindPrimarySession({statePath, seat, generation, family, threadId, expectedVersion, proveTarget, isRecordedDelivered}) {
+export async function bindPrimarySession({statePath, seat, generation, family, threadId, expectedVersion, proveTarget, isRecordedDelivered, signal = null}) {
     const binding = {seat, generation, family, threadId};
     if (!validBinding(binding) || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0 || typeof proveTarget !== 'function') {
         return {status: 'pending', reason: 'invalid binding'}
@@ -98,7 +98,7 @@ export async function bindPrimarySession({statePath, seat, generation, family, t
         const next = {version: state.version + 1, binding, inflight: null, urgentInflight: null};
         await save(statePath, next);
         return {status: 'bound', version: next.version, binding}
-    })
+    }, signal ? {signal} : undefined)
 }
 
 /** @summary Revokes the selected binding only after every prior effect is reconciled. */
@@ -284,6 +284,6 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                   };
             await save(statePath, {...state, [activeSlotKey]: settledAttempt});
             return deliveredResult(settledAttempt)
-        })
+        }, signal ? {signal} : undefined)
     }, effectLock)
 }

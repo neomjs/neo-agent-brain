@@ -46,8 +46,7 @@ import {
 } from './sessionRotation.mjs';
 import {isEntryModule}                                                        from '../../services/shared/isEntryModule.mjs';
 import {
-    ACTIVE_TURN_ADAPTER_DEPENDENCY,
-    ACTIVE_TURN_UNAVAILABLE_REASON,
+    buildNativePendingTransition,
     hasPrimaryWakeRecipient,
     isBatchCapablePrimaryFamily,
     MAX_PRIMARY_WAKE_BATCH_EVENTS,
@@ -60,9 +59,9 @@ import {
     stagePrimaryWake,
     urgentPrimaryWakeSpoolPath
 } from './primaryWakeSpool.mjs';
-import {readNativeWakeOptIn, readPrivateWakeJson} from './nativeWakeEnrollment.mjs';
-import {withOutboxLock}                           from './outboxLock.mjs';
-import {readPrimarySessionWake}                   from './primarySessionWake.mjs';
+import {readNativeWakeOptIn, readPrivateWakeJson}          from './nativeWakeEnrollment.mjs';
+import {withOutboxLock}                                    from './outboxLock.mjs';
+import {readPrimarySessionWake}                            from './primarySessionWake.mjs';
 import {hasValidPrimarySessionHookFields, isCanonicalPath} from '../../services/fleet/codexHookLauncher.mjs';
 import {
     SOURCE_EVENTS_HANDLED_REASON,
@@ -870,7 +869,7 @@ export function createWakeReceiver({
                         }
                     }
                     // the adapters write their lines through the receiver's logger, so each one carries its time
-                    const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath}) : dispatch(dispatching, {log: logger, stateDir: state.stateDir, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
+                    const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath, now: clock}) : dispatch(dispatching, {log: logger, stateDir: state.stateDir, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
                         (dispatching.route?.adapterConfig?.attemptTimeoutMs || 0) + stepBoundsMs.dispatch, record.subscriptionId);
 
                     outcome = typeof result === 'string' ? result : native ? result?.status : result?.outcome;
@@ -889,43 +888,18 @@ export function createWakeReceiver({
                               urgentRecord = isUrgentWakeRecord(dispatching);
 
                         if (!spoolBlocked) {
-                            if (urgentRecord && !urgentBlockerBySeat.has(seat)) {
-                                urgentBlockerBySeat.set(seat, record.recordKey);
-                            } else if (!urgentRecord && !normalBlockerBySeat.has(seat)) {
-                                normalBlockerBySeat.set(seat, record.recordKey);
-                            }
+                            if (urgentRecord && !urgentBlockerBySeat.has(seat)) urgentBlockerBySeat.set(seat, record.recordKey);
+                            else if (!urgentRecord && !normalBlockerBySeat.has(seat)) normalBlockerBySeat.set(seat, record.recordKey);
                         }
 
                         const blockedByWake = spoolBlocked
-                                  ? (deferReason === 'earlier native wake outstanding'
-                                      ? normalBlockerBySeat.get(seat)
-                                      : urgentBlockerBySeat.get(seat)) || null
-                                  : null,
-                              awaitingReceipt = outcome === 'unknown' || deferReason === 'native-recipient:receipt-unproven',
-                              waitStage       = awaitingReceipt
-                                  ? 'waiting-for-receipt'
-                                  : (spoolBlocked ? 'waiting-for-spool' : 'waiting-for-chat-boundary'),
-                              namedDependency = result?.dependency || (deferReason === ACTIVE_TURN_UNAVAILABLE_REASON ? ACTIVE_TURN_ADAPTER_DEPENDENCY : null),
-                              holdStartedAt   = !awaitingReceipt && !spoolBlocked && typeof result?.holdStartedAt === 'string' && Number.isFinite(Date.parse(result.holdStartedAt))
-                                  ? result.holdStartedAt
-                                  : null,
-                              growthAt        = holdStartedAt && typeof result?.lastTranscriptGrowthAt === 'string' && Number.isFinite(Date.parse(result.lastTranscriptGrowthAt))
-                                  ? result.lastTranscriptGrowthAt
-                                  : null,
-                              stagedAt        = spoolBlocked ? dispatching.hostStagedAt : (dispatching.hostStagedAt || attemptIso);
-                        await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                            deferReason,
-                            nativeStatus          : outcome,
-                            ...(stagedAt ? {hostStagedAt: stagedAt} : {}),
-                            waitStage,
-                            namedDependency       : namedDependency || null,
-                            holdStartedAt,
-                            lastTranscriptGrowthAt: growthAt,
-                            blockedByWake,
-                            ...(awaitingReceipt ? {nativeInitiatedAt: dispatching.nativeInitiatedAt || attemptIso} : {}),
-                            ...(expectedRecipient ? {expectedRecipient} : {}),
-                            ...pendingGatePatch
+                            ? (deferReason === 'earlier native wake outstanding' ? normalBlockerBySeat.get(seat) : urgentBlockerBySeat.get(seat)) || null
+                            : null;
+                        const {patch, unresponsiveWarning} = buildNativePendingTransition({
+                            record: dispatching, result, outcome, attemptIso, blockedByWake, expectedRecipient, pendingGatePatch
                         });
+                        await watched.transition(record.recordKey, 'dispatching', 'pending', patch);
+                        if (unresponsiveWarning) logger.warn?.(unresponsiveWarning);
                         continue;
                     }
 
@@ -1000,11 +974,11 @@ export function createWakeReceiver({
 
                         if (rotation && systemEventsUnavailableCount >= ROTATION_MAX_SYSTEM_EVENTS_DEFERS) {
                             await watched.transition(record.recordKey, 'dispatching', 'failed', {
-                                outcomeReason               : SYSTEM_EVENTS_UNAVAILABLE,
+                                outcomeReason     : SYSTEM_EVENTS_UNAVAILABLE,
                                 deferCount,
-                                frontLostCount              : frontLost,
+                                frontLostCount    : frontLost,
                                 systemEventsUnavailableCount,
-                                dispatchFinishedAt          : new Date(clock()).toISOString()
+                                dispatchFinishedAt: new Date(clock()).toISOString()
                             });
                             logger.error?.(
                                 `[Wake Receiver] rotation SYSTEM-EVENTS-UNAVAILABLE ${record.subscriptionId}: ` +
@@ -1019,8 +993,8 @@ export function createWakeReceiver({
                             deferredAt : new Date().toISOString(),
                             deferReason: outcomeReason || 'interactive-dialog-pending',
                             ...(rotation ? {
-                                seatHolder                  : dispatching.seatHolder ?? null,
-                                frontLostCount              : frontLost,
+                                seatHolder    : dispatching.seatHolder ?? null,
+                                frontLostCount: frontLost,
                                 systemEventsUnavailableCount
                             } : {}),
                             ...pendingGatePatch

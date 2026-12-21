@@ -1,5 +1,9 @@
 import {
     classifyAntigravitySidecarFailure,
+    DEFAULT_PS_TIMEOUT_MS,
+    DEFAULT_TICK_TIMEOUT_MS,
+    hardExitAntigravitySidecar,
+    readAntigravityProcessRows,
     resolveAntigravitySidecarAncestor,
     runAntigravitySidecar,
     runAntigravitySidecarWithShutdown,
@@ -7,15 +11,15 @@ import {
     validateAntigravitySidecarCapability,
     materializeAntigravityWakeHooks
 } from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
-import {withOutboxLock} from '../../../../../../ai/daemons/wake/outboxLock.mjs';
-import protobuf         from 'protobufjs/minimal.js';
-import {test, expect}   from '@playwright/test';
-import fs               from 'node:fs';
-import {execFileSync}   from 'node:child_process';
-import os               from 'node:os';
-import path             from 'node:path';
-import {fileURLToPath}  from 'node:url';
-import Database         from 'better-sqlite3';
+import {withOutboxLock}               from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import protobuf                       from 'protobufjs/minimal.js';
+import {test, expect}                 from '@playwright/test';
+import fs                             from 'node:fs';
+import {execFileSync, spawn}          from 'node:child_process';
+import os                             from 'node:os';
+import path                           from 'node:path';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+import Database                       from 'better-sqlite3';
 import {
     readAntigravityWakeTarget,
     readAntigravityWakeThreadState,
@@ -770,7 +774,7 @@ for (const order of [
             } else if (order === 'restart-census-start-preinvocation-in-owned-main') {
                 insertFixture(db, mainRoot, 'p', '', 0, 0, '', 'CASCADE_RUN_STATUS_IDLE', baselineMs - 60_000);
                 fs.writeFileSync(statePath + '.selection.json', JSON.stringify({
-                    version: 1, seat: '@neo-test', family: 'antigravity', generation: '7:Tue Nov 17 08:00:00 2026',
+                    version : 1, seat: '@neo-test', family: 'antigravity', generation: '7:Tue Nov 17 08:00:00 2026',
                     threadId: mainRoot, order: 1, kind: 'antigravity-sequence'
                 }), {mode: 0o600});
                 publishManifest();
@@ -973,7 +977,7 @@ test('after an App restart only the seat\'s last proven main chat returns, throu
     const restart      = async selection => {
         for (const suffix of ['.starts.json', '.selection.json']) fs.rmSync(statePath + suffix, {force: true});
         if (selection) fs.writeFileSync(statePath + '.selection.json', JSON.stringify({
-            version: 1, seat: '@neo-test', family: 'antigravity', generation: '7:Tue Nov 17 08:00:00 2026',
+            version : 1, seat: '@neo-test', family: 'antigravity', generation: '7:Tue Nov 17 08:00:00 2026',
             threadId: owned, order: 4, kind: 'antigravity-sequence', ...selection
         }), {mode: selection.mode ?? 0o600});
         await initializeAntigravityStarts({...context, baselineAtMs});
@@ -1177,6 +1181,143 @@ test('sidecar forwards AbortSignal into dispatch/send, enforces SIGTERM shutdown
         expect(classified).toBe('AGY_DISPATCH_FAILURE:OUTBOX_LOCK_TIMEOUT');
         expect(classified).not.toContain(root);
         expect(classified).not.toContain('secret-seat-path')
+    } finally {
+        fs.rmSync(root, {recursive: true, force: true})
+    }
+});
+
+test('sidecar bounds ps timeout, trips AGY_TICK_STALLED on hung dispatch, hard-kills via SIGKILL on wedged shutdown or tick stall, and aborts starts locks (#2467)', async () => {
+    // 1. readAntigravityProcessRows enforces DEFAULT_PS_TIMEOUT_MS (5s) and custom timeoutMs on ps exec.
+    const psCalls = [];
+    const parsed  = readAntigravityProcessRows({
+        exec: (file, args, opts) => {
+            psCalls.push({file, args, opts});
+            return '  10    1 Mon Dec 21 01:30:10 2026 /g/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/seat/home\n'
+        }
+    });
+    expect(psCalls[0].file).toBe('ps');
+    expect(psCalls[0].opts.timeout).toBe(DEFAULT_PS_TIMEOUT_MS);
+    expect(DEFAULT_PS_TIMEOUT_MS).toBe(5_000);
+    expect(DEFAULT_TICK_TIMEOUT_MS).toBe(30_000);
+    expect(parsed).toHaveLength(1);
+    readAntigravityProcessRows({timeoutMs: 1234, exec: (_f, _a, opts) => { psCalls.push({opts}); return '' }});
+    expect(psCalls[1].opts.timeout).toBe(1234);
+
+    // 2. AGY_TICK_STALLED classifies directly with zero value leakage and fires when dispatch stalls past tickTimeoutMs.
+    expect(classifyAntigravitySidecarFailure(Object.assign(new Error('/Users/secret/path'), {code: 'AGY_TICK_STALLED'}))).toBe('AGY_TICK_STALLED');
+    const rows = [
+        {pid: 1,  ppid: 0,  command: '/os',                                                                     startedAt: 'epoch'},
+        {pid: 10, ppid: 1,  command: '/g/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/seat/home', startedAt: 'epoch'},
+        {pid: 11, ppid: 10, command: '/g/language_server',                                                      startedAt: 'later'},
+        {pid: 12, ppid: 11, command: 'sidecar',                                                                 startedAt: 'later'}
+    ];
+    let stalledError = null;
+    try {
+        await runAntigravitySidecar({
+            stateDir          : '/state',
+            manifestPath      : '/manifest',
+            sidecarPid        : 12,
+            tickTimeoutMs     : 30,
+            readRows          : () => rows,
+            validateCapability: () => true,
+            dispatch          : () => new Promise(() => {})
+        });
+    } catch (error) { stalledError = error }
+    expect(stalledError?.code).toBe('AGY_TICK_STALLED');
+    expect(classifyAntigravitySidecarFailure(stalledError)).toBe('AGY_TICK_STALLED');
+
+    // 3. runAntigravitySidecarWithShutdown logs AGY_TICK_STALLED before calling forceExit(1).
+    const events = [];
+    await expect(runAntigravitySidecarWithShutdown({
+        registerSignal  : () => {},
+        unregisterSignal: () => {},
+        logger          : {error: line => events.push(`log:${line}`)},
+        forceExit       : code => events.push(`exit:${code}`),
+        run             : () => runAntigravitySidecar({
+            stateDir          : '/state',
+            manifestPath      : '/manifest',
+            sidecarPid        : 12,
+            tickTimeoutMs     : 25,
+            readRows          : () => rows,
+            validateCapability: () => true,
+            dispatch          : () => new Promise(() => {})
+        })
+    })).rejects.toMatchObject({code: 'AGY_TICK_STALLED'});
+    expect(events).toEqual(['log:Antigravity sidecar stopped: AGY_TICK_STALLED', 'exit:1']);
+    expect(typeof hardExitAntigravitySidecar).toBe('function');
+
+    // 4. Real subprocess proof: default forceExit kills with SIGKILL on hung tick AND wedged SIGTERM, while healthy SIGTERM exits 0.
+    const sidecarUrl = pathToFileURL(fileURLToPath(new URL('../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs', import.meta.url))).href;
+    const runChild   = (script, {onReady} = {}) => new Promise((resolve, reject) => {
+        const child  = spawn(process.execPath, ['--input-type=module', '-e', script], {stdio: ['ignore', 'pipe', 'pipe']});
+        let   stderr = '';
+        child.stderr.on('data', chunk => { stderr += chunk });
+        if (onReady) {
+            child.stdout.once('data', () => onReady(child));
+        }
+        const guard = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Subprocess timed out')) }, 5_000);
+        child.once('error', error => { clearTimeout(guard); reject(error) });
+        child.once('exit', (code, signal) => { clearTimeout(guard); resolve({code, signal, stderr}) });
+    });
+
+    const stalledChild = await runChild(`
+        import {runAntigravitySidecar, runAntigravitySidecarWithShutdown} from ${JSON.stringify(sidecarUrl)};
+        const rows = [
+            {pid: 1, ppid: 0, command: '/os', startedAt: 'epoch'},
+            {pid: 10, ppid: 1, command: '/g/Antigravity.app/Contents/MacOS/Antigravity --user-data-dir=/seat/home', startedAt: 'epoch'},
+            {pid: 12, ppid: 10, command: 'sidecar', startedAt: 'later'}
+        ];
+        setInterval(() => {}, 60_000);
+        await runAntigravitySidecarWithShutdown({
+            run: signal => runAntigravitySidecar({
+                stateDir: '/state', manifestPath: '/manifest', sidecarPid: 12, signal, tickTimeoutMs: 40,
+                readRows: () => rows, validateCapability: () => true, dispatch: () => new Promise(() => {})
+            })
+        });
+    `);
+    expect(stalledChild.signal).toBe('SIGKILL');
+    expect(stalledChild.stderr.trim()).toBe('Antigravity sidecar stopped: AGY_TICK_STALLED');
+
+    const wedgedTermChild = await runChild(`
+        import {runAntigravitySidecarWithShutdown} from ${JSON.stringify(sidecarUrl)};
+        await runAntigravitySidecarWithShutdown({
+            shutdownGraceMs: 40,
+            run: () => { setInterval(() => {}, 60_000); process.stdout.write('READY\\n'); return new Promise(() => {}) }
+        });
+    `, {onReady: child => child.kill('SIGTERM')});
+    expect(wedgedTermChild.signal).toBe('SIGKILL');
+
+    const cleanTermChild = await runChild(`
+        import {runAntigravitySidecarWithShutdown} from ${JSON.stringify(sidecarUrl)};
+        await runAntigravitySidecarWithShutdown({
+            shutdownGraceMs: 5_000,
+            run: signal => new Promise(resolve => {
+                const keep = setInterval(() => {}, 60_000);
+                signal.addEventListener('abort', () => { clearInterval(keep); resolve() }, {once: true});
+                process.stdout.write('READY\\n');
+            })
+        });
+    `, {onReady: child => child.kill('SIGTERM')});
+    expect(cleanTermChild.code).toBe(0);
+    expect(cleanTermChild.signal).toBeNull();
+
+    // 5. initializeAntigravityStarts aborts promptly on a contested .starts.json.lock when signal aborts.
+    const root      = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-starts-abort-'));
+    const statePath = path.join(root, 'neo-test.json');
+    const dbPath    = path.join(root, 'summary.db');
+    try {
+        fs.writeFileSync(`${statePath}.starts.json.lock`, JSON.stringify({pid: process.pid, startedAt: Date.now()}));
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), 25);
+        const startedAt = Date.now();
+        await expect(initializeAntigravityStarts({
+            databasePath: dbPath,
+            projectId   : 'p',
+            generation  : '10:epoch',
+            statePath,
+            signal      : controller.signal
+        })).rejects.toMatchObject({code: 'ABORT_ERR'});
+        expect(Date.now() - startedAt).toBeLessThan(2_000);
     } finally {
         fs.rmSync(root, {recursive: true, force: true})
     }

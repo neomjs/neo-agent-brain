@@ -18,14 +18,21 @@ function assertDirectoryChain(directory) {
  * @summary App-launched per-instance pump; the host dispatcher owns lease and request authority.
  */
 
-const DIRECT_FAILURE_CODES = new Set(['AGY_ANCESTOR_UNAVAILABLE', 'AGY_CAPABILITY_UNAVAILABLE']);
+const DIRECT_FAILURE_CODES = new Set(['AGY_ANCESTOR_UNAVAILABLE', 'AGY_CAPABILITY_UNAVAILABLE', 'AGY_TICK_STALLED']);
 const STAGE_FAILURE_CODES  = Object.freeze(Object.assign(Object.create(null), {
     args    : 'AGY_ARGS_INVALID',
     dispatch: 'AGY_DISPATCH_FAILURE',
     import  : 'AGY_IMPORT_FAILURE'
 }));
 const SAFE_SYMBOLIC_CODE = /^[A-Z][A-Z0-9_]{1,47}$/;
+export const DEFAULT_PS_TIMEOUT_MS     = 5_000;
 export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+export const DEFAULT_TICK_TIMEOUT_MS   = 30_000;
+
+/** @summary Terminates a wedged sidecar with `SIGKILL`, bypassing `process.exit()`'s `uv__threadpool_cleanup` deadlock. */
+export function hardExitAntigravitySidecar() {
+    process.kill(process.pid, 'SIGKILL')
+}
 
 /**
  * @summary Tags an error with its sidecar lifecycle stage while preserving direct failure codes and immutable inputs.
@@ -93,9 +100,15 @@ export function resolveAntigravitySidecarAncestor({sidecarPid, rows}) {
     return null;
 }
 
-/** @summary Reads only process metadata needed to bind the sidecar to its App ancestor. */
-export function readAntigravityProcessRows() {
-    const output = execFileSync('ps', ['-axo', 'pid=,ppid=,lstart=,command='], {encoding:'utf8', maxBuffer:8*1024*1024, env:{LC_ALL:'C',TZ:'UTC'}});
+/** @summary Reads only process metadata needed to bind the sidecar to its App ancestor, under a bounded `ps` timeout. */
+export function readAntigravityProcessRows({timeoutMs = DEFAULT_PS_TIMEOUT_MS, exec = execFileSync} = {}) {
+    const timeout = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_PS_TIMEOUT_MS;
+    const output  = exec('ps', ['-axo', 'pid=,ppid=,lstart=,command='], {
+        encoding : 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+        timeout,
+        env      : {LC_ALL: 'C', TZ: 'UTC'}
+    });
     return output.split('\n').map(line => {
         const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\S+\s+\d+)\s+(.*)$/);
         return m && {pid:Number(m[1]), ppid:Number(m[2]), startedAt:m[3].replace(/\s+/g,' '), command:m[4]};
@@ -125,9 +138,11 @@ export function validateAntigravitySidecarCapability({environment, appBundle, re
  * request nonce before sending; a discovered App process alone confers no routing authority.
  */
 export async function runAntigravitySidecar({stateDir, manifestPath, environment = process.env, sidecarPid = process.pid,
-    signal, intervalMs = 1000, readRows = readAntigravityProcessRows, validateCapability = validateAntigravitySidecarCapability, dispatch}) {
+    signal, intervalMs = 1000, tickTimeoutMs = DEFAULT_TICK_TIMEOUT_MS, readRows = readAntigravityProcessRows,
+    validateCapability = validateAntigravitySidecarCapability, dispatch}) {
     if (!path.isAbsolute(stateDir || '') || !path.isAbsolute(manifestPath || '') ||
-        !Number.isSafeInteger(intervalMs) || intervalMs < 100 || typeof dispatch !== 'function') throw new TypeError('Invalid sidecar configuration');
+        !Number.isSafeInteger(intervalMs) || intervalMs < 100 ||
+        !Number.isSafeInteger(tickTimeoutMs) || tickTimeoutMs <= 0 || typeof dispatch !== 'function') throw new TypeError('Invalid sidecar configuration');
     while (!signal?.aborted) {
         const app = resolveAntigravitySidecarAncestor({sidecarPid, rows:readRows()});
         if (!app) {
@@ -140,11 +155,27 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
             error.code = 'AGY_CAPABILITY_UNAVAILABLE';
             throw error
         }
+        let tickTimer = null;
+        let stalled   = false;
         try {
-            await dispatch({stateDir, manifestPath, environment, sidecarPid, signal, ...app});
+            await new Promise((resolve, reject) => {
+                tickTimer = setTimeout(() => {
+                    if (signal?.aborted) return;
+                    stalled = true;
+                    const error = new Error('Antigravity sidecar tick stalled');
+                    error.code  = 'AGY_TICK_STALLED';
+                    reject(error);
+                }, tickTimeoutMs);
+                Promise.resolve()
+                    .then(() => dispatch({stateDir, manifestPath, environment, sidecarPid, signal, ...app}))
+                    .then(resolve, reject);
+            });
         } catch (error) {
+            if (stalled) throw error;
             if (signal?.aborted) break;
             throw tagSidecarError('dispatch', error);
+        } finally {
+            if (tickTimer !== null) clearTimeout(tickTimer);
         }
         if (signal?.aborted) break;
         await new Promise(resolve => {
@@ -157,14 +188,15 @@ export async function runAntigravitySidecar({stateDir, manifestPath, environment
 }
 
 /**
- * @summary Runs a sidecar coroutine with `SIGTERM`/`SIGINT` abort propagation and a bounded forced-exit
- * grace deadline so a wedged dispatch call cannot survive App shutdown as an orphaned lock holder.
+ * @summary Runs a sidecar coroutine with `SIGTERM`/`SIGINT` abort propagation and `SIGKILL` escalation on
+ * shutdown-grace expiry or `AGY_TICK_STALLED`, preventing wedged orphans and `uv__threadpool_cleanup` deadlocks.
  * @param {Object}   options
  * @param {Function} options.run
  * @param {Number}   [options.shutdownGraceMs=DEFAULT_SHUTDOWN_GRACE_MS]
  * @param {Function} [options.registerSignal]
  * @param {Function} [options.unregisterSignal]
- * @param {Function} [options.forceExit]
+ * @param {Function} [options.forceExit=hardExitAntigravitySidecar]
+ * @param {Object}   [options.logger=console]
  * @returns {Promise<*>}
  */
 export async function runAntigravitySidecarWithShutdown({
@@ -172,7 +204,8 @@ export async function runAntigravitySidecarWithShutdown({
     shutdownGraceMs  = DEFAULT_SHUTDOWN_GRACE_MS,
     registerSignal   = (sig, fn) => process.once(sig, fn),
     unregisterSignal = (sig, fn) => process.off(sig, fn),
-    forceExit        = code => process.exit(code)
+    forceExit        = hardExitAntigravitySidecar,
+    logger           = console
 }) {
     const controller = new AbortController();
     let   timer      = null;
@@ -193,6 +226,12 @@ export async function runAntigravitySidecarWithShutdown({
 
     try {
         return await run(controller.signal)
+    } catch (error) {
+        if (classifyAntigravitySidecarFailure(error) === 'AGY_TICK_STALLED') {
+            logger.error?.('Antigravity sidecar stopped: AGY_TICK_STALLED');
+            forceExit(1);
+        }
+        throw error
     } finally {
         if (timer !== null) clearTimeout(timer);
         unregisterSignal('SIGTERM', onTerm);
