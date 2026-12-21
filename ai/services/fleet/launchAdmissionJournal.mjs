@@ -8,6 +8,7 @@ import {isRuntimeGenerationPin}                                                 
 import {isSeatRuntimeSnapshot}                                                  from './seatRuntimeRecord.mjs';
 import {isLaunchCredentialBinding, isResidentMcpBinding}                        from './launchCredentialOwners.mjs';
 import {isAdmissibleEnvName, isLaunchIdentity}                                  from './mcpLaunchAdmission.mjs';
+import {normalizeExpectedPlaneTarget}                                           from './mcpWireParsing.mjs';
 
 /**
  * @module ai/services/fleet/launchAdmissionJournal
@@ -18,12 +19,15 @@ import {isAdmissibleEnvName, isLaunchIdentity}                                  
  * owns publication and inspection, never the grants or their recovery.
  */
 const VERSION = 1, MAX_BYTES = 8 * 1024 * 1024;
-/** @summary Current snapshot version published under runtime-reference exclusion. */
+/** @summary First snapshot version published under runtime-reference exclusion. */
 const RUNTIME_REFERENCE_SNAPSHOT_VERSION = 7;
+/** @summary Retired pre-cut snapshot version that carried per-generation admitted-binding fields. */
+const LEGACY_ADMITTED_BINDING_SNAPSHOT_VERSION = 8;
 /** @summary Current snapshot version. */
-export const ADMISSION_SNAPSHOT_VERSION = 7;
-const isId     = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
-const isOrigin = value => typeof value === 'string' && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(value) && Number(value.split(':').at(-1)) <= 65535;
+export const ADMISSION_SNAPSHOT_VERSION = 9;
+const LEGACY_IDENTIFIER_BYTES = 256, LEGACY_PROVIDER_BASE_BYTES = 2048;
+const isId                    = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
+const isOrigin                = value => typeof value === 'string' && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(value) && Number(value.split(':').at(-1)) <= 65535;
 
 /** @summary Creates a stable refusal without including record contents. */
 function refused(reason) {
@@ -138,10 +142,58 @@ export function readLaunchAdmissionJournal({directory, validateSnapshot = isAdmi
     return {state, fence, handoffProved, reason: handoffProved ? null : sameEpoch ? 'handoff-not-completed' : 'handoff-replayed'}
 }
 
+/** @summary Checks that a value is a plain object owning exactly the named enumerable data keys. */
+function isPlainRecord(value, keys) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    return Reflect.ownKeys(descriptors).length === keys.length && keys.every(key => {
+        const descriptor = descriptors[key];
+        return Boolean(descriptor && descriptor.enumerable && Object.hasOwn(descriptor, 'value'));
+    });
+}
+
+/** @summary Checks a trimmed, well-formed, control-free string within its JSON-encoded byte bound. */
+function isLegacyBoundedText(value, maxBytes = LEGACY_IDENTIFIER_BYTES) {
+    return typeof value === 'string' && value.trim().length > 0 && value.isWellFormed() &&
+        value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value) &&
+        Buffer.byteLength(JSON.stringify(value), 'utf8') <= maxBytes;
+}
+
+/** @summary Checks a safe non-negative integer excluding `-0`. */
+const isNonNegInt = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+
+/** @summary Validates a retired v8 generation's monotonic revision floor (`{membership, plane}`). */
+function isLegacyAdmittedBindingFloor(value) {
+    return isPlainRecord(value, ['membership', 'plane']) &&
+        isNonNegInt(value.membership) && value.membership > 0 &&
+        isNonNegInt(value.plane) && value.plane >= value.membership;
+}
+
+/** @summary Validates a retired v8 generation's exact seat binding reference for upgrade migration only. */
+function isLegacyAdmittedBindingReference(value, seatId) {
+    return isPlainRecord(value, ['incarnation', 'providerSubject', 'seatId', 'target']) &&
+        isLegacyBoundedText(value.seatId) && value.seatId === seatId &&
+        isLegacyBoundedText(value.incarnation) &&
+        normalizeExpectedPlaneTarget(value.target) !== null &&
+        isPlainRecord(value.providerSubject, ['authProvider', 'providerBaseUrl', 'providerUserId']) &&
+        isLegacyBoundedText(value.providerSubject.authProvider) &&
+        isLegacyBoundedText(value.providerSubject.providerUserId) &&
+        isLegacyBoundedText(value.providerSubject.providerBaseUrl, LEGACY_PROVIDER_BASE_BYTES);
+}
+
+/** @summary Enforces the retired v8 generation binding/floor invariants so pre-cut journals upgrade safely. */
+function isLegacyAdmittedBindingFields(row) {
+    return row.admittedBinding === null
+        ? row.admittedBindingFloor === null
+        : isLegacyAdmittedBindingReference(row.admittedBinding, row.agentId) &&
+            (row.admittedBindingFloor === null ? row.state !== STATES.ACTIVE : isLegacyAdmittedBindingFloor(row.admittedBindingFloor));
+}
+
 /**
  * @summary Validates the complete non-secret lifecycle snapshot without accepting extra fields.
  * @param {*} value Persisted snapshot from the journal; unknown versions and unclassified fields refuse.
- * @returns {Boolean} Whether the snapshot uses the issuer's current closed format.
+ * @returns {Boolean} Whether the snapshot uses an accepted closed format (`v6`–`v9`).
  */
 export function isAdmissionSnapshot(value) {
     const exact = (row, keys) => row && typeof row === 'object' && !Array.isArray(row) &&
@@ -153,18 +205,21 @@ export function isAdmissionSnapshot(value) {
     const phase     = row => Object.values(STATES).includes(row.state) &&
         (row.reason === null || Object.values(REASONS).includes(row.reason));
     if (!exact(value, ['version', 'generations', 'seats']) ||
-        ![6, RUNTIME_REFERENCE_SNAPSHOT_VERSION].includes(value.version)) return false;
+        ![6, RUNTIME_REFERENCE_SNAPSHOT_VERSION, LEGACY_ADMITTED_BINDING_SNAPSHOT_VERSION, ADMISSION_SNAPSHOT_VERSION].includes(value.version)) return false;
 
-    const generationKeys = [
+    const hasLegacyBinding = value.version === LEGACY_ADMITTED_BINDING_SNAPSHOT_VERSION;
+    const generationKeys   = [
         'id', 'agentId', 'identity', 'state', 'reason', 'reservedAt', 'activatedAt', 'revokedAt',
         'definitionHash', 'runtime', 'credentialBindings', 'residentBindings', 'servers'
     ];
+    if (hasLegacyBinding) generationKeys.push('admittedBinding', 'admittedBindingFloor');
 
     return Array.isArray(value.generations) &&
         Array.isArray(value.seats) && value.seats.every(isSeatRuntimeSnapshot) &&
         new Set(value.seats.map(row => row.start.agentId)).size === value.seats.length &&
         value.generations.every(row => exact(row, generationKeys) &&
             text(row.id) && text(row.agentId) && isLaunchIdentity(row.identity) && phase(row) && hash(row.definitionHash) &&
+            (!hasLegacyBinding || isLegacyAdmittedBindingFields(row)) &&
             (row.runtime === null || isRuntimeGenerationPin(row.runtime)) &&
             row.credentialBindings && typeof row.credentialBindings === 'object' && !Array.isArray(row.credentialBindings) &&
             Object.entries(row.credentialBindings).every(([name, binding]) => isAdmissibleEnvName(name) &&

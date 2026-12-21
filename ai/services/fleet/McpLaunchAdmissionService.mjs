@@ -258,8 +258,11 @@ class McpLaunchAdmissionService extends Base {
             const agent      = registry.getDefinition(saved.agentId), current = agent ? projectDefinition(agent) : null;
             const definition = current && crypto.createHash('sha256').update(canonicalJson(current)).digest('hex') === saved.definitionHash
                 ? current : null;
+            const savedGeneration = structuredClone(saved);
+            delete savedGeneration.admittedBinding;
+            delete savedGeneration.admittedBindingFloor;
             this.generations.set(saved.agentId, {
-                ...structuredClone(saved), definition, generationRoot: saved.runtime?.runtimeRoot ?? null,
+                ...savedGeneration, definition, generationRoot: saved.runtime?.runtimeRoot ?? null,
                 state  : saved.state === STATES.REVOKED ? STATES.REVOKED : STATES.STALE,
                 reason : saved.state === STATES.REVOKED ? saved.reason : REASONS.RECOVERY_UNVERIFIED,
                 detail : saved.state === STATES.REVOKED || previous.handoffProved ? null : previous.reason,

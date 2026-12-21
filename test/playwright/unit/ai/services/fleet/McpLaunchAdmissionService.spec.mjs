@@ -31,7 +31,7 @@ import * as core       from 'neo.mjs/src/core/_export.mjs';
 import McpLaunchAdmissionService                                               from '../../../../../../ai/services/fleet/McpLaunchAdmissionService.mjs';
 import FleetTenantService                                                      from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
 import aiConfig                                                                from '../../../../../../ai/config.template.mjs';
-import {ADMISSION_SNAPSHOT_VERSION}                                            from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
+import {ADMISSION_SNAPSHOT_VERSION, isRuntimeReferenceSnapshot}                from '../../../../../../ai/services/fleet/launchAdmissionJournal.mjs';
 import {writeFileAtomicSync}                                                   from '../../../../../../ai/services/shared/atomicFileWrite.mjs';
 import {createSeatPatOwner, createSeatPlaneOwner, createResidentMcpInputOwner} from '../../../../../../ai/services/fleet/launchCredentialOwners.mjs';
 import {createManagedAgentWorkspacePlan}                                       from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
@@ -245,6 +245,130 @@ test.describe('McpLaunchAdmissionService — original generation recovery', () =
         const raw = fs.readFileSync(path.join(f.custody, 'issuer.json'), 'utf8');
         expect(raw).not.toContain('rotated-fixture-pat');
         expect(raw).not.toContain(f.reservation.grants['github-workflow']);
+    });
+
+    test('populated v8 clean handoff recovers active seat, keeps revocations and runtime pins, and migrates disk to v9', async () => {
+        const f              = await predecessor({clean: true});
+        const file           = path.join(f.custody, 'issuer.json');
+        const revokedRuntime = {
+            id           : 'd'.repeat(64),
+            directory    : path.join(directory, 'd'.repeat(64)),
+            payloadDigest: 'e'.repeat(64),
+            runtimeRoot  : path.join(directory, 'd'.repeat(64), 'host.runtime/organism'),
+            executable   : path.join(directory, 'd'.repeat(64), 'host.runtime/node')
+        };
+        const revokedV8 = {
+            id                  : 'revoked-v8-gen',
+            agentId             : 'revoked-seat',
+            identity            : LOGIN,
+            state               : 'revoked',
+            reason              : 'stop-requested',
+            reservedAt          : '2026-12-21T16:00:00.000Z',
+            activatedAt         : null,
+            revokedAt           : '2026-12-21T16:01:00.000Z',
+            definitionHash      : 'f'.repeat(64),
+            runtime             : revokedRuntime,
+            credentialBindings  : {},
+            residentBindings    : {},
+            servers             : [{key: 'github-workflow', grantId: 'revoked-grant', state: 'revoked', reason: 'stop-requested', capabilityHash: '1'.repeat(64)}],
+            admittedBinding     : null,
+            admittedBindingFloor: null
+        };
+
+        // Re-stage the sealed predecessor record as an exact pre-cut v8 handoff before the successor opens it.
+        service.journal.close();
+        service.journal = null;
+        const fence      = fs.readJsonSync(path.join(f.custody, 'fence.json'));
+        const saved      = fs.readJsonSync(file);
+        const v8Snapshot = {
+            version    : 8,
+            seats      : saved.snapshot.seats,
+            generations: [
+                {
+                    ...saved.snapshot.generations[0],
+                    admittedBinding     : {
+                        seatId         : 'seat',
+                        incarnation    : 'incarnation-v8',
+                        target         : {planeId: 'plane-v8', dataRoot: path.join(directory, 'plane')},
+                        providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '777'}
+                    },
+                    admittedBindingFloor: {membership: 2, plane: 3}
+                },
+                revokedV8
+            ]
+        };
+        fs.writeJsonSync(file, {
+            ...saved, issuer: fence.issuer, epoch: fence.epoch, phase: 'handoff',
+            handoff: '11111111-1111-1111-1111-111111111111', origin: f.reservation.issuer, snapshot: v8Snapshot
+        }, {mode: 0o600});
+
+        const previous = service.openJournal({directory: f.custody, readSeatStarts: () => f.state.seats});
+        expect(previous).toMatchObject({handoffProved: true, reason: null, snapshot: v8Snapshot});
+
+        const dispositions = await recoverWithRuntimeReferences(f);
+        expect(dispositions).toEqual([
+            {agentId: 'seat', state: 'active', reason: null, detail: null},
+            {agentId: 'revoked-seat', state: 'revoked', reason: 'stop-requested', detail: null}
+        ]);
+        expect('admittedBinding' in service.generations.get('seat')).toBe(false);
+        expect('admittedBindingFloor' in service.generations.get('seat')).toBe(false);
+        expect(await redeem(f.reservation.grants['github-workflow'], {server: 'github-workflow'}))
+            .toMatchObject({outcome: 'admitted', generationRoot: f.runtime.runtimeRoot});
+
+        const migrated = fs.readJsonSync(file).snapshot;
+        expect(migrated.version).toBe(ADMISSION_SNAPSHOT_VERSION);
+        expect(isRuntimeReferenceSnapshot(migrated)).toBe(true);
+        expect(migrated.generations.map(row => [row.agentId, row.state, row.reason, row.runtime.id])).toEqual([
+            ['seat', 'active', null, f.runtime.id],
+            ['revoked-seat', 'revoked', 'stop-requested', revokedRuntime.id]
+        ]);
+        expect(migrated.generations.every(row => !('admittedBinding' in row) && !('admittedBindingFloor' in row))).toBe(true);
+
+        await service.handoff({verifySeats: async () => {}});
+        service.httpServer = service.listening = service.issuerOrigin = null;
+        service.journal = null;
+        service.generations.clear(); service.grants.clear();
+        service.continuityPhase = 'ready'; service.handoffPromise = null;
+        const reopened = service.openJournal({directory: f.custody, readSeatStarts: () => f.state.seats});
+        expect(reopened).toMatchObject({handoffProved: true, reason: null, snapshot: {version: ADMISSION_SNAPSHOT_VERSION}});
+    });
+
+    test('unclean populated v8 exit denies recovery authority while preserving runtime pins and revocations in v9', async () => {
+        const f    = await predecessor({clean: false});
+        const file = path.join(f.custody, 'issuer.json');
+        service.journal.close();
+        service.journal = null;
+        const fence      = fs.readJsonSync(path.join(f.custody, 'fence.json'));
+        const saved      = fs.readJsonSync(file);
+        const v8Snapshot = {
+            version    : 8,
+            seats      : saved.snapshot.seats,
+            generations: saved.snapshot.generations.map(row => ({
+                ...row,
+                admittedBinding     : {
+                    seatId         : row.agentId,
+                    incarnation    : 'incarnation-v8',
+                    target         : {planeId: 'plane-v8', dataRoot: path.join(directory, 'plane')},
+                    providerSubject: {authProvider: 'github', providerBaseUrl: 'https://api.github.com', providerUserId: '777'}
+                },
+                admittedBindingFloor: {membership: 1, plane: 2}
+            }))
+        };
+        fs.writeJsonSync(file, {
+            ...saved, issuer: fence.issuer, epoch: fence.epoch, phase: 'active',
+            handoff: null, origin: f.reservation.issuer, snapshot: v8Snapshot
+        }, {mode: 0o600});
+
+        const previous = service.openJournal({directory: f.custody, readSeatStarts: () => f.state.seats});
+        expect(previous).toMatchObject({handoffProved: false, reason: 'unclean-issuer-exit', snapshot: v8Snapshot});
+        expect(await recoverWithRuntimeReferences(f)).toEqual([
+            {agentId: 'seat', state: 'stale', reason: 'recovery-unverified', detail: 'unclean-issuer-exit'}
+        ]);
+        expect(service.grants.size).toBe(0);
+        const migrated = fs.readJsonSync(file).snapshot;
+        expect(migrated.version).toBe(ADMISSION_SNAPSHOT_VERSION);
+        expect(migrated.generations[0].runtime).toEqual(f.runtime);
+        expect('admittedBinding' in migrated.generations[0]).toBe(false);
     });
 
     test('clean recovery reconstructs the original family endpoint and target for the same GitHub capability', async () => {
