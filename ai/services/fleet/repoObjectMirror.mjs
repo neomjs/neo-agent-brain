@@ -40,6 +40,20 @@ const BUSY_GIT_MARKERS = ['index.lock', 'MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PIC
 const ISOLATED_GIT_ENV_KEYS = ['HOME', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER'];
 
 /**
+ * Git `-c` flags applied to every internal mirror/staging command so hooks, fsmonitor, and
+ * detached background auto-maintenance (including Git 2.54+ default `geometric` repacks) cannot
+ * race staged directory promotion, cleanup, or packfile verification.
+ * @type {String[]}
+ * @private
+ */
+const ISOLATED_GIT_FLAGS = [
+    '-c', `core.hooksPath=${os.devNull}`,
+    '-c', 'core.fsmonitor=false',
+    '-c', 'maintenance.auto=false',
+    '-c', 'gc.auto=0'
+];
+
+/**
  * @summary Derive the Fleet-owned bare mirror path for a repository slug:
  * `<mirrorRoot>/<owner>/…/<repo>.git`.
  *
@@ -218,11 +232,10 @@ export async function seededCowClone({
     const
         stagedDir = path.join(parentDir, `.neo-seed-${baseName}-${randomUUID()}`),
         localEnv  = isolatedGitEnv(env),
-        noHooks   = ['-c', `core.hooksPath=${os.devNull}`, '-c', 'core.fsmonitor=false'],
-        runLocal  = (cwd, args, input) => runGit(execute, [...noHooks, ...args], {cwd, env: localEnv, input}),
+        runLocal  = (cwd, args, input) => runGit(execute, [...ISOLATED_GIT_FLAGS, ...args], {cwd, env: localEnv, input}),
         runRemote = async (cwd, gitArgs) => {
             const cmd = gitRemoteCommand(gitArgs, cloneUrl, credential, env, credentialOrigin);
-            return runGit(execute, [...noHooks, ...cmd.args], {
+            return runGit(execute, [...ISOLATED_GIT_FLAGS, ...cmd.args], {
                 cwd,
                 env: cmd.env ?? {...env, GIT_TERMINAL_PROMPT: '0'}
             })
@@ -376,8 +389,7 @@ export async function deduplicateAgentRepoObjects({
     const
         seatPackDir = path.join(gitDir, 'objects', 'pack'),
         localEnv    = isolatedGitEnv(env),
-        noHooks     = ['-c', `core.hooksPath=${os.devNull}`, '-c', 'core.fsmonitor=false'],
-        runLocal    = (cwd, args) => runGit(execute, [...noHooks, ...args], {cwd, env: localEnv});
+        runLocal    = (cwd, args) => runGit(execute, [...ISOLATED_GIT_FLAGS, ...args], {cwd, env: localEnv});
 
     if (!(await pathExists(seatPackDir))) {
         return skipped('checkout objects/pack directory does not exist')

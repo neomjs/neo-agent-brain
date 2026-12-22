@@ -257,11 +257,17 @@ test.describe('repoObjectMirror — seeded clone, fallback, isolation, and in-pl
 
             fs.mkdirSync(upstream);
             git(upstream, 'init', '--bare', '-b', 'dev', '--quiet');
+            git(upstream, 'config', 'maintenance.auto', 'false');
+            git(upstream, 'config', 'gc.auto', '0');
             git(caseDir, 'clone', '--quiet', upstream, work);
             pushBatch(work, 'a', 150, 'first');
 
             fs.mkdirSync(path.dirname(mirrorPath), {recursive: true});
             git(caseDir, 'clone', '--mirror', '--quiet', upstream, mirrorPath);
+            // Disable auto-maintenance on the fixture mirror so Git 2.54+ default background geometric
+            // repacks do not race fsck or repack away the loose objects under test.
+            git(mirrorPath, 'config', 'maintenance.auto', 'false');
+            git(mirrorPath, 'config', 'gc.auto', '0');
 
             // Small fetch (< default unpackLimit=100) unpacks loose objects; large fetch adds a second pack.
             pushBatch(work, smallDir, 3, 'small');
@@ -316,9 +322,13 @@ test.describe('repoObjectMirror — seeded clone, fallback, isolation, and in-pl
 
         fs.mkdirSync(upstream);
         git(upstream, 'init', '--bare', '-b', 'dev', '--quiet');
+        git(upstream, 'config', 'maintenance.auto', 'false');
+        git(upstream, 'config', 'gc.auto', '0');
         git(packedCase, 'clone', '--quiet', upstream, work);
         pushBatch(work, 'a', 150, 'first');
         git(packedCase, 'clone', '--mirror', '--quiet', upstream, mirrorPath);
+        git(mirrorPath, 'config', 'maintenance.auto', 'false');
+        git(mirrorPath, 'config', 'gc.auto', '0');
         pushBatch(work, 'small', 3, 'small');
         git(mirrorPath, '-c', 'fetch.unpackLimit=1', 'fetch', '--prune', '--quiet', 'origin');
         pushBatch(work, 'large', 150, 'large');
@@ -384,6 +394,8 @@ test.describe('repoObjectMirror — seeded clone, fallback, isolation, and in-pl
             credential: 'ghp_seat_secret_token'
         });
         expect(httpsFetch).toBeTruthy();
+        expect(httpsFetch.args).toContain('maintenance.auto=false');
+        expect(httpsFetch.args).toContain('gc.auto=0');
         expect(httpsFetch.args.join(' ')).not.toContain('ghp_seat_secret_token');
         expect(httpsFetch.args).toContain('credential.https://github.com.helper=!f() { echo username=x-access-token; echo "password=$NEO_SEAT_FORGE_TOKEN"; }; f');
         expect(httpsFetch.env.NEO_SEAT_FORGE_TOKEN).toBe('ghp_seat_secret_token');
