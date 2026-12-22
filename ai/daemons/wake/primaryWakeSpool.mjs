@@ -31,9 +31,9 @@ import {hasValidPrimarySessionHookFields, isCanonicalPath} from '../../services/
 import {deriveAgentInstanceHome}                           from '../../services/fleet/deriveAgentInstanceHome.mjs';
 import {deriveHarnessWakeAddress}                          from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
 
-const keyPattern = /^[a-f0-9]{64}$/;
-const uuid       = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const SEAT_ID    = /^(?!\.{1,2}$)(?!-)[a-z0-9._-]{1,100}$/;
+const keyPattern             = /^[a-f0-9]{64}$/;
+const uuid                   = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const SEAT_ID                = /^(?!\.{1,2}$)(?!-)[a-z0-9._-]{1,100}$/;
 const PRIMARY_SESSION_FIELDS = Object.freeze([
     'instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot',
     'hookNodePath', 'hookModulePath', 'hookLauncherPath'
@@ -159,6 +159,12 @@ export function primaryRotationSpoolPath(stateDir, seat) {
     return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.rotate.request.json')
 }
 
+/** @summary Derives the durable rotation attempt path for a validated mailbox principal. */
+export function primaryRotationAttemptPath(stateDir, seat) {
+    if (!path.isAbsolute(stateDir || '') || !/^@[a-z0-9][a-z0-9-]*$/.test(seat ?? '')) throw new Error('Invalid native rotation attempt path');
+    return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.json.rotate.json')
+}
+
 /**
  * @summary Defer reasons emitted by the host wake spool when another in-flight or staged wake
  * already occupies the target slot (`waiting-for-spool`, before the host chat boundary is reached).
@@ -271,6 +277,39 @@ async function readSpoolOutcome(pointer, record, seat, key, {now = Date.now, sid
  * @param {Map} receipts Pass-local cache of each seat's private attempt snapshot.
  * @returns {Promise<Object|null>}
  */
+/**
+ * @summary Checks whether durable sidecar attempt state proves a rotation for `record` has already
+ * dispatched or created a conversation, so receiver expiry never drops post-creation registration
+ * recovery or ambiguous-creation reconciliation across drain ordering or receiver restarts.
+ * @param {Object} record
+ * @param {String} stateDir
+ * @returns {Promise<Boolean>}
+ */
+export async function hasPrimaryRotationCreatedAttempt(record, stateDir) {
+    const seat = record?.route?.agentIdentity || record?.envelope?.agentIdentity,
+          key  = record?.recordKey;
+
+    if (!seat || !keyPattern.test(key || '')) return false;
+
+    let attempt;
+    try {
+        attempt = await readPrivateWakeJson(primaryRotationAttemptPath(stateDir, seat))
+    } catch {
+        return false
+    }
+
+    if (!attempt || attempt.recordKey !== key || attempt.subscriptionId !== record.subscriptionId) {
+        return false
+    }
+
+    if ((attempt.status === 'pending_registration' || attempt.status === 'delivered') &&
+        uuid.test(attempt.threadId || '') && uuid.test(attempt.nonce || '')) {
+        return true
+    }
+
+    return attempt.status === 'unknown' && attempt.ambiguous === true && uuid.test(attempt.nonce || '')
+}
+
 /** @summary Projects `.result` delivery/terminal outcomes or `.status` hold diagnostics for a staged rotation pointer. */
 export async function readPrimaryRotationOutcome(record, stateDir) {
     const seat    = record?.route?.agentIdentity,

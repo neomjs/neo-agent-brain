@@ -1,13 +1,13 @@
-import {test, expect}                                                                                                                       from '@playwright/test';
-import {decidePrimaryWakeAdmission}                                                                                                         from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
-import crypto                                                                                                                               from 'node:crypto';
-import fs                                                                                                                                   from 'node:fs/promises';
-import os                                                                                                                                   from 'node:os';
-import path                                                                                                                                 from 'node:path';
-import {createWakeReceiver, loadWakeReceiverManifest}                                                                                       from '../../../../../../ai/daemons/wake/receiver.mjs';
-import {formatPrimaryWakeBatch, selectUrgentPrimaryWakeBatch, selectUrgentPrimaryWakeTurn}                                                  from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
-import {projectMessageDelivery}                                                                                                             from '../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs';
-import {WakeReceiverState}                                                                                                                  from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {test, expect}                                                                                                                                                       from '@playwright/test';
+import {decidePrimaryWakeAdmission}                                                                                                                                         from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
+import crypto                                                                                                                                                               from 'node:crypto';
+import fs                                                                                                                                                                   from 'node:fs/promises';
+import os                                                                                                                                                                   from 'node:os';
+import path                                                                                                                                                                 from 'node:path';
+import {createWakeReceiver, loadWakeReceiverManifest}                                                                                                                       from '../../../../../../ai/daemons/wake/receiver.mjs';
+import {formatPrimaryWakeBatch, selectUrgentPrimaryWakeBatch, selectUrgentPrimaryWakeTurn}                                                                                  from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
+import {projectMessageDelivery}                                                                                                                                             from '../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs';
+import {WakeReceiverState}                                                                                                                                                  from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {dispatchFleetPrimarySessionWake, drainAntigravityRotationRecord, drainFleetPrimaryWakeRecord, startFleetPrimaryWakePump, consumeNativeWakePrompt, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 
 test.describe('signed native wake receiver integration', () => {
@@ -1860,16 +1860,16 @@ test.describe('signed native wake receiver integration', () => {
     test.describe('Antigravity native SESSION_ROTATE integration (#2443)', () => {
         async function setupAntigravityRotation({clockFn, screenLocked = true} = {}) {
             await new Promise(resolve => server.close(resolve));
-            const rotSub      = 'WAKE_SUB:agy-rot',
-                  wakeSub     = 'WAKE_SUB:agy-wake',
-                  agySeat     = '@neo-gemini-maryam',
-                  agyAgent    = 'neo-gemini-maryam',
-                  agyHome     = path.join(root, 'agents', agyAgent, 'harness', 'antigravity'),
-                  agyBundle   = path.join(root, 'generation', 'Antigravity.app'),
-                  agyDataDir  = path.join(root, 'agy-appdata'),
-                  oldThread   = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                  newThread   = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-                  agyConfig   = {
+            const rotSub     = 'WAKE_SUB:agy-rot',
+                  wakeSub    = 'WAKE_SUB:agy-wake',
+                  agySeat    = '@neo-gemini-maryam',
+                  agyAgent   = 'neo-gemini-maryam',
+                  agyHome    = path.join(root, 'agents', agyAgent, 'harness', 'antigravity'),
+                  agyBundle  = path.join(root, 'generation', 'Antigravity.app'),
+                  agyDataDir = path.join(root, 'agy-appdata'),
+                  oldThread  = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                  newThread  = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                  agyConfig  = {
                       agentId     : agyAgent,
                       family      : 'antigravity',
                       instanceHome: agyHome,
@@ -1940,11 +1940,11 @@ test.describe('signed native wake receiver integration', () => {
                 const response  = await fetch(url, {
                     method : 'POST',
                     headers: {
-                        'content-type'             : 'application/json',
+                        'content-type'              : 'application/json',
                         'x-neo-wake-subscription-id': rotSub,
-                        'x-neo-wake-event-id'      : `session-rotate:${receiptId}`,
-                        'x-neo-wake-schema-version': '1.0',
-                        'x-neo-wake-signature'     : signature
+                        'x-neo-wake-event-id'       : `session-rotate:${receiptId}`,
+                        'x-neo-wake-schema-version' : '1.0',
+                        'x-neo-wake-signature'      : signature
                     },
                     body
                 });
@@ -1955,10 +1955,10 @@ test.describe('signed native wake receiver integration', () => {
         }
 
         test('delivers native Antigravity rotation under locked screen with last-run model, busy deferral, and root registration', async () => {
-            let now = Date.parse('2026-12-15T09:00:00Z');
-            const ctx        = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
-            let   rootStatus = 'CASCADE_RUN_STATUS_RUNNING';
-            const created    = [], registered = [];
+            let   now           = Date.parse('2026-12-15T09:00:00Z');
+            const ctx           = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
+            let   rootStatus    = 'CASCADE_RUN_STATUS_RUNNING';
+            const created       = [], registered = [];
             const mockTransport = {
                 listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: rootStatus, killed: false, createdAtMs: now - 60_000}],
                 latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: rootStatus, startSequence: 1}),
@@ -2003,18 +2003,18 @@ test.describe('signed native wake receiver integration', () => {
         });
 
         test('holds rotation pending on root registration failure, retries same conversationId without re-creating, and distinguishes deferred vs bound results (#2443)', async () => {
-            let now = Date.parse('2026-12-15T09:00:00Z');
+            let   now = Date.parse('2026-12-15T09:00:00Z');
             const ctx = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
 
             // 1. Registration failure keeps created conversationId durable, never writes .result, and recovers on retry without a second CreateConversation.
-            let createCalls = 0, failReg = true;
-            const regIds    = [];
+            let   createCalls    = 0, failReg = true;
+            const regIds         = [];
             const retryTransport = {
-                listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
-                latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
-                readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
-                createAntigravityConversation     : async req => { createCalls++; return {conversationId: ctx.newThread, projectId: req.projectId} },
-                registerAntigravityRotatedRoot    : async req => {
+                listAntigravityProjectRoots   : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                latestAntigravityWakeTarget   : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                readAntigravityLastRunModel   : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation : async req => { createCalls++; return {conversationId: ctx.newThread, projectId: req.projectId} },
+                registerAntigravityRotatedRoot: async req => {
                     regIds.push(req.threadId);
                     if (failReg) throw Object.assign(new Error('starts lock busy'), {code: 'EACCES'});
                     return {registered: true, bound: true, threadId: req.threadId};
@@ -2068,7 +2068,7 @@ test.describe('signed native wake receiver integration', () => {
             await receiver.drain();
             await drainAntigravityRotationRecord({
                 state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
-                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                sidecar             : ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
                 antigravityTransport: {
                     listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
                     latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
@@ -2086,8 +2086,126 @@ test.describe('signed native wake receiver integration', () => {
             expect(deliveredDeferred?.bindingState).toBe('deferred');
         });
 
+        test('recovers pending registration across deadline without prior receiver drain or across receiver restart while still expiring uncreated work (#2443)', async () => {
+            let   now = Date.parse('2026-12-15T09:00:00Z');
+            const ctx = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
+
+            // 1. Creation succeeds and registration throws at +59.9s; clock crosses holdUntil (+60.1s) BEFORE receiver drains.
+            let   createCalls   = 0, failReg = true;
+            const regIds        = [];
+            const makeTransport = threadId => ({
+                listAntigravityProjectRoots   : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 120_000}],
+                latestAntigravityWakeTarget   : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+                readAntigravityLastRunModel   : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation : async req => { createCalls++; return {conversationId: threadId, projectId: req.projectId} },
+                registerAntigravityRotatedRoot: async req => {
+                    regIds.push(req.threadId);
+                    if (failReg) throw Object.assign(new Error('starts lock busy'), {code: 'EACCES'});
+                    return {registered: true, bound: true, threadId: req.threadId};
+                },
+                findAntigravityRotatedConversation: async () => ({found: false})
+            });
+
+            const firstTransport = makeTransport(ctx.newThread);
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:deadline-order-1', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+
+            now += 59_900;
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: firstTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            // Receiver has NOT drained yet (deferReason is still 'awaiting the native recipient'). Advance past holdUntil.
+            now += 200;
+            failReg = false;
+
+            await receiver.drain();
+            expect(await state.list('failed')).toHaveLength(0);
+            expect((await state.list('pending'))[0].deferReason).toBe('native-recipient:rotation-registration-pending');
+
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: firstTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            await receiver.drain();
+
+            expect(createCalls).toBe(1);
+            expect(regIds).toEqual([ctx.newThread, ctx.newThread]);
+            expect(await state.list('failed')).toHaveLength(0);
+            expect((await state.list('delivered')).find(r => r.expectedRecipient?.threadId === ctx.newThread)?.bindingState).toBe('bound');
+
+            // 2. Receiver process restarts across the deadline against the same storage before seeing .status.
+            const restartThread    = '88888888-8888-4888-8888-888888888888',
+                  restartTransport = makeTransport(restartThread);
+            failReg = true;
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:deadline-restart-2', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+
+            now += 59_900;
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: restartTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            now += 200;
+            failReg = false;
+
+            const restartedState    = new WakeReceiverState({stateDir});
+            const restartedReceiver = createWakeReceiver({
+                manifest,
+                state           : restartedState,
+                manifestPath,
+                clock           : () => now,
+                readScreenLocked: () => true,
+                rotationRetryMs : 60_000,
+                logger          : {log() {}, warn() {}, error() {}}
+            });
+            await new Promise(resolve => restartedReceiver.server.listen(0, '127.0.0.1', resolve));
+            try {
+                await restartedReceiver.drain();
+                expect(await restartedState.list('failed')).toHaveLength(0);
+                expect((await restartedState.list('pending'))[0].deferReason).toBe('native-recipient:rotation-registration-pending');
+
+                await drainAntigravityRotationRecord({
+                    state  : restartedState, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                    sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: restartTransport, appDataDir: ctx.agyDataDir, now: () => now
+                });
+                await restartedReceiver.drain();
+
+                expect(createCalls).toBe(2);
+                expect(regIds).toEqual([ctx.newThread, ctx.newThread, restartThread, restartThread]);
+                expect(await restartedState.list('failed')).toHaveLength(0);
+                expect((await restartedState.list('delivered')).find(r => r.expectedRecipient?.threadId === restartThread)?.bindingState).toBe('bound');
+            } finally {
+                await new Promise(resolve => restartedReceiver.server.close(resolve))
+            }
+
+            // 3. Uncreated rotation still expires past its deadline even with a prior rotation's attempt file on disk.
+            const busyTransport = {
+                listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_RUNNING', killed: false, createdAtMs: now - 120_000}],
+                latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_RUNNING', startSequence: 1}),
+                readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                createAntigravityConversation     : async req => { createCalls++; return {conversationId: '77777777-7777-4777-8777-777777777777', projectId: req.projectId} },
+                registerAntigravityRotatedRoot    : async req => ({registered: true, bound: true, threadId: req.threadId}),
+                findAntigravityRotatedConversation: async () => ({found: false})
+            };
+            expect((await ctx.postRotation({receiptId: 'MESSAGE:uncreated-expire-3', holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            now += 59_900;
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
+                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, antigravityTransport: busyTransport, appDataDir: ctx.agyDataDir, now: () => now
+            });
+            now += 200;
+            await receiver.drain();
+
+            expect(createCalls).toBe(2);
+            const expiredRows = await state.list('failed');
+            expect(expiredRows).toHaveLength(1);
+            expect(expiredRows[0].outcomeReason).toBe('session-rotate-expired');
+        });
+
         test('fails closed on supersession, missing model, and reconciles ambiguous creation at-most-once via tag', async () => {
-            let now = Date.parse('2026-12-15T09:00:00Z');
+            let   now = Date.parse('2026-12-15T09:00:00Z');
             const ctx = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
 
             // 1. Supersession: newer non-fork root after acceptedAt fails closed without CreateConversation.
@@ -2096,7 +2214,7 @@ test.describe('signed native wake receiver integration', () => {
             await receiver.drain();
             await drainAntigravityRotationRecord({
                 state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
-                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                sidecar             : ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
                 antigravityTransport: {
                     listAntigravityProjectRoots  : () => [{threadId: ctx.newThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now + 5000}],
                     latestAntigravityWakeTarget  : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
@@ -2113,7 +2231,7 @@ test.describe('signed native wake receiver integration', () => {
             await receiver.drain();
             await drainAntigravityRotationRecord({
                 state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
-                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                sidecar             : ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
                 antigravityTransport: {
                     listAntigravityProjectRoots  : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
                     latestAntigravityWakeTarget  : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
@@ -2138,13 +2256,13 @@ test.describe('signed native wake receiver integration', () => {
             };
             await drainAntigravityRotationRecord({
                 state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
-                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                sidecar             : ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
                 antigravityTransport: ambigTransport
             });
             // Repeat sidecar drain MUST NOT call createAntigravityConversation again!
             await drainAntigravityRotationRecord({
                 state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
-                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                sidecar             : ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
                 antigravityTransport: ambigTransport
             });
             await receiver.drain();
@@ -2157,7 +2275,7 @@ test.describe('signed native wake receiver integration', () => {
             await receiver.drain();
             await drainAntigravityRotationRecord({
                 state, stateDir, manifestPath, subscriptionId: ctx.rotSub, route: manifest.routes[ctx.rotSub],
-                sidecar: ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
+                sidecar             : ctx.agySidecar, inspectResident: ctx.agyResident, appDataDir: ctx.agyDataDir, now: () => now,
                 antigravityTransport: {
                     listAntigravityProjectRoots       : () => [{threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
                     latestAntigravityWakeTarget       : async () => ({root: true, threadId: ctx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),

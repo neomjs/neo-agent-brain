@@ -44,6 +44,7 @@ import {
     isSpoolPointerActive,
     isUrgentWakeRecord,
     NATIVE_DISPATCH_REASONS,
+    primaryRotationAttemptPath,
     primaryRotationSpoolPath,
     primaryWakeSpoolPath,
     readWakeRecord,
@@ -741,11 +742,11 @@ export async function drainAntigravityRotationRecord({state, stateDir, manifestP
         record.envelope?.subscriptionId !== subscriptionId || record.envelope?.agentIdentity !== seat ||
         !isSessionRotation(record.envelope) || !['pending', 'dispatching'].includes(record.state)) return;
 
-    const statePath = statePathFor(stateDir, seat), attemptPath = statePath + '.rotate.json',
+    const statePath    = statePathFor(stateDir, seat), attemptPath = primaryRotationAttemptPath(stateDir, seat),
           databasePath = path.join(appDataDir, 'conversation_summaries.db'),
-          ownerPid = Number.isInteger(sidecar.appPid) && sidecar.appPid > 0 ? sidecar.appPid : null,
-          effectLock = {
-              ttlMs: null, ...(sidecar.signal ? {signal: sidecar.signal} : {}), ...(ownerPid ? {holderMetadata: {ownerPid}} : {}),
+          ownerPid     = Number.isInteger(sidecar.appPid) && sidecar.appPid > 0 ? sidecar.appPid : null,
+          effectLock   = {
+              ttlMs        : null, ...(sidecar.signal ? {signal: sidecar.signal} : {}), ...(ownerPid ? {holderMetadata: {ownerPid}} : {}),
               isHolderStale: (holder, {isAlive}) => Number.isInteger(holder.ownerPid) && holder.ownerPid > 0 ? !isAlive(holder.ownerPid) : false
           };
 

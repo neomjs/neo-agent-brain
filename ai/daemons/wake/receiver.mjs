@@ -47,12 +47,12 @@ import {
 import {isEntryModule}                                                        from '../../services/shared/isEntryModule.mjs';
 import {
     buildNativePendingTransition,
+    hasPrimaryRotationCreatedAttempt,
     hasPrimaryWakeRecipient,
     isBatchCapablePrimaryFamily,
     isValidPrimarySessionRoute,
     MAX_PRIMARY_WAKE_BATCH_EVENTS,
     MAX_URGENT_SPOOL_CANDIDATES,
-    ROTATION_REGISTRATION_PENDING_REASON,
     SPOOL_CONTENTION_REASONS,
     isUrgentWakeRecord,
     primaryWakeSpoolPath,
@@ -590,7 +590,7 @@ export function createWakeReceiver({
                         current.agentIdentity !== record.envelope?.agentIdentity ||
                         record.envelope?.subscriptionId !== record.subscriptionId ||
                         record.envelope?.eventType !== routeAdmits(current) || !newNative) {
-                        if (isRot && isRotationExpired(record, clock())) {
+                        if (isRot && isRotationExpired(record, clock()) && !await track('drain', hasPrimaryRotationCreatedAttempt(record, state.stateDir)).catch(() => false)) {
                             await watched.transition(record.recordKey, 'pending', 'failed', {
                                 outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: new Date(clock()).toISOString()
                             });
@@ -634,9 +634,9 @@ export function createWakeReceiver({
                 // Read once per pass for GUI rotations; native rotations never activate a window.
                 const screenLocked = osascriptRotation ? readScreenLocked() : null;
 
-                // A rotation past its deadline is never opened (`rotationDeadline`), except when its
-                // conversation was already created and only `.starts.json` root registration is retrying.
-                if (isRot && dispatching.deferReason !== ROTATION_REGISTRATION_PENDING_REASON && isRotationExpired(dispatching, clock())) {
+                // A rotation past its deadline is never opened (`rotationDeadline`), except when durable
+                // attempt evidence proves creation was already dispatched for this exact record.
+                if (isRot && isRotationExpired(dispatching, clock()) && !(newNative && await track('drain', hasPrimaryRotationCreatedAttempt(dispatching, state.stateDir)).catch(() => false))) {
                     await watched.transition(record.recordKey, 'dispatching', 'failed', {
                         outcomeReason     : ROTATION_EXPIRED,
                         dispatchFinishedAt: new Date(clock()).toISOString()
