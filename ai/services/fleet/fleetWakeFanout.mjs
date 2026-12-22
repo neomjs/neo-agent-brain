@@ -361,7 +361,7 @@ export function createFleetWakeFanout({
                     action               : 'subscribe',
                     trigger,
                     harnessTarget        : 'a2a-webhook',
-                    harnessTargetMetadata: {adapter: 'a2a-webhook', url: url.href}
+                    harnessTargetMetadata: {url: url.href}
                 });
 
                 const subscriptionId = subscribed?.subscriptionId;

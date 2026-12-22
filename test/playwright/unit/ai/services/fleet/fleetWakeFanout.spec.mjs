@@ -13,11 +13,18 @@ setup({
     }
 });
 
-import {test, expect} from '@playwright/test';
-import Neo            from 'neo.mjs/src/Neo.mjs';
-import * as core      from 'neo.mjs/src/core/_export.mjs';
+import path            from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {test, expect}  from '@playwright/test';
+import Neo             from 'neo.mjs/src/Neo.mjs';
+import * as core       from 'neo.mjs/src/core/_export.mjs';
 
+import ToolService             from '../../../../../../ai/mcp/ToolService.mjs';
 import {createFleetWakeFanout} from '../../../../../../ai/services/fleet/fleetWakeFanout.mjs';
+
+const
+    __dirname         = path.dirname(fileURLToPath(import.meta.url)),
+    memoryCoreOpenApi = path.resolve(__dirname, '../../../../../../ai/mcp/server/memory-core/openapi.yaml');
 
 /**
  * A minimal SSE response double: collects head + frames, and lets the test fire the close /
@@ -120,7 +127,7 @@ test.describe('fleetWakeFanout - identity-keyed SSE fan-out + relay-subscription
 
         expect(calls.map(call => call.args.action)).toEqual(['subscribe', 'rotate-key']);
         expect(calls[0].args.harnessTarget).toBe('a2a-webhook');
-        expect(calls[0].args.harnessTargetMetadata.url).toBe('http://fleet-server:8083/wake');
+        expect(calls[0].args.harnessTargetMetadata).toEqual({url: 'http://fleet-server:8083/wake'});
 
         expect(fanout.resolveRoute('WAKE_SUB:relay')).toEqual({
             signingKey   : 'a'.repeat(64),
@@ -403,5 +410,57 @@ test.describe('fleetWakeFanout - identity-keyed SSE fan-out + relay-subscription
         expect(JSON.stringify(topics)).not.toContain('ghp_secret');
         expect(otherStream.events('fleet-topic')).toEqual([]);
         expect(fanout.describeState().lastPushAt).toBe(tick)
+    });
+
+    test('armRelaySubscription subscribe payload passes real memory-core OpenAPI Zod validation and WakeSubscriptionService metadata guard (#2503)', async () => {
+        const {default: WakeSubscriptionService} = await import('../../../../../../ai/services/memory-core/WakeSubscriptionService.mjs');
+        const validatedCalls                     = [];
+
+        const toolService = Neo.create(ToolService, {
+            openApiFilePath: memoryCoreOpenApi,
+            serviceMapping : {
+                manage_wake_subscription: async args => {
+                    validatedCalls.push(args);
+
+                    if (args.action === 'subscribe') {
+                        WakeSubscriptionService.validateHarnessTargetMetadata(args.harnessTarget, args.harnessTargetMetadata || {});
+                        return {subscriptionId: 'WAKE_SUB:relay', harnessTarget: args.harnessTarget}
+                    }
+
+                    if (args.action === 'rotate-key') {
+                        return {subscriptionId: args.subscriptionId, signingKey: 'a'.repeat(64), status: 'rotated'}
+                    }
+
+                    throw new Error(`unexpected action ${args.action}`)
+                }
+            }
+        });
+
+        try {
+            const fanout  = createFleetWakeFanout({logger: {error: () => {}}, heartbeatMs: 0});
+            const outcome = await fanout.armRelaySubscription({
+                identity    : '@neo-preview',
+                wakeSelfBase: 'http://fleet-server:8083',
+                callTool    : (name, args) => toolService.callTool(name, args)
+            });
+
+            expect(outcome).toEqual({armed: true, reason: 'armed', subscriptionId: 'WAKE_SUB:relay'});
+            expect(validatedCalls.map(args => args.action)).toEqual(['subscribe', 'rotate-key']);
+            expect(validatedCalls[0].harnessTargetMetadata).toEqual({url: 'http://fleet-server:8083/wake'});
+
+            await expect(toolService.callTool('manage_wake_subscription', {
+                action               : 'subscribe',
+                trigger              : 'SENT_TO_ME',
+                harnessTarget        : 'a2a-webhook',
+                harnessTargetMetadata: {adapter: 'a2a-webhook', url: 'http://fleet-server:8083/wake'}
+            })).rejects.toThrow();
+
+            expect(() => WakeSubscriptionService.validateHarnessTargetMetadata('a2a-webhook', {
+                adapter: 'a2a-webhook',
+                url    : 'http://fleet-server:8083/wake'
+            })).toThrow(/Invalid adapter 'a2a-webhook'/);
+        } finally {
+            toolService.destroy()
+        }
     })
 });
