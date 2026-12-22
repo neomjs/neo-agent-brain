@@ -1,9 +1,9 @@
-import {test, expect}                                     from '@playwright/test';
-import fs                                                 from 'fs';
-import os                                                 from 'os';
-import path                                               from 'path';
-import {fileURLToPath}                                    from 'url';
-import {collectClosure, moduleSpecifiers, packNeuralLink} from '../../../../../../ai/scripts/setup/packNeuralLink.mjs';
+import {test, expect}                                    from '@playwright/test';
+import fs                                                from 'fs';
+import os                                                from 'os';
+import path                                              from 'path';
+import {fileURLToPath}                                   from 'url';
+import {collectClosure, moduleSpecifiers, packMcpServer} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
 
 const
     brainRoot  = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
@@ -17,7 +17,7 @@ const
  * manifest the MCP Registry can verify. The package must load on a machine with no checkout, so
  * every assertion here is about what reaches that machine.
  */
-test.describe('ai/scripts/setup/packNeuralLink', () => {
+test.describe('ai/scripts/setup/packMcpServer (neural-link)', () => {
     test('moduleSpecifiers reads imports, re-exports and literal dynamic imports — never comments', () => {
         const source = [
             "import a from './a.mjs';",
@@ -34,7 +34,7 @@ test.describe('ai/scripts/setup/packNeuralLink', () => {
     });
 
     test('the closure carries the server and nothing that needs a store or a native build', () => {
-        const {files, packages} = collectClosure();
+        const {files, packages} = collectClosure({target: 'neural-link'});
 
         for (const entry of ['standalone.mjs', 'mcp-server.mjs', 'run-bridge.mjs']) {
             expect(files).toContain(`${serverDir}/${entry}`);
@@ -67,7 +67,7 @@ test.describe('ai/scripts/setup/packNeuralLink', () => {
             npm = serverJson.packages.find(entry => entry.registryType === 'npm');
 
         try {
-            const {manifest} = await packNeuralLink({out});
+            const {manifest} = await packMcpServer({target: 'neural-link', out});
 
             // One declaration: the registry entry and the published package can never disagree.
             expect(manifest.name).toBe(npm.identifier);
@@ -98,7 +98,7 @@ test.describe('ai/scripts/setup/packNeuralLink', () => {
             const readme = fs.readFileSync(path.join(out, 'README.md'), 'utf8');
             expect(readme).toContain('--data-root');
             expect(readme).toContain('NEO_NL_DATA_ROOT');
-            expect(() => collectClosure({root: out})).not.toThrow();
+            expect(() => collectClosure({root: out, target: 'neural-link'})).not.toThrow();
         } finally {
             fs.rmSync(out, {force: true, recursive: true});
         }
