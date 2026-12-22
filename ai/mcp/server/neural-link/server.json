@@ -3,7 +3,7 @@
     "name": "io.github.neomjs/neural-link",
     "title": "Neo.mjs Neural Link",
     "description": "Live runtime inspection, component tree, VDOM, state, and hot-patching bridge for Neo.mjs apps.",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "websiteUrl": "https://neomjs.com",
     "repository": {
         "id": "1344062228",
@@ -15,7 +15,7 @@
         {
             "registryType": "npm",
             "identifier": "neo-neural-link",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "transport": {
                 "type": "stdio"
             }

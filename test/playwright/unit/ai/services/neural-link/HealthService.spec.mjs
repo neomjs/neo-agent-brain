@@ -159,4 +159,41 @@ test.describe.serial('Neo.ai.services.neural-link.HealthService runtimeFreshness
             ConnectionService.getStatus = originalGetStatus
         }
     });
+
+    test('healthcheck reports package version 1.1.0 even when npm_package_version is set to a foreign project version (#2488)', async () => {
+        const ConnectionService = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
+        const originalGetStatus = ConnectionService.getStatus;
+        const hadEnvVersion     = 'npm_package_version' in process.env;
+        const originalEnvVer    = process.env.npm_package_version;
+
+        HealthService.runtimeFreshnessReader = async () => ({
+            boot   : {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'},
+            current: {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'}
+        });
+
+        try {
+            process.env.npm_package_version = '9.9.9';
+            ConnectionService.getStatus = () => ({
+                agentId         : 'agent-test',
+                agents          : [],
+                bridgeConnected : true,
+                bridgeConnecting: false,
+                cwdFinding      : null,
+                lastSpawnFailure: null,
+                port            : 8081,
+                sessions        : [],
+                windows         : []
+            });
+
+            const result = await HealthService.healthcheck();
+            expect(result.version).toBe('1.1.0');
+        } finally {
+            ConnectionService.getStatus = originalGetStatus;
+            if (hadEnvVersion) {
+                process.env.npm_package_version = originalEnvVer
+            } else {
+                delete process.env.npm_package_version
+            }
+        }
+    });
 });
