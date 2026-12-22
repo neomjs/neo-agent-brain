@@ -320,6 +320,13 @@ class FleetManager extends Base {
      */
     managedRoot = null
     /**
+     * Optional host-side Fleet bare-mirror root (`fleet.repoMirrorRoot`), injected by the composing
+     * entrypoint for zero-copy copy-on-write packfile seeding on clone; `null` or empty disables
+     * mirror seeding. Plain field, like {@link managedRoot}.
+     * @member {String|null} repoMirrorRoot=null
+     */
+    repoMirrorRoot = null
+    /**
      * The plane this Fleet serves (`fleet.planeBase`), injected by the composing entrypoint in plane
      * mode and `null` in host mode. A seat's Memory Core and Knowledge Base live there, and its wake
      * route is armed against it. Plain field, like {@link managedRoot}.
@@ -691,8 +698,9 @@ class FleetManager extends Base {
                 let status;
                 try {
                     status = activateNativeWake ? lifecycle.status(agentId) : await this.getProvisionAndStartFn()({
-                        lifecycleService        : lifecycle,
-                        managedRoot             : this.getManagedRoot(),
+                        lifecycleService: lifecycle,
+                        managedRoot     : this.getManagedRoot(),
+                        ...(this.repoMirrorRoot ? {repoMirrorRoot: this.repoMirrorRoot} : {}),
                         planeBase               : this.planeBase,
                         provisionPlaneCredential: this.provisionPlaneCredential,
                         readParticipation       : () => this.seatParticipation(agentId),
@@ -1539,7 +1547,7 @@ class FleetManager extends Base {
 
             const result = await ensureAgentRepos({
                 repos           : agent.metadata?.repos ?? [], managedRoot, agentId: id, credential,
-                credentialOrigin: agent.forgeHost, via: 'prepare', isCurrent,
+                credentialOrigin: agent.forgeHost, ...(this.repoMirrorRoot ? {mirrorRoot: this.repoMirrorRoot} : {}), via: 'prepare', isCurrent,
                 cloneRepo       : options.cloneRepo, now: options.now,
                 ensureRepo      : credentialFailure ? async () => {throw new Error(credentialFailure)} : options.ensureRepo,
                 onEnsured       : async ({repoPath, cloned}) => {

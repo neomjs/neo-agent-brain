@@ -1291,7 +1291,8 @@ export async function startFleetServer(options={}) {
 
     // The plane guard above has accepted the composition. Inject the agents root only now, before
     // the listener can dispatch, so a refused composition never mutates the singleton's runtime root.
-    FleetManager.managedRoot = aiConfig.fleet.agentsRoot;
+    FleetManager.managedRoot    = aiConfig.fleet.agentsRoot;
+    FleetManager.repoMirrorRoot = aiConfig.fleet.repoMirrorRoot;
 
     // Wire the Option D tenant-roster seat-family service (`fleetSeatFamilyDetail`, `confirmSeatFamily`,
     // `correctSeatFamily`) directly over `aiConfig.auth.tenantFamilyRosterPath`.
