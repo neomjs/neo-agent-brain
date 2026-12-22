@@ -108,6 +108,13 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(resolveHarnessSeatSettings('claude-desktop'), 'legacy callers still see Desktop as unsupported as a pair').toBeNull()
     });
 
+    test('only the Claude types carry a compact window, and no paired carrier stands in for it', () => {
+        expect(HARNESS_TYPES.filter(({type}) => harnessTypeContract.resolveHarnessSeatSetting(type, 'compactWindow') !== null).map(({type}) => type))
+            .toEqual(['claude-code', 'claude-desktop']);
+        expect(harnessTypeContract.resolveHarnessSeatSetting('claude-code', 'compactWindow')).toBe('claude-settings');
+        expect(harnessTypeContract.resolveHarnessSeatSetting('claude-code', 'model'), 'the pair keeps its own carrier').toBe('args')
+    });
+
     test('nested per-setting capability records remain caller-owned copies', () => {
         const
             source   = HARNESS_TYPES.find(entry => entry.type === 'claude-desktop'),
@@ -115,7 +122,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
             listed   = harnessTypeContract.listHarnessTypes().find(entry => entry.type === 'claude-desktop'),
             product  = harnessTypeContract.listHarnessProducts().find(entry => entry.product === 'claude').types.find(entry => entry.type === 'claude-desktop');
 
-        expect(source.seatSettingOverrides).toEqual({reasoningEffort: 'claude-env'});
+        expect(source.seatSettingOverrides).toEqual({compactWindow: 'claude-settings', reasoningEffort: 'claude-env'});
         for (const copy of [resolved, listed, product]) {
             expect(copy.seatSettingOverrides).not.toBe(source.seatSettingOverrides);
             copy.seatSettingOverrides.reasoningEffort = 'args';

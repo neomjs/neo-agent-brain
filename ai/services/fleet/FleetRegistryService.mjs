@@ -15,7 +15,7 @@ import {mcpDeclarationRefusal}                                  from './managedA
 import {normalizeMcpTarget}                                     from './mcpServers.mjs';
 import {normalizeMemoryImport}                                  from './seatMemoryImport.mjs';
 import {normalizeGitIdentityDeclaration, readSeatForgeSubject}  from './seatGitIdentity.mjs';
-import {normalizeSeatModelDeclaration}                          from './seatModelDeclaration.mjs';
+import {SEAT_DECLARATION_FIELDS, normalizeSeatModelDeclaration} from './seatModelDeclaration.mjs';
 import SeatOperatorRegistryService, {isOwnerPrincipal}          from './SeatOperatorRegistryService.mjs';
 
 const
@@ -254,12 +254,12 @@ function gitIdentityDeclaration(method, fields) {
 }
 
 /**
- * @summary The model and reasoning effort an intent declares, validated for the seat's harness
+ * @summary The model, reasoning effort and compact window an intent declares, validated for the seat's harness
  * ({@link module:ai/services/fleet/seatModelDeclaration.normalizeSeatModelDeclaration}).
  * @param {String} method      The writing verb, which prefixes a refusal.
  * @param {String} harnessType The seat's harness family once the change applies.
  * @param {Object} fields      The intent.
- * @returns {{model?: String|null, reasoningEffort?: String|null}} The fields the intent names.
+ * @returns {{model?: String|null, reasoningEffort?: String|null, compactWindow?: Number|null}} The fields the intent names.
  * @throws {TypeError} On a malformed value, or on a value for a harness that takes none.
  */
 function seatModelDeclaration(method, harnessType, fields) {
@@ -282,8 +282,8 @@ function seatModelDeclaration(method, harnessType, fields) {
  *
  * An **agent definition** is `{id, githubUsername, harnessType, modelProvider, mcpServers,
  * mcpTarget, launchOwner, metadata, createdAt, updatedAt}`, plus `forge` and `forgeHost` for a GitLab seat and
- * `gitName` and `gitEmail` for a seat whose commit identity is declared, and `model` and `reasoningEffort` for one
- * whose harness starts on a declared model — never a secret. `modelProvider` (the agent's model-provider login) resolves via the AiConfig
+ * `gitName` and `gitEmail` for a seat whose commit identity is declared, and `model`, `reasoningEffort` and
+ * `compactWindow` for one whose harness runs on declared settings — never a secret. `modelProvider` (the agent's model-provider login) resolves via the AiConfig
  * `modelProvider` SSOT leaf when not supplied — read-only, no service-local default shadow. The associated **credential** (the seat's
  * forge PAT: GitHub's, or a GitLab instance's) is stored separately, encrypted at
  * rest, and is the load-bearing security boundary of this service:
@@ -677,9 +677,9 @@ class FleetRegistryService extends Base {
     /**
      * Configure an existing agent through the ONE wire-serializable curated intent. Only `id`,
      * `harnessType`, sparse `mcpServers` overrides, the narrow `mcpTarget` intent, the declared commit
-     * identity (`gitName` with `gitEmail`, or both `null` to return to derivation) and the declared `model`
-     * and `reasoningEffort` (each `null` to hand it back to the harness's own configuration) are accepted. A model names one
-     * family's model, so a harness change withdraws both unless the same intent declares them again; credentials,
+     * identity (`gitName` with `gitEmail`, or both `null` to return to derivation) and the declared `model`,
+     * `reasoningEffort` and `compactWindow` (each `null` to hand it back to the harness's own configuration) are
+     * accepted. They belong to one family, so a harness change withdraws them unless the same intent declares them again; credentials,
      * URLs, headers, launch fields, wake, hooks, the provider identity (`githubUsername`), and generic config
      * bags are mechanically rejected. Unspecified fields are preserved. The returned public definition is canonical persisted readback, never request
      * echo. Controlled validation failures use the method prefix so FleetControlBridge can expose a
@@ -698,6 +698,8 @@ class FleetRegistryService extends Base {
      * @param {String|null} [intent.model] The model the seat's harness starts on, read at the next Start
      *     ({@link module:ai/services/fleet/seatModelDeclaration.normalizeSeatModelDeclaration}).
      * @param {String|null} [intent.reasoningEffort] The reasoning effort it starts on.
+     * @param {Number|null} [intent.compactWindow] The tokens a session's context holds before the harness compacts it;
+     *     FleetControlBridge also writes it into the seat's checkout, where a running session takes it.
      * @param {String|null} [intent.memoryImport] An agent's memory folder or `'none'`
      *     ({@link module:ai/services/fleet/seatMemoryImport.normalizeMemoryImport}); `null` withdraws the consent.
      * @returns {Object|null} Updated public definition, or `null` when the id is not registered.
@@ -712,11 +714,11 @@ class FleetRegistryService extends Base {
         }
 
         const
-            allowed                                  = new Set(['id', 'harnessType', 'mcpServers', 'mcpTarget', 'gitName', 'gitEmail', 'model', 'reasoningEffort', 'memoryImport']),
+            allowed                                  = new Set(['id', 'harnessType', 'mcpServers', 'mcpTarget', 'gitName', 'gitEmail', ...SEAT_DECLARATION_FIELDS, 'memoryImport']),
             unknown                                  = Object.keys(intent).find(key => !allowed.has(key)),
             {id, harnessType, mcpServers, mcpTarget} = intent,
             declaring                                = Object.hasOwn(intent, 'gitName') || Object.hasOwn(intent, 'gitEmail'),
-            seating                                  = Object.hasOwn(intent, 'model') || Object.hasOwn(intent, 'reasoningEffort'),
+            seating                                  = SEAT_DECLARATION_FIELDS.some(key => Object.hasOwn(intent, key)),
             consenting                               = Object.hasOwn(intent, 'memoryImport');
 
         if (unknown) {
@@ -810,10 +812,9 @@ class FleetRegistryService extends Base {
             delete def.gitEmail
         }
 
-        // a model names one family's model: another harness starts on its own default unless declared again
+        // a declaration names one family's setting: another harness starts on its own default unless declared again
         if (nextHarnessType !== existing.harnessType) {
-            delete def.model;
-            delete def.reasoningEffort
+            SEAT_DECLARATION_FIELDS.forEach(key => delete def[key])
         }
 
         for (const [key, value] of Object.entries(seat)) {

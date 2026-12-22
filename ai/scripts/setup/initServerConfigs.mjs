@@ -1112,16 +1112,17 @@ export async function assertConfigFresh({
  * template adds or withdraws reaches every existing seat.
  *
  * The template owns two keys. Its hook events replace same-named active events, and its
- * `permissions` replace the active ones whole. Everything else stays: hook events the template does
- * not carry, `autoMode` (a seat's own, which no template carries) and every other key. A rule local to
- * one checkout belongs in `.claude/settings.local.json`, which Claude Code merges over this file.
- * With `permissions: false` the active permissions stay, for a file that is not the template's to set.
+ * `permissions` replace the active ones whole. Its `autoCompactWindow` only fills in for a missing one.
+ * Everything else stays: hook events the template does not carry, `autoMode` (a seat's own, which no
+ * template carries) and every other key. A rule local to one checkout belongs in
+ * `.claude/settings.local.json`, which Claude Code merges over this file. With `permissions: false` the
+ * active permissions and window stay, for a file that is not the template's to set.
  * Returns the merged settings plus a `changed` flag, so an idempotent re-run writes nothing.
  *
  * @param {Object} [activeSettings={}]   Parsed `.claude/settings.json` (or `{}` when absent).
  * @param {Object} [templateSettings={}] Parsed `.claude/settings.template.json`.
  * @param {Object} [options]
- * @param {Boolean} [options.permissions=true] Whether the template's `permissions` replace the active ones.
+ * @param {Boolean} [options.permissions=true] Whether the template sets `permissions` and a missing window.
  * @returns {{settings: Object, changed: Boolean}}
  */
 export function mergeClaudeSettings(activeSettings = {}, templateSettings = {}, {permissions = true} = {}) {
@@ -1135,6 +1136,10 @@ export function mergeClaudeSettings(activeSettings = {}, templateSettings = {}, 
 
     if (permissions && templateSettings.permissions) {
         settings.permissions = structuredClone(templateSettings.permissions)
+    }
+
+    if (permissions && templateSettings.autoCompactWindow && !Object.hasOwn(settings, 'autoCompactWindow')) {
+        settings.autoCompactWindow = templateSettings.autoCompactWindow
     }
 
     if (JSON.stringify(activeSettings) === JSON.stringify(settings)) {
@@ -1231,6 +1236,9 @@ function isTrackedByGit(filePath) {
  * Every other key stays, `autoMode` included. So a rule a merged template adds or withdraws reaches a
  * seat at its next hydration (`npm prepare`, or a seat Start) once the installed Engine carries it. A
  * rule local to one checkout belongs in `.claude/settings.local.json`.
+ * One key never comes from the Engine: `autoCompactWindow`, how full a session's context gets before
+ * Claude Code compacts it. A larger window costs tokens in every long session, so only the target's own
+ * template sets it, and only where the active file names none.
  * The target directory is created here because `npm prepare` also runs after `npm ci --ignore-scripts`,
  * where the Skills postinstall has not yet created `.claude/skills`; config materialization cannot
  * depend on that unrelated lifecycle side effect. Idempotent: a settings file that already agrees with
@@ -1272,7 +1280,11 @@ export async function initClaudeSettings({
     const
         targetPackageName = await readPackageName(targetRoot),
         readTemplate      = async file => retargetClaudeHookCommands(JSON.parse(await fs.readFile(file, 'utf-8')), {targetPackageName}),
-        templateSettings  = await readTemplate(source);
+        templateSettings  = await readTemplate(source),
+        ownTemplatePath   = path.join(claudeDir, 'settings.template.json');
+
+    // `undefined` drops the key from what is written, so an Engine window never reaches another repository
+    templateSettings.autoCompactWindow = fs.existsSync(ownTemplatePath) ? (await readTemplate(ownTemplatePath)).autoCompactWindow : undefined;
 
     if (!fs.existsSync(activePath)) {
         await fs.writeFile(activePath, JSON.stringify(templateSettings, null, 2) + '\n', 'utf-8');
@@ -1282,7 +1294,7 @@ export async function initClaudeSettings({
 
     const
         witnessPath = templatePath ? undefined : [
-            path.join(claudeDir, 'settings.template.json'),
+            ownTemplatePath,
             path.join(targetRoot, 'node_modules', ENGINE_PACKAGE_NAME, '.claude/settings.template.json')
         ].find(file => fs.existsSync(file) && path.resolve(file) !== path.resolve(source)),
         rules       = ({hooks = null, permissions = null}) => JSON.stringify({hooks, permissions});

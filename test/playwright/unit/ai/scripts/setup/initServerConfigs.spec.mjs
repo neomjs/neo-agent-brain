@@ -1563,9 +1563,9 @@ test.describe('initClaudeSettings — Claude Stop-hook auto-wire (#13641)', () =
 
     test('initClaudeSettings: an installed Engine that disagrees with the target\'s own template never rolls a seat back (#1615)', async () => {
         const
-            current     = {permissions: {allow: ['current-rule'], ask: []}, hooks: {PreToolUse: [{matcher: '^(Agent|Task)$', hooks: [{type: 'command', command: 'guard'}]}]}},
-            older       = {permissions: {allow: ['current-rule'], ask: ['Agent', 'Task']}, hooks: {}},
-            install     = (name, template) => {
+            current = {permissions: {allow: ['current-rule'], ask: []}, hooks: {PreToolUse: [{matcher: '^(Agent|Task)$', hooks: [{type: 'command', command: 'guard'}]}]}},
+            older   = {permissions: {allow: ['current-rule'], ask: ['Agent', 'Task']}, hooks: {}},
+            install = (name, template) => {
                 const file = path.join(claudeRoot, `${name}.settings.template.json`);
                 fs.writeFileSync(file, JSON.stringify(template));
                 return file
@@ -1630,6 +1630,38 @@ test.describe('initClaudeSettings — Claude Stop-hook auto-wire (#13641)', () =
         expect(written.autoMode).toEqual(project.autoMode);
         expect(written.hooks.PreToolUse[0].hooks[0].command).toContain('rgReplaceGuardHook.mjs');
         expect(await run()).toMatchObject({action: 'silent', permissions: 'tracked'})
+    });
+
+    test('mergeClaudeSettings: the template fills in a missing compact window and never replaces one (#2501)', () => {
+        const template = {...TEMPLATE, autoCompactWindow: 850000};
+
+        expect(mergeClaudeSettings({}, template).settings.autoCompactWindow).toBe(850000);
+        expect(mergeClaudeSettings({autoCompactWindow: 400000}, template).settings.autoCompactWindow, 'a window already there is someone\'s choice').toBe(400000);
+        expect(mergeClaudeSettings({}, template, {permissions: false}).settings, 'a file that is not the template\'s to set').not.toHaveProperty('autoCompactWindow')
+    });
+
+    test('initClaudeSettings: a compact window comes from the target\'s own template, never from the Engine it installed (#2501)', async () => {
+        const
+            engine = path.join(claudeRoot, 'engine-with-window.settings.template.json'),
+            run    = dir => initClaudeSettings({claudeDir: dir, logger: recordingLogger(), engineTemplatePath: engine}),
+            window = dir => JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf-8')).autoCompactWindow;
+
+        fs.writeFileSync(engine, JSON.stringify({...TEMPLATE, autoCompactWindow: 850000}));
+
+        for (const [name, options, expected] of [
+            ['foreign-fresh',    {},                                                                                     undefined],
+            ['foreign-existing', {settings: {env: {SEAT: '1'}}},                                                         undefined],
+            ['own-fresh',        {template: {...TEMPLATE, autoCompactWindow: 600000}},                                   600000],
+            ['own-existing',     {template: {...TEMPLATE, autoCompactWindow: 600000}, settings: {env: {SEAT: '1'}}},     600000],
+            ['own-chosen',       {template: {...TEMPLATE, autoCompactWindow: 600000}, settings: {autoCompactWindow: 400000}}, 400000]
+        ]) {
+            const dir = buildClaudeDir(name, options);
+
+            await run(dir);
+
+            expect(window(dir), name).toBe(expected);
+            expect((await run(dir)).action, `${name}: a second run writes nothing`).toBe('silent')
+        }
     });
 
     test('initClaudeSettings: a settings.json whose custody git cannot report keeps its permission policy (#1615)', async () => {

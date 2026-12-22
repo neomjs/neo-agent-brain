@@ -1017,24 +1017,27 @@ class FleetControlBridge extends Base {
     /**
      * @summary Configure an existing agent through one serializable curated intent. Validation
      * failures become an explicit domain outcome the Accounts card may render; unexpected service
-     * failures still throw and are sanitized by dispatchFleetRequest. A memory consent is decided in the
-     * seat's home queue ({@link Neo.ai.services.fleet.FleetManager#withSeatHome}), after any Start already
-     * holding it, because a Start decides from the definition it read before it launched.
-     * @param {Object} intent `{id, harnessType?, mcpServers?, mcpTarget?, gitName?, gitEmail?, model?, reasoningEffort?, memoryImport?}`
-     * @returns {Promise<{status: 'accepted', agent: Object}|{status: 'rejected', reason: String, code?: String}>}
+     * failures still throw and are sanitized by dispatchFleetRequest. A memory consent and a compact window are
+     * decided in the seat's home queue ({@link Neo.ai.services.fleet.FleetManager#withSeatHome}), after any Start
+     * already holding it, because a Start decides from, and writes, the definition it read before it launched.
+     * @param {Object} intent `{id, harnessType?, mcpServers?, mcpTarget?, gitName?, gitEmail?, model?, reasoningEffort?, compactWindow?, memoryImport?}`
+     * @returns {Promise<{status: 'accepted', agent: Object, pending?: String}|{status: 'rejected', reason: String, code?: String}>}
+     *     `pending` says why a recorded compact window has not reached the seat's checkout ({@link #applyCompactWindow});
      *     `code` is `'FLEET_SEAT_MEMORY_IMPORT_CLOSED'` when the memory choice is closed ({@link #rejectLateMemoryImport}).
      */
     configureAgent(intent) {
-        return intent && Object.hasOwn(intent, 'memoryImport') && typeof intent.id === 'string' && intent.id
+        const queued = intent && (Object.hasOwn(intent, 'memoryImport') || Object.hasOwn(intent, 'compactWindow'));
+
+        return queued && typeof intent.id === 'string' && intent.id
             ? this.getManager().withSeatHome(intent.id, () => this.applyConfiguration(intent))
             : this.applyConfiguration(intent)
     }
 
     /**
-     * @summary The configuration itself, once its turn has come: the tenant and memory checks, then the
-     * registry's write.
+     * @summary The configuration itself, once its turn has come: the tenant and memory checks, the registry's
+     * write, then a named compact window's way into the seat's checkout.
      * @param {Object} intent See {@link #configureAgent}.
-     * @returns {Promise<{status: 'accepted', agent: Object}|{status: 'rejected', reason: String}>}
+     * @returns {Promise<{status: 'accepted', agent: Object, pending?: String}|{status: 'rejected', reason: String}>}
      * @protected
      */
     async applyConfiguration(intent) {
@@ -1060,17 +1063,41 @@ class FleetControlBridge extends Base {
 
             if (late) return late;
 
-            const agent = registry.configureAgent(intent);
+            const
+                windowed  = intent && Object.hasOwn(intent, 'compactWindow'),
+                withdrawn = windowed ? registry.getAgent(intent.id)?.compactWindow ?? null : null,
+                agent     = registry.configureAgent(intent);
 
-            return agent
-                ? {status: 'accepted', agent}
-                : {status: 'rejected', reason: `Unknown agent '${intent?.id ?? ''}'.`}
+            if (!agent) return {status: 'rejected', reason: `Unknown agent '${intent?.id ?? ''}'.`};
+
+            const pending = windowed ? await this.applyCompactWindow(intent.id, withdrawn) : null;
+
+            return {status: 'accepted', agent, ...(pending ? {pending} : {})}
         } catch (error) {
             const rejection = rejectionOf(error, 'FleetRegistryService.configureAgent');
 
             if (rejection) return rejection;
 
             throw error
+        }
+    }
+
+    /**
+     * @summary Hands a recorded compact window to the seat's checkout. The declaration stands whatever happens
+     * here, so a file that cannot take it is no rejection: the answer says why the old window still applies, and
+     * the next Start tries again.
+     * @param {String}      id
+     * @param {Number|null} withdrawn The window the seat declared before.
+     * @returns {Promise<String|null>} The reason, in words without a path, or `null`.
+     * @protected
+     */
+    async applyCompactWindow(id, withdrawn) {
+        try {
+            await this.getManager().applySeatCompactWindow(id, withdrawn);
+
+            return null
+        } catch (error) {
+            return `the seat's local settings did not take it: ${error?.artifact?.reason ?? 'the file could not be written'}`
         }
     }
 

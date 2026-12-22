@@ -372,8 +372,8 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
                 lifecycle.installedRuntime = {...generation, generation};
                 let actual;
                 const result = await startAgentProvisioned({
-                    lifecycleService: lifecycle, agentId: 'a', managedRoot: '/managed',
-                    ensureRepo: makeEnsureRepo(), prepareWorkspace: makePrepareWorkspace(),
+                    lifecycleService : lifecycle, agentId: 'a', managedRoot: '/managed',
+                    ensureRepo       : makeEnsureRepo(), prepareWorkspace: makePrepareWorkspace(),
                     prepareNativeWake: async input => { actual = input; return {state: 'prepared'} }
                 });
                 expect(result.nativeWakePreparation).toEqual({state: 'prepared'});
@@ -1331,6 +1331,30 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         expect([lifecycle.calls.start.length, seatModel.has('a')]).toEqual([1, false]);
     });
 
+    test('a declared compact window goes into the prepared checkout before the spawn; a seat without one writes nothing (#2501)', async () => {
+        const
+            agents    = repoAgent('a'),
+            events    = [],
+            lifecycle = makeLifecycle({agents, events, startHandler: () => { events.push('start'); return {id: 'a', state: 'running'} }}),
+            start     = () => startAgentProvisioned({
+                lifecycleService     : lifecycle, agentId: 'a', managedRoot: '/managed', agentosRuntimeRoot: '/installed/neo',
+                ensureRepo           : makeEnsureRepo('/managed/a/neomjs-neo'), prepareWorkspace: makePrepareWorkspace(),
+                convergeCompactWindow: async options => { events.push(options); return true }
+            });
+
+        await start();
+        expect(events.some(event => event?.repoRoot)).toBe(false);
+
+        events.length = 0;
+        agents.a.compactWindow = 850000;
+        await start();
+
+        const written = events.findIndex(event => event?.repoRoot);
+
+        expect(events[written]).toEqual({repoRoot: '/managed/a/neomjs-neo', compactWindow: 850000});
+        expect(events.indexOf('start'), 'the harness starts on it').toBeGreaterThan(written)
+    });
+
     test('a default start reads and keeps the catalog for the running seat\'s first Change; a family Fleet does not configure this way keeps none', async () => {
         const kept = new Map();
 
@@ -1878,7 +1902,7 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         const
             curatedAgents    = {a: {id: 'a', githubUsername: 'a', harnessType: 'codex', metadata: {}, seatHome: '/managed/a', model: 'gpt-6-astra'}},
             curatedLifecycle = makeLifecycle({agents: curatedAgents});
-        let catalogCalls     = 0;
+        let catalogCalls = 0;
 
         for (const [planeBase, pattern] of [
             ['https://plane.example.test', /requires a managed repo/],

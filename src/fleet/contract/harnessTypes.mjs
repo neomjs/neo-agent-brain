@@ -12,16 +12,17 @@
  * (`null` for a type that cannot be launched), so a form shows one choice per product.
  * `seatSettings` is where the type reads a seat's declared model and reasoning effort at launch: `'args'`
  * (`--model` / `--effort`), `'codex-config'` (`model` / `model_reasoning_effort` in its `config.toml`), or `null`
- * where Fleet cannot set both. `seatSettingOverrides` describes a partial capability: Claude Desktop
- * accepts effort through `CLAUDE_CODE_EFFORT_LEVEL`, while its model remains app-owned. Consumers
+ * where Fleet cannot set both. `seatSettingOverrides` names the carrier of a single field: Claude Desktop
+ * accepts effort through `CLAUDE_CODE_EFFORT_LEVEL`, while its model remains app-owned, and both Claude types
+ * read a declared compact window from the checkout's `.claude/settings.local.json` (`'claude-settings'`). Consumers
  * offering individual fields use {@link resolveHarnessSeatSetting}; paired readers stay conservative.
  * @type {ReadonlyArray<{type: String, label: String, tenantMcpTarget: Boolean, modelFamily: String|null, product: String, runsAs: String|null, seatSettings: String|null, seatSettingOverrides?: Object}>}
  */
 export const HARNESS_TYPES = Object.freeze([
     Object.freeze({type: 'codex',          label: 'Codex',         tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'cli', seatSettings: 'codex-config'}),
     Object.freeze({type: 'codex-desktop',  label: 'Codex Desktop', tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'app', seatSettings: 'codex-config'}),
-    Object.freeze({type: 'claude-code',    label: 'Claude Code',   tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'cli', seatSettings: 'args'}),
-    Object.freeze({type: 'claude-desktop', label: 'Claude',        tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({reasoningEffort: 'claude-env'})}),
+    Object.freeze({type: 'claude-code',    label: 'Claude Code',   tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'cli', seatSettings: 'args', seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings'})}),
+    Object.freeze({type: 'claude-desktop', label: 'Claude',        tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings', reasoningEffort: 'claude-env'})}),
     Object.freeze({type: 'opencode',         label: 'OpenCode',         tenantMcpTarget: true,  modelFamily: null,     product: 'opencode',    runsAs: 'cli', seatSettings: null}),
     Object.freeze({type: 'opencode-desktop', label: 'OpenCode Desktop', tenantMcpTarget: true,  modelFamily: null,     product: 'opencode',    runsAs: 'app', seatSettings: null}),
     Object.freeze({type: 'kimi-code',      label: 'Kimi Code',     tenantMcpTarget: true,  modelFamily: 'kimi',   product: 'kimi-code',   runsAs: 'cli', seatSettings: null}),
@@ -125,17 +126,18 @@ export function resolveHarnessSeatSettings(type) {
 
 /**
  * @summary Where a harness reads one declared field. Desktop's effort environment carrier does not
- * imply model support; unknown fields and harnesses refuse rather than inherit a capability.
+ * imply model support, and the paired carrier covers model and effort alone; unknown fields and
+ * harnesses refuse rather than inherit a capability.
  * @param {String} type Harness key.
- * @param {'model'|'reasoningEffort'} field Declared setting.
- * @returns {'args'|'codex-config'|'claude-env'|null} The carrier, or no supported write path.
+ * @param {'model'|'reasoningEffort'|'compactWindow'} field Declared setting.
+ * @returns {'args'|'codex-config'|'claude-env'|'claude-settings'|null} The carrier, or no supported write path.
  */
 export function resolveHarnessSeatSetting(type, field) {
-    if (field !== 'model' && field !== 'reasoningEffort') return null;
-
     const entry = HARNESS_TYPES.find(item => item.type === type);
 
-    return entry?.seatSettingOverrides && Object.hasOwn(entry.seatSettingOverrides, field)
-        ? entry.seatSettingOverrides[field]
-        : entry?.seatSettings ?? null
+    if (entry?.seatSettingOverrides && Object.hasOwn(entry.seatSettingOverrides, field)) {
+        return entry.seatSettingOverrides[field]
+    }
+
+    return field === 'model' || field === 'reasoningEffort' ? entry?.seatSettings ?? null : null
 }

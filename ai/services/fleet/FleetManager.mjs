@@ -23,6 +23,7 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                                                    from './seatGitIdentity.mjs';
+import {convergeSeatCompactWindow}                               from './seatCompactWindow.mjs';
 import {readSeatModelCatalog}                                    from './seatModelCatalog.mjs';
 import {startAgentProvisioned}                                   from './startAgentProvisioned.mjs';
 import {createSeatHarnessProjector, summarizeHarnessGenerations} from './wireFleetHarnessAcquisition.mjs';
@@ -83,8 +84,8 @@ function recheckCodexRuntimeStart(lifecycle, agentId, status, record, runtime) {
     assertCodexRuntimeStart(lifecycle, record, runtime)
 }
 
-/** @summary Derives the only managed home and workspace eligible for native wake preparation. */
-function nativeWakeSeat(agent, managedRoot, lifecycle) {
+/** @summary Derives the harness home and checkout of a seat this Fleet launches, the only ones it writes to while the seat runs. */
+function managedSeatPaths(agent, managedRoot, lifecycle) {
     if (agent?.launchOwner !== 'fleet' || agent?.metadata?.launch || !agent?.metadata?.repo?.repoSlug ||
         !path.isAbsolute(managedRoot || '') || agent.seatHome !== path.join(managedRoot, agent.id)) return null;
     try {
@@ -597,6 +598,25 @@ class FleetManager extends Base {
     }
 
     /**
+     * @summary Brings a seat's changed compact window into its checkout, where a running session takes it without a
+     * restart ({@link module:ai/services/fleet/seatCompactWindow.convergeSeatCompactWindow}). A seat Fleet does not
+     * launch, or one without a checkout yet, stays untouched: a first Start writes the declared window.
+     * @param {String}      id
+     * @param {Number|null} withdrawn The window the seat declared before the change.
+     * @returns {Promise<Boolean>} Whether the checkout's settings changed.
+     */
+    async applySeatCompactWindow(id, withdrawn) {
+        const
+            lifecycle = this.getLifecycleService(),
+            registry  = lifecycle.getRegistry(),
+            agent     = registry.getDefinition?.(id) ?? registry.getAgent(id),
+            repoRoot  = managedSeatPaths(agent, this.getManagedRoot(), lifecycle)?.workspaceRoot,
+            checkout  = repoRoot ? await fs.stat(repoRoot).catch(() => null) : null;
+
+        return checkout?.isDirectory() === true && convergeSeatCompactWindow({repoRoot, compactWindow: agent.compactWindow ?? null, withdrawn})
+    }
+
+    /**
      * @returns {Function} the repo-status aggregator (injected stub or `inspectFleetRepos`).
      * @protected
      */
@@ -650,7 +670,7 @@ class FleetManager extends Base {
                 }
                 const registry = lifecycle.getRegistry(), agent = registry.getDefinition?.(agentId) ?? registry.getAgent(agentId);
                 const family   = agent?.harnessType, supported = ['codex-desktop', 'antigravity'].includes(family);
-                const managed  = supported ? nativeWakeSeat(agent, this.getManagedRoot(), lifecycle) : null;
+                const managed  = supported ? managedSeatPaths(agent, this.getManagedRoot(), lifecycle) : null;
                 if (activateNativeWake && !managed) return {...lifecycle.status(agentId), nativeWakePreparation:{state:'refused', reason:'unsupported-seat'}};
                 const manifestPath = options.wakeReceiverManifestPath, stateDir = options.wakeReceiverStateDir;
                 const declared     = [manifestPath, stateDir].every(value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value) && Boolean(options.wakeReceiverBase);
@@ -1038,7 +1058,7 @@ class FleetManager extends Base {
                 [wake.wakeReceiverManifestPath, wake.wakeReceiverStateDir].every(value =>
                     typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value)) {
                 try {
-                    const managed = nativeWakeSeat(agent, this.getManagedRoot(), lifecycle);
+                    const managed = managedSeatPaths(agent, this.getManagedRoot(), lifecycle);
                     if (!managed || managed.instanceHome !== status.instanceHome || managed.workspaceRoot !== lifecycle.processes?.get(agent.id)?.cwd) throw new Error('unmanaged seat');
                     if (!wakeGenerations.has(agent.harnessType)) wakeGenerations.set(agent.harnessType, lifecycle.harnessGenerationsOf?.(agent.harnessType) ?? []);
                     nativeWakeLaunch(lifecycle, agent.id, status, agent.harnessType, wakeGenerations.get(agent.harnessType));

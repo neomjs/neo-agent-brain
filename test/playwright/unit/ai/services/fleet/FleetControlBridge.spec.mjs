@@ -335,6 +335,34 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         }
     });
 
+    test('a compact window reaches the seat\'s checkout before the answer; a file that cannot take it is no rejection (#2501)', async () => {
+        const intent = {id: 'alice', compactWindow: 850000};
+
+        useSeatHomeQueue();
+        registryStub.getAgent              = id => ({id, compactWindow: 600000});
+        registryStub.configureAgent        = given => { calls.push(['configureAgent', given]); return given.id === 'alice' ? {id: 'alice', compactWindow: given.compactWindow} : null };
+        managerStub.applySeatCompactWindow = async (...args) => { calls.push(['applySeatCompactWindow', ...args]); return true };
+
+        expect(await FleetControlBridge.configureAgent(intent)).toEqual({status: 'accepted', agent: {id: 'alice', compactWindow: 850000}});
+        expect(calls, 'recorded first, then applied with the window it replaces').toEqual([['configureAgent', intent], ['applySeatCompactWindow', 'alice', 600000]]);
+
+        calls.length = 0;
+        expect((await FleetControlBridge.configureAgent({id: 'alice', reasoningEffort: 'max'})).status).toBe('accepted');
+        expect(await FleetControlBridge.configureAgent({id: 'ghost', compactWindow: 850000})).toEqual({status: 'rejected', reason: "Unknown agent 'ghost'."});
+        expect(calls.map(([name]) => name), 'an intent without a window, and an unknown seat, touch no checkout').toEqual(['configureAgent', 'configureAgent']);
+
+        managerStub.applySeatCompactWindow = async () => { throw Object.assign(new Error('/Users/x/secret/path refused'), {artifact: {reason: 'not a JSON object'}}) };
+        expect(await FleetControlBridge.configureAgent(intent)).toEqual({
+            status : 'accepted',
+            agent  : {id: 'alice', compactWindow: 850000},
+            pending: "the seat's local settings did not take it: not a JSON object"
+        });
+
+        managerStub.applySeatCompactWindow = async () => { throw new Error('EACCES: /Users/x/secret/path') };
+        expect((await FleetControlBridge.configureAgent(intent)).pending, 'an unnamed failure carries no path')
+            .toBe("the seat's local settings did not take it: the file could not be written")
+    });
+
     test('listAgents delegates to the registry roster', () => {
         expect(FleetControlBridge.listAgents()).toEqual([{id: 'alice'}, {id: 'bob'}]);
         expect(calls).toEqual([['listAgents']]);
@@ -952,9 +980,9 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
                 expect(JSON.stringify(wire)).not.toMatch(/Applications|FleetManager\.|startAgentProvisioned:|at \w+ \(/)
             }
 
-            // every code the preparation raises is answered, so the bridge's list cannot fall behind its producer
-            const codes = new Set(fs.readFileSync(new URL('../../../../../../ai/services/fleet/prepareManagedAgentWorkspace.mjs', import.meta.url), 'utf8')
-                .match(/FLEET_WORKSPACE_[A-Z_]+/g));
+            // every code the preparation and its file rules raise is answered, so the bridge's list cannot fall behind them
+            const codes = new Set(['prepareManagedAgentWorkspace.mjs', 'residentFile.mjs'].flatMap(name =>
+                fs.readFileSync(new URL(`../../../../../../ai/services/fleet/${name}`, import.meta.url), 'utf8').match(/FLEET_WORKSPACE_[A-Z_]+/g)));
 
             expect(codes).toContain('FLEET_WORKSPACE_PREPARATION_FAILED');
 
