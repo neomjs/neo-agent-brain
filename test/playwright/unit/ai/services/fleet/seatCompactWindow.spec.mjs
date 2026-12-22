@@ -125,19 +125,22 @@ test.describe('seatCompactWindow: a Claude seat keeps its window in its checkout
         expect(read(LOCAL)).toBe('{ "permissions": \n')
     });
 
-    test('the read takes the seat\'s own window before the repository\'s, and answers null where neither names one', () => {
-        expect(readSeatCompactWindow(repoRoot)).toBeNull();
+    test('the read takes the seat\'s own window before the repository\'s, keeps the repository\'s beside it, and answers null where no file names one', () => {
+        const reads = (compactWindow, compactWindowDefault, message) =>
+            expect(readSeatCompactWindow(repoRoot), message).toEqual({compactWindow, compactWindowDefault});
+
+        reads(null, null);
+
+        write(LOCAL, '{"autoCompactWindow": 1000000}');
+        reads(1000000, null, 'handing this one back leaves no window');
 
         write('settings.json', '{"autoCompactWindow": 850000}');
-        expect(readSeatCompactWindow(repoRoot)).toBe(850000);
+        reads(1000000, 850000);
 
         write(LOCAL, '{"permissions": {}}');
-        expect(readSeatCompactWindow(repoRoot), 'local settings without a window').toBe(850000);
-
-        write(LOCAL, '{"autoCompactWindow": 600000}');
-        expect(readSeatCompactWindow(repoRoot)).toBe(600000);
+        reads(850000, 850000, 'local settings without a window');
 
         write(LOCAL, '{ broken');
-        expect(readSeatCompactWindow(repoRoot), 'an unreadable file names no window').toBe(850000)
+        reads(850000, 850000, 'an unreadable file names no window')
     });
 });

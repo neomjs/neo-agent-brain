@@ -16,9 +16,9 @@ import {readSeatCompactWindow}                                 from './seatCompa
  * @param {Object} options
  * @param {Object} options.agent        The seat's definition, `{id, harnessType, metadata}`.
  * @param {String} options.instanceRoot The resolved agents root.
- * @returns {{model: String|null, reasoningEffort: String|null, compactWindow?: Number|null}|null} `null` for a family
- * Fleet does not configure through a file, a raw launch, a Claude seat without a repository, and a Codex home with no
- * readable config yet. `compactWindow` is present for a Claude seat only.
+ * @returns {{model: String|null, reasoningEffort: String|null, compactWindow?: Number|null, compactWindowDefault?: Number|null}|null}
+ * `null` for a family Fleet does not configure through a file, a raw launch, a Claude seat without a repository, and a
+ * Codex home with no readable config yet. The two windows are present for a Claude seat only.
  */
 export function readSeatSettings({agent, instanceRoot}) {
     if (agent?.metadata?.launch) return null;
@@ -29,7 +29,7 @@ export function readSeatSettings({agent, instanceRoot}) {
         if (repoSlug && resolveHarnessSeatSetting(harnessType, 'compactWindow') === 'claude-settings') {
             const repoRoot = deriveAgentRepoPath({managedRoot: instanceRoot, agentId, repoSlug});
 
-            return {model: null, reasoningEffort: null, compactWindow: readSeatCompactWindow(repoRoot)}
+            return {model: null, reasoningEffort: null, ...readSeatCompactWindow(repoRoot)}
         }
 
         if (resolveHarnessSeatSettings(harnessType) !== 'codex-config') return null;

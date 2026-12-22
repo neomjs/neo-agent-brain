@@ -72,18 +72,22 @@ export async function convergeSeatCompactWindow({repoRoot, compactWindow = null,
 }
 
 /**
- * @summary The window the checkout's settings give the next session: the seat's own before the repository's default.
+ * @summary The windows the checkout's settings name for the next session: the one that counts, the seat's own before the
+ * repository's, and the repository's alone, which is what a withdrawn declaration leaves.
  * @param {String} repoRoot The seat's checkout.
- * @returns {Number|null} `null` where neither file names one, so Claude Code's own default applies.
+ * @returns {{compactWindow: Number|null, compactWindowDefault: Number|null}} `null` where no file names one, so Claude
+ *     Code's own default applies.
  */
 export function readSeatCompactWindow(repoRoot) {
-    for (const name of [LOCAL_SETTINGS, PROJECT_SETTINGS]) {
+    const [local, compactWindowDefault] = [LOCAL_SETTINGS, PROJECT_SETTINGS].map(name => {
         try {
             const value = JSON.parse(fs.readFileSync(path.join(repoRoot, '.claude', name), 'utf8'))?.[SETTING];
 
-            if (Number.isSafeInteger(value)) return value
-        } catch { /* a missing or unreadable file names no window */ }
-    }
+            return Number.isSafeInteger(value) ? value : null
+        } catch {
+            return null // a missing or unreadable file names no window
+        }
+    });
 
-    return null
+    return {compactWindow: local ?? compactWindowDefault, compactWindowDefault}
 }

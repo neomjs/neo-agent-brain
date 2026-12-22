@@ -626,14 +626,14 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — curated launch + 
             settings = path.join(FleetLifecycleService.getInstanceRoot(), 'app-seat', 'neomjs', 'neo', '.claude'),
             readBack = () => FleetLifecycleService.harnessSettingsFor(seat);
 
-        expect(readBack(), 'no checkout yet, so no window').toEqual({model: null, reasoningEffort: null, compactWindow: null});
+        expect(readBack(), 'no checkout yet, so no window').toEqual({model: null, reasoningEffort: null, compactWindow: null, compactWindowDefault: null});
 
         fs.mkdirSync(settings, {recursive: true});
         fs.writeFileSync(path.join(settings, 'settings.json'), '{"autoCompactWindow": 850000}');
-        expect(readBack().compactWindow, 'the repository\'s default').toBe(850000);
+        expect(readBack(), 'the repository\'s default').toMatchObject({compactWindow: 850000, compactWindowDefault: 850000});
 
-        fs.writeFileSync(path.join(settings, 'settings.local.json'), '{"autoCompactWindow": 600000}');
-        expect(readBack().compactWindow, 'the seat\'s own').toBe(600000);
+        fs.writeFileSync(path.join(settings, 'settings.local.json'), '{"autoCompactWindow": 1000000}');
+        expect(readBack(), 'the seat\'s own, beside what handing it back leaves').toMatchObject({compactWindow: 1000000, compactWindowDefault: 850000});
 
         expect(FleetLifecycleService.harnessSettingsFor({...seat, metadata: {...seat.metadata, launch: {command: 'x'}}}), 'a raw launch').toBeNull()
     });
