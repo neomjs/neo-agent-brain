@@ -233,14 +233,20 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
         expect(walk.hops.map(h => [h.neighborId, h.neighborLabel])).toEqual([['c-gone', 'UNKNOWN']]);
     });
 
-    test('walkConceptNeighborhood reads db.nodes when the db has no getNode, as the diagnostics adapter does', () => {
-        const fixture = FIXTURE();
+    test('walkConceptNeighborhood takes a neighbor from db.getNode alone, never from the cache itself', () => {
+        const fixture = createGraphServiceFixture({
+            stored: [{id: 'c-sib', label: 'CONCEPT'}],
+            edges : [
+                {id: 'r1', source: 'c-root', target: 'c-sib',  type: 'RELATES_TO', properties: {}},
+                {id: 'r2', source: 'c-root', target: 'c-gone', type: 'RELATES_TO', properties: {}}
+            ]
+        });
 
-        delete fixture.db.getNode;
+        fixture.db.nodes.get = () => { throw new Error('the walk read the cache itself') };
 
-        const walk = walkConceptNeighborhood({graphService: fixture, conceptId: 'golden-path', maxHops: 1});
+        const walk = walkConceptNeighborhood({graphService: fixture, conceptId: 'c-root', maxHops: 1});
 
-        expect(walk.hops.map(h => h.neighborLabel)).toEqual(['FILE', 'MEMORY']);
+        expect(walk.hops.map(h => h.neighborLabel)).toEqual(['CONCEPT', 'UNKNOWN']);
     });
 
     test('walkConceptNeighborhood traversableEdgeTypes gates expansion by edge.type — arbitrary edges do not carry the walk onward', () => {

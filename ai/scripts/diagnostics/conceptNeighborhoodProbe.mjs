@@ -57,9 +57,7 @@ function parseNode(row) {
 const graphServiceAdapter = {
     db: {
         storage: {db},
-        nodes  : {
-            get: id => parseNode(db.prepare('SELECT id, data FROM Nodes WHERE id = ?').get(id))
-        }
+        getNode: id => parseNode(db.prepare('SELECT id, data FROM Nodes WHERE id = ?').get(id))
     },
     listNodeRecordsByType({type, limit = 5000}) {
         const rows = db.prepare(`

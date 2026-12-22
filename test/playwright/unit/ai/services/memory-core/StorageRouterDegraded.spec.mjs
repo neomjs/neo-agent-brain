@@ -421,7 +421,7 @@ test.describe('StorageRouter compositeScore & reRanked exposure (#312)', () => {
                         })
                     }
                 },
-                nodes: new Map([['mem-walk', {label: 'AGENT_MEMORY'}]])
+                getNode: id => id === 'mem-walk' ? {label: 'AGENT_MEMORY'} : null
             };
             GraphService.isNodeVisibleToRequester = () => true;
             GraphService.isEdgeVisibleToRequester = () => true;
