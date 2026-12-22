@@ -133,7 +133,7 @@ test.describe('Neo.ai.services.graph.conceptAnchoredRetrieval (#14504)', () => {
 
 /**
  * Full read-only graph seam: the resolver reads `listNodeRecordsByType`; the walk reads RAW edges via
- * `db.storage.db.prepare().all()` and node labels via `db.nodes.get()` — both faked here (the raw
+ * `db.storage.db.prepare().all()` and node labels via `db.getNode()` — both faked here (the raw
  * read bypasses the weight-only projection by design), keeping the enrichment test hermetic.
  */
 function fixtureGraph({concepts = [], edges = [], nodes = {}}) {
@@ -142,7 +142,7 @@ function fixtureGraph({concepts = [], edges = [], nodes = {}}) {
             return {records: concepts.filter(c => c.type === type).map(c => ({id: c.id}))}
         },
         db: {
-            nodes  : {get(id) { return nodes[id] || null }},
+            getNode: id => nodes[id] || null,
             storage: {
                 db: {
                     prepare() {
@@ -247,7 +247,7 @@ test.describe('Neo.ai.services.graph.conceptAnchoredRetrieval — enrichWithConc
         const throwingGraph = {
             listNodeRecordsByType: ({type}) => ({records: type === 'CONCEPT' ? [{id: 'golden-path'}] : []}),
             db                   : {
-                nodes  : {get: () => ({label: 'CONCEPT'})},
+                getNode: () => ({label: 'CONCEPT'}),
                 storage: {db: {prepare() { throw new Error('graph store unavailable') }}}
             }
         };
