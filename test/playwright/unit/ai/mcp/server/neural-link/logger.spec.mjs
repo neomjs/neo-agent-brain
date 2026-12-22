@@ -25,6 +25,29 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 
 /**
+ * @summary Wait for this test's last entry on the ordered stream and return that same snapshot.
+ * @param {String} file
+ * @param {String} lastEntry
+ * @returns {Promise<String>}
+ */
+async function readLogThrough(file, lastEntry) {
+    let content;
+
+    await expect.poll(async () => {
+        try {
+            content = await fs.readFile(file, 'utf8');
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            return '';
+        }
+
+        return content;
+    }, {timeout: 5000}).toContain(lastEntry);
+
+    return content;
+}
+
+/**
  * Always-on file-sink coverage for Neural Link MCP server `logger.mjs`.
  *
  * Symmetric with the KB and Memory Core logger specs. NL differs from
@@ -74,10 +97,7 @@ test.describe('NL MCP server logger — always-on file sink (#10582)', () => {
             logger.warn('nl-warn-line');
             logger.error('nl-error-line');
 
-            await new Promise(resolve => setTimeout(resolve, 100));
-
-            expect(fs.existsSync(expected)).toBe(true);
-            const content = fs.readFileSync(expected, 'utf8');
+            const content = await readLogThrough(expected, '[ERROR] nl-error-line');
 
             // All four levels — including debug — must land in the file even with
             // aiConfig.debug=false. The file sink is the diagnostic substrate; only
@@ -85,7 +105,6 @@ test.describe('NL MCP server logger — always-on file sink (#10582)', () => {
             expect(content).toContain('[DEBUG] nl-debug-line');
             expect(content).toContain('[INFO] nl-info-line');
             expect(content).toContain('[WARN] nl-warn-line');
-            expect(content).toContain('[ERROR] nl-error-line');
 
             const firstLine = content.split('\n').find(l => l.length > 0);
             expect(firstLine).toMatch(/^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] \[DEBUG\]/);
@@ -109,12 +128,10 @@ test.describe('NL MCP server logger — always-on file sink (#10582)', () => {
             circular.self = circular;
             logger.warn('circular sample', circular);
 
-            await new Promise(resolve => setTimeout(resolve, 100));
+            const content = await readLogThrough(expected, 'circular sample');
 
-            const content = fs.readFileSync(expected, 'utf8');
             expect(content).toContain('nl introspect failed for ref_42');
             expect(content).toContain('at '); // V8 stack frame marker
-            expect(content).toContain('circular sample');
         } finally {
             aiConfig.data.debug = wasDebug;
         }
