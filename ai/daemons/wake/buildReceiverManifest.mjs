@@ -62,6 +62,8 @@ import {
 } from './contextGatePolicy.mjs';
 import {
     SESSION_ROTATE_EVENT_TYPE,
+    SESSION_ROTATE_TRIGGER,
+    WAKE_DIGEST_EVENT_TYPE,
     admittedEventType
 } from './sessionRotation.mjs';
 
@@ -341,7 +343,10 @@ export function buildWakeReceiverManifest({
         const supplied = adapterConfigById[id] || {};
         if (receiverMetadata.adapter === 'primary-session') {
             const primarySession = supplied.primarySession || (existing?.harnessTargetMetadata?.adapter === 'primary-session' && existing.agentIdentity === agentIdentity ? existing.adapterConfig?.primarySession : null);
-            if (!nativeConfigMatchesInstance(primarySession, instance) || trigger !== 'SENT_TO_ME' || agentIdentity !== callerIdentity) {
+            const triggerOk      = trigger === 'SENT_TO_ME' || (trigger === SESSION_ROTATE_TRIGGER && primarySession?.family === 'antigravity' &&
+                typeof primarySession.projectId === 'string' && primarySession.projectId.length > 0 &&
+                typeof primarySession.projectRoot === 'string' && primarySession.projectRoot.length > 0);
+            if (!nativeConfigMatchesInstance(primarySession, instance) || !triggerOk || agentIdentity !== callerIdentity) {
                 delete routes[id];
                 skipped.push({subscriptionId: id, reason: 'primary-session requires host-owned per-seat admission', withdrewPublishedRoute: Boolean(existing)});
                 continue;
@@ -352,7 +357,9 @@ export function buildWakeReceiverManifest({
         const {contextGate: contextGateOverride, ...adapterConfigExtra} = supplied;
         // A rotation route admits only `session/rotate`; a wake route carries no field and admits
         // `wake/digest`, so every manifest published before rotation existed reads unchanged.
-        const admits = receiverMetadata.adapter === 'primary-session' ? 'wake/digest' : admittedEventType({trigger});
+        const admits = receiverMetadata.adapter === 'primary-session'
+            ? (admittedEventType({trigger}) || WAKE_DIGEST_EVENT_TYPE)
+            : admittedEventType({trigger});
         // The floor lifts only a budget the receiver would admit: an invalid one stays, and is refused.
         const typesLong = admits === SESSION_ROTATE_EVENT_TYPE && Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0;
 

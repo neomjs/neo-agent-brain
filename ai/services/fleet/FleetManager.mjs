@@ -909,14 +909,10 @@ class FleetManager extends Base {
         if (!startSignal?.aborted) {
             try {
                 rotationRoute = await this.getRotationArmFn()({
-                    agent,
-                    startSignal,
-                    instanceHome: status?.instanceHome,
-                    planeBase   : this.planeBase,
-                    receiverBase: options.wakeReceiverBase,
-                    manifestPath: options.wakeReceiverManifestPath,
-                    tenantService,
-                    routeClass  : 'rotation'
+                    agent, startSignal, instanceHome: status?.instanceHome, planeBase: this.planeBase,
+                    receiverBase: options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
+                    primarySession: agent?.harnessType === 'antigravity' ? primarySession : null,
+                    tenantService, routeClass: 'rotation'
                 })
             } catch (error) {
                 rotationRoute = {state: 'unarmed', reason: redactReadFailure(`rotation arming failed: ${error?.message ?? error}`)}
