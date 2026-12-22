@@ -36,6 +36,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
     let restoreAiConfig;
     let DiscussionSyncer;
     let GraphqlService;
+    let MetadataManager;
     let ReleaseNotesSyncer;
     let originalQuery;
     let originalSortedReleases;
@@ -45,6 +46,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         aiConfig           = (await import('../../../../../../ai/mcp/server/github-workflow/config.template.mjs')).default;
         DiscussionSyncer   = (await import('../../../../../../ai/services/github-workflow/sync/DiscussionSyncer.mjs')).default;
         GraphqlService     = (await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs')).default;
+        MetadataManager    = (await import('../../../../../../ai/services/github-workflow/sync/MetadataManager.mjs')).default;
         ReleaseNotesSyncer = (await import('../../../../../../ai/services/github-workflow/sync/ReleaseNotesSyncer.mjs')).default;
 
         originalQuery          = GraphqlService.query.bind(GraphqlService);
@@ -2045,6 +2047,158 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         }
     });
 
+    test('deletion reconciliation persists observed and inventory-backfilled nodeId across real MetadataManager.save/load rounds', async () => {
+        const
+            metadataFile = path.join(tmpRoot, '.sync-metadata.json'),
+            indexPath    = path.join(tmpRoot, '_index.json'),
+            legacyPath   = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24382.md'),
+            repoFullName = `${aiConfig.owner}/${aiConfig.repo}`;
+
+        applyConfigSnapshot({metadataFileOverride: metadataFile});
+
+        // Seed a legacy ID-less cached discussion (#24382) on disk, in _index.json, and in saved metadata.
+        await fs.ensureDir(path.dirname(legacyPath));
+        await fs.writeFile(legacyPath, '# legacy 24382\n', 'utf8');
+        await fs.writeJson(indexPath, [
+            {repoSlug: aiConfig.repo, type: 'discussions', id: 24382, version: null, chunkNumber: 1, path: path.join(aiConfig.repo, 'discussions', 'chunk-1', 'discussion-24382.md')}
+        ], {spaces: 2});
+
+        await MetadataManager.save({
+            lastSync           : '2026-05-01T00:00:00Z',
+            releasesLastFetched: null,
+            issues             : {},
+            releases           : {},
+            pulls              : {},
+            discussions        : {
+                24382: {
+                    number     : 24382,
+                    closed     : false,
+                    closedAt   : null,
+                    contentHash: 'LEGACY_H',
+                    path       : path.relative(aiConfig.issueSync.metadataBaseRoot, legacyPath),
+                    updatedAt  : '2026-04-01T00:00:00Z'
+                }
+            }
+        });
+
+        // Round 1: live delta sync observes #24381 (with id 'D_24381'); inventory returns empty so #24382 is NOT invented.
+        const run1Meta = await MetadataManager.load();
+        expect(run1Meta.discussions['24382'].nodeId).toBeUndefined();
+
+        GraphqlService.query = async query => {
+            if (query.includes('FetchDiscussionsForSync')) {
+                return {
+                    repository: {
+                        discussions: {
+                            nodes   : [buildDiscussion(24381, {id: 'D_24381', closed: false})],
+                            pageInfo: {hasNextPage: false, endCursor: null}
+                        }
+                    }
+                };
+            }
+            if (query.includes('FetchDiscussionInventoryForReconcile')) {
+                return {
+                    repository: {
+                        id                   : 'R_neo',
+                        hasDiscussionsEnabled: true,
+                        discussions          : {
+                            totalCount: 1,
+                            pageInfo  : {hasNextPage: false, endCursor: null},
+                            nodes     : [{id: 'D_24381', number: 24381}]
+                        }
+                    }
+                };
+            }
+            throw new Error(`Unexpected query in Round 1: ${query}`);
+        };
+
+        const run1Stats = await DiscussionSyncer.syncDiscussions(run1Meta);
+        expect(run1Stats.synced).toEqual([24381]);
+        expect(run1Stats.deleted).toEqual([]);
+
+        await MetadataManager.save(run1Meta);
+        const reloadedAfterLive = await MetadataManager.load();
+        expect(reloadedAfterLive.discussions['24381'].nodeId).toBe('D_24381');
+        expect(reloadedAfterLive.discussions['24382'].nodeId).toBeUndefined();
+
+        // Round 2: empty delta + multi-page live inventory backfills nodeId for legacy #24382 and persists across save/load.
+        GraphqlService.query = async (query, variables) => {
+            if (query.includes('FetchDiscussionsForSync')) {
+                return {repository: {discussions: {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}}}};
+            }
+            if (query.includes('FetchDiscussionInventoryForReconcile')) {
+                return {
+                    repository: {
+                        id                   : 'R_neo',
+                        hasDiscussionsEnabled: true,
+                        discussions          : variables.cursor === null
+                            ? {totalCount: 2, pageInfo: {hasNextPage: true,  endCursor: 'p1'}, nodes: [{id: 'D_24381', number: 24381}]}
+                            : {totalCount: 2, pageInfo: {hasNextPage: false, endCursor: null}, nodes: [{id: 'D_24382', number: 24382}]}
+                    }
+                };
+            }
+            throw new Error(`Unexpected query in Round 2: ${query}`);
+        };
+
+        const run2Stats = await DiscussionSyncer.syncDiscussions(reloadedAfterLive);
+        expect(run2Stats.deleted).toEqual([]);
+        await MetadataManager.save(reloadedAfterLive);
+
+        const reloadedAfterBackfill = await MetadataManager.load();
+        expect(reloadedAfterBackfill.discussions['24381'].nodeId).toBe('D_24381');
+        expect(reloadedAfterBackfill.discussions['24382'].nodeId).toBe('D_24382');
+
+        // Round 3: both #24381 and #24382 vanish from live inventory; ONLY #24382 has a verified deletion receipt.
+        const probedNumbers = [];
+        GraphqlService.query = async (query, variables) => {
+            if (query.includes('FetchDiscussionsForSync')) {
+                return {repository: {discussions: {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}}}};
+            }
+            if (query.includes('FetchDiscussionInventoryForReconcile')) {
+                return {
+                    repository: {
+                        id                   : 'R_neo',
+                        hasDiscussionsEnabled: true,
+                        discussions          : {totalCount: 0, pageInfo: {hasNextPage: false, endCursor: null}, nodes: []}
+                    }
+                };
+            }
+            if (query.includes('VerifyDiscussionAbsence')) {
+                probedNumbers.push(variables.number);
+                return {
+                    data  : {repository: {id: 'R_neo', hasDiscussionsEnabled: true, discussion: null, issueOrPullRequest: null}, node: null},
+                    errors: [
+                        {type: 'NOT_FOUND', path: ['node'], message: `Could not resolve to a node with the global id of '${variables.nodeId}'.`},
+                        {type: 'NOT_FOUND', path: ['repository', 'discussion'], message: 'Could not resolve to a Discussion'}
+                    ]
+                };
+            }
+            throw new Error(`Unexpected query in Round 3: ${query}`);
+        };
+
+        const receipt24382 = buildDeletionReceipt(24382, {nodeId: 'D_24382', repoId: 'R_neo', fullName: repoFullName});
+        const run3Stats    = await DiscussionSyncer.syncDiscussions(reloadedAfterBackfill, {deletionReceipts: [receipt24382]});
+        await MetadataManager.save(reloadedAfterBackfill);
+
+        const
+            finalMeta  = await MetadataManager.load(),
+            finalIndex = await fs.readJson(indexPath),
+            path24381  = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', 'discussion-24381.md');
+
+        expect(run3Stats.deleted).toEqual([24382]);
+        expect(probedNumbers).toEqual([24382]);
+
+        // Receipt-backed #24382 is removed from disk, persisted metadata, and _index.json.
+        await expect(fs.pathExists(legacyPath)).resolves.toBe(false);
+        expect(finalMeta.discussions['24382']).toBeUndefined();
+        expect(finalIndex.some(e => e.repoSlug === aiConfig.repo && e.type === 'discussions' && e.id === 24382)).toBe(false);
+
+        // Receipt-less #24381 is preserved across disk, persisted metadata (keeping nodeId), and _index.json.
+        await expect(fs.pathExists(path24381)).resolves.toBe(true);
+        expect(finalMeta.discussions['24381']).toMatchObject({number: 24381, nodeId: 'D_24381'});
+        expect(finalIndex.some(e => e.repoSlug === aiConfig.repo && e.type === 'discussions' && e.id === 24381)).toBe(true);
+    });
+
     test('DiscussionSyncer spec uses DiscussionSyncer.configSnapshot instead of shared-config writes', async () => {
         const source = await fs.readFile(fileURLToPath(import.meta.url), 'utf8');
 
@@ -2054,8 +2208,9 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
 
 function buildDiscussion(number, config = {}) {
     const {
+        id       = null,
         category = 'General',
-        closed = false,
+        closed   = false,
         closedAt = null,
         comments = {nodes: []}
     } = config;
@@ -2076,6 +2231,7 @@ function buildDiscussion(number, config = {}) {
     };
 
     return {
+        ...(id ? {id} : {}),
         number,
         title    : `Discussion ${number}`,
         body     : 'Discussion body',
