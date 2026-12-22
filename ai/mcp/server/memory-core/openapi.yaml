@@ -5586,7 +5586,7 @@ components:
               type: array
               items:
                 type: string
-              example: ["Runtime source/config identity matches the current checkout."]
+              example: ["Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately."]
             hint:
               type: string
               nullable: true

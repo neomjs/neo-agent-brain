@@ -660,7 +660,9 @@ test.describe.serial('Neo.ai.services.knowledge-base.HealthService runtimeFreshn
             },
             hint: null
         });
-        expect(result.details).toContain('Runtime config/schema identity matches the current checkout.');
+        expect(result.details).toContain(
+            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately.'
+        );
         expect(result.boot).toBeUndefined();
         expect(result.current).toBeUndefined();
     });

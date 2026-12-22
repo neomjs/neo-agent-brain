@@ -270,7 +270,10 @@ test.describe.serial('HealthService #12772 — runtimeFreshness', () => {
             },
             hint: null
         });
-        expect(result.details).toContain('Runtime config/schema identity matches the current checkout.');
+        expect(result.details).toContain(
+            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately.'
+        );
+        expect(result.details.join(' ')).not.toContain('current checkout');
         expect(result.boot).toBeUndefined();
         expect(result.current).toBeUndefined();
     });
@@ -2083,7 +2086,7 @@ test.describe('HealthService #10844 — buildBackupStateBlock', () => {
     };
 
     test.beforeAll(async () => {
-        const mod                  = await import('../../../../../../ai/services/memory-core/HealthService.mjs');
+        const mod = await import('../../../../../../ai/services/memory-core/HealthService.mjs');
         buildBackupStateBlock      = mod.buildBackupStateBlock;
         resolveComposedBackupBlock = mod.resolveComposedBackupBlock;
     });
