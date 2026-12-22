@@ -132,7 +132,9 @@ test.describe('firstRun CLI', () => {
         expect(env).toContain(`NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\n`);
         expect(env).toContain(`NEO_FLEET_PLANE_TOKEN_FILE=${layout.secretsDir}/fleet-plane-token\n`);
         expect(env).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${path.join(layout.wakeStateDir, 'records')}\n`);
+        expect(env).toContain(`NEO_TENANT_FAMILY_ROSTER_HOST_DIR=${layout.tenantFamilyRosterDir}\n`);
         expect((await fs.stat(path.join(layout.wakeStateDir, 'records'))).mode & 0o777).toBe(0o700);
+        expect((await fs.stat(layout.tenantFamilyRosterDir)).mode & 0o777).toBe(0o700);
         expect((await fs.stat(layout.wakeManifestPath)).mode & 0o777).toBe(0o600);
         expect(JSON.parse(await fs.readFile(layout.wakeManifestPath, 'utf8'))).toEqual({schemaVersion: 1, routes: {}});
         expect(await fs.readFile(layout.wakePlistPath, 'utf8')).not.toContain('<!--');
@@ -1019,9 +1021,10 @@ test.describe('firstRun CLI', () => {
             await fs.mkdir(path.dirname(layout.envFile), {recursive: true, mode: 0o700});
             await fs.mkdir(disabledRecords, {recursive: true, mode: 0o700});
             await fs.mkdir(enabledRecords, {recursive: true, mode: 0o700});
+            await fs.mkdir(layout.tenantFamilyRosterDir, {recursive: true, mode: 0o700});
             await fs.writeFile(
                 layout.envFile,
-                `NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\nNEO_FLEET_PLANE_TOKEN_FILE=${layout.secretsDir}/fleet-plane-token\nNEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${enabledRecords}\n`,
+                `NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\nNEO_FLEET_PLANE_TOKEN_FILE=${layout.secretsDir}/fleet-plane-token\nNEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${enabledRecords}\nNEO_TENANT_FAMILY_ROSTER_HOST_DIR=${layout.tenantFamilyRosterDir}\n`,
                 {mode: 0o600}
             );
 

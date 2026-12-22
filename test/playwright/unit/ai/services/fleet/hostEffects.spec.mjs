@@ -578,5 +578,68 @@ test.describe('hostEffects', () => {
         expect(refused.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
         expect(refused.receipt.reason).toMatch(/symbolic link/);
         await expect(fs.access(path.join(root, 'config', 'second.env'))).rejects.toThrow();
+
+        // Tenant family roster directory preparation: creates 0700 dir, preserves existing file, refuses symlink
+        const
+            rosterDir    = path.join(root, 'tenant-family-roster'),
+            symRosterDir = path.join(root, 'sym-roster'),
+            rosterEnv    = await applyEffect({
+                effectId: EFFECT_IDS.writeEnv,
+                input   : {
+                    path                 : path.join(root, 'config', 'roster.env'),
+                    recordsStateDir      : stateDir,
+                    tenantFamilyRosterDir: rosterDir,
+                    entries              : {
+                        NEO_PLANE_ID                      : 'plane-a',
+                        NEO_TENANT_FAMILY_ROSTER_HOST_DIR : rosterDir,
+                        NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(stateDir, 'records')
+                    }
+                },
+                record  : env.record,
+                recordPath,
+                host
+            });
+
+        expect(rosterEnv.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+        expect(rosterEnv.receipt.references).toEqual([path.join(root, 'config', 'roster.env'), path.join(stateDir, 'records'), rosterDir]);
+        expect(await modeOf(rosterDir)).toBe(0o700);
+
+        const rosterFile = path.join(rosterDir, 'tenant-family-roster.json');
+        await fs.writeFile(rosterFile, '{"version":1,"seats":[]}\n', {mode: 0o644});
+        await fs.chmod(rosterDir, 0o755);
+
+        const tightened = await applyEffect({
+            effectId: EFFECT_IDS.writeEnv,
+            input   : {
+                path                 : path.join(root, 'config', 'roster-tightened.env'),
+                tenantFamilyRosterDir: rosterDir,
+                entries              : {NEO_PLANE_ID: 'plane-b', NEO_TENANT_FAMILY_ROSTER_HOST_DIR: rosterDir}
+            },
+            record  : rosterEnv.record,
+            recordPath,
+            host
+        });
+
+        expect(tightened.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+        expect(await modeOf(rosterDir)).toBe(0o700);
+        expect(await fs.readFile(rosterFile, 'utf8')).toBe('{"version":1,"seats":[]}\n');
+
+        await fs.symlink(rosterDir, symRosterDir);
+
+        const refusedRoster = await applyEffect({
+            effectId: EFFECT_IDS.writeEnv,
+            input   : {
+                path                 : path.join(root, 'config', 'roster-sym.env'),
+                tenantFamilyRosterDir: symRosterDir,
+                entries              : {NEO_PLANE_ID: 'plane-c', NEO_TENANT_FAMILY_ROSTER_HOST_DIR: symRosterDir}
+            },
+            record  : tightened.record,
+            recordPath,
+            host
+        });
+
+        expect(refusedRoster.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(refusedRoster.receipt.reason).toMatch(/symbolic link/);
+        await expect(fs.access(path.join(root, 'config', 'roster-sym.env'))).rejects.toThrow();
     });
 });

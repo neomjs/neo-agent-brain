@@ -55,6 +55,11 @@ services:
       # Restart-durable admission cache — DISTINCT per service: one writer per path is the
       # deployment contract that dissolves cross-process cache contention structurally.
       NEO_AUTH_PAT_DISK_CACHE_PATH: /app/.neo-ai-data/auth/kb-pat-validation-cache.json
+      # Dedicated directory bind for the operator-owned Option D tenant family roster (#2510):
+      # a single-file bind breaks `writeRosterAtomic` (`EBUSY`) and pins readers to an unlinked
+      # inode after host-side atomic rename, while binding the whole host `brain/` root exposes
+      # unrelated fleet/hook/sqlite state. Readers mount read-only; `fleet-server` mounts read-write.
+      NEO_TENANT_FAMILY_ROSTER_PATH: &tenant-family-roster-path /app/tenant-family-roster/tenant-family-roster.json
     secrets:
       - mcp-auth-token
       - gemini-api-key
@@ -63,6 +68,13 @@ services:
     # volume lists to the base service's, so this adds to the base mounts.
     volumes:
       - ./kb-config.yaml:/app/kb-config.yaml:ro
+      - &tenant-family-roster-ro-bind
+        type: bind
+        source: &tenant-family-roster-host-dir "${NEO_TENANT_FAMILY_ROSTER_HOST_DIR:-${HOME}/.neo-ai/tenant-family-roster}"
+        target: &tenant-family-roster-dir /app/tenant-family-roster
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "node", "./ai/scripts/diagnostics/mcpHealthcheck.mjs", "--url", "http://127.0.0.1:3000", "--expected-plane-id", "neo-local-canonical", "--expected-plane-data-root", "/app/.neo-ai-data", "--timeout-ms", "14000"]
 
@@ -87,6 +99,7 @@ services:
       # `orchestrator` bind that host-edge state directory read-only and read the admitted
       # projection file without holding GitHub credentials inside Docker.
       NEO_FOCUS_V1_PROJECTION_PATH: &host-edge-focus-v1-projection-path /app/host-edge/focus-v1-projection.json
+      NEO_TENANT_FAMILY_ROSTER_PATH: *tenant-family-roster-path
     secrets:
       - mcp-auth-token
       - gemini-api-key
@@ -108,6 +121,7 @@ services:
         source: "${NEO_HOST_EDGE_STATE_DIR:-${HOME}/Library/Application Support/Neo/AgentOS/host-edge}"
         target: /app/host-edge
         read_only: true
+      - *tenant-family-roster-ro-bind
     # `healthcheck.test` is a LIST, so this override REPLACES the base command rather than extending
     # it — every argument the base carries must be restated here or it is silently dropped from the
     # rendered plane. `--expected-status healthy,degraded` is one of them: without it a Memory Core
@@ -138,6 +152,7 @@ services:
       # The session-rotation lane reads the receiver's record of a delivered request, so a rotation that
       # failed on the host closes its receipt instead of holding the seat's wakes to the window's end.
       NEO_WAKE_RECEIVER_RECORDS_DIR: *wake-receiver-records-dir
+      NEO_TENANT_FAMILY_ROSTER_PATH: *tenant-family-roster-path
     secrets:
       - gemini-api-key
     # N=1 tenant bootstrap: the pull-mode sync's tiered resolver reads
@@ -148,6 +163,7 @@ services:
       - ./kb-config.yaml:/app/kb-config.yaml:ro
       - *host-edge-state-bind
       - *wake-receiver-records-bind
+      - *tenant-family-roster-ro-bind
 
   fleet-server:
     restart: unless-stopped
@@ -174,9 +190,17 @@ services:
       NEO_FLEET_PLANE_BEARER_FILE: /run/secrets/fleet-plane-token
       NEO_FLEET_PLANE_BEARER: ${NEO_FLEET_PLANE_BEARER:-}
       NEO_AGENT_IDENTITY: ${NEO_AGENT_IDENTITY:-}
+      NEO_TENANT_FAMILY_ROSTER_PATH: *tenant-family-roster-path
     secrets:
       - mcp-auth-token
       - fleet-plane-token
+    volumes:
+      - type: bind
+        source: *tenant-family-roster-host-dir
+        target: *tenant-family-roster-dir
+        read_only: false
+        bind:
+          create_host_path: false
 
   ingress:
     restart: unless-stopped
