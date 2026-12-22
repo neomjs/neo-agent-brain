@@ -110,7 +110,7 @@
         "fast-glob": "^3.3.3",
         "fs-extra": "^11.4.1",
         "gray-matter": "^4.0.3",
-        "js-yaml": "^5.6.0",
+        "js-yaml": "^5.6.1",
         "micromatch": "4.0.8",
         "neo-agent-skills": "^2.31.10",
         "neo.mjs": "https://github.com/neomjs/neo/archive/18ea8c57cc953f221705da5a0776e2ae293864ed.tar.gz",
@@ -119,7 +119,7 @@
         "protobufjs": "8.8.1",
         "semver": "^7.8.6",
         "smol-toml": "1.9.1",
-        "ws": "^8.23.3",
+        "ws": "^8.23.4",
         "yaml": "2.9.1",
         "zod": "^4.6.7"
     },
@@ -128,7 +128,7 @@
         "autoprefixer": "^10.7.1",
         "catharsis": "0.11.0",
         "chalk": "^6.0.1",
-        "sass": "^2.1.0"
+        "sass": "^2.2.0"
     },
     "overrides": {
         "gray-matter": {
