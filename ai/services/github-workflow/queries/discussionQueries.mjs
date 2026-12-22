@@ -429,11 +429,10 @@ export const FETCH_DISCUSSION_REPLIES_PAGE = `
 /**
  * @summary Lists every live discussion number and global node ID in a repository for deletion reconciliation.
  *
- * Returns repository identity, public visibility flags (`isPrivate`, `visibility`), and
- * `hasDiscussionsEnabled` beside paginated discussion node IDs and numbers so the syncer can
- * verify public single-ACL scope, self-hydrate persisted `nodeId`s for live cached rows, and
- * distinguish a complete live inventory from access loss, disabled Discussions, or truncated
- * pagination without fetching conversation bodies or comments.
+ * Returns repository identity and `hasDiscussionsEnabled` beside paginated discussion node IDs and
+ * numbers so the syncer can self-hydrate persisted `nodeId`s for live cached rows, bind verified
+ * provider `discussion.deleted` receipts to the observed `repository.id`, and distinguish a complete
+ * live inventory from disabled Discussions or truncated pagination without fetching bodies or comments.
  *
  * Variables required:
  * - $owner: String!
@@ -450,8 +449,6 @@ export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
   ) {
     repository(owner: $owner, name: $repo) {
       id
-      isPrivate
-      visibility
       hasDiscussionsEnabled
       discussions(
         first: $limit
@@ -473,17 +470,14 @@ export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
 `;
 
 /**
- * @summary Verifies whether one vanished discussion is absent both by repository number and by global node ID.
+ * @summary Confirms live absence of one vanished discussion after a verified provider deletion receipt matches.
  *
  * Queried with `{strict: false}` so the caller inspects `data.repository` and `data.node` alongside
- * typed GraphQL errors. GitHub resolves `node(id: $nodeId)` across repository transfers even when
- * the encoded origin repository ID differs from the destination repository, while hard-deleted
- * discussions return `node: null` with a `NOT_FOUND` error at `['node']`. Combined with
- * `isPrivate: false`, `visibility: "PUBLIC"` (public GitHub Discussions have no per-discussion or
- * per-category visibility ACLs), `hasDiscussionsEnabled: true`, matching `repository.id`, null
- * `discussion` and `issueOrPullRequest`, and exact `NOT_FOUND` errors at both
- * `['repository', 'discussion']` and `['node']`, this predicate excludes both per-item access loss
- * and cross-repository transfers.
+ * typed GraphQL errors. Paired lookup misses alone never authorize deletion; this Stage-2 check runs
+ * only after an explicit GitHub `discussion` `action: "deleted"` receipt matches `(repository.node_id,
+ * repository.full_name, discussion.number, metadata.discussions[number].nodeId)`, rejecting stale or
+ * replayed receipts when the discussion is still live, occupied by an Issue/PR, visibly transferred
+ * across repositories, or unreadable due to unexpected GraphQL errors.
  *
  * Variables required:
  * - $owner: String!
@@ -500,8 +494,6 @@ export const VERIFY_DISCUSSION_ABSENCE = `
   ) {
     repository(owner: $owner, name: $repo) {
       id
-      isPrivate
-      visibility
       hasDiscussionsEnabled
       discussion(number: $number) {
         id
