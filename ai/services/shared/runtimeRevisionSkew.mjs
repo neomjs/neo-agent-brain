@@ -183,6 +183,38 @@ export async function compareBrainRevisionsWithFetch({
 }
 
 /**
+ * @summary Shared plane-container entry point for {@link readRuntimeRevisionSkew} over GitHub REST.
+ *
+ * Keeps `mc-server` and `kb-server` `HealthService` classes thin: callers read their declared
+ * `aiConfig` leaves at the use site and pass them as scalars here.
+ *
+ * @param {Object} [options]
+ * @param {String} [options.apiBaseUrl='https://api.github.com'] GitHub REST API base URL.
+ * @param {String} [options.authMode=''] Active auth mode (`aiConfig.auth.mode`).
+ * @param {String} [options.directToken=''] Direct bootstrap PAT (`aiConfig.auth.providerBootstrapPat`).
+ * @param {String[]} [options.tokenFiles=[]] Ordered PAT file paths.
+ * @param {Function} [options.compare] Optional test override replacing the REST compare transport.
+ * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+ */
+export async function readPlaneRuntimeRevisionSkew({
+    apiBaseUrl  = DEFAULT_GITHUB_API_BASE_URL,
+    authMode    = '',
+    directToken = '',
+    tokenFiles  = [],
+    compare,
+    ...rest
+} = {}) {
+    return readRuntimeRevisionSkew({
+        compare: compare ?? (args => compareBrainRevisionsWithFetch({
+            ...args,
+            apiBaseUrl,
+            token: resolveGitHubPatToken({authMode, directToken, tokenFiles})
+        })),
+        ...rest
+    });
+}
+
+/**
  * @summary Reads the running Brain source revision from image or seat-runtime provenance.
  *
  * Checks the packaged `.neo-revision` image marker first via {@link readDeployedRevision}, then

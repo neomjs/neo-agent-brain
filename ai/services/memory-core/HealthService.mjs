@@ -1,24 +1,20 @@
-import fs                     from 'fs/promises';
-import fsExtra                from 'fs-extra';
-import path                   from 'path';
-import {fileURLToPath}        from 'url';
-import aiConfig               from '../../mcp/server/memory-core/config.mjs';
-import Base                   from 'neo.mjs/src/core/Base.mjs';
-import {isBundleRestorable}   from './helpers/bundleIntegrity.mjs';
-import {readWakeDelivery}     from './wakeDeliveryReader.mjs';
-import {readDeployedRevision} from '../shared/deployedRevision.mjs';
-import {
-    compareBrainRevisionsWithFetch,
-    readRuntimeRevisionSkew,
-    resolveGitHubPatToken
-}                                from '../shared/runtimeRevisionSkew.mjs';
-import RuntimeFreshnessService  from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import ChromaManager            from './managers/ChromaManager.mjs';
-import StorageRouter            from './managers/StorageRouter.mjs';
-import ChromaLifecycleService   from './lifecycle/ChromaLifecycleService.mjs';
-import logger                   from '../../mcp/server/memory-core/logger.mjs';
-import {readGateState}          from '../../scripts/lifecycle/wakeSafetyGate.mjs';
-import {createBoundedRetryGate} from '../shared/boundedRetryGate.mjs';
+import fs                             from 'fs/promises';
+import fsExtra                        from 'fs-extra';
+import path                           from 'path';
+import {fileURLToPath}                from 'url';
+import aiConfig                       from '../../mcp/server/memory-core/config.mjs';
+import Base                           from 'neo.mjs/src/core/Base.mjs';
+import {isBundleRestorable}           from './helpers/bundleIntegrity.mjs';
+import {readWakeDelivery}             from './wakeDeliveryReader.mjs';
+import {readDeployedRevision}         from '../shared/deployedRevision.mjs';
+import {readPlaneRuntimeRevisionSkew} from '../shared/runtimeRevisionSkew.mjs';
+import RuntimeFreshnessService        from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
+import ChromaManager                  from './managers/ChromaManager.mjs';
+import StorageRouter                  from './managers/StorageRouter.mjs';
+import ChromaLifecycleService         from './lifecycle/ChromaLifecycleService.mjs';
+import logger                         from '../../mcp/server/memory-core/logger.mjs';
+import {readGateState}                from '../../scripts/lifecycle/wakeSafetyGate.mjs';
+import {createBoundedRetryGate}       from '../shared/boundedRetryGate.mjs';
 import {
     buildEmbeddingProbeBlock,
     createEmbeddingProbeTimeoutError
@@ -2019,16 +2015,11 @@ class HealthService extends Base {
      * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
      */
     async resolveRuntimeRevisionSkew() {
-        return readRuntimeRevisionSkew({
-            compare: args => compareBrainRevisionsWithFetch({
-                ...args,
-                apiBaseUrl: aiConfig.auth.githubApiBaseUrl,
-                token     : resolveGitHubPatToken({
-                    authMode   : aiConfig.auth.mode,
-                    directToken: aiConfig.auth.providerBootstrapPat,
-                    tokenFiles : [aiConfig.auth.providerBootstrapPatFile, aiConfig.fleet.admissionTokenFile]
-                })
-            }),
+        return readPlaneRuntimeRevisionSkew({
+            apiBaseUrl : aiConfig.auth.githubApiBaseUrl,
+            authMode   : aiConfig.auth.mode,
+            directToken: aiConfig.auth.providerBootstrapPat,
+            tokenFiles : [aiConfig.auth.providerBootstrapPatFile, aiConfig.fleet.admissionTokenFile],
             ...(this.runtimeRevisionSkewOptions || {})
         });
     }
