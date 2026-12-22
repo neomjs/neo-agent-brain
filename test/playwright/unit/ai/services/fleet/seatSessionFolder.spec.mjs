@@ -2,6 +2,7 @@ import {test, expect} from '@playwright/test';
 import fs             from 'node:fs';
 import os             from 'node:os';
 import path           from 'node:path';
+import zlib           from 'node:zlib';
 import {
     convergeSeatSessionPreset,
     prepareSeatSessionFolderStart,
@@ -728,5 +729,21 @@ test.describe('readSeatSelectedFolder — reading ccd-session-store.state.select
             `[FleetLifecycleService] seat 'neo-opus-vega' selectedFolder unset (null; pick '${expected}' in Claude's new-session box).`
         ]);
         expect(lines.join('\n')).not.toContain('TOP_SECRET_TOKEN')
+    });
+
+    test('reads a store Chrome wrote: prefix-compressed keys, a second data block, a log record over three blocks', () => {
+        // Chrome 159, https://claude.ai, gzip + base64: the table names '/old/checkout', the newer log record sets null
+        const chromeStore = {
+            '000005.ldb': 'H4sIAAAAAAACE1ulkcMgx+PrGuJolVFSUlBspa+fnJNYmpKql5jJyM7AyhjAcWT/jXm3d34QF/ihwaLA6ejs7Boc7KXPwMDGqiepr8PAzxjmGhTs6e/HyMgpLWLIoNmpHu+UyeDAwJiom5NYlJ6qW5aYU5rKyMSpx8KY+I+RYYQgXkYZBiBgBOHmLJ29bUwfChm0LeMxgpmBMTk5RTe/JCO1SLe4JL8olZGZAQwYq5WKSxJLUpWsgIzUnNTkktQUt/yclNQiJSsl/bz8Ev2SjMxi/ezUSqVaHaWy1KLizPw8JSuzWglRy+LUYhBPlzOQgYU1oCqQwQCoUT85IzU5O7+0RMkskEFClctS14iRtc+NgScvv0g/ajoDwsGpHnNDYByGA58WbmCQZcbm8iTG/xDA8JSJgZMlAcZ9xbQGrFUZiJlAjF/tbf2zWThWsNgzEAThvxu6VUrdbwMAOL6ITJwCAAA=',
+            '000006.log': 'H4sIAAAAAAACE+3QoU4cURiGYQa2CQgIqaAGdRIc7DrEoMiGuiqwDZnMHMIkwy7ZcxZDttwJFa2pqW9vAYnkBirX4oA0wXADEJ4n+ZNfvOr7mdq1+6vF5YX/lh6v2Do+zfk8lYNB3VXTJvardqGo62YnxZTa8Wgn5fEk/vrRKy5DylWOoXx8YhfrHJvP466Jk1COpl23HZpJdZJDGRoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeM3OLr/9vb9aMgQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA71r74ev13seeIQAAAADesjDbDhdxktrxKJS7s2Lzy8HR/v5weHB4WJ7mfJ7KwaDuqmkT+1W7sjz/ffv97s/8U7Hx1L0sVp+L9X83vQfIwdY9QhIBAA=='
+        };
+        const write = name => fs.writeFileSync(path.join(leveldbDir, name), zlib.gunzipSync(Buffer.from(chromeStore[name], 'base64')));
+
+        fs.mkdirSync(leveldbDir, {recursive: true});
+        write('000005.ldb');
+        expect(readSeatSelectedFolder({instanceHome, expected})).toEqual({state: 'wrong', observed: '/old/checkout'});
+
+        write('000006.log');
+        expect(readSeatSelectedFolder({instanceHome, expected})).toEqual({state: 'unset'})
     })
 });
