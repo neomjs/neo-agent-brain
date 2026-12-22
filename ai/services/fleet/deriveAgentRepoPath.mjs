@@ -78,6 +78,29 @@ export function deriveAgentRepoPath({managedRoot, agentId, repoSlug} = {}) {
 }
 
 /**
+ * @summary The working checkout of a seat this Fleet launches, the only one it may write to while the seat runs.
+ * @param {Object}      options
+ * @param {Object|null} options.agent       The seat's internal definition.
+ * @param {String}      options.managedRoot The resolved agents root.
+ * @returns {String|null} `null` for a seat another harness launches, a raw launch, a seat without a repository or
+ * with a home recorded under another root, and a slug that names no checkout.
+ */
+export function deriveManagedCheckout({agent, managedRoot}) {
+    const repoSlug = agent?.metadata?.repo?.repoSlug;
+
+    if (!repoSlug || agent.launchOwner !== 'fleet' || agent.metadata.launch ||
+        !path.isAbsolute(managedRoot || '') || agent.seatHome !== path.join(managedRoot, agent.id)) {
+        return null
+    }
+
+    try {
+        return deriveAgentRepoPath({managedRoot, agentId: agent.id, repoSlug})
+    } catch {
+        return null
+    }
+}
+
+/**
  * @summary Refuse any repo slug that could not name a seat's checkout: `<owner>/<repo>` or deeper (a
  * GitLab project in nested groups), every part a seat segment, and never a reserved owner
  * ({@link HARNESS_SEGMENT}, {@link MEMORY_SEGMENT}). How deep a forge allows is the registration rule's

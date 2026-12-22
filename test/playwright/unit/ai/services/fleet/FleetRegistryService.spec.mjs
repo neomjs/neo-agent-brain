@@ -470,6 +470,32 @@ test.describe('Neo.ai.services.fleet.FleetRegistryService.configureAgent — the
         expect(FleetRegistryService.configureAgent({id: 'app-seat', model: null}).harnessType).toBe('claude-desktop');
     });
 
+    test('a Claude seat declares and withdraws its compact window; a malformed one, or another harness, refuses before writing (#2501)', () => {
+        FleetRegistryService.defineAgent({githubUsername: 'window-seat', harnessType: 'claude-desktop', credential: PAT});
+        FleetRegistryService.defineAgent({githubUsername: 'codex-seat',  harnessType: 'codex-desktop',  credential: PAT});
+
+        const stored = () => JSON.parse(fs.readFileSync(path.join(tmpDir, 'registry.json'), 'utf8')).agents['window-seat'];
+
+        expect(FleetRegistryService.configureAgent({id: 'window-seat', compactWindow: 850000}).compactWindow).toBe(850000);
+        expect(FleetRegistryService.configureAgent({id: 'window-seat', reasoningEffort: 'max'}), 'a field the intent does not name stays')
+            .toMatchObject({compactWindow: 850000, reasoningEffort: 'max'});
+        expect(stored().compactWindow, 'persisted').toBe(850000);
+
+        for (const compactWindow of [99999, 850000.5, '850000', '850k', NaN, true]) {
+            expect(() => FleetRegistryService.configureAgent({id: 'window-seat', compactWindow}), String(compactWindow))
+                .toThrow("FleetRegistryService.configureAgent: 'compactWindow' must be a whole number of tokens from 100000 up, or null.")
+        }
+        expect(() => FleetRegistryService.configureAgent({id: 'codex-seat', compactWindow: 850000}))
+            .toThrow("FleetRegistryService.configureAgent: a 'codex-desktop' seat takes no declared compactWindow: its harness chooses it itself.");
+        expect(stored().compactWindow).toBe(850000);
+
+        expect(FleetRegistryService.configureAgent({id: 'window-seat', compactWindow: null})).not.toHaveProperty('compactWindow');
+        expect(stored()).not.toHaveProperty('compactWindow');
+
+        FleetRegistryService.configureAgent({id: 'window-seat', compactWindow: 600000});
+        expect(FleetRegistryService.configureAgent({id: 'window-seat', harnessType: 'codex'}), 'another harness starts without it').not.toHaveProperty('compactWindow')
+    });
+
     test('a harness change withdraws the declared model unless the same intent declares one for the new harness', () => {
         FleetRegistryService.defineAgent({githubUsername: 'mover', harnessType: 'claude-code', credential: PAT});
         FleetRegistryService.configureAgent({id: 'mover', model: 'claude-opus-5-5', reasoningEffort: 'max'});

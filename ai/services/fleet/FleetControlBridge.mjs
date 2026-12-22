@@ -6,6 +6,7 @@ import FleetManager, {resolveBoundPlaneEndpoint} from './FleetManager.mjs';
 import FleetRegistryService                      from './FleetRegistryService.mjs';
 import FleetTenantService                        from './FleetTenantService.mjs';
 import {resolveIdentityDisplay}                  from './resolveIdentityDisplay.mjs';
+import {configureCompactWindow}                  from './seatCompactWindow.mjs';
 import {managedMemorySource, seatHoldsMemory}    from './seatMemoryImport.mjs';
 
 import {LAUNCHABLE_HARNESS_TYPES, getHarnessAuthMode} from './deriveHarnessLaunchSpec.mjs';
@@ -1017,33 +1018,35 @@ class FleetControlBridge extends Base {
     /**
      * @summary Configure an existing agent through one serializable curated intent. Validation
      * failures become an explicit domain outcome the Accounts card may render; unexpected service
-     * failures still throw and are sanitized by dispatchFleetRequest. A memory consent is decided in the
-     * seat's home queue ({@link Neo.ai.services.fleet.FleetManager#withSeatHome}), after any Start already
-     * holding it, because a Start decides from the definition it read before it launched.
-     * @param {Object} intent `{id, harnessType?, mcpServers?, mcpTarget?, gitName?, gitEmail?, model?, reasoningEffort?, memoryImport?}`
-     * @returns {Promise<{status: 'accepted', agent: Object}|{status: 'rejected', reason: String, code?: String}>}
-     *     `code` is `'FLEET_SEAT_MEMORY_IMPORT_CLOSED'` when the memory choice is closed ({@link #rejectLateMemoryImport}).
+     * failures still throw and are sanitized by dispatchFleetRequest. A memory consent and a compact window are
+     * decided in the seat's home queue ({@link Neo.ai.services.fleet.FleetManager#withSeatHome}), after any Start
+     * already holding it, because a Start decides from, and writes, the definition it read before it launched.
+     * @param {Object} intent `{id, harnessType?, mcpServers?, mcpTarget?, gitName?, gitEmail?, model?, reasoningEffort?, compactWindow?, memoryImport?}`
+     * @returns {Promise<{status: 'accepted', agent: Object, pending?: String}|{status: 'rejected', reason: String, code?: String}>}
+     *     `code` is `'FLEET_SEAT_MEMORY_IMPORT_CLOSED'` when the memory choice is closed ({@link #rejectLateMemoryImport});
+     *     `pending` says why a recorded compact window has not reached the seat's checkout
+     *     ({@link module:ai/services/fleet/seatCompactWindow.configureCompactWindow}).
      */
     configureAgent(intent) {
-        return intent && Object.hasOwn(intent, 'memoryImport') && typeof intent.id === 'string' && intent.id
+        const queued = intent && (Object.hasOwn(intent, 'memoryImport') || Object.hasOwn(intent, 'compactWindow'));
+
+        return queued && typeof intent.id === 'string' && intent.id
             ? this.getManager().withSeatHome(intent.id, () => this.applyConfiguration(intent))
             : this.applyConfiguration(intent)
     }
 
     /**
-     * @summary The configuration itself, once its turn has come: the tenant and memory checks, then the
-     * registry's write.
+     * @summary The configuration itself, once its turn has come: the tenant and memory checks, the registry's
+     * write, then a named compact window's way into the seat's checkout.
      * @param {Object} intent See {@link #configureAgent}.
-     * @returns {Promise<{status: 'accepted', agent: Object}|{status: 'rejected', reason: String}>}
+     * @returns {Promise<{status: 'accepted', agent: Object, pending?: String}|{status: 'rejected', reason: String}>}
      * @protected
      */
     async applyConfiguration(intent) {
         try {
             const
-                registry = this.getRegistry(),
-                target   = intent && Object.hasOwn(intent, 'mcpTarget')
-                    ? intent.mcpTarget
-                    : null,
+                registry        = this.getRegistry(),
+                target          = intent && Object.hasOwn(intent, 'mcpTarget') ? intent.mcpTarget : null,
                 selectingTenant = target?.kind === 'tenant' &&
                     typeof target.tenantId === 'string' &&
                     !!target.tenantId.trim(),
@@ -1060,10 +1063,10 @@ class FleetControlBridge extends Base {
 
             if (late) return late;
 
-            const agent = registry.configureAgent(intent);
+            const configured = await configureCompactWindow({registry, intent, getManagedRoot: () => this.getManager().getManagedRoot()});
 
-            return agent
-                ? {status: 'accepted', agent}
+            return configured.agent
+                ? {status: 'accepted', ...configured}
                 : {status: 'rejected', reason: `Unknown agent '${intent?.id ?? ''}'.`}
         } catch (error) {
             const rejection = rejectionOf(error, 'FleetRegistryService.configureAgent');

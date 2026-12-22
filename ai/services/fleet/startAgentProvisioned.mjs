@@ -18,6 +18,7 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                        from './seatGitIdentity.mjs';
+import {convergeSeatCompactWindow}                                                               from './seatCompactWindow.mjs';
 import {readSeatModelCatalog, unofferedDeclaration}                                              from './seatModelCatalog.mjs';
 import {bindAntigravityProject}                                                                  from './antigravityProjectBinding.mjs';
 import {probeAntigravityRuntime, verifyAntigravityProfileListener}                               from './probeAntigravityRuntime.mjs';
@@ -251,6 +252,9 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
  *                                                 commits carry; defaults to `resolveSeatGitIdentity`.
  * @param {Function} [options.convergeGitIdentity] `({repoPath, identity}) => Promise<Object>`, one checkout brought to
  *                                                 that identity; defaults to `convergeSeatGitIdentity`.
+ * @param {Function} [options.convergeCompactWindow] `({repoRoot, compactWindow}) => Promise<Boolean>`, a declared
+ *                                                 compact window written into the prepared checkout; defaults to
+ *                                                 {@link module:ai/services/fleet/seatCompactWindow.convergeSeatCompactWindow}.
  * @param {Function} [options.proveForgeAccount]   `({agent, credential}) => Promise<{ok}>`, whether a PAT a Claude
  *                                                 Desktop seat's MCP child redeems is the seat's own; defaults to
  *                                                 `proveSeatForgeAccount`.
@@ -379,6 +383,7 @@ async function provisionAgent({
     dependencySkipSignal,
     resolveGitIdentity = resolveSeatGitIdentity,
     convergeGitIdentity = convergeSeatGitIdentity,
+    convergeCompactWindow = convergeSeatCompactWindow,
     proveForgeAccount = proveSeatForgeAccount,
     readModelCatalog = readSeatModelCatalog,
     excludeWorkspaceFiles = excludeManagedWorkspaceFiles,
@@ -944,6 +949,8 @@ async function provisionAgent({
             !prepared.antigravityProject.id)) {
             throw new Error(`startAgentProvisioned: Antigravity preparation did not return the receipt-owned project for agent '${agentId}'.`)
         }
+
+        if (agent.compactWindow) await convergeCompactWindow({repoRoot: prepared.targetRepoRoot, compactWindow: agent.compactWindow});
 
         if (remote) {
             await lifecycleService.inspectPreparedRemoteMcpAdapter({

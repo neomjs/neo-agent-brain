@@ -28,9 +28,17 @@ import {
     jsonPropertyRanges,
     normalizeJsonc,
     opencodeProfileProjection,
-    recoverLaunchProfileGrants,
-    skipJsonTrivia
+    recoverLaunchProfileGrants
 } from './launchProfileCustody.mjs';
+import {
+    ManagedWorkspacePreparationError,
+    WORKSPACE_ARTIFACT_STATES,
+    assertNoSymlinkSegments,
+    convergeJsonSetting,
+    divergentArtifact,
+    publishTextAtomically,
+    readOptionalText
+} from './residentFile.mjs';
 import {KIMI_SEAT_SERVERS, generateKimiSeatConfig}                                            from './generateKimiSeatConfig.mjs';
 import {ANTIGRAVITY_MEMORY_FILE, ANTIGRAVITY_MCP_WORKSPACE_FILE, generateAntigravityMcpFiles} from './generateAntigravityMcpFiles.mjs';
 import {registerAntigravityProject}                                                           from './antigravityProjectRegistry.mjs';
@@ -66,7 +74,8 @@ import {
     renderMemoryIndexMd
 } from './seatMemoryLayerTemplate.mjs';
 
-export {createManagedAgentWorkspacePlan} from './managedAgentWorkspacePlan.mjs';
+export {createManagedAgentWorkspacePlan}                             from './managedAgentWorkspacePlan.mjs';
+export {ManagedWorkspacePreparationError, WORKSPACE_ARTIFACT_STATES} from './residentFile.mjs';
 
 const
     NEO_MCP_NAME_PREFIX      = 'neo-mjs-',
@@ -81,32 +90,6 @@ const
     BRIDGE_ENTRYPOINT        = 'ai/mcp/client/stdioToStreamableHttp.mjs',
     // A packaged runtime's organism root inside its bundle: an app bundle, or a generation's host.runtime.
     PACKAGED_ORGANISM        = path.dirname(PACKAGE_RECEIPT_PATH);
-
-/**
- * @summary Convergence states for Fleet-owned workspace artifacts. `DIVERGENT` is emitted on the
- * thrown error's `artifact` field because preparation fails closed instead of returning a launchable
- * result alongside unresolved operator content.
- * @type {Readonly<{CREATED: String, MATCH: String, UPDATED: String, DIVERGENT: String}>}
- */
-export const WORKSPACE_ARTIFACT_STATES = Object.freeze({
-    CREATED  : 'CREATED',
-    MATCH    : 'MATCH',
-    UPDATED  : 'UPDATED',
-    DIVERGENT: 'DIVERGENT'
-});
-
-/**
- * @summary Error for a fail-closed workspace preparation result. `code` is stable for callers;
- * `artifact` contains paths, owned-key names, and state only — never file contents or secret values.
- */
-export class ManagedWorkspacePreparationError extends Error {
-    constructor(message, {code = 'FLEET_WORKSPACE_PREPARATION_FAILED', artifact} = {}) {
-        super(message);
-        this.name = 'ManagedWorkspacePreparationError';
-        this.code = code;
-        if (artifact) this.artifact = artifact;
-    }
-}
 
 /**
  * @typedef {Object} ManagedAgentWorkspacePlanInput
@@ -793,36 +776,6 @@ async function assertExecutablePlan({plan, nodePath, fileSystem}) {
     }
 }
 
-/** @private */
-async function assertNoSymlinkSegments({rootPath, targetPath, fileSystem, label}) {
-    const relative = path.relative(rootPath, targetPath);
-
-    if (relative.startsWith('..') || path.isAbsolute(relative)) {
-        throw divergentArtifact(targetPath, label, 'path escapes its trusted root');
-    }
-
-    const rootStat = await fileSystem.lstat(rootPath).catch(error => {
-        if (error?.code === 'ENOENT') return null;
-        throw error;
-    });
-    if (rootStat && (!rootStat.isDirectory() || rootStat.isSymbolicLink())) {
-        throw divergentArtifact(rootPath, label, 'trusted root is not a real directory');
-    }
-
-    let current = rootPath;
-    for (const segment of relative.split(path.sep).filter(Boolean)) {
-        current = path.join(current, segment);
-        const stat = await fileSystem.lstat(current).catch(error => {
-            if (error?.code === 'ENOENT') return null;
-            throw error;
-        });
-        if (!stat) break;
-        if (stat.isSymbolicLink()) {
-            throw divergentArtifact(current, label, 'symlinked resident-owned path segment');
-        }
-    }
-}
-
 /**
  * @summary Converge the selected harness's owned workspace and MCP carrier.
  * @returns {Promise<{artifacts: Object[], antigravityProject?: Object}>} Artifacts and optional native project binding.
@@ -1071,121 +1024,6 @@ async function convergeSeatMemory({agent, targetRepoRoot, instanceRoot, previous
     }
 
     return artifacts
-}
-
-/**
- * @summary Converges one Fleet-owned top-level key in a JSON settings file the seat and its person also
- * write. The key goes into the file's own text, so every other byte stays as it was. A value already
- * there that differs is refused, never replaced: it is someone else's decision about the same thing.
- * The one exception is `previousValue`, the value Fleet itself wrote at a relocated seat's previous home.
- * @param {Object} options
- * @param {String} options.filePath    The settings file.
- * @param {String} options.key         The Fleet-owned top-level key.
- * @param {*}      options.value       Its JSON-serializable value.
- * @param {*}      [options.previousValue=null] Fleet's value at the seat's previous home, replaced in place.
- * @param {String} options.trustedRoot The root no path segment may leave by a symlink.
- * @param {Object} options.fileSystem  Promise filesystem seam.
- * @returns {Promise<Object>} The artifact, `CREATED`, `MATCH` or `UPDATED`.
- * @throws {ManagedWorkspacePreparationError} For a file that is not a JSON object, or a different value.
- * @private
- */
-async function convergeJsonSetting({filePath, key, value, previousValue = null, trustedRoot, fileSystem}) {
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: key});
-
-    let existing;
-
-    try {
-        existing = await fileSystem.readFile(filePath, 'utf8')
-    } catch (error) {
-        if (error?.code !== 'ENOENT') throw error;
-
-        await fileSystem.mkdir(path.dirname(filePath), {recursive: true});
-        await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: key});
-
-        try {
-            await fileSystem.writeFile(filePath, `${JSON.stringify({[key]: value}, null, 4)}\n`, {encoding: 'utf8', flag: 'wx', mode: 0o600});
-            return {path: filePath, status: WORKSPACE_ARTIFACT_STATES.CREATED, ownedKeys: key}
-        } catch (writeError) {
-            if (writeError?.code !== 'EEXIST') throw writeError;
-            existing = await fileSystem.readFile(filePath, 'utf8')
-        }
-    }
-
-    const settings = parseJsonObject(existing);
-
-    if (!settings) throw divergentArtifact(filePath, key, 'not a JSON object');
-
-    if (Object.hasOwn(settings, key)) {
-        if (isDeepStrictEqual(settings[key], value)) {
-            return {path: filePath, status: WORKSPACE_ARTIFACT_STATES.MATCH, ownedKeys: key}
-        }
-
-        if (previousValue === null || !isDeepStrictEqual(settings[key], previousValue)) {
-            throw divergentArtifact(filePath, key, `it already names another ${key}`)
-        }
-
-        const
-            property = findDirectJsonProperty(existing, findJsonObjectRange(existing), key),
-            replaced = property && existing.slice(0, property.valueStart) + JSON.stringify(value) + existing.slice(property.valueEnd);
-
-        if (!replaced || !isDeepStrictEqual(parseJsonObject(replaced), {...settings, [key]: value})) {
-            throw divergentArtifact(filePath, key, 'the replacement could not preserve the file')
-        }
-
-        await publishTextAtomically({filePath, content: replaced, fileSystem});
-
-        return {path: filePath, status: WORKSPACE_ARTIFACT_STATES.UPDATED, ownedKeys: key}
-    }
-
-    const merged = insertJsonProperty(existing, key, value);
-
-    if (!isDeepStrictEqual(parseJsonObject(merged), {...settings, [key]: value})) {
-        throw divergentArtifact(filePath, key, 'the insertion could not preserve the file')
-    }
-
-    await publishTextAtomically({filePath, content: merged, fileSystem});
-
-    return {path: filePath, status: WORKSPACE_ARTIFACT_STATES.UPDATED, ownedKeys: key}
-}
-
-/**
- * @summary Inserts one property at the top of a JSON object's source, leaving every other byte as it
- * was. The new line takes the indentation of the property after it, or four spaces in an empty object.
- * @param {String} source A JSON object's source.
- * @param {String} key
- * @param {*}      value
- * @returns {String}
- * @private
- */
-function insertJsonProperty(source, key, value) {
-    const
-        open  = findJsonObjectRange(source).start + 1,
-        first = skipJsonTrivia(source, open),
-        entry = `${JSON.stringify(key)}: ${JSON.stringify(value)}`;
-
-    if (source[first] === '}') {
-        return `${source.slice(0, open)}\n    ${entry}\n${source.slice(first)}`
-    }
-
-    const lead = source.slice(open, first);
-
-    return `${source.slice(0, open)}${lead.includes('\n') ? lead.slice(lead.lastIndexOf('\n')) : ''}${entry},${source.slice(open)}`
-}
-
-/**
- * @summary Parses strict JSON and keeps it only when it is a plain object.
- * @param {String} source
- * @returns {Object|null}
- * @private
- */
-function parseJsonObject(source) {
-    try {
-        const value = JSON.parse(source);
-
-        return value && typeof value === 'object' && !Array.isArray(value) ? value : null
-    } catch {
-        return null
-    }
 }
 
 /**
@@ -2180,14 +2018,6 @@ async function convergeClaudeRepositoryTrust({agent, instanceHome, claudeConfigR
         artifact: {path: filePath, status: changed ? WORKSPACE_ARTIFACT_STATES.UPDATED : WORKSPACE_ARTIFACT_STATES.MATCH, ownedKeys: ownedLabel},
         records
     }
-}
-
-/** @private */
-async function readOptionalText(filePath, fileSystem) {
-    return fileSystem.readFile(filePath, 'utf8').catch(error => {
-        if (error.code === 'ENOENT') return null;
-        throw error
-    })
 }
 
 /**
@@ -3754,14 +3584,6 @@ async function removeContentReceipt({receiptPath, trustedRoot, fileSystem}) {
     }
 }
 
-/** @private */
-async function publishTextAtomically({filePath, content, fileSystem}) {
-    // Scratch naming and cleanup-on-failure are the primitive's now; the `unlink(tmpPath)` that used
-    // to live in the catch referenced a binding this no longer declares.
-    await writeFileAtomic(filePath, content, {fsModule: fileSystem, mode: 0o600});
-    await fileSystem.chmod(filePath, 0o600)
-}
-
 /**
  * @summary Replace each named managed table with its desired one. A table only one side has moves with the
  * server's carrier or retires when a disabled `streamable-http` server has no plane target (omitted so
@@ -3998,17 +3820,6 @@ function canonicalize(value) {
     if (!value || typeof value !== 'object') return value;
 
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalize(value[key])]));
-}
-
-/** @private */
-function divergentArtifact(filePath, ownedKeys, reason) {
-    return new ManagedWorkspacePreparationError(
-        `prepareManagedAgentWorkspace: refusing divergent resident-owned path '${filePath}' (${reason}).`,
-        {
-            code    : 'FLEET_WORKSPACE_DIVERGENT',
-            artifact: {path: filePath, status: WORKSPACE_ARTIFACT_STATES.DIVERGENT, ownedKeys, reason}
-        }
-    );
 }
 
 /** @private */

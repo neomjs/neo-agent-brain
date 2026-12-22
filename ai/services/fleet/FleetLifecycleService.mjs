@@ -1,37 +1,37 @@
-import {execFile, execFileSync, spawn}                                                            from 'child_process';
-import {createHash}                                                                               from 'node:crypto';
-import fs                                                                                         from 'fs';
-import os                                                                                         from 'os';
-import path                                                                                       from 'path';
-import {isDeepStrictEqual}                                                                        from 'node:util';
-import AiConfig                                                                                   from '../../config.mjs';
-import {generateLocalBearerToken}                                                                 from '../../mcp/server/shared/helpers/localBearer.mjs';
-import Base                                                                                       from 'neo.mjs/src/core/Base.mjs';
-import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                             from '../../../src/fleet/contract/mcpServers.mjs';
-import {listHarnessTypes, resolveHarnessSeatSettings}                                             from '../../../src/fleet/contract/harnessTypes.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                                   from './mcpServers.mjs';
-import {normalizeExpectedPlaneTarget}                                                             from './mcpWireParsing.mjs';
-import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}                               from './operatorPresenceRecord.mjs';
-import {deriveAgentInstanceHome}                                                                  from './deriveAgentInstanceHome.mjs';
-import {toBareIdentity}                                                                           from '../../daemons/wake/armSeatWakeRoute.mjs';
-import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                                                   from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
-import {deriveCodexHome, deriveHarnessLaunchSpec, guiProfileDir, resolveRemoteMcpCapabilityProbe} from './deriveHarnessLaunchSpec.mjs';
-import {readCodexSeatSettings}                                                                    from './codexConfigToml.mjs';
-import {deriveNodeRuntimeEnv, NODE_RUNTIME_ENV}                                                   from './deriveNodeRuntimeEnv.mjs';
-import FleetRegistryService                                                                       from './FleetRegistryService.mjs';
-import {readSeatEnvOperatorKeys, SEAT_ENV_NOT_REGULAR}                                            from './seatEnvFile.mjs';
-import {convergeSeatSessionPreset, readSeatSessionFolder}                                         from './seatSessionFolder.mjs';
-import {readSeatExitReason}                                                                       from './seatExitReason.mjs';
-import memoryCoreConfig                                                                           from '../../mcp/server/memory-core/config.mjs';
-import knowledgeBaseConfig                                                                        from '../../mcp/server/knowledge-base/config.mjs';
-import neuralLinkConfig                                                                           from '../../mcp/server/neural-link/config.mjs';
-import githubWorkflowConfig                                                                       from '../../mcp/server/github-workflow/config.mjs';
-import gitlabWorkflowConfig                                                                       from '../../mcp/server/gitlab-workflow/config.mjs';
-import {LAUNCHER_ENTRYPOINT, MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS, launchRowEnvNames}         from './managedAgentWorkspacePlan.mjs';
-import McpLaunchAdmissionService                                                                  from './McpLaunchAdmissionService.mjs';
-import {LAUNCH_ADMISSION_REASONS}                                                                 from '../../../src/fleet/contract/launchAdmission.mjs';
-import {isOnInstance}                                                                             from './provisionAgentRepo.mjs';
-import {cleanupCodexDesktopCrashpad, probeCodexDesktopCapabilities}                               from './manageCodexDesktopRuntime.mjs';
+import {execFile, execFileSync, spawn}                                                    from 'child_process';
+import {createHash}                                                                       from 'node:crypto';
+import fs                                                                                 from 'fs';
+import os                                                                                 from 'os';
+import path                                                                               from 'path';
+import {isDeepStrictEqual}                                                                from 'node:util';
+import AiConfig                                                                           from '../../config.mjs';
+import {generateLocalBearerToken}                                                         from '../../mcp/server/shared/helpers/localBearer.mjs';
+import Base                                                                               from 'neo.mjs/src/core/Base.mjs';
+import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                     from '../../../src/fleet/contract/mcpServers.mjs';
+import {listHarnessTypes}                                                                 from '../../../src/fleet/contract/harnessTypes.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                           from './mcpServers.mjs';
+import {normalizeExpectedPlaneTarget}                                                     from './mcpWireParsing.mjs';
+import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}                       from './operatorPresenceRecord.mjs';
+import {deriveAgentInstanceHome}                                                          from './deriveAgentInstanceHome.mjs';
+import {toBareIdentity}                                                                   from '../../daemons/wake/armSeatWakeRoute.mjs';
+import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                                           from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
+import {deriveHarnessLaunchSpec, guiProfileDir, resolveRemoteMcpCapabilityProbe}          from './deriveHarnessLaunchSpec.mjs';
+import {readSeatSettings}                                                                 from './readSeatSettings.mjs';
+import {deriveNodeRuntimeEnv, NODE_RUNTIME_ENV}                                           from './deriveNodeRuntimeEnv.mjs';
+import FleetRegistryService                                                               from './FleetRegistryService.mjs';
+import {readSeatEnvOperatorKeys, SEAT_ENV_NOT_REGULAR}                                    from './seatEnvFile.mjs';
+import {convergeSeatSessionPreset, readSeatSessionFolder}                                 from './seatSessionFolder.mjs';
+import {readSeatExitReason}                                                               from './seatExitReason.mjs';
+import memoryCoreConfig                                                                   from '../../mcp/server/memory-core/config.mjs';
+import knowledgeBaseConfig                                                                from '../../mcp/server/knowledge-base/config.mjs';
+import neuralLinkConfig                                                                   from '../../mcp/server/neural-link/config.mjs';
+import githubWorkflowConfig                                                               from '../../mcp/server/github-workflow/config.mjs';
+import gitlabWorkflowConfig                                                               from '../../mcp/server/gitlab-workflow/config.mjs';
+import {LAUNCHER_ENTRYPOINT, MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS, launchRowEnvNames} from './managedAgentWorkspacePlan.mjs';
+import McpLaunchAdmissionService                                                          from './McpLaunchAdmissionService.mjs';
+import {LAUNCH_ADMISSION_REASONS}                                                         from '../../../src/fleet/contract/launchAdmission.mjs';
+import {isOnInstance}                                                                     from './provisionAgentRepo.mjs';
+import {cleanupCodexDesktopCrashpad, probeCodexDesktopCapabilities}                       from './manageCodexDesktopRuntime.mjs';
 import {HARNESS_GENERATION_FAMILIES, isHarnessGenerationId, listHarnessGenerations, markHarnessGenerationProven,
         materializeHarnessGeneration, readHarnessBundleInfo, readHarnessGenerationLedger, readHarnessHostGate,
         recordHarnessGenerationBindingRefusal, retireHarnessGenerations}                  from './harnessGeneration.mjs';
@@ -2249,24 +2249,13 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * @summary What a Codex seat's home config is set to now, model and reasoning effort. This is configured
-     * state, which a running or resumed thread may override, so never proof of what a chat runs on
-     * ({@link module:ai/services/fleet/codexConfigToml.readCodexSeatSettings}). Read live, so a pick made in
-     * the app shows without a restart, a stopped seat's included.
+     * @summary What a seat's config files are set to now, under this service's root
+     * ({@link module:ai/services/fleet/readSeatSettings.readSeatSettings}).
      * @param {Object} agent The seat's definition, `{id, harnessType, metadata}`.
-     * @returns {{model: String|null, reasoningEffort: String|null}|null} `null` for a family Fleet does not
-     * configure through a config file, a raw launch, and a home with no readable config yet.
+     * @returns {{model: String|null, reasoningEffort: String|null, compactWindow?: Number|null}|null}
      */
     harnessSettingsFor(agent) {
-        if (resolveHarnessSeatSettings(agent?.harnessType) !== 'codex-config' || agent.metadata?.launch) return null;
-
-        const instanceHome = deriveAgentInstanceHome({instanceRoot: this.getInstanceRoot(), agentId: agent.id, harnessType: agent.harnessType});
-
-        try {
-            return readCodexSeatSettings(fs.readFileSync(path.join(deriveCodexHome({harnessType: agent.harnessType, instanceHome}), 'config.toml'), 'utf8'))
-        } catch {
-            return null
-        }
+        return readSeatSettings({agent, instanceRoot: this.getInstanceRoot()})
     }
 
     /**

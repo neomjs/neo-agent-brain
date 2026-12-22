@@ -335,6 +335,44 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         }
     });
 
+    test('a compact window waits for a Start holding the seat, then is in its checkout before the answer (#2501)', async () => {
+        const
+            root     = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-window-'))),
+            settings = path.join(root, 'alice', 'neomjs', 'neo', '.claude', 'settings.local.json'),
+            seat     = {id: 'alice', harnessType: 'claude-desktop', launchOwner: 'fleet', seatHome: path.join(root, 'alice'), metadata: {repo: {repoSlug: 'neomjs/neo'}}};
+
+        try {
+            fs.mkdirSync(path.join(root, 'alice', 'neomjs', 'neo'), {recursive: true});
+            useSeatHomeQueue();
+            managerStub.getManagedRoot  = () => root;
+            registryStub.getAgent       = id => id === 'alice' ? seat : null;
+            registryStub.configureAgent = ({id, compactWindow}) => id === 'alice' ? Object.assign(seat, {compactWindow}) : null;
+
+            let release;
+
+            const
+                start  = managerStub.withSeatHome('alice', () => new Promise(resolve => { release = resolve })),
+                answer = FleetControlBridge.configureAgent({id: 'alice', compactWindow: 850000});
+
+            await new Promise(resolve => setTimeout(resolve, 20));
+            expect(seat.compactWindow, 'nothing is recorded while the Start holds the seat').toBeUndefined();
+
+            release();
+            await start;
+
+            expect(await answer).toEqual({status: 'accepted', agent: seat});
+            expect(JSON.parse(fs.readFileSync(settings, 'utf8'))).toEqual({autoCompactWindow: 850000});
+
+            fs.writeFileSync(settings, '[]');
+            expect(await FleetControlBridge.configureAgent({id: 'alice', compactWindow: 600000})).toEqual({
+                status: 'accepted', agent: seat, pending: "the seat's local settings did not take it: not a JSON object"
+            });
+            expect(await FleetControlBridge.configureAgent({id: 'ghost', compactWindow: 850000})).toEqual({status: 'rejected', reason: "Unknown agent 'ghost'."})
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
+    });
+
     test('listAgents delegates to the registry roster', () => {
         expect(FleetControlBridge.listAgents()).toEqual([{id: 'alice'}, {id: 'bob'}]);
         expect(calls).toEqual([['listAgents']]);
@@ -952,9 +990,9 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
                 expect(JSON.stringify(wire)).not.toMatch(/Applications|FleetManager\.|startAgentProvisioned:|at \w+ \(/)
             }
 
-            // every code the preparation raises is answered, so the bridge's list cannot fall behind its producer
-            const codes = new Set(fs.readFileSync(new URL('../../../../../../ai/services/fleet/prepareManagedAgentWorkspace.mjs', import.meta.url), 'utf8')
-                .match(/FLEET_WORKSPACE_[A-Z_]+/g));
+            // every code the preparation and its file rules raise is answered, so the bridge's list cannot fall behind them
+            const codes = new Set(['prepareManagedAgentWorkspace.mjs', 'residentFile.mjs'].flatMap(name =>
+                fs.readFileSync(new URL(`../../../../../../ai/services/fleet/${name}`, import.meta.url), 'utf8').match(/FLEET_WORKSPACE_[A-Z_]+/g)));
 
             expect(codes).toContain('FLEET_WORKSPACE_PREPARATION_FAILED');
 
