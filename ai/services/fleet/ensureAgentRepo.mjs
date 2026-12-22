@@ -3,6 +3,7 @@ import {ensureSeatRoot}                       from './ensureSeatRoot.mjs';
 import {inspectAgentRepo}                     from './inspectAgentRepo.mjs';
 import {gitRemoteCommand, provisionAgentRepo} from './provisionAgentRepo.mjs';
 import {redactReadFailure}                    from './redactReadFailure.mjs';
+import {deriveMirrorRepoPath}                 from './repoObjectMirror.mjs';
 import {execFile}                             from 'node:child_process';
 import fs                                     from 'node:fs/promises';
 import os                                     from 'node:os';
@@ -43,7 +44,8 @@ const execFileAsync = promisify(execFile);
  * @param {String}   [options.cloneUrl]   The clone source (required only when a clone is needed).
  * @param {String}   [options.credential]       The seat's PAT, which a clone on its origin authenticates with.
  * @param {String}   [options.credentialOrigin] The origin the PAT was stored for; omitted means GitHub's.
- * @param {Function} [options.cloneRepo]        `(cloneUrl, repoPath, {credential, credentialOrigin}) => Promise<void>` —
+ * @param {String}   [options.mirrorRoot]       Optional Fleet-owned bare mirror root (`fleet.repoMirrorRoot`); empty disables seeding.
+ * @param {Function} [options.cloneRepo]        `(cloneUrl, repoPath, {credential, credentialOrigin, mirrorPath}) => Promise<void>` —
  *                                              the clone executor; defaults to a real `git clone`, injectable for tests.
  * @returns {Promise<{repoPath: String, state: String, action: String, cloned: Boolean}>}
  *   `repoPath` is the derived checkout path; `state` is the inspected on-disk state; `action` ∈
@@ -51,19 +53,22 @@ const execFileAsync = promisify(execFile);
  * @throws {Error} On invalid `managedRoot` / `agentId` / `repoSlug` (from derivation), a conflicting
  *   occupant, or a missing `cloneUrl` when a clone is required.
  */
-export async function ensureAgentRepo({managedRoot, agentId, repoSlug, cloneUrl, credential, credentialOrigin, cloneRepo} = {}) {
+export async function ensureAgentRepo({managedRoot, agentId, repoSlug, cloneUrl, credential, credentialOrigin, mirrorRoot, cloneRepo} = {}) {
     const repoPath = deriveAgentRepoPath({managedRoot, agentId, repoSlug});
 
     ensureSeatRoot(assertRoot(managedRoot, 'managedRoot', 'ensureAgentRepo'));
 
     const
-        inspection = inspectAgentRepo({repoPath}),
-        result     = await provisionAgentRepo({
+        trimmedMirror = typeof mirrorRoot === 'string' ? mirrorRoot.trim() : '',
+        mirrorPath    = trimmedMirror ? deriveMirrorRepoPath({mirrorRoot: trimmedMirror, repoSlug}) : undefined,
+        inspection    = inspectAgentRepo({repoPath}),
+        result        = await provisionAgentRepo({
             repoPath,
             provisioningAction: inspection.provisioningAction,
             cloneUrl,
             credential,
             credentialOrigin,
+            ...(mirrorPath !== undefined ? {mirrorPath} : {}),
             cloneRepo
         });
 
@@ -80,6 +85,7 @@ export async function ensureAgentRepo({managedRoot, agentId, repoSlug, cloneUrl,
  * @param {String} options.agentId
  * @param {String} [options.credential]
  * @param {String} [options.credentialOrigin]
+ * @param {String} [options.mirrorRoot] Optional Fleet-owned bare mirror root forwarded to `ensureRepo`.
  * @param {'start'|'prepare'} options.via The operation producing the rows.
  * @param {Function} [options.ensureRepo=ensureAgentRepo] Single-checkout seam.
  * @param {Function} [options.cloneRepo] Clone seam forwarded unchanged.
@@ -88,7 +94,7 @@ export async function ensureAgentRepo({managedRoot, agentId, repoSlug, cloneUrl,
  * @param {Function} [options.now] ISO observation clock.
  * @returns {Promise<{repos: Object[], checkouts: Object[], current: Boolean}>}
  */
-export async function ensureAgentRepos({repos, managedRoot, agentId, credential, credentialOrigin, via,
+export async function ensureAgentRepos({repos, managedRoot, agentId, credential, credentialOrigin, mirrorRoot, via,
     ensureRepo = ensureAgentRepo, cloneRepo, onEnsured, isCurrent = () => true, now = () => new Date().toISOString()}) {
     const rows = [], checkouts = [];
 
@@ -98,7 +104,11 @@ export async function ensureAgentRepos({repos, managedRoot, agentId, credential,
         let ensured, reason;
 
         try {
-            ensured = await ensureRepo({managedRoot, agentId, repoSlug, cloneUrl, credential, credentialOrigin, cloneRepo})
+            ensured = await ensureRepo({
+                managedRoot, agentId, repoSlug, cloneUrl, credential, credentialOrigin,
+                ...(mirrorRoot !== undefined ? {mirrorRoot} : {}),
+                cloneRepo
+            })
         } catch (error) {
             reason = redactReadFailure(error) ?? 'no legible error'
         }

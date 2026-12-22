@@ -1,7 +1,8 @@
-import {execFile}  from 'child_process';
-import os          from 'os';
-import path        from 'path';
-import {promisify} from 'util';
+import {execFile}       from 'child_process';
+import os               from 'os';
+import path             from 'path';
+import {promisify}      from 'util';
+import {seededCowClone} from './repoObjectMirror.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -122,18 +123,29 @@ function isOriginOf(cloneUrl, origin) {
 }
 
 /**
- * Default clone executor: a real `git clone` as {@link gitCloneCommand} builds it. Overridden via the
- * `cloneRepo` seam in tests so the provisioning contract is exercised without a git binary or network —
- * mirroring `FleetLifecycleService`'s default-real `spawnFn` seam.
+ * Default clone executor: when `mirrorPath` is provided, attempts zero-copy copy-on-write
+ * packfile seeding from the Fleet-owned bare mirror ({@link seededCowClone}) before logging the
+ * fallback reason and falling back transparently to a real `git clone` as {@link gitCloneCommand}
+ * builds it. Overridden via the `cloneRepo` seam in tests so the provisioning contract is
+ * exercised without a git binary or network — mirroring `FleetLifecycleService`'s default-real
+ * `spawnFn` seam.
  * @param {String} cloneUrl
  * @param {String} repoPath
  * @param {Object} [options]
  * @param {String} [options.credential]       The seat's PAT
  * @param {String} [options.credentialOrigin] The origin it was stored for; omitted means GitHub's
+ * @param {String} [options.mirrorPath]       Optional Fleet-owned bare mirror path for CoW packfile seeding
  * @returns {Promise<void>}
  * @private
  */
-async function gitClone(cloneUrl, repoPath, {credential, credentialOrigin} = {}) {
+async function gitClone(cloneUrl, repoPath, {credential, credentialOrigin, mirrorPath} = {}) {
+    if (mirrorPath) {
+        const seeded = await seededCowClone({cloneUrl, repoPath, mirrorPath, credential, credentialOrigin});
+
+        if (seeded.seeded) return;
+        console.warn(`[fleet] mirror seeding fell back to plain git clone for '${repoPath}': ${seeded.reason}`)
+    }
+
     const {args, env} = gitCloneCommand(cloneUrl, repoPath, credential, process.env, credentialOrigin);
 
     await execFileAsync('git', args, env ? {env} : undefined);
@@ -164,14 +176,15 @@ async function gitClone(cloneUrl, repoPath, {credential, credentialOrigin} = {})
  * @param {String}   [options.cloneUrl]          The clone source (required for `'clone'`).
  * @param {String}   [options.credential]        The seat's PAT, which a clone on its origin authenticates with.
  * @param {String}   [options.credentialOrigin]  The origin the PAT was stored for; omitted means GitHub's.
- * @param {Function} [options.cloneRepo=gitClone] `(cloneUrl, repoPath, {credential, credentialOrigin}) => Promise<void>` —
+ * @param {String}   [options.mirrorPath]        Optional Fleet-owned bare mirror path for CoW packfile seeding.
+ * @param {Function} [options.cloneRepo=gitClone] `(cloneUrl, repoPath, {credential, credentialOrigin, mirrorPath}) => Promise<void>` —
  *                                               the clone executor; defaults to a real `git clone`, injectable for tests.
  * @returns {Promise<{repoPath: String, action: String, cloned: Boolean}>}
  *   `action` ∈ `'cloned' | 'reused'`; `cloned` is `true` only when a clone actually ran.
  * @throws {Error} On a `'conflict'` action, an unknown action, a missing `cloneUrl` for `'clone'`, or a
  *   non-string / empty / non-absolute `repoPath`.
  */
-export async function provisionAgentRepo({repoPath, provisioningAction, cloneUrl, credential, credentialOrigin, cloneRepo=gitClone} = {}) {
+export async function provisionAgentRepo({repoPath, provisioningAction, cloneUrl, credential, credentialOrigin, mirrorPath, cloneRepo=gitClone} = {}) {
     if (typeof repoPath !== 'string' || repoPath.length === 0) {
         throw new Error("provisionAgentRepo: 'repoPath' must be a non-empty string.");
     }
@@ -195,7 +208,9 @@ export async function provisionAgentRepo({repoPath, provisioningAction, cloneUrl
             if (!url) {
                 throw new Error("provisionAgentRepo: 'cloneUrl' is required (a non-blank string) for a 'clone' action.");
             }
-            await cloneRepo(url, repoPath, {credential, credentialOrigin});
+            const cloneOptions = {credential, credentialOrigin};
+            if (mirrorPath !== undefined) cloneOptions.mirrorPath = mirrorPath;
+            await cloneRepo(url, repoPath, cloneOptions);
             return {repoPath, action: 'cloned', cloned: true};
         }
 

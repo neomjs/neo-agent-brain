@@ -370,6 +370,7 @@ async function provisionAgent({
     lifecycleService,
     agentId,
     managedRoot,
+    repoMirrorRoot = null,
     planeBase = null,
     provisionPlaneCredential = null,
     cloneRepo,
@@ -811,6 +812,7 @@ async function provisionAgent({
             cloneUrl  : repo.cloneUrl,
             credential: resolvedCredential,
             credentialOrigin,
+            ...(repoMirrorRoot ? {mirrorRoot: repoMirrorRoot} : {}),
             cloneRepo
         });
     startSignal.throwIfAborted();
@@ -825,7 +827,7 @@ async function provisionAgent({
     const
         additional = await ensureAgentRepos({
             repos: agent.metadata?.repos ?? [], managedRoot, agentId, credential: resolvedCredential,
-            credentialOrigin, cloneRepo, ensureRepo, via: 'start',
+            credentialOrigin, ...(repoMirrorRoot ? {mirrorRoot: repoMirrorRoot} : {}), cloneRepo, ensureRepo, via: 'start',
             isCurrent: () => {startSignal.throwIfAborted(); return true}
         }),
         repos = additional.repos,

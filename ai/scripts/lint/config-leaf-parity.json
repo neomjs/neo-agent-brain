@@ -257,6 +257,7 @@
         "fleet.planeInternalHosts",
         "fleet.port",
         "fleet.questionsRetainedMaxAgeMs",
+        "fleet.repoMirrorRoot",
         "fleet.rosterAxisTimeoutMs",
         "fleet.rosterRetainedMaxAgeMs",
         "fleet.runtimeVerificationFd",
