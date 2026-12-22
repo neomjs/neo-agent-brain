@@ -206,6 +206,119 @@ async function mutateForgeConnections(context, args, host) {
  */
 export const SECRET_FILE_MODE = 0o600;
 
+const PRIVATE_DIR_MODE = 0o700;
+
+/** @private */
+function assertAbsoluteRosterDir(rosterDir) {
+    if (typeof rosterDir !== 'string' || rosterDir.length === 0 || rosterDir.includes('\0') || !path.isAbsolute(rosterDir)) {
+        throw new Error(`hostEffects: tenantFamilyRosterDir '${rosterDir}' must be an absolute path.`);
+    }
+}
+
+/** @private */
+async function safeLstat(fsModule, targetPath) {
+    return typeof fsModule.lstat === 'function' ? fsModule.lstat(targetPath) : fsModule.stat(targetPath);
+}
+
+/** @private */
+function expectedHostUid(host) {
+    return typeof host?.uid === 'function' ? host.uid() : (typeof process.getuid === 'function' ? process.getuid() : null);
+}
+
+/** @private */
+function sameOptionalUid(stat, expectedUid) {
+    return expectedUid === null || expectedUid === undefined || stat?.uid === undefined || stat.uid === expectedUid;
+}
+
+/**
+ * @summary Inspects the host tenant-family-roster directory without mutating it, verifying existence,
+ * non-symlink directory type, host ownership, and owner-private `0700` permissions.
+ * @param {String} rosterDir Absolute host directory path.
+ * @param {Object} host
+ * @returns {Promise<{ok: Boolean, rosterDir: String, reason: String|null}>}
+ */
+export async function inspectTenantFamilyRosterDir(rosterDir, host) {
+    assertAbsoluteRosterDir(rosterDir);
+
+    const
+        fsModule = host.fsModule,
+        hostUid  = expectedHostUid(host);
+    let stat;
+
+    try {
+        stat = await safeLstat(fsModule, rosterDir);
+    } catch (error) {
+        return error?.code === 'ENOENT'
+            ? {ok: false, rosterDir, reason: `${rosterDir} does not exist`}
+            : {ok: false, rosterDir, reason: `${rosterDir} cannot be inspected (${error.message})`};
+    }
+
+    if (typeof stat.isSymbolicLink === 'function' && stat.isSymbolicLink()) {
+        return {ok: false, rosterDir, reason: `refusing symbolic link for tenant family roster directory at ${rosterDir}`};
+    }
+
+    if (typeof stat.isDirectory === 'function' && !stat.isDirectory()) {
+        return {ok: false, rosterDir, reason: `tenant family roster path at ${rosterDir} is not a directory`};
+    }
+
+    if (!sameOptionalUid(stat, hostUid)) {
+        return {ok: false, rosterDir, reason: `tenant family roster directory at ${rosterDir} is owned by UID ${stat.uid}, expected ${hostUid}`};
+    }
+
+    if (typeof stat.mode === 'number' && (stat.mode & 0o077) !== 0) {
+        return {ok: false, rosterDir, reason: `tenant family roster directory at ${rosterDir} is accessible beyond its owner`};
+    }
+
+    return {ok: true, rosterDir, reason: null};
+}
+
+/**
+ * @summary Prepares the owner-private (`0700`) host directory bound into `/app/tenant-family-roster`
+ * before `compose-up`, refusing symlinks, non-directories, and foreign ownership while preserving
+ * any existing `tenant-family-roster.json` untouched.
+ * @param {String} rosterDir Absolute host directory path.
+ * @param {Object} host
+ * @returns {Promise<{rosterDir: String, created: Boolean}>}
+ */
+export async function prepareTenantFamilyRosterDir(rosterDir, host) {
+    assertAbsoluteRosterDir(rosterDir);
+
+    const
+        fsModule = host.fsModule,
+        hostUid  = expectedHostUid(host);
+    let stat    = null,
+        created = false;
+
+    try {
+        stat = await safeLstat(fsModule, rosterDir);
+
+        if (typeof stat.isSymbolicLink === 'function' && stat.isSymbolicLink()) {
+            throw new Error(`hostEffects: refusing symbolic link for tenant family roster directory at ${rosterDir}.`);
+        }
+
+        if (typeof stat.isDirectory === 'function' && !stat.isDirectory()) {
+            throw new Error(`hostEffects: '${rosterDir}' exists and is not a directory.`);
+        }
+
+        if (!sameOptionalUid(stat, hostUid)) {
+            throw new Error(`hostEffects: refusing foreign ownership on '${rosterDir}' (uid ${stat.uid}, expected ${hostUid}).`);
+        }
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            throw error;
+        }
+
+        await fsModule.mkdir(rosterDir, {recursive: true, mode: PRIVATE_DIR_MODE});
+        created = true;
+    }
+
+    if (!created && typeof stat?.mode === 'number' && (stat.mode & 0o077) !== 0 && typeof fsModule.chmod === 'function') {
+        await fsModule.chmod(rosterDir, PRIVATE_DIR_MODE);
+    }
+
+    return {rosterDir, created};
+}
+
 const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
 /**
@@ -341,7 +454,7 @@ export const hostEffectHandlers = Object.freeze({
         describe: input => `write the plane's env carrier at ${input?.path}`,
         expects : input => contentDigest(renderEnvFile(input?.entries)),
         /**
-         * @param {Object} input `{path, entries, recordsStateDir?}` — the carrier path, env entries, and optional wake records state dir (`0700`).
+         * @param {Object} input `{path, entries, recordsStateDir?, tenantFamilyRosterDir?}` — the carrier path, env entries, and optional bound host directories (`0700`).
          * @param {Object} host
          * @returns {Promise<{digest: String, references: String[]}>}
          */
@@ -352,7 +465,13 @@ export const hostEffectHandlers = Object.freeze({
             if (input.recordsStateDir) {
                 const prepared = await prepareWakeRecordsDir(input.recordsStateDir, host);
 
-                references = [input.path, prepared.recordsDir];
+                references = [...references, prepared.recordsDir];
+            }
+
+            if (input.tenantFamilyRosterDir) {
+                const prepared = await prepareTenantFamilyRosterDir(input.tenantFamilyRosterDir, host);
+
+                references = [...references, prepared.rosterDir];
             }
 
             const digest = await writeOwnerOnly(input.path, rendered, host);

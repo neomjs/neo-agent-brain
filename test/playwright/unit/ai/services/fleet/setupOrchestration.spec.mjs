@@ -271,11 +271,14 @@ test.describe('setupOrchestration', () => {
 
         const
             envContent     = await fs.readFile(run.layout.envFile, 'utf8'),
-            disabledRecord = path.join(run.stateRoot, 'wake-receiver-disabled', 'records');
+            disabledRecord = path.join(run.stateRoot, 'wake-receiver-disabled', 'records'),
+            rosterDir      = path.join(run.stateRoot, 'tenant-family-roster');
 
         expect(envContent).toContain('NEO_PLANE_ID=plane-a\n');
         expect(envContent).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${disabledRecord}\n`);
+        expect(envContent).toContain(`NEO_TENANT_FAMILY_ROSTER_HOST_DIR=${rosterDir}\n`);
         expect((await fs.stat(disabledRecord)).mode & 0o777).toBe(0o700);
+        expect((await fs.stat(rosterDir)).mode & 0o777).toBe(0o700);
     });
 
     test('register-forge selected behind an unfinished compose-up waits for it and asks the plane nothing; a plane that cannot say what it declares is reported, and nothing is applied', async () => {

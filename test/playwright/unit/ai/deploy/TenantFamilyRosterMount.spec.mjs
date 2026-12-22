@@ -201,8 +201,9 @@ test.describe('local Agent OS tenant-family-roster directory bind (#2510)', () =
 
             expect(confirmed.status).toBe('accepted');
 
-            const afterInode = fs.statSync(rosterPath).ino;
-            expect(afterInode, 'writeRosterAtomic must replace via temp-file + renameSync').not.toBe(initialInode);
+            const afterStat = fs.statSync(rosterPath);
+            expect(afterStat.ino, 'writeRosterAtomic must replace via temp-file + renameSync').not.toBe(initialInode);
+            expect(afterStat.mode & 0o777, 'non-secret roster inside 0700 dir stays readable by host seats after Linux container-root writes').toBe(0o644);
             expect(fs.readdirSync(hostDir)).toEqual(['tenant-family-roster.json']);
 
             const observed = readTenantFamilyRosterSource({rosterPath});
