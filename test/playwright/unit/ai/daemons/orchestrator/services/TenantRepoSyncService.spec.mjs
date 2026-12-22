@@ -7285,15 +7285,17 @@ test.describe('TenantRepoSyncService (#11790)', () => {
     });
 
     test('lease renewal keeps a live long-running owner past its base TTL — no mid-work reclaim (#15763)', async () => {
-        const taskStateService = createTaskStateService();
+        const taskStateService  = createTaskStateService(),
+              leaseStaleAfterMs = 5000,
+              leasePath         = leaseFilePath();
 
         let releaseIngestion;
         const ingestionGate = new Promise(resolve => releaseIngestion = resolve);
 
         const invocation = TenantRepoSyncService.runTask(baseLeaseRunOptions({
             taskStateService,
-            leaseStaleAfterMs            : 300,
-            leaseRenewalIntervalMs       : 50,
+            leaseStaleAfterMs,
+            leaseRenewalIntervalMs       : 100,
             knowledgeBaseIngestionService: makeFakeIngestionService({
                 async summaryFactory() {
                     await ingestionGate;
@@ -7302,25 +7304,28 @@ test.describe('TenantRepoSyncService (#11790)', () => {
             })
         }));
 
-        for (let i = 0; i < 200 && !await fs.pathExists(leaseFilePath()); i++) {
-            await new Promise(resolve => setTimeout(resolve, 5));
+        let initial, result;
+        try {
+            await expect.poll(async () => {
+                initial = await inspectHeavyMaintenanceLease({leasePath});
+                return initial.active;
+            }, {timeout: 15000, intervals: [100]}).toBe(true);
+
+            // Keep ingestion gated until the first observed deadline has passed.
+            const initialExpiresAt = Date.parse(initial.lease.expiresAt);
+            await expect.poll(() => Date.now(), {timeout: 10000, intervals: [100]}).toBeGreaterThan(initialExpiresAt);
+
+            const contender = await acquireHeavyMaintenanceLease({
+                leasePath,
+                owner       : 'contender',
+                staleAfterMs: leaseStaleAfterMs
+            });
+            expect(contender).toMatchObject({acquired: false, status: 'held', lease: {token: initial.lease.token}});
+            expect(Date.parse(contender.lease.expiresAt)).toBeGreaterThan(initialExpiresAt);
+        } finally {
+            releaseIngestion();
+            result = await invocation;
         }
-        expect(await fs.pathExists(leaseFilePath())).toBe(true);
-
-        // Hold the run well past its base TTL. Without renewal the lease would
-        // be reclaimable at +300ms; the renewal loop must keep the live owner's
-        // deadline moving so the contender still observes an active hold.
-        await new Promise(resolve => setTimeout(resolve, 450));
-
-        const contender = await acquireHeavyMaintenanceLease({
-            leasePath   : leaseFilePath(),
-            owner       : 'contender',
-            staleAfterMs: 300
-        });
-        expect(contender).toMatchObject({acquired: false, status: 'held'});
-
-        releaseIngestion();
-        const result = await invocation;
 
         expect(result.status).toBe('completed');
         expect((await fs.readJson(revisionsFile)).revisions['t1/org/lease-repo'].lastIngestedRev).toBe('sha-head-org/lease-repo');
