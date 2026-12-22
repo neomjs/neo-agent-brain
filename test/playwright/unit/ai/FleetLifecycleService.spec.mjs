@@ -5115,7 +5115,41 @@ test.describe('FleetLifecycleService.status — where a running Claude Desktop s
         fs.writeFileSync(path.join(store, 'local_s1.json'), JSON.stringify({originCwd: '/old/neomjs/neo', createdAt: Date.parse('2026-10-03T19:05:00.000Z')}));
 
         seat({});
-        expect(FleetLifecycleService.status('seat').sessionFolder).toEqual({state: 'wrong', expected: clone, observed: '/old/neomjs/neo'});
+        expect(FleetLifecycleService.status('seat').sessionFolder).toEqual({
+            state   : 'wrong',
+            expected: clone,
+            observed: '/old/neomjs/neo',
+            next    : {state: 'unknown', reason: 'the seat has no Local Storage store yet'}
+        });
+
+        // A hand-moved session answers ok for the current session while next.state reports unset.
+        fs.writeFileSync(path.join(store, 'local_s1.json'), JSON.stringify({originCwd: clone, createdAt: Date.parse('2026-10-03T19:06:00.000Z')}));
+        const leveldbDir = path.join(instanceHome, 'Local Storage', 'leveldb');
+        fs.mkdirSync(leveldbDir, {recursive: true});
+        const
+            keyBytes = Buffer.concat([Buffer.from('_https://claude.ai\x00\x01ccd-session-store', 'latin1')]),
+            valBytes = Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify({state: {selectedFolder: null}, version: 6}), 'utf8')]),
+            batchHdr = Buffer.alloc(12),
+            varint   = n => {
+                const out = [];
+                let   v   = n;
+                do { out.push((v & 0x7f) | (v >= 0x80 ? 0x80 : 0)); v >>>= 7 } while (v > 0);
+                return Buffer.from(out)
+            };
+        batchHdr.writeBigUInt64LE(10n, 0);
+        batchHdr.writeUInt32LE(1, 8);
+        const
+            batch  = Buffer.concat([batchHdr, Buffer.from([1]), varint(keyBytes.length), keyBytes, varint(valBytes.length), valBytes]),
+            walHdr = Buffer.alloc(7);
+        walHdr.writeUInt16LE(batch.length, 4);
+        walHdr[6] = 1;
+        fs.writeFileSync(path.join(leveldbDir, '000001.log'), Buffer.concat([walHdr, batch]));
+
+        expect(FleetLifecycleService.status('seat').sessionFolder).toEqual({
+            state   : 'ok',
+            expected: clone,
+            next    : {state: 'unset'}
+        });
 
         for (const other of [{harnessType: 'codex-desktop'}, {state: 'stopped'}, {cwd: null}, {instanceHome: null}, {startedAt: null}]) {
             seat(other);
@@ -5497,7 +5531,10 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
 
             FleetLifecycleService.start('seat', {cwd: CHECKOUT});
             expect(presetExistsAtSpawn).toBe(false);
-            expect(infoLogs).toEqual([`[FleetLifecycleService] seat 'seat' session preset no-account for '${CHECKOUT}'.`]);
+            expect(infoLogs).toEqual([
+                `[FleetLifecycleService] seat 'seat' preset file no-account for '${CHECKOUT}' (mirror only; new sessions use selectedFolder).`,
+                `[FleetLifecycleService] seat 'seat' selectedFolder unknown (the seat has no Local Storage store yet).`
+            ]);
             await FleetLifecycleService.stop('seat');
 
             // AC-2: a signed-in profile with no preset file gets one preset at the checkout before spawn
@@ -5509,7 +5546,10 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
                 kind: 'local',
                 cwd : CHECKOUT
             });
-            expect(infoLogs).toEqual([`[FleetLifecycleService] seat 'seat' session preset created for '${CHECKOUT}'.`]);
+            expect(infoLogs).toEqual([
+                `[FleetLifecycleService] seat 'seat' preset file created for '${CHECKOUT}' (mirror only; new sessions use selectedFolder).`,
+                `[FleetLifecycleService] seat 'seat' selectedFolder unknown (the seat has no Local Storage store yet).`
+            ]);
             await FleetLifecycleService.stop('seat');
 
             // AC-1: stale local preset is rewritten while non-local preset survives; matching preset stays byte-identical and silent
@@ -5550,7 +5590,10 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
                     }
                 }
             ]);
-            expect(infoLogs).toEqual([`[FleetLifecycleService] seat 'seat' session preset updated for '${CHECKOUT}'.`]);
+            expect(infoLogs).toEqual([
+                `[FleetLifecycleService] seat 'seat' preset file updated for '${CHECKOUT}' (mirror only; new sessions use selectedFolder).`,
+                `[FleetLifecycleService] seat 'seat' selectedFolder unknown (the seat has no Local Storage store yet).`
+            ]);
             const convergedBytes = fs.readFileSync(presetPath, 'utf8');
             const convergedStat  = fs.statSync(presetPath);
             await FleetLifecycleService.stop('seat');
@@ -5561,7 +5604,10 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — native MCP launch
             expect(fs.readFileSync(presetPath, 'utf8')).toBe(convergedBytes);
             expect(repeatStat.ino).toBe(convergedStat.ino);
             expect(repeatStat.mtimeMs).toBe(convergedStat.mtimeMs);
-            expect(infoLogs).toEqual([]);
+            expect(infoLogs).toEqual([
+                `[FleetLifecycleService] seat 'seat' preset file unchanged for '${CHECKOUT}' (mirror only; new sessions use selectedFolder).`,
+                `[FleetLifecycleService] seat 'seat' selectedFolder unknown (the seat has no Local Storage store yet).`
+            ]);
             await FleetLifecycleService.stop('seat')
         } finally {
             console.info = originalInfo
