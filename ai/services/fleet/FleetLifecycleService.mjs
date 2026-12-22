@@ -20,7 +20,7 @@ import {readSeatSettings}                                                       
 import {deriveNodeRuntimeEnv, NODE_RUNTIME_ENV}                                           from './deriveNodeRuntimeEnv.mjs';
 import FleetRegistryService                                                               from './FleetRegistryService.mjs';
 import {readSeatEnvOperatorKeys, SEAT_ENV_NOT_REGULAR}                                    from './seatEnvFile.mjs';
-import {convergeSeatSessionPreset, readSeatSessionFolder}                                 from './seatSessionFolder.mjs';
+import {prepareSeatSessionFolderStart, readSeatSelectedFolder, readSeatSessionFolder}     from './seatSessionFolder.mjs';
 import {readSeatExitReason}                                                               from './seatExitReason.mjs';
 import memoryCoreConfig                                                                   from '../../mcp/server/memory-core/config.mjs';
 import knowledgeBaseConfig                                                                from '../../mcp/server/knowledge-base/config.mjs';
@@ -1304,10 +1304,7 @@ class FleetLifecycleService extends Base {
 
         if (agent.harnessType === 'claude-desktop' && launch.instanceHome) {
             if (opts.startSignal?.aborted) return this.canceledStart(id);
-            const preset = convergeSeatSessionPreset({instanceHome: launch.instanceHome, cwd});
-            if (preset.status !== 'unchanged') {
-                console.info(`[FleetLifecycleService] seat '${id}' session preset ${preset.status} for '${preset.cwd}'.`);
-            }
+            for (const line of prepareSeatSessionFolderStart({id, instanceHome: launch.instanceHome, cwd})) console.info(line);
         }
 
         let child;
@@ -1972,15 +1969,17 @@ class FleetLifecycleService extends Base {
 
     /**
      * @summary Where a running Claude Desktop seat's session opened, against the checkout it was
-     * launched in, read from the seat's own profile ({@link module:ai/services/fleet/seatSessionFolder}).
-     * Only that family carries one, because it is the family that cannot be launched into a folder.
+     * launched in, plus `next` (the app's `ccd-session-store.state.selectedFolder` read from
+     * `<instanceHome>/Local Storage/leveldb`), read from the seat's own profile
+     * ({@link module:ai/services/fleet/seatSessionFolder}). Only that family carries one, because it
+     * is the family that cannot be launched into a folder.
      * @param {Object} record A process record.
      * @returns {Object|null} `null` for another family, a seat not running, or a launch without a
      *     checkout, a profile or a start time.
      */
     sessionFolderFor(record) {
         return record.harnessType === 'claude-desktop' && record.state === 'running' && record.instanceHome && record.cwd && record.startedAt
-            ? readSeatSessionFolder({instanceHome: record.instanceHome, expected: record.cwd, since: record.startedAt})
+            ? {...readSeatSessionFolder({instanceHome: record.instanceHome, expected: record.cwd, since: record.startedAt}), next: readSeatSelectedFolder({instanceHome: record.instanceHome, expected: record.cwd})}
             : null
     }
 
