@@ -2081,7 +2081,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
             }
         });
 
-        // Round 1: live delta sync observes discussion 24381 (with id 'D_24381'); inventory returns empty so discussion 24382 is NOT invented.
+        // First sync pass: live delta observes the new item while the legacy item stays ID-less.
         const run1Meta = await MetadataManager.load();
         expect(run1Meta.discussions['24382'].nodeId).toBeUndefined();
 
@@ -2121,7 +2121,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         expect(reloadedAfterLive.discussions['24381'].nodeId).toBe('D_24381');
         expect(reloadedAfterLive.discussions['24382'].nodeId).toBeUndefined();
 
-        // Round 2: empty delta + multi-page live inventory backfills nodeId for legacy discussion 24382 and persists across save/load.
+        // Second sync pass: empty delta + multi-page live inventory backfills nodeId for the legacy item across save/load.
         GraphqlService.query = async (query, variables) => {
             if (query.includes('FetchDiscussionsForSync')) {
                 return {repository: {discussions: {nodes: [], pageInfo: {hasNextPage: false, endCursor: null}}}};
@@ -2148,7 +2148,7 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         expect(reloadedAfterBackfill.discussions['24381'].nodeId).toBe('D_24381');
         expect(reloadedAfterBackfill.discussions['24382'].nodeId).toBe('D_24382');
 
-        // Round 3: both 24381 and 24382 vanish from live inventory; ONLY discussion 24382 has a verified deletion receipt.
+        // Third sync pass: both items vanish from live inventory; only the backfilled item has a verified deletion receipt.
         const probedNumbers = [];
         GraphqlService.query = async (query, variables) => {
             if (query.includes('FetchDiscussionsForSync')) {
@@ -2188,12 +2188,12 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         expect(run3Stats.deleted).toEqual([24382]);
         expect(probedNumbers).toEqual([24382]);
 
-        // Receipt-backed discussion 24382 is removed from disk, persisted metadata, and _index.json.
+        // The receipt-backed item is removed from disk, persisted metadata, and _index.json.
         await expect(fs.pathExists(legacyPath)).resolves.toBe(false);
         expect(finalMeta.discussions['24382']).toBeUndefined();
         expect(finalIndex.some(e => e.repoSlug === aiConfig.repo && e.type === 'discussions' && e.id === 24382)).toBe(false);
 
-        // Receipt-less discussion 24381 is preserved across disk, persisted metadata (keeping nodeId), and _index.json.
+        // The receipt-less item stays preserved across disk, persisted metadata (keeping nodeId), and _index.json.
         await expect(fs.pathExists(path24381)).resolves.toBe(true);
         expect(finalMeta.discussions['24381']).toMatchObject({number: 24381, nodeId: 'D_24381'});
         expect(finalIndex.some(e => e.repoSlug === aiConfig.repo && e.type === 'discussions' && e.id === 24381)).toBe(true);
