@@ -6,13 +6,14 @@ import {promisify}            from 'node:util';
 import {readDeployedRevision} from './deployedRevision.mjs';
 
 const
-    __dirname                  = path.dirname(fileURLToPath(import.meta.url)),
-    execFileAsync              = promisify(execFile),
-    DEFAULT_COMPARED_TO        = 'dev',
-    DEFAULT_COMPARE_TIMEOUT_MS = 5000,
-    GIT_SHA_PATTERN            = /^[0-9a-f]{7,64}$/i,
-    MAX_REASON_LENGTH          = 200,
-    DEFAULT_BUILD_INFO_PATHS   = Object.freeze([
+    __dirname                   = path.dirname(fileURLToPath(import.meta.url)),
+    execFileAsync               = promisify(execFile),
+    DEFAULT_COMPARED_TO         = 'dev',
+    DEFAULT_COMPARE_TIMEOUT_MS  = 5000,
+    DEFAULT_GITHUB_API_BASE_URL = 'https://api.github.com',
+    GIT_SHA_PATTERN             = /^[0-9a-f]{7,64}$/i,
+    MAX_REASON_LENGTH           = 200,
+    DEFAULT_BUILD_INFO_PATHS    = Object.freeze([
         path.resolve(__dirname, '../../../organism-build-info.json'),
         path.resolve(__dirname, '../../../../../organism-build-info.json')
     ]);
@@ -82,6 +83,103 @@ async function compareBrainRevisionsWithGh({
         });
 
     return JSON.parse(stdout);
+}
+
+/**
+ * @summary Resolves an optional GitHub PAT from declared `github-pat` auth values without throwing.
+ *
+ * Only reads credentials when `authMode === 'github-pat'` so non-GitHub bearer classes (OIDC,
+ * seat tokens) are never sent to GitHub REST endpoints. Absent or unreadable files return `null`.
+ *
+ * @param {Object} [options]
+ * @param {String} [options.authMode=''] Active auth mode (`aiConfig.auth.mode`).
+ * @param {String} [options.directToken=''] Direct bootstrap PAT (`aiConfig.auth.providerBootstrapPat`).
+ * @param {String[]} [options.tokenFiles=[]] Ordered secret-file paths (`providerBootstrapPatFile`, `admissionTokenFile`).
+ * @returns {String|null}
+ */
+export function resolveGitHubPatToken({authMode = '', directToken = '', tokenFiles = []} = {}) {
+    if (authMode !== 'github-pat') {
+        return null;
+    }
+
+    if (typeof directToken === 'string' && directToken.trim()) {
+        return directToken.trim();
+    }
+
+    for (const filePath of tokenFiles) {
+        if (typeof filePath !== 'string' || !filePath.trim()) {
+            continue;
+        }
+
+        try {
+            const value = fs.readFileSync(filePath.trim(), 'utf8').trim();
+            if (value) {
+                return value;
+            }
+        } catch {
+            // Unreadable optional PAT files fall back cleanly to unauthenticated public compare.
+        }
+    }
+
+    return null;
+}
+
+/**
+ * @summary Compares a running Brain revision against a target ref via the GitHub REST API (`fetch`).
+ *
+ * Used by containerized plane services (`mc-server`, `kb-server`) that ship Node without the `gh`
+ * CLI. When a `token` is supplied and GitHub responds with HTTP 401/403, retries once unauthenticated
+ * so public-repository comparisons stay resilient. Error messages omit credential bytes.
+ *
+ * @param {Object} options
+ * @param {String} [options.repo='neomjs/neo-agent-brain'] Repository slug.
+ * @param {String} [options.base='dev'] Base branch or SHA to compare against.
+ * @param {String} options.head Running Brain SHA.
+ * @param {Number} [options.timeoutMs=5000] Request deadline in milliseconds.
+ * @param {String} [options.apiBaseUrl='https://api.github.com'] GitHub REST API base URL.
+ * @param {String|null} [options.token=null] Optional GitHub PAT for authenticated rate limits.
+ * @param {Function} [options.fetchImpl=globalThis.fetch] Injectable `fetch` implementation.
+ * @returns {Promise<Object>} Parsed GitHub compare response JSON.
+ */
+export async function compareBrainRevisionsWithFetch({
+    repo       = BRAIN_REPOSITORY,
+    base       = DEFAULT_COMPARED_TO,
+    head,
+    timeoutMs  = DEFAULT_COMPARE_TIMEOUT_MS,
+    apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL,
+    token      = null,
+    fetchImpl  = globalThis.fetch
+} = {}) {
+    if (typeof fetchImpl !== 'function') {
+        throw new Error('fetch API unavailable');
+    }
+
+    const
+        normalizedBase = (typeof apiBaseUrl === 'string' && apiBaseUrl.trim()
+            ? apiBaseUrl.trim()
+            : DEFAULT_GITHUB_API_BASE_URL).replace(/\/+$/, ''),
+        url            = `${normalizedBase}/${buildBrainCompareEndpoint({repo, base, head})}`,
+        baseHeaders    = {
+            Accept      : 'application/vnd.github+json',
+            'User-Agent': 'neo-agent-os'
+        },
+        trimmedToken   = typeof token === 'string' && token.trim() ? token.trim() : null,
+        requestOnce    = async useToken => fetchImpl(url, {
+            headers: useToken ? {...baseHeaders, Authorization: `Bearer ${useToken}`} : {...baseHeaders},
+            signal : AbortSignal.timeout(timeoutMs)
+        });
+
+    let response = await requestOnce(trimmedToken);
+
+    if (trimmedToken && (response.status === 401 || response.status === 403)) {
+        response = await requestOnce(null);
+    }
+
+    if (!response.ok) {
+        throw new Error(`GitHub compare returned HTTP ${response.status}`);
+    }
+
+    return response.json();
 }
 
 /**

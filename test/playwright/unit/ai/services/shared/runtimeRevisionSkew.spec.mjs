@@ -8,9 +8,11 @@ import * as yaml from 'js-yaml';
 import {
     BRAIN_REPOSITORY,
     buildBrainCompareEndpoint,
+    compareBrainRevisionsWithFetch,
     formatRuntimeRevisionAdvisory,
     readRunningBrainRevision,
-    readRuntimeRevisionSkew
+    readRuntimeRevisionSkew,
+    resolveGitHubPatToken
 } from '../../../../../../ai/services/shared/runtimeRevisionSkew.mjs';
 
 const
@@ -229,5 +231,98 @@ test.describe('runtimeRevisionSkew', () => {
             reason    : {type: 'string', nullable: true}
         });
         expect(schema.properties.advisories.type).toBe('array');
+    });
+
+    test('compareBrainRevisionsWithFetch queries GitHub REST compare, retries unauthenticated on 401/403, and omits tokens from errors (#2502)', async () => {
+        const calls = [];
+
+        const ok = await compareBrainRevisionsWithFetch({
+            base      : 'dev',
+            head      : SEAT_DEC19_SHA,
+            apiBaseUrl: 'https://api.github.com/',
+            token     : 'ghp_super_secret_token',
+            fetchImpl : async (url, init) => {
+                calls.push({url, headers: init.headers});
+                return {
+                    ok    : true,
+                    status: 200,
+                    json  : async () => ({status: 'behind', behind_by: 49, ahead_by: 0})
+                };
+            }
+        });
+
+        expect(ok.behind_by).toBe(49);
+        expect(calls[0].url).toBe(`https://api.github.com/repos/${BRAIN_REPOSITORY}/compare/dev...${SEAT_DEC19_SHA}`);
+        expect(calls[0].headers.Authorization).toBe('Bearer ghp_super_secret_token');
+
+        const retryCalls = [];
+        const fallbackOk = await compareBrainRevisionsWithFetch({
+            base     : 'dev',
+            head     : SEAT_DEC19_SHA,
+            token    : 'ghp_expired_token',
+            fetchImpl: async (url, init) => {
+                retryCalls.push(init.headers);
+                if (init.headers.Authorization) {
+                    return {ok: false, status: 401, json: async () => ({message: 'Bad credentials'})};
+                }
+                return {ok: true, status: 200, json: async () => ({status: 'identical', behind_by: 0})};
+            }
+        });
+
+        expect(fallbackOk.behind_by).toBe(0);
+        expect(retryCalls).toHaveLength(2);
+        expect(retryCalls[0].Authorization).toBe('Bearer ghp_expired_token');
+        expect(retryCalls[1].Authorization).toBeUndefined();
+
+        await expect(compareBrainRevisionsWithFetch({
+            base     : 'dev',
+            head     : SEAT_DEC19_SHA,
+            token    : 'ghp_must_not_leak',
+            fetchImpl: async () => ({ok: false, status: 503, json: async () => ({})})
+        })).rejects.toThrow(/HTTP 503/);
+    });
+
+    test('resolveGitHubPatToken reads PAT only in github-pat mode and fails soft on missing files (#2502)', async () => {
+        const tokenFile = path.join(root, 'mcp-auth-token');
+        await fs.writeFile(tokenFile, 'ghp_from_file\n');
+
+        expect(resolveGitHubPatToken({
+            authMode   : 'oidc',
+            directToken: 'opaque-oidc-secret',
+            tokenFiles : [tokenFile]
+        })).toBeNull();
+
+        expect(resolveGitHubPatToken({
+            authMode   : 'github-pat',
+            directToken: '  ghp_direct  ',
+            tokenFiles : [tokenFile]
+        })).toBe('ghp_direct');
+
+        expect(resolveGitHubPatToken({
+            authMode  : 'github-pat',
+            tokenFiles: [path.join(root, 'absent-token'), tokenFile]
+        })).toBe('ghp_from_file');
+
+        expect(resolveGitHubPatToken({
+            authMode  : 'github-pat',
+            tokenFiles: [path.join(root, 'absent-token')]
+        })).toBeNull();
+    });
+
+    test('memory-core and knowledge-base openapi.yaml declare runtimeRevision on HealthCheckResponse (#2502)', () => {
+        for (const relPath of [
+            'ai/mcp/server/memory-core/openapi.yaml',
+            'ai/mcp/server/knowledge-base/openapi.yaml'
+        ]) {
+            const schema = yaml.load(fs.readFileSync(relPath, 'utf8')).components.schemas.HealthCheckResponse;
+
+            expect(schema.properties.runtimeRevision.properties).toMatchObject({
+                revision  : {type: 'string', nullable: true},
+                behindBy  : {type: 'integer', nullable: true},
+                comparedTo: {type: 'string'},
+                checkedAt : {type: 'string', format: 'date-time'},
+                reason    : {type: 'string', nullable: true}
+            });
+        }
     });
 });

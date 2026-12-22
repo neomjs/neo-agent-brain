@@ -7,10 +7,15 @@ import DatabaseLifecycleService   from './DatabaseLifecycleService.mjs';
 import {createBoundedRetryGate}   from '../shared/boundedRetryGate.mjs';
 import {buildEmbeddingProbeBlock} from '../shared/embeddingProbe.mjs';
 import {readDeployedRevision}     from '../shared/deployedRevision.mjs';
-import logger                     from '../../mcp/server/knowledge-base/logger.mjs';
-import RuntimeFreshnessService    from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import KBRecorderService          from './KBRecorderService.mjs';
-import kbWriteGate                from './helpers/kbWriteGate.mjs';
+import {
+    compareBrainRevisionsWithFetch,
+    readRuntimeRevisionSkew,
+    resolveGitHubPatToken
+}                                 from '../shared/runtimeRevisionSkew.mjs';
+import logger                  from '../../mcp/server/knowledge-base/logger.mjs';
+import RuntimeFreshnessService from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
+import KBRecorderService       from './KBRecorderService.mjs';
+import kbWriteGate             from './helpers/kbWriteGate.mjs';
 
 // The embedding-probe policy is NOT frozen here. It was, with five literals byte-identical to
 // Memory Core's leaf defaults, which made the same policy configurable on one side of the plane and
@@ -211,6 +216,13 @@ class HealthService extends Base {
      * @member {Function|null} runtimeFreshnessReader
      */
     runtimeFreshnessReader = null;
+
+    /**
+     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
+     * (e.g. `filePath`, `revision`, `compare`, `comparedTo`, `now`).
+     * @member {Object|null} runtimeRevisionSkewOptions
+     */
+    runtimeRevisionSkewOptions = null;
 
     /**
      * ISO timestamp captured when this server module was loaded.
@@ -688,6 +700,7 @@ class HealthService extends Base {
             // product quality. Always emitted, `unknown` when no build wrote a revision: an omitted
             // field reads as current to every naive consumer.
             deployedRevision: readDeployedRevision(),
+            runtimeRevision : await this.resolveRuntimeRevisionSkew(),
             uptime          : process.uptime(),
             runtimeFreshness: await this.resolveRuntimeFreshness()
         };
@@ -872,6 +885,30 @@ class HealthService extends Base {
         return this.#runtimeFreshnessTracker.resolve({
             reader       : this.runtimeFreshnessReader,
             cacheDuration: this.runtimeFreshnessCacheDuration
+        });
+    }
+
+    /**
+     * @summary Resolves the running plane image revision's commit distance behind `dev`.
+     *
+     * Delegates to the shared {@link readRuntimeRevisionSkew} helper using GitHub REST `fetch`
+     * against the declared `aiConfig.auth.githubApiBaseUrl` leaf (and an optional `github-pat`
+     * credential when configured). Never throws and never alters `status`.
+     *
+     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+     */
+    async resolveRuntimeRevisionSkew() {
+        return readRuntimeRevisionSkew({
+            compare: args => compareBrainRevisionsWithFetch({
+                ...args,
+                apiBaseUrl: aiConfig.auth.githubApiBaseUrl,
+                token     : resolveGitHubPatToken({
+                    authMode   : aiConfig.auth.mode,
+                    directToken: aiConfig.auth.providerBootstrapPat,
+                    tokenFiles : [aiConfig.auth.providerBootstrapPatFile, aiConfig.fleet.admissionTokenFile]
+                })
+            }),
+            ...(this.runtimeRevisionSkewOptions || {})
         });
     }
 

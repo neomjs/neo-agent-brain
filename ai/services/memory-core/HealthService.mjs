@@ -1,12 +1,17 @@
-import fs                       from 'fs/promises';
-import fsExtra                  from 'fs-extra';
-import path                     from 'path';
-import {fileURLToPath}          from 'url';
-import aiConfig                 from '../../mcp/server/memory-core/config.mjs';
-import Base                     from 'neo.mjs/src/core/Base.mjs';
-import {isBundleRestorable}     from './helpers/bundleIntegrity.mjs';
-import {readWakeDelivery}       from './wakeDeliveryReader.mjs';
-import {readDeployedRevision}   from '../shared/deployedRevision.mjs';
+import fs                     from 'fs/promises';
+import fsExtra                from 'fs-extra';
+import path                   from 'path';
+import {fileURLToPath}        from 'url';
+import aiConfig               from '../../mcp/server/memory-core/config.mjs';
+import Base                   from 'neo.mjs/src/core/Base.mjs';
+import {isBundleRestorable}   from './helpers/bundleIntegrity.mjs';
+import {readWakeDelivery}     from './wakeDeliveryReader.mjs';
+import {readDeployedRevision} from '../shared/deployedRevision.mjs';
+import {
+    compareBrainRevisionsWithFetch,
+    readRuntimeRevisionSkew,
+    resolveGitHubPatToken
+}                                from '../shared/runtimeRevisionSkew.mjs';
 import RuntimeFreshnessService  from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
 import ChromaManager            from './managers/ChromaManager.mjs';
 import StorageRouter            from './managers/StorageRouter.mjs';
@@ -1492,6 +1497,13 @@ class HealthService extends Base {
     runtimeFreshnessReader = null;
 
     /**
+     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
+     * (e.g. `filePath`, `revision`, `compare`, `comparedTo`, `now`).
+     * @member {Object|null} runtimeRevisionSkewOptions
+     */
+    runtimeRevisionSkewOptions = null;
+
+    /**
      * ISO timestamp captured when this service module was loaded.
      * @member {String} runtimeStartedAt
      */
@@ -1997,6 +2009,30 @@ class HealthService extends Base {
         });
     }
 
+    /**
+     * @summary Resolves the running plane image revision's commit distance behind `dev`.
+     *
+     * Delegates to the shared {@link readRuntimeRevisionSkew} helper using GitHub REST `fetch`
+     * against the declared `aiConfig.auth.githubApiBaseUrl` leaf (and an optional `github-pat`
+     * credential when configured). Never throws and never alters `status` or `posture`.
+     *
+     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+     */
+    async resolveRuntimeRevisionSkew() {
+        return readRuntimeRevisionSkew({
+            compare: args => compareBrainRevisionsWithFetch({
+                ...args,
+                apiBaseUrl: aiConfig.auth.githubApiBaseUrl,
+                token     : resolveGitHubPatToken({
+                    authMode   : aiConfig.auth.mode,
+                    directToken: aiConfig.auth.providerBootstrapPat,
+                    tokenFiles : [aiConfig.auth.providerBootstrapPatFile, aiConfig.fleet.admissionTokenFile]
+                })
+            }),
+            ...(this.runtimeRevisionSkewOptions || {})
+        });
+    }
+
 
 
     #checkProviderPrerequisites() {
@@ -2472,6 +2508,7 @@ class HealthService extends Base {
             // emitted, `unknown` when no build wrote a revision, because an omitted field reads as
             // current to a consumer computing deployment skew.
             deployedRevision: readDeployedRevision(),
+            runtimeRevision : await this.resolveRuntimeRevisionSkew(),
             uptime          : process.uptime()
         };
 
