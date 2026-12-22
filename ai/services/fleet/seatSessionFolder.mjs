@@ -409,11 +409,8 @@ function uncompressSnappy(src) {
                 const extra = len - 60;
 
                 if (pos + extra > src.length) throw new Error('truncated Snappy literal length');
-                len = 0;
-                for (let i = 0; i < extra; i++) {
-                    len += src[pos++] * (256 ** i)
-                }
-                len += 1
+                len  = src.readUIntLE(pos, extra) + 1;
+                pos += extra
             }
 
             if (pos + len > src.length || op + len > out.length) {
