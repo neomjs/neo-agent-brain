@@ -1,6 +1,6 @@
-import {test, expect}        from '@playwright/test';
-import path                  from 'path';
-import {deriveAgentRepoPath} from '../../../../ai/services/fleet/deriveAgentRepoPath.mjs';
+import {test, expect}                               from '@playwright/test';
+import path                                         from 'path';
+import {deriveAgentRepoPath, deriveManagedCheckout} from '../../../../ai/services/fleet/deriveAgentRepoPath.mjs';
 
 // Pure function — imported directly (no fs / git / Neo runtime), so the suite has no host-runtime
 // side effects and each case is fully isolated. Mirrors resolveCallTarget.spec / LockRegistry.spec.
@@ -79,5 +79,26 @@ test.describe('deriveAgentRepoPath (Fleet Manager repo-provisioning path derivat
         expect(() => deriveAgentRepoPath({managedRoot: '',             agentId: 'a', repoSlug: 'o/r'})).toThrow(/managedRoot/);
         expect(() => deriveAgentRepoPath({managedRoot: 'relative/dir', agentId: 'a', repoSlug: 'o/r'})).toThrow(/absolute/);
         expect(() => deriveAgentRepoPath({})).toThrow(/managedRoot/);
+    });
+
+    test('a managed checkout belongs to a seat this Fleet launches from its recorded home, and to no other', () => {
+        const
+            seat    = {id: 'ada', launchOwner: 'fleet', seatHome: path.join(ROOT, 'ada'), metadata: {repo: {repoSlug: 'neomjs/neo'}}},
+            derived = overrides => deriveManagedCheckout({agent: {...seat, ...overrides}, managedRoot: ROOT});
+
+        expect(derived()).toBe(path.join(ROOT, 'ada', 'neomjs', 'neo'));
+
+        for (const [reason, overrides] of [
+            ['its own launcher',        {launchOwner: 'external'}],
+            ['a home under another root', {seatHome: path.resolve('/data/agents/ada')}],
+            ['no repository',           {metadata: {}}],
+            ['a raw launch',            {metadata: {...seat.metadata, launch: {command: 'x'}}}],
+            ['a slug without an owner', {metadata: {repo: {repoSlug: 'neo'}}}]
+        ]) {
+            expect(derived(overrides), reason).toBeNull()
+        }
+
+        expect(deriveManagedCheckout({agent: null, managedRoot: ROOT})).toBeNull();
+        expect(deriveManagedCheckout({agent: seat, managedRoot: 'relative/dir'})).toBeNull()
     });
 });

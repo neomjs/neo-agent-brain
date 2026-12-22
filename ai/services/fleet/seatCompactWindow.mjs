@@ -1,6 +1,7 @@
 import fs                                                                    from 'node:fs';
 import fsPromises                                                            from 'node:fs/promises';
 import path                                                                  from 'node:path';
+import {deriveManagedCheckout}                                               from './deriveAgentRepoPath.mjs';
 import {WORKSPACE_ARTIFACT_STATES, convergeJsonSetting, withdrawJsonSetting} from './residentFile.mjs';
 
 /**
@@ -15,6 +16,36 @@ const
     LOCAL_SETTINGS   = 'settings.local.json',
     PROJECT_SETTINGS = 'settings.json',
     SETTING          = 'autoCompactWindow';
+
+/**
+ * @summary Records a seat's configuration and, when the intent names a compact window, hands it to the checkout of a
+ * seat this Fleet launches. The record stands whatever the file does, so a file that cannot take the window is no
+ * rejection: the answer says why the old one still applies, and the next Start tries again.
+ * @param {Object}   options
+ * @param {Object}   options.registry       The seat registry.
+ * @param {Object}   options.intent         The configuration intent.
+ * @param {Function} options.getManagedRoot `() => String`, the resolved agents root, asked only for a named window.
+ * @returns {Promise<{agent: Object|null, pending?: String}>} The public definition, `null` for an unknown seat;
+ *     `pending` in words without a path. A seat without a checkout yet gets its window at the first Start.
+ */
+export async function configureCompactWindow({registry, intent, getManagedRoot}) {
+    if (!intent || !Object.hasOwn(intent, 'compactWindow')) return {agent: registry.configureAgent(intent)};
+
+    const
+        withdrawn = registry.getAgent(intent.id)?.compactWindow ?? null,
+        agent     = registry.configureAgent(intent),
+        repoRoot  = agent && deriveManagedCheckout({agent: registry.getDefinition?.(intent.id) ?? agent, managedRoot: getManagedRoot()});
+
+    if (!repoRoot || !fs.existsSync(repoRoot)) return {agent};
+
+    try {
+        await convergeSeatCompactWindow({repoRoot, compactWindow: agent.compactWindow ?? null, withdrawn});
+
+        return {agent}
+    } catch (error) {
+        return {agent, pending: `the seat's local settings did not take it: ${error?.artifact?.reason ?? 'the file could not be written'}`}
+    }
+}
 
 /**
  * @summary Brings the seat's local settings to its record. A declared window replaces whatever window stands

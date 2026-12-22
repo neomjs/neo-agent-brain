@@ -335,32 +335,42 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         }
     });
 
-    test('a compact window reaches the seat\'s checkout before the answer; a file that cannot take it is no rejection (#2501)', async () => {
-        const intent = {id: 'alice', compactWindow: 850000};
+    test('a compact window waits for a Start holding the seat, then is in its checkout before the answer (#2501)', async () => {
+        const
+            root     = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-window-'))),
+            settings = path.join(root, 'alice', 'neomjs', 'neo', '.claude', 'settings.local.json'),
+            seat     = {id: 'alice', harnessType: 'claude-desktop', launchOwner: 'fleet', seatHome: path.join(root, 'alice'), metadata: {repo: {repoSlug: 'neomjs/neo'}}};
 
-        useSeatHomeQueue();
-        registryStub.getAgent              = id => ({id, compactWindow: 600000});
-        registryStub.configureAgent        = given => { calls.push(['configureAgent', given]); return given.id === 'alice' ? {id: 'alice', compactWindow: given.compactWindow} : null };
-        managerStub.applySeatCompactWindow = async (...args) => { calls.push(['applySeatCompactWindow', ...args]); return true };
+        try {
+            fs.mkdirSync(path.join(root, 'alice', 'neomjs', 'neo'), {recursive: true});
+            useSeatHomeQueue();
+            managerStub.getManagedRoot  = () => root;
+            registryStub.getAgent       = id => id === 'alice' ? seat : null;
+            registryStub.configureAgent = ({id, compactWindow}) => id === 'alice' ? Object.assign(seat, {compactWindow}) : null;
 
-        expect(await FleetControlBridge.configureAgent(intent)).toEqual({status: 'accepted', agent: {id: 'alice', compactWindow: 850000}});
-        expect(calls, 'recorded first, then applied with the window it replaces').toEqual([['configureAgent', intent], ['applySeatCompactWindow', 'alice', 600000]]);
+            let release;
 
-        calls.length = 0;
-        expect((await FleetControlBridge.configureAgent({id: 'alice', reasoningEffort: 'max'})).status).toBe('accepted');
-        expect(await FleetControlBridge.configureAgent({id: 'ghost', compactWindow: 850000})).toEqual({status: 'rejected', reason: "Unknown agent 'ghost'."});
-        expect(calls.map(([name]) => name), 'an intent without a window, and an unknown seat, touch no checkout').toEqual(['configureAgent', 'configureAgent']);
+            const
+                start  = managerStub.withSeatHome('alice', () => new Promise(resolve => { release = resolve })),
+                answer = FleetControlBridge.configureAgent({id: 'alice', compactWindow: 850000});
 
-        managerStub.applySeatCompactWindow = async () => { throw Object.assign(new Error('/Users/x/secret/path refused'), {artifact: {reason: 'not a JSON object'}}) };
-        expect(await FleetControlBridge.configureAgent(intent)).toEqual({
-            status : 'accepted',
-            agent  : {id: 'alice', compactWindow: 850000},
-            pending: "the seat's local settings did not take it: not a JSON object"
-        });
+            await new Promise(resolve => setTimeout(resolve, 20));
+            expect(seat.compactWindow, 'nothing is recorded while the Start holds the seat').toBeUndefined();
 
-        managerStub.applySeatCompactWindow = async () => { throw new Error('EACCES: /Users/x/secret/path') };
-        expect((await FleetControlBridge.configureAgent(intent)).pending, 'an unnamed failure carries no path')
-            .toBe("the seat's local settings did not take it: the file could not be written")
+            release();
+            await start;
+
+            expect(await answer).toEqual({status: 'accepted', agent: seat});
+            expect(JSON.parse(fs.readFileSync(settings, 'utf8'))).toEqual({autoCompactWindow: 850000});
+
+            fs.writeFileSync(settings, '[]');
+            expect(await FleetControlBridge.configureAgent({id: 'alice', compactWindow: 600000})).toEqual({
+                status: 'accepted', agent: seat, pending: "the seat's local settings did not take it: not a JSON object"
+            });
+            expect(await FleetControlBridge.configureAgent({id: 'ghost', compactWindow: 850000})).toEqual({status: 'rejected', reason: "Unknown agent 'ghost'."})
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
     });
 
     test('listAgents delegates to the registry roster', () => {

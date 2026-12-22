@@ -322,55 +322,6 @@ test.describe('FleetManager guarded checkout removal (#951)', () => {
     })
 });
 
-test.describe('FleetManager applies a compact window to a seat\'s checkout (#2501)', () => {
-    let root, repoRoot, agent;
-
-    const local = () => JSON.parse(fs.readFileSync(path.join(repoRoot, '.claude', 'settings.local.json'), 'utf8'));
-
-    test.beforeEach(() => {
-        root     = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-window-')));
-        repoRoot = path.join(root, 'seat', 'neomjs', 'neo');
-        agent    = {id: 'seat', harnessType: 'claude-desktop', launchOwner: 'fleet', seatHome: path.join(root, 'seat'),
-            metadata: {repo: {repoSlug: 'neomjs/neo'}}, compactWindow: 850000};
-
-        FleetManager.managedRoot      = root;
-        FleetManager.lifecycleService = {
-            getInstanceRoot: () => root,
-            getRegistry    : () => ({getDefinition: id => id === 'seat' ? structuredClone(agent) : null, getAgent: () => null})
-        }
-    });
-
-    test.afterEach(() => {
-        FleetManager.lifecycleService = null;
-        FleetManager.managedRoot      = null;
-        fs.rmSync(root, {recursive: true, force: true})
-    });
-
-    test('a change is in the checkout at once, and a withdrawn window leaves it', async () => {
-        fs.mkdirSync(repoRoot, {recursive: true});
-
-        expect(await FleetManager.applySeatCompactWindow('seat', null)).toBe(true);
-        expect(local()).toEqual({autoCompactWindow: 850000});
-
-        delete agent.compactWindow;
-
-        expect(await FleetManager.applySeatCompactWindow('seat', 850000)).toBe(true);
-        expect(local()).toEqual({})
-    });
-
-    test('a seat without a checkout yet, one Fleet does not launch, and an unknown one stay untouched', async () => {
-        expect(await FleetManager.applySeatCompactWindow('seat', null), 'its first Start writes the window').toBe(false);
-        expect(fs.existsSync(repoRoot), 'no folder appears for it').toBe(false);
-
-        fs.mkdirSync(repoRoot, {recursive: true});
-        agent.launchOwner = 'external';
-
-        expect(await FleetManager.applySeatCompactWindow('seat', null)).toBe(false);
-        expect(await FleetManager.applySeatCompactWindow('ghost', null)).toBe(false);
-        expect(fs.readdirSync(repoRoot)).toEqual([])
-    })
-});
-
 test.describe('FleetManager prepares repositories for a live launch', () => {
     let root, agent, launch, calls, lifecycle;
     const at = '2026-10-11T01:00:00.000Z';

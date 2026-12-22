@@ -6,6 +6,7 @@ import FleetManager, {resolveBoundPlaneEndpoint} from './FleetManager.mjs';
 import FleetRegistryService                      from './FleetRegistryService.mjs';
 import FleetTenantService                        from './FleetTenantService.mjs';
 import {resolveIdentityDisplay}                  from './resolveIdentityDisplay.mjs';
+import {configureCompactWindow}                  from './seatCompactWindow.mjs';
 import {managedMemorySource, seatHoldsMemory}    from './seatMemoryImport.mjs';
 
 import {LAUNCHABLE_HARNESS_TYPES, getHarnessAuthMode} from './deriveHarnessLaunchSpec.mjs';
@@ -1022,8 +1023,9 @@ class FleetControlBridge extends Base {
      * already holding it, because a Start decides from, and writes, the definition it read before it launched.
      * @param {Object} intent `{id, harnessType?, mcpServers?, mcpTarget?, gitName?, gitEmail?, model?, reasoningEffort?, compactWindow?, memoryImport?}`
      * @returns {Promise<{status: 'accepted', agent: Object, pending?: String}|{status: 'rejected', reason: String, code?: String}>}
-     *     `pending` says why a recorded compact window has not reached the seat's checkout ({@link #applyCompactWindow});
-     *     `code` is `'FLEET_SEAT_MEMORY_IMPORT_CLOSED'` when the memory choice is closed ({@link #rejectLateMemoryImport}).
+     *     `code` is `'FLEET_SEAT_MEMORY_IMPORT_CLOSED'` when the memory choice is closed ({@link #rejectLateMemoryImport});
+     *     `pending` says why a recorded compact window has not reached the seat's checkout
+     *     ({@link module:ai/services/fleet/seatCompactWindow.configureCompactWindow}).
      */
     configureAgent(intent) {
         const queued = intent && (Object.hasOwn(intent, 'memoryImport') || Object.hasOwn(intent, 'compactWindow'));
@@ -1043,10 +1045,8 @@ class FleetControlBridge extends Base {
     async applyConfiguration(intent) {
         try {
             const
-                registry = this.getRegistry(),
-                target   = intent && Object.hasOwn(intent, 'mcpTarget')
-                    ? intent.mcpTarget
-                    : null,
+                registry        = this.getRegistry(),
+                target          = intent && Object.hasOwn(intent, 'mcpTarget') ? intent.mcpTarget : null,
                 selectingTenant = target?.kind === 'tenant' &&
                     typeof target.tenantId === 'string' &&
                     !!target.tenantId.trim(),
@@ -1063,41 +1063,17 @@ class FleetControlBridge extends Base {
 
             if (late) return late;
 
-            const
-                windowed  = intent && Object.hasOwn(intent, 'compactWindow'),
-                withdrawn = windowed ? registry.getAgent(intent.id)?.compactWindow ?? null : null,
-                agent     = registry.configureAgent(intent);
+            const configured = await configureCompactWindow({registry, intent, getManagedRoot: () => this.getManager().getManagedRoot()});
 
-            if (!agent) return {status: 'rejected', reason: `Unknown agent '${intent?.id ?? ''}'.`};
-
-            const pending = windowed ? await this.applyCompactWindow(intent.id, withdrawn) : null;
-
-            return {status: 'accepted', agent, ...(pending ? {pending} : {})}
+            return configured.agent
+                ? {status: 'accepted', ...configured}
+                : {status: 'rejected', reason: `Unknown agent '${intent?.id ?? ''}'.`}
         } catch (error) {
             const rejection = rejectionOf(error, 'FleetRegistryService.configureAgent');
 
             if (rejection) return rejection;
 
             throw error
-        }
-    }
-
-    /**
-     * @summary Hands a recorded compact window to the seat's checkout. The declaration stands whatever happens
-     * here, so a file that cannot take it is no rejection: the answer says why the old window still applies, and
-     * the next Start tries again.
-     * @param {String}      id
-     * @param {Number|null} withdrawn The window the seat declared before.
-     * @returns {Promise<String|null>} The reason, in words without a path, or `null`.
-     * @protected
-     */
-    async applyCompactWindow(id, withdrawn) {
-        try {
-            await this.getManager().applySeatCompactWindow(id, withdrawn);
-
-            return null
-        } catch (error) {
-            return `the seat's local settings did not take it: ${error?.artifact?.reason ?? 'the file could not be written'}`
         }
     }
 
