@@ -184,6 +184,7 @@ export const FETCH_DISCUSSIONS_FOR_SYNC = `
           endCursor
         }
         nodes {
+          id
           number
           title
           body
@@ -264,6 +265,7 @@ export const FETCH_SINGLE_DISCUSSION_FOR_SYNC = `
   ) {
     repository(owner: $owner, name: $repo) {
       discussion(number: $number) {
+        id
         number
         title
         body
@@ -425,11 +427,13 @@ export const FETCH_DISCUSSION_REPLIES_PAGE = `
 `;
 
 /**
- * @summary Lists every live discussion number in a repository for deletion reconciliation.
+ * @summary Lists every live discussion number and global node ID in a repository for deletion reconciliation.
  *
- * Returns repository identity and `hasDiscussionsEnabled` beside paginated discussion numbers so the
- * syncer can distinguish a complete live inventory from access loss, disabled Discussions, or
- * truncated pagination without fetching conversation bodies or comments.
+ * Returns repository identity, public visibility flags (`isPrivate`, `visibility`), and
+ * `hasDiscussionsEnabled` beside paginated discussion node IDs and numbers so the syncer can
+ * verify public single-ACL scope, self-hydrate persisted `nodeId`s for live cached rows, and
+ * distinguish a complete live inventory from access loss, disabled Discussions, or truncated
+ * pagination without fetching conversation bodies or comments.
  *
  * Variables required:
  * - $owner: String!
@@ -446,6 +450,8 @@ export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
   ) {
     repository(owner: $owner, name: $repo) {
       id
+      isPrivate
+      visibility
       hasDiscussionsEnabled
       discussions(
         first: $limit
@@ -458,6 +464,7 @@ export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
           endCursor
         }
         nodes {
+          id
           number
         }
       }
@@ -466,26 +473,35 @@ export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
 `;
 
 /**
- * @summary Verifies whether one vanished discussion number is absent from an accessible repository.
+ * @summary Verifies whether one vanished discussion is absent both by repository number and by global node ID.
  *
- * Queried with `{strict: false}` so the caller inspects `data.repository` alongside typed GraphQL
- * errors. Confirming deletion requires the same repository ID as the live inventory,
- * `hasDiscussionsEnabled: true`, null `discussion` and `issueOrPullRequest`, and an exact `NOT_FOUND`
- * error at `['repository', 'discussion']` with no unexpected errors.
+ * Queried with `{strict: false}` so the caller inspects `data.repository` and `data.node` alongside
+ * typed GraphQL errors. GitHub resolves `node(id: $nodeId)` across repository transfers even when
+ * the encoded origin repository ID differs from the destination repository, while hard-deleted
+ * discussions return `node: null` with a `NOT_FOUND` error at `['node']`. Combined with
+ * `isPrivate: false`, `visibility: "PUBLIC"` (public GitHub Discussions have no per-discussion or
+ * per-category visibility ACLs), `hasDiscussionsEnabled: true`, matching `repository.id`, null
+ * `discussion` and `issueOrPullRequest`, and exact `NOT_FOUND` errors at both
+ * `['repository', 'discussion']` and `['node']`, this predicate excludes both per-item access loss
+ * and cross-repository transfers.
  *
  * Variables required:
  * - $owner: String!
  * - $repo: String!
  * - $number: Int!
+ * - $nodeId: ID!
  */
 export const VERIFY_DISCUSSION_ABSENCE = `
   query VerifyDiscussionAbsence(
     $owner: String!
     $repo: String!
     $number: Int!
+    $nodeId: ID!
   ) {
     repository(owner: $owner, name: $repo) {
       id
+      isPrivate
+      visibility
       hasDiscussionsEnabled
       discussion(number: $number) {
         id
@@ -493,6 +509,17 @@ export const VERIFY_DISCUSSION_ABSENCE = `
       }
       issueOrPullRequest(number: $number) {
         __typename
+      }
+    }
+    node(id: $nodeId) {
+      __typename
+      ... on Discussion {
+        id
+        number
+        repository {
+          id
+          nameWithOwner
+        }
       }
     }
   }

@@ -19,6 +19,7 @@ import contentPath             from '../shared/contentPath.mjs';
 import {buildContentInventory} from '../shared/contentInventory.mjs';
 import {
     createContentIndexEntry,
+    readContentIndex,
     updateContentIndex
 } from '../shared/contentIndex.mjs';
 import {createContentTrustSummary, projectAuthoredNodeTrust} from '../shared/conversationTrust.mjs';
@@ -89,33 +90,110 @@ class DiscussionSyncer extends Base {
     }
 
     /**
-     * @summary Removes every copy of a discussion except the rendering just written to `targetPath`.
+     * @summary Verifies that an absolute file path belongs strictly to this repository's discussion corpus and exact number.
      *
-     * Mirrors `IssueSyncer#removeOtherCopies`: every copy in the inventory goes, active or archived, and
-     * so does the metadata path's file. No pass archives a closed discussion the delta stopped visiting,
-     * so its file stays in the active tier until a refetch plans it into the archive — and without this
-     * the corpus would then hold both.
+     * Guards every unlink site against stale or corrupted metadata rows that point to another
+     * discussion, another content kind (e.g. an issue or pull request), another repository origin,
+     * or any path outside the active/archived discussion directories.
+     * @param {String|null} absPath Candidate absolute file path.
+     * @param {Number} discussionNumber Expected GitHub discussion number.
+     * @returns {Boolean}
+     * @private
+     */
+    #isOwnedDiscussionCopy(absPath, discussionNumber) {
+        if (!absPath || !Number.isInteger(discussionNumber) || discussionNumber < 1) {
+            return false;
+        }
+
+        const issueSyncConfig  = aiConfig.issueSync;
+        const expectedFilename = `${issueSyncConfig.discussionFilenamePrefix}${discussionNumber}.md`;
+        const resolved         = path.resolve(absPath);
+
+        if (path.basename(resolved) !== expectedFilename) {
+            return false;
+        }
+
+        const allowedRoots = [
+            issueSyncConfig.discussionsDir ? path.resolve(issueSyncConfig.discussionsDir) : null,
+            issueSyncConfig.archiveRoot    ? path.resolve(issueSyncConfig.archiveRoot, 'discussions') : null
+        ].filter(Boolean);
+
+        return allowedRoots.some(root => {
+            const relative = path.relative(root, resolved);
+            return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
+        });
+    }
+
+    /**
+     * @summary Removes every owned copy of a discussion except the rendering just written to `targetPath`.
+     *
+     * Mirrors `IssueSyncer#removeOtherCopies`: every owned copy in the inventory goes, active or
+     * archived, and so does an owned metadata path's file. Non-owned paths (pointing at a neighbor
+     * discussion, another content kind, or another repository) are skipped. Non-`ENOENT` unlink
+     * failures propagate so callers never retire metadata or index rows while an on-disk copy survives.
      * @param {Number} discussionNumber
-     * @param {String} targetPath The fresh rendering
-     * @param {Map<Number, Array<{absPath: String}>>} inventory Output of `buildContentInventory`
-     * @param {String|null} oldAbsolutePath The metadata path
-     * @returns {Promise<Number>} The count of removed files
+     * @param {String|null} targetPath The fresh rendering (or `null` when evicting all copies).
+     * @param {Map<Number, Array<{absPath: String}>>} inventory Output of `buildContentInventory`.
+     * @param {String|null} oldAbsolutePath The metadata path.
+     * @returns {Promise<Number>} The count of removed files.
+     * @throws {Error} On any non-`ENOENT` filesystem removal failure.
      * @private
      */
     async #removeOtherCopies(discussionNumber, targetPath, inventory, oldAbsolutePath) {
-        const candidates = new Set((inventory.get(discussionNumber) || []).map(copy => path.resolve(copy.absPath)));
+        const candidates = new Set();
 
-        if (oldAbsolutePath) candidates.add(path.resolve(oldAbsolutePath));
+        for (const copy of inventory.get(discussionNumber) || []) {
+            const resolved = path.resolve(copy.absPath);
+
+            if (this.#isOwnedDiscussionCopy(resolved, discussionNumber)) {
+                candidates.add(resolved);
+            } else {
+                logger.warn(`⚠️ Skipping non-owned inventory path ${resolved} for discussion #${discussionNumber}.`);
+            }
+        }
+
+        if (oldAbsolutePath) {
+            const resolvedOld = path.resolve(oldAbsolutePath);
+
+            if (this.#isOwnedDiscussionCopy(resolvedOld, discussionNumber)) {
+                candidates.add(resolvedOld);
+            } else {
+                logger.warn(`⚠️ Skipping non-owned stale metadata path ${resolvedOld} for discussion #${discussionNumber}.`);
+            }
+        }
+
         if (targetPath) candidates.delete(path.resolve(targetPath));
 
-        let removed = 0;
+        const unlinked = new Set();
+        let   removed  = 0;
 
-        for (const absPath of candidates) {
-            try {
-                await fs.unlink(absPath);
-                removed++;
-            } catch (e) {
-                if (e.code !== 'ENOENT') logger.warn(`Could not remove a stale copy of discussion #${discussionNumber} at ${absPath}: ${e.message}`);
+        try {
+            for (const absPath of candidates) {
+                try {
+                    await fs.unlink(absPath);
+                    unlinked.add(absPath);
+                    removed++;
+                } catch (e) {
+                    if (e.code === 'ENOENT') {
+                        unlinked.add(absPath);
+                        continue;
+                    }
+
+                    throw new Error(
+                        `Could not remove cached copy of discussion #${discussionNumber} at ${absPath}: ${e.message}`,
+                        {cause: e}
+                    );
+                }
+            }
+        } finally {
+            if (unlinked.size > 0 && inventory.has(discussionNumber)) {
+                const remaining = inventory.get(discussionNumber).filter(copy => !unlinked.has(path.resolve(copy.absPath)));
+
+                if (remaining.length > 0) {
+                    inventory.set(discussionNumber, remaining);
+                } else {
+                    inventory.delete(discussionNumber);
+                }
             }
         }
 
@@ -123,12 +201,16 @@ class DiscussionSyncer extends Base {
     }
 
     /**
-     * @summary Removes every cached surface for one discussion: on-disk copies, inventory entry, metadata row, and index removal.
+     * @summary Removes every owned cached surface for one discussion: on-disk copies, inventory entry, metadata row, and index removal.
+     *
+     * On-disk unlinks execute first and propagate non-`ENOENT` failures before `inventory`,
+     * `metadata.discussions`, or `indexRemovals` are mutated, preserving retry state across runs.
      * @param {Number} discussionNumber
      * @param {Object} metadata The sync metadata object (mutated in place).
      * @param {Map<Number, Array<{absPath: String}>>} inventory Complete on-disk corpus inventory (mutated in place).
      * @param {Array<Object>} indexRemovals Accumulator of `{repoSlug, type, id}` removals for `_index.json`.
      * @returns {Promise<Number>} Count of unlinked files.
+     * @throws {Error} When any owned on-disk copy fails to unlink with a non-`ENOENT` error.
      * @private
      */
     async #evictCachedDiscussion(discussionNumber, metadata, inventory, indexRemovals) {
@@ -156,12 +238,13 @@ class DiscussionSyncer extends Base {
     }
 
     /**
-     * @summary Walks every live discussion number in the configured repository for deletion reconciliation.
-     * @returns {Promise<{complete: Boolean, repositoryId?: String, liveNumbers?: Set<Number>, reason?: String}>}
+     * @summary Walks every live discussion number and node ID in a public repository for deletion reconciliation.
+     * @returns {Promise<{complete: Boolean, repositoryId?: String, liveNumbers?: Set<Number>, liveNodeIds?: Map<Number, String>, reason?: String}>}
      * @private
      */
     async #fetchLiveDiscussionInventory() {
         const liveNumbers = new Set();
+        const liveNodeIds = new Map();
         const seenCursors = new Set();
 
         let cursor             = null;
@@ -190,6 +273,10 @@ class DiscussionSyncer extends Base {
                     return {complete: false, reason: 'repository-id-mutated'};
                 }
 
+                if (repository.isPrivate !== false || repository.visibility !== 'PUBLIC') {
+                    return {complete: false, reason: 'non-public-repository'};
+                }
+
                 if (repository.hasDiscussionsEnabled !== true) {
                     return {complete: false, reason: 'discussions-disabled'};
                 }
@@ -213,6 +300,9 @@ class DiscussionSyncer extends Base {
                         return {complete: false, reason: 'invalid-or-duplicate-node'};
                     }
                     liveNumbers.add(node.number);
+                    if (typeof node.id === 'string' && node.id.length > 0) {
+                        liveNodeIds.set(node.number, node.id);
+                    }
                 }
 
                 if (liveNumbers.size > expectedTotalCount) {
@@ -241,17 +331,28 @@ class DiscussionSyncer extends Base {
             return {complete: false, reason: 'count-mismatch'};
         }
 
-        return {complete: true, repositoryId, liveNumbers};
+        return {complete: true, repositoryId, liveNumbers, liveNodeIds};
     }
 
     /**
      * @summary Confirms whether a single discussion absent from live inventory was deleted at GitHub.
+     *
+     * Excludes access loss (requires `isPrivate === false` and `visibility === 'PUBLIC'` alongside
+     * Stage 1's complete token-proven inventory on the same `repository.id`) and excludes cross-repo
+     * transfers (requires a persisted `nodeId` whose global `node(id: $nodeId)` lookup returns `null`
+     * with a `NOT_FOUND` error at `['node']`; transferred discussions resolve across repository IDs).
+     * Cached entries lacking `nodeId` remain uncertain and are preserved.
      * @param {Number} discussionNumber Candidate discussion number.
      * @param {String} expectedRepositoryId Repository node ID observed during the live inventory walk.
+     * @param {String|null} nodeId Persisted GitHub GraphQL Discussion global node ID.
      * @returns {Promise<{confirmedDeleted: Boolean, reason: String}>}
      * @private
      */
-    async #verifyDiscussionDeletion(discussionNumber, expectedRepositoryId) {
+    async #verifyDiscussionDeletion(discussionNumber, expectedRepositoryId, nodeId) {
+        if (typeof nodeId !== 'string' || nodeId.length === 0) {
+            return {confirmedDeleted: false, reason: 'missing-node-id'};
+        }
+
         let response;
 
         try {
@@ -260,7 +361,8 @@ class DiscussionSyncer extends Base {
                 {
                     owner : aiConfig.owner,
                     repo  : aiConfig.repo,
-                    number: discussionNumber
+                    number: discussionNumber,
+                    nodeId
                 },
                 {strict: false}
             );
@@ -281,6 +383,10 @@ class DiscussionSyncer extends Base {
             return {confirmedDeleted: false, reason: 'repository-unavailable-or-mismatched'};
         }
 
+        if (repository.isPrivate !== false || repository.visibility !== 'PUBLIC') {
+            return {confirmedDeleted: false, reason: 'non-public-repository'};
+        }
+
         if (repository.hasDiscussionsEnabled !== true) {
             return {confirmedDeleted: false, reason: 'discussions-disabled'};
         }
@@ -293,43 +399,61 @@ class DiscussionSyncer extends Base {
             return {confirmedDeleted: false, reason: 'occupied-by-issue-or-pr'};
         }
 
+        if (data.node !== null) {
+            if (data.node?.__typename === 'Discussion' && data.node?.repository?.id !== expectedRepositoryId) {
+                return {confirmedDeleted: false, reason: 'transferred-discussion'};
+            }
+
+            return {confirmedDeleted: false, reason: 'node-still-exists'};
+        }
+
         const hasDiscussionNotFound = errors.some(err =>
             err?.type === 'NOT_FOUND' &&
             this.#isPathEqual(err.path, ['repository', 'discussion'])
         );
 
+        const hasNodeNotFound = errors.some(err =>
+            err?.type === 'NOT_FOUND' &&
+            this.#isPathEqual(err.path, ['node'])
+        );
+
         const hasUnexpectedError = errors.some(err =>
             err?.type !== 'NOT_FOUND' ||
             !(this.#isPathEqual(err.path, ['repository', 'discussion']) ||
-              this.#isPathEqual(err.path, ['repository', 'issueOrPullRequest']))
+              this.#isPathEqual(err.path, ['repository', 'issueOrPullRequest']) ||
+              this.#isPathEqual(err.path, ['node']))
         );
 
-        if (!hasDiscussionNotFound || hasUnexpectedError) {
+        if (!hasDiscussionNotFound || !hasNodeNotFound || hasUnexpectedError) {
             return {
                 confirmedDeleted: false,
-                reason          : hasUnexpectedError ? 'ambiguous-graphql-error' : 'missing-not-found-proof'
+                reason          : hasUnexpectedError
+                    ? 'ambiguous-graphql-error'
+                    : (!hasNodeNotFound ? 'missing-node-not-found-proof' : 'missing-not-found-proof')
             };
         }
 
-        return {confirmedDeleted: true, reason: 'confirmed-not-found'};
+        return {confirmedDeleted: true, reason: 'confirmed-deleted'};
     }
 
     /**
-     * @summary Reconciles cached discussions absent from both the delta batch and live repository inventory.
+     * @summary Reconciles cached discussions (metadata, on-disk inventory, and origin-qualified `_index.json` rows) absent from both the delta batch and live repository inventory.
      * @param {Object} metadata The sync metadata object (mutated in place).
      * @param {Array<Object>} allDiscussions Discussions fetched in this run's delta pass.
      * @param {Map<Number, Array<{absPath: String}>>} inventory Complete on-disk corpus inventory.
      * @param {Array<Object>} indexRemovals Accumulator of `{repoSlug, type, id}` removals for `_index.json`.
-     * @param {Number[]} refetchDiscussions Discussion numbers scheduled for explicit force-refetch.
+     * @param {Number[]} [refetchDiscussions=[]] Discussion numbers scheduled for explicit force-refetch.
+     * @param {Number[]} [indexedNumbers=[]] Origin-qualified cached discussion IDs read from `_index.json`.
      * @returns {Promise<{deleted: Number[], removedFiles: Number}>}
      * @private
      */
-    async #reconcileDeletedDiscussions(metadata, allDiscussions, inventory, indexRemovals, refetchDiscussions = []) {
+    async #reconcileDeletedDiscussions(metadata, allDiscussions, inventory, indexRemovals, refetchDiscussions = [], indexedNumbers = []) {
         const fetchedNumbers = new Set(allDiscussions.map(discussion => discussion.number));
         const refetchSet     = new Set(refetchDiscussions);
         const cachedNumbers  = new Set([
             ...Object.keys(metadata.discussions || {}).map(Number).filter(number => Number.isInteger(number) && number > 0),
-            ...inventory.keys()
+            ...inventory.keys(),
+            ...indexedNumbers
         ]);
 
         const unaccountedNumbers = [...cachedNumbers]
@@ -350,17 +474,24 @@ class DiscussionSyncer extends Base {
             return {deleted: [], removedFiles: 0};
         }
 
+        // Self-hydrate persisted `nodeId` for still-live cached discussions from Stage 1's inventory walk.
+        for (const [number, liveNodeId] of liveInventory.liveNodeIds.entries()) {
+            if (metadata.discussions[number] && !metadata.discussions[number].nodeId) {
+                metadata.discussions[number].nodeId = liveNodeId;
+            }
+        }
+
         const vanishedCandidates = unaccountedNumbers.filter(number => !liveInventory.liveNumbers.has(number));
         const deleted            = [];
         let   removedFiles       = 0;
 
         for (const number of vanishedCandidates) {
-            const verdict = await this.#verifyDiscussionDeletion(number, liveInventory.repositoryId);
+            const nodeId  = metadata.discussions[number]?.nodeId || null;
+            const verdict = await this.#verifyDiscussionDeletion(number, liveInventory.repositoryId, nodeId);
 
             if (verdict.confirmedDeleted) {
                 removedFiles += await this.#evictCachedDiscussion(number, metadata, inventory, indexRemovals);
                 deleted.push(number);
-                logger.info(`🗑️ Discussion #${number} confirmed deleted at GitHub; removed cached copies, index entry, and metadata.`);
             } else {
                 logger.warn(`⚠️ Preserving cached discussion #${number}; deletion not confirmed (${verdict.reason}).`);
             }
@@ -943,10 +1074,24 @@ class DiscussionSyncer extends Base {
             await this.#hydrateDiscussionConversation(discussion)
         }
 
-        const inventory           = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: issueSyncConfig.discussionFilenamePrefix});
+        const inventory      = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: issueSyncConfig.discussionFilenamePrefix});
+        let   indexedNumbers = [];
+
+        try {
+            const contentIndex = await readContentIndex(issueSyncConfig);
+            indexedNumbers = contentIndex
+                .filter(entry => entry.repoSlug === aiConfig.repo && entry.type === 'discussions')
+                .map(entry => Number(entry.id))
+                .filter(number => Number.isInteger(number) && number > 0);
+        } catch (error) {
+            // Defer root-index failure propagation to `updateContentIndex` below so fetched writes still
+            // materialize before the facet fails loudly on an unreadable/malformed `_index.json`.
+            logger.warn(`⚠️ Could not pre-read content index for discussion reconciliation: ${error.message}`);
+        }
         const cachedDeniedNumbers = new Set([
             ...Object.keys(cachedDiscussions).map(Number),
-            ...inventory.keys()
+            ...inventory.keys(),
+            ...indexedNumbers
         ].filter(number => denylistNumbers.has(number)));
         const indexRemovals        = [];
         let   shouldPruneEmptyDirs = false;
@@ -963,7 +1108,8 @@ class DiscussionSyncer extends Base {
             allDiscussions,
             inventory,
             indexRemovals,
-            refetchDiscussions
+            refetchDiscussions,
+            indexedNumbers
         );
 
         stats.deleted.push(...reconciled.deleted);
@@ -999,7 +1145,7 @@ class DiscussionSyncer extends Base {
                 await fs.mkdir(path.dirname(targetPath), { recursive: true });
                 await fs.writeFile(targetPath, content, 'utf-8');
 
-                if (oldAbsolutePath && oldAbsolutePath !== targetPath) {
+                if (oldAbsolutePath && oldAbsolutePath !== targetPath && this.#isOwnedDiscussionCopy(oldAbsolutePath, discussion.number)) {
                     try {
                         await fs.unlink(oldAbsolutePath);
                         shouldPruneEmptyDirs = true;
@@ -1037,6 +1183,10 @@ class DiscussionSyncer extends Base {
         const indexEntries = [];
 
         allDiscussions.forEach(d => {
+            const persistedNodeId = (typeof d.id === 'string' && d.id.length > 0)
+                ? d.id
+                : metadata.discussions[d.number]?.nodeId;
+
             metadata.discussions[d.number] = {
                 number     : d.number,
                 closed     : d.closed,
@@ -1049,7 +1199,8 @@ class DiscussionSyncer extends Base {
                 // never fire — every run re-paged the entire discussion history and paid full GraphQL
                 // cost for a corpus that had not changed. The issue syncer has always persisted it;
                 // this is the discussion side catching up.
-                updatedAt  : d.updatedAt
+                updatedAt  : d.updatedAt,
+                ...(persistedNodeId ? {nodeId: persistedNodeId} : {})
             };
 
             const plan = planBuckets.get(d.number);
@@ -1083,6 +1234,10 @@ class DiscussionSyncer extends Base {
         }
 
         await updateContentIndex(issueSyncConfig, indexMutations);
+
+        for (const number of stats.deleted) {
+            logger.info(`🗑️ Discussion #${number} confirmed deleted at GitHub; removed cached copies, index entry, and metadata.`);
+        }
 
         if (stats.count > 0) {
             logger.info(`✨ Interacted and synced ${stats.count} modified discussions to disk.`);
@@ -1179,13 +1334,18 @@ class DiscussionSyncer extends Base {
                 // discussion it repaired — lowering the cutoff, or zeroing it once enough rows lost the
                 // field, and re-paging the whole history again. A recovery path that reintroduces the
                 // defect it recovered from is worse than no recovery path.
+                const persistedNodeId = (typeof discussion.id === 'string' && discussion.id.length > 0)
+                    ? discussion.id
+                    : metadata.discussions[discussionNumber]?.nodeId;
+
                 metadata.discussions[discussionNumber] = {
                     number   : discussion.number,
                     closed   : discussion.closed,
                     closedAt : discussion.closedAt,
                     contentHash,
                     path     : this.#relativePath(targetPath),
-                    updatedAt: discussion.updatedAt
+                    updatedAt: discussion.updatedAt,
+                    ...(persistedNodeId ? {nodeId: persistedNodeId} : {})
                 };
 
                 if (indexMutations) {
