@@ -12,13 +12,16 @@ import path                                          from 'node:path';
 import {isDeepStrictEqual, promisify}                from 'node:util';
 import {deriveCodexHome, guiProfileDir}              from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
 import {codexWakePullPath}                           from '../../services/fleet/codexHookLauncher.mjs';
-import {isUrgentWakeEnvelope}                        from '../../services/memory-core/wakeCoalescePolicy.mjs';
 import {writeFileAtomic}                             from '../../services/shared/atomicFileWrite.mjs';
 import * as antigravity                              from './antigravitySessionWake.mjs';
 import * as codex                                    from './codexSessionWake.mjs';
 import {formatLocalWakeDigest}                       from './localWakeAdapters.mjs';
 import {isIdleOnlyEnvelope}                          from './contextGatePolicy.mjs';
 import {antigravityOwnerLockOptions, withOutboxLock} from './outboxLock.mjs';
+import {
+    isUrgentWakeEnvelope,
+    SOURCE_EVENTS_HANDLED_REASON
+} from '../../services/memory-core/wakeCoalescePolicy.mjs';
 import {
     formatPrimaryWakeBatch,
     isBatchCapablePrimaryFamily,
@@ -42,6 +45,7 @@ import {
     hasPrimaryWakeRecipient,
     isSpoolPointerActive,
     isUrgentWakeRecord,
+    NATIVE_DIAGNOSTIC_REASONS,
     NATIVE_DISPATCH_REASONS,
     primaryWakeSpoolPath,
     readWakeRecord,
@@ -868,13 +872,14 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         return commit(selectPrimaryWakeBatch(records))
     }, lockOptions);
 
-    const commitUrgent = (recordKey, commit) => withOutboxLock(normalPath, async () => {
+    const commitUrgent = (recordKey, commit, activeTurn) => withOutboxLock(normalPath, async () => {
         const pointer = await readPrivate(urgentPath);
         if (pointer?.recordKey !== recordKey || !await currentRoute()) return pending('urgent pointer changed');
         const anchor = await state.read(recordKey);
         if (!validReceiverRecord(anchor, subscriptionId, publicRoute.agentIdentity) ||
             !['pending','dispatching'].includes(anchor.state)) return pending('urgent record changed');
         if (anchor.deferReason?.startsWith('context-gate:')) return pending('urgent record deferred by context');
+        if (activeTurn) return eligiblePull(anchor, subscriptionId, publicRoute) ? commit() : pending('urgent record changed');
         const planned = await planUncommittedUrgentTurn(pointer, anchor);
         if (!planned) return commit();
 
@@ -898,18 +903,52 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         return commit(members)
     }, lockOptions);
 
+    /** @summary Retire a pre-fix, unclaimed active-turn grant after settlement won the race to the recipient lock. */
+    const retireHandledPull = async recordKey => {
+        const prior = (await readPrimarySessionWake({statePath})).urgentInflight;
+        if (prior?.recordKey !== recordKey || prior.status !== 'unknown' || prior.deliveryMode !== 'active-turn' ||
+            prior.members !== undefined || !UUID.test(prior.nonce) || !UUID.test(prior.activeTurnId)) return;
+
+        const retire = async () => {
+            const current = await readPrimarySessionWake({statePath}), {binding} = current;
+            if (binding?.seat !== route.agentIdentity || binding.family !== config.family ||
+                !UUID.test(binding.threadId) || !isDeepStrictEqual(current.urgentInflight, prior) || !await currentRoute()) return;
+            const pointer = await readPrivate(urgentPath), record = await readWakeRecord(state, recordKey);
+            if (pointer?.recordKey !== recordKey || record?.recordKey !== recordKey ||
+                !validReceiverRecord(record, subscriptionId, binding.seat) || !isUrgentWakeRecord(record) ||
+                record.state !== 'skipped' || record.outcomeReason !== SOURCE_EVENTS_HANDLED_REASON ||
+                record.expectedRecipient || record.nativeInitiatedAt) return;
+            const claim = await readPrivate(statePath + '.urgent.claim.json');
+            if (claim !== null && (!UUID.test(claim?.nonce) || claim.nonce === prior.nonce)) return;
+
+            const file = codexWakePullPath(stateDir, config.agentId), hint = await readPrivate(file);
+            if (hint?.nonce === prior.nonce) {
+                if (hint.threadId !== binding.threadId || hint.turnId !== prior.activeTurnId) return;
+                await fs.rm(file, {force:true})
+            }
+            await writeFileAtomic(statePath, JSON.stringify({...current, urgentInflight:null}), {mode:0o600, fsync:true})
+        };
+        // Same lock order as delivery: serialize the effect, exclude redemption, then check the spool.
+        await withOutboxLock(statePath + '.effect', () =>
+            withOutboxLock(statePath, () => withOutboxLock(normalPath, retire)))
+    };
+
     const drainPointer = async pointerPath => {
         const pointer = await readPrivate(pointerPath);
         if (!pointer || !isKey(pointer.recordKey)) return {active:false};
         const record = await readWakeRecord(state, pointer.recordKey);
         if (!record) throw Object.assign(new Error(`Wake receiver record '${pointer.recordKey}' missing`), {code: 'ENOENT'});
+        if (pointerPath === urgentPath && config.family === 'codex-desktop' &&
+            record.state === 'skipped' && record.outcomeReason === SOURCE_EVENTS_HANDLED_REASON) {
+            await retireHandledPull(pointer.recordKey)
+        }
         if (!validReceiverRecord(record,subscriptionId,route.agentIdentity) || !['pending','dispatching'].includes(record.state)) {
             return {active:false}
         }
         const batchCapable = isBatchCapablePrimaryFamily(config.family);
         const result       = await dispatch({...record,route:publicRoute},{state,stateDir,manifestPath,sidecar,currentRoute,verifyCodexRoute,now,stalledHoldThresholdMs,
             ...(batchCapable && pointerPath === normalPath ? {commitNormalAttempt: commit => commitOrdinary(record.recordKey,commit)} : {}),
-            ...(batchCapable && pointerPath === urgentPath ? {commitUrgentAttempt: commit => commitUrgent(record.recordKey,commit)} : {})});
+            ...(batchCapable && pointerPath === urgentPath ? {commitUrgentAttempt: (commit, activeTurn) => commitUrgent(record.recordKey,commit,activeTurn)} : {})});
         if (result?.status === 'delivered' && hasPrimaryWakeRecipient(result.recipient, {seat:route.agentIdentity, recordKey:record.recordKey})) {
             const {recordKey} = record;
             await writeFileAtomic(pointerPath+'.result', JSON.stringify({

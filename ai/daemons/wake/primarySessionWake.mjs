@@ -215,8 +215,7 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                     }
                 }
                 if (!matchesProof(binding, target)) return {status: 'pending', reason: 'target not proven'};
-                // The normal spool can check priority and freeze membership under its pointer lock.
-                // The commit stays under the existing recipient lock; a hook can only see the saved attempt.
+                // Recheck the pointer under the recipient lock shared with settlement, even for a singleton pull.
                 const commit = async members => {
                     const nextAttempt = {
                         status: 'unknown',
@@ -231,8 +230,8 @@ export async function deliverPrimarySessionWake({statePath, seat, generation, fa
                     return {binding, attempt: nextAttempt, activeSlotKey, target, initiate: true}
                 };
 
-                if (activeSlotKey === 'urgentInflight' && target.deliveryMode !== 'active-turn' && commitUrgentAttempt) {
-                    return commitUrgentAttempt(commit)
+                if (activeSlotKey === 'urgentInflight' && commitUrgentAttempt) {
+                    return commitUrgentAttempt(commit, target.deliveryMode === 'active-turn')
                 }
                 return activeSlotKey === 'inflight' && commitNormalAttempt ? commitNormalAttempt(commit) : commit()
             }
