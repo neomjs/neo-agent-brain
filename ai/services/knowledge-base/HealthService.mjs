@@ -1,16 +1,17 @@
-import path                       from 'path';
-import {fileURLToPath}            from 'url';
-import aiConfig                   from '../../mcp/server/knowledge-base/config.mjs';
-import Base                       from 'neo.mjs/src/core/Base.mjs';
-import ChromaManager              from './ChromaManager.mjs';
-import DatabaseLifecycleService   from './DatabaseLifecycleService.mjs';
-import {createBoundedRetryGate}   from '../shared/boundedRetryGate.mjs';
-import {buildEmbeddingProbeBlock} from '../shared/embeddingProbe.mjs';
-import {readDeployedRevision}     from '../shared/deployedRevision.mjs';
-import logger                     from '../../mcp/server/knowledge-base/logger.mjs';
-import RuntimeFreshnessService    from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import KBRecorderService          from './KBRecorderService.mjs';
-import kbWriteGate                from './helpers/kbWriteGate.mjs';
+import path                                from 'path';
+import {fileURLToPath}                     from 'url';
+import aiConfig                            from '../../mcp/server/knowledge-base/config.mjs';
+import Base                                from 'neo.mjs/src/core/Base.mjs';
+import ChromaManager                       from './ChromaManager.mjs';
+import DatabaseLifecycleService            from './DatabaseLifecycleService.mjs';
+import {createBoundedRetryGate}            from '../shared/boundedRetryGate.mjs';
+import {buildEmbeddingProbeBlock}          from '../shared/embeddingProbe.mjs';
+import {readDeployedRevision}              from '../shared/deployedRevision.mjs';
+import {createCachedRuntimeRevisionReader} from '../shared/runtimeRevisionSkew.mjs';
+import logger                              from '../../mcp/server/knowledge-base/logger.mjs';
+import RuntimeFreshnessService             from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
+import KBRecorderService                   from './KBRecorderService.mjs';
+import kbWriteGate                         from './helpers/kbWriteGate.mjs';
 
 // The embedding-probe policy is NOT frozen here. It was, with five literals byte-identical to
 // Memory Core's leaf defaults, which made the same policy configurable on one side of the plane and
@@ -183,6 +184,13 @@ class HealthService extends Base {
     #runtimeFreshnessTracker = runtimeFreshnessTracker;
 
     /**
+     * Single-flight TTL holder bounding runtime-revision compares to one per interval across all health states.
+     * @member {{resolve: Function, clearCache: Function}} #runtimeRevisionSkewTracker
+     * @private
+     */
+    #runtimeRevisionSkewTracker = createCachedRuntimeRevisionReader();
+
+    /**
      * Boot-time runtime identity captured before long-lived MCP clients can go stale.
      * @member {Object} bootRuntimeIdentity
      */
@@ -211,6 +219,13 @@ class HealthService extends Base {
      * @member {Function|null} runtimeFreshnessReader
      */
     runtimeFreshnessReader = null;
+
+    /**
+     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
+     * (e.g. `filePath`, `revision`, `compare`, `comparedTo`, `now`).
+     * @member {Object|null} runtimeRevisionSkewOptions
+     */
+    runtimeRevisionSkewOptions = null;
 
     /**
      * ISO timestamp captured when this server module was loaded.
@@ -688,6 +703,7 @@ class HealthService extends Base {
             // product quality. Always emitted, `unknown` when no build wrote a revision: an omitted
             // field reads as current to every naive consumer.
             deployedRevision: readDeployedRevision(),
+            runtimeRevision : await this.resolveRuntimeRevisionSkew(),
             uptime          : process.uptime(),
             runtimeFreshness: await this.resolveRuntimeFreshness()
         };
@@ -856,6 +872,7 @@ class HealthService extends Base {
         this.#cachedHealth    = null;
         this.#lastCheckTime   = null;
         this.#runtimeFreshnessTracker.clearCache();
+        this.#runtimeRevisionSkewTracker.clearCache();
         logger.debug('[HealthService] Cache cleared, next health check will be fresh');
     }
 
@@ -873,6 +890,19 @@ class HealthService extends Base {
             reader       : this.runtimeFreshnessReader,
             cacheDuration: this.runtimeFreshnessCacheDuration
         });
+    }
+
+    /**
+     * @summary Resolves the running plane image revision's commit distance behind `dev`.
+     *
+     * Delegates through a per-service single-flight 5-minute TTL holder over unauthenticated GitHub
+     * REST `fetch` so degraded and unhealthy checks never multiply compares. Never throws and never
+     * alters `status`.
+     *
+     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+     */
+    async resolveRuntimeRevisionSkew() {
+        return this.#runtimeRevisionSkewTracker.resolve(this.runtimeRevisionSkewOptions || {});
     }
 
     /**

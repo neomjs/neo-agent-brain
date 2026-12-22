@@ -6,18 +6,35 @@ import {promisify}            from 'node:util';
 import {readDeployedRevision} from './deployedRevision.mjs';
 
 const
-    __dirname                  = path.dirname(fileURLToPath(import.meta.url)),
-    execFileAsync              = promisify(execFile),
-    DEFAULT_COMPARED_TO        = 'dev',
-    DEFAULT_COMPARE_TIMEOUT_MS = 5000,
-    GIT_SHA_PATTERN            = /^[0-9a-f]{7,64}$/i,
-    MAX_REASON_LENGTH          = 200,
-    DEFAULT_BUILD_INFO_PATHS   = Object.freeze([
+    __dirname                   = path.dirname(fileURLToPath(import.meta.url)),
+    execFileAsync               = promisify(execFile),
+    DEFAULT_COMPARED_TO         = 'dev',
+    DEFAULT_COMPARE_INTERVAL_MS = 5 * 60 * 1000,
+    DEFAULT_COMPARE_TIMEOUT_MS  = 5000,
+    GIT_SHA_PATTERN             = /^[0-9a-f]{7,64}$/i,
+    MAX_REASON_LENGTH           = 200,
+    DEFAULT_BUILD_INFO_PATHS    = Object.freeze([
         path.resolve(__dirname, '../../../organism-build-info.json'),
         path.resolve(__dirname, '../../../../../organism-build-info.json')
     ]);
 
-export const BRAIN_REPOSITORY = 'neomjs/neo-agent-brain';
+export const
+    BRAIN_GITHUB_API_BASE_URL = 'https://api.github.com',
+    BRAIN_REPOSITORY          = 'neomjs/neo-agent-brain';
+
+/**
+ * @summary Reads the current epoch timestamp in milliseconds, falling back to `Date.now()` on invalid clocks.
+ * @param {Function} [nowFn] Optional clock override for tests.
+ * @returns {Number}
+ */
+function readNowMs(nowFn) {
+    try {
+        const candidate = typeof nowFn === 'function' ? nowFn() : Date.now();
+        return Number.isFinite(candidate) ? candidate : Date.now();
+    } catch {
+        return Date.now();
+    }
+}
 
 /**
  * @summary Normalizes an error or reason string to a single bounded diagnostic line.
@@ -82,6 +99,129 @@ async function compareBrainRevisionsWithGh({
         });
 
     return JSON.parse(stdout);
+}
+
+/**
+ * @summary Compares a running Brain revision against a target ref via the published GitHub REST API (`fetch`).
+ *
+ * Used by containerized plane services (`mc-server`, `kb-server`) that ship Node without the `gh`
+ * CLI. Queries the public `neomjs/neo-agent-brain` repository unauthenticated against
+ * {@link BRAIN_GITHUB_API_BASE_URL} so no server-local credential leaf leaves the container.
+ *
+ * @param {Object} options
+ * @param {String} [options.repo='neomjs/neo-agent-brain'] Repository slug.
+ * @param {String} [options.base='dev'] Base branch or SHA to compare against.
+ * @param {String} options.head Running Brain SHA.
+ * @param {Number} [options.timeoutMs=5000] Request deadline in milliseconds.
+ * @param {Function} [options.fetchImpl=globalThis.fetch] Injectable `fetch` implementation.
+ * @returns {Promise<Object>} Parsed GitHub compare response JSON.
+ */
+export async function compareBrainRevisionsWithFetch({
+    repo      = BRAIN_REPOSITORY,
+    base      = DEFAULT_COMPARED_TO,
+    head,
+    timeoutMs = DEFAULT_COMPARE_TIMEOUT_MS,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    if (typeof fetchImpl !== 'function') {
+        throw new Error('fetch API unavailable');
+    }
+
+    const
+        url      = `${BRAIN_GITHUB_API_BASE_URL}/${buildBrainCompareEndpoint({repo, base, head})}`,
+        response = await fetchImpl(url, {
+            headers: {
+                Accept      : 'application/vnd.github+json',
+                'User-Agent': 'neo-agent-os'
+            },
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+
+    if (!response.ok) {
+        throw new Error(`GitHub compare returned HTTP ${response.status}`);
+    }
+
+    return response.json();
+}
+
+/**
+ * @summary Shared plane-container entry point for {@link readRuntimeRevisionSkew} over GitHub REST.
+ *
+ * Keeps `mc-server` and `kb-server` `HealthService` classes thin by selecting the unauthenticated
+ * `fetch` transport when callers do not inject a test `compare` override.
+ *
+ * @param {Object} [options]
+ * @param {Function} [options.compare] Optional test override replacing the REST compare transport.
+ * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+ */
+export async function readPlaneRuntimeRevisionSkew({compare, ...rest} = {}) {
+    return readRuntimeRevisionSkew({
+        compare: compare ?? compareBrainRevisionsWithFetch,
+        ...rest
+    });
+}
+
+/**
+ * @summary Creates a single-flight TTL holder for plane runtime-revision skew reads.
+ *
+ * Keeps the last outcome — successes and failures alike — for `intervalMs` regardless of the
+ * calling service's health status, so degraded or unhealthy polling and tool gates run at most one
+ * GitHub compare per interval per service and never multiply timeouts under outage.
+ *
+ * @param {Object} [options]
+ * @param {Number} [options.intervalMs=300000] Cache window in milliseconds (default 5 minutes).
+ * @param {Function} [options.read=readPlaneRuntimeRevisionSkew] Underlying skew reader.
+ * @returns {{resolve: Function, clearCache: Function}}
+ */
+export function createCachedRuntimeRevisionReader({
+    intervalMs = DEFAULT_COMPARE_INTERVAL_MS,
+    read       = readPlaneRuntimeRevisionSkew
+} = {}) {
+    let cached    = null,
+        expiresAt = 0,
+        inFlight  = null;
+
+    return {
+        resolve(options = {}) {
+            const nowMs = readNowMs(options.now);
+
+            if (cached && nowMs < expiresAt) {
+                return Promise.resolve(cached);
+            }
+
+            if (inFlight) {
+                return inFlight;
+            }
+
+            const
+                ttlMs  = Number.isFinite(options.intervalMs) && options.intervalMs >= 0
+                    ? options.intervalMs
+                    : intervalMs,
+                flight = Promise.resolve()
+                    .then(() => read(options))
+                    .then(result => {
+                        if (inFlight === flight) {
+                            cached    = result;
+                            expiresAt = readNowMs(options.now) + ttlMs;
+                        }
+                        return result;
+                    })
+                    .finally(() => {
+                        if (inFlight === flight) {
+                            inFlight = null;
+                        }
+                    });
+
+            inFlight = flight;
+            return flight;
+        },
+
+        clearCache() {
+            cached    = null;
+            expiresAt = 0;
+            inFlight  = null;
+        }
+    };
 }
 
 /**
@@ -182,19 +322,9 @@ export async function readRuntimeRevisionSkew(options = {}) {
         timeoutMs  = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
             ? options.timeoutMs
             : DEFAULT_COMPARE_TIMEOUT_MS,
-        nowFn      = typeof options.now === 'function' ? options.now : Date.now;
+        checkedAt  = new Date(readNowMs(options.now)).toISOString();
 
-    let timestampMs;
-
-    try {
-        const candidateNow = nowFn();
-        timestampMs = Number.isFinite(candidateNow) ? candidateNow : Date.now();
-    } catch {
-        timestampMs = Date.now();
-    }
-
-    const checkedAt       = new Date(timestampMs).toISOString();
-    let   runningRevision = null;
+    let runningRevision = null;
 
     try {
         runningRevision = typeof options.revision === 'string' && options.revision.trim()

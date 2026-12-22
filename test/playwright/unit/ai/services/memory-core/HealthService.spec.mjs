@@ -447,7 +447,8 @@ test.describe('HealthService #12382 — cached healthcheck freshness', () => {
         process.env.GEMINI_API_KEY               = 'unit-test-key';
 
         HealthService.setStdioIdentityState(null);
-        HealthService.runtimeFreshnessReader = null;
+        HealthService.runtimeFreshnessReader     = null;
+        HealthService.runtimeRevisionSkewOptions = null;
         HealthService.clearStartupDependencyState();
         HealthService.clearCache();
 
@@ -485,7 +486,8 @@ test.describe('HealthService #12382 — cached healthcheck freshness', () => {
         HealthService.loopbackConnectProbe        = originals.loopbackConnectProbe;
 
         HealthService.setStdioIdentityState(null);
-        HealthService.runtimeFreshnessReader = null;
+        HealthService.runtimeFreshnessReader     = null;
+        HealthService.runtimeRevisionSkewOptions = null;
         HealthService.clearStartupDependencyState();
         HealthService.clearEmbeddingWriteCanaryProducer();
         HealthService.clearCache();
@@ -572,6 +574,157 @@ test.describe('HealthService #12382 — cached healthcheck freshness', () => {
         expect(probe.verdict).toBe('inconclusive');
         expect(probe.conclusive).toBe(false);
     })
+
+    test('default healthcheck reports plane runtimeRevision distance behind dev without changing status or posture (#2502)', async () => {
+        const fixedNow = Date.parse('2026-12-22T07:05:00.000Z');
+
+        HealthService.runtimeRevisionSkewOptions = {
+            revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+            now     : () => fixedNow,
+            compare : async () => ({status: 'behind', behind_by: 49, ahead_by: 0})
+        };
+        HealthService.clearCache();
+
+        const behind = await HealthService.healthcheck();
+
+        expect(behind.status).toBe('healthy');
+        expect(behind.posture).toBe('clear');
+        expect(behind.advisories).toEqual([]);
+        expect(behind.runtimeRevision).toEqual({
+            revision  : 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+            behindBy  : 49,
+            comparedTo: 'dev',
+            checkedAt : '2026-12-22T07:05:00.000Z',
+            reason    : null
+        });
+
+        HealthService.runtimeRevisionSkewOptions = {
+            revision: '5b331da6b35749dff762fe3478f41e90ccb76513',
+            now     : () => fixedNow,
+            compare : async () => ({status: 'identical', behind_by: 0, ahead_by: 0})
+        };
+        HealthService.clearCache();
+
+        const current = await HealthService.healthcheck();
+
+        expect(current.status).toBe('healthy');
+        expect(current.posture).toBe('clear');
+        expect(current.runtimeRevision).toEqual({
+            revision  : '5b331da6b35749dff762fe3478f41e90ccb76513',
+            behindBy  : 0,
+            comparedTo: 'dev',
+            checkedAt : '2026-12-22T07:05:00.000Z',
+            reason    : null
+        });
+    });
+
+    test('non-SHA marker and failing compare yield behindBy null with reason while tool gate runs at most one compare inside cache window (#2502)', async () => {
+        const fixedNow = Date.parse('2026-12-22T07:05:00.000Z');
+
+        HealthService.runtimeRevisionSkewOptions = {
+            revision: 'local-build',
+            now     : () => fixedNow,
+            compare : async () => { throw new Error('must not be called for non-SHA'); }
+        };
+        HealthService.clearCache();
+
+        const localBuild = await HealthService.healthcheck();
+
+        expect(localBuild.status).toBe('healthy');
+        expect(localBuild.posture).toBe('clear');
+        expect(localBuild.runtimeRevision.revision).toBe('local-build');
+        expect(localBuild.runtimeRevision.behindBy).toBeNull();
+        expect(localBuild.runtimeRevision.reason).toContain('not a git SHA');
+
+        let compareCalls = 0;
+
+        HealthService.runtimeRevisionSkewOptions = {
+            revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+            now     : () => fixedNow,
+            compare : async () => {
+                compareCalls++;
+                await new Promise(resolve => setTimeout(resolve, 15));
+                throw new Error('HTTP 503');
+            }
+        };
+        HealthService.clearCache();
+
+        await Promise.all([
+            HealthService.ensureHealthy(),
+            HealthService.ensureHealthy(),
+            HealthService.ensureHealthy()
+        ]);
+        await HealthService.ensureHealthy();
+        await HealthService.ensureHealthy();
+
+        const afterGate = await HealthService.healthcheck();
+
+        expect(compareCalls).toBe(1);
+        expect(afterGate.status).toBe('healthy');
+        expect(afterGate.posture).toBe('clear');
+        expect(afterGate.runtimeRevision).toEqual({
+            revision  : 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+            behindBy  : null,
+            comparedTo: 'dev',
+            checkedAt : '2026-12-22T07:05:00.000Z',
+            reason    : 'compare request failed: HTTP 503'
+        });
+    });
+
+    test('bounds runtimeRevision compare to one per interval on degraded and unhealthy states across repeated ensureHealthy and healthcheck calls (#2502)', async () => {
+        let nowMs        = Date.parse('2026-12-22T07:05:00.000Z'),
+            compareCalls = 0;
+
+        HealthService.runtimeRevisionSkewOptions = {
+            revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+            now     : () => nowMs,
+            compare : async () => {
+                compareCalls++;
+                throw new Error('ENOTFOUND api.github.com');
+            }
+        };
+
+        try {
+            // Degraded state: startup dependency degraded forces fresh healthchecks on every call.
+            HealthService.recordStartupDependency('spec-degraded', 'degraded', {error: 'canary degraded'});
+
+            for (let i = 0; i < 5; i++) {
+                await expect(HealthService.ensureHealthy()).rejects.toThrow(/not fully operational/);
+            }
+            for (let i = 0; i < 3; i++) {
+                const res = await HealthService.healthcheck();
+                expect(res.status).toBe('degraded');
+                expect(res.runtimeRevision.behindBy).toBeNull();
+            }
+            expect(compareCalls).toBe(1);
+
+            // Unhealthy state: Chroma connection lost also bypasses healthy-only cache.
+            HealthService.clearStartupDependencyState();
+            ChromaManager.connected = false;
+            ChromaManager.ready     = false;
+            ChromaManager.connect   = async () => { throw new Error('Chroma offline'); };
+            compareCalls            = 0;
+            HealthService.clearCache();
+
+            for (let i = 0; i < 5; i++) {
+                await expect(HealthService.ensureHealthy()).rejects.toThrow(/not available/);
+            }
+            for (let i = 0; i < 3; i++) {
+                const res = await HealthService.healthcheck();
+                expect(res.status).toBe('unhealthy');
+                expect(res.runtimeRevision.behindBy).toBeNull();
+            }
+            expect(compareCalls).toBe(1);
+
+            // Past the 5-minute window, exactly one fresh compare runs.
+            nowMs += 5 * 60 * 1000;
+            await HealthService.healthcheck();
+            await HealthService.healthcheck();
+            expect(compareCalls).toBe(2);
+        } finally {
+            HealthService.clearStartupDependencyState();
+        }
+    });
 
     test('direct healthcheck refreshes cached timestamp and collection counts without mutating the cache', async () => {
         const cached = await HealthService.healthcheck();

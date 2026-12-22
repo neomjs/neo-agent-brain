@@ -73,6 +73,7 @@ test.describe('Neo.ai.services.knowledge-base.HealthService observed embedding r
         DatabaseLifecycleService.getDatabaseStatus = () => ({status: 'mocked'});
 
         HealthService.clearEmbeddingProbeProducer();
+        HealthService.runtimeRevisionSkewOptions = null;
         HealthService.clearCache();
     });
 
@@ -82,6 +83,7 @@ test.describe('Neo.ai.services.knowledge-base.HealthService observed embedding r
         DatabaseLifecycleService.getDatabaseStatus = originalGetDbStatus;
 
         HealthService.clearEmbeddingProbeProducer();
+        HealthService.runtimeRevisionSkewOptions = null;
         HealthService.clearCache();
     });
 
@@ -826,6 +828,171 @@ test.describe.serial('Neo.ai.services.knowledge-base.HealthService runtimeFreshn
             ChromaManager.client                       = originalClient;
             ChromaManager.getKnowledgeBaseCollection   = originalGetCollection;
             DatabaseLifecycleService.getDatabaseStatus = originalGetDbStatus;
+        }
+    });
+
+    test('default healthcheck reports plane runtimeRevision distance behind dev, degrades gracefully on non-SHA/failure, and caches across concurrent ensureHealthy calls (#2502)', async () => {
+        const
+            originalClient        = ChromaManager.client,
+            originalGetCollection = ChromaManager.getKnowledgeBaseCollection,
+            originalGetDbStatus   = DatabaseLifecycleService.getDatabaseStatus,
+            fixedNow              = Date.parse('2026-12-22T07:05:00.000Z');
+
+        try {
+            ChromaManager.client                       = {heartbeat: async () => ({})};
+            ChromaManager.getKnowledgeBaseCollection   = async () => ({count: async () => 1});
+            DatabaseLifecycleService.getDatabaseStatus = () => ({status: 'mocked'});
+            await startHealthyEmbeddingProbe(HealthService);
+
+            HealthService.runtimeRevisionSkewOptions = {
+                revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+                now     : () => fixedNow,
+                compare : async () => ({status: 'behind', behind_by: 49, ahead_by: 0})
+            };
+            HealthService.clearCache();
+
+            const behind = await HealthService.healthcheck();
+
+            expect(behind.status).toBe('healthy');
+            expect(behind.runtimeRevision).toEqual({
+                revision  : 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+                behindBy  : 49,
+                comparedTo: 'dev',
+                checkedAt : '2026-12-22T07:05:00.000Z',
+                reason    : null
+            });
+
+            HealthService.runtimeRevisionSkewOptions = {
+                revision: '5b331da6b35749dff762fe3478f41e90ccb76513',
+                now     : () => fixedNow,
+                compare : async () => ({status: 'identical', behind_by: 0, ahead_by: 0})
+            };
+            HealthService.clearCache();
+
+            const current = await HealthService.healthcheck();
+
+            expect(current.status).toBe('healthy');
+            expect(current.runtimeRevision.behindBy).toBe(0);
+            expect(current.runtimeRevision.reason).toBeNull();
+
+            HealthService.runtimeRevisionSkewOptions = {
+                revision: 'local-build',
+                now     : () => fixedNow,
+                compare : async () => { throw new Error('must not be called for non-SHA'); }
+            };
+            HealthService.clearCache();
+
+            const localBuild = await HealthService.healthcheck();
+
+            expect(localBuild.status).toBe('healthy');
+            expect(localBuild.runtimeRevision.behindBy).toBeNull();
+            expect(localBuild.runtimeRevision.reason).toContain('not a git SHA');
+
+            let compareCalls = 0;
+
+            HealthService.runtimeRevisionSkewOptions = {
+                revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+                now     : () => fixedNow,
+                compare : async () => {
+                    compareCalls++;
+                    await new Promise(resolve => setTimeout(resolve, 15));
+                    throw new Error('ENOTFOUND api.github.com');
+                }
+            };
+            HealthService.clearCache();
+
+            await Promise.all([
+                HealthService.ensureHealthy(),
+                HealthService.ensureHealthy(),
+                HealthService.ensureHealthy()
+            ]);
+            await HealthService.ensureHealthy();
+            await HealthService.ensureHealthy();
+
+            const afterGate = await HealthService.healthcheck();
+
+            expect(compareCalls).toBe(1);
+            expect(afterGate.status).toBe('healthy');
+            expect(afterGate.runtimeRevision).toEqual({
+                revision  : 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+                behindBy  : null,
+                comparedTo: 'dev',
+                checkedAt : '2026-12-22T07:05:00.000Z',
+                reason    : 'compare endpoint unreachable: ENOTFOUND api.github.com'
+            });
+        } finally {
+            ChromaManager.client                       = originalClient;
+            ChromaManager.getKnowledgeBaseCollection   = originalGetCollection;
+            DatabaseLifecycleService.getDatabaseStatus = originalGetDbStatus;
+            HealthService.runtimeRevisionSkewOptions   = null;
+            HealthService.clearEmbeddingProbeProducer();
+            HealthService.clearCache();
+        }
+    });
+
+    test('bounds runtimeRevision compare to one per interval on degraded and unhealthy states across repeated ensureHealthy and healthcheck calls (#2502)', async () => {
+        const
+            originalClient        = ChromaManager.client,
+            originalGetCollection = ChromaManager.getKnowledgeBaseCollection,
+            originalGetDbStatus   = DatabaseLifecycleService.getDatabaseStatus;
+
+        let nowMs        = Date.parse('2026-12-22T07:05:00.000Z'),
+            compareCalls = 0;
+
+        try {
+            ChromaManager.client                       = {heartbeat: async () => ({})};
+            ChromaManager.getKnowledgeBaseCollection   = async () => ({count: async () => 1});
+            DatabaseLifecycleService.getDatabaseStatus = () => ({status: 'mocked'});
+            HealthService.clearEmbeddingProbeProducer();
+
+            HealthService.runtimeRevisionSkewOptions = {
+                revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+                now     : () => nowMs,
+                compare : async () => {
+                    compareCalls++;
+                    throw new Error('ENOTFOUND api.github.com');
+                }
+            };
+            HealthService.clearCache();
+
+            // Degraded state: no embedding observation bypasses healthy-only cache.
+            for (let i = 0; i < 5; i++) {
+                await expect(HealthService.ensureHealthy()).rejects.toThrow(/not fully operational/);
+            }
+            for (let i = 0; i < 3; i++) {
+                const res = await HealthService.healthcheck();
+                expect(res.status).toBe('degraded');
+                expect(res.runtimeRevision.behindBy).toBeNull();
+            }
+            expect(compareCalls).toBe(1);
+
+            // Unhealthy state: Chroma heartbeat fails.
+            ChromaManager.client = {heartbeat: async () => { throw new Error('Chroma offline'); }};
+            compareCalls         = 0;
+            HealthService.clearCache();
+
+            for (let i = 0; i < 5; i++) {
+                await expect(HealthService.ensureHealthy()).rejects.toThrow(/not available/);
+            }
+            for (let i = 0; i < 3; i++) {
+                const res = await HealthService.healthcheck();
+                expect(res.status).toBe('unhealthy');
+                expect(res.runtimeRevision.behindBy).toBeNull();
+            }
+            expect(compareCalls).toBe(1);
+
+            // Past the 5-minute window, exactly one fresh compare runs.
+            nowMs += 5 * 60 * 1000;
+            await HealthService.healthcheck();
+            await HealthService.healthcheck();
+            expect(compareCalls).toBe(2);
+        } finally {
+            ChromaManager.client                       = originalClient;
+            ChromaManager.getKnowledgeBaseCollection   = originalGetCollection;
+            DatabaseLifecycleService.getDatabaseStatus = originalGetDbStatus;
+            HealthService.runtimeRevisionSkewOptions   = null;
+            HealthService.clearEmbeddingProbeProducer();
+            HealthService.clearCache();
         }
     });
 });

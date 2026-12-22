@@ -1,19 +1,20 @@
-import fs                       from 'fs/promises';
-import fsExtra                  from 'fs-extra';
-import path                     from 'path';
-import {fileURLToPath}          from 'url';
-import aiConfig                 from '../../mcp/server/memory-core/config.mjs';
-import Base                     from 'neo.mjs/src/core/Base.mjs';
-import {isBundleRestorable}     from './helpers/bundleIntegrity.mjs';
-import {readWakeDelivery}       from './wakeDeliveryReader.mjs';
-import {readDeployedRevision}   from '../shared/deployedRevision.mjs';
-import RuntimeFreshnessService  from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import ChromaManager            from './managers/ChromaManager.mjs';
-import StorageRouter            from './managers/StorageRouter.mjs';
-import ChromaLifecycleService   from './lifecycle/ChromaLifecycleService.mjs';
-import logger                   from '../../mcp/server/memory-core/logger.mjs';
-import {readGateState}          from '../../scripts/lifecycle/wakeSafetyGate.mjs';
-import {createBoundedRetryGate} from '../shared/boundedRetryGate.mjs';
+import fs                                  from 'fs/promises';
+import fsExtra                             from 'fs-extra';
+import path                                from 'path';
+import {fileURLToPath}                     from 'url';
+import aiConfig                            from '../../mcp/server/memory-core/config.mjs';
+import Base                                from 'neo.mjs/src/core/Base.mjs';
+import {isBundleRestorable}                from './helpers/bundleIntegrity.mjs';
+import {readWakeDelivery}                  from './wakeDeliveryReader.mjs';
+import {readDeployedRevision}              from '../shared/deployedRevision.mjs';
+import {createCachedRuntimeRevisionReader} from '../shared/runtimeRevisionSkew.mjs';
+import RuntimeFreshnessService             from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
+import ChromaManager                       from './managers/ChromaManager.mjs';
+import StorageRouter                       from './managers/StorageRouter.mjs';
+import ChromaLifecycleService              from './lifecycle/ChromaLifecycleService.mjs';
+import logger                              from '../../mcp/server/memory-core/logger.mjs';
+import {readGateState}                     from '../../scripts/lifecycle/wakeSafetyGate.mjs';
+import {createBoundedRetryGate}            from '../shared/boundedRetryGate.mjs';
 import {
     buildEmbeddingProbeBlock,
     createEmbeddingProbeTimeoutError
@@ -1462,6 +1463,13 @@ class HealthService extends Base {
     #runtimeFreshnessTracker = runtimeFreshnessTracker;
 
     /**
+     * Single-flight TTL holder bounding runtime-revision compares to one per interval across all health states.
+     * @member {{resolve: Function, clearCache: Function}} #runtimeRevisionSkewTracker
+     * @private
+     */
+    #runtimeRevisionSkewTracker = createCachedRuntimeRevisionReader();
+
+    /**
      * Boot-time runtime identity captured before long-lived MCP clients can go stale.
      * @member {Object} bootRuntimeIdentity
      */
@@ -1490,6 +1498,13 @@ class HealthService extends Base {
      * @member {Function|null} runtimeFreshnessReader
      */
     runtimeFreshnessReader = null;
+
+    /**
+     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
+     * (e.g. `filePath`, `revision`, `compare`, `comparedTo`, `now`).
+     * @member {Object|null} runtimeRevisionSkewOptions
+     */
+    runtimeRevisionSkewOptions = null;
 
     /**
      * ISO timestamp captured when this service module was loaded.
@@ -1997,6 +2012,19 @@ class HealthService extends Base {
         });
     }
 
+    /**
+     * @summary Resolves the running plane image revision's commit distance behind `dev`.
+     *
+     * Delegates through a per-service single-flight 5-minute TTL holder over unauthenticated GitHub
+     * REST `fetch` so degraded and unhealthy checks never multiply compares. Never throws and never
+     * alters `status` or `posture`.
+     *
+     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+     */
+    async resolveRuntimeRevisionSkew() {
+        return this.#runtimeRevisionSkewTracker.resolve(this.runtimeRevisionSkewOptions || {});
+    }
+
 
 
     #checkProviderPrerequisites() {
@@ -2472,6 +2500,7 @@ class HealthService extends Base {
             // emitted, `unknown` when no build wrote a revision, because an omitted field reads as
             // current to a consumer computing deployment skew.
             deployedRevision: readDeployedRevision(),
+            runtimeRevision : await this.resolveRuntimeRevisionSkew(),
             uptime          : process.uptime()
         };
 
@@ -2836,6 +2865,7 @@ class HealthService extends Base {
         this.#cachedHealth = null;
         this.#lastCheckTime = null;
         this.#runtimeFreshnessTracker.clearCache();
+        this.#runtimeRevisionSkewTracker.clearCache();
         logger.fileDebug('[HealthService] Cache cleared, next health check will be fresh');
     }
 }

@@ -6,8 +6,11 @@ import path      from 'path';
 import * as yaml from 'js-yaml';
 
 import {
+    BRAIN_GITHUB_API_BASE_URL,
     BRAIN_REPOSITORY,
     buildBrainCompareEndpoint,
+    compareBrainRevisionsWithFetch,
+    createCachedRuntimeRevisionReader,
     formatRuntimeRevisionAdvisory,
     readRunningBrainRevision,
     readRuntimeRevisionSkew
@@ -229,5 +232,99 @@ test.describe('runtimeRevisionSkew', () => {
             reason    : {type: 'string', nullable: true}
         });
         expect(schema.properties.advisories.type).toBe('array');
+    });
+
+    test('compareBrainRevisionsWithFetch queries the published GitHub host unauthenticated without sending Authorization (#2502)', async () => {
+        const calls = [];
+
+        const ok = await compareBrainRevisionsWithFetch({
+            base     : 'dev',
+            head     : SEAT_DEC19_SHA,
+            fetchImpl: async (url, init) => {
+                calls.push({url, headers: init.headers});
+                return {
+                    ok    : true,
+                    status: 200,
+                    json  : async () => ({status: 'behind', behind_by: 49, ahead_by: 0})
+                };
+            }
+        });
+
+        expect(ok.behind_by).toBe(49);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].url).toBe(`${BRAIN_GITHUB_API_BASE_URL}/repos/${BRAIN_REPOSITORY}/compare/dev...${SEAT_DEC19_SHA}`);
+        expect(calls[0].headers.Authorization).toBeUndefined();
+
+        await expect(compareBrainRevisionsWithFetch({
+            base     : 'dev',
+            head     : SEAT_DEC19_SHA,
+            fetchImpl: async () => ({ok: false, status: 503, json: async () => ({})})
+        })).rejects.toThrow(/HTTP 503/);
+    });
+
+    test('createCachedRuntimeRevisionReader deduplicates concurrent callers, caches failures for the interval, and refreshes after expiry (#2502)', async () => {
+        let nowMs        = FIXED_NOW_MS,
+            compareCalls = 0,
+            failNext     = true;
+
+        const reader = createCachedRuntimeRevisionReader({intervalMs: 300_000});
+
+        const opts = () => ({
+            revision: SEAT_DEC19_SHA,
+            now     : () => nowMs,
+            compare : async () => {
+                compareCalls++;
+                await new Promise(resolve => setTimeout(resolve, 10));
+                if (failNext) {
+                    throw new Error('ENOTFOUND api.github.com');
+                }
+                return {status: 'behind', behind_by: 12, ahead_by: 0};
+            }
+        });
+
+        const [first, second, third] = await Promise.all([
+            reader.resolve(opts()),
+            reader.resolve(opts()),
+            reader.resolve(opts())
+        ]);
+
+        expect(compareCalls).toBe(1);
+        expect(first.behindBy).toBeNull();
+        expect(first.reason).toContain('ENOTFOUND');
+        expect(second).toEqual(first);
+        expect(third).toEqual(first);
+
+        nowMs += 299_999;
+        const cachedFailure = await reader.resolve(opts());
+        expect(compareCalls).toBe(1);
+        expect(cachedFailure).toEqual(first);
+
+        nowMs += 1;
+        failNext = false;
+        const refreshed = await reader.resolve(opts());
+        expect(compareCalls).toBe(2);
+        expect(refreshed.behindBy).toBe(12);
+        expect(refreshed.reason).toBeNull();
+
+        reader.clearCache();
+        await reader.resolve(opts());
+        expect(compareCalls).toBe(3);
+    });
+
+    test('memory-core and knowledge-base openapi.yaml declare runtimeRevision on HealthCheckResponse (#2502)', () => {
+        for (const relPath of [
+            'ai/mcp/server/memory-core/openapi.yaml',
+            'ai/mcp/server/knowledge-base/openapi.yaml'
+        ]) {
+            const schema = yaml.load(fs.readFileSync(relPath, 'utf8')).components.schemas.HealthCheckResponse;
+
+            expect(schema.properties.runtimeRevision.properties).toMatchObject({
+                revision  : {type: 'string', nullable: true},
+                behindBy  : {type: 'integer', nullable: true},
+                comparedTo: {type: 'string'},
+                checkedAt : {type: 'string', format: 'date-time'},
+                reason    : {type: 'string', nullable: true}
+            });
+        }
     });
 });

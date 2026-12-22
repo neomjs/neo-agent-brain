@@ -26,11 +26,11 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 27-module population is
+     * Keying on one spelling misses the other. Every module in this 29-module population is
      * accounted for here and partitioned into:
      * - `probeSurface: true` (13 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
-     * - `probeSurface: false` (14 modules): workload request transports, OAuth/PAT verification,
+     * - `probeSurface: false` (16 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
@@ -173,6 +173,11 @@ const
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
             role             : 'Shared embedding health/readiness canary (`buildEmbeddingProbeBlock`).'
+        },
+        'services/shared/runtimeRevisionSkew.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Read-only GitHub REST compare client for Brain runtime revision skew (`compareBrainRevisionsWithFetch`).'
         }
     }),
 
@@ -1197,7 +1202,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(28);
+        expect(liveModules.length).toBe(29);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
