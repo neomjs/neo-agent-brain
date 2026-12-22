@@ -156,7 +156,7 @@ that shared understanding into coordinated, publicly reviewable engineering work
   sessions.
 - **Knowledge Base** — semantic understanding of source, guides, issues, pull requests, and
   discussions.
-- **A2A + wake substrate** — durable peer coordination across named maintainers and harnesses.
+- **A2A + wake substrate** — durable peer coordination across maintainers and harnesses.
 - **GitHub Workflow** — issue, pull-request, review, project, and repository operations.
 - **REM digestion + Golden Path synthesis** — consolidation and priority steering from lived model friction.
 - **Neural Link server** — the possession bridge into a running Neo.mjs application.
