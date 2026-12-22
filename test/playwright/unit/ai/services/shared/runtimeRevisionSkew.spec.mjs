@@ -6,13 +6,14 @@ import path      from 'path';
 import * as yaml from 'js-yaml';
 
 import {
+    BRAIN_GITHUB_API_BASE_URL,
     BRAIN_REPOSITORY,
     buildBrainCompareEndpoint,
     compareBrainRevisionsWithFetch,
+    createCachedRuntimeRevisionReader,
     formatRuntimeRevisionAdvisory,
     readRunningBrainRevision,
-    readRuntimeRevisionSkew,
-    resolveGitHubPatToken
+    readRuntimeRevisionSkew
 } from '../../../../../../ai/services/shared/runtimeRevisionSkew.mjs';
 
 const
@@ -233,15 +234,13 @@ test.describe('runtimeRevisionSkew', () => {
         expect(schema.properties.advisories.type).toBe('array');
     });
 
-    test('compareBrainRevisionsWithFetch queries GitHub REST compare, retries unauthenticated on 401/403, and omits tokens from errors (#2502)', async () => {
+    test('compareBrainRevisionsWithFetch queries the published GitHub host unauthenticated without sending Authorization (#2502)', async () => {
         const calls = [];
 
         const ok = await compareBrainRevisionsWithFetch({
-            base      : 'dev',
-            head      : SEAT_DEC19_SHA,
-            apiBaseUrl: 'https://api.github.com/',
-            token     : 'ghp_super_secret_token',
-            fetchImpl : async (url, init) => {
+            base     : 'dev',
+            head     : SEAT_DEC19_SHA,
+            fetchImpl: async (url, init) => {
                 calls.push({url, headers: init.headers});
                 return {
                     ok    : true,
@@ -252,61 +251,64 @@ test.describe('runtimeRevisionSkew', () => {
         });
 
         expect(ok.behind_by).toBe(49);
-        expect(calls[0].url).toBe(`https://api.github.com/repos/${BRAIN_REPOSITORY}/compare/dev...${SEAT_DEC19_SHA}`);
-        expect(calls[0].headers.Authorization).toBe('Bearer ghp_super_secret_token');
-
-        const retryCalls = [];
-        const fallbackOk = await compareBrainRevisionsWithFetch({
-            base     : 'dev',
-            head     : SEAT_DEC19_SHA,
-            token    : 'ghp_expired_token',
-            fetchImpl: async (url, init) => {
-                retryCalls.push(init.headers);
-                if (init.headers.Authorization) {
-                    return {ok: false, status: 401, json: async () => ({message: 'Bad credentials'})};
-                }
-                return {ok: true, status: 200, json: async () => ({status: 'identical', behind_by: 0})};
-            }
-        });
-
-        expect(fallbackOk.behind_by).toBe(0);
-        expect(retryCalls).toHaveLength(2);
-        expect(retryCalls[0].Authorization).toBe('Bearer ghp_expired_token');
-        expect(retryCalls[1].Authorization).toBeUndefined();
+        expect(calls).toHaveLength(1);
+        expect(calls[0].url).toBe(`${BRAIN_GITHUB_API_BASE_URL}/repos/${BRAIN_REPOSITORY}/compare/dev...${SEAT_DEC19_SHA}`);
+        expect(calls[0].headers.Authorization).toBeUndefined();
 
         await expect(compareBrainRevisionsWithFetch({
             base     : 'dev',
             head     : SEAT_DEC19_SHA,
-            token    : 'ghp_must_not_leak',
             fetchImpl: async () => ({ok: false, status: 503, json: async () => ({})})
         })).rejects.toThrow(/HTTP 503/);
     });
 
-    test('resolveGitHubPatToken reads PAT only in github-pat mode and fails soft on missing files (#2502)', async () => {
-        const tokenFile = path.join(root, 'mcp-auth-token');
-        await fs.writeFile(tokenFile, 'ghp_from_file\n');
+    test('createCachedRuntimeRevisionReader deduplicates concurrent callers, caches failures for the interval, and refreshes after expiry (#2502)', async () => {
+        let nowMs        = FIXED_NOW_MS,
+            compareCalls = 0,
+            failNext     = true;
 
-        expect(resolveGitHubPatToken({
-            authMode   : 'oidc',
-            directToken: 'opaque-oidc-secret',
-            tokenFiles : [tokenFile]
-        })).toBeNull();
+        const reader = createCachedRuntimeRevisionReader({intervalMs: 300_000});
 
-        expect(resolveGitHubPatToken({
-            authMode   : 'github-pat',
-            directToken: '  ghp_direct  ',
-            tokenFiles : [tokenFile]
-        })).toBe('ghp_direct');
+        const opts = () => ({
+            revision: SEAT_DEC19_SHA,
+            now     : () => nowMs,
+            compare : async () => {
+                compareCalls++;
+                await new Promise(resolve => setTimeout(resolve, 10));
+                if (failNext) {
+                    throw new Error('ENOTFOUND api.github.com');
+                }
+                return {status: 'behind', behind_by: 12, ahead_by: 0};
+            }
+        });
 
-        expect(resolveGitHubPatToken({
-            authMode  : 'github-pat',
-            tokenFiles: [path.join(root, 'absent-token'), tokenFile]
-        })).toBe('ghp_from_file');
+        const [first, second, third] = await Promise.all([
+            reader.resolve(opts()),
+            reader.resolve(opts()),
+            reader.resolve(opts())
+        ]);
 
-        expect(resolveGitHubPatToken({
-            authMode  : 'github-pat',
-            tokenFiles: [path.join(root, 'absent-token')]
-        })).toBeNull();
+        expect(compareCalls).toBe(1);
+        expect(first.behindBy).toBeNull();
+        expect(first.reason).toContain('ENOTFOUND');
+        expect(second).toEqual(first);
+        expect(third).toEqual(first);
+
+        nowMs += 299_999;
+        const cachedFailure = await reader.resolve(opts());
+        expect(compareCalls).toBe(1);
+        expect(cachedFailure).toEqual(first);
+
+        nowMs += 1;
+        failNext = false;
+        const refreshed = await reader.resolve(opts());
+        expect(compareCalls).toBe(2);
+        expect(refreshed.behindBy).toBe(12);
+        expect(refreshed.reason).toBeNull();
+
+        reader.clearCache();
+        await reader.resolve(opts());
+        expect(compareCalls).toBe(3);
     });
 
     test('memory-core and knowledge-base openapi.yaml declare runtimeRevision on HealthCheckResponse (#2502)', () => {

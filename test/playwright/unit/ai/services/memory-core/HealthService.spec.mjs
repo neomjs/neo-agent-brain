@@ -671,6 +671,61 @@ test.describe('HealthService #12382 — cached healthcheck freshness', () => {
         });
     });
 
+    test('bounds runtimeRevision compare to one per interval on degraded and unhealthy states across repeated ensureHealthy and healthcheck calls (#2502)', async () => {
+        let nowMs        = Date.parse('2026-12-22T07:05:00.000Z'),
+            compareCalls = 0;
+
+        HealthService.runtimeRevisionSkewOptions = {
+            revision: 'e2db59e5941601c3fd59c691923cd83ae5aca493',
+            now     : () => nowMs,
+            compare : async () => {
+                compareCalls++;
+                throw new Error('ENOTFOUND api.github.com');
+            }
+        };
+
+        try {
+            // Degraded state: startup dependency degraded forces fresh healthchecks on every call.
+            HealthService.recordStartupDependency('spec-degraded', 'degraded', {error: 'canary degraded'});
+
+            for (let i = 0; i < 5; i++) {
+                await expect(HealthService.ensureHealthy()).rejects.toThrow(/not fully operational/);
+            }
+            for (let i = 0; i < 3; i++) {
+                const res = await HealthService.healthcheck();
+                expect(res.status).toBe('degraded');
+                expect(res.runtimeRevision.behindBy).toBeNull();
+            }
+            expect(compareCalls).toBe(1);
+
+            // Unhealthy state: Chroma connection lost also bypasses healthy-only cache.
+            HealthService.clearStartupDependencyState();
+            ChromaManager.connected = false;
+            ChromaManager.ready     = false;
+            ChromaManager.connect   = async () => { throw new Error('Chroma offline'); };
+            compareCalls            = 0;
+            HealthService.clearCache();
+
+            for (let i = 0; i < 5; i++) {
+                await expect(HealthService.ensureHealthy()).rejects.toThrow(/not available/);
+            }
+            for (let i = 0; i < 3; i++) {
+                const res = await HealthService.healthcheck();
+                expect(res.status).toBe('unhealthy');
+                expect(res.runtimeRevision.behindBy).toBeNull();
+            }
+            expect(compareCalls).toBe(1);
+
+            // Past the 5-minute window, exactly one fresh compare runs.
+            nowMs += 5 * 60 * 1000;
+            await HealthService.healthcheck();
+            await HealthService.healthcheck();
+            expect(compareCalls).toBe(2);
+        } finally {
+            HealthService.clearStartupDependencyState();
+        }
+    });
+
     test('direct healthcheck refreshes cached timestamp and collection counts without mutating the cache', async () => {
         const cached = await HealthService.healthcheck();
 
