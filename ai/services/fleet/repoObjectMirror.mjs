@@ -175,11 +175,13 @@ export async function inspectMirrorPackfiles(mirrorPath) {
  * bare mirror, then fetching post-mirror deltas with the seat's own credential.
  *
  * Writes no `objects/info/alternates` file, so deleting the mirror or pruning any seat never
- * affects other checkouts. Stages inside a sibling directory and removes it on any failure, so an
- * unauthorized PAT cannot retain mirror objects on disk. Returns `{seeded: false, reason}` (never
- * throwing) when mirror seeding is unavailable or CoW cloning is unsupported so the caller can
- * fall back transparently to a standard `git clone`. Propagates credentialed fetch errors so
- * authentication/network failures stay fail-closed.
+ * affects other checkouts. Verifies pack completeness over seeded negotiation refs (`git rev-list
+ * --objects --quiet --stdin`) before fetching deltas so mirrors holding loose unpacked history
+ * fall back cleanly instead of producing broken histories. Stages inside a sibling directory and
+ * removes it on any failure, so an unauthorized PAT cannot retain mirror objects on disk. Returns
+ * `{seeded: false, reason}` (never throwing) when mirror seeding is unavailable, incomplete, or
+ * CoW cloning is unsupported so the caller can fall back transparently to a standard `git clone`.
+ * Propagates credentialed fetch errors so authentication/network failures stay fail-closed.
  * @param {Object}    options
  * @param {String}    options.cloneUrl
  * @param {String}    options.repoPath
@@ -249,6 +251,14 @@ export async function seededCowClone({
         const
             seedRefs  = await seedMirrorNegotiationRefs({mirrorPath: inspected.mirrorPath, stagedDir, runLocal}),
             fetchArgs = ['fetch', '--quiet', 'origin'];
+
+        if (seedRefs.length > 0) {
+            try {
+                await runLocal(stagedDir, ['rev-list', '--objects', '--quiet', '--stdin'], `${seedRefs.join('\n')}\n`)
+            } catch {
+                return {seeded: false, reason: 'mirror packfiles do not contain complete history for seeded refs'}
+            }
+        }
 
         try {
             await runRemote(stagedDir, fetchArgs)

@@ -700,7 +700,7 @@ class FleetManager extends Base {
                     status = activateNativeWake ? lifecycle.status(agentId) : await this.getProvisionAndStartFn()({
                         lifecycleService: lifecycle,
                         managedRoot     : this.getManagedRoot(),
-                        ...(typeof this.repoMirrorRoot === 'string' && this.repoMirrorRoot.trim() ? {repoMirrorRoot: this.repoMirrorRoot.trim()} : {}),
+                        ...(this.repoMirrorRoot ? {repoMirrorRoot: this.repoMirrorRoot} : {}),
                         planeBase               : this.planeBase,
                         provisionPlaneCredential: this.provisionPlaneCredential,
                         readParticipation       : () => this.seatParticipation(agentId),
@@ -1547,7 +1547,7 @@ class FleetManager extends Base {
 
             const result = await ensureAgentRepos({
                 repos           : agent.metadata?.repos ?? [], managedRoot, agentId: id, credential,
-                credentialOrigin: agent.forgeHost, ...(typeof this.repoMirrorRoot === 'string' && this.repoMirrorRoot.trim() ? {mirrorRoot: this.repoMirrorRoot.trim()} : {}), via: 'prepare', isCurrent,
+                credentialOrigin: agent.forgeHost, ...(this.repoMirrorRoot ? {mirrorRoot: this.repoMirrorRoot} : {}), via: 'prepare', isCurrent,
                 cloneRepo       : options.cloneRepo, now: options.now,
                 ensureRepo      : credentialFailure ? async () => {throw new Error(credentialFailure)} : options.ensureRepo,
                 onEnsured       : async ({repoPath, cloned}) => {

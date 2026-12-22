@@ -401,7 +401,9 @@ class ConfigBase extends ConfigProvider {
                  * `<repoMirrorRoot>/<owner>/…/<repo>.git` for zero-copy copy-on-write packfile
                  * seeding (`cp -c` on APFS, `COPYFILE_FICLONE_FORCE` on Btrfs/XFS). Must reside on
                  * the same volume as `fleet.agentsRoot` for CoW extent sharing; empty disables
-                 * mirror seeding. Not a plane member — a host-local clone seed outside plane data.
+                 * mirror seeding. Refresh mirrors with `git -C <mirror> -c fetch.unpackLimit=1 fetch --prune`
+                 * so every fetch stays packed and complete for CoW seeding. Not a plane member — a
+                 * host-local clone seed outside plane data.
                  * @type {string}
                  */
                 repoMirrorRoot : leaf('', 'NEO_FLEET_REPO_MIRROR_ROOT', 'string'),

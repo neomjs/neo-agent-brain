@@ -233,6 +233,109 @@ test.describe('repoObjectMirror — seeded clone, fallback, isolation, and in-pl
         expect(fs.readdirSync(caseDir).filter(name => name.startsWith('.neo-seed-'))).toEqual([])
     });
 
+    test('falls back when a twice-fetched mirror holds loose history outside its packs, and seeds when fetched with fetch.unpackLimit=1', async () => {
+        const pushBatch = (work, dirName, count, tag) => {
+            const sub = path.join(work, dirName);
+            fs.mkdirSync(sub, {recursive: true});
+            for (let i = 1; i <= count; i++) {
+                fs.writeFileSync(path.join(sub, `${i}.txt`), `${tag} ${i}\n`)
+            }
+            git(work, 'add', '-A');
+            git(work, 'commit', '--quiet', '-m', tag);
+            git(work, 'push', '--quiet', 'origin', 'HEAD:dev')
+        };
+
+        // Reproduce both default-fetched incomplete-pack cases (same-path and disjoint-path pushes) without repack.
+        for (const [label, smallDir, largeDir] of [['same-dir', 'a', 'a'], ['disjoint-dir', 'small', 'large']]) {
+            const
+                caseDir    = fs.mkdtempSync(path.join(suiteRoot, `twice-fetched-${label}-`)),
+                upstream   = path.join(caseDir, 'upstream.git'),
+                work       = path.join(caseDir, 'work'),
+                mirrorRoot = path.join(caseDir, 'mirrors'),
+                mirrorPath = deriveMirrorRepoPath({mirrorRoot, repoSlug: 'neomjs/fixture'}),
+                managedRoot = path.join(caseDir, 'agents');
+
+            fs.mkdirSync(upstream);
+            git(upstream, 'init', '--bare', '-b', 'dev', '--quiet');
+            git(caseDir, 'clone', '--quiet', upstream, work);
+            pushBatch(work, 'a', 150, 'first');
+
+            fs.mkdirSync(path.dirname(mirrorPath), {recursive: true});
+            git(caseDir, 'clone', '--mirror', '--quiet', upstream, mirrorPath);
+
+            // Small fetch (< default unpackLimit=100) unpacks loose objects; large fetch adds a second pack.
+            pushBatch(work, smallDir, 3, 'small');
+            git(mirrorPath, 'fetch', '--quiet', 'origin');
+            pushBatch(work, largeDir, 150, 'large');
+            git(mirrorPath, 'fetch', '--quiet', 'origin');
+            expect(() => git(mirrorPath, 'fsck', '--full', '--strict')).not.toThrow();
+
+            const directTarget = path.join(caseDir, 'direct-seed');
+            const direct       = await seededCowClone({
+                cloneUrl: upstream,
+                repoPath: directTarget,
+                mirrorPath,
+                cowCopy : async (src, dst) => fs.copyFileSync(src, dst)
+            });
+
+            expect(direct.seeded).toBe(false);
+            expect(direct.reason).toContain('complete history');
+            expect(fs.existsSync(directTarget)).toBe(false);
+            expect(fs.readdirSync(caseDir).filter(name => name.startsWith('.neo-seed-'))).toEqual([]);
+
+            // Through ensureAgentRepo, the incomplete-pack mirror falls back cleanly to plain git clone.
+            const warnings = [];
+            const origWarn = console.warn;
+            console.warn   = msg => warnings.push(String(msg));
+            let seat;
+            try {
+                seat = await ensureAgentRepo({
+                    managedRoot,
+                    agentId : `seat-${label}`,
+                    repoSlug: 'neomjs/fixture',
+                    cloneUrl: upstream,
+                    mirrorRoot
+                })
+            } finally {
+                console.warn = origWarn
+            }
+
+            expect(seat.cloned).toBe(true);
+            expect(warnings.some(line => line.includes('complete history'))).toBe(true);
+            expect(git(seat.repoPath, 'log', '--oneline').split('\n').length).toBe(3);
+            expect(() => git(seat.repoPath, 'fsck', '--full')).not.toThrow()
+        }
+
+        // A mirror refreshed with fetch.unpackLimit=1 keeps all fetches packed and seeds completely without repack.
+        const
+            packedCase   = fs.mkdtempSync(path.join(suiteRoot, 'unpack-limit-1-')),
+            upstream     = path.join(packedCase, 'upstream.git'),
+            work         = path.join(packedCase, 'work'),
+            mirrorPath   = path.join(packedCase, 'mirror.git'),
+            seatPath     = path.join(packedCase, 'seat');
+
+        fs.mkdirSync(upstream);
+        git(upstream, 'init', '--bare', '-b', 'dev', '--quiet');
+        git(packedCase, 'clone', '--quiet', upstream, work);
+        pushBatch(work, 'a', 150, 'first');
+        git(packedCase, 'clone', '--mirror', '--quiet', upstream, mirrorPath);
+        pushBatch(work, 'small', 3, 'small');
+        git(mirrorPath, '-c', 'fetch.unpackLimit=1', 'fetch', '--prune', '--quiet', 'origin');
+        pushBatch(work, 'large', 150, 'large');
+        git(mirrorPath, '-c', 'fetch.unpackLimit=1', 'fetch', '--prune', '--quiet', 'origin');
+
+        const seeded = await seededCowClone({
+            cloneUrl: upstream,
+            repoPath: seatPath,
+            mirrorPath,
+            cowCopy : async (src, dst) => fs.copyFileSync(src, dst)
+        });
+
+        expect(seeded.seeded).toBe(true);
+        expect(git(seatPath, 'log', '--oneline').split('\n').length).toBe(3);
+        expect(() => git(seatPath, 'fsck', '--full')).not.toThrow()
+    });
+
     test('fails closed and removes staged mirror objects when the authenticated fetch fails', async () => {
         const
             {caseDir, mirrorPath} = createUpstreamAndMirror('auth-fail', 64 * 1024),
