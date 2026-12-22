@@ -70,7 +70,7 @@ class DataService extends Base {
     /**
      * Retrieves a specific record.
      * @param {Object} opts The options object.
-     * @param {String} opts.recordId The ID of the record.
+     * @param {Number|String} opts.recordId The ID of the record.
      * @param {String} [opts.storeId] Optional Store ID.
      * @param {String} [opts.sessionId] The target session ID.
      * @returns {Promise<Object>} The record data.

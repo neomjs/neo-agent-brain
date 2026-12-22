@@ -2957,8 +2957,10 @@ components:
         - recordId
       properties:
         recordId:
-          type: string
-          description: The ID of the record to retrieve
+          oneOf:
+            - type: string
+            - type: number
+          description: The ID of the record to retrieve. Pass a numeric key as a number.
         storeId:
           type: string
           description: Optional Store ID to scope the search
