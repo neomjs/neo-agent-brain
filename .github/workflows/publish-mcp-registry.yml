@@ -4,10 +4,17 @@ name: Publish MCP Registry
 # grants the `io.github.neomjs` namespace only to a credential that can read the organization
 # role; GitHub Actions OIDC from this repository is that credential, with no secret to hold.
 #
-# Dispatch it from `dev` once the npm version `server.json` names is live: the registry validates
-# each package against npm, so an earlier run fails. Unpublished servers remain excluded.
+# `publish-mcp-npm.yml` calls this after it publishes a server to npm. Dispatch it by hand from `dev`
+# once the npm version `server.json` names is live: the registry validates each package against npm,
+# so an earlier run fails. Unpublished servers remain excluded.
 
 on:
+  workflow_call:
+    inputs:
+      server:
+        description: 'Standalone MCP server manifest to publish'
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       server:
