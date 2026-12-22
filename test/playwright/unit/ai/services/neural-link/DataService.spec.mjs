@@ -22,8 +22,7 @@ import * as yaml         from 'js-yaml';
 import Ajv               from 'ajv';
 
 /**
- * @summary Coverage for `get_record` / `DataService.getRecord` numeric and string `recordId` keys
- * (neo-agent-brain#2490).
+ * @summary Coverage for `get_record` / `DataService.getRecord` numeric and string `recordId` keys.
  *
  * Stores whose key field declares no type hold numeric keys such as `3` (not `'3'`), so
  * `GetRecordRequest.recordId` must accept both `string` and `number` and `DataService.getRecord`
