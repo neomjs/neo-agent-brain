@@ -90,8 +90,8 @@ export function resolveStatusFields(options = {}) {
  *
  * **The bar is verdict authority, not observation.** `fieldKeys` answer *what was observed*;
  * `statusFields` answer *what may support the positive freshness verdict*. A label appears inside
- * that verdict — "Runtime <label> matches the current checkout" is emitted only on `status:
- * 'current'` — so it must be backed by the second set, never the first.
+ * that verdict — emitted only on `status: 'current'` alongside the compared digest names — so it
+ * must be backed by the second set, never the first.
  *
  * `source` therefore requires `gitHead` to be **status-driving**, not merely readable. A `rootDir`
  * alone only makes `gitHead` observed: `classifyRuntimeFreshness` defaults the status set to
@@ -420,8 +420,18 @@ class RuntimeFreshnessService extends Base {
                 `Restart or reconnect the ${serviceName} before asserting ${assertionFacts}.`
             );
         } else if (statusComparableFields.length || (!statusFieldSet.size && comparableFields.length)) {
+            const
+                comparedFields = statusComparableFields.length ? statusComparableFields : comparableFields,
+                isDigestOnly   = comparedFields.every(field => /digest/i.test(field)),
+                fieldNoun      = comparedFields.length === 1
+                    ? (isDigestOnly ? 'digest' : 'field')
+                    : (isDigestOnly ? 'digests' : 'fields');
+
             status = 'current';
-            details.push(`Runtime ${identityLabel} matches the current checkout.`);
+            details.push(
+                `Runtime ${identityLabel} matches its boot-time ${fieldNoun} (${comparedFields.join(', ')}); ` +
+                `this check does not measure distance to dev.`
+            );
         } else {
             status = 'unknown';
             details.push(

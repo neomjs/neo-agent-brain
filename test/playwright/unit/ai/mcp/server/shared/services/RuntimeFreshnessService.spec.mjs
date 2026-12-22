@@ -61,7 +61,10 @@ test.describe('Neo.ai.mcp.server.shared.services.RuntimeFreshnessService (#12776
             },
             hint: null
         });
-        expect(result.details[0]).toBe('Runtime schema identity matches the current checkout.');
+        expect(result.details[0]).toBe(
+            'Runtime schema identity matches its boot-time digest (openApiDigest); this check does not measure distance to dev.'
+        );
+        expect(result.details[0]).not.toContain('current checkout');
         expect(result.details[1]).toContain('Contextual runtime identity differs (gitHead)');
         expect(result.boot).toBeUndefined();
         expect(result.current).toBeUndefined();
@@ -221,6 +224,33 @@ test.describe('Neo.ai.mcp.server.shared.services.RuntimeFreshnessService (#12776
 
         expect(result.status).toBe('current');
         expect(result.stale).not.toHaveProperty('gitHead');
+    });
+
+    test('current-state details name the compared digests and do not claim current checkout', () => {
+        const result = RuntimeFreshnessService.classifyRuntimeFreshness({
+            startedAt: '2026-12-22T00:00:00.000Z',
+            boot     : {
+                configDigest : 'sha256:same-config',
+                openApiDigest: 'sha256:same-openapi'
+            },
+            current  : {
+                configDigest : 'sha256:same-config',
+                openApiDigest: 'sha256:same-openapi'
+            },
+            fieldKeys         : ['configDigest', 'openApiDigest'],
+            statusFields      : ['configDigest', 'openApiDigest'],
+            serviceName       : 'Memory Core MCP server',
+            identityLabel     : 'config/schema identity',
+            assertionFacts    : 'provider, config, or tool-schema facts',
+            restartScope      : 'cached provider/config state',
+            unavailableSummary: 'config digest and OpenAPI digest'
+        });
+
+        expect(result.status).toBe('current');
+        expect(result.details[0]).toBe(
+            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); this check does not measure distance to dev.'
+        );
+        expect(result.details[0]).not.toContain('current checkout');
     });
 
     /**

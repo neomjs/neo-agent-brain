@@ -2284,6 +2284,43 @@ components:
               type: string
               nullable: true
               description: Restart or re-handshake guidance when the runtime is stale.
+        runtimeRevision:
+          type: object
+          description: Read-only advisory showing the running Brain revision and how many commits it sits behind `dev`. Never alters `status`.
+          properties:
+            revision:
+              type: string
+              nullable: true
+              description: Running Brain SHA from `.neo-revision` or `organism-build-info.json`, or `null` when unavailable.
+            behindBy:
+              type: integer
+              nullable: true
+              description: Commits on `comparedTo` missing from `revision`, `0` when equal/ahead, or `null` when unavailable or unreachable.
+            comparedTo:
+              type: string
+              example: "dev"
+            checkedAt:
+              type: string
+              format: date-time
+            reason:
+              type: string
+              nullable: true
+              description: Diagnostic reason when `behindBy` is `null`; `null` on a completed comparison.
+        advisories:
+          type: array
+          description: Open non-fatal advisories (empty when none apply), such as a running Brain revision lagging `dev`.
+          items:
+            type: object
+            properties:
+              axis:
+                type: string
+                enum: [runtimeRevision]
+              state:
+                type: string
+                enum: [behind]
+              message:
+                type: string
+            required: [axis, state, message]
         githubCli:
           type: object
           properties:

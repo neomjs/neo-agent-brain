@@ -6,6 +6,10 @@ import Base                     from 'neo.mjs/src/core/Base.mjs';
 import logger                   from '../../mcp/server/github-workflow/logger.mjs';
 import semver                   from 'semver';
 import {assertExpectedIdentity} from '../../graph/assertExpectedIdentity.mjs';
+import {
+    formatRuntimeRevisionAdvisory,
+    readRuntimeRevisionSkew
+}                               from '../shared/runtimeRevisionSkew.mjs';
 
 const
     execAsync               = promisify(exec),
@@ -73,6 +77,29 @@ export function buildNotificationPreview(notifications = []) {
         unreadCount: relevant.length,
         latest     : relevant.slice(0, 5)
     }
+}
+
+/**
+ * @summary Builds open healthcheck advisories from non-fatal runtime skew observations.
+ *
+ * Returns an empty array when the running Brain revision is current (`behindBy === 0`) or
+ * unknown (`behindBy === null`). Never mutates healthcheck `status`.
+ *
+ * @param {Object|null} runtimeRevision Result from {@link HealthService#resolveRuntimeRevisionSkew}.
+ * @returns {Object[]}
+ */
+export function buildHealthAdvisories(runtimeRevision) {
+    const message = formatRuntimeRevisionAdvisory(runtimeRevision);
+
+    if (!message) {
+        return [];
+    }
+
+    return [{
+        axis : 'runtimeRevision',
+        state: 'behind',
+        message
+    }];
 }
 
 /**
@@ -188,6 +215,19 @@ class HealthService extends Base {
     runtimeFreshnessReader = null;
 
     /**
+     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
+     * (e.g. `buildInfoPath`, `filePath`, `compare`, `comparedTo`, `now`).
+     * @member {Object|null} runtimeRevisionSkewOptions
+     */
+    runtimeRevisionSkewOptions = null;
+
+    /**
+     * Optional unit-test seam replacing `execAsync` for `gh` CLI probes in {@link #healthcheck}.
+     * @member {Function|null} commandRunner
+     */
+    commandRunner = null;
+
+    /**
      * Optional unit-test seam for injecting the authenticated GitHub login read. Defaults to
      * resolving it via `gh api user --jq .login`; tests inject a drifted login to exercise the
      * degraded path without a live `gh`.
@@ -224,6 +264,16 @@ class HealthService extends Base {
     runtimeFreshnessCacheDuration = 30 * 1000;
 
     /**
+     * Executes a shell command via the injected test seam or `execAsync`.
+     * @param {String} command
+     * @returns {Promise<{stdout: String, stderr: String}>}
+     * @protected
+     */
+    execCommand(command) {
+        return (this.commandRunner || execAsync)(command);
+    }
+
+    /**
      * Verifies that the user is authenticated with GitHub via the `gh` CLI.
      *
      * Intent: Authentication is required for all GitHub API operations. This check
@@ -234,7 +284,7 @@ class HealthService extends Base {
      */
     async #checkGhAuth() {
         try {
-            const { stdout, stderr } = await execAsync('gh auth status');
+            const { stdout, stderr } = await this.execCommand('gh auth status');
             const out                = this.#combineOutput(stdout, stderr);
             return this.#parseAuthOutput(out);
         } catch (e) {
@@ -267,7 +317,7 @@ class HealthService extends Base {
      */
     async #checkGhVersion() {
         try {
-            const { stdout, stderr } = await execAsync('gh --version');
+            const { stdout, stderr } = await this.execCommand('gh --version');
             const out                = this.#combineOutput(stdout, stderr);
             return this.#parseVersionOutput(out, aiConfig.minGhVersion);
         } catch (e) {
@@ -387,7 +437,10 @@ class HealthService extends Base {
             this.#lastCheckTime) {
             const age = now - this.#lastCheckTime;
 
-            // If the cache is still fresh (< 5 minutes old), return it immediately
+            // If the cache is still fresh (< 5 minutes old), return it immediately.
+            // `runtimeRevision` and `advisories` ride on `#cachedHealth`, so the tool gate
+            // (`ensureHealthy()`) never waits on a compare request inside the cache window,
+            // whether the last compare succeeded or failed.
             if (age < this.#cacheDuration) {
                 logger.debug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
                 return {
@@ -406,31 +459,27 @@ class HealthService extends Base {
         // Cache is stale, was unhealthy, or doesn't exist - perform a fresh check
         logger.debug('[HealthService] Performing fresh health check');
 
-        // Create the promise and store it
-        this.#healthCheckPromise = this.#performHealthCheck().finally(() => {
-            // Always clear the promise when done, success or fail
+        // Store the cache BEFORE clearing `#healthCheckPromise` so callers resuming from the
+        // shared promise never observe an empty gap between dedup and cache.
+        this.#healthCheckPromise = this.#performHealthCheck().then(health => {
+            if (this.#previousStatus && this.#previousStatus !== health.status) {
+                if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
+                    logger.info('🎉 [HealthService] System recovered! GitHub CLI is now fully operational.');
+                } else if (this.#previousStatus === 'healthy' && health.status === 'unhealthy') {
+                    logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
+                }
+            }
+
+            this.#cachedHealth   = health;
+            this.#lastCheckTime  = Date.now();
+            this.#previousStatus = health.status;
+
+            return health;
+        }).finally(() => {
             this.#healthCheckPromise = null;
         });
 
-        const health = await this.#healthCheckPromise;
-
-        // Detect and log meaningful state transitions
-        // This helps users understand when their fixes (like running `gh auth login`) succeed
-        if (this.#previousStatus && this.#previousStatus !== health.status) {
-            if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
-                logger.info('🎉 [HealthService] System recovered! GitHub CLI is now fully operational.');
-            } else if (this.#previousStatus === 'healthy' && health.status === 'unhealthy') {
-                logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
-            }
-        }
-
-        // Update the cache with this fresh result
-        // Note: Even unhealthy results are stored, but won't be returned from cache
-        this.#cachedHealth   = health;
-        this.#lastCheckTime  = now;
-        this.#previousStatus = health.status;
-
-        return health;
+        return this.#healthCheckPromise;
     }
 
     /**
@@ -447,6 +496,16 @@ class HealthService extends Base {
             reader       : this.runtimeFreshnessReader,
             cacheDuration: this.runtimeFreshnessCacheDuration
         });
+    }
+
+    /**
+     * Resolves the running Brain revision and its commit distance behind `dev`.
+     * Read-only and advisory: never throws and never alters healthcheck `status`.
+     *
+     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
+     */
+    async resolveRuntimeRevisionSkew() {
+        return readRuntimeRevisionSkew(this.runtimeRevisionSkewOptions || {});
     }
 
     /**
@@ -485,7 +544,7 @@ class HealthService extends Base {
         let actualLogin;
 
         try {
-            const readLogin = this.agentLoginReader || (async () => (await execAsync('gh api user --jq .login')).stdout.trim());
+            const readLogin = this.agentLoginReader || (async () => (await this.execCommand('gh api user --jq .login')).stdout.trim());
             actualLogin = await readLogin();
         } catch (e) {
             // The authed login could not be resolved — fail closed; a drift cannot be ruled out.
@@ -539,6 +598,8 @@ class HealthService extends Base {
         };
 
         payload.runtimeFreshness = await this.resolveRuntimeFreshness();
+        payload.runtimeRevision  = await this.resolveRuntimeRevisionSkew();
+        payload.advisories       = buildHealthAdvisories(payload.runtimeRevision);
 
         // Step 1: Check version and installation
         // This single check answers both "is gh installed?" and "is the version OK?"
@@ -595,7 +656,7 @@ class HealthService extends Base {
 
             // Step 4: Enrich with Notifications (Passive Inbox) if authenticated
             try {
-                const { stdout }    = await execAsync("gh api 'notifications?participating=true'");
+                const { stdout }    = await this.execCommand("gh api 'notifications?participating=true'");
                 const notifications = JSON.parse(stdout);
                 payload.notificationPreview = buildNotificationPreview(notifications);
             } catch (e) {
