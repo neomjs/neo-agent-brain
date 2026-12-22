@@ -9,9 +9,11 @@ import GraphqlService     from '../GraphqlService.mjs';
 import ReleaseNotesSyncer from './ReleaseNotesSyncer.mjs';
 import {
     FETCH_DISCUSSION_COMMENTS_PAGE,
+    FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE,
     FETCH_DISCUSSION_REPLIES_PAGE,
     FETCH_DISCUSSIONS_FOR_SYNC,
-    FETCH_SINGLE_DISCUSSION_FOR_SYNC
+    FETCH_SINGLE_DISCUSSION_FOR_SYNC,
+    VERIFY_DISCUSSION_ABSENCE
 } from '../queries/discussionQueries.mjs';
 import contentPath             from '../shared/contentPath.mjs';
 import {buildContentInventory} from '../shared/contentInventory.mjs';
@@ -25,6 +27,7 @@ import pruneEmptyDirs                                        from '../shared/pru
 import {verifyDiscussionFrontmatter}                         from './verifyFrontmatterIntegrity.mjs';
 
 const conversationPageSizes = Object.freeze({comments: 50, replies: 20});
+const inventoryPageSize     = 100;
 
 /**
  * @summary Handles the fetching and local synchronization of GitHub Discussions.
@@ -103,7 +106,7 @@ class DiscussionSyncer extends Base {
         const candidates = new Set((inventory.get(discussionNumber) || []).map(copy => path.resolve(copy.absPath)));
 
         if (oldAbsolutePath) candidates.add(path.resolve(oldAbsolutePath));
-        candidates.delete(path.resolve(targetPath));
+        if (targetPath) candidates.delete(path.resolve(targetPath));
 
         let removed = 0;
 
@@ -117,6 +120,253 @@ class DiscussionSyncer extends Base {
         }
 
         return removed;
+    }
+
+    /**
+     * @summary Removes every cached surface for one discussion: on-disk copies, inventory entry, metadata row, and index removal.
+     * @param {Number} discussionNumber
+     * @param {Object} metadata The sync metadata object (mutated in place).
+     * @param {Map<Number, Array<{absPath: String}>>} inventory Complete on-disk corpus inventory (mutated in place).
+     * @param {Array<Object>} indexRemovals Accumulator of `{repoSlug, type, id}` removals for `_index.json`.
+     * @returns {Promise<Number>} Count of unlinked files.
+     * @private
+     */
+    async #evictCachedDiscussion(discussionNumber, metadata, inventory, indexRemovals) {
+        const oldAbsolutePath = this.#resolvePath(metadata.discussions[discussionNumber]?.path);
+        const removedFiles    = await this.#removeOtherCopies(discussionNumber, null, inventory, oldAbsolutePath);
+
+        inventory.delete(discussionNumber);
+        delete metadata.discussions[discussionNumber];
+        indexRemovals.push({repoSlug: aiConfig.repo, type: 'discussions', id: discussionNumber});
+
+        return removedFiles;
+    }
+
+    /**
+     * @summary Compares a GraphQL error `path` array against an exact field path.
+     * @param {*} actual Candidate error path.
+     * @param {String[]} expected Exact field path.
+     * @returns {Boolean}
+     * @private
+     */
+    #isPathEqual(actual, expected) {
+        return Array.isArray(actual) &&
+               actual.length === expected.length &&
+               expected.every((segment, index) => actual[index] === segment);
+    }
+
+    /**
+     * @summary Walks every live discussion number in the configured repository for deletion reconciliation.
+     * @returns {Promise<{complete: Boolean, repositoryId?: String, liveNumbers?: Set<Number>, reason?: String}>}
+     * @private
+     */
+    async #fetchLiveDiscussionInventory() {
+        const liveNumbers = new Set();
+        const seenCursors = new Set();
+
+        let cursor             = null;
+        let expectedTotalCount = null;
+        let hasNextPage        = true;
+        let repositoryId       = null;
+
+        try {
+            while (hasNextPage) {
+                const data = await GraphqlService.query(FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE, {
+                    owner: aiConfig.owner,
+                    repo : aiConfig.repo,
+                    limit: inventoryPageSize,
+                    cursor
+                });
+
+                const repository = data?.repository;
+
+                if (!repository || typeof repository.id !== 'string' || repository.id.length === 0) {
+                    return {complete: false, reason: 'repository-unavailable'};
+                }
+
+                if (repositoryId === null) {
+                    repositoryId = repository.id;
+                } else if (repository.id !== repositoryId) {
+                    return {complete: false, reason: 'repository-id-mutated'};
+                }
+
+                if (repository.hasDiscussionsEnabled !== true) {
+                    return {complete: false, reason: 'discussions-disabled'};
+                }
+
+                const conn = repository.discussions;
+
+                if (!Array.isArray(conn?.nodes) ||
+                    !Number.isInteger(conn?.totalCount) || conn.totalCount < 0 ||
+                    typeof conn?.pageInfo?.hasNextPage !== 'boolean') {
+                    return {complete: false, reason: 'incomplete-pagination-metadata'};
+                }
+
+                if (expectedTotalCount === null) {
+                    expectedTotalCount = conn.totalCount;
+                } else if (conn.totalCount !== expectedTotalCount) {
+                    return {complete: false, reason: 'total-count-mutated'};
+                }
+
+                for (const node of conn.nodes) {
+                    if (!Number.isInteger(node?.number) || node.number < 1 || liveNumbers.has(node.number)) {
+                        return {complete: false, reason: 'invalid-or-duplicate-node'};
+                    }
+                    liveNumbers.add(node.number);
+                }
+
+                if (liveNumbers.size > expectedTotalCount) {
+                    return {complete: false, reason: 'count-mismatch'};
+                }
+
+                hasNextPage = conn.pageInfo.hasNextPage;
+
+                if (hasNextPage) {
+                    const nextCursor = conn.pageInfo.endCursor;
+
+                    if (typeof nextCursor !== 'string' || nextCursor.length === 0 ||
+                        seenCursors.has(nextCursor) || conn.nodes.length === 0) {
+                        return {complete: false, reason: 'cursor-stalled'};
+                    }
+
+                    seenCursors.add(nextCursor);
+                    cursor = nextCursor;
+                }
+            }
+        } catch (error) {
+            return {complete: false, reason: error?.message || String(error)};
+        }
+
+        if (liveNumbers.size !== expectedTotalCount) {
+            return {complete: false, reason: 'count-mismatch'};
+        }
+
+        return {complete: true, repositoryId, liveNumbers};
+    }
+
+    /**
+     * @summary Confirms whether a single discussion absent from live inventory was deleted at GitHub.
+     * @param {Number} discussionNumber Candidate discussion number.
+     * @param {String} expectedRepositoryId Repository node ID observed during the live inventory walk.
+     * @returns {Promise<{confirmedDeleted: Boolean, reason: String}>}
+     * @private
+     */
+    async #verifyDiscussionDeletion(discussionNumber, expectedRepositoryId) {
+        let response;
+
+        try {
+            response = await GraphqlService.query(
+                VERIFY_DISCUSSION_ABSENCE,
+                {
+                    owner : aiConfig.owner,
+                    repo  : aiConfig.repo,
+                    number: discussionNumber
+                },
+                {strict: false}
+            );
+        } catch (error) {
+            return {confirmedDeleted: false, reason: error?.message || String(error)};
+        }
+
+        const hasPartialEnvelope = Boolean(
+            response &&
+            Object.prototype.hasOwnProperty.call(response, 'data') &&
+            Array.isArray(response.errors)
+        );
+        const data       = hasPartialEnvelope ? response.data : response;
+        const errors     = hasPartialEnvelope ? response.errors : [];
+        const repository = data?.repository;
+
+        if (!repository || repository.id !== expectedRepositoryId) {
+            return {confirmedDeleted: false, reason: 'repository-unavailable-or-mismatched'};
+        }
+
+        if (repository.hasDiscussionsEnabled !== true) {
+            return {confirmedDeleted: false, reason: 'discussions-disabled'};
+        }
+
+        if (repository.discussion !== null) {
+            return {confirmedDeleted: false, reason: 'still-present'};
+        }
+
+        if (repository.issueOrPullRequest !== null) {
+            return {confirmedDeleted: false, reason: 'occupied-by-issue-or-pr'};
+        }
+
+        const hasDiscussionNotFound = errors.some(err =>
+            err?.type === 'NOT_FOUND' &&
+            this.#isPathEqual(err.path, ['repository', 'discussion'])
+        );
+
+        const hasUnexpectedError = errors.some(err =>
+            err?.type !== 'NOT_FOUND' ||
+            !(this.#isPathEqual(err.path, ['repository', 'discussion']) ||
+              this.#isPathEqual(err.path, ['repository', 'issueOrPullRequest']))
+        );
+
+        if (!hasDiscussionNotFound || hasUnexpectedError) {
+            return {
+                confirmedDeleted: false,
+                reason          : hasUnexpectedError ? 'ambiguous-graphql-error' : 'missing-not-found-proof'
+            };
+        }
+
+        return {confirmedDeleted: true, reason: 'confirmed-not-found'};
+    }
+
+    /**
+     * @summary Reconciles cached discussions absent from both the delta batch and live repository inventory.
+     * @param {Object} metadata The sync metadata object (mutated in place).
+     * @param {Array<Object>} allDiscussions Discussions fetched in this run's delta pass.
+     * @param {Map<Number, Array<{absPath: String}>>} inventory Complete on-disk corpus inventory.
+     * @param {Array<Object>} indexRemovals Accumulator of `{repoSlug, type, id}` removals for `_index.json`.
+     * @param {Number[]} refetchDiscussions Discussion numbers scheduled for explicit force-refetch.
+     * @returns {Promise<{deleted: Number[], removedFiles: Number}>}
+     * @private
+     */
+    async #reconcileDeletedDiscussions(metadata, allDiscussions, inventory, indexRemovals, refetchDiscussions = []) {
+        const fetchedNumbers = new Set(allDiscussions.map(discussion => discussion.number));
+        const refetchSet     = new Set(refetchDiscussions);
+        const cachedNumbers  = new Set([
+            ...Object.keys(metadata.discussions || {}).map(Number).filter(number => Number.isInteger(number) && number > 0),
+            ...inventory.keys()
+        ]);
+
+        const unaccountedNumbers = [...cachedNumbers]
+            .filter(number => !fetchedNumbers.has(number) && !refetchSet.has(number))
+            .sort((a, b) => a - b);
+
+        if (unaccountedNumbers.length === 0) {
+            return {deleted: [], removedFiles: 0};
+        }
+
+        const liveInventory = await this.#fetchLiveDiscussionInventory();
+
+        if (!liveInventory.complete) {
+            logger.warn(
+                `⚠️ Skipping discussion deletion reconciliation (${liveInventory.reason}); ` +
+                `preserving ${unaccountedNumbers.length} cached discussion(s).`
+            );
+            return {deleted: [], removedFiles: 0};
+        }
+
+        const vanishedCandidates = unaccountedNumbers.filter(number => !liveInventory.liveNumbers.has(number));
+        const deleted            = [];
+        let   removedFiles       = 0;
+
+        for (const number of vanishedCandidates) {
+            const verdict = await this.#verifyDiscussionDeletion(number, liveInventory.repositoryId);
+
+            if (verdict.confirmedDeleted) {
+                removedFiles += await this.#evictCachedDiscussion(number, metadata, inventory, indexRemovals);
+                deleted.push(number);
+                logger.info(`🗑️ Discussion #${number} confirmed deleted at GitHub; removed cached copies, index entry, and metadata.`);
+            } else {
+                logger.warn(`⚠️ Preserving cached discussion #${number}; deletion not confirmed (${verdict.reason}).`);
+            }
+        }
+
+        return {deleted, removedFiles};
     }
 
     /**
@@ -668,43 +918,22 @@ class DiscussionSyncer extends Base {
         }
 
         const stats = {
-            count : 0,
-            synced: []
+            count  : 0,
+            synced : [],
+            deleted: []
         };
 
-        const cachedDiscussions = metadata.discussions || {};
+        metadata.discussions ??= {};
+
+        const cachedDiscussions = metadata.discussions;
         const denylistNumbers   = new Set(issueSyncConfig.discussionDenylist.numbers);
 
-        // Containment: quarantine denylisted discussions — removing both the file AND the
-        // content-index entry — for the current fetch AND for cached copies GitHub no longer lists
-        // (a hidden / spam-hammered artifact drops out of the list query while a prior local copy
-        // persists). Number-denylist is the guaranteed cached-quarantine lever: `metadata.discussions`
-        // persists `number` but not author, so author-denylist is fetch-time exclusion only. The
-        // empty default denylist makes this a no-op. `quarantineRemovals` is consumed by the
-        // post-loop `updateContentIndex` call so stale `discussions/<id>` lookups cannot survive.
+        // Containment: exclude denylisted discussions before conversation hydration so blocked items
+        // never trigger continuation pages; cached copies, index rows, and metadata rows are evicted
+        // together once the on-disk inventory is built below.
         const deniedFetchedNumbers = new Set(
             allDiscussions.filter(discussion => this.#isDenylisted(discussion)).map(discussion => discussion.number)
         );
-        const cachedDeniedNumbers = Object.keys(cachedDiscussions)
-            .map(Number).filter(number => denylistNumbers.has(number));
-        const quarantineRemovals = [];
-        for (const number of new Set([...cachedDeniedNumbers, ...deniedFetchedNumbers])) {
-            const cachedPath = cachedDiscussions[number]?.path;
-            if (cachedPath) {
-                await fs.unlink(this.#resolvePath(cachedPath)).catch(() => {});
-            }
-            quarantineRemovals.push({repoSlug: aiConfig.repo, type: 'discussions', id: number});
-
-            // Removed EXPLICITLY. Containment clears three surfaces — the file above, the content-index
-            // entry via `quarantineRemovals`, and this metadata row — and the row used to disappear only
-            // as a side effect of the repopulation wiping the whole cache. That made the wipe do two
-            // unrelated jobs, and converting it to a merge silently left quarantined discussions holding
-            // a live metadata entry. Naming the removal here is what keeps containment complete
-            // independently of how the cache is rebuilt.
-            delete metadata.discussions[number];
-
-            logger.warn(`🛡️ Discussion #${number} is denylisted (containment); quarantined + excluded from sync.`);
-        }
 
         if (deniedFetchedNumbers.size > 0) {
             allDiscussions = allDiscussions.filter(discussion => !deniedFetchedNumbers.has(discussion.number));
@@ -714,9 +943,33 @@ class DiscussionSyncer extends Base {
             await this.#hydrateDiscussionConversation(discussion)
         }
 
-        const inventory            = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: issueSyncConfig.discussionFilenamePrefix});
-        const planBuckets          = this.#planBuckets(metadata, allDiscussions, inventory);
+        const inventory           = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: issueSyncConfig.discussionFilenamePrefix});
+        const cachedDeniedNumbers = new Set([
+            ...Object.keys(cachedDiscussions).map(Number),
+            ...inventory.keys()
+        ].filter(number => denylistNumbers.has(number)));
+        const indexRemovals        = [];
         let   shouldPruneEmptyDirs = false;
+
+        for (const number of new Set([...cachedDeniedNumbers, ...deniedFetchedNumbers])) {
+            const removedFiles = await this.#evictCachedDiscussion(number, metadata, inventory, indexRemovals);
+
+            if (removedFiles > 0) shouldPruneEmptyDirs = true;
+            logger.warn(`🛡️ Discussion #${number} is denylisted (containment); quarantined + excluded from sync.`);
+        }
+
+        const reconciled = await this.#reconcileDeletedDiscussions(
+            metadata,
+            allDiscussions,
+            inventory,
+            indexRemovals,
+            refetchDiscussions
+        );
+
+        stats.deleted.push(...reconciled.deleted);
+        if (reconciled.removedFiles > 0) shouldPruneEmptyDirs = true;
+
+        const planBuckets = this.#planBuckets(metadata, allDiscussions, inventory);
 
         for (const discussion of allDiscussions) {
             try {
@@ -781,7 +1034,6 @@ class DiscussionSyncer extends Base {
         // its `path` and `contentHash`, miss the unchanged-content shortcut, and be rewritten on
         // every subsequent run. The two changes are one change: persisting `updatedAt` below without
         // this merge would trade a loud failure for a permanent non-empty generated diff.
-        metadata.discussions ??= {};
         const indexEntries = [];
 
         allDiscussions.forEach(d => {
@@ -814,7 +1066,7 @@ class DiscussionSyncer extends Base {
             }));
         });
 
-        const indexMutations = {upsert: indexEntries, remove: quarantineRemovals};
+        const indexMutations = {upsert: indexEntries, remove: indexRemovals};
 
         // Named discussions are refetched whether or not the delta returned them: a named one drifted
         // without an `updatedAt` change, so the delta's cutoff does not reach it.

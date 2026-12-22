@@ -423,3 +423,77 @@ export const FETCH_DISCUSSION_REPLIES_PAGE = `
     }
   }
 `;
+
+/**
+ * @summary Lists every live discussion number in a repository for deletion reconciliation.
+ *
+ * Returns repository identity and `hasDiscussionsEnabled` beside paginated discussion numbers so the
+ * syncer can distinguish a complete live inventory from access loss, disabled Discussions, or
+ * truncated pagination without fetching conversation bodies or comments.
+ *
+ * Variables required:
+ * - $owner: String!
+ * - $repo: String!
+ * - $limit: Int!
+ * - $cursor: String
+ */
+export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
+  query FetchDiscussionInventoryForReconcile(
+    $owner: String!
+    $repo: String!
+    $limit: Int!
+    $cursor: String
+  ) {
+    repository(owner: $owner, name: $repo) {
+      id
+      hasDiscussionsEnabled
+      discussions(
+        first: $limit
+        after: $cursor
+        orderBy: {field: CREATED_AT, direction: ASC}
+      ) {
+        totalCount
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          number
+        }
+      }
+    }
+  }
+`;
+
+/**
+ * @summary Verifies whether one vanished discussion number is absent from an accessible repository.
+ *
+ * Queried with `{strict: false}` so the caller inspects `data.repository` alongside typed GraphQL
+ * errors. Confirming deletion requires the same repository ID as the live inventory,
+ * `hasDiscussionsEnabled: true`, null `discussion` and `issueOrPullRequest`, and an exact `NOT_FOUND`
+ * error at `['repository', 'discussion']` with no unexpected errors.
+ *
+ * Variables required:
+ * - $owner: String!
+ * - $repo: String!
+ * - $number: Int!
+ */
+export const VERIFY_DISCUSSION_ABSENCE = `
+  query VerifyDiscussionAbsence(
+    $owner: String!
+    $repo: String!
+    $number: Int!
+  ) {
+    repository(owner: $owner, name: $repo) {
+      id
+      hasDiscussionsEnabled
+      discussion(number: $number) {
+        id
+        number
+      }
+      issueOrPullRequest(number: $number) {
+        __typename
+      }
+    }
+  }
+`;
