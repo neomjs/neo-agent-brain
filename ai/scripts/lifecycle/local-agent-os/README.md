@@ -138,7 +138,17 @@ NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${NEO_WAKE_RECEIVER_STATE_DIR}/records
 
 ```sh
 mkdir -p -m 0700 "${HOME}/Library/Application Support/Neo/AgentOS/wake/state/records"
+mkdir -p -m 0700 "${HOME}/.neo-ai/tenant-family-roster"
 ```
+
+The tenant family roster bind (`NEO_TENANT_FAMILY_ROSTER_HOST_DIR`, default
+`${HOME}/.neo-ai/tenant-family-roster`) mounts that dedicated directory into
+`/app/tenant-family-roster` (`read_only: true` on `kb-server`, `mc-server`, and
+`orchestrator`; read-write on `fleet-server`; `create_host_path: false`) and
+wires `NEO_TENANT_FAMILY_ROSTER_PATH=/app/tenant-family-roster/tenant-family-roster.json`.
+Place `tenant-family-roster.json` inside that directory before starting a fresh
+plane so containers do not boot with `tenant-roster-missing`, and never bind a
+single file or the whole host `brain/` root.
 
 **A deployment without a receiver** — the containerized half alone, or a Windows
 host (no wake delivery, see the [platform matrix](#platform-matrix)) — declares
