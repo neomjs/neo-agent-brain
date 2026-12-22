@@ -104,6 +104,9 @@ export function detectAxisPresence(properties = {}) {
 
 /**
  * @summary Walks a concept neighborhood over RAW edges, breadth-first, bounded.
+ *
+ * A neighbor's label comes from {@link Neo.ai.graph.Database#getNode}, so a stored node that is not cached
+ * keeps it; a `db` without `getNode` (the read-only diagnostics adapter) answers from `db.nodes`.
  * @param {Object} options
  * @param {Object} options.graphService Bound GraphService instance.
  * @param {String} options.conceptId Root concept node id.
@@ -154,7 +157,7 @@ export function walkConceptNeighborhood({graphService, conceptId, maxHops = 2, h
 
                 const
                     neighborId = edge.source === fromId ? edge.target : edge.source,
-                    node       = graphService?.db?.nodes?.get?.(neighborId),
+                    node       = graphService.db.getNode?.(neighborId) ?? graphService.db.nodes.get(neighborId),
                     label      = node?.label || 'UNKNOWN';
 
                 // node-RLS (retrieval path): a node-RLS-INVISIBLE neighbor must NEVER become a hop / candidate

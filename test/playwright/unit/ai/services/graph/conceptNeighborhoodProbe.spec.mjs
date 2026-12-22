@@ -28,11 +28,14 @@ import {
 } from '../../../../../../ai/services/graph/conceptNeighborhoodProbe.mjs';
 
 /**
- * Hermetic GraphService fake exposing exactly the seams the probe consumes.
+ * Hermetic GraphService fake exposing exactly the seams the probe consumes. `nodes` start in the cache;
+ * `stored` nodes are in storage only until `db.getNode` reads one and caches it, as the real Database does.
  * Any write-path access fails the test, enforcing the probe's zero-write contract.
  */
-function createGraphServiceFixture({edges = [], nodes = [], failOnWrite = null} = {}) {
-    const nodeMap = new Map(nodes.map(n => [n.id, n]));
+function createGraphServiceFixture({edges = [], nodes = [], stored = [], failOnWrite = null} = {}) {
+    const
+        nodeMap   = new Map(nodes.map(n => [n.id, n])),
+        storedMap = new Map(stored.map(n => [n.id, n]));
 
     return {
         db: {
@@ -59,6 +62,11 @@ function createGraphServiceFixture({edges = [], nodes = [], failOnWrite = null} 
             nodes: {
                 get: id => nodeMap.get(id) || null
             },
+            getNode(id) {
+                if (!nodeMap.has(id) && storedMap.has(id)) nodeMap.set(id, storedMap.get(id));
+
+                return nodeMap.get(id) || null
+            },
             addEdge: () => {
                 (failOnWrite || (() => { throw new Error('probe wrote an edge') }))()
             }
@@ -67,7 +75,7 @@ function createGraphServiceFixture({edges = [], nodes = [], failOnWrite = null} 
             (failOnWrite || (() => { throw new Error('probe wrote a node') }))()
         },
         listNodeRecordsByType({type}) {
-            return {records: nodes.filter(n => n.label === type).map(n => ({id: n.id}))}
+            return {records: [...nodes, ...stored].filter(n => n.label === type).map(n => ({id: n.id}))}
         }
     }
 }
@@ -132,7 +140,7 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
     test('walkConceptNeighborhood is bounded, stamped, and performs zero writes', () => {
         let   wrote   = false;
         const fixture = createGraphServiceFixture({
-            nodes: FIXTURE().listNodeRecordsByType({type: 'CONCEPT'}).records
+            stored: FIXTURE().listNodeRecordsByType({type: 'CONCEPT'}).records
                 .map(r => ({id: r.id, label: 'CONCEPT'}))
                 .concat([{id: 'file:src/a.mjs', label: 'FILE'}, {id: 'mem-1', label: 'MEMORY'}]),
             edges: [
@@ -149,6 +157,90 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
         expect(walk.hops.length).toBeLessThanOrEqual(3);
         expect(walk.hops.every(h => typeof h.readAt === 'string')).toBe(true);
         expect(walk.hops.every(h => h.axisPresence)).toBeTruthy();
+        expect(walk.hops.every(h => h.neighborLabel !== 'UNKNOWN')).toBe(true); // every label came from storage
+    });
+
+    test('walkConceptNeighborhood labels a neighbor that is stored and not cached, and expands through it', () => {
+        const fixture = createGraphServiceFixture({
+            stored: [
+                {id: 'c-root',    label: 'CONCEPT'},
+                {id: 'c-sib',     label: 'CONCEPT'},
+                {id: 'file-deep', label: 'FILE'}
+            ],
+            edges: [
+                {id: 'r1', source: 'c-root', target: 'c-sib',     type: 'RELATES_TO',     properties: {weight: 1}},
+                {id: 'a1', source: 'c-sib',  target: 'file-deep', type: 'IMPLEMENTED_BY', properties: {weight: 1}}
+            ]
+        });
+
+        // the retrieval path's allow-list: an UNKNOWN neighbor is never expanded through
+        const walk = walkConceptNeighborhood({
+            graphService: fixture, conceptId: 'c-root', maxHops: 2, traversableLabels: ['CONCEPT']
+        });
+
+        // the second hop is the walk's usual edge back to the root
+        expect(walk.hops.map(h => [h.neighborId, h.neighborLabel])).toEqual([
+            ['c-sib',     'CONCEPT'],
+            ['c-root',    'CONCEPT'],
+            ['file-deep', 'FILE']
+        ]);
+    });
+
+    test('walkConceptNeighborhood rlsPredicate refuses a neighbor whose label came from storage — no hop, no expansion', () => {
+        const
+            seen    = [],
+            fixture = createGraphServiceFixture({
+                stored: [
+                    {id: 'c-root',    label: 'CONCEPT'},
+                    {id: 'c-open',    label: 'CONCEPT'},
+                    {id: 'c-private', label: 'CONCEPT'},
+                    {id: 'file-deep', label: 'FILE'}
+                ],
+                edges: [
+                    {id: 'r1', source: 'c-root',    target: 'c-open',    type: 'RELATES_TO',     properties: {}},
+                    {id: 'r2', source: 'c-root',    target: 'c-private', type: 'RELATES_TO',     properties: {}},
+                    {id: 'a1', source: 'c-private', target: 'file-deep', type: 'IMPLEMENTED_BY', properties: {}}
+                ]
+            }),
+            walk = walkConceptNeighborhood({
+                graphService: fixture, conceptId: 'c-root', maxHops: 2,
+                rlsPredicate: (neighborId, label) => {
+                    seen.push(`${neighborId}:${label}`);
+                    return neighborId !== 'c-private'
+                }
+            }),
+            hopIds = walk.hops.map(h => h.neighborId);
+
+        expect(seen).toContain('c-private:CONCEPT');
+        expect(hopIds).toContain('c-open');
+        expect(hopIds).not.toContain('c-private');
+        expect(hopIds).not.toContain('file-deep');
+    });
+
+    test('walkConceptNeighborhood keeps UNKNOWN for a neighbor that is neither cached nor stored', () => {
+        const fixture = createGraphServiceFixture({
+            stored: [{id: 'c-root', label: 'CONCEPT'}],
+            edges : [
+                {id: 'r1', source: 'c-root', target: 'c-gone',    type: 'RELATES_TO',     properties: {}},
+                {id: 'a1', source: 'c-gone', target: 'file-deep', type: 'IMPLEMENTED_BY', properties: {}}
+            ]
+        });
+
+        const walk = walkConceptNeighborhood({
+            graphService: fixture, conceptId: 'c-root', maxHops: 2, traversableLabels: ['CONCEPT']
+        });
+
+        expect(walk.hops.map(h => [h.neighborId, h.neighborLabel])).toEqual([['c-gone', 'UNKNOWN']]);
+    });
+
+    test('walkConceptNeighborhood reads db.nodes when the db has no getNode, as the diagnostics adapter does', () => {
+        const fixture = FIXTURE();
+
+        delete fixture.db.getNode;
+
+        const walk = walkConceptNeighborhood({graphService: fixture, conceptId: 'golden-path', maxHops: 1});
+
+        expect(walk.hops.map(h => h.neighborLabel)).toEqual(['FILE', 'MEMORY']);
     });
 
     test('walkConceptNeighborhood traversableEdgeTypes gates expansion by edge.type — arbitrary edges do not carry the walk onward', () => {
