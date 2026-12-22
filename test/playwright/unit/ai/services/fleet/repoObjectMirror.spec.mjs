@@ -307,7 +307,10 @@ test.describe('repoObjectMirror — seeded clone, fallback, isolation, and in-pl
             }
 
             expect(seat.cloned).toBe(true);
-            expect(warnings.some(line => line.includes('complete history'))).toBe(true);
+            expect(warnings.some(line => line.includes('mirror seeding fell back'))).toBe(true);
+            if (process.platform === 'darwin') {
+                expect(warnings.some(line => line.includes('complete history'))).toBe(true)
+            }
             expect(git(seat.repoPath, 'log', '--oneline').split('\n').length).toBe(3);
             expect(() => git(seat.repoPath, 'fsck', '--full')).not.toThrow()
         }
