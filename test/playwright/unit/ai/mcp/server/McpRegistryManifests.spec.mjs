@@ -123,5 +123,30 @@ test.describe('MCP Registry server.json manifests', () => {
 
         expect(workflow.on?.workflow_dispatch?.inputs?.server?.default).toBe('neural-link');
         expect(options).toEqual(['neural-link', 'memory-core', 'all']);
+        expect(workflow.on?.workflow_call?.inputs?.server?.type).toBe('string');
+    });
+
+    test('publish-mcp-npm workflow gives the publishing credential to one job, on dev, with only the tarball', async () => {
+        const workflowPath              = path.join(process.cwd(), '.github/workflows/publish-mcp-npm.yml');
+        const source                    = await fs.readFile(workflowPath, 'utf8');
+        const workflow                  = load(source);
+        const {pack, publish, registry} = workflow.jobs;
+
+        expect(workflow.on.push).toEqual({branches: ['dev'], paths: ['ai/mcp/server/neural-link/server.json']});
+        expect(workflow.on.workflow_dispatch.inputs.server.options).toEqual(['neural-link']);
+        expect(workflow.permissions).toEqual({contents: 'read'});
+        expect(source).not.toContain('secrets.');
+
+        expect(pack.permissions).toBeUndefined();
+        expect(pack.environment).toBeUndefined();
+
+        expect(publish.needs).toBe('pack');
+        expect(publish.if).toContain("github.ref == 'refs/heads/dev'");
+        expect(publish.environment).toBe('npm-publish');
+        expect(publish.permissions).toEqual({'id-token': 'write'});
+        expect(publish.steps.some(step => step.uses?.startsWith('actions/checkout'))).toBe(false);
+
+        expect(registry.needs).toBe('publish');
+        expect(registry.uses).toBe('./.github/workflows/publish-mcp-registry.yml');
     });
 });
