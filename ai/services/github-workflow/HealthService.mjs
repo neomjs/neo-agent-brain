@@ -7,8 +7,8 @@ import logger                   from '../../mcp/server/github-workflow/logger.mj
 import semver                   from 'semver';
 import {assertExpectedIdentity} from '../../graph/assertExpectedIdentity.mjs';
 import {
-    createRuntimeRevisionSkewReader,
-    formatRuntimeRevisionAdvisory
+    formatRuntimeRevisionAdvisory,
+    readRuntimeRevisionSkew
 }                               from '../shared/runtimeRevisionSkew.mjs';
 
 const
@@ -185,13 +185,6 @@ class HealthService extends Base {
     #runtimeFreshnessTracker = runtimeFreshnessTracker;
 
     /**
-     * Cached reader for running Brain revision distance behind `dev`.
-     * @member {{clearCache: Function, read: Function}} #runtimeRevisionSkewReader
-     * @private
-     */
-    #runtimeRevisionSkewReader = createRuntimeRevisionSkewReader();
-
-    /**
      * Boot-time runtime identity captured before long-lived MCP clients can go stale.
      * @member {Object} bootRuntimeIdentity
      */
@@ -274,9 +267,9 @@ class HealthService extends Base {
      * Executes a shell command via the injected test seam or `execAsync`.
      * @param {String} command
      * @returns {Promise<{stdout: String, stderr: String}>}
-     * @private
+     * @protected
      */
-    #execCommand(command) {
+    execCommand(command) {
         return (this.commandRunner || execAsync)(command);
     }
 
@@ -291,7 +284,7 @@ class HealthService extends Base {
      */
     async #checkGhAuth() {
         try {
-            const { stdout, stderr } = await this.#execCommand('gh auth status');
+            const { stdout, stderr } = await this.execCommand('gh auth status');
             const out                = this.#combineOutput(stdout, stderr);
             return this.#parseAuthOutput(out);
         } catch (e) {
@@ -324,7 +317,7 @@ class HealthService extends Base {
      */
     async #checkGhVersion() {
         try {
-            const { stdout, stderr } = await this.#execCommand('gh --version');
+            const { stdout, stderr } = await this.execCommand('gh --version');
             const out                = this.#combineOutput(stdout, stderr);
             return this.#parseVersionOutput(out, aiConfig.minGhVersion);
         } catch (e) {
@@ -359,7 +352,6 @@ class HealthService extends Base {
         this.#cachedHealth  = null;
         this.#lastCheckTime = null;
         this.#runtimeFreshnessTracker.clearCache();
-        this.#runtimeRevisionSkewReader.clearCache();
         logger.debug('[HealthService] Cache cleared, next health check will be fresh');
     }
 
@@ -445,15 +437,15 @@ class HealthService extends Base {
             this.#lastCheckTime) {
             const age = now - this.#lastCheckTime;
 
-            // If the cache is still fresh (< 5 minutes old), return it immediately
+            // If the cache is still fresh (< 5 minutes old), return it immediately.
+            // `runtimeRevision` and `advisories` ride on `#cachedHealth`, so the tool gate
+            // (`ensureHealthy()`) never waits on a compare request inside the cache window,
+            // whether the last compare succeeded or failed.
             if (age < this.#cacheDuration) {
                 logger.debug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
-                const runtimeRevision = await this.resolveRuntimeRevisionSkew();
                 return {
                     ...this.#cachedHealth,
-                    runtimeFreshness: await this.resolveRuntimeFreshness(),
-                    runtimeRevision,
-                    advisories      : buildHealthAdvisories(runtimeRevision)
+                    runtimeFreshness: await this.resolveRuntimeFreshness()
                 };
             }
         }
@@ -467,31 +459,27 @@ class HealthService extends Base {
         // Cache is stale, was unhealthy, or doesn't exist - perform a fresh check
         logger.debug('[HealthService] Performing fresh health check');
 
-        // Create the promise and store it
-        this.#healthCheckPromise = this.#performHealthCheck().finally(() => {
-            // Always clear the promise when done, success or fail
+        // Store the cache BEFORE clearing `#healthCheckPromise` so callers resuming from the
+        // shared promise never observe an empty gap between dedup and cache.
+        this.#healthCheckPromise = this.#performHealthCheck().then(health => {
+            if (this.#previousStatus && this.#previousStatus !== health.status) {
+                if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
+                    logger.info('🎉 [HealthService] System recovered! GitHub CLI is now fully operational.');
+                } else if (this.#previousStatus === 'healthy' && health.status === 'unhealthy') {
+                    logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
+                }
+            }
+
+            this.#cachedHealth   = health;
+            this.#lastCheckTime  = Date.now();
+            this.#previousStatus = health.status;
+
+            return health;
+        }).finally(() => {
             this.#healthCheckPromise = null;
         });
 
-        const health = await this.#healthCheckPromise;
-
-        // Detect and log meaningful state transitions
-        // This helps users understand when their fixes (like running `gh auth login`) succeed
-        if (this.#previousStatus && this.#previousStatus !== health.status) {
-            if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
-                logger.info('🎉 [HealthService] System recovered! GitHub CLI is now fully operational.');
-            } else if (this.#previousStatus === 'healthy' && health.status === 'unhealthy') {
-                logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
-            }
-        }
-
-        // Update the cache with this fresh result
-        // Note: Even unhealthy results are stored, but won't be returned from cache
-        this.#cachedHealth   = health;
-        this.#lastCheckTime  = now;
-        this.#previousStatus = health.status;
-
-        return health;
+        return this.#healthCheckPromise;
     }
 
     /**
@@ -517,7 +505,7 @@ class HealthService extends Base {
      * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
      */
     async resolveRuntimeRevisionSkew() {
-        return this.#runtimeRevisionSkewReader.read(this.runtimeRevisionSkewOptions || {});
+        return readRuntimeRevisionSkew(this.runtimeRevisionSkewOptions || {});
     }
 
     /**
@@ -556,7 +544,7 @@ class HealthService extends Base {
         let actualLogin;
 
         try {
-            const readLogin = this.agentLoginReader || (async () => (await this.#execCommand('gh api user --jq .login')).stdout.trim());
+            const readLogin = this.agentLoginReader || (async () => (await this.execCommand('gh api user --jq .login')).stdout.trim());
             actualLogin = await readLogin();
         } catch (e) {
             // The authed login could not be resolved — fail closed; a drift cannot be ruled out.
@@ -668,7 +656,7 @@ class HealthService extends Base {
 
             // Step 4: Enrich with Notifications (Passive Inbox) if authenticated
             try {
-                const { stdout }    = await this.#execCommand("gh api 'notifications?participating=true'");
+                const { stdout }    = await this.execCommand("gh api 'notifications?participating=true'");
                 const notifications = JSON.parse(stdout);
                 payload.notificationPreview = buildNotificationPreview(notifications);
             } catch (e) {

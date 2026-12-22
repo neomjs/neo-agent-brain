@@ -430,7 +430,7 @@ class RuntimeFreshnessService extends Base {
             status = 'current';
             details.push(
                 `Runtime ${identityLabel} matches its boot-time ${fieldNoun} (${comparedFields.join(', ')}); ` +
-                `distance behind dev is reported separately.`
+                `this check does not measure distance to dev.`
             );
         } else {
             status = 'unknown';

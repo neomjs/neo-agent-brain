@@ -55,7 +55,7 @@ test.describe.serial('Neo.ai.services.github-workflow.HealthService - runtimeFre
             hint: null
         });
         expect(result.details).toContain(
-            'Runtime schema identity matches its boot-time digest (openApiDigest); distance behind dev is reported separately.'
+            'Runtime schema identity matches its boot-time digest (openApiDigest); this check does not measure distance to dev.'
         );
         expect(result.boot).toBeUndefined();
         expect(result.current).toBeUndefined();
@@ -338,5 +338,38 @@ test.describe.serial('Neo.ai.services.github-workflow.HealthService - runtimeRev
         expect(unhealthy.status).toBe('unhealthy');
         expect(unhealthy.runtimeRevision.behindBy).toBeNull();
         expect(unhealthy.runtimeRevision.reason).toContain('ECONNREFUSED');
+    });
+
+    test('concurrent and repeated healthcheck/ensureHealthy calls wait on at most one compare per cache window even on failure', async () => {
+        let compareCalls = 0;
+
+        HealthService.commandRunner              = createHealthyCommandRunner();
+        HealthService.runtimeRevisionSkewOptions = {
+            revision  : SEAT_DEC19_SHA,
+            comparedTo: 'dev',
+            now       : () => FIXED_NOW_MS,
+            compare   : async () => {
+                compareCalls++;
+                await Promise.resolve();
+                throw new Error('ECONNREFUSED');
+            }
+        };
+
+        // 10 concurrent cold-cache calls share one in-flight healthcheck (1 compare total).
+        const concurrent = await Promise.all(
+            Array.from({length: 10}, () => HealthService.healthcheck())
+        );
+
+        expect(compareCalls).toBe(1);
+        expect(concurrent.every(item => item.status === 'healthy' && item.runtimeRevision.behindBy === null)).toBe(true);
+
+        // 10 subsequent sequential calls + tool-gate ensureHealthy() calls reuse the cached window (0 new compares).
+        for (let i = 0; i < 10; i++) {
+            const cached = await HealthService.healthcheck();
+            expect(cached.runtimeRevision.behindBy).toBeNull();
+            await HealthService.ensureHealthy();
+        }
+
+        expect(compareCalls).toBe(1);
     });
 });

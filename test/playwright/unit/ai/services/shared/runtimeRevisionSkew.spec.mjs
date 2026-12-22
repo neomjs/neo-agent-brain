@@ -7,9 +7,10 @@ import * as yaml from 'js-yaml';
 
 import {
     BRAIN_REPOSITORY,
-    createRuntimeRevisionSkewReader,
+    buildBrainCompareEndpoint,
     formatRuntimeRevisionAdvisory,
-    readRunningBrainRevision
+    readRunningBrainRevision,
+    readRuntimeRevisionSkew
 } from '../../../../../../ai/services/shared/runtimeRevisionSkew.mjs';
 
 const
@@ -23,6 +24,16 @@ test.describe('runtimeRevisionSkew', () => {
 
     test.beforeEach(async () => { root = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-skew-')) });
     test.afterEach (async () => { await fs.remove(root) });
+
+    test('builds the GitHub compare endpoint with base first and running head second', () => {
+        expect(buildBrainCompareEndpoint({
+            base: FIX_2464_SHA,
+            head: SEAT_DEC19_SHA
+        })).toBe(`repos/${BRAIN_REPOSITORY}/compare/${FIX_2464_SHA}...${SEAT_DEC19_SHA}`);
+
+        expect(buildBrainCompareEndpoint({head: '84d37c35'}))
+            .toBe(`repos/${BRAIN_REPOSITORY}/compare/dev...84d37c35`);
+    });
 
     test('reads Brain revision from .neo-revision first, then falls back to organism-build-info.json', async () => {
         const
@@ -76,14 +87,13 @@ test.describe('runtimeRevisionSkew', () => {
     test('real specimen: seat revision 84d37c35 against dev at a475750f reads behindBy 1', async () => {
         const
             buildInfoFile = path.join(root, 'organism-build-info.json'),
-            calls         = [],
-            reader        = createRuntimeRevisionSkewReader();
+            calls         = [];
 
         await fs.writeJson(buildInfoFile, {
             owners: {brain: {revision: SEAT_DEC19_SHA}}
         });
 
-        const result = await reader.read({
+        const result = await readRuntimeRevisionSkew({
             filePath     : path.join(root, 'absent-rev'),
             buildInfoPath: buildInfoFile,
             comparedTo   : FIX_2464_SHA,
@@ -110,9 +120,7 @@ test.describe('runtimeRevisionSkew', () => {
     });
 
     test('equal revisions read behindBy 0', async () => {
-        const reader = createRuntimeRevisionSkewReader();
-
-        const viaCompare = await reader.read({
+        const viaCompare = await readRuntimeRevisionSkew({
             revision  : SEAT_DEC19_SHA,
             comparedTo: 'dev',
             now       : () => FIXED_NOW_MS,
@@ -129,7 +137,7 @@ test.describe('runtimeRevisionSkew', () => {
 
         // Identical SHA strings resolve to 0 without calling compare.
         let   called      = false;
-        const directEqual = await reader.read({
+        const directEqual = await readRuntimeRevisionSkew({
             revision  : SEAT_DEC19_SHA,
             comparedTo: SEAT_DEC19_SHA,
             now       : () => FIXED_NOW_MS,
@@ -141,29 +149,40 @@ test.describe('runtimeRevisionSkew', () => {
         expect(directEqual.reason).toBeNull();
     });
 
-    test('unreachable compare endpoint yields behindBy null with a reason and preserves revision without throwing', async () => {
-        const reader = createRuntimeRevisionSkewReader();
-
-        const result = await reader.read({
+    test('unreachable or failing compare yields behindBy null with an accurate reason and preserves revision', async () => {
+        const unreachable = await readRuntimeRevisionSkew({
             revision  : SEAT_DEC19_SHA,
             comparedTo: 'dev',
             now       : () => FIXED_NOW_MS,
             compare   : async () => { throw new Error('ENOTFOUND api.github.com'); }
         });
 
-        expect(result).toEqual({
+        expect(unreachable).toEqual({
             revision  : SEAT_DEC19_SHA,
             behindBy  : null,
             comparedTo: 'dev',
             checkedAt : FIXED_CHECKED_AT,
             reason    : 'compare endpoint unreachable: ENOTFOUND api.github.com'
         });
+
+        const notFound = await readRuntimeRevisionSkew({
+            revision  : SEAT_DEC19_SHA,
+            comparedTo: 'dev',
+            now       : () => FIXED_NOW_MS,
+            compare   : async () => { throw new Error('gh: Not Found (HTTP 404)'); }
+        });
+
+        expect(notFound).toEqual({
+            revision  : SEAT_DEC19_SHA,
+            behindBy  : null,
+            comparedTo: 'dev',
+            checkedAt : FIXED_CHECKED_AT,
+            reason    : 'compare request failed: gh: Not Found (HTTP 404)'
+        });
     });
 
     test('missing provenance or invalid compare payload yields behindBy null with a reason', async () => {
-        const reader = createRuntimeRevisionSkewReader();
-
-        const missing = await reader.read({
+        const missing = await readRuntimeRevisionSkew({
             filePath     : path.join(root, 'absent-rev'),
             buildInfoPath: path.join(root, 'absent-build-info.json'),
             now          : () => FIXED_NOW_MS,
@@ -174,7 +193,7 @@ test.describe('runtimeRevisionSkew', () => {
         expect(missing.behindBy).toBeNull();
         expect(missing.reason).toContain('packaged Brain revision unavailable');
 
-        const malformed = await reader.read({
+        const malformed = await readRuntimeRevisionSkew({
             revision: SEAT_DEC19_SHA,
             now     : () => FIXED_NOW_MS,
             compare : async () => ({status: 'behind'})
@@ -183,45 +202,6 @@ test.describe('runtimeRevisionSkew', () => {
         expect(malformed.revision).toBe(SEAT_DEC19_SHA);
         expect(malformed.behindBy).toBeNull();
         expect(malformed.reason).toContain('behind_by');
-    });
-
-    test('caches successful comparisons within TTL and retries failed lookups on the next call', async () => {
-        const reader = createRuntimeRevisionSkewReader({cacheDurationMs: 1000});
-        let
-            nowMs        = FIXED_NOW_MS,
-            compareCalls = 0,
-            shouldFail   = true;
-
-        const compare = async () => {
-            compareCalls++;
-
-            if (shouldFail) {
-                throw new Error('network down');
-            }
-
-            return {behind_by: compareCalls === 2 ? 1 : 2};
-        };
-
-        // Failure is never cached.
-        const first = await reader.read({revision: SEAT_DEC19_SHA, compare, now: () => nowMs});
-        expect(first.behindBy).toBeNull();
-        expect(compareCalls).toBe(1);
-
-        // Next call recovers immediately.
-        shouldFail = false;
-        const recovered = await reader.read({revision: SEAT_DEC19_SHA, compare, now: () => nowMs + 100});
-        expect(recovered.behindBy).toBe(1);
-        expect(compareCalls).toBe(2);
-
-        // Within TTL: served from cache.
-        const cached = await reader.read({revision: SEAT_DEC19_SHA, compare, now: () => nowMs + 500});
-        expect(cached.behindBy).toBe(1);
-        expect(compareCalls).toBe(2);
-
-        // Past TTL: refreshed.
-        const refreshed = await reader.read({revision: SEAT_DEC19_SHA, compare, now: () => nowMs + 1500});
-        expect(refreshed.behindBy).toBe(2);
-        expect(compareCalls).toBe(3);
     });
 
     test('advisory text names the count and makes no claim about which commits affect this service', () => {

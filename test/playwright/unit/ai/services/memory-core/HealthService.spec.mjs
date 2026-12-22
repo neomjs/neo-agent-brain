@@ -271,7 +271,7 @@ test.describe.serial('HealthService #12772 — runtimeFreshness', () => {
             hint: null
         });
         expect(result.details).toContain(
-            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately.'
+            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); this check does not measure distance to dev.'
         );
         expect(result.details.join(' ')).not.toContain('current checkout');
         expect(result.boot).toBeUndefined();

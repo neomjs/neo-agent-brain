@@ -5586,7 +5586,7 @@ components:
               type: array
               items:
                 type: string
-              example: ["Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately."]
+              example: ["Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); this check does not measure distance to dev."]
             hint:
               type: string
               nullable: true

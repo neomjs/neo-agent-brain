@@ -62,7 +62,7 @@ test.describe('Neo.ai.mcp.server.shared.services.RuntimeFreshnessService (#12776
             hint: null
         });
         expect(result.details[0]).toBe(
-            'Runtime schema identity matches its boot-time digest (openApiDigest); distance behind dev is reported separately.'
+            'Runtime schema identity matches its boot-time digest (openApiDigest); this check does not measure distance to dev.'
         );
         expect(result.details[0]).not.toContain('current checkout');
         expect(result.details[1]).toContain('Contextual runtime identity differs (gitHead)');
@@ -248,7 +248,7 @@ test.describe('Neo.ai.mcp.server.shared.services.RuntimeFreshnessService (#12776
 
         expect(result.status).toBe('current');
         expect(result.details[0]).toBe(
-            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately.'
+            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); this check does not measure distance to dev.'
         );
         expect(result.details[0]).not.toContain('current checkout');
     });

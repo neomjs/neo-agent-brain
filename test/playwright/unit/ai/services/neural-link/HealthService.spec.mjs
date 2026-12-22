@@ -59,7 +59,7 @@ test.describe.serial('Neo.ai.services.neural-link.HealthService runtimeFreshness
             hint  : null
         });
         expect(result.details).toContain(
-            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); distance behind dev is reported separately.'
+            'Runtime config/schema identity matches its boot-time digests (configDigest, openApiDigest); this check does not measure distance to dev.'
         );
         expect(result.boot).toBeUndefined();
         expect(result.current).toBeUndefined();
