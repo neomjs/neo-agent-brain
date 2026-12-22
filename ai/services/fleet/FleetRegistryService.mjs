@@ -699,7 +699,7 @@ class FleetRegistryService extends Base {
      *     ({@link module:ai/services/fleet/seatModelDeclaration.normalizeSeatModelDeclaration}).
      * @param {String|null} [intent.reasoningEffort] The reasoning effort it starts on.
      * @param {Number|null} [intent.compactWindow] The tokens a session's context holds before the harness compacts it;
-     *     FleetControlBridge also writes it into the seat's checkout, where a running session takes it.
+     *     FleetControlBridge also writes it into the seat's checkout, where the seat's next session reads it.
      * @param {String|null} [intent.memoryImport] An agent's memory folder or `'none'`
      *     ({@link module:ai/services/fleet/seatMemoryImport.normalizeMemoryImport}); `null` withdraws the consent.
      * @returns {Object|null} Updated public definition, or `null` when the id is not registered.

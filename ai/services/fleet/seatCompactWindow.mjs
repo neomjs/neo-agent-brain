@@ -9,7 +9,8 @@ import {WORKSPACE_ARTIFACT_STATES, convergeJsonSetting, withdrawJsonSetting} fro
  * @summary A Claude seat's compact window in its checkout: how full a session's context gets before Claude Code
  * compacts it. The seat's own window is `autoCompactWindow` in `.claude/settings.local.json`, which outranks the
  * repository's default in `.claude/settings.json`. The one top-level key covers every model, where Claude Code's own
- * `/autocompact` saves one entry per model version. A running session takes the changed file without a restart.
+ * `/autocompact` saves one entry per model version. A session reads it when it starts or resumes, so a change reaches
+ * the seat's next session and never the running one.
  */
 
 const
@@ -71,7 +72,7 @@ export async function convergeSeatCompactWindow({repoRoot, compactWindow = null,
 }
 
 /**
- * @summary The window the checkout's settings give a session now: the seat's own before the repository's default.
+ * @summary The window the checkout's settings give the next session: the seat's own before the repository's default.
  * @param {String} repoRoot The seat's checkout.
  * @returns {Number|null} `null` where neither file names one, so Claude Code's own default applies.
  */
