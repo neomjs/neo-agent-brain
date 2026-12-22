@@ -223,6 +223,43 @@ docker compose --env-file .env \
   --profile cloud exec mc-server cat /app/.neo-revision
 ```
 
+### Colima on macOS: start at login, give memory back
+
+**Start at login.** `brew services start colima` registers the VM as a login service. The containers
+run with `restart: unless-stopped`, so after a reboot the plane comes back by itself.
+
+**Give memory back.** Linux fills the VM's free memory with file cache, and a page it frees keeps its
+old bytes. macOS cannot tell that such a page is free, so within hours the VM costs its full size.
+Two kernel settings change that ([measurements](https://github.com/neomjs/neo-agent-brain/issues/2462)).
+Put them into `~/.colima/default/colima.yaml`, in place of `provision: null`:
+
+```yaml
+provision:
+  - mode: system
+    script: |
+      sysctl -q vm.watermark_scale_factor=2000
+      grep -q init_on_free=1 /proc/cmdline && exit 0
+      echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT init_on_free=1"' > /etc/default/grub.d/90-init-on-free.cfg
+      update-grub
+```
+
+`2000` keeps 20 to 40 % of the VM's memory free. `init_on_free` fills every freed page with zeros,
+which macOS stores in almost no room. The script runs at every start; the first start only writes the
+boot line, so the VM needs a second one. Each restart stops the plane for about two minutes:
+
+```sh
+colima stop && brew services restart colima
+
+# prints 1 and 2000 when both settings are active
+colima ssh -- sh -c 'grep -c init_on_free=1 /proc/cmdline; sysctl -n vm.watermark_scale_factor'
+```
+
+- **Sizing.** Lower the `2000` when the containers' own memory (`anon` in the
+  [plane sampler](../../../../learn/agentos/measurements/plane-sampler.md)) comes near half of the VM.
+  Beyond that the kernel evicts files that are in use and reads them from disk again. The same
+  `sysctl` line, run in the VM, changes the value at once.
+- **Undo.** Remove the script, delete `90-init-on-free.cfg` in the VM, run `update-grub` there, restart.
+
 ## Bind the host Fleet transport to this plane
 
 The local canonical ingress is `http://127.0.0.1:3102`. Declare it in the
