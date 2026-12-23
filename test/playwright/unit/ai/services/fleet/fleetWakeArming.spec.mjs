@@ -249,7 +249,10 @@ test.describe('fleet wake arming - the boot-path falsifier and the caller-owned 
             expect(initAttempts).toBe(1);
             expect(sleptMs).toEqual([]);
             expect(warns).toHaveLength(1);
-            expect(fanout.describeState().armed).toBe(false)
+            expect(fanout.describeState()).toMatchObject({
+                armed : false,
+                reason: 'not-armed: no authenticated plane client'
+            })
         }
     });
 
@@ -294,11 +297,16 @@ test.describe('fleet wake arming - the boot-path falsifier and the caller-owned 
         expect(initAttempts).toBe(6);
         expect(sleptMs).toEqual([1000, 2000, 4000, 8000, 15000]);
         expect(warns).toHaveLength(1);
-        expect(fanout.describeState().armed).toBe(false)
+        expect(fanout.describeState()).toMatchObject({
+            armed : false,
+            reason: 'not-armed: no authenticated plane client'
+        })
     });
 
-    test('closing the arming context during a retry backoff cancels sleep immediately with no post-close attempt', async () => {
-        const fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0});
+    test('closing the arming context during a retry backoff cancels sleep via AbortSignal with no warning or reflect', async () => {
+        const
+            fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+            warns  = [];
 
         let initAttempts = 0;
 
@@ -324,10 +332,12 @@ test.describe('fleet wake arming - the boot-path falsifier and the caller-owned 
             resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
         });
 
+        expect(context.signal.aborted).toBe(false);
+
         const startedAt = Date.now();
         const pending   = armFleetWakePushLane({
             armingContext: context,
-            logger       : QUIET,
+            logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}},
             retryDelaysMs: [30_000]
         });
 
@@ -336,10 +346,120 @@ test.describe('fleet wake arming - the boot-path falsifier and the caller-owned 
 
         const outcome = await pending;
 
+        expect(context.signal.aborted).toBe(true);
         expect(outcome.armed).toBe(false);
         expect(outcome.reason).toContain('arming context closed');
         expect(initAttempts).toBe(1);
+        expect(warns).toEqual([]);
+        expect(fanout.describeState().reason).toBe('not-armed: arming has not run');
         expect(Date.now() - startedAt).toBeLessThan(2000)
+    });
+
+    test('closing the arming context while resolveViewerClaim or candidate.init is pending leaves no proven identity, route, or leaked client', async () => {
+        // Race 1: close while resolveViewerClaim() is in flight
+        {
+            const
+                fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+                warns  = [];
+
+            let
+                markClaimEntered,
+                resolveClaim,
+                clientConstructions = 0;
+
+            const claimEntered = new Promise(resolve => { markClaimEntered = resolve });
+
+            const context = createWakeArmingContext({
+                fanout,
+                aiConfig: {fleet: {
+                    planeBase         : 'http://ingress:8080',
+                    planeBearer       : 'service-token',
+                    planeBearerFile   : '',
+                    admissionTokenFile: '',
+                    planeInternalHosts: ['ingress'],
+                    wakeSelfBase      : 'http://fleet-server:8083'
+                }},
+                logger           : QUIET,
+                createPlaneClient: () => {
+                    clientConstructions++;
+                    throw new Error('must not construct plane client after close')
+                },
+                resolveViewerClaim: () => {
+                    markClaimEntered();
+                    return new Promise(resolve => { resolveClaim = resolve })
+                }
+            });
+
+            const pending = armFleetWakePushLane({
+                armingContext: context,
+                logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}}
+            });
+
+            await claimEntered;
+            await context.close();
+            resolveClaim({agentIdentityNodeId: '@viewer'});
+
+            const outcome = await pending;
+
+            expect(outcome).toEqual({armed: false, reason: 'not-armed: arming context closed'});
+            expect(clientConstructions).toBe(0);
+            expect(context.provenIdentity()).toBeNull();
+            expect(warns).toEqual([]);
+            expect(fanout.describeState().reason).toBe('not-armed: arming has not run')
+        }
+
+        // Race 2: close while candidate.init() is in flight
+        {
+            const
+                fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+                warns  = [];
+
+            let
+                markInitEntered,
+                resolveInit,
+                candidateClosed = 0;
+
+            const initEntered = new Promise(resolve => { markInitEntered = resolve });
+
+            const context = createWakeArmingContext({
+                fanout,
+                aiConfig: {fleet: {
+                    planeBase         : 'http://ingress:8080',
+                    planeBearer       : 'service-token',
+                    planeBearerFile   : '',
+                    admissionTokenFile: '',
+                    planeInternalHosts: ['ingress'],
+                    wakeSelfBase      : 'http://fleet-server:8083'
+                }},
+                logger           : QUIET,
+                createPlaneClient: () => ({
+                    init: () => {
+                        markInitEntered();
+                        return new Promise(resolve => { resolveInit = resolve })
+                    },
+                    async callTool() { throw new Error('must not arm after close') },
+                    async close() { candidateClosed++ }
+                }),
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+            });
+
+            const pending = armFleetWakePushLane({
+                armingContext: context,
+                logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}}
+            });
+
+            await initEntered;
+            await context.close();
+            resolveInit({ok: true, identity: '@viewer'});
+
+            const outcome = await pending;
+
+            expect(outcome).toEqual({armed: false, reason: 'not-armed: arming context closed'});
+            expect(context.provenIdentity()).toBeNull();
+            expect(candidateClosed).toBeGreaterThanOrEqual(1);
+            expect(warns).toEqual([]);
+            expect(fanout.describeState().reason).toBe('not-armed: arming has not run')
+        }
     });
 
     test('real planeMailboxClient over HTTP 502 emits cause unreachable and drives armFleetWakePushLane retries', async () => {
@@ -385,7 +505,10 @@ test.describe('fleet wake arming - the boot-path falsifier and the caller-owned 
             expect(outcome.reason).toContain('plane unreachable');
             expect(sleptMs).toEqual([5, 10]);
             expect(requests).toBeGreaterThanOrEqual(3);
-            expect(fanout.describeState().armed).toBe(false)
+            expect(fanout.describeState()).toMatchObject({
+                armed : false,
+                reason: 'not-armed: no authenticated plane client'
+            })
         } finally {
             await new Promise(resolve => server.close(resolve))
         }

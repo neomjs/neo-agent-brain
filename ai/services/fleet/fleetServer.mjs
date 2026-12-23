@@ -8,6 +8,7 @@ import {rateLimit}                                     from 'express-rate-limit'
 import cors                                            from 'cors';
 import path                                            from 'node:path';
 import {accessSync, constants, readFileSync, statSync} from 'node:fs';
+import {setTimeout as delay}                           from 'node:timers/promises';
 import {fileURLToPath}                                 from 'node:url';
 import {hostHeaderValidation}                          from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import AiConfig                                        from '../../config.mjs';
@@ -916,9 +917,9 @@ export function createWakeArmingContext({
     resolveViewerClaim = resolveFleetViewerClaim
 }) {
     const
-        planeBase      = aiConfig.fleet.planeBase.trim(),
-        wakeSelfBase   = aiConfig.fleet.wakeSelfBase.trim(),
-        closeListeners = new Set();
+        planeBase       = aiConfig.fleet.planeBase.trim(),
+        wakeSelfBase    = aiConfig.fleet.wakeSelfBase.trim(),
+        closeController = new AbortController();
 
     let
         client       = null,
@@ -927,17 +928,6 @@ export function createWakeArmingContext({
         establishing = null;
 
     const outcomesByViewer = new Map(); // viewer key -> settled arming outcome
-
-    function onClose(listener) {
-        if (typeof listener !== 'function') return () => {};
-        if (closed) {
-            listener();
-            return () => {}
-        }
-
-        closeListeners.add(listener);
-        return () => closeListeners.delete(listener)
-    }
 
     function reflectUnarmed(reason = '') {
         return fanout.armRelaySubscription({
@@ -1024,12 +1014,11 @@ export function createWakeArmingContext({
         reflectUnarmed,
 
         /**
-         * @summary Registers a listener invoked synchronously when {@link close} enters the
-         * terminal epoch; returns an idempotent unsubscribe function.
-         * @param {Function} listener
-         * @returns {Function} Unsubscribe callback.
+         * @summary Lifecycle abort signal fired synchronously when {@link close} enters the
+         * terminal epoch.
+         * @type {AbortSignal}
          */
-        onClose,
+        signal: closeController.signal,
 
         /**
          * @summary The plane-proven canonical identity, or null before/without proof.
@@ -1250,11 +1239,7 @@ export function createWakeArmingContext({
             // that resolves after this instant finds a closed context and a disposed fan-out,
             // and ends unarmed instead of resurrecting state into a shutdown.
             closed = true;
-
-            for (const listener of [...closeListeners]) {
-                closeListeners.delete(listener);
-                try { listener() } catch {/* close listeners are best-effort cancellation hooks */}
-            }
+            closeController.abort();
 
             outcomesByViewer.clear();
             proven = null;
@@ -1279,34 +1264,18 @@ const DEFAULT_BOOT_ARM_RETRY_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000, 
  * @summary Cancellable, unref'd delay between boot-arming retries so process shutdown never waits
  * on a pending backoff timer.
  * @param {Number} ms Delay in milliseconds.
- * @param {Function|null} [onClose=null] Context close subscription `(listener) => unsubscribe`.
+ * @param {AbortSignal} [signal] Lifecycle abort signal fired on context close.
  * @returns {Promise<void>}
  * @private
  */
-function defaultBootArmSleep(ms, onClose = null) {
-    if (ms <= 0) return Promise.resolve();
+async function defaultBootArmSleep(ms, signal) {
+    if (ms <= 0 || signal?.aborted) return;
 
-    return new Promise(resolve => {
-        let timer       = null,
-            unsubscribe = () => {};
-
-        const finish = () => {
-            if (timer !== null) {
-                clearTimeout(timer);
-                timer = null
-            }
-
-            unsubscribe();
-            resolve()
-        };
-
-        timer = setTimeout(finish, ms);
-        timer.unref?.();
-
-        if (typeof onClose === 'function') {
-            unsubscribe = onClose(finish)
-        }
-    })
+    try {
+        await delay(ms, undefined, {signal, ref: false})
+    } catch (error) {
+        if (error?.name !== 'AbortError') throw error
+    }
 }
 
 /**
@@ -1320,7 +1289,7 @@ function defaultBootArmSleep(ms, onClose = null) {
  * @param {Object} options Options of {@link createWakeArmingContext}, plus:
  * @param {Object} [options.armingContext] Existing context override (the server's own).
  * @param {ReadonlyArray<Number>} [options.retryDelaysMs=DEFAULT_BOOT_ARM_RETRY_DELAYS_MS] Bounded retry delays in ms.
- * @param {Function} [options.sleep=defaultBootArmSleep] Injectable cancellable sleep seam `(ms, onClose) => Promise<void>`.
+ * @param {Function} [options.sleep=defaultBootArmSleep] Injectable cancellable sleep seam `(ms, signal) => Promise<void>`.
  * @returns {Promise<Object>} The `{armed, reason}` arming outcome for the proven identity.
  */
 export async function armFleetWakePushLane({
@@ -1342,22 +1311,17 @@ export async function armFleetWakePushLane({
                 return context.ensureArmedFor(context.provenIdentity())
             }
 
-            if (ready.cause === 'unreachable' && attempt < delays.length && !context.isClosed?.()) {
-                await sleep(delays[attempt], context.onClose ?? null);
+            if (ready.cause === 'closed' || context.isClosed()) {
+                return {armed: false, reason: 'not-armed: arming context closed'}
+            }
 
-                if (context.isClosed?.()) {
-                    return {armed: false, reason: 'not-armed: arming context closed'}
-                }
-
+            if (ready.cause === 'unreachable' && attempt < delays.length) {
+                await sleep(delays[attempt], context.signal);
                 continue
             }
 
             logger.warn(`[FleetServer] wake push lane: ${ready.reason}`);
-
-            if (typeof context.reflectUnarmed === 'function') {
-                await context.reflectUnarmed(ready.reason)
-            }
-
+            await context.reflectUnarmed(ready.reason);
             return {armed: false, reason: ready.reason}
         }
     } catch (error) {
