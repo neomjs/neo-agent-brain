@@ -8,6 +8,7 @@ import {rateLimit}                                     from 'express-rate-limit'
 import cors                                            from 'cors';
 import path                                            from 'node:path';
 import {accessSync, constants, readFileSync, statSync} from 'node:fs';
+import {setTimeout as delay}                           from 'node:timers/promises';
 import {fileURLToPath}                                 from 'node:url';
 import {hostHeaderValidation}                          from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import AiConfig                                        from '../../config.mjs';
@@ -916,8 +917,9 @@ export function createWakeArmingContext({
     resolveViewerClaim = resolveFleetViewerClaim
 }) {
     const
-        planeBase    = aiConfig.fleet.planeBase.trim(),
-        wakeSelfBase = aiConfig.fleet.wakeSelfBase.trim();
+        planeBase       = aiConfig.fleet.planeBase.trim(),
+        wakeSelfBase    = aiConfig.fleet.wakeSelfBase.trim(),
+        closeController = new AbortController();
 
     let
         client       = null,
@@ -927,34 +929,58 @@ export function createWakeArmingContext({
 
     const outcomesByViewer = new Map(); // viewer key -> settled arming outcome
 
+    function reflectUnarmed(reason = '') {
+        return fanout.armRelaySubscription({
+            identity    : null,
+            wakeSelfBase: reason.includes('wakeSelfBase') ? '' : wakeSelfBase,
+            callTool    : null
+        })
+    }
+
     async function establish() {
-        if (closed) return {ok: false, reason: 'not-armed: arming context closed'};
+        if (closed) return {ok: false, cause: 'closed', reason: 'not-armed: arming context closed'};
         if (proven) return {ok: true};
-        if (!wakeSelfBase) return {ok: false, reason: 'not-armed: fleet.wakeSelfBase undeclared'};
-        if (!planeBase) return {ok: false, reason: 'not-armed: no authenticated plane client'};
+        if (!wakeSelfBase) return {ok: false, cause: 'undeclared', reason: 'not-armed: fleet.wakeSelfBase undeclared'};
+        if (!planeBase) return {ok: false, cause: 'undeclared', reason: 'not-armed: no authenticated plane client'};
 
         establishing ??= (async () => {
             try {
                 const viewer = await resolveViewerClaim();
 
-                client = createPlaneClient({
+                if (closed) {
+                    return {ok: false, cause: 'closed', reason: 'not-armed: arming context closed'}
+                }
+
+                const candidate = createPlaneClient({
                     baseUrl            : `${planeBase.replace(/\/+$/, '')}/mc/mcp`,
                     credential         : assertFleetPlaneBearerClass({aiConfig}),
                     allowPlainHttpHosts: aiConfig.fleet.planeInternalHosts
                 });
 
-                const admission = await client.init({expectedIdentity: viewer.agentIdentityNodeId});
+                client = candidate;
+
+                const admission = await candidate.init({expectedIdentity: viewer.agentIdentityNodeId});
+
+                if (closed) {
+                    if (client === candidate) client = null;
+                    await candidate.close?.();
+                    return {ok: false, cause: 'closed', reason: 'not-armed: arming context closed'}
+                }
 
                 if (!admission.ok) {
-                    client = null;
-                    return {ok: false, reason: `not-armed: plane admission refused (${admission.reason})`}
+                    if (client === candidate) client = null;
+                    return {
+                        ok    : false,
+                        cause : admission.cause ?? null,
+                        reason: `not-armed: plane admission refused (${admission.reason})`
+                    }
                 }
 
                 proven = normalizeAgentIdentity(admission.identity);
                 return {ok: true}
             } catch (error) {
                 client = null;
-                return {ok: false, reason: `not-armed: ${error?.message ?? error}`}
+                return {ok: false, cause: null, reason: `not-armed: ${error?.message ?? error}`}
             } finally {
                 establishing = null
             }
@@ -967,9 +993,32 @@ export function createWakeArmingContext({
         /**
          * @summary Establishes (once, single-flight) the proven plane session. Safe to call
          * repeatedly; failures are returned, never thrown.
-         * @returns {Promise<Object>} `{ok, reason?}`
+         * @returns {Promise<Object>} `{ok, cause?, reason?}`
          */
         establish,
+
+        /**
+         * @summary Whether this arming context has entered its terminal close epoch.
+         * @returns {Boolean}
+         */
+        isClosed() {
+            return closed
+        },
+
+        /**
+         * @summary Reflects an establish-phase refusal into the fan-out's rendered state without
+         * re-invoking {@link establish}.
+         * @param {String} [reason=''] Refusal reason from {@link establish}.
+         * @returns {Promise<Object>} `{armed: false, reason}` from the fan-out registry.
+         */
+        reflectUnarmed,
+
+        /**
+         * @summary Lifecycle abort signal fired synchronously when {@link close} enters the
+         * terminal epoch.
+         * @type {AbortSignal}
+         */
+        signal: closeController.signal,
 
         /**
          * @summary The plane-proven canonical identity, or null before/without proof.
@@ -1001,11 +1050,7 @@ export function createWakeArmingContext({
                 const ready = await establish();
 
                 if (!ready.ok) {
-                    return fanout.armRelaySubscription({
-                        identity    : null,
-                        wakeSelfBase: ready.reason.includes('wakeSelfBase') ? '' : wakeSelfBase,
-                        callTool    : null
-                    })
+                    return reflectUnarmed(ready.reason)
                 }
 
                 if (viewerKey !== proven) {
@@ -1194,6 +1239,7 @@ export function createWakeArmingContext({
             // that resolves after this instant finds a closed context and a disposed fan-out,
             // and ends unarmed instead of resurrecting state into a shutdown.
             closed = true;
+            closeController.abort();
 
             outcomesByViewer.clear();
             proven = null;
@@ -1207,28 +1253,77 @@ export function createWakeArmingContext({
 }
 
 /**
- * @summary Boot arming step: establishes the proven plane session and arms the push lane for
- * the proven identity through the SAME context connect-time ensures ride. Kept as the named
- * boot-path falsifier surface — a spec drives THIS function (with its seams) to `armed`.
- * @param {Object} options Options of {@link createWakeArmingContext}, plus:
- * @param {Object} [options.armingContext] Existing context override (the server's own).
- * @returns {Promise<Object>} The `{armed, reason}` arming outcome for the proven identity.
+ * Bounded boot-time backoff schedule for transient `cause: 'unreachable'` plane admission refusals
+ * when `fleet-server` finishes listening before `mc-server` opens its MCP port during a
+ * simultaneous container cut. Five retries span 30 s total (6 attempts).
+ * @type {ReadonlyArray<Number>}
  */
-export async function armFleetWakePushLane({armingContext = null, ...contextOptions}) {
-    const
-        context = armingContext ?? createWakeArmingContext(contextOptions),
-        logger  = contextOptions.logger ?? defaultLogger;
+const DEFAULT_BOOT_ARM_RETRY_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000, 15000]);
+
+/**
+ * @summary Cancellable, unref'd delay between boot-arming retries so process shutdown never waits
+ * on a pending backoff timer.
+ * @param {Number} ms Delay in milliseconds.
+ * @param {AbortSignal} [signal] Lifecycle abort signal fired on context close.
+ * @returns {Promise<void>}
+ * @private
+ */
+async function defaultBootArmSleep(ms, signal) {
+    if (ms <= 0 || signal?.aborted) return;
 
     try {
-        const ready = await context.establish();
+        await delay(ms, undefined, {signal, ref: false})
+    } catch (error) {
+        if (error?.name !== 'AbortError') throw error
+    }
+}
 
-        if (!ready.ok) {
+/**
+ * @summary Boot arming step: establishes the proven plane session and arms the push lane for
+ * the proven identity through the SAME context connect-time ensures ride. Retries strictly on
+ * transient `cause: 'unreachable'` admission refusals across a bounded schedule so simultaneous
+ * container cuts do not strand the push lane unarmed; non-transient refusals (credential, access,
+ * subject mismatch, undeclared config, closed) terminate on the first attempt with zero retry and
+ * zero redundant establish round-trip. Kept as the named boot-path falsifier surface — a spec
+ * drives THIS function (with its seams) to `armed`.
+ * @param {Object} options Options of {@link createWakeArmingContext}, plus:
+ * @param {Object} [options.armingContext] Existing context override (the server's own).
+ * @param {ReadonlyArray<Number>} [options.retryDelaysMs=DEFAULT_BOOT_ARM_RETRY_DELAYS_MS] Bounded retry delays in ms.
+ * @param {Function} [options.sleep=defaultBootArmSleep] Injectable cancellable sleep seam `(ms, signal) => Promise<void>`.
+ * @returns {Promise<Object>} The `{armed, reason}` arming outcome for the proven identity.
+ */
+export async function armFleetWakePushLane({
+    armingContext = null,
+    retryDelaysMs = DEFAULT_BOOT_ARM_RETRY_DELAYS_MS,
+    sleep         = defaultBootArmSleep,
+    ...contextOptions
+}) {
+    const
+        context = armingContext ?? createWakeArmingContext(contextOptions),
+        logger  = contextOptions.logger ?? defaultLogger,
+        delays  = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+
+    try {
+        for (let attempt = 0; ; attempt++) {
+            const ready = await context.establish();
+
+            if (ready.ok) {
+                return context.ensureArmedFor(context.provenIdentity())
+            }
+
+            if (ready.cause === 'closed' || context.isClosed()) {
+                return {armed: false, reason: 'not-armed: arming context closed'}
+            }
+
+            if (ready.cause === 'unreachable' && attempt < delays.length) {
+                await sleep(delays[attempt], context.signal);
+                continue
+            }
+
             logger.warn(`[FleetServer] wake push lane: ${ready.reason}`);
-            // Reflect the refusal into the fan-out's rendered state through the same door.
-            return context.ensureArmedFor(context.provenIdentity() ?? 'unproven')
+            await context.reflectUnarmed(ready.reason);
+            return {armed: false, reason: ready.reason}
         }
-
-        return context.ensureArmedFor(context.provenIdentity())
     } catch (error) {
         logger.warn(`[FleetServer] wake push lane not armed: ${error?.message ?? error}`);
         return {armed: false, reason: `not-armed: ${error?.message ?? error}`}

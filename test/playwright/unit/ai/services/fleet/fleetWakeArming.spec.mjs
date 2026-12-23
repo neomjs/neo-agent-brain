@@ -14,6 +14,7 @@ setup({
 });
 
 import {test, expect} from '@playwright/test';
+import http           from 'node:http';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 
@@ -146,6 +147,371 @@ test.describe('fleet wake arming - the boot-path falsifier and the caller-owned 
 
         await context.ensureArmedFor('@viewer');
         expect(toolCalls.length).toBe(after)
+    });
+
+    test('armFleetWakePushLane retries transient unreachable refusals along the bounded schedule and arms once MC answers', async () => {
+        const
+            fanout    = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+            sleptMs   = [],
+            toolCalls = [];
+
+        let initAttempts = 0;
+
+        const context = createWakeArmingContext({
+            fanout,
+            aiConfig: {fleet: {
+                planeBase         : 'http://ingress:8080',
+                planeBearer       : 'service-token',
+                planeBearerFile   : '',
+                admissionTokenFile: '',
+                planeInternalHosts: ['ingress'],
+                wakeSelfBase      : 'http://fleet-server:8083'
+            }},
+            logger           : QUIET,
+            createPlaneClient: () => ({
+                async init() {
+                    initAttempts++;
+                    return initAttempts <= 2
+                        ? {ok: false, cause: 'unreachable', reason: 'plane unreachable (Error)'}
+                        : {ok: true, identity: '@viewer'}
+                },
+                async callTool(name, args) {
+                    toolCalls.push(args.action);
+                    if (args.action === 'subscribe')  return {subscriptionId: 'WAKE_SUB:retry'};
+                    if (args.action === 'rotate-key') return {subscriptionId: 'WAKE_SUB:retry', signingKey: 'e'.repeat(64)}
+                },
+                async close() {}
+            }),
+            resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+        });
+
+        const outcome = await armFleetWakePushLane({
+            armingContext: context,
+            logger       : QUIET,
+            retryDelaysMs: [10, 20, 40],
+            sleep        : async ms => { sleptMs.push(ms) }
+        });
+
+        expect(outcome.armed).toBe(true);
+        expect(initAttempts).toBe(3);
+        expect(sleptMs).toEqual([10, 20]);
+        expect(toolCalls).toEqual(['subscribe', 'rotate-key']);
+        expect(fanout.resolveRoute('WAKE_SUB:retry')).toEqual({
+            signingKey   : 'e'.repeat(64),
+            agentIdentity: '@viewer'
+        })
+    });
+
+    test('non-transient refusals (401, 403, subject mismatch) stop on attempt 1 with zero retries and zero redundant establish hit', async () => {
+        for (const refusal of [
+            {ok: false, cause: 'credential-refused', reason: 'credential refused'},
+            {ok: false, cause: 'access-refused', reason: 'access refused (HTTP 403)'},
+            {ok: false, reason: 'subject mismatch'}
+        ]) {
+            const
+                fanout  = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+                sleptMs = [],
+                warns   = [];
+
+            let initAttempts = 0;
+
+            const context = createWakeArmingContext({
+                fanout,
+                aiConfig: {fleet: {
+                    planeBase         : 'http://ingress:8080',
+                    planeBearer       : 'service-token',
+                    planeBearerFile   : '',
+                    admissionTokenFile: '',
+                    planeInternalHosts: ['ingress'],
+                    wakeSelfBase      : 'http://fleet-server:8083'
+                }},
+                logger           : QUIET,
+                createPlaneClient: () => ({
+                    async init() {
+                        initAttempts++;
+                        return refusal
+                    },
+                    async callTool() { throw new Error('must not be reached') },
+                    async close() {}
+                }),
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+            });
+
+            const outcome = await armFleetWakePushLane({
+                armingContext: context,
+                logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}},
+                retryDelaysMs: [10, 20, 40],
+                sleep        : async ms => { sleptMs.push(ms) }
+            });
+
+            expect(outcome.armed).toBe(false);
+            expect(outcome.reason).toContain(refusal.reason);
+            expect(initAttempts).toBe(1);
+            expect(sleptMs).toEqual([]);
+            expect(warns).toHaveLength(1);
+            expect(fanout.describeState()).toMatchObject({
+                armed : false,
+                reason: 'not-armed: no authenticated plane client'
+            })
+        }
+    });
+
+    test('exhausting the unreachable retry schedule settles honestly unarmed with one final warning', async () => {
+        const
+            fanout  = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+            sleptMs = [],
+            warns   = [];
+
+        let initAttempts = 0;
+
+        const context = createWakeArmingContext({
+            fanout,
+            aiConfig: {fleet: {
+                planeBase         : 'http://ingress:8080',
+                planeBearer       : 'service-token',
+                planeBearerFile   : '',
+                admissionTokenFile: '',
+                planeInternalHosts: ['ingress'],
+                wakeSelfBase      : 'http://fleet-server:8083'
+            }},
+            logger           : QUIET,
+            createPlaneClient: () => ({
+                async init() {
+                    initAttempts++;
+                    return {ok: false, cause: 'unreachable', reason: 'plane unreachable (Error)'}
+                },
+                async callTool() { throw new Error('must not be reached') },
+                async close() {}
+            }),
+            resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+        });
+
+        const outcome = await armFleetWakePushLane({
+            armingContext: context,
+            logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}},
+            sleep        : async ms => { sleptMs.push(ms) }
+        });
+
+        expect(outcome.armed).toBe(false);
+        expect(outcome.reason).toContain('plane unreachable (Error)');
+        expect(initAttempts).toBe(6);
+        expect(sleptMs).toEqual([1000, 2000, 4000, 8000, 15000]);
+        expect(warns).toHaveLength(1);
+        expect(fanout.describeState()).toMatchObject({
+            armed : false,
+            reason: 'not-armed: no authenticated plane client'
+        })
+    });
+
+    test('closing the arming context during a retry backoff cancels sleep via AbortSignal with no warning or reflect', async () => {
+        const
+            fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+            warns  = [];
+
+        let initAttempts = 0;
+
+        const context = createWakeArmingContext({
+            fanout,
+            aiConfig: {fleet: {
+                planeBase         : 'http://ingress:8080',
+                planeBearer       : 'service-token',
+                planeBearerFile   : '',
+                admissionTokenFile: '',
+                planeInternalHosts: ['ingress'],
+                wakeSelfBase      : 'http://fleet-server:8083'
+            }},
+            logger           : QUIET,
+            createPlaneClient: () => ({
+                async init() {
+                    initAttempts++;
+                    return {ok: false, cause: 'unreachable', reason: 'plane unreachable (Error)'}
+                },
+                async callTool() { throw new Error('must not be reached') },
+                async close() {}
+            }),
+            resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+        });
+
+        expect(context.signal.aborted).toBe(false);
+
+        const startedAt = Date.now();
+        const pending   = armFleetWakePushLane({
+            armingContext: context,
+            logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}},
+            retryDelaysMs: [30_000]
+        });
+
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await context.close();
+
+        const outcome = await pending;
+
+        expect(context.signal.aborted).toBe(true);
+        expect(outcome.armed).toBe(false);
+        expect(outcome.reason).toContain('arming context closed');
+        expect(initAttempts).toBe(1);
+        expect(warns).toEqual([]);
+        expect(fanout.describeState().reason).toBe('not-armed: arming has not run');
+        expect(Date.now() - startedAt).toBeLessThan(2000)
+    });
+
+    test('closing the arming context while resolveViewerClaim or candidate.init is pending leaves no proven identity, route, or leaked client', async () => {
+        // Race 1: close while resolveViewerClaim() is in flight
+        {
+            const
+                fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+                warns  = [];
+
+            let
+                markClaimEntered,
+                resolveClaim,
+                clientConstructions = 0;
+
+            const claimEntered = new Promise(resolve => { markClaimEntered = resolve });
+
+            const context = createWakeArmingContext({
+                fanout,
+                aiConfig: {fleet: {
+                    planeBase         : 'http://ingress:8080',
+                    planeBearer       : 'service-token',
+                    planeBearerFile   : '',
+                    admissionTokenFile: '',
+                    planeInternalHosts: ['ingress'],
+                    wakeSelfBase      : 'http://fleet-server:8083'
+                }},
+                logger           : QUIET,
+                createPlaneClient: () => {
+                    clientConstructions++;
+                    throw new Error('must not construct plane client after close')
+                },
+                resolveViewerClaim: () => {
+                    markClaimEntered();
+                    return new Promise(resolve => { resolveClaim = resolve })
+                }
+            });
+
+            const pending = armFleetWakePushLane({
+                armingContext: context,
+                logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}}
+            });
+
+            await claimEntered;
+            await context.close();
+            resolveClaim({agentIdentityNodeId: '@viewer'});
+
+            const outcome = await pending;
+
+            expect(outcome).toEqual({armed: false, reason: 'not-armed: arming context closed'});
+            expect(clientConstructions).toBe(0);
+            expect(context.provenIdentity()).toBeNull();
+            expect(warns).toEqual([]);
+            expect(fanout.describeState().reason).toBe('not-armed: arming has not run')
+        }
+
+        // Race 2: close while candidate.init() is in flight
+        {
+            const
+                fanout = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+                warns  = [];
+
+            let
+                markInitEntered,
+                resolveInit,
+                candidateClosed = 0;
+
+            const initEntered = new Promise(resolve => { markInitEntered = resolve });
+
+            const context = createWakeArmingContext({
+                fanout,
+                aiConfig: {fleet: {
+                    planeBase         : 'http://ingress:8080',
+                    planeBearer       : 'service-token',
+                    planeBearerFile   : '',
+                    admissionTokenFile: '',
+                    planeInternalHosts: ['ingress'],
+                    wakeSelfBase      : 'http://fleet-server:8083'
+                }},
+                logger           : QUIET,
+                createPlaneClient: () => ({
+                    init: () => {
+                        markInitEntered();
+                        return new Promise(resolve => { resolveInit = resolve })
+                    },
+                    async callTool() { throw new Error('must not arm after close') },
+                    async close() { candidateClosed++ }
+                }),
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+            });
+
+            const pending = armFleetWakePushLane({
+                armingContext: context,
+                logger       : {info: () => {}, warn: msg => warns.push(msg), error: () => {}}
+            });
+
+            await initEntered;
+            await context.close();
+            resolveInit({ok: true, identity: '@viewer'});
+
+            const outcome = await pending;
+
+            expect(outcome).toEqual({armed: false, reason: 'not-armed: arming context closed'});
+            expect(context.provenIdentity()).toBeNull();
+            expect(candidateClosed).toBeGreaterThanOrEqual(1);
+            expect(warns).toEqual([]);
+            expect(fanout.describeState().reason).toBe('not-armed: arming has not run')
+        }
+    });
+
+    test('real planeMailboxClient over HTTP 502 emits cause unreachable and drives armFleetWakePushLane retries', async () => {
+        const
+            fanout  = createFleetWakeFanout({logger: QUIET, heartbeatMs: 0}),
+            sleptMs = [];
+
+        let requests = 0;
+
+        const server = await new Promise(resolve => {
+            const s = http.createServer((req, res) => {
+                requests++;
+                res.writeHead(502, {'content-type': 'text/plain'});
+                res.end('Bad Gateway')
+            });
+
+            s.listen(0, '127.0.0.1', () => resolve(s))
+        });
+
+        try {
+            const context = createWakeArmingContext({
+                fanout,
+                aiConfig: {fleet: {
+                    planeBase         : `http://127.0.0.1:${server.address().port}`,
+                    planeBearer       : 'service-token',
+                    planeBearerFile   : '',
+                    admissionTokenFile: '',
+                    planeInternalHosts: [],
+                    wakeSelfBase      : 'http://fleet-server:8083'
+                }},
+                logger            : QUIET,
+                resolveViewerClaim: async () => ({agentIdentityNodeId: '@viewer'})
+            });
+
+            const outcome = await armFleetWakePushLane({
+                armingContext: context,
+                logger       : QUIET,
+                retryDelaysMs: [5, 10],
+                sleep        : async ms => { sleptMs.push(ms) }
+            });
+
+            expect(outcome.armed).toBe(false);
+            expect(outcome.reason).toContain('plane unreachable');
+            expect(sleptMs).toEqual([5, 10]);
+            expect(requests).toBeGreaterThanOrEqual(3);
+            expect(fanout.describeState()).toMatchObject({
+                armed : false,
+                reason: 'not-armed: no authenticated plane client'
+            })
+        } finally {
+            await new Promise(resolve => server.close(resolve))
+        }
     })
 });
 
