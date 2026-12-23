@@ -64,7 +64,7 @@ function receiptUrl(value, source) {
     } catch {return null;}
 }
 
-/** @summary Retains original context facts, distinguishing explicit null from missing provider fields. */
+/** @summary Retains original context facts. Skipped jobs have no execution interval, so their provider times can be reversed. */
 function checkOf(value) {
     if (!text(value?.id)) return null;
     if (value.__typename === 'CheckRun') {
@@ -73,7 +73,7 @@ function checkOf(value) {
             !(app.slug === null || text(app.slug)) || !(workflow === null || text(workflow?.id) && name(workflow?.name)) ||
             !(value.startedAt === null || dated(value.startedAt)) || !(value.completedAt === null || dated(value.completedAt)) ||
             (value.status === 'COMPLETED' ? !CONCLUSIONS.has(value.conclusion) : value.conclusion !== null || value.completedAt !== null) ||
-            value.startedAt && value.completedAt && Date.parse(value.completedAt) < Date.parse(value.startedAt)) return null;
+            value.conclusion !== 'SKIPPED' && value.startedAt && value.completedAt && Date.parse(value.completedAt) < Date.parse(value.startedAt)) return null;
         return {kind: 'CheckRun', id: value.id, name: value.name, status: value.status, conclusion: value.conclusion,
             startedAt: value.startedAt, completedAt: value.completedAt, app: {id: app.id, slug: app.slug},
             workflow : workflow === null ? null : {id: workflow.id, name: workflow.name}};

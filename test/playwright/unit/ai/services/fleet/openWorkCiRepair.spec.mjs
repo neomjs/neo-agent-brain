@@ -122,6 +122,26 @@ test('unrelated passing or pending check progress does not change the failing ev
         .not.toBe(first.ciRepairEvidence.key);
 });
 
+test('a skipped job can end before it starts without hiding an unrelated failure', () => {
+    const skipped  = check({id: 'SKIP', name: 'optional', conclusion: 'SKIPPED', startedAt: at(9), completedAt: at(2)});
+    const expected = row(node()).ciRepairEvidence;
+    const comments = {nodes: [comment(marker(expected.key))], pageInfo: {hasPreviousPage: false}};
+    const observed = row(node([skipped, check()], {comments}));
+    expect(observed.ciRepairEvidence).toEqual(expected);
+    expect(observed.ciRepairClassification?.evidenceKey).toBe(expected.key);
+    expect(row(node([{...skipped, completedAt: 'bad'}, check()])).ciRepairEvidence).toBeNull();
+    expect(row(node([{...skipped, conclusion: 'SUCCESS'}, check()])).ciRepairEvidence).toBeNull();
+    expect(row(node([{...skipped, conclusion: 'FAILURE'}])).ciRepairEvidence).toBeNull();
+});
+
+test('a skipped rerun still competes by its original start time', () => {
+    const skipped = check({id: 'SKIP', conclusion: 'SKIPPED', startedAt: at(9), completedAt: at(2)});
+    const failed  = check({startedAt: at(5), completedAt: at(6)});
+    expect(row(node([skipped, failed])).ciRepairEvidence?.failedChecks).toEqual([]);
+    expect(row(node([failed, {...skipped, startedAt: at(5)}])).ciRepairEvidence).toBeNull();
+    expect(row(node([failed, {...skipped, startedAt: at(4)}])).ciRepairEvidence).toEqual(row(node([failed])).ciRepairEvidence);
+});
+
 test('a short or malformed source head cannot mint classification evidence', () => {
     for (const head of ['h1', 'A'.repeat(40), 'a'.repeat(39), ' '.repeat(40)]) {
         const input = node();
