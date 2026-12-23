@@ -372,6 +372,8 @@ export function parseExpectedStatuses(expectedStatus) {
  * @param {Boolean} [options.reportWriteGate=false] Report the served `writeGate` block (`{gate, leaseId, inFlightWrites}`)
  *     when present on `kb-server` healthcheck payloads; omitted by default so existing callers keep their exact shape.
  * @param {Boolean} [options.reportRuntimeRevision=false] Report only the bounded revision fact of the answering Brain service.
+ *     An absent/unusable block with no usable deployed image marker adds no key; a legacy marker
+ *     yields an unmeasured comparison. Omitted by default; neither case asserts that the service is current.
  * @param {Number} [options.timeoutMs=DEFAULT_TIMEOUT_MS]
  * @param {Function} [options.ClientClass=Client] Injectable SDK client constructor for tests.
  * @param {Function} [options.TransportClass=StreamableHTTPClientTransport] Injectable transport constructor for tests.

@@ -575,8 +575,10 @@ class FleetControlBridge extends Base {
      * Deployment-state **read-observe** source — an injected collaborator exposing `produceDeploymentState()`
      * that returns the bounded, redacted projection of the orchestrator's deployment-state snapshot
      * (`projectDeploymentStateForFleet`: per-service status / memory pressure / restart churn /
-     * classification / diagnosis, the backup phase, the starvation posture — never `resolvedConfig`,
-     * `inspect`, logs or paths). A plain injectable field like `bootIdentitySource` (no static default — the
+     * classification / diagnosis, optional observed MC/KB `runtimeRevision`, the backup phase,
+     * the starvation posture — never `resolvedConfig`,
+     * `inspect`, logs or paths). Absence of the advisory runtimeRevision key (or null behindBy)
+     * means no measured skew, never current. A plain injectable field like `bootIdentitySource` (no static default — the
      * fleet-server boot wires the file reader from the resolved leaves); unwired → an honest `unavailable`
      * projection with a named reason, never a fabricated plane. OBSERVE-ONLY: no actuator rides it.
      * @member {Object|null} deploymentStateSource=null

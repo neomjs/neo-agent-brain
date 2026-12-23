@@ -9,7 +9,9 @@ import {projectRuntimeRevision} from '../shared/projectRuntimeRevision.mjs';
  * detail), `logs`, `stats`, `proofs` and evidence facts; through the MCP tool it measures ~82 K characters.
  * None of that is a wire payload. This projection keeps exactly what a plane card renders, under the
  * snapshot's own field names — nothing is renamed and nothing is invented: a field the snapshot lacks
- * projects as `null`, never as a guessed value. Pure and synchronous, so the redaction is unit-provable
+ * projects as `null`, never as a guessed value. One optional exception is the observed Brain
+ * `runtimeRevision` on MC/KB rows: no usable revision observation means no key, never current.
+ * Pure and synchronous, so the redaction is unit-provable
  * in isolation (the red-first arm feeds a leaking fixture and asserts nothing survives). One leaf beyond
  * the cards rides along: each service's `startedAt`, which the cockpit's restart read compares across reads.
  *
@@ -43,7 +45,10 @@ const
  * healthy service. `startedAt` is lifted out of `inspect.currentRun`; `inspect` itself stays off the wire.
  * @param {Object} row The snapshot's service record.
  * @returns {Object} `{serviceKey, observedAt, startedAt, status, memoryPressure, restartChurn, classification, diagnosis}`
- *     — each nested block bounded to its named fields, `null` when the record lacks it.
+ *     — each named nested block bounded to its fields, `null` when the record lacks it. Optional
+ *     `runtimeRevision: {revision, behindBy, comparedTo, checkedAt, reason}` is emitted only on MC/KB
+ *     when a usable observed revision/marker exists. Absence means no usable observation, not current;
+ *     a present block with null behindBy is an unmeasured comparison, also not current.
  */
 export function projectDeploymentServiceForFleet(row) {
     const
