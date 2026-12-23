@@ -132,6 +132,10 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run ai:lint-engine-guides
 
+      - name: Undeclared Names
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run ai:check-undeclared-names
+
       - name: Materialize Brain config and skill state
         id: prepare
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}

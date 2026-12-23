@@ -995,15 +995,6 @@ class GoldenPathSynthesizer extends Base {
     }
 
     /**
-     * @summary Delegates Focus (v1) refusing cloud-plane reader construction to `focusV1Section.mjs`.
-     * @param {String} [reason] Deployment boundary explanation.
-     * @returns {Function}
-     */
-    static makeRefusingFocusV1Reader(reason) {
-        return makeRefusingFocusV1Reader(reason)
-    }
-
-    /**
      * @summary Delegates raw `Row state:` line parsing to `focusV1Section.mjs`.
      * @param {String} text Raw Epic body or `Row state:` line.
      * @returns {{found: Boolean, rawLine: (String|null), stateWord: String}}

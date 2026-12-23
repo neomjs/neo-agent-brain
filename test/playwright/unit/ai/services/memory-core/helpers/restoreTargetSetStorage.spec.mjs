@@ -231,12 +231,14 @@ test.describe('restoreTargetSetStorage — fake Chroma + disposable SQLite targe
             identity: identityFor('hf://fixture/G1@sha256:1111111111111111111111111111111111111111111111111111111111111111')
         });
 
+        let graphMutations = 0;
+
         const
             storage = createRestoreTargetSetStorage({
                 chromaClient          : fixture.client,
                 dummyEmbeddingFunction: fixture.dummyEmbeddingFunction,
                 graphDb               : fixture.graphDb,
-                beforeGraphMutation   : info => fenceFixture(fixture, info),
+                beforeGraphMutation   : () => {graphMutations++},
                 expectedDestinations  : fixture.destinations,
                 stagingRoot           : fixture.stagingRoot,
                 electionDir
@@ -279,7 +281,8 @@ test.describe('restoreTargetSetStorage — fake Chroma + disposable SQLite targe
         await expect(storage.promoteComponent({...context, staging, role: 'memories'}))
             .rejects.toThrow(/stale writer fenced/);
         await expect(storage.promoteComponent({...context, staging, role: 'summaries'}))
-            .rejects.toThrow(/stale writer fenced/)
+            .rejects.toThrow(/stale writer fenced/);
+        expect(graphMutations).toBe(0)
     });
 
     test('detects a live component that advanced without its strict transition', async () => {

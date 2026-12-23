@@ -1,4 +1,5 @@
 import {expect, test}   from '@playwright/test';
+import {execFileSync}   from 'node:child_process';
 import fs               from 'node:fs';
 import {createRequire}  from 'node:module';
 import os               from 'node:os';
@@ -166,6 +167,21 @@ test.describe('test/playwright/runtimeStorageIsolationGuard — pure classifiers
 });
 
 test.describe('test/playwright/runtimeStorageIsolationGuard — live worker enforcement & reach report', () => {
+    test('deregister() puts the original module loader back (#2535)', () => {
+        const guard  = pathToFileURL(path.join(repoRoot, 'test/playwright/runtimeStorageIsolationGuard.mjs')).href,
+              script = `
+                  import Module from 'node:module';
+                  const original = Module._load; // before the import: the guard activates itself there
+                  const {activateRuntimeStorageIsolationGuard} = await import(${JSON.stringify(guard)});
+                  const {deregister} = activateRuntimeStorageIsolationGuard(), patched = Module._load !== original;
+                  deregister();
+                  console.log(JSON.stringify({patched, restored: Module._load === original}))`,
+              // a process of its own: this worker has to stay guarded
+              output = execFileSync(process.execPath, ['--input-type=module', '--eval', script], {encoding: 'utf8', env: {...process.env, NODE_OPTIONS: ''}});
+
+        expect(JSON.parse(output.trim().split('\n').at(-1))).toEqual({patched: true, restored: true})
+    });
+
     test('reports active state, redirects os.tmpdir() into NEO_TEST_RUN_TMP_ROOT containing NEO_TEST_STORAGE_ROOT, and prints strict reach statement', () => {
         const
             status      = getRuntimeStorageIsolationStatus(),
