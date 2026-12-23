@@ -5,6 +5,7 @@ import {Client}                        from '@modelcontextprotocol/sdk/client/in
 import {readFileSync}                  from 'fs';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {isEntryModule}                 from '../../services/shared/isEntryModule.mjs';
+import {projectRuntimeRevision}        from '../../services/shared/projectRuntimeRevision.mjs';
 
 /**
  * @module ai/scripts/diagnostics/mcpHealthcheck
@@ -370,6 +371,9 @@ export function parseExpectedStatuses(expectedStatus) {
  *     for a caller that compares the identity itself (the first-run recipe); an absent block adds no key.
  * @param {Boolean} [options.reportWriteGate=false] Report the served `writeGate` block (`{gate, leaseId, inFlightWrites}`)
  *     when present on `kb-server` healthcheck payloads; omitted by default so existing callers keep their exact shape.
+ * @param {Boolean} [options.reportRuntimeRevision=false] Report only the bounded revision fact of the answering Brain service.
+ *     An absent/unusable block with no usable deployed image marker adds no key; a legacy marker
+ *     yields an unmeasured comparison. Omitted by default; neither case asserts that the service is current.
  * @param {Number} [options.timeoutMs=DEFAULT_TIMEOUT_MS]
  * @param {Function} [options.ClientClass=Client] Injectable SDK client constructor for tests.
  * @param {Function} [options.TransportClass=StreamableHTTPClientTransport] Injectable transport constructor for tests.
@@ -387,6 +391,7 @@ export async function runHealthcheck({
     mcpPath               = '/mcp',
     reportServedPlane        = false,
     reportWriteGate          = false,
+    reportRuntimeRevision    = false,
     timeoutMs                = DEFAULT_TIMEOUT_MS,
     ClientClass           = Client,
     TransportClass        = StreamableHTTPClientTransport,
@@ -458,13 +463,15 @@ export async function runHealthcheck({
         }
 
         const plane     = assertServedPlane(health, {expectedPlaneId, expectedPlaneDataRoot}) ?? (reportServedPlane ? describeServedPlane(health) : null),
-              writeGate = reportWriteGate && health?.writeGate && typeof health.writeGate === 'object' ? health.writeGate : null;
+              writeGate = reportWriteGate && health?.writeGate && typeof health.writeGate === 'object' ? health.writeGate : null,
+              runtimeRevision = reportRuntimeRevision ? projectRuntimeRevision(health.runtimeRevision, health.deployedRevision) : null;
 
         return {
             status: health.status,
             url   : baseUrl.toString(),
             ...(plane ? {plane} : {}),
             ...(writeGate ? {writeGate} : {}),
+            ...(runtimeRevision ? {runtimeRevision} : {}),
             // Emitted on SUCCESS too, not only on failure. A starvation verdict is only readable
             // against a baseline, and the baseline has to come from the same probe on the same box
             // — a healthy run is the only place it can be recorded. Docker keeps the last few

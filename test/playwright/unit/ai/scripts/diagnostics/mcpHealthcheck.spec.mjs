@@ -632,6 +632,22 @@ test.describe('served-plane verification — a healthy status is not an identity
         expect(describeServedPlane({status: 'healthy', plane: {dataRoot: '/x'}})).toBeNull();
     });
 
+    test('runtime revision reporting is opt-in and forwards only exact, bounded facts', async () => {
+        const revision = 'a'.repeat(40), checkedAt = '2026-12-23T08:00:00.000Z',
+              payload = {status: 'healthy', deployedRevision: revision, runtimeRevision: {revision, behindBy: 7, comparedTo: 'dev', checkedAt, reason: null, secret: '/private/path'}};
+        class FakeTransport {}
+        const probe = (health, reportRuntimeRevision) => runHealthcheck({url: 'http://mc-server:3000', reportRuntimeRevision, ClientClass: class {
+            async connect() {}
+            async callTool() { return {structuredContent: health} }
+            async close() {}
+        }, TransportClass: FakeTransport});
+        expect(await probe(payload, false)).not.toHaveProperty('runtimeRevision');
+        expect((await probe(payload, true)).runtimeRevision).toEqual({revision, behindBy: 7, comparedTo: 'dev', checkedAt, reason: null});
+        expect((await probe({status: 'healthy', deployedRevision: revision}, true)).runtimeRevision).toEqual({revision, behindBy: null, comparedTo: 'dev', checkedAt: null, reason: 'comparison-unavailable'});
+        expect((await probe({...payload, runtimeRevision: {...payload.runtimeRevision, revision: 'b'.repeat(40), reason: 'secret /private/path'}}, true)).runtimeRevision).toEqual({revision, behindBy: null, comparedTo: 'dev', checkedAt: null, reason: 'comparison-unavailable'});
+        expect(await probe({status: 'healthy', deployedRevision: '/private/path'}, true)).not.toHaveProperty('runtimeRevision')
+    });
+
     test('reportWriteGate forwards kb-server writeGate telemetry only when opted in, keeping default shape unchanged', async () => {
         class FakeTransport {}
 

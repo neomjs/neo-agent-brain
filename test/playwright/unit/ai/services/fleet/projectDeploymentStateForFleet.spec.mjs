@@ -120,6 +120,22 @@ test.describe('projectDeploymentStateForFleet — the bounded, redacted wire sha
         }
     });
 
+    test('only actual Brain service rows carry bounded runtime revision observations', () => {
+        const a = 'a'.repeat(40), b = 'b'.repeat(40), checkedAt = '2026-12-23T08:00:00.000Z',
+              revision = {revision: a, behindBy: 7, comparedTo: 'dev', checkedAt, reason: null, secret: '/private/path'},
+              snapshot = {services: [{serviceKey: 'mc-server', runtimeRevision: revision},
+                  {serviceKey: 'kb-server', runtimeRevision: { ...revision, revision: b, behindBy: 0}},
+                  {serviceKey: 'orchestrator', runtimeRevision: revision},
+                  {serviceKey: 'mc-server', runtimeRevision: {revision: '/private/path'}}]},
+              {services} = projectDeploymentStateForFleet(snapshot);
+        expect(services[0].runtimeRevision).toEqual({revision: a, behindBy: 7, comparedTo: 'dev', checkedAt, reason: null});
+        expect(services[1].runtimeRevision).toEqual({revision: b, behindBy: 0, comparedTo: 'dev', checkedAt, reason: null});
+        expect(services[2]).not.toHaveProperty('runtimeRevision');
+        expect(services[3]).not.toHaveProperty('runtimeRevision');
+        expect(JSON.stringify(services)).not.toContain('/private/path');
+        expect(projectDeploymentServiceForFleet({serviceKey: 'mc-server', runtimeRevision: {...revision, reason: 'private error'}}).runtimeRevision).toEqual({revision: a, behindBy: null, comparedTo: 'dev', checkedAt, reason: 'comparison-unavailable'})
+    });
+
     test('keeps exactly the card fields, under the snapshot\'s own names', () => {
         const projection = projectDeploymentStateForFleet(leakingSnapshot(), {ageMs: 1000});
 
