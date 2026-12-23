@@ -184,6 +184,7 @@ export const FETCH_DISCUSSIONS_FOR_SYNC = `
           endCursor
         }
         nodes {
+          id
           number
           title
           body
@@ -264,6 +265,7 @@ export const FETCH_SINGLE_DISCUSSION_FOR_SYNC = `
   ) {
     repository(owner: $owner, name: $repo) {
       discussion(number: $number) {
+        id
         number
         title
         body
@@ -418,6 +420,97 @@ export const FETCH_DISCUSSION_REPLIES_PAGE = `
             createdAt
             isAnswer
           }
+        }
+      }
+    }
+  }
+`;
+
+/**
+ * @summary Lists every live discussion number and global node ID in a repository for deletion reconciliation.
+ *
+ * Returns repository identity and `hasDiscussionsEnabled` beside paginated discussion node IDs and
+ * numbers so the syncer can self-hydrate persisted `nodeId`s for live cached rows, bind verified
+ * provider `discussion.deleted` receipts to the observed `repository.id`, and distinguish a complete
+ * live inventory from disabled Discussions or truncated pagination without fetching bodies or comments.
+ *
+ * Variables required:
+ * - $owner: String!
+ * - $repo: String!
+ * - $limit: Int!
+ * - $cursor: String
+ */
+export const FETCH_DISCUSSION_INVENTORY_FOR_RECONCILE = `
+  query FetchDiscussionInventoryForReconcile(
+    $owner: String!
+    $repo: String!
+    $limit: Int!
+    $cursor: String
+  ) {
+    repository(owner: $owner, name: $repo) {
+      id
+      hasDiscussionsEnabled
+      discussions(
+        first: $limit
+        after: $cursor
+        orderBy: {field: CREATED_AT, direction: ASC}
+      ) {
+        totalCount
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          number
+        }
+      }
+    }
+  }
+`;
+
+/**
+ * @summary Confirms live absence of one vanished discussion after a verified provider deletion receipt matches.
+ *
+ * Queried with `{strict: false}` so the caller inspects `data.repository` and `data.node` alongside
+ * typed GraphQL errors. Paired lookup misses alone never authorize deletion; this Stage-2 check runs
+ * only after an explicit GitHub `discussion` `action: "deleted"` receipt matches `(repository.node_id,
+ * repository.full_name, discussion.number, metadata.discussions[number].nodeId)`, rejecting stale or
+ * replayed receipts when the discussion is still live, occupied by an Issue/PR, visibly transferred
+ * across repositories, or unreadable due to unexpected GraphQL errors.
+ *
+ * Variables required:
+ * - $owner: String!
+ * - $repo: String!
+ * - $number: Int!
+ * - $nodeId: ID!
+ */
+export const VERIFY_DISCUSSION_ABSENCE = `
+  query VerifyDiscussionAbsence(
+    $owner: String!
+    $repo: String!
+    $number: Int!
+    $nodeId: ID!
+  ) {
+    repository(owner: $owner, name: $repo) {
+      id
+      hasDiscussionsEnabled
+      discussion(number: $number) {
+        id
+        number
+      }
+      issueOrPullRequest(number: $number) {
+        __typename
+      }
+    }
+    node(id: $nodeId) {
+      __typename
+      ... on Discussion {
+        id
+        number
+        repository {
+          id
+          nameWithOwner
         }
       }
     }

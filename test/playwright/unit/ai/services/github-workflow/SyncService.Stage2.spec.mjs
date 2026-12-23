@@ -609,6 +609,31 @@ test.describe('SyncService — Stage 2 Ingestion', () => {
             expect(source).not.toMatch(/check-content-logical-identity/);
             expect(findSharedConfigMutations(specSource)).toEqual([]);
             expect('configSnapshot' in SyncService).toBe(false)
+        });
+
+        test('emitConversationCorpus forwards verified discussionDeletionReceipts to DiscussionSyncer.syncDiscussions (#2525)', async () => {
+            const captured = [];
+            const receipts = [{
+                action    : 'deleted',
+                repository: {node_id: 'R_neo', full_name: 'neomjs/neo'},
+                discussion: {number: 24343, node_id: 'D_24343'}
+            }];
+
+            DiscussionSyncer.syncDiscussions = async (_metadata, options) => {
+                captured.push(options);
+                return {count: 0, synced: [], deleted: []};
+            };
+
+            await SyncService.emitConversationCorpus({
+                refetchDiscussions        : [42],
+                discussionDeletionReceipts: receipts
+            });
+            await SyncService.emitConversationCorpus();
+
+            expect(captured).toEqual([
+                {refetchDiscussions: [42], deletionReceipts: receipts},
+                {refetchDiscussions: [],   deletionReceipts: []}
+            ]);
         })
     })
 });

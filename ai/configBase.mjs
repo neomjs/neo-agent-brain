@@ -397,6 +397,17 @@ class ConfigBase extends ConfigProvider {
                  */
                 agentsRoot     : leaf(path.resolve(os.homedir(), '.neo-ai', 'agents'), 'NEO_FLEET_AGENTS_ROOT', 'string', {planeMember: false, planeMemberReason: 'a seat, not plane data — its working trees and path-keyed memory must outlive any plane, so every machine places it explicitly'}),
                 /**
+                 * @summary Optional host-side root holding Fleet-owned bare Git mirrors at
+                 * `<repoMirrorRoot>/<owner>/…/<repo>.git` for zero-copy copy-on-write packfile
+                 * seeding (`cp -c` on APFS, `COPYFILE_FICLONE_FORCE` on Btrfs/XFS). Must reside on
+                 * the same volume as `fleet.agentsRoot` for CoW extent sharing; empty disables
+                 * mirror seeding. Refresh mirrors with `git -C <mirror> -c fetch.unpackLimit=1 fetch --prune`
+                 * so every fetch stays packed and complete for CoW seeding. Not a plane member — a
+                 * host-local clone seed outside plane data.
+                 * @type {string}
+                 */
+                repoMirrorRoot : leaf('', 'NEO_FLEET_REPO_MIRROR_ROOT', 'string'),
+                /**
                  * @summary Fleet-owned durable root for registry, tenant, encryption-key, and
                  * signing-key material. The root is one plane member so every storage owner reads
                  * the same resolved coordinate and container profiles can place one named volume.

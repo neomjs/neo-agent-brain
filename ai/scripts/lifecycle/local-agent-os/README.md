@@ -138,7 +138,18 @@ NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${NEO_WAKE_RECEIVER_STATE_DIR}/records
 
 ```sh
 mkdir -p -m 0700 "${HOME}/Library/Application Support/Neo/AgentOS/wake/state/records"
+mkdir -p -m 0700 "${HOME}/.neo-ai/tenant-family-roster"
 ```
+
+The tenant family roster bind (`NEO_TENANT_FAMILY_ROSTER_HOST_DIR`, default
+`${HOME}/.neo-ai/tenant-family-roster`) mounts that dedicated directory into
+`/app/tenant-family-roster` (`read_only: true` on `kb-server`, `mc-server`, and
+`orchestrator`; read-write on `fleet-server`; `create_host_path: false`) and
+wires `NEO_TENANT_FAMILY_ROSTER_PATH=/app/tenant-family-roster/tenant-family-roster.json`.
+Keep **one** roster file at `${NEO_TENANT_FAMILY_ROSTER_HOST_DIR}/tenant-family-roster.json`
+for both the four containers and host seats (Fleet Manager points host seats at the same
+bound file — never keep a second copy under `brain/tenant-family-roster.json`), and never
+bind a single file or the whole host `brain/` root.
 
 **A deployment without a receiver** — the containerized half alone, or a Windows
 host (no wake delivery, see the [platform matrix](#platform-matrix)) — declares
@@ -146,12 +157,13 @@ the same variable and creates the same empty directory on purpose: its delivery
 leg then reads `no-records`, which is true for it.
 
 > **Automated first-run CLI (`node ai/scripts/setup/firstRun.mjs`).** Running the
-> shared first-run recipe handles this automatically during `write-env`: it creates
-> an owner-private (`0700`) `<stateDir>/records` directory (using
+> shared first-run recipe handles both directories automatically during `write-env`:
+> it creates an owner-private (`0700`) `<stateDir>/records` directory (using
 > `<stateRoot>/wake-receiver/records` when `desktop-wake` is consented `enabled`, or
 > its own empty `<stateRoot>/wake-receiver-disabled/records` directory on `declined`
-> or unsupported host OS) and writes `NEO_WAKE_RECEIVER_RECORDS_HOST_DIR` into
-> `local-agent-os.env`. Behind `served-plane`, `start-wake-receiver` creates an
+> or unsupported host OS) plus an owner-private (`0700`) `<stateRoot>/tenant-family-roster`
+> directory, and writes both `NEO_WAKE_RECEIVER_RECORDS_HOST_DIR` and
+> `NEO_TENANT_FAMILY_ROSTER_HOST_DIR` into `local-agent-os.env`. Behind `served-plane`, `start-wake-receiver` creates an
 > owner-private (`0600`) cold `{schemaVersion: 1, routes: {}}` manifest only when
 > the owned manifest path does not exist yet, materializes
 > `deploy/host/com.neomjs.agent-os-wake.plist` without comments or placeholders, and
@@ -206,6 +218,18 @@ The canonical project is `neo-local-agent-os` unless
 `NEO_LOCAL_AGENT_OS_PROJECT_NAME` explicitly overrides it.
 
 ### Updating an already-running plane
+
+Before cutting an existing plane onto the directory-bound tenant family roster for the first
+time, create the dedicated host directory, **move** (never copy) your existing
+`tenant-family-roster.json` into it so containers and host seats share one single file, set
+`NEO_TENANT_FAMILY_ROSTER_HOST_DIR` in `~/.neo-ai/config/local-agent-os.env` if customized,
+and drop any interim single-file bind override from `~/.neo-ai/config/local-agent-os.override.yml`:
+
+```sh
+mkdir -p -m 0700 "${HOME}/.neo-ai/tenant-family-roster"
+mv "${HOME}/Library/Application Support/neo-harness/brain/tenant-family-roster.json" \
+   "${HOME}/.neo-ai/tenant-family-roster/tenant-family-roster.json"
+```
 
 Same resolve step, then `--build`. Do not trust the build log or `--wait`: the
 log prints a cached layer's command exactly as it prints an executed one, and

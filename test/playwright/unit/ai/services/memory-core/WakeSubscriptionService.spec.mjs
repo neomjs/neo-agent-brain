@@ -1199,12 +1199,13 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
     });
 
-    test('primary-session accepts only wake webhooks without host paths', async () => {
+    test('primary-session accepts only SENT_TO_ME and SESSION_ROTATE webhooks without host paths', async () => {
         await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
             const input = {trigger: 'SENT_TO_ME', harnessTarget: 'a2a-webhook',
                 harnessTargetMetadata: {adapter: 'primary-session', url: BOOT_URL}};
             expect((await WakeSubscriptionService.subscribe(input)).subscriptionId).toMatch(/^WAKE_SUB:/);
-            await expect(WakeSubscriptionService.subscribe({...input, trigger: 'SESSION_ROTATE'})).rejects.toThrow('only SENT_TO_ME');
+            expect((await WakeSubscriptionService.subscribe({...input, trigger: 'SESSION_ROTATE'})).subscriptionId).toMatch(/^WAKE_SUB:/);
+            await expect(WakeSubscriptionService.subscribe({...input, trigger: 'TASK_STATE_CHANGED'})).rejects.toThrow('only SENT_TO_ME or SESSION_ROTATE');
             await expect(WakeSubscriptionService.subscribe({...input, harnessTarget: 'bridge-daemon'})).rejects.toThrow('a2a-webhook');
             await expect(WakeSubscriptionService.subscribe({...input, harnessTargetMetadata: {...input.harnessTargetMetadata, instanceHome: '/foreign'}})).rejects.toThrow('no host coordinates');
         });

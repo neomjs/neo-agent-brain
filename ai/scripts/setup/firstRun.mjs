@@ -32,6 +32,7 @@ import {
     composeInvocationDigest,
     createHost,
     forgeObservation,
+    inspectTenantFamilyRosterDir,
     persistSetupRecord,
     readForgeStatus,
     recordConsent
@@ -184,24 +185,25 @@ export function hostLayout({stateRoot, homeDir, wakeHost, wakePort, runtime} = {
         receiverlessWakeStateDir = path.join(stateRoot, 'wake-receiver-disabled');
 
     return {
-        homeDir         : resolvedHome,
+        homeDir              : resolvedHome,
         stateRoot,
-        repoRoot        : brainRoot,
-        nodeBin         : process.execPath,
-        envFile         : path.join(stateRoot, 'config', 'local-agent-os.env'),
-        secretsDir      : path.join(stateRoot, 'secrets'),
-        composeDir      : path.join(brainRoot, 'deploy', 'cloud'),
-        composeFiles    : COMPOSE_FILES,
-        composeProject  : COMPOSE_PROJECT,
-        composeProfiles : COMPOSE_PROFILES,
-        target          : PROFILE_TARGET,
+        repoRoot             : brainRoot,
+        nodeBin              : process.execPath,
+        envFile              : path.join(stateRoot, 'config', 'local-agent-os.env'),
+        secretsDir           : path.join(stateRoot, 'secrets'),
+        tenantFamilyRosterDir: path.join(stateRoot, 'tenant-family-roster'),
+        composeDir           : path.join(brainRoot, 'deploy', 'cloud'),
+        composeFiles         : COMPOSE_FILES,
+        composeProject       : COMPOSE_PROJECT,
+        composeProfiles      : COMPOSE_PROFILES,
+        target               : PROFILE_TARGET,
         wakeStateDir,
         receiverlessWakeStateDir,
-        wakeManifestPath: path.join(wakeStateDir, 'manifest.json'),
-        wakePlistPath   : path.join(resolvedHome, 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME),
-        wakeTemplatePath: path.join(brainRoot, 'deploy', 'host', WAKE_RECEIVER_PLIST_NAME),
-        wakeHost        : wakeHost ?? WAKE_RECEIVER_DEFAULT_HOST,
-        wakePort        : wakePort ?? WAKE_RECEIVER_DEFAULT_PORT,
+        wakeManifestPath     : path.join(wakeStateDir, 'manifest.json'),
+        wakePlistPath        : path.join(resolvedHome, 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME),
+        wakeTemplatePath     : path.join(brainRoot, 'deploy', 'host', WAKE_RECEIVER_PLIST_NAME),
+        wakeHost             : wakeHost ?? WAKE_RECEIVER_DEFAULT_HOST,
+        wakePort             : wakePort ?? WAKE_RECEIVER_DEFAULT_PORT,
         ...(runtime ? {runtime} : {})
     };
 }
@@ -249,9 +251,37 @@ async function observeEnvCarrier(layout, host, {record = null, supported = true}
 
     const dirCheck = await inspectWakeRecordsDir(path.dirname(recordsPath), host);
 
-    return dirCheck.ok
-        ? {present: true, digest, recordsPath, problem: null}
-        : {present: true, digest, recordsPath, problem: dirCheck.reason};
+    if (!dirCheck.ok) {
+        return {present: true, digest, recordsPath, problem: dirCheck.reason};
+    }
+
+    const rosterMatch = content.match(/^NEO_TENANT_FAMILY_ROSTER_HOST_DIR=(.+)$/m);
+
+    if (!rosterMatch) {
+        return {present: true, digest, recordsPath, problem: 'NEO_TENANT_FAMILY_ROSTER_HOST_DIR is missing from the env carrier'};
+    }
+
+    const rosterDir = rosterMatch[1].trim();
+
+    if (!path.isAbsolute(rosterDir)) {
+        return {present: true, digest, recordsPath, problem: `NEO_TENANT_FAMILY_ROSTER_HOST_DIR '${rosterDir}' must be an absolute path`};
+    }
+
+    if (layout.tenantFamilyRosterDir && rosterDir !== layout.tenantFamilyRosterDir) {
+        return {
+            present      : true,
+            digest,
+            inputMismatch: true,
+            problem      : null,
+            reason       : `env carrier binds '${rosterDir}', expected '${layout.tenantFamilyRosterDir}'`
+        };
+    }
+
+    const rosterCheck = await inspectTenantFamilyRosterDir(rosterDir, host);
+
+    return rosterCheck.ok
+        ? {present: true, digest, recordsPath, rosterDir, problem: null}
+        : {present: true, digest, recordsPath, rosterDir, problem: rosterCheck.reason};
 }
 
 /**

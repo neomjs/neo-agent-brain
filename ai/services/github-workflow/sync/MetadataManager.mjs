@@ -156,12 +156,10 @@ class MetadataManager extends Base {
 
         // Prune discussions.
         //
-        // `updatedAt` is persisted because the discussion delta cutoff is computed from it. Omitting
-        // it here meant the field could not survive a save/load round trip, so every run read an
-        // empty date list, fell back to a zero cutoff and re-paged the whole discussion history —
-        // symmetric with the issue prune above, which has always carried it.
+        // `updatedAt` drives the discussion delta cutoff, and `nodeId` binds verified provider
+        // deletion receipts across runs without inventing IDs for legacy rows that never observed one.
         for (const [key, value] of Object.entries(metadata.discussions || {})) {
-            prunedMetadata.discussions[key] = {
+            const entry = {
                 number     : value.number,
                 path       : value.path,
                 closed     : value.closed,
@@ -169,6 +167,12 @@ class MetadataManager extends Base {
                 contentHash: value.contentHash,
                 updatedAt  : value.updatedAt
             };
+
+            if (typeof value.nodeId === 'string' && value.nodeId.trim()) {
+                entry.nodeId = value.nodeId.trim();
+            }
+
+            prunedMetadata.discussions[key] = entry;
         }
 
         const dir = path.dirname(issueSyncConfig.metadataFile);

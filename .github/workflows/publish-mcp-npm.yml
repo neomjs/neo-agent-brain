@@ -1,0 +1,123 @@
+name: Publish MCP Server to npm
+
+# Publishes a standalone MCP server's npm package when `dev` names a version npm does not have yet.
+#
+# The version in `ai/mcp/server/<name>/server.json` is the release act: the merge that changes the file
+# starts a run, and so does a dispatch. Every run packs the tarball and names its version; only a run on
+# `dev` publishes it.
+#
+# npm Trusted Publishing, as `neomjs/create-app` publishes `neo-app`: npm accepts this workflow's OIDC
+# token, so there is no token secret. A person sets up two things once, after this file is on `dev`:
+# 1. GitHub → Settings → Environments → `npm-publish`, deployment branches: `dev` only. The entry on npm
+#    names no branch; this environment is what keeps another branch's run from publishing.
+# 2. npmjs.com → `neo-neural-link` → Settings → Trusted publisher → GitHub Actions: organization `neomjs`,
+#    repository `neo-agent-brain`, workflow filename `publish-mcp-npm.yml`, environment `npm-publish`, and
+#    `npm publish` ticked under "Allowed actions" (a new entry allows only `npm stage publish`). npm drops
+#    an entry that has not published within two days, so dispatch this workflow right after.
+# Until the entry exists `npm publish` fails here, loudly.
+#
+# After a publish, once npm serves the version, the run calls `publish-mcp-registry.yml`.
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - 'ai/mcp/server/neural-link/server.json'
+  workflow_dispatch:
+    inputs:
+      server:
+        description: 'Standalone MCP server to publish'
+        required: true
+        default: 'neural-link'
+        type: choice
+        options:
+          - neural-link
+
+concurrency:
+  group: publish-mcp-npm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TARGET_SERVER: ${{ inputs.server || 'neural-link' }}
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    outputs:
+      spec: ${{ steps.pack.outputs.spec }}
+      on_npm: ${{ steps.pack.outputs.on_npm }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - run: npm ci --ignore-scripts
+
+      - name: Pack the server and ask npm for its version
+        id: pack
+        run: |
+          out="${RUNNER_TEMP}/mcp-package"
+          node ai/scripts/setup/packMcpServer.mjs --target "${TARGET_SERVER}" --out "${out}" --tarball
+          spec="$(jq -r '"\(.name)@\(.version)"' "${out}/package.json")"
+          if npm view "${spec}" version >/dev/null 2>&1; then
+            on_npm=true
+            echo "${spec} is already on npm: nothing to publish."
+          else
+            on_npm=false
+            echo "${spec} is not on npm: a run on dev publishes it."
+          fi
+          echo "spec=${spec}" >> "$GITHUB_OUTPUT"
+          echo "on_npm=${on_npm}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcp-package
+          path: ${{ runner.temp }}/mcp-package/*.tgz
+          if-no-files-found: error
+
+  # The one job with a publishing credential holds the packed tarball and nothing else of the repository.
+  publish:
+    needs: pack
+    if: github.ref == 'refs/heads/dev' && needs.pack.outputs.on_npm == 'false'
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    # npm Trusted Publishing (OIDC): id-token mints the per-run credential; no NODE_AUTH_TOKEN.
+    permissions:
+      id-token: write
+    env:
+      SPEC: ${{ needs.pack.outputs.spec }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: mcp-package
+
+      - run: npm publish ./*.tgz
+
+      # The Registry validates the package against npm, which can lag a publish.
+      - name: Wait until npm serves the version
+        run: |
+          for _ in {1..20}; do
+            if npm view "${SPEC}" version >/dev/null 2>&1; then exit 0; fi
+            sleep 15
+          done
+          echo "npm does not serve ${SPEC} yet. Once it does, dispatch publish-mcp-registry.yml for ${TARGET_SERVER} from dev." >&2
+          exit 1
+
+  registry:
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-mcp-registry.yml
+    with:
+      server: ${{ inputs.server || 'neural-link' }}

@@ -109,10 +109,11 @@ test.describe('Neo.ai.services.github-workflow.sync.MetadataManager', () => {
                     closedAt                : '2026-05-13T00:00:00Z',
                     contentHash             : 'hash2',
                     updatedAt               : '2026-05-14T09:30:00Z',
+                    nodeId                  : 'D_kwDO_456',
                     extraFieldShouldBePruned: true
                 },
                 '457': {
-                    // Backward compatibility: existing metadata might not have path/closed
+                    // Backward compatibility: existing metadata might not have path/closed/nodeId
                     number     : 457,
                     contentHash: 'hash2_legacy'
                 }
@@ -173,10 +174,12 @@ test.describe('Neo.ai.services.github-workflow.sync.MetadataManager', () => {
         // silently re-pages the entire discussion history on every run at full GraphQL cost. The
         // issue prune has always carried this field; asserting it here keeps the two symmetric.
         expect(loaded.discussions['456'].updatedAt).toBe('2026-05-14T09:30:00Z');
+        expect(loaded.discussions['456'].nodeId).toBe('D_kwDO_456');
 
-        // Backward compat
+        // Backward compat: legacy discussion rows without an observed nodeId stay ID-less.
         expect(loaded.discussions['457'].path).toBeUndefined();
         expect(loaded.discussions['457'].closed).toBeUndefined();
+        expect(loaded.discussions['457'].nodeId).toBeUndefined();
         expect(loaded.discussions['457'].contentHash).toBe('hash2_legacy');
 
         // Pulls

@@ -86,10 +86,12 @@ class SyncService extends Base {
      * failing the facet unless each comes back (`IssueSyncer#pullFromGitHub`).
      * @param {Number[]} [options.refetchPulls=[]] Pull requests the `pulls` facet force-refetches in this
      * run, before its integrity verdict, failing the facet unless each comes back (`PullRequestSyncer#syncPullRequests`).
+     * @param {Array<Object>} [options.discussionDeletionReceipts=[]] Verified GitHub `discussion` deletion event
+     * receipts forwarded to `DiscussionSyncer#syncDiscussions`.
      * @returns {Promise<object>} Statistics for the emitted generated content, plus `facetOutcomes`.
      * @throws {Error} When no corpus root is declared, before any metadata loads or request is made.
      */
-    async emitGeneratedContent({refetchDiscussions = [], refetchIssues = [], refetchPulls = []} = {}) {
+    async emitGeneratedContent({refetchDiscussions = [], refetchIssues = [], refetchPulls = [], discussionDeletionReceipts = []} = {}) {
         if (!aiConfig.issueSync.contentRoot) {
             throw new Error(
                 'SyncService#emitGeneratedContent: no GitHub workflow contentRoot is configured ' +
@@ -190,7 +192,10 @@ class SyncService extends Base {
         const releaseStats = await dependentFacet('releaseNotes', ['releases'], () => ReleaseNotesSyncer.syncNotes(metadata));
 
         // 6. Sync discussions
-        const discussionStats = await dependentFacet('discussions', ['discussions'], () => DiscussionSyncer.syncDiscussions(metadata, {refetchDiscussions}));
+        const discussionStats = await dependentFacet('discussions', ['discussions'], () => DiscussionSyncer.syncDiscussions(metadata, {
+            refetchDiscussions,
+            deletionReceipts: discussionDeletionReceipts
+        }));
 
         // 7. The pull facet: reconcile, sync, repair, project, and the integrity verdict that decides
         //    whether any of it counts. All one facet because 7c's abort must revert THIS facet and only
@@ -317,14 +322,15 @@ class SyncService extends Base {
      * @param {Number[]} [options.refetchDiscussions=[]] Discussion numbers.
      * @param {Number[]} [options.refetchIssues=[]] Issue numbers.
      * @param {Number[]} [options.refetchPulls=[]] Pull-request numbers.
+     * @param {Array<Object>} [options.discussionDeletionReceipts=[]] Verified GitHub `discussion` deletion event receipts.
      * @returns {Promise<object>} Facet statistics and truthful aggregate outcome.
      * @throws {Error} When a facet fails to advance or this run writes a logical-identity collision in the archive.
      */
-    async emitConversationCorpus({refetchDiscussions = [], refetchIssues = [], refetchPulls = []} = {}) {
+    async emitConversationCorpus({refetchDiscussions = [], refetchIssues = [], refetchPulls = [], discussionDeletionReceipts = []} = {}) {
         const
             archiveRoot     = aiConfig.issueSync.archiveRoot,
             baselineArchive = snapshotArchiveTree(archiveRoot),
-            result          = await this.emitGeneratedContent({refetchDiscussions, refetchIssues, refetchPulls}),
+            result          = await this.emitGeneratedContent({refetchDiscussions, refetchIssues, refetchPulls, discussionDeletionReceipts}),
             targets         = collectWrittenArchiveTargets(archiveRoot, baselineArchive),
             collisions      = findLogicalIdentityCollisions({archiveRoot, targets});
 

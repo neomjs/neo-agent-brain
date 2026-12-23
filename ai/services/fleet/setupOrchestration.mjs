@@ -96,21 +96,24 @@ export function consentedInputs({record, layout, target, supported = true}) {
     }
 
     const
-        needsProviderKey = Array.isArray(preset.requires) && preset.requires.includes('providerKey'),
-        secretSources    = {
+        needsProviderKey      = Array.isArray(preset.requires) && preset.requires.includes('providerKey'),
+        tenantFamilyRosterDir = layout.tenantFamilyRosterDir ?? (layout.stateRoot ? path.join(layout.stateRoot, 'tenant-family-roster') : null),
+        secretSources         = {
             planeCredential: record ? findConsent(record, 'plane-credential')?.answer ?? null : null,
             providerKey    : needsProviderKey ? (record ? findConsent(record, 'provider-key')?.answer ?? null : null) : null
         },
-        carrier          = {
+        carrier               = {
             path   : layout.envFile,
             entries: {
                 ...preset.env,
                 ...credentialEnvEntries({preset, secretsDir: layout.secretsDir}),
                 NEO_PLANE_ID       : target?.planeId ?? null,
                 NEO_PLANE_DATA_ROOT: target?.dataRoot ?? null,
-                ...(recordsStateDir ? {NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(recordsStateDir, 'records')} : {})
+                ...(recordsStateDir ? {NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: path.join(recordsStateDir, 'records')} : {}),
+                ...(tenantFamilyRosterDir ? {NEO_TENANT_FAMILY_ROSTER_HOST_DIR: tenantFamilyRosterDir} : {})
             },
-            ...(recordsStateDir ? {recordsStateDir} : {})
+            ...(recordsStateDir ? {recordsStateDir} : {}),
+            ...(tenantFamilyRosterDir ? {tenantFamilyRosterDir} : {})
         },
         secretsKey       = effectInputKey(EFFECT_IDS.writeSecrets, {
             files  : secretFileNames(preset).map(name => ({path: path.join(layout.secretsDir, name)})),

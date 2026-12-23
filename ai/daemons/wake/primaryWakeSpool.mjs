@@ -20,12 +20,24 @@ export {
     MAX_URGENT_SPOOL_CANDIDATES
 } from './primaryWakeBatch.mjs';
 import {readPrivateWakeJson}      from './nativeWakeEnrollment.mjs';
-import {writeFileAtomic}          from '../../services/shared/atomicFileWrite.mjs';
-import {deriveAgentInstanceHome}  from '../../services/fleet/deriveAgentInstanceHome.mjs';
-import {deriveHarnessWakeAddress} from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
+import {
+    isSessionRotation,
+    routeAdmits,
+    SESSION_ROTATE_EVENT_TYPE,
+    WAKE_DIGEST_EVENT_TYPE
+} from './sessionRotation.mjs';
+import {writeFileAtomic}                                   from '../../services/shared/atomicFileWrite.mjs';
+import {hasValidPrimarySessionHookFields, isCanonicalPath} from '../../services/fleet/codexHookLauncher.mjs';
+import {deriveAgentInstanceHome}                           from '../../services/fleet/deriveAgentInstanceHome.mjs';
+import {deriveHarnessWakeAddress}                          from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
 
-const keyPattern = /^[a-f0-9]{64}$/;
-const uuid       = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const keyPattern             = /^[a-f0-9]{64}$/;
+const uuid                   = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const SEAT_ID                = /^(?!\.{1,2}$)(?!-)[a-z0-9._-]{1,100}$/;
+const PRIMARY_SESSION_FIELDS = Object.freeze([
+    'instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot',
+    'hookNodePath', 'hookModulePath', 'hookLauncherPath'
+]);
 
 export const ACTIVE_TURN_UNAVAILABLE_REASON = 'native-recipient:active-turn-adapter-unavailable';
 export const ACTIVE_TURN_ADAPTER_DEPENDENCY = '#1741';
@@ -60,12 +72,21 @@ export const CODEX_HOOK_DIAGNOSTIC_REASONS  = Object.freeze([
     'native-recipient:codex-hook-awaiting-presence',
     'native-recipient:codex-hook-inventory-unavailable'
 ]);
+/** @summary Diagnostic reason emitted when a native Antigravity rotation waits for the bound root turn to go idle. */
+export const ROTATION_WAITING_FOR_IDLE_REASON      = 'native-recipient:rotation-waiting-for-idle';
+/** @summary Diagnostic reason emitted when the sidecar lacks a valid loopback LS address or CSRF token for rotation. */
+export const ROTATION_CAPABILITY_UNAVAILABLE_REASON = 'native-recipient:rotation-capability-unavailable';
+/** @summary Diagnostic reason emitted when a rotated Antigravity conversation exists but `.starts.json` root registration has not durably completed yet. */
+export const ROTATION_REGISTRATION_PENDING_REASON   = 'native-recipient:rotation-registration-pending';
 export const NATIVE_DISPATCH_REASONS        = Object.freeze([
     'native-recipient:resident-unavailable',
     'native-recipient:selection-unavailable',
     `native-recipient:${ROOT_START_CHANGED}`,
     ACTIVE_TURN_UNAVAILABLE_REASON,
     STALLED_ACTIVE_TURN_REASON,
+    ROTATION_WAITING_FOR_IDLE_REASON,
+    ROTATION_CAPABILITY_UNAVAILABLE_REASON,
+    ROTATION_REGISTRATION_PENDING_REASON,
     ...CODEX_HOOK_DIAGNOSTIC_REASONS
 ]);
 export const NATIVE_DIAGNOSTIC_REASONS      = Object.freeze([
@@ -96,6 +117,30 @@ export function primaryWakeSeatForAddress({family, instanceAddress, agentId, all
     } catch { return null }
 }
 
+/** @summary Validates host-owned `primary-session` route metadata for wake (`codex-desktop`/`antigravity`) or rotation (`antigravity`). */
+export function isValidPrimarySessionRoute(route, metadata) {
+    const config = route?.adapterConfig?.primarySession,
+          admits = routeAdmits(route),
+          seat   = primaryWakeSeatForAddress({family: config?.family, instanceAddress: metadata?.instanceAddress, agentId: config?.agentId});
+
+    if (!config || typeof config !== 'object' || Array.isArray(config) ||
+        Object.keys(config).some(key => !PRIMARY_SESSION_FIELDS.includes(key)) ||
+        !['codex-desktop', 'antigravity'].includes(config.family) ||
+        !isCanonicalPath(config.instanceHome) || !isCanonicalPath(config.appBundle) ||
+        !hasValidPrimarySessionHookFields(config) ||
+        typeof config.agentId !== 'string' || !SEAT_ID.test(config.agentId) ||
+        !/^@[a-z0-9][a-z0-9-]*$/.test(route?.agentIdentity || '') ||
+        (config.projectRoot !== undefined && !isCanonicalPath(config.projectRoot)) ||
+        (config.projectId !== undefined && (typeof config.projectId !== 'string' || !config.projectId)) ||
+        metadata?.addressType !== 'userDataDir' || seat?.instanceHome !== config.instanceHome) {
+        return false;
+    }
+
+    if (route.admits === WAKE_DIGEST_EVENT_TYPE) return true;
+    return admits === SESSION_ROTATE_EVENT_TYPE && config.family === 'antigravity' &&
+        typeof config.projectId === 'string' && config.projectId.length > 0 && isCanonicalPath(config.projectRoot)
+}
+
 /** @summary Derives the ordinary outstanding pointer for a validated mailbox principal. */
 export function primaryWakeSpoolPath(stateDir, seat) {
     if (!path.isAbsolute(stateDir || '') || !/^@[a-z0-9][a-z0-9-]*$/.test(seat ?? '')) throw new Error('Invalid native wake spool');
@@ -106,6 +151,18 @@ export function primaryWakeSpoolPath(stateDir, seat) {
 export function urgentPrimaryWakeSpoolPath(stateDir, seat) {
     if (!path.isAbsolute(stateDir || '') || !/^@[a-z0-9][a-z0-9-]*$/.test(seat ?? '')) throw new Error('Invalid native wake spool');
     return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.urgent.request.json')
+}
+
+/** @summary Derives the isolated session-rotation pointer for a validated mailbox principal. */
+export function primaryRotationSpoolPath(stateDir, seat) {
+    if (!path.isAbsolute(stateDir || '') || !/^@[a-z0-9][a-z0-9-]*$/.test(seat ?? '')) throw new Error('Invalid native rotation spool');
+    return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.rotate.request.json')
+}
+
+/** @summary Derives the durable rotation attempt path for a validated mailbox principal. */
+export function primaryRotationAttemptPath(stateDir, seat) {
+    if (!path.isAbsolute(stateDir || '') || !/^@[a-z0-9][a-z0-9-]*$/.test(seat ?? '')) throw new Error('Invalid native rotation attempt path');
+    return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.json.rotate.json')
 }
 
 /**
@@ -220,7 +277,116 @@ async function readSpoolOutcome(pointer, record, seat, key, {now = Date.now, sid
  * @param {Map} receipts Pass-local cache of each seat's private attempt snapshot.
  * @returns {Promise<Object|null>}
  */
+/**
+ * @summary Checks whether durable sidecar attempt state proves a rotation for `record` has already
+ * dispatched or created a conversation, so receiver expiry never drops post-creation registration
+ * recovery or ambiguous-creation reconciliation across drain ordering or receiver restarts.
+ * @param {Object} record
+ * @param {String} stateDir
+ * @returns {Promise<Boolean>}
+ */
+export async function hasPrimaryRotationCreatedAttempt(record, stateDir) {
+    const seat = record?.route?.agentIdentity || record?.envelope?.agentIdentity,
+          key  = record?.recordKey;
+
+    if (!seat || !keyPattern.test(key || '')) return false;
+
+    let attempt;
+    try {
+        attempt = await readPrivateWakeJson(primaryRotationAttemptPath(stateDir, seat))
+    } catch {
+        return false
+    }
+
+    if (!attempt || attempt.recordKey !== key || attempt.subscriptionId !== record.subscriptionId) {
+        return false
+    }
+
+    if ((attempt.status === 'pending_registration' || attempt.status === 'delivered') &&
+        uuid.test(attempt.threadId || '') && uuid.test(attempt.nonce || '')) {
+        return true
+    }
+
+    return attempt.status === 'unknown' && attempt.ambiguous === true && uuid.test(attempt.nonce || '')
+}
+
+/** @summary Projects `.result` delivery/terminal outcomes or `.status` hold diagnostics for a staged rotation pointer. */
+export async function readPrimaryRotationOutcome(record, stateDir) {
+    const seat    = record?.route?.agentIdentity,
+          key     = record?.recordKey,
+          pointer = primaryRotationSpoolPath(stateDir, seat),
+          outcome = await readPrivateWakeJson(pointer + '.result');
+
+    if (outcome?.recordKey === key && outcome.subscriptionId === record.subscriptionId) {
+        if ((outcome.status === undefined || outcome.status === 'delivered') &&
+            hasPrimaryWakeRecipient(outcome.recipient, {seat, recordKey: key})) {
+            const bindingState = outcome.bindingState === 'bound' || outcome.bindingState === 'deferred'
+                ? outcome.bindingState
+                : undefined;
+            return {
+                status   : 'delivered',
+                recipient: outcome.recipient,
+                ...(typeof outcome.recipientObservedAt === 'string' ? {recipientObservedAt: outcome.recipientObservedAt} : {}),
+                ...(bindingState ? {bindingState} : {})
+            }
+        }
+        if (outcome.status === 'failed' || (outcome.status === 'unknown' && outcome.terminal === true)) {
+            return {
+                status       : outcome.status,
+                terminal     : true,
+                outcomeReason: typeof outcome.outcomeReason === 'string' && outcome.outcomeReason
+                    ? outcome.outcomeReason
+                    : `native-rotation-${outcome.status}`
+            }
+        }
+    }
+
+    const diagnostic = await readPrivateWakeJson(pointer + '.status');
+    if (diagnostic?.recordKey === key && diagnostic.subscriptionId === record.subscriptionId &&
+        NATIVE_DIAGNOSTIC_REASONS.includes(diagnostic.reason)) {
+        return {status: 'pending', reason: diagnostic.reason}
+    }
+    return {status: 'pending', reason: 'awaiting the native recipient'}
+}
+
+/** @summary Stages a signed `session/rotate` record on its isolated per-seat rotation spool without blocking wake pointers. */
+export async function stagePrimaryRotation(record, {state, stateDir, lockOptions = null}) {
+    const seat          = record.route?.agentIdentity,
+          key           = record.recordKey,
+          family        = record.route?.adapterConfig?.primarySession?.family ?? null,
+          rotatePointer = primaryRotationSpoolPath(stateDir, seat);
+
+    if (!keyPattern.test(key)) throw new Error('Invalid rotation record key');
+    await fs.mkdir(path.dirname(rotatePointer), {recursive: true, mode: 0o700});
+
+    return withOutboxLock(rotatePointer, async () => {
+        const current = await readPrivateWakeJson(rotatePointer);
+        if (current?.recordKey === key) return readPrimaryRotationOutcome(record, stateDir);
+
+        if (current) {
+            const prior = keyPattern.test(current.recordKey)
+                ? await readWakeRecord(state, current.recordKey).catch(() => null)
+                : null;
+            if (!prior || !TERMINAL_STATES.has(prior.state)) {
+                return {status: 'pending', reason: 'earlier native rotation outstanding'}
+            }
+        }
+
+        const existingResult = await readPrivateWakeJson(rotatePointer + '.result');
+        if (existingResult && existingResult.recordKey !== key) {
+            await fs.rm(rotatePointer + '.result', {force: true})
+        }
+        await fs.rm(rotatePointer + '.status', {force: true});
+        await writeFileAtomic(rotatePointer, JSON.stringify({recordKey: key}), {mode: 0o600, fsync: true});
+        return readPrimaryRotationOutcome(record, stateDir)
+    }, antigravityOwnerLockOptions({family, stampOwner: false, extra: lockOptions}))
+}
+
 export async function readPrimaryWakeBatchReceipt(record, stateDir, receipts) {
+    if (isSessionRotation(record?.envelope)) {
+        const outcome = await readPrimaryRotationOutcome(record, stateDir).catch(() => null);
+        return outcome?.status === 'delivered' ? outcome : null
+    }
     if (!record.nativeStatus) return null;
     const seat      = record.route?.agentIdentity,
           statePath = path.join(path.dirname(primaryWakeSpoolPath(stateDir, seat)), seat.slice(1) + '.json');
@@ -255,8 +421,11 @@ function batchReceipt(record, sessionState) {
     }
 }
 
-/** @summary Stages a signed record for host consumption, preempting unsent ordinary pointers while preserving in-flight ones. */
+/** @summary Stages a signed record for host consumption, routing `session/rotate` to its isolated spool and wakes to ordinary/urgent pointers. */
 export async function stagePrimaryWake(record, {state, stateDir, now = Date.now, sidecarUnresponsiveMs = SIDECAR_UNRESPONSIVE_MS, lockOptions = null}) {
+    if (isSessionRotation(record?.envelope)) {
+        return stagePrimaryRotation(record, {state, stateDir, lockOptions})
+    }
     const
         seat             = record.route?.agentIdentity,
         key              = record.recordKey,

@@ -453,7 +453,9 @@ function writeRosterAtomic(rosterPath, nextRoster) {
     const payload = JSON.stringify(nextRoster, null, 2) + '\n';
     const tmpPath = `${rosterPath}.tmp-${process.pid}-${crypto.randomUUID()}`;
     try {
-        fs.writeFileSync(tmpPath, payload, {encoding: 'utf8', mode: 0o600});
+        // Non-secret Option D roster inside the owner-private (`0700`) bound folder: `0644` lets
+        // host seats read container-root atomic rewrites on Linux hosts without `EACCES`.
+        fs.writeFileSync(tmpPath, payload, {encoding: 'utf8', mode: 0o644});
         fs.renameSync(tmpPath, rosterPath);
     } catch (error) {
         try { fs.rmSync(tmpPath, {force: true}); } catch { /* ignore temp cleanup errors */ }
