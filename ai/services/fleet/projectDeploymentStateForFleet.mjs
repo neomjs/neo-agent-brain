@@ -1,3 +1,5 @@
+import {projectRuntimeRevision} from '../shared/projectRuntimeRevision.mjs';
+
 /**
  * @module ai/services/fleet/projectDeploymentStateForFleet
  * @summary The bounded, redacted client projection of the orchestrator's deployment-state snapshot — the
@@ -51,13 +53,15 @@ export function projectDeploymentServiceForFleet(row) {
         classification = nestedOf(row, 'classification'),
         decision       = nestedOf(row, 'diagnosis'),
         diagnosis      = nestedOf(decision, 'diagnosis'),
-        startedAt      = fieldOf(nestedOf(nestedOf(row, 'inspect'), 'currentRun'), 'startedAt');
+        startedAt      = fieldOf(nestedOf(nestedOf(row, 'inspect'), 'currentRun'), 'startedAt'),
+        runtimeRevision = ['mc-server', 'kb-server'].includes(row?.serviceKey) ? projectRuntimeRevision(row.runtimeRevision) : null;
 
     return {
         serviceKey    : typeof row?.serviceKey === 'string' ? row.serviceKey : null,
         observedAt    : fieldOf(row, 'observedAt'),
         startedAt     : typeof startedAt === 'string' ? startedAt : null,
         status        : typeof status === 'string' ? status : null,
+        ...(runtimeRevision ? {runtimeRevision} : {}),
         memoryPressure: memoryPressure && {
             disposition: fieldOf(memoryPressure, 'disposition'),
             reason     : fieldOf(memoryPressure, 'reason')

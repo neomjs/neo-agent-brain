@@ -17,6 +17,7 @@ import {
 import {ContainerHealthDiagnosisService} from '../../../../../../../ai/daemons/orchestrator/services/ContainerHealthDiagnosisService.mjs';
 import {DeploymentRuntimeAccessService}  from '../../../../../../../ai/daemons/orchestrator/services/DeploymentRuntimeAccessService.mjs';
 import {readSecretCarrier}               from '../../../../../../../ai/services/shared/secretCarrier.mjs';
+import {projectDeploymentServiceForFleet} from '../../../../../../../ai/services/fleet/projectDeploymentStateForFleet.mjs';
 import {
     createRecoveryDiagnosisEvent,
     createRecoveryRunStateEntry,
@@ -5140,6 +5141,26 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
         expect(orchestratorBlock).toMatch(/^ {4}secrets:\n {6}- mcp-auth-token$/m);
     });
 
+    test('snapshot writer and fleet projection retain the actual two Brain service cuts', async () => {
+        const a = 'a'.repeat(40), b = 'b'.repeat(40), checkedAt = '2026-12-23T08:00:00.000Z', calls = [];
+        const bridge = createService({
+            runtimeAccessService: {readObserve: async ({operation}) => ({data: operation === 'inspect' ? {State: {Status: 'running'}} : null, proof: {operation}})},
+            directProbeFn: async options => {
+                calls.push(options);
+                return {status: 'healthy', runtimeRevision: {revision: options.url.includes('mc-server') ? a : b,
+                    behindBy: 3, comparedTo: 'dev', checkedAt, reason: null, secret: 'private-marker'}}
+            }
+        });
+        const mc = await bridge.collectServiceSnapshot({serviceKey: 'mc-server'}),
+              kb = await bridge.collectServiceSnapshot({serviceKey: 'kb-server'}),
+              projected = [mc, kb].map(projectDeploymentServiceForFleet);
+        expect(calls.map(call => call.reportRuntimeRevision)).toEqual([true, true]);
+        expect(projected.map(row => row.runtimeRevision)).toEqual([a, b].map(revision => ({revision, behindBy: 3, comparedTo: 'dev', checkedAt, reason: null})));
+        expect(JSON.stringify(projected)).not.toContain('private-marker');
+        bridge.directProbeFn = async () => { throw new Error('unreachable') };
+        expect(projectDeploymentServiceForFleet(await bridge.collectServiceSnapshot({serviceKey: 'mc-server'}))).not.toHaveProperty('runtimeRevision')
+    });
+
     test('mc-server direct probe opts into served plane reporting', async () => {
         let captured;
         const bridge = createService({
@@ -5147,13 +5168,16 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
                 captured = options;
                 return {
                     status: 'healthy',
-                    plane : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'}
+                    plane : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
+                    runtimeRevision: {revision: 'a'.repeat(40), behindBy: 3, comparedTo: 'dev', checkedAt: '2026-12-23T08:00:00.000Z', reason: null}
                 };
             }
         });
         const outcome = await bridge.collectDirectProbe({serviceKey: 'mc-server'});
 
         expect(captured.reportServedPlane).toBe(true);
+        expect(captured.reportRuntimeRevision).toBe(true);
+        expect(outcome.runtimeRevision).toMatchObject({revision: 'a'.repeat(40), behindBy: 3});
         expect(outcome).toMatchObject({
             ok   : true,
             plane: {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'}

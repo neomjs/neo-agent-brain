@@ -20,6 +20,7 @@ import {
     foldMemoryPressureIntoStatus
 }                                          from './memoryPressureDisposition.mjs';
 import {readSecretCarrier}   from '../../../services/shared/secretCarrier.mjs';
+import {projectRuntimeRevision} from '../../../services/shared/projectRuntimeRevision.mjs';
 import {
     RUN_HEALTHCHECK_PROBE_DISPOSITION,
     runHealthcheck
@@ -644,7 +645,8 @@ export class DeploymentStateBridgeService extends Base {
                       identity                 : 'neo-orchestrator-direct-probe',
                       timeoutMs                : bridgeConfig.directProbeTimeoutMs,
                       bearerToken,
-                      reportServedPlane        : isMemoryCore
+                      reportServedPlane        : isMemoryCore,
+                      reportRuntimeRevision    : isMemoryCore || serviceKey === 'kb-server'
                   });
 
             return {
@@ -652,6 +654,7 @@ export class DeploymentStateBridgeService extends Base {
                 name   : 'direct-endpoint-probe',
                 message: null,
                 ...(probeResult?.plane ? {plane: probeResult.plane} : {}),
+                ...((isMemoryCore || serviceKey === 'kb-server') && probeResult?.runtimeRevision ? {runtimeRevision: projectRuntimeRevision(probeResult.runtimeRevision)} : {}),
                 ...disposition,
                 acknowledgeIntervention: Boolean(acknowledgeIntervention)
             };
@@ -1120,6 +1123,7 @@ export class DeploymentStateBridgeService extends Base {
             // asked about — and `unknown` is the reading an operator most needs to see, because it
             // says the ceiling question could not be answered rather than that it was answered well.
             memoryPressure,
+            ...(endpointProbe?.runtimeRevision ? {runtimeRevision: endpointProbe.runtimeRevision} : {}),
             inspect: inspectSummary,
             stats  : summarizeStats(stats),
             logs   : logSummary,
