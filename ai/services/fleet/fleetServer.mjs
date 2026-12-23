@@ -916,9 +916,9 @@ export function createWakeArmingContext({
     resolveViewerClaim = resolveFleetViewerClaim
 }) {
     const
-        planeBase       = aiConfig.fleet.planeBase.trim(),
-        wakeSelfBase    = aiConfig.fleet.wakeSelfBase.trim(),
-        closeController = new AbortController();
+        planeBase      = aiConfig.fleet.planeBase.trim(),
+        wakeSelfBase   = aiConfig.fleet.wakeSelfBase.trim(),
+        closeListeners = new Set();
 
     let
         client       = null,
@@ -927,6 +927,17 @@ export function createWakeArmingContext({
         establishing = null;
 
     const outcomesByViewer = new Map(); // viewer key -> settled arming outcome
+
+    function onClose(listener) {
+        if (typeof listener !== 'function') return () => {};
+        if (closed) {
+            listener();
+            return () => {}
+        }
+
+        closeListeners.add(listener);
+        return () => closeListeners.delete(listener)
+    }
 
     function reflectUnarmed(reason = '') {
         return fanout.armRelaySubscription({
@@ -1013,10 +1024,12 @@ export function createWakeArmingContext({
         reflectUnarmed,
 
         /**
-         * @summary AbortSignal fired synchronously when {@link close} enters the terminal epoch.
-         * @type {AbortSignal}
+         * @summary Registers a listener invoked synchronously when {@link close} enters the
+         * terminal epoch; returns an idempotent unsubscribe function.
+         * @param {Function} listener
+         * @returns {Function} Unsubscribe callback.
          */
-        signal: closeController.signal,
+        onClose,
 
         /**
          * @summary The plane-proven canonical identity, or null before/without proof.
@@ -1237,7 +1250,11 @@ export function createWakeArmingContext({
             // that resolves after this instant finds a closed context and a disposed fan-out,
             // and ends unarmed instead of resurrecting state into a shutdown.
             closed = true;
-            closeController.abort();
+
+            for (const listener of [...closeListeners]) {
+                closeListeners.delete(listener);
+                try { listener() } catch {/* close listeners are best-effort cancellation hooks */}
+            }
 
             outcomesByViewer.clear();
             proven = null;
@@ -1259,29 +1276,36 @@ export function createWakeArmingContext({
 const DEFAULT_BOOT_ARM_RETRY_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000, 15000]);
 
 /**
- * @summary Abortable, unref'd delay between boot-arming retries so process shutdown never waits
+ * @summary Cancellable, unref'd delay between boot-arming retries so process shutdown never waits
  * on a pending backoff timer.
  * @param {Number} ms Delay in milliseconds.
- * @param {AbortSignal|null} [signal=null] Context close signal that cancels the wait immediately.
+ * @param {Function|null} [onClose=null] Context close subscription `(listener) => unsubscribe`.
  * @returns {Promise<void>}
  * @private
  */
-function defaultBootArmSleep(ms, signal = null) {
-    if (signal?.aborted || ms <= 0) return Promise.resolve();
+function defaultBootArmSleep(ms, onClose = null) {
+    if (ms <= 0) return Promise.resolve();
 
     return new Promise(resolve => {
-        const onAbort = () => {
-            clearTimeout(timer);
+        let timer       = null,
+            unsubscribe = () => {};
+
+        const finish = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null
+            }
+
+            unsubscribe();
             resolve()
         };
 
-        const timer = setTimeout(() => {
-            signal?.removeEventListener?.('abort', onAbort);
-            resolve()
-        }, ms);
-
+        timer = setTimeout(finish, ms);
         timer.unref?.();
-        signal?.addEventListener?.('abort', onAbort, {once: true})
+
+        if (typeof onClose === 'function') {
+            unsubscribe = onClose(finish)
+        }
     })
 }
 
@@ -1296,7 +1320,7 @@ function defaultBootArmSleep(ms, signal = null) {
  * @param {Object} options Options of {@link createWakeArmingContext}, plus:
  * @param {Object} [options.armingContext] Existing context override (the server's own).
  * @param {ReadonlyArray<Number>} [options.retryDelaysMs=DEFAULT_BOOT_ARM_RETRY_DELAYS_MS] Bounded retry delays in ms.
- * @param {Function} [options.sleep=defaultBootArmSleep] Injectable abortable sleep seam `(ms, signal) => Promise<void>`.
+ * @param {Function} [options.sleep=defaultBootArmSleep] Injectable cancellable sleep seam `(ms, onClose) => Promise<void>`.
  * @returns {Promise<Object>} The `{armed, reason}` arming outcome for the proven identity.
  */
 export async function armFleetWakePushLane({
@@ -1319,7 +1343,7 @@ export async function armFleetWakePushLane({
             }
 
             if (ready.cause === 'unreachable' && attempt < delays.length && !context.isClosed?.()) {
-                await sleep(delays[attempt], context.signal ?? null);
+                await sleep(delays[attempt], context.onClose ?? null);
 
                 if (context.isClosed?.()) {
                     return {armed: false, reason: 'not-armed: arming context closed'}
