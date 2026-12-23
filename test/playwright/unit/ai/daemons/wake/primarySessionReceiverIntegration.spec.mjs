@@ -491,6 +491,20 @@ test.describe('signed native wake receiver integration', () => {
         expect(sends).toBe(1);
     });
 
+    test('a failed wake pass names its error and keeps the message out of the log (#2535)', async () => {
+        for (const [error, name] of [[new TypeError(`no such name in ${root}`), 'TypeError'], [Object.assign(new Error(root), {code: 'EACCES'}), 'EACCES']]) {
+            let finish;
+            const warned = new Promise(resolve => {finish = resolve}),
+                  pump   = startFleetPrimaryWakePump({manifestPath, intervalMs: 10000, logger: {warn: finish}, drainRecord: async () => {throw error}});
+
+            try {
+                const message = await warned;
+                expect(message).toContain(`(${name})`);
+                expect(message).not.toContain(root)
+            } finally {await pump.stop()}
+        }
+    });
+
     test('a missing first seat record cannot starve the next seat in the Fleet pump', async () => {
         await new Promise(resolve => server.close(resolve));
         receiver = createWakeReceiver({manifest,state,manifestPath,logger:{log(){},warn(){},error(){}}});

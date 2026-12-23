@@ -79,6 +79,15 @@ function absolute(value) {
     return typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && value !== path.parse(value).root
 }
 
+/**
+ * @summary Names a failure for a log line by its code or its kind. The message stays out: it can carry local paths.
+ * @param {*} error
+ * @returns {String}
+ */
+function failureName(error) {
+    return String(error?.code ?? error?.name ?? typeof error)
+}
+
 function statePathFor(stateDir, seat) {
     if (!absolute(stateDir) || !/^@[a-z0-9][a-z0-9-]*$/.test(seat)) throw new Error('Invalid receiver seat');
     return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.json')
@@ -1091,12 +1100,12 @@ export function startFleetPrimaryWakePump({manifestPath,verifyCodexRoute = async
                         if (!enrollment) continue;
                         const stateDir = enrollment.stateDir, state=new WakeReceiverState({stateDir});
                         await drainRecord({state,stateDir,manifestPath,subscriptionId,route,verifyCodexRoute})
-                    } catch {
-                        logger.warn?.(`Native wake route ${subscriptionId} could not reconcile; its signed record remains pending.`)
+                    } catch (error) {
+                        logger.warn?.(`Native wake route ${subscriptionId} could not reconcile (${failureName(error)}); its signed record remains pending.`)
                     }
                 }
             }
-        } catch { logger.warn?.('Native wake pass could not reconcile a seat; signed records remain pending.') }
+        } catch (error) { logger.warn?.(`Native wake pass could not reconcile a seat (${failureName(error)}); signed records remain pending.`) }
         if (!stopped) schedule(intervalMs)
     }
     function schedule(delay) {

@@ -407,10 +407,11 @@ export function activateRuntimeStorageIsolationGuard() {
     state.testChromaPort = parsePort(process.env.NEO_CHROMA_PORT_TEST) ?? state.testChromaPort ?? null;
 
     const hookHandle = registerHooks({resolve, load}), origModuleLoad = Module._load;
-    Module._load = function patchedModuleLoad(request, parent, isMain) {
+    const patchedModuleLoad = function(request, parent, isMain) {
         const loaded = origModuleLoad.apply(this, arguments);
         return (state.active && typeof request === 'string') ? patchLoadedCjsModule(request, parent, isMain, loaded) : loaded;
     };
+    Module._load = patchedModuleLoad;
 
     const deregister = () => {
         state.active = false;
