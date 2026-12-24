@@ -12,6 +12,7 @@ import {listHarnessTypes}                                                       
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                           from './mcpServers.mjs';
 import {normalizeExpectedPlaneTarget}                                                     from './mcpWireParsing.mjs';
 import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}                       from './operatorPresenceRecord.mjs';
+import {normalizeAmbientPath}                                                             from './ambientPath.mjs';
 import {deriveAgentInstanceHome}                                                          from './deriveAgentInstanceHome.mjs';
 import {toBareIdentity}                                                                   from '../../daemons/wake/armSeatWakeRoute.mjs';
 import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                                           from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
@@ -194,39 +195,7 @@ function appBundleOf(binaryPath) {
 const AMBIENT_ENV_ALLOWLIST = Object.freeze([
     'HOME', 'LANG', 'LC_ALL', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'TMPDIR', 'USER'
 ]);
-const AMBIENT_ENV_KEYS    = new Set(AMBIENT_ENV_ALLOWLIST);
-const LAUNCHD_SYSTEM_DIRS = new Set([
-    '/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', '/usr/local/bin'
-]);
-const STANDARD_TOOL_BIN_DIRS = Object.freeze(['/opt/homebrew/bin', '/usr/local/bin']);
-
-/**
- * @summary Append standard POSIX/macOS tool directories (`/opt/homebrew/bin`, `/usr/local/bin`)
- * when the parent `PATH` is a macOS `launchd` GUI path (optionally preceded by organism `shims`
- * and `node_modules/.bin`), preserving caller segment order without duplicating present entries.
- * @param {String} value Raw `PATH` string.
- * @returns {String}
- * @private
- */
-function normalizeAmbientPath(value) {
-    const segments = value.split(path.delimiter).filter(Boolean);
-
-    if (!segments.includes('/usr/bin') || !segments.includes('/bin') ||
-        !segments.every(entry => LAUNCHD_SYSTEM_DIRS.has(entry) || entry.endsWith('/shims') || entry.endsWith('/node_modules/.bin'))) {
-        return value
-    }
-
-    const seen = new Set(segments);
-
-    for (const dir of STANDARD_TOOL_BIN_DIRS) {
-        if (!seen.has(dir)) {
-            segments.push(dir);
-            seen.add(dir)
-        }
-    }
-
-    return segments.join(path.delimiter)
-}
+const AMBIENT_ENV_KEYS = new Set(AMBIENT_ENV_ALLOWLIST);
 
 // Env keys that would mutate the merge target's prototype chain instead of (or in addition to)
 // defining an own property — a registry-authored `{"__proto__": …}` must be rejected, never

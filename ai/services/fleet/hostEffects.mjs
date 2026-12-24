@@ -12,13 +12,15 @@
  * runner, the clock — is injected through `createHost`, so every arm runs against a fake host.
  */
 
-import {execFile}                          from 'node:child_process';
-import fsPromises                          from 'node:fs/promises';
-import net                                 from 'node:net';
-import path                                from 'node:path';
-import {promisify}                         from 'node:util';
-import {writeFileAtomic}                   from '../shared/atomicFileWrite.mjs';
-import {ANY_FORGE_NAME, forgeProviderName} from './forgeProviders.mjs';
+import {execFile}                            from 'node:child_process';
+import fsPromises                            from 'node:fs/promises';
+import net                                   from 'node:net';
+import os                                    from 'node:os';
+import path                                  from 'node:path';
+import {promisify}                           from 'node:util';
+import {writeFileAtomic}                     from '../shared/atomicFileWrite.mjs';
+import {normalizeAmbientPath, setupToolDirs} from './ambientPath.mjs';
+import {ANY_FORGE_NAME, forgeProviderName}   from './forgeProviders.mjs';
 import {
     RECEIPT_OUTCOMES,
     RETIRE_REASONS,
@@ -597,6 +599,8 @@ export const hostEffectHandlers = Object.freeze({
  * recording command runner, platform/UID probes, listener probe, and a fixed clock.
  * @param {Object} [options]
  * @param {Object}   [options.fsModule=node:fs/promises]
+ * @param {Object}   [options.env=process.env] The environment the default runner hands to a command.
+ * @param {String}   [options.homeDir=os.homedir()] Where that runner also looks for the setup's tools ({@link setupToolDirs}).
  * @param {Function} [options.run] `(command, args, {cwd}) → Promise<{stdout, stderr}>`
  * @param {Function} [options.now=Date.now]
  * @param {Function} [options.platform]
@@ -606,7 +610,13 @@ export const hostEffectHandlers = Object.freeze({
  */
 export function createHost({
     fsModule = fsPromises,
-    run = (command, args, options) => execFileAsync(command, args, {...options, encoding: 'utf8'}),
+    env = process.env,
+    homeDir = os.homedir(),
+    run = (command, args, options) => execFileAsync(command, args, {
+        ...options,
+        encoding: 'utf8',
+        env     : {...env, PATH: normalizeAmbientPath(env.PATH ?? '', setupToolDirs(homeDir))}
+    }),
     now = Date.now,
     platform = () => process.platform,
     uid = () => (typeof process.getuid === 'function' ? process.getuid() : null),
