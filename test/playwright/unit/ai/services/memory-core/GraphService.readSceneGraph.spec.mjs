@@ -20,6 +20,8 @@ import                                    'neo.mjs/src/manager/Instance.mjs';
 import SQLite                        from '../../../../../../ai/graph/storage/SQLite.mjs';
 import fs                            from 'fs-extra';
 import os                            from 'node:os';
+import v8                            from 'node:v8';
+import vm                            from 'node:vm';
 import path                          from 'path';
 import Ajv                           from 'ajv';
 import * as yaml                     from 'js-yaml';
@@ -141,6 +143,112 @@ test.describe('GraphService.readSceneGraph — the whole graph one viewer may se
         expect(rowsOf(answer).edges).toEqual(['shared-a -REL-> own-x']);
         expect(answer.counts, 'unlinked counts the answer: the nodes no answered edge names').toEqual({nodes: 5, edges: 1, unlinked: 3});
         expect(answer.truncated).toEqual({nodes: false, edges: true})
+    });
+
+    test.describe('reads that run at the same time (#2547)', () => {
+        let failNext, passes;
+
+        test.beforeEach(() => {
+            const {prepare} = Object.getPrototypeOf(storage.db);
+
+            failNext = false;
+            passes   = [];
+
+            // a pass over a table prepares its page statement once
+            storage.db.prepare = function(sql) {
+                if (failNext) {
+                    failNext = false;
+                    throw new Error('disk I/O error')
+                }
+
+                passes.push(sql.match(/FROM (\w+)/)[1]);
+                return prepare.call(this, sql)
+            }
+        });
+
+        test.afterEach(() => {
+            delete storage.db.prepare
+        });
+
+        test('four calls of one viewer share one pass and one answer, and the next call reads again', async () => {
+            const answers = await Promise.all(Array.from({length: 4}, () => GraphService.readSceneGraph()));
+
+            expect(passes).toEqual(['Nodes', 'Edges']);
+            expect(new Set(answers).size).toBe(1);
+            expect(answers[0].counts).toEqual({nodes: 5, edges: 3, unlinked: 1});
+
+            expect(await GraphService.readSceneGraph()).not.toBe(answers[0]);
+            expect(passes, 'no answer outlives its read').toEqual(['Nodes', 'Edges', 'Nodes', 'Edges'])
+        });
+
+        test('two viewers never share an answer, and neither do two budgets: each read waits for the one before it', async () => {
+            const
+                ofX   = GraphService.readSceneGraph(),
+                small = GraphService.readSceneGraph({maxNodes: 2});
+
+            requester = '@tenant-y';
+
+            const
+                ofY     = GraphService.readSceneGraph(),
+                answers = await Promise.all([ofX, small, ofY]);
+
+            expect(answers.map(answer => answer.nodes.ids.length)).toEqual([5, 2, 5]);
+            expect(answers[0].nodes.ids).toContain('own-x');
+            expect(answers[0].nodes.ids).not.toContain('other-y');
+            expect(answers[2].nodes.ids).toContain('other-y');
+            expect(answers[2].nodes.ids).not.toContain('own-x');
+            expect(passes, 'one read ends before the next one starts').toEqual(['Nodes', 'Edges', 'Nodes', 'Edges', 'Nodes', 'Edges'])
+        });
+
+        test('a finished scene is free as soon as its caller lets go of it, while other reads still wait', async () => {
+            v8.setFlagsFromString('--expose-gc');
+
+            const
+                gc    = vm.runInNewContext('gc'),
+                build = GraphService.buildSceneGraph;
+
+            let release;
+
+            // the second read stays open until the test has looked
+            GraphService.buildSceneGraph = async function(budget, ...args) {
+                budget.maxNodes === 2 && await new Promise(resolve => release = resolve);
+                return build.call(this, budget, ...args)
+            };
+
+            try {
+                const
+                    first  = GraphService.readSceneGraph().then(answer => new WeakRef(answer)),
+                    others = [GraphService.readSceneGraph({maxNodes: 2}), GraphService.readSceneGraph({maxNodes: 3})],
+                    scene  = await first;
+
+                await new Promise(resolve => setTimeout(resolve, 10));
+                gc();
+
+                expect(scene.deref(), 'nobody holds the first scene').toBeUndefined();
+
+                release();
+                expect((await Promise.all(others)).map(answer => answer.nodes.ids.length)).toEqual([2, 3])
+            } finally {
+                delete GraphService.buildSceneGraph
+            }
+        });
+
+        test('a failed read fails for its own callers: the waiting viewer is served and the next call reads again', async () => {
+            failNext = true;
+
+            const pair = [GraphService.readSceneGraph(), GraphService.readSceneGraph()];
+
+            requester = '@tenant-y';
+
+            const settled = await Promise.allSettled([...pair, GraphService.readSceneGraph()]);
+
+            expect(settled.map(({status}) => status)).toEqual(['rejected', 'rejected', 'fulfilled']);
+            expect(settled[1].reason.message).toBe('disk I/O error');
+            expect(settled[2].value.counts.nodes).toBe(5);
+
+            requester = '@tenant-x';
+            expect((await GraphService.readSceneGraph()).counts.nodes).toBe(5)
+        })
     });
 
     test('without the durable store the read refuses rather than answer the node cache as the graph', async () => {
