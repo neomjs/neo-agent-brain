@@ -49,9 +49,9 @@ import {
     findAntigravityRotatedConversation,
     executeAntigravitySessionRotation
 } from '../../../../../../ai/daemons/wake/antigravitySessionRotation.mjs';
-import {WakeReceiverState}                                                            from '../../../../../../ai/daemons/wake/receiverState.mjs';
-import {consumeNativeWakePrompt, dispatchAntigravitySidecarRecords, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
-import {stagePrimaryWake}                                                             from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
+import {WakeReceiverState}                                          from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {consumeNativeWakePrompt, dispatchAntigravitySidecarRecords} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
+import {stagePrimaryWake}                                           from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
 
 
 function fixtureSummary(id, project, parent = '', depth = 0, fork = '', createdAtMs = null) {
@@ -696,7 +696,6 @@ for (const order of [
             fs.writeFileSync(manifest, JSON.stringify({schemaVersion: 1, routes: {}}), {mode: 0o600});
             const receiverState = new WakeReceiverState({stateDir});
             await receiverState.init();
-            await enrollNativeWake({manifestPath: manifest, stateDir, agentId: 'neo-test', family: 'antigravity'});
 
             fs.writeFileSync(path.join(home, '.neo-fleet-seat-lease.json'), JSON.stringify({
                 pid, pidStartedAt: startedAt, agentId: 'neo-test', harnessType: 'antigravity', cwd: projectRoot, harnessGenerationId: 'gen'
@@ -1528,7 +1527,7 @@ test('Antigravity native rotation primitives validate loopback origin, read last
         fs.mkdirSync(projectRoot, {recursive: true});
         fs.writeFileSync(path.join(instanceHome, '.neo-fleet-seat-lease.json'), JSON.stringify({
             agentId: 'neo-gemini-maryam', harnessType: 'antigravity', pid: 55, pidStartedAt: 'start',
-            cwd: projectRoot, harnessGenerationId: 'gen-hash'
+            cwd    : projectRoot, harnessGenerationId: 'gen-hash'
         }), {mode: 0o600});
         const manifestPath = path.join(root, 'routes.json');
         const sharedConfig = {agentId: 'neo-gemini-maryam', family: 'antigravity', instanceHome, appBundle, projectId: 'proj-maryam', projectRoot};
@@ -1550,8 +1549,8 @@ test('Antigravity native rotation primitives validate loopback origin, read last
         expect(verifyAntigravityWakeAdmission({databasePath, appDataDir, projectId: 'proj-maryam', threadId: newId, generation: '55:start', statePath})).toEqual({verified: true});
 
         // Direct executeAntigravitySessionRotation: tag-reconciled creation holds pending on registration failure and retries without re-creating or re-listing.
-        let storedAttempt = null, createCalls = 0, listCalls = 0, failReg = true;
-        const rotRecord = {
+        let   storedAttempt = null, createCalls = 0, listCalls = 0, failReg = true;
+        const rotRecord     = {
             recordKey     : 'c'.repeat(64),
             subscriptionId: 'WAKE_SUB:rot',
             acceptedAt    : new Date(nowMs).toISOString(),

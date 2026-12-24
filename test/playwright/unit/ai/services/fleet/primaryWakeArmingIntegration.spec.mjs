@@ -41,33 +41,43 @@ test.describe('real primary wake arming publication', () => {
         });
     }
 
-    test('legacy stays strict, a native request cannot accept legacy or a wrong target', async () => {
-        expect((await run({family:'codex-desktop',rows:[row(sub,'osascript')],native:false})).state).toBe('ready');
+    test('codex and antigravity refuse legacy osascript rows and never fall back to osascript when unready (#1735)', async () => {
+        expect((await run({family:'codex-desktop',rows:[row(sub,'osascript')],native:false})).state).toBe('unarmed');
+        expect((await run({family:'antigravity',rows:[row(sub,'osascript')],native:false})).state).toBe('unarmed');
         expect((await run({family:'codex-desktop',rows:[row(sub,'osascript')]})).state).toBe('unarmed');
-        expect((await run({family:'codex-desktop',rows:[row('WAKE_SUB:other','osascript')],native:false})).state).toBe('unarmed');
+        expect((await run({family:'codex-desktop',rows:[row('WAKE_SUB:other','primary-session')]})).state).toBe('unarmed');
     });
 
-    test('legacy re-arm cannot mistake a retained native target for the requested GUI adapter', async () => {
-        expect((await run({family:'codex-desktop',rows:[row(sub,'primary-session')]})).state).toBe('ready');
-        const result = await run({family:'codex-desktop',rows:[row(sub,'primary-session')],native:false});
-        expect(result.state).toBe('unarmed');
-        expect(result.reason).toContain('requested osascript');
+    test('opencode-desktop keeps its explicit osascript route untouched (#1735 out of scope)', async () => {
+        const ocRow = {
+            id:'WAKE_SUB:oc', status:'active', agentIdentity:`@${login}`, trigger:'SENT_TO_ME',
+            harnessTarget:'a2a-webhook', harnessTargetMetadata:{adapter:'osascript', appName:'OpenCode', url:`${receiver}/wake`, signingKey:'a'.repeat(64)}
+        };
+        const result = await run({family:'opencode-desktop', rows:[ocRow], returned:'WAKE_SUB:oc', native:false});
+        expect(result).toMatchObject({state:'ready', adapter:'osascript', subscriptionId:'WAKE_SUB:oc'});
     });
 
-    test('an unrelated unknown or missing adapter cannot be hidden by a valid native target', async () => {
-        for (const adapter of ['opencode-server', undefined]) {
-            const other = row('WAKE_SUB:other',adapter);
-            if (adapter === undefined) delete other.harnessTargetMetadata.adapter;
-            const result = await run({family:'codex-desktop',rows:[row(sub,'primary-session'),other]});
-            expect(result.state).toBe('unarmed');
-        }
+    test('an unrelated non-native adapter cannot be hidden by a valid native target, while a stale adapterless row is withdrawn (#1735)', async () => {
+        const foreign = row('WAKE_SUB:other', 'opencode-server');
+        expect((await run({family:'codex-desktop',rows:[row(sub,'primary-session'),foreign]})).state).toBe('unarmed');
+
+        const adapterless = row('WAKE_SUB:adapterless', undefined);
+        delete adapterless.harnessTargetMetadata.adapter;
+        const result = await run({family:'codex-desktop',rows:[row(sub,'primary-session'),adapterless]});
+        expect(result).toMatchObject({state:'ready',adapter:'primary-session',subscriptionId:sub});
+        const published = (await loadWakeReceiverManifest(manifestPath)).routes;
+        expect(published[sub]).toBeDefined();
+        expect(published['WAKE_SUB:adapterless']).toBeUndefined();
     });
 
     test('rotation publish retains a separately admitted native wake, but not a different seat profile', async () => {
         const family = 'codex-desktop', home=path.join(dir,'agents','seat-a','harness',family), native=row(sub,'primary-session');
         expect((await run({family,rows:[native]})).state).toBe('ready');
-        const rotation = row('WAKE_SUB:rotation','osascript','SESSION_ROTATE');
-        const args     = {listSubscriptions:async()=>[native,rotation],manifestPath,tuple:{identity:`@${login}`,instanceType:'userDataDir',instanceAddress:path.join(home,'electron-profile')},
+        const rotation = {
+            ...row('WAKE_SUB:rotation','osascript','SESSION_ROTATE'),
+            harnessTargetMetadata:{adapter:'osascript', appName:'Claude', url:`${receiver}/wake`, signingKey:'a'.repeat(64)}
+        };
+        const args = {listSubscriptions:async()=>[native,rotation],manifestPath,tuple:{identity:`@${login}`,instanceType:'userDataDir',instanceAddress:path.join(home,'electron-profile')},
             desiredSubscriptionId:rotation.id,desiredAdapter:'osascript',logger};
         const published = await armSeatWakeRoute(args);
         expect(published.armed).toBe(true);

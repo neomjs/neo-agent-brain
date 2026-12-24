@@ -36,23 +36,25 @@ import {resolveSeatPlaneTarget}     from './resolveSeatPlaneTarget.mjs';
  */
 
 /**
- * The receiver dispatch per GUI family the Fleet arms: `appName` selects the family's composer
- * keystroke dialect and process-identity lookup while the OS target is the seat's `userDataDir`-resolved
- * running process (`instancePid` -> `System Events` `application process id`), plus the focus seed
- * Codex requires. Claude Desktop has no entry: its seat retires every route that types into its window
- * when it arms its pull route, so one armed here would only come back stale.
+ * The legacy `osascript` wake dispatch table. Codex Desktop and Antigravity use native
+ * `primary-session` wake delivery and never fall back to GUI typing; Claude Desktop uses its own
+ * SessionStart pull route. Only `opencode-desktop` stays here until evaluated separately.
  * @type {Object}
  */
 export const GUI_WAKE_DISPATCH = Object.freeze({
-    'antigravity'     : Object.freeze({adapter: 'osascript', appName: 'Antigravity'}),
-    'codex-desktop'   : Object.freeze({adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r'}),
     'opencode-desktop': Object.freeze({adapter: 'osascript', appName: 'OpenCode'})
 });
 
 /**
- * The receiver dispatch per GUI family whose fresh-session step is measured: the app's shortcuts come
- * from `hostHarnessMetadata.mjs`. Codex and Antigravity join once their fresh-session keystroke is
- * measured.
+ * Families whose `SENT_TO_ME` wake route runs exclusively over native `primary-session` transport,
+ * never falling back to `osascript` GUI typing when unready.
+ * @type {ReadonlyArray<String>}
+ */
+export const PRIMARY_SESSION_WAKE_FAMILIES = Object.freeze(['codex-desktop', 'antigravity']);
+
+/**
+ * The receiver dispatch per GUI family whose fresh-session step uses `osascript`: the app's shortcuts
+ * come from `hostHarnessMetadata.mjs`.
  * @type {Object}
  */
 export const GUI_ROTATION_DISPATCH = Object.freeze({
@@ -60,8 +62,8 @@ export const GUI_ROTATION_DISPATCH = Object.freeze({
 });
 
 /**
- * Families whose `SESSION_ROTATE` route runs over native `primary-session` transport when enrolled,
- * never falling back to unmeasured `osascript` keystrokes when unenrolled.
+ * Families whose `SESSION_ROTATE` route runs over native `primary-session` transport, never falling
+ * back to `osascript` keystrokes.
  * @type {ReadonlyArray<String>}
  */
 export const PRIMARY_SESSION_ROTATION_FAMILIES = Object.freeze(['antigravity']);
@@ -115,22 +117,18 @@ export async function armFleetSeatWake({
     if (!routeSpec) throw new Error(`armFleetSeatWake: unknown route class '${routeClass}'`);
 
     const supportsPrimary = routeClass === 'wake'
-        ? ['codex-desktop', 'antigravity'].includes(agent?.harnessType)
+        ? PRIMARY_SESSION_WAKE_FAMILIES.includes(agent?.harnessType)
         : routeClass === 'rotation' && PRIMARY_SESSION_ROTATION_FAMILIES.includes(agent?.harnessType);
-    const dispatch = primarySession && supportsPrimary ? {adapter: 'primary-session'} : routeSpec.dispatchTable[agent?.harnessType];
+    const dispatch = supportsPrimary && (routeClass === 'wake' || primarySession)
+        ? {adapter: 'primary-session'}
+        : routeSpec.dispatchTable[agent?.harnessType];
 
     if (!dispatch) return null;
 
     const address = deriveHarnessWakeAddress({harnessType: agent.harnessType, instanceHome});
 
     if (!address) {
-        return {state: 'unarmed', reason: 'the seat has no launched profile to address'}
-    }
-    if (primarySession && (!supportsPrimary || primarySession.family !== agent.harnessType ||
-        primarySession.agentId !== agent.id || primarySession.instanceHome !== instanceHome ||
-        (routeClass === 'rotation' && (typeof primarySession.projectId !== 'string' || !primarySession.projectId ||
-            typeof primarySession.projectRoot !== 'string' || !primarySession.projectRoot)))) {
-        return {state: 'unarmed', reason: 'primary-session host admission is incomplete or inconsistent'}
+        return {state: 'unarmed', reason: 'the seat has no launched profile to address', adapter: dispatch.adapter, subscriptionId: null}
     }
 
     // Every reason lands on a public status, and the plane, the publisher and thrown errors author most
@@ -178,6 +176,16 @@ export async function armFleetSeatWake({
         url = new URL('/wake', receiverBase).href
     } catch {
         return unarmed('fleet.wakeReceiverBase is not a valid URL')
+    }
+
+    if (supportsPrimary && !primarySession) {
+        return unarmed('primary-session host admission is unavailable')
+    }
+    if (primarySession && (!supportsPrimary || primarySession.family !== agent.harnessType ||
+        primarySession.agentId !== agent.id || primarySession.instanceHome !== instanceHome ||
+        (routeClass === 'rotation' && (typeof primarySession.projectId !== 'string' || !primarySession.projectId ||
+            typeof primarySession.projectRoot !== 'string' || !primarySession.projectRoot)))) {
+        return unarmed('primary-session host admission is incomplete or inconsistent')
     }
 
     const identity = `@${login}`;

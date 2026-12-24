@@ -5268,7 +5268,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                         agentIdentity        : '@alice',
                         status               : 'active',
                         harnessTarget        : 'a2a-webhook',
-                        harnessTargetMetadata: {url: 'https://example.com/wake', signingKey: 'a'.repeat(64)}
+                        harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'alice', url: 'https://example.com/wake', signingKey: 'a'.repeat(64)}
                     }, {id: pull.subscriptionId, agentIdentity: '@alice', status: 'active', harnessTarget: 'none', harnessTargetMetadata: {}}],
                     callerIdentity: '@alice'
                 });
@@ -5328,7 +5328,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                     agentIdentity        : '@alice',
                     status               : 'active',
                     harnessTarget        : 'a2a-webhook',
-                    harnessTargetMetadata: {url: 'https://example.com/wake', signingKey: 'a'.repeat(64)}
+                    harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'alice', url: 'https://example.com/wake', signingKey: 'a'.repeat(64)}
                 };
                 const {manifest, skipped} = buildWakeReceiverManifest({
                     subscriptions : [deliverable, {

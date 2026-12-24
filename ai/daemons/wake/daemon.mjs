@@ -27,16 +27,16 @@
 // at module-load. `InstanceManager` binds `Neo.find` / `Neo.findFirst` / `Neo.get`
 // aliases + sets `Base.instanceManagerAvailable=true` + consumes pre-singleton
 // `Neo.idMap`. All 3 MUST run before consumed class imports.
-import Neo                                       from 'neo.mjs/src/Neo.mjs';
-import * as core                                 from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager                           from 'neo.mjs/src/manager/Instance.mjs';
-import AiConfig                                  from '../../config.mjs';
-import {writeFileAtomicSync}                     from '../../services/shared/atomicFileWrite.mjs';
-import memoryCoreConfig                          from '../../mcp/server/memory-core/config.mjs';
-import {assertConfigFresh}                       from '../../scripts/setup/initServerConfigs.mjs';
-import {buildWakeDigest, getHighestWakePriority} from './wakeDigestBuilder.mjs';
+import Neo                                                 from 'neo.mjs/src/Neo.mjs';
+import * as core                                           from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager                                     from 'neo.mjs/src/manager/Instance.mjs';
+import AiConfig                                            from '../../config.mjs';
+import {writeFileAtomicSync}                               from '../../services/shared/atomicFileWrite.mjs';
+import memoryCoreConfig                                    from '../../mcp/server/memory-core/config.mjs';
+import {assertConfigFresh}                                 from '../../scripts/setup/initServerConfigs.mjs';
+import {buildWakeDigest, getHighestWakePriority}           from './wakeDigestBuilder.mjs';
 import {enforceDaemonSingleton, installDaemonExitHandlers} from '../shared/daemonSingleton.mjs';
-import nodeCrypto                                            from 'node:crypto';
+import nodeCrypto                                          from 'node:crypto';
 
 import fs              from 'fs-extra';
 import path            from 'path';
@@ -97,9 +97,6 @@ let DELIVERY_FAILURE_STATE_FILE;
 let   terminalDeliveryFailures           = {};
 let   terminalDeliveryFailuresNeedRepair = false;
 const LOG_RETENTION_DAYS                 = 30;
-const CODEX_TURN_START_PROOF_TIMEOUT_MS  = Number(process.env.WAKE_CODEX_TURN_START_PROOF_TIMEOUT_MS) || 45000;
-const CODEX_TURN_START_PROOF_POLL_MS     = Number(process.env.WAKE_CODEX_TURN_START_PROOF_POLL_MS) || 1000;
-const CODEX_WAKE_SUBMIT_NONCE_PREFIX     = 'NEO_WAKE_SUBMIT_NONCE:';
 const WOKEN_MESSAGE_IDS_STATE_KEY        = '__messageIdsByIdentity';
 
 /**
@@ -1049,204 +1046,11 @@ function formatWakeDeliveryEvidence(evidence, {adapter, adapterSource, appName})
 
     const counts = evidence.counts || {};
 
-    const scenario       = evidence.scenario || 'unknown',
-          submitBoundary = adapter === 'osascript' && appName === 'Codex'
-              ? '; submitProof=attempted; turnStartProof=live-required'
-              : '',
-          nonceBoundary  = evidence.wakeSubmitNonce ? `; wakeSubmitNonce=${evidence.wakeSubmitNonce}` : '';
+    const scenario = evidence.scenario || 'unknown';
 
     return ` (scenario=${scenario}; route=${adapter}; adapterSource=${adapterSource}; app=${appName || ''}; ` +
         `counts=messages:${counts.messages || 0},tasks:${counts.tasks || 0},` +
-        `permissions:${counts.permissions || 0},heartbeats:${counts.heartbeats || 0}${submitBoundary}${nonceBoundary})`;
-}
-
-/**
- * @summary Formats stable event identifiers for post-submit turn-start correlation logs.
- * @param {Object} evidence Scenario/count evidence from buildWakeDeliveryEvidence().
- * @returns {String}
- */
-function formatWakeCorrelationEvidence(evidence = {}) {
-    const correlation = evidence.correlation || {},
-          parts       = [];
-
-    if (correlation.messageIds?.length) {
-        parts.push(`messageIds=${correlation.messageIds.slice(-3).join(',')}`);
-    }
-    if (correlation.taskIds?.length) {
-        parts.push(`taskIds=${correlation.taskIds.slice(-3).join(',')}`);
-    }
-    if (correlation.permissionIds?.length) {
-        parts.push(`permissionLogIds=${correlation.permissionIds.slice(-3).join(',')}`);
-    }
-    if (correlation.heartbeatIds?.length) {
-        parts.push(`heartbeatLogIds=${correlation.heartbeatIds.slice(-3).join(',')}`);
-    }
-    if (evidence.wakeSubmitNonce) {
-        parts.push(`wakeSubmitNonce=${evidence.wakeSubmitNonce}`);
-    }
-
-    return parts.length ? `; ${parts.join('; ')}` : '';
-}
-
-/**
- * @summary Whether a delivery adapter attempts to submit a Codex prompt and therefore needs
- * nonce-backed turn-start causality evidence.
- * @param {Object} options
- * @param {String} options.adapter Resolved wake adapter.
- * @param {String} [options.appName] Target app name.
- * @returns {Boolean}
- */
-function isCodexSubmitProofAdapter({adapter, appName}) {
-    return appName === 'Codex' && (adapter === 'osascript' || adapter === 'test-codex-submit');
-}
-
-/**
- * @summary Appends a hook-visible nonce to a Codex wake digest without changing wake semantics.
- * @param {String} digest Wake digest body.
- * @param {String} wakeSubmitNonce Per-submit correlation id.
- * @returns {String}
- */
-function appendCodexWakeSubmitNonce(digest, wakeSubmitNonce) {
-    if (!wakeSubmitNonce) return digest;
-    return `${digest}\n\n<!-- ${CODEX_WAKE_SUBMIT_NONCE_PREFIX}${wakeSubmitNonce} -->`;
-}
-
-/**
- * @summary Reads the first turn-presence interval that started after a wake submit attempt.
- *
- * The Codex prompt-submit hook writes `AGENT_TURN_PRESENCE` at the actual turn boundary. Terminal
- * updates can later change `source` to `add_memory`, so source is diagnostic only. Until the wake
- * payload carries a nonce into the prompt-submit hook, this query is timestamp-window evidence: useful
- * for classifying no-turn-start failures, but not proof that the scripted Enter rather than a later
- * human Enter caused a matching turn.
- *
- * @param {Object} sqlite better-sqlite3 handle.
- * @param {String} agentIdentity Recipient AgentIdentity node id.
- * @param {String} sinceIso Submit-attempt timestamp.
- * @param {Object} [options]
- * @param {String} [options.wakeSubmitNonce] Required wake-submit nonce for causal matches.
- * @returns {Object|null}
- */
-function findTurnPresenceAfter(sqlite, agentIdentity, sinceIso, {wakeSubmitNonce} = {}) {
-    const params      = [agentIdentity, sinceIso];
-    let   nonceFilter = '';
-
-    if (wakeSubmitNonce) {
-        nonceFilter = `AND json_extract(data, '$.properties.wakeSubmitNonce') = ?`;
-        params.push(wakeSubmitNonce);
-    }
-
-    const row = sqlite.prepare(`
-        SELECT data FROM Nodes
-        WHERE (
-            json_extract(data, '$.label') = 'AGENT_TURN_PRESENCE'
-            OR json_extract(data, '$.type') = 'AGENT_TURN_PRESENCE'
-        )
-          AND json_extract(data, '$.properties.agentIdentity') = ?
-          AND json_extract(data, '$.properties.startedAt') >= ?
-          ${nonceFilter}
-        ORDER BY json_extract(data, '$.properties.startedAt') ASC
-        LIMIT 1
-    `).get(...params);
-
-    if (!row?.data) return null;
-
-    try {
-        return JSON.parse(row.data).properties || null;
-    } catch {
-        return null;
-    }
-}
-
-/**
- * @summary Schedules a bounded Codex submit-attempt observer using turn-presence rows.
- *
- * This is evidence-only: it does not retry, alter the submit primitive, or gate delivery. It converts
- * `turnStartProof=live-required` into one of three durable log outcomes when the graph oracle is
- * available: `wake-submit-started`, `wake-submit-not-started`, or `wake-submit-unknown`. The started
- * outcome is reserved for a nonce-correlated turn-presence row; timestamp-window-only matches are
- * ambiguous because a later human Enter can create the same active-turn evidence.
- *
- * @param {Object} subscription WAKE_SUBSCRIPTION node.
- * @param {Date} submitAttemptedAt Timestamp immediately before the submit adapter ran.
- * @param {Object} deliveryEvidence Scenario/count/correlation evidence.
- * @returns {void}
- */
-function scheduleCodexTurnStartProof(subscription, submitAttemptedAt, deliveryEvidence = {}) {
-    const timeoutMs = CODEX_TURN_START_PROOF_TIMEOUT_MS,
-          pollMs    = Math.max(50, CODEX_TURN_START_PROOF_POLL_MS);
-
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
-
-    const agentIdentity   = subscription.properties?.agentIdentity,
-          submitIso       = submitAttemptedAt.toISOString(),
-          deadlineAt      = Date.now() + timeoutMs,
-          correlation     = formatWakeCorrelationEvidence(deliveryEvidence),
-          wakeSubmitNonce = deliveryEvidence.wakeSubmitNonce;
-
-    if (!agentIdentity) {
-        writeLog('WARN',
-            `[Wake Daemon] Turn-start proof wake-submit-unknown ${subscription.id}: ` +
-            `missing subscription.properties.agentIdentity${correlation}`
-        );
-        return;
-    }
-    if (!wakeSubmitNonce) {
-        writeLog('WARN',
-            `[Wake Daemon] Turn-start proof wake-submit-unknown ${subscription.id} ` +
-            `for ${agentIdentity}: missing wakeSubmitNonce${correlation}`
-        );
-        return;
-    }
-
-    const poll = () => {
-        try {
-            const turn = findTurnPresenceAfter(db, agentIdentity, submitIso, {wakeSubmitNonce});
-            if (turn) {
-                const latencyMs = Math.max(0, new Date(turn.startedAt).getTime() - submitAttemptedAt.getTime());
-                writeLog('INFO',
-                    `[Wake Daemon] Turn-start proof wake-submit-started ${subscription.id} ` +
-                    `for ${agentIdentity} after ${latencyMs}ms ` +
-                    `(correlation=nonce; turnId=${turn.turnId || 'unknown'}; startedAt=${turn.startedAt}; ` +
-                    `source=${turn.source || 'unknown'}${correlation})`
-                );
-                return;
-            }
-
-            const ambiguousTurn = findTurnPresenceAfter(db, agentIdentity, submitIso);
-            if (ambiguousTurn) {
-                const latencyMs = Math.max(0, new Date(ambiguousTurn.startedAt).getTime() - submitAttemptedAt.getTime());
-                writeLog('WARN',
-                    `[Wake Daemon] Turn-start proof wake-submit-unknown ${subscription.id} ` +
-                    `for ${agentIdentity} after ${latencyMs}ms ` +
-                    `(correlation=timestamp-window-without-nonce; turnId=${ambiguousTurn.turnId || 'unknown'}; ` +
-                    `startedAt=${ambiguousTurn.startedAt}; source=${ambiguousTurn.source || 'unknown'}${correlation})`
-                );
-                return;
-            }
-        } catch (error) {
-            writeLog('WARN',
-                `[Wake Daemon] Turn-start proof wake-submit-unknown ${subscription.id} ` +
-                `for ${agentIdentity}: ${error.message}${correlation}`
-            );
-            return;
-        }
-
-        if (Date.now() >= deadlineAt) {
-            writeLog('WARN',
-                `[Wake Daemon] Turn-start proof wake-submit-not-started ${subscription.id} ` +
-                `for ${agentIdentity} after ${timeoutMs}ms since ${submitIso} ` +
-                `(correlation=nonce${correlation})`
-            );
-            return;
-        }
-
-        const timer = setTimeout(poll, pollMs);
-        timer.unref?.();
-    };
-
-    const timer = setTimeout(poll, pollMs);
-    timer.unref?.();
+        `permissions:${counts.permissions || 0},heartbeats:${counts.heartbeats || 0})`;
 }
 
 // Bounded retry store for wakes whose adapter dispatch THREW (a live-target delivery failure). The
@@ -1284,27 +1088,28 @@ function classifyDeliveryFailure(error, adapter) {
 /**
  * @summary Delivers a wake digest through {@link dispatchLocalWake} under `wakeDispatch.attemptTimeoutSeconds`.
  *
- * Pre-delivery policy gates (cloud-mode GUI refusal, Codex submit-proof nonce minting, and
- * test-adapter observability logs) and serialized target-presence revalidation (`beforeDispatch`)
- * run here; transport selection, global focus-safety serialization, and timeout racing are
- * delegated to `localWakeAdapters.mjs`.
+ * Pre-delivery policy gates (cloud-mode GUI refusal and test-adapter observability logs) and
+ * serialized target-presence revalidation (`beforeDispatch`) run here; transport selection, global
+ * focus-safety serialization, and timeout racing are delegated to `localWakeAdapters.mjs`.
  *
  * @param {Object} subscription WAKE_SUBSCRIPTION node.
  * @param {String} digest Wake digest body.
- * @param {Object} [deliveryEvidence={}] Scenario/count evidence for Codex validation logs.
+ * @param {Object} [deliveryEvidence={}] Scenario/count evidence for wake validation logs.
  * @returns {Promise<('delivered'|'skipped'|'failed'|'unknown')>}
  */
 async function deliverDigestBounded(subscription, digest, deliveryEvidence = {}) {
     const meta                           = subscription.properties?.harnessTargetMetadata || {};
     const {instanceAddress, addressType} = resolveInstanceAddress(meta);
-    const defaultAdapter                 = process.platform === 'darwin' ? 'osascript' : 'tmux';
-    const adapter                        = meta.adapter || defaultAdapter;
-    const adapterSource                  = meta.adapter ? 'metadata' : 'platform-default';
-    const wakeSubmitNonce                = isCodexSubmitProofAdapter({adapter, appName: meta.appName}) ? crypto.randomUUID() : null;
-    const dispatchDigest                 = wakeSubmitNonce ? appendCodexWakeSubmitNonce(digest, wakeSubmitNonce) : digest;
-    const proofEvidence                  = wakeSubmitNonce ? {...deliveryEvidence, wakeSubmitNonce} : deliveryEvidence;
-    const evidenceLabel                  = formatWakeDeliveryEvidence(proofEvidence, {adapter, adapterSource, appName: meta.appName});
+    const adapter                        = meta.adapter || (addressType === 'webhookUrl' ? 'webhook' : null);
+    const adapterSource                  = meta.adapter ? 'metadata' : (adapter ? 'address-type' : 'missing');
+    const dispatchDigest                 = digest;
+    const evidenceLabel                  = formatWakeDeliveryEvidence(deliveryEvidence, {adapter, adapterSource, appName: meta.appName});
     const requiresFreshTargetPresence    = Boolean(addressType && addressType !== 'userDataDir' && instanceAddress);
+
+    if (!adapter) {
+        writeLog('ERROR', `[Wake Daemon] Cannot deliver subscription ${subscription.id}: harnessTargetMetadata.adapter is missing. Skipping delivery.${evidenceLabel}`);
+        return 'skipped';
+    }
 
     if (adapter === 'osascript' && AiConfig.orchestrator.deploymentMode === 'cloud') {
         writeLog('WARN',
@@ -1312,16 +1117,6 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
             `deploymentMode='cloud' prohibits local GUI targeting.`
         );
         return 'skipped';
-    }
-
-    if (adapter === 'test-codex-submit') {
-        if (requiresFreshTargetPresence && !assertFreshTargetPresence(subscription, {addressType})) {
-            return 'skipped';
-        }
-        const submitAttemptedAt = new Date();
-        writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via test-codex-submit to Codex${evidenceLabel}`);
-        scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
-        return 'delivered';
     }
 
     if (adapter === 'test-fail') {
@@ -1349,9 +1144,9 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
         subscriptionId: subscription.id,
         digest        : dispatchDigest,
         route         : {
-            agentIdentity        : subscription.properties?.agentIdentity || null,
+            agentIdentity: subscription.properties?.agentIdentity || null,
             harnessTargetMetadata,
-            adapterConfig        : {attemptTimeoutMs: timeoutMs, codexBinary}
+            adapterConfig: {attemptTimeoutMs: timeoutMs, codexBinary}
         }
     };
 
@@ -1381,9 +1176,6 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
             writeLog('INFO', `[Wake Daemon] Dispatched ${subscription.id} via codex-app-server send-message-v2${evidenceLabel}`);
         } else if (adapter === 'tmux') {
             writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via tmux to session ${harnessTargetMetadata.tmuxSession || instanceAddress}${evidenceLabel}`);
-        } else if (adapter === 'osascript' && meta.appName === 'Codex') {
-            writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via osascript to Codex${evidenceLabel}`);
-            scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
         } else {
             writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via ${adapter}${evidenceLabel}`);
         }
@@ -1406,8 +1198,6 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
             writeLog('ERROR', `[Wake Daemon] Unknown adapter '${adapter}' for subscription ${subscription.id}`);
         } else if (outcomeReason === 'osascript-unsupported-app:undefined' || (adapter === 'osascript' && !meta.appName)) {
             writeLog('ERROR', `[Wake Daemon] Cannot deliver subscription ${subscription.id}: harnessTargetMetadata.appName is missing/empty. Skipping delivery.${evidenceLabel}`);
-        } else if (outcomeReason === 'codex-focus-seed-missing') {
-            writeLog('WARN', `[Wake Daemon] Codex UI wake delivery refused for ${subscription.id}: no validated composer-focus primitive (codex-focus-seed-missing).`);
         } else {
             writeLog('WARN', `[Wake Daemon] Skipped delivery for ${subscription.id} via ${adapter}: ${outcomeReason}${evidenceLabel}`);
         }

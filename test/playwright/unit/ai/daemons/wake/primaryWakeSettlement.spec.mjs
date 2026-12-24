@@ -5,8 +5,7 @@ import os             from 'node:os';
 import path           from 'node:path';
 import {
     dispatchFleetPrimarySessionWake,
-    drainFleetPrimaryWakeRecord,
-    enrollNativeWake
+    drainFleetPrimaryWakeRecord
 } from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {readPrimarySessionWake}                       from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
 import {stagePrimaryWake, urgentPrimaryWakeSpoolPath} from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
@@ -35,8 +34,7 @@ test.beforeEach(async () => {
         agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'},
         adapterConfig: {primarySession: {agentId, family, instanceHome: root, appBundle: path.join(root, 'Codex.app'), hookLauncherPath: '/fixture'}}
     };
-    await save(manifestPath, {schemaVersion: 1, routes: {[subscriptionId]: route}});
-    await enrollNativeWake({manifestPath, stateDir, agentId, family})
+    await save(manifestPath, {schemaVersion: 1, routes: {[subscriptionId]: route}})
 });
 test.afterEach(async () => fs.rm(root, {force: true, recursive: true}));
 

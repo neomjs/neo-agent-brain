@@ -1,10 +1,10 @@
-import {test, expect}                                                                                                                 from '@playwright/test';
-import fs                                                                                                                             from 'node:fs/promises';
-import os                                                                                                                             from 'node:os';
-import path                                                                                                                           from 'node:path';
-import {randomUUID}                                                                                                                   from 'node:crypto';
-import {RECORD_RETENTION_MS, WakeReceiverState}                                                                                       from '../../../../../../ai/daemons/wake/receiverState.mjs';
-import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, enrollNativeWake, readNativeWakeOptIn, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
+import {test, expect}                                                                          from '@playwright/test';
+import fs                                                                                      from 'node:fs/promises';
+import os                                                                                      from 'node:os';
+import path                                                                                    from 'node:path';
+import {randomUUID}                                                                            from 'node:crypto';
+import {RECORD_RETENTION_MS, WakeReceiverState}                                                from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {
     ACTIVE_TURN_UNAVAILABLE_REASON,
     CODEX_HOOK_DIAGNOSTIC_REASONS,
@@ -15,11 +15,10 @@ import {
     STALLED_ACTIVE_TURN_REASON,
     urgentPrimaryWakeSpoolPath
 } from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
-import {readAntigravityTranscriptProgress}                            from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
-import {runAntigravitySidecar, runAntigravitySidecarWithShutdown}     from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
-import {readPrimarySessionWake}                                       from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
-import {runPrimarySessionWakeCli}                                     from '../../../../../../ai/scripts/fleet/primarySessionWake.mjs';
-import {withOutboxLock}                    from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {readAntigravityTranscriptProgress}                        from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
+import {runAntigravitySidecar, runAntigravitySidecarWithShutdown} from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
+import {readPrimarySessionWake}                                   from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
+import {withOutboxLock}                                           from '../../../../../../ai/daemons/wake/outboxLock.mjs';
 
 let tempDir, state, manifestPath, stateDir;
 test.beforeEach(async () => {
@@ -31,36 +30,6 @@ test.beforeEach(async () => {
     await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{}}),{mode:0o600})
 });
 test.afterEach(async () => fs.rm(tempDir,{force:true,recursive:true}));
-
-test('enrolling one host agent is explicit and idempotent; another family or state directory cannot consume it', async () => {
-    const input = {agentId:'fixture', family:'codex-desktop', manifestPath, stateDir};
-    expect(await readNativeWakeOptIn(input)).toBe(null);
-    const args = ['enroll','--agent','fixture','--family','codex-desktop','--manifest',manifestPath,'--state',stateDir];
-    expect((await runPrimarySessionWakeCli(args)).enrollment).toEqual(await enrollNativeWake(input));
-    expect(await readNativeWakeOptIn({...input,agentId:'peer'})).toBe(null);
-    await expect(readNativeWakeOptIn({...input,family:'antigravity'})).rejects.toThrow();
-    await expect(enrollNativeWake({...input,agentId:'../fixture'})).rejects.toThrow()
-});
-
-test('Stop while enrollment waits on the lock leaves no new marker and preserves an existing one', async () => {
-    const input = {agentId:'fixture', family:'codex-desktop', manifestPath, stateDir}, controller = new AbortController();
-    const file  = path.join(tempDir, 'primary-session-seats', 'fixture.json');
-    await fs.mkdir(path.dirname(file), {recursive:true});
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    const holding = withOutboxLock(file, async () => { entered.resolve(); await release.promise });
-    await entered.promise;
-    const waiting = Promise.withResolvers();
-    const pending = enrollNativeWake({...input, signal:controller.signal,
-        lock:(target, fn) => { waiting.resolve(); return withOutboxLock(target, fn) }});
-    await waiting.promise;
-    controller.abort(); release.resolve(); await holding;
-    await expect(pending).rejects.toThrow();
-    expect(await readNativeWakeOptIn(input)).toBeNull();
-    const existing = await enrollNativeWake(input), canceled = new AbortController();
-    canceled.abort();
-    await expect(enrollNativeWake({...input, signal:canceled.signal})).rejects.toThrow();
-    expect(await readNativeWakeOptIn(input)).toEqual(existing)
-});
 
 test('native dispatch holds a busy or unguarded root, then waits for exact recipient evidence across a receiver restart', async () => {
     const seat      = '@fixture', threadId = randomUUID(), generation = '123:birth', sent = [];
@@ -78,7 +47,6 @@ test('native dispatch holds a busy or unguarded root, then waits for exact recip
     const route    = {agentIdentity:seat,harnessTargetMetadata:{adapter:'primary-session'},adapterConfig:{primarySession:{agentId:'fixture',family:'codex-desktop',
         instanceHome:path.join(tempDir,'home'),appBundle:path.join(tempDir,'ChatGPT.app')}}};
     const record = (await state.accept({subscriptionId:'WAKE_SUB:fixture',eventId:'one',envelope,route})).record;
-    await enrollNativeWake({manifestPath,stateDir,agentId:'fixture',family:'codex-desktop'});
     await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{'WAKE_SUB:fixture':route}}));
     const options = {state,stateDir,manifestPath,codexTransport:transport,inspectResident:async () => ({generation,workspaceRoot:tempDir})};
     expect((await dispatchFleetPrimarySessionWake(record,options)).status).toBe('pending');
@@ -126,7 +94,6 @@ test('a pending marker follows the peer across a new main start and an old root 
     };
     const config = {agentId:'fixture',family,instanceHome:path.join(tempDir,'home'),appBundle:path.join(tempDir,'ChatGPT.app')};
     const route  = {agentIdentity:seat,harnessTargetMetadata:{adapter:'primary-session'},adapterConfig:{primarySession:config}};
-    await enrollNativeWake({manifestPath,stateDir,agentId:config.agentId,family});
     await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{[sub]:route}}));
     const envelope = {eventType:'wake/digest',agentIdentity:seat,subscriptionId:sub,
         payload:{totalEvents:1,breakdown:{sent_to_me:{count:1,latest:{subject:'private subject'}}}}};
@@ -178,7 +145,6 @@ for (const [failure, reason] of Object.entries({
         const envelope = {eventType:'wake/digest',agentIdentity:seat,subscriptionId:sub,
             payload:{totalEvents:1,breakdown:{sent_to_me:{count:1,latest:{subject:'private digest'}}}}};
         const {record} = await state.accept({subscriptionId:sub,eventId:failure,envelope,route});
-        await enrollNativeWake({manifestPath,stateDir,agentId,family});
         await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{[sub]:route}}));
         const options = {state,stateDir,manifestPath,codexTransport:transport,inspectResident:live};
         const pump    = () => drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId:sub,route,
@@ -228,7 +194,6 @@ test('App denial-only cannot spend another attempt, epoch, or an already granted
     const sub     = 'WAKE_SUB:deny-only', route = {agentIdentity:seat,admits:'wake/digest',harnessTargetMetadata:{adapter:'primary-session'},
         adapterConfig:{primarySession:{agentId,family,instanceHome:path.join(tempDir,'home'),appBundle:path.join(tempDir,'App.app')}}};
     const envelope = {eventType:'wake/digest',agentIdentity:seat,subscriptionId:sub,payload:{totalEvents:1}};
-    await enrollNativeWake({manifestPath,stateDir,agentId,family});
     await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{[sub]:route}}));
     const {record}  = await state.accept({subscriptionId:sub,eventId:'deny-only',envelope,route});
     const directory = path.join(stateDir,'primary-sessions'), statePath = path.join(directory,'fixture.json'), claimPath = statePath + '.claim.json';
@@ -249,12 +214,11 @@ test('App denial-only cannot spend another attempt, epoch, or an already granted
     expect(JSON.parse(await fs.readFile(claimPath,'utf8'))).toMatchObject({nonce,threadId,generation,admitted:false,reason:'selection-unavailable'})
 });
 
-test('withdrawal of enrollment while a recipient is proving its root prevents content redemption', async () => {
+test('withdrawal of manifest route while a recipient is proving its root prevents content redemption', async () => {
     const agentId = 'fixture', seat = '@fixture', family = 'codex-desktop', threadId = randomUUID(), nonce = randomUUID();
     const config  = {agentId,family,instanceHome:path.join(tempDir,'home'),appBundle:path.join(tempDir,'ChatGPT.app')};
     const sub     = 'WAKE_SUB:revocation';
     const route   = {agentIdentity:seat,harnessTargetMetadata:{adapter:'primary-session'},adapterConfig:{primarySession:config}};
-    await enrollNativeWake({manifestPath,stateDir,agentId,family});
     await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{[sub]:route}}));
     const envelope  = {eventType:'wake/digest',agentIdentity:seat,subscriptionId:sub,payload:{totalEvents:1}};
     const {record}  = await state.accept({subscriptionId:sub,eventId:'revocation',envelope,route});
@@ -271,7 +235,7 @@ test('withdrawal of enrollment while a recipient is proving its root prevents co
             return [{root:true,threadId,startedAt:100}]
         }}});
     await entered.promise;
-    try { await fs.unlink(path.join(tempDir,'primary-session-seats','fixture.json')) } finally { release.resolve() }
+    try { await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes:{}}),{mode:0o600}) } finally { release.resolve() }
     expect(await attempt).toEqual({admitted:false});
     await expect(fs.stat(path.join(directory,'fixture.json.claim.json'))).rejects.toMatchObject({code:'ENOENT'})
 });
@@ -297,7 +261,6 @@ test('urgent pull follows a handoff, checks the exact turn and preserves an ambi
             activeTurnId === turnId && receiptOffset.offset === 124 ? proof : {state: 'unknown'}
     };
     const route = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const nowIso   = new Date().toISOString();
     const envelope = {
@@ -438,7 +401,6 @@ test('RA-5 — consumeNativeWakePrompt records non-root refusal onto .urgent.cla
     const config = {agentId: 'fixture', family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app'),
         hookLauncherPath: path.join(tempDir, 'codex-hook-launcher')};
     const route = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const options = {state, stateDir, manifestPath, codexTransport: transport, inspectResident: async () => ({generation, workspaceRoot: tempDir})};
     const nowIso  = new Date().toISOString();
@@ -534,7 +496,6 @@ test('RA-5 — concurrent normal (.claim.json) and urgent (.urgent.claim.json) c
     };
     const config = {agentId: 'fixture', family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app')};
     const route  = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const options = {state, stateDir, manifestPath, codexTransport: transport, inspectResident: async () => ({generation, workspaceRoot: tempDir})};
     const nowIso  = new Date().toISOString();
@@ -600,7 +561,6 @@ test('an idle wake whose turn ended without the hook settles unacknowledged, an 
     };
     const config = {agentId: 'fixture', family, instanceHome: path.join(tempDir, 'home'), appBundle: path.join(tempDir, 'ChatGPT.app')};
     const route  = {agentIdentity: seat, harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const options = {state, stateDir, manifestPath, codexTransport: transport, inspectResident: async () => ({generation, workspaceRoot: tempDir})};
     const accept  = async (eventId, urgent) => (await state.accept({
@@ -652,7 +612,6 @@ test('finished unacknowledged or unechoed Antigravity idle turns settle as ackno
     };
     const config = {agentId:'fixture', family, instanceHome:home, appBundle, projectId:'p', projectRoot};
     const route  = {agentIdentity:seat, harnessTargetMetadata:{adapter:'primary-session'}, adapterConfig:{primarySession:config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId:config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion:1, routes:{[sub]:route}}));
     const options = {state, stateDir, manifestPath, sidecar, antigravityTransport:transport, appDataDir:path.join(tempDir, 'agy'),
         inspectResident:async () => ({generation, pid:405, startedAt:'birth', workspaceRoot:projectRoot})};
@@ -698,7 +657,6 @@ test('admitted prior-generation or killed-thread Antigravity wakes settle as ack
     };
     const config = {agentId: 'fixture', family, instanceHome: home, appBundle, projectId: 'p', projectRoot};
     const route  = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
     const options = () => ({
         state, stateDir, manifestPath, sidecar: makeSidecar(), antigravityTransport: transport, appDataDir: path.join(tempDir, 'agy'),
@@ -780,7 +738,6 @@ test('busy Antigravity roots persist holdStartedAt across consecutive holds, sup
     };
     const config = {agentId: 'fixture', family, instanceHome: home, appBundle, projectId: 'p', projectRoot};
     const route  = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
 
     const accept = async (eventId, urgent) => (await state.accept({
@@ -915,7 +872,6 @@ test('busy-to-idle with pending admission clears holdStartedAt, failed .hold.jso
     };
     const config = {agentId: 'fixture', family, instanceHome: home, appBundle, projectId: 'p', projectRoot};
     const route  = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
 
     const accept = async (eventId, urgent) => (await state.accept({
@@ -1024,7 +980,6 @@ test('Codex hook admission denials write closed native-recipient:codex-hook-* di
     const config   = {agentId: 'codex-hook-seat', family, instanceHome: home, appBundle, projectRoot: workspace, hookNodePath: '/bin/node', hookModulePath: '/opt/hook.mjs', hookLauncherPath: launcher};
     const route    = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
 
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}));
 
     let   activityState  = 'busy';
@@ -1110,7 +1065,6 @@ test('drainFleetPrimaryWakeRecord drains ordinary wakes past archived urgent poi
     const config   = {agentId: 'fixture', family, instanceHome: home, appBundle, projectRoot: workspace};
     const route    = {agentIdentity: seat, admits: 'wake/digest', harnessTargetMetadata: {adapter: 'primary-session'}, adapterConfig: {primarySession: config}};
 
-    await enrollNativeWake({manifestPath, stateDir, agentId: config.agentId, family});
     await fs.writeFile(manifestPath, JSON.stringify({schemaVersion: 1, routes: {[sub]: route}}), {mode: 0o600});
 
     const sent           = [];
@@ -1230,7 +1184,6 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
 
     await fs.mkdir(workspace, {recursive: true});
     await fs.mkdir(instanceHome, {recursive: true});
-    await enrollNativeWake({agentId, family, manifestPath, stateDir});
 
     const route = {
         agentIdentity        : seat,
@@ -1257,17 +1210,17 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
     const rec1          = await makeRecord('not-sent-retry');
     let   sendCalls     = 0;
     const baseTransport = {
-        reconcileAntigravityStarts   : async () => {},
-        latestAntigravityWakeTarget  : async () => ({root: true, threadId, startSequence: 1, status: 'CASCADE_RUN_STATUS_IDLE', workspaceRoot: workspace}),
+        reconcileAntigravityStarts    : async () => {},
+        latestAntigravityWakeTarget   : async () => ({root: true, threadId, startSequence: 1, status: 'CASCADE_RUN_STATUS_IDLE', workspaceRoot: workspace}),
         verifyAntigravityWakeAdmission: async () => ({verified: true}),
-        captureAntigravityWakeCursor : () => ({path: 't', offset: 0}),
-        sendAntigravitySessionWake   : async () => { sendCalls++; return {status: 'accepted'} },
+        captureAntigravityWakeCursor  : () => ({path: 't', offset: 0}),
+        sendAntigravitySessionWake    : async () => { sendCalls++; return {status: 'accepted'} },
         readAntigravityWakeThreadState: () => ({status: 'CASCADE_RUN_STATUS_IDLE', terminated: false}),
-        readAntigravityWakeReceipt   : () => ({outcome: 'unknown'})
+        readAntigravityWakeReceipt    : () => ({outcome: 'unknown'})
     };
     const inspectResident = async () => ({pid: 901, startedAt: 'birth', generation, workspaceRoot: workspace});
     const makeSidecar     = signal => ({
-        appPid: 901, appStart: 'birth', appBundle, instanceHome,
+        appPid     : 901, appStart: 'birth', appBundle, instanceHome,
         environment: {ANTIGRAVITY_AGENTAPI_EXE: '/bin/echo'},
         signal
     });
@@ -1287,7 +1240,7 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
     // Two follow-up passes with fresh signals on the same valid route/root/generation send exactly once.
     const fresh1 = new AbortController(),
           fresh2 = new AbortController();
-    const res2   = await dispatchFleetPrimarySessionWake({...rec1, route}, {
+    const res2 = await dispatchFleetPrimarySessionWake({...rec1, route}, {
         state, stateDir, manifestPath, appDataDir: tempDir,
         sidecar             : makeSidecar(fresh1.signal),
         antigravityTransport: baseTransport,
@@ -1313,10 +1266,10 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
         ...(await readPrimarySessionWake({statePath})),
         inflight: null
     }), {mode: 0o600});
-    const rec2        = await makeRecord('possible-send-control');
-    let   possCalls   = 0;
-    const possAbort   = new AbortController();
-    const possTx      = {
+    const rec2      = await makeRecord('possible-send-control');
+    let   possCalls = 0;
+    const possAbort = new AbortController();
+    const possTx    = {
         ...baseTransport,
         sendAntigravitySessionWake: async () => {
             possCalls++;

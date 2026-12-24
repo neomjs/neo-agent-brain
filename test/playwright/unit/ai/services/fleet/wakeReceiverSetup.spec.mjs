@@ -833,7 +833,7 @@ test.describe('wakeReceiverSetup', () => {
                     harnessTarget        : 'a2a-webhook',
                     harnessTargetMetadata: {
                         adapter        : 'osascript',
-                        appName        : 'Antigravity',
+                        appName        : 'OpenCode',
                         addressType    : 'userDataDir',
                         instanceAddress: outsideSeat,
                         signingKey     : 'f'.repeat(64)
@@ -872,21 +872,31 @@ test.describe('wakeReceiverSetup', () => {
 
             // Valid seat route under stateRoot with mismatched env carrier plane -> refused before probing
             const validBuilt = buildWakeReceiverManifest({
-                subscriptions: [{
+                callerIdentity: '@neo-gemini-maryam',
+                subscriptions : [{
                     id                   : 'WAKE_SUB:00000000-0000-4000-8000-000000000088',
                     status               : 'active',
                     agentIdentity        : '@neo-gemini-maryam',
                     trigger              : 'SENT_TO_ME',
                     harnessTarget        : 'a2a-webhook',
                     harnessTargetMetadata: {
-                        adapter        : 'osascript',
-                        appName        : 'Antigravity',
+                        adapter        : 'primary-session',
                         addressType    : 'userDataDir',
                         instanceAddress: seatDir,
                         signingKey     : 'f'.repeat(64)
                     }
                 }],
-                instance: {type: 'userDataDir', address: seatDir}
+                instance         : {type: 'userDataDir', address: seatDir},
+                adapterConfigById: {
+                    'WAKE_SUB:00000000-0000-4000-8000-000000000088': {
+                        primarySession: {
+                            family      : 'antigravity',
+                            agentId     : 'neo-gemini-maryam',
+                            instanceHome: seatDir,
+                            appBundle   : '/Applications/Antigravity.app'
+                        }
+                    }
+                }
             });
 
             await writeValidatedManifest({manifest: validBuilt.manifest, targetPath: layout.wakeManifestPath});
@@ -1050,26 +1060,37 @@ test.describe('wakeReceiverSetup', () => {
                 await new Promise(resolve => foreignHttp.close(resolve));
             }
 
-            // Publish one real enrolled seat route and reload the running receiver
+            // Publish one real native seat route and reload the running receiver
             const
                 subscriptionId = 'WAKE_SUB:00000000-0000-4000-8000-000000000099',
                 signingKey     = 'e'.repeat(64),
+                seatProfile    = path.join(layout.stateRoot, 'agents', 'neo-gemini-maryam', 'harness', 'antigravity'),
                 built          = buildWakeReceiverManifest({
-                    subscriptions: [{
+                    callerIdentity: '@neo-gemini-maryam',
+                    subscriptions : [{
                         id                   : subscriptionId,
                         status               : 'active',
                         agentIdentity        : '@neo-gemini-maryam',
                         trigger              : 'SENT_TO_ME',
                         harnessTarget        : 'a2a-webhook',
                         harnessTargetMetadata: {
-                            adapter        : 'osascript',
-                            appName        : 'Antigravity',
+                            adapter        : 'primary-session',
                             addressType    : 'userDataDir',
-                            instanceAddress: path.join(root, 'seat-profile'),
+                            instanceAddress: seatProfile,
                             signingKey
                         }
                     }],
-                    instance: {type: 'userDataDir', address: path.join(root, 'seat-profile')}
+                    instance         : {type: 'userDataDir', address: seatProfile},
+                    adapterConfigById: {
+                        [subscriptionId]: {
+                            primarySession: {
+                                family      : 'antigravity',
+                                agentId     : 'neo-gemini-maryam',
+                                instanceHome: seatProfile,
+                                appBundle   : '/Applications/Antigravity.app'
+                            }
+                        }
+                    }
                 });
 
             await writeValidatedManifest({manifest: built.manifest, targetPath: layout.wakeManifestPath});

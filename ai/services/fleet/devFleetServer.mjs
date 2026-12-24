@@ -1001,9 +1001,12 @@ async function boot() {
             runInContext   : (context, fn) => RequestContextService.run(context, fn)
         });
 
-        if (FleetManager.wakeStateOptions.wakeReceiverManifestPath) {
-            nativeWakePump = startFleetPrimaryWakePump({manifestPath:FleetManager.wakeStateOptions.wakeReceiverManifestPath,
-                verifyCodexRoute:(config, resident) => FleetManager.verifyCodexWakeRoute(config, resident)})
+        if (FleetManager.wakeStateOptions.wakeReceiverManifestPath && FleetManager.wakeStateOptions.wakeReceiverStateDir) {
+            nativeWakePump = startFleetPrimaryWakePump({
+                manifestPath    : FleetManager.wakeStateOptions.wakeReceiverManifestPath,
+                stateDir        : FleetManager.wakeStateOptions.wakeReceiverStateDir,
+                verifyCodexRoute: (config, resident) => FleetManager.verifyCodexWakeRoute(config, resident)
+            })
         }
 
         const bridgeState = await settleFleetBridge({

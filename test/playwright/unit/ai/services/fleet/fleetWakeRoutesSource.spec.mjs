@@ -207,6 +207,7 @@ test.describe('fleetWakeRoutesSource — the decomposed per-seat wake-route read
                 'WAKE_SUB:one': {
                     signingKey,
                     agentIdentity        : '@neo-fable-clio',
+                    admits               : 'session/rotate',
                     harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/Users/x/.claude-instances/neo-fable-clio'},
                     adapterConfig        : {attemptTimeoutMs: 30000}
                 }

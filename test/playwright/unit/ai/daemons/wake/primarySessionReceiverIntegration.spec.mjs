@@ -1,14 +1,14 @@
-import {test, expect}                                                                                                                                                       from '@playwright/test';
-import {decidePrimaryWakeAdmission}                                                                                                                                         from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
-import crypto                                                                                                                                                               from 'node:crypto';
-import fs                                                                                                                                                                   from 'node:fs/promises';
-import os                                                                                                                                                                   from 'node:os';
-import path                                                                                                                                                                 from 'node:path';
-import {createWakeReceiver, loadWakeReceiverManifest}                                                                                                                       from '../../../../../../ai/daemons/wake/receiver.mjs';
-import {formatPrimaryWakeBatch, selectUrgentPrimaryWakeBatch, selectUrgentPrimaryWakeTurn}                                                                                  from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
-import {projectMessageDelivery}                                                                                                                                             from '../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs';
-import {WakeReceiverState}                                                                                                                                                  from '../../../../../../ai/daemons/wake/receiverState.mjs';
-import {dispatchFleetPrimarySessionWake, drainAntigravityRotationRecord, drainFleetPrimaryWakeRecord, startFleetPrimaryWakePump, consumeNativeWakePrompt, enrollNativeWake} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
+import {test, expect}                                                                                                                                     from '@playwright/test';
+import {decidePrimaryWakeAdmission}                                                                                                                       from '../../../../../../ai/daemons/wake/codexWakeHook.mjs';
+import crypto                                                                                                                                             from 'node:crypto';
+import fs                                                                                                                                                 from 'node:fs/promises';
+import os                                                                                                                                                 from 'node:os';
+import path                                                                                                                                               from 'node:path';
+import {createWakeReceiver, loadWakeReceiverManifest}                                                                                                     from '../../../../../../ai/daemons/wake/receiver.mjs';
+import {formatPrimaryWakeBatch, selectUrgentPrimaryWakeBatch, selectUrgentPrimaryWakeTurn}                                                                from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
+import {projectMessageDelivery}                                                                                                                           from '../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs';
+import {WakeReceiverState}                                                                                                                                from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {dispatchFleetPrimarySessionWake, drainAntigravityRotationRecord, drainFleetPrimaryWakeRecord, startFleetPrimaryWakePump, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 
 test.describe('signed native wake receiver integration', () => {
     let root, stateDir, manifestPath, state, server, receiver, url, manifest, delivered, sends, consumed, mode, lastNonce, nativeInputs;
@@ -30,7 +30,6 @@ test.describe('signed native wake receiver integration', () => {
             adapterConfig:{attemptTimeoutMs:1000,primarySession:config}}}};
         await fs.writeFile(manifestPath,JSON.stringify(manifest),{mode:0o600});
         await loadWakeReceiverManifest(manifestPath);
-        await enrollNativeWake({manifestPath,stateDir,agentId,family});
         delivered = new Set(); sends = 0; consumed = []; nativeInputs = []; mode = 'consume';
         transport = {
             listCodexWakeTargets    : async () => [{root:true,threadId,startedAt:100,receiptOffset:0}],
@@ -495,7 +494,7 @@ test.describe('signed native wake receiver integration', () => {
         for (const [error, name] of [[new TypeError(`no such name in ${root}`), 'TypeError'], [Object.assign(new Error(root), {code: 'EACCES'}), 'EACCES']]) {
             let finish;
             const warned = new Promise(resolve => {finish = resolve}),
-                  pump   = startFleetPrimaryWakePump({manifestPath, intervalMs: 10000, logger: {warn: finish}, drainRecord: async () => {throw error}});
+                  pump   = startFleetPrimaryWakePump({manifestPath, stateDir, intervalMs: 10000, logger: {warn: finish}, drainRecord: async () => {throw error}});
 
             try {
                 const message = await warned;
@@ -516,12 +515,11 @@ test.describe('signed native wake receiver integration', () => {
         bad.adapterConfig = {...bad.adapterConfig, primarySession:{...bad.adapterConfig.primarySession,agentId:'broken'}};
         manifest.routes = {'WAKE_SUB:broken':bad, ...manifest.routes};
         await fs.writeFile(manifestPath,JSON.stringify(manifest),{mode:0o600});
-        await enrollNativeWake({manifestPath,stateDir,agentId:'broken',family});
         await fs.writeFile(path.join(stateDir,'primary-sessions','broken.request.json'),JSON.stringify({recordKey:'f'.repeat(64)}),{mode:0o600});
         let finish;
         const done     = new Promise(resolve => {finish=resolve});
         const warnings = [];
-        const pump     = startFleetPrimaryWakePump({manifestPath,intervalMs:10000,logger:{warn:message => warnings.push(message)},
+        const pump     = startFleetPrimaryWakePump({manifestPath,stateDir,intervalMs:10000,logger:{warn:message => warnings.push(message)},
             verifyCodexRoute:async (candidate, live) => candidate.agentId === config.agentId && live.generation === '123:start',
             drainRecord:async options => {
                 await drainFleetPrimaryWakeRecord({...options,dispatch:(record, driverOptions) =>
@@ -655,7 +653,6 @@ test.describe('signed native wake receiver integration', () => {
             adapterConfig        : {attemptTimeoutMs: 1000, primarySession: peerConfig}
         };
         await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
-        await enrollNativeWake({manifestPath, stateDir, agentId: agentPeer, family});
 
         const sentByThread   = [];
         const multiTransport = {
@@ -887,7 +884,6 @@ test.describe('signed native wake receiver integration', () => {
             };
             await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
             await loadWakeReceiverManifest(manifestPath);
-            await enrollNativeWake({manifestPath, stateDir, agentId: agyAgent, family: 'antigravity'});
 
             const agyResident = async () => ({pid: 405, startedAt: 'birth', generation: '405:birth', workspaceRoot: '/fixture/work'});
             agyTransport = {
@@ -1420,7 +1416,6 @@ test.describe('signed native wake receiver integration', () => {
                 adapterConfig        : {attemptTimeoutMs: 1000, primarySession: peerConfig}
             };
             await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
-            await enrollNativeWake({manifestPath, stateDir, agentId: agentPeer, family});
 
             const sentLog         = [];
             const peerConsumed    = [];
@@ -1925,7 +1920,6 @@ test.describe('signed native wake receiver integration', () => {
             };
             await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
             await loadWakeReceiverManifest(manifestPath);
-            await enrollNativeWake({manifestPath, stateDir, agentId: agyAgent, family: 'antigravity'});
 
             receiver = createWakeReceiver({
                 manifest,

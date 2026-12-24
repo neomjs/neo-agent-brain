@@ -2,7 +2,7 @@
  * @module ai/daemons/wake/fleetPrimarySessionWake
  * @summary Delivers an accepted receiver record to the newest started main session of its live Fleet instance.
  * The signed event identifies a peer. Only the host manifest, admitted bundle and live process lease
- * supply local paths. An opt-in is scoped to one Fleet agent and one receiver state directory.
+ * supply local paths.
  */
 import {execFile}                                    from 'node:child_process';
 import {randomUUID}                                  from 'node:crypto';
@@ -63,10 +63,9 @@ import {
     SESSION_ROTATE_EVENT_TYPE,
     WAKE_DIGEST_EVENT_TYPE
 } from './sessionRotation.mjs';
-import {TERMINAL_STATES, WakeReceiverState}                      from './receiverState.mjs';
-import {observePrimaryWakeSelection}                             from './primaryWakeSelection.mjs';
-import {readPrivateWakeJson as readPrivate, readNativeWakeOptIn} from './nativeWakeEnrollment.mjs';
-export {enrollNativeWake, readNativeWakeOptIn}                                  from './nativeWakeEnrollment.mjs';
+import {TERMINAL_STATES, WakeReceiverState} from './receiverState.mjs';
+import {observePrimaryWakeSelection}        from './primaryWakeSelection.mjs';
+import {readPrivateWakeJson as readPrivate} from './nativeWakeEnrollment.mjs';
 
 const exec       = promisify(execFile);
 const bareFamily = new Set(['antigravity', 'codex-desktop']);
@@ -190,9 +189,7 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
     inspectResident = observePrimaryWakeResident,codexTransport = codex,antigravityTransport = antigravity,
     appDataDir = path.join(os.homedir(),'.gemini','antigravity'), denyOnly = false, expectedGeneration = null}) {
     const denied = {admitted:false};
-    if (!UUID.test(nonce ?? '') || !UUID.test(threadId ?? '')) return denied;
-    const enrollment = await readNativeWakeOptIn({manifestPath,agentId,family});
-    if (!enrollment || enrollment.stateDir !== stateDir) return denied;
+    if (!UUID.test(nonce ?? '') || !UUID.test(threadId ?? '') || !absolute(manifestPath) || !absolute(stateDir) || !bareFamily.has(family)) return denied;
     const manifest = await readPrivate(manifestPath);
     const routes   = Object.entries(manifest?.routes ?? {}).filter(([,route]) =>
         route?.harnessTargetMetadata?.adapter === 'primary-session' && routeAdmits(route) === WAKE_DIGEST_EVENT_TYPE &&
@@ -245,8 +242,7 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
             if (active || family === 'codex-desktop' && !UUID.test(turnId ?? '')) return denied;
             return withOutboxLock(manifestPath,async () => {
                 const liveRoute = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
-                if (!isDeepStrictEqual(liveRoute,route) ||
-                    (await readNativeWakeOptIn({manifestPath,agentId,family}))?.stateDir !== stateDir) return denied;
+                if (!isDeepStrictEqual(liveRoute,route)) return denied;
                 await writeFileAtomic(claimPath, JSON.stringify({nonce,recordKey:activeAttempt.recordKey,threadId,
                     generation:binding.generation,turnId:typeof turnId === 'string' ? turnId : null,admitted:false,reason}), {mode:0o600,fsync:true});
                 return denied
@@ -275,8 +271,7 @@ export async function consumeNativeWakePrompt({manifestPath,stateDir,agentId,fam
         // Keep process checks, hook inventory and the reverse lifecycle scan outside the publication lock.
         return withOutboxLock(manifestPath,async () => {
             const liveRoute = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
-            if (!isDeepStrictEqual(liveRoute,route) ||
-                (await readNativeWakeOptIn({manifestPath,agentId,family}))?.stateDir !== stateDir) return denied;
+            if (!isDeepStrictEqual(liveRoute,route)) return denied;
             // Withdraw before committing. A crash here leaves no claim and no returned content.
             if (active) {
                 // A main may have started while scanning or waiting for the lock. Recheck both
@@ -710,6 +705,7 @@ export async function dispatchFleetPrimarySessionWake(record, {state, stateDir, 
  * the address; the host-private pointer supplies only a record key, never a recipient or executable.
  */
 export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,environment,signal = null,...app}) {
+    if (!absolute(manifestPath) || !absolute(stateDir)) return;
     const manifest = await readPrivate(manifestPath);
     const state    = new WakeReceiverState({stateDir});
     for (const [subscriptionId, route] of Object.entries(manifest?.routes ?? {})) {
@@ -717,8 +713,6 @@ export async function dispatchAntigravitySidecarRecords({manifestPath,stateDir,e
         const config = route?.adapterConfig?.primarySession;
         if (config?.family !== 'antigravity' || config.instanceHome !== app.instanceHome || config.appBundle !== app.appBundle ||
             route.harnessTargetMetadata?.adapter !== 'primary-session') continue;
-        const enrollment = await readNativeWakeOptIn({manifestPath,agentId:config.agentId,family:config.family});
-        if (enrollment?.stateDir !== stateDir) continue;
         const live = await observePrimaryWakeResident(config).catch(() => null);
         if (!live || live.pid !== app.appPid || live.startedAt !== app.appStart || config.projectRoot !== live.workspaceRoot) continue;
         const statePath  = statePathFor(stateDir,route.agentIdentity);
@@ -742,8 +736,8 @@ export async function drainAntigravityRotationRecord({state, stateDir, manifestP
     appDataDir = path.join(os.homedir(), '.gemini', 'antigravity'), now = Date.now}) {
     const config = route?.adapterConfig?.primarySession;
     if (route?.harnessTargetMetadata?.adapter !== 'primary-session' || routeAdmits(route) !== SESSION_ROTATE_EVENT_TYPE ||
-        config?.family !== 'antigravity' || !config.projectId || !config.projectRoot || !sidecar) return;
-    if ((await readNativeWakeOptIn({manifestPath, agentId: config.agentId, family: config.family}))?.stateDir !== stateDir) return;
+        config?.family !== 'antigravity' || !config.projectId || !config.projectRoot || !sidecar ||
+        !absolute(manifestPath) || !absolute(stateDir)) return;
     const current = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
     if (!current || current.agentIdentity !== route.agentIdentity || current.harnessTargetMetadata?.adapter !== 'primary-session' ||
         routeAdmits(current) !== SESSION_ROTATE_EVENT_TYPE || !isDeepStrictEqual(current.adapterConfig?.primarySession, config)) return;
@@ -801,16 +795,15 @@ export async function drainAntigravityRotationRecord({state, stateDir, manifestP
 
 /** @summary Revalidates the host route, drains urgent spool pointers before ordinary ones, persists `.status` `holdStartedAt`, and publishes correlated receipt fields. */
 export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,subscriptionId,route,sidecar,verifyCodexRoute,now = null,stalledHoldThresholdMs = STALLED_ACTIVE_TURN_MS,dispatch = dispatchFleetPrimarySessionWake}) {
-    if (route.harnessTargetMetadata?.adapter !== 'primary-session') return;
+    if (route.harnessTargetMetadata?.adapter !== 'primary-session' || !absolute(manifestPath) || !absolute(stateDir)) return;
     const config = route.adapterConfig?.primarySession;
-    if (!config || (await readNativeWakeOptIn({manifestPath,agentId:config.agentId,family:config.family}))?.stateDir !== stateDir) return;
+    if (!config || !bareFamily.has(config.family)) return;
     const current = (await readPrivate(manifestPath))?.routes?.[subscriptionId];
     if (!current || current.agentIdentity !== route.agentIdentity || current.harnessTargetMetadata?.adapter !== 'primary-session' ||
         current.admits !== 'wake/digest' || !isDeepStrictEqual(current.adapterConfig?.primarySession,config)) return;
     const publicRoute  = {agentIdentity:route.agentIdentity,harnessTargetMetadata:route.harnessTargetMetadata,adapterConfig:route.adapterConfig};
     const currentRoute = async () =>
-        isDeepStrictEqual((await readPrivate(manifestPath))?.routes?.[subscriptionId],current) &&
-        (await readNativeWakeOptIn({manifestPath,agentId:config.agentId,family:config.family}))?.stateDir === stateDir;
+        isDeepStrictEqual((await readPrivate(manifestPath))?.routes?.[subscriptionId],current);
 
     const urgentPath         = urgentPrimaryWakeSpoolPath(stateDir,route.agentIdentity),
           urgentFairnessPath = urgentPath + '.fairness',
@@ -895,7 +888,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         if (!pointer || !isKey(pointer.recordKey)) return;
         const sessionState = await readPrimarySessionWake({statePath}).catch(() => null);
         if (!await urgentSlotReady(sessionState?.urgentInflight)) return;
-        const anchor = await state.read(pointer.recordKey).catch(() => null);
+        const anchor  = await state.read(pointer.recordKey).catch(() => null);
         const planned = await planUncommittedUrgentTurn(pointer, anchor);
         if (!planned) return;
         const nextAnchorKey = planned.anchorRecord.recordKey,
@@ -1080,29 +1073,26 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
 
 /**
  * @summary Owns native Codex dispatch in the host Fleet process. Antigravity's App sidecar
- * independently consumes its requests. An inactive host reads only its enrollment directory.
+ * independently consumes its requests.
  * @returns {{stop:Function}} Stops scheduling and waits for an in-flight pass.
  */
-export function startFleetPrimaryWakePump({manifestPath,verifyCodexRoute = async () => false,intervalMs=5000,logger=console,drainRecord=drainFleetPrimaryWakeRecord}) {
+export function startFleetPrimaryWakePump({manifestPath,stateDir,verifyCodexRoute = async () => false,intervalMs=5000,logger=console,drainRecord=drainFleetPrimaryWakeRecord}) {
+    if (!absolute(manifestPath) || !absolute(stateDir)) {
+        throw new Error('startFleetPrimaryWakePump requires absolute manifestPath and stateDir');
+    }
     let timer, stopped=false, running=Promise.resolve();
+    const state = new WakeReceiverState({stateDir});
     async function tick() {
         try {
-            const dir     = path.join(path.dirname(manifestPath),'primary-session-seats');
-            const entries = await fs.readdir(dir).catch(error => { if(error.code==='ENOENT') return []; throw error });
-            if (entries.length) {
-                const manifest = await readPrivate(manifestPath);
-                for (const [subscriptionId,route] of Object.entries(manifest?.routes ?? {})) {
-                    const config = route?.adapterConfig?.primarySession;
-                    if (config?.family !== 'codex-desktop' || route.harnessTargetMetadata?.adapter !== 'primary-session' ||
-                        routeAdmits(route) !== WAKE_DIGEST_EVENT_TYPE) continue;
-                    try {
-                        const enrollment = await readNativeWakeOptIn({manifestPath,agentId:config.agentId,family:config.family});
-                        if (!enrollment) continue;
-                        const stateDir = enrollment.stateDir, state=new WakeReceiverState({stateDir});
-                        await drainRecord({state,stateDir,manifestPath,subscriptionId,route,verifyCodexRoute})
-                    } catch (error) {
-                        logger.warn?.(`Native wake route ${subscriptionId} could not reconcile (${failureName(error)}); its signed record remains pending.`)
-                    }
+            const manifest = await readPrivate(manifestPath);
+            for (const [subscriptionId,route] of Object.entries(manifest?.routes ?? {})) {
+                const config = route?.adapterConfig?.primarySession;
+                if (config?.family !== 'codex-desktop' || route.harnessTargetMetadata?.adapter !== 'primary-session' ||
+                    routeAdmits(route) !== WAKE_DIGEST_EVENT_TYPE) continue;
+                try {
+                    await drainRecord({state,stateDir,manifestPath,subscriptionId,route,verifyCodexRoute})
+                } catch (error) {
+                    logger.warn?.(`Native wake route ${subscriptionId} could not reconcile (${failureName(error)}); its signed record remains pending.`)
                 }
             }
         } catch (error) { logger.warn?.(`Native wake pass could not reconcile a seat (${failureName(error)}); signed records remain pending.`) }

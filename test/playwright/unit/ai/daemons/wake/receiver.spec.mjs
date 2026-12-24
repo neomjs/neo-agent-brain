@@ -1,6 +1,7 @@
 import {test, expect} from '@playwright/test';
 import crypto         from 'node:crypto';
 import fs             from 'node:fs/promises';
+import http           from 'node:http';
 import net            from 'node:net';
 import os             from 'node:os';
 import path           from 'node:path';
@@ -64,7 +65,6 @@ test.describe('ai/daemons/wake/receiver', () => {
             dispatchPrimary: async (record, options) => { nativeCalls.push({record, options}); return nativeResult },
             contextProbe   : record => probe(record),
             manifestPath   : path.join(stateDir, 'routes.json'),
-            readNativeOptIn: async () => optIn,
             logger         : {error() {}, warn() {}, log() {}},
             onAccepted     : () => accepts++
         });
@@ -227,7 +227,7 @@ test.describe('ai/daemons/wake/receiver', () => {
 
     test('cutover during an awaiting GUI context probe cannot type through its captured route', async () => {
         const envelope = buildEnvelope(), old = structuredClone(manifest), route = old.routes[subscriptionId];
-        route.harnessTargetMetadata = {adapter: 'osascript'};
+        route.harnessTargetMetadata = {adapter: 'osascript', appName: 'OpenCode'};
         route.adapterConfig = {...route.adapterConfig, contextGate: {maxContextTokens: 100, warnContextTokens: 50}};
         receiver.setManifest(old);
         await state.accept({subscriptionId, eventId: envelope.eventId, sourceEventIds: envelope.payload.sourceEventIds,
@@ -246,19 +246,175 @@ test.describe('ai/daemons/wake/receiver', () => {
         expect(nativeCalls).toHaveLength(1);
     });
 
-    test('host opt-in fences an existing GUI route while other seats remain unchanged', async () => {
-        const old       = structuredClone(manifest), route = old.routes[subscriptionId],
-              directory = path.join(stateDir, 'primary-session-seats');
-        route.harnessTargetMetadata = {adapter: 'osascript', appName: 'Codex', addressType: 'userDataDir',
-            instanceAddress: '/agents/seat-a/harness/codex-desktop/electron-profile'};
-        receiver.setManifest(old);
-        await fs.mkdir(directory);
-        await fs.writeFile(path.join(directory, 'seat-a.json'), '{}');
-        optIn = {agentId: 'seat-a', family: 'codex-desktop', stateDir};
-        expect((await postWake()).status).toBe(202);
-        await receiver.drain();
-        expect(dispatchCalls).toHaveLength(0);
-        expect((await state.list('pending'))[0].deferReason).toBe('primary-session-cutover-pending');
+    test('retired osascript wakes never type under missing, legacy, or tampered routes and deliver once natively after recovery (#1735)', async () => {
+        for (const [appName, expected] of [['Codex', 'pending'], ['Antigravity', 'pending'], ['Claude', 'skipped']]) {
+            const subDir = await fs.mkdtemp(path.join(stateDir, `retired-${appName.toLowerCase()}-`)),
+                  st     = new WakeReceiverState({stateDir: subDir});
+            await st.init();
+            const guiCalls = [], primCalls = [],
+                  old      = structuredClone(manifest);
+            old.routes[subscriptionId].harnessTargetMetadata = {
+                adapter        : 'osascript', appName, addressType: 'userDataDir',
+                instanceAddress: `/agents/seat-a/harness/${appName.toLowerCase()}`
+            };
+            const rec = createWakeReceiver({
+                manifest       : old,
+                state          : st,
+                manifestPath   : path.join(subDir, 'routes.json'),
+                dispatch       : async r => { guiCalls.push(r); return 'delivered' },
+                dispatchPrimary: async r => { primCalls.push(r); return {status: 'delivered', recipient: {seat: agentIdentity, generation: '1:s', recordKey: r.recordKey, threadId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', nonce: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'}} },
+                logger         : {log() {}, warn() {}, error() {}}
+            });
+            try {
+                const env = buildEnvelope({eventId: `wake-retired-${appName}`});
+                await st.accept({
+                    subscriptionId, eventId: env.eventId, sourceEventIds: env.payload.sourceEventIds, envelope: env,
+                    route: {agentIdentity, harnessTargetMetadata: old.routes[subscriptionId].harnessTargetMetadata, adapterConfig: {attemptTimeoutMs: 100}}
+                });
+                await rec.drain();
+                expect(guiCalls, `${appName} legacy route must not call GUI dispatch`).toHaveLength(0);
+                if (expected === 'skipped') {
+                    expect((await st.list('skipped'))[0].outcomeReason).toBe('osascript-wake-retired:Claude');
+                } else {
+                    expect((await st.list('pending'))[0].deferReason).toBe('primary-session-route-unavailable');
+                    // Missing route also refuses GUI typing.
+                    rec.setManifest({schemaVersion: 1, routes: {}});
+                    await rec.drain();
+                    expect(guiCalls).toHaveLength(0);
+                    expect(primCalls).toHaveLength(0);
+                    // Recovery onto primary-session delivers exactly once natively.
+                    rec.setManifest(nativeManifest());
+                    await rec.drain();
+                    expect(guiCalls).toHaveLength(0);
+                    expect(primCalls).toHaveLength(1);
+                    expect(await st.list('delivered')).toHaveLength(1);
+                }
+            } finally {
+                rec.server.closeAllConnections?.();
+                await new Promise(resolve => rec.server.close(resolve));
+            }
+        }
+    });
+
+    test('loadWakeReceiverManifest and startWakeReceiver omit retired osascript wake and adapterless routes with warnings and serve good routes (#1735)', async () => {
+        const file          = path.join(stateDir, 'mixed-retired-manifest.json');
+        const goodId        = 'WAKE_SUB:good-route';
+        const retiredId     = 'WAKE_SUB:retired-claude-wake';
+        const adapterlessId = 'WAKE_SUB:adapterless-codex';
+        const warnings      = [];
+        const testLogger    = {log() {}, warn: (...args) => warnings.push(args.join(' ')), error() {}};
+
+        const targetDeliveries = [];
+        const targetServer     = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', chunk => chunks.push(chunk));
+            req.on('end', () => {
+                targetDeliveries.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+                res.writeHead(200, {'content-type': 'application/json'});
+                res.end('{"ok":true}');
+            });
+        });
+        await new Promise(resolve => targetServer.listen(0, '127.0.0.1', resolve));
+
+        const probe = net.createServer();
+        await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+        const receiverPort = probe.address().port;
+        await new Promise(resolve => probe.close(resolve));
+
+        let started;
+        try {
+            const targetUrl = `http://127.0.0.1:${targetServer.address().port}/hook`;
+            const mixed     = {
+                schemaVersion: 1,
+                routes       : {
+                    [retiredId]: {
+                        agentIdentity        : '@neo-fable',
+                        signingKey,
+                        harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/cl'},
+                        adapterConfig        : {attemptTimeoutMs: 5000}
+                    },
+                    [adapterlessId]: {
+                        agentIdentity        : '@neo-gpt-euclid',
+                        signingKey,
+                        harnessTargetMetadata: {appName: 'Codex'},
+                        adapterConfig        : {attemptTimeoutMs: 5000}
+                    },
+                    [goodId]: {
+                        agentIdentity,
+                        signingKey,
+                        harnessTargetMetadata: {adapter: 'tmux', addressType: 'webhookUrl', instanceAddress: targetUrl},
+                        adapterConfig        : {attemptTimeoutMs: 5000}
+                    }
+                }
+            };
+            await fs.writeFile(file, JSON.stringify(mixed), {mode: 0o600});
+
+            const loaded = await loadWakeReceiverManifest(file, {logger: testLogger});
+            expect(Object.keys(loaded.routes)).toEqual([goodId]);
+            expect(warnings).toHaveLength(2);
+            expect(warnings.some(line => line.includes(retiredId) && line.includes("osascript") && line.includes("Claude"))).toBe(true);
+            expect(warnings.some(line => line.includes(adapterlessId) && line.includes('adapter is missing'))).toBe(true);
+
+            warnings.length = 0;
+            started = await startWakeReceiver({
+                manifestPath       : file,
+                stateDir           : path.join(stateDir, 'mixed-receiver-state'),
+                host               : '127.0.0.1',
+                port               : receiverPort,
+                logger             : testLogger,
+                reconcileIntervalMs: 60_000
+            });
+            expect(warnings).toHaveLength(2);
+
+            const sendSigned = async (subId, identity) => {
+                const eventId = `evt-${subId}`;
+                const body    = JSON.stringify(buildEnvelope({subscriptionId: subId, agentIdentity: identity, eventId}));
+                const sig     = crypto.createHmac('sha256', signingKey).update(body).digest('hex');
+                return fetch(`http://127.0.0.1:${receiverPort}/wake`, {
+                    method : 'POST',
+                    headers: {
+                        'content-type'              : 'application/json',
+                        'x-neo-wake-schema-version' : '1.0',
+                        'x-neo-wake-subscription-id': subId,
+                        'x-neo-wake-event-id'       : eventId,
+                        'x-neo-wake-signature'      : sig
+                    },
+                    body
+                });
+            };
+
+            expect((await sendSigned(retiredId, '@neo-fable')).status).toBe(404);
+            expect((await sendSigned(adapterlessId, '@neo-gpt-euclid')).status).toBe(404);
+            expect((await sendSigned(goodId, agentIdentity)).status).toBe(202);
+            await started.drain();
+            expect(targetDeliveries).toHaveLength(1);
+            expect(targetDeliveries[0].subscriptionId).toBe(goodId);
+
+            // Claude rotation stays allowed; broken rotation or native routes still fail closed.
+            const claudeRot = structuredClone(manifest);
+            claudeRot.routes[subscriptionId].admits = 'session/rotate';
+            claudeRot.routes[subscriptionId].harnessTargetMetadata = {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/cl'};
+            await fs.writeFile(file, JSON.stringify(claudeRot), {mode: 0o600});
+            expect(await loadWakeReceiverManifest(file, {logger: testLogger})).toEqual(claudeRot);
+
+            const badRot = structuredClone(claudeRot);
+            badRot.routes[subscriptionId].harnessTargetMetadata.appName = 'Codex';
+            await fs.writeFile(file, JSON.stringify(badRot), {mode: 0o600});
+            await expect(loadWakeReceiverManifest(file, {logger: testLogger})).rejects.toThrow(/cannot use osascript for session\/rotate/);
+
+            const badNative = structuredClone(manifest);
+            badNative.routes[subscriptionId].harnessTargetMetadata = {adapter: 'primary-session'};
+            await fs.writeFile(file, JSON.stringify(badNative), {mode: 0o600});
+            await expect(loadWakeReceiverManifest(file, {logger: testLogger})).rejects.toThrow(/invalid primary-session admission/);
+        } finally {
+            await started?.stopWatchingManifest?.();
+            if (started?.server) {
+                started.server.closeAllConnections?.();
+                await new Promise(resolve => started.server.close(resolve));
+            }
+            targetServer.closeAllConnections?.();
+            await new Promise(resolve => targetServer.close(resolve));
+        }
     });
 
     test('a completed accept is reported to the liveness hook, and a refused request is not (#841)', async () => {
@@ -1382,7 +1538,6 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
             manifest,
             state,
             manifestPath   : path.join(stateDir, 'routes.json'),
-            readNativeOptIn: async () => optIn,
             contextProbe   : async () => null,
             dispatchPrimary: async (record, options) => {
                 dispatchPrimaryCalls.push(record.recordKey);
@@ -1512,7 +1667,6 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
             manifest,
             state,
             manifestPath   : path.join(stateDir, 'routes.json'),
-            readNativeOptIn: async () => optIn,
             contextProbe   : async () => { probeCount++; return null; },
             dispatchPrimary: async () => ({status: 'pending', reason: 'native-recipient:awaiting-readiness'}),
             logger         : {log() {}, error() {}, warn: line => warnLines.push(line)}
@@ -1563,9 +1717,8 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
         const receiver = createWakeReceiver({
             manifest,
             state,
-            manifestPath   : path.join(stateDir, 'routes.json'),
-            readNativeOptIn: async () => optIn,
-            logger         : {log() {}, warn() {}, error() {}}
+            manifestPath: path.join(stateDir, 'routes.json'),
+            logger      : {log() {}, warn() {}, error() {}}
         });
         server = receiver.server;
 
@@ -1616,10 +1769,9 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
                   manifest = {schemaVersion: 1, routes: {[subscriptionId]: routeDef}},
                   receiver = createWakeReceiver({
                       manifest,
-                      state          : laneState,
-                      manifestPath   : path.join(subDir, 'routes.json'),
-                      readNativeOptIn: async () => optIn,
-                      logger         : {log() {}, warn() {}, error() {}}
+                      state       : laneState,
+                      manifestPath: path.join(subDir, 'routes.json'),
+                      logger      : {log() {}, warn() {}, error() {}}
                   });
 
             try {
@@ -1746,7 +1898,6 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
             manifest,
             state,
             manifestPath    : path.join(stateDir, 'routes.json'),
-            readNativeOptIn : async () => optIn,
             contextProbe    : async () => ({totalTokens: 50_000}),
             readSpoolPointer: async filePath => {
                 if (holdPointerRead) {
@@ -1843,10 +1994,9 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
               receiver = createWakeReceiver({
                   manifest,
                   state,
-                  manifestPath   : path.join(stateDir, 'routes.json'),
-                  readNativeOptIn: async () => optIn,
-                  contextProbe   : async () => ({totalTokens: 50_000}),
-                  logger         : {log() {}, warn() {}, error() {}}
+                  manifestPath: path.join(stateDir, 'routes.json'),
+                  contextProbe: async () => ({totalTokens: 50_000}),
+                  logger      : {log() {}, warn() {}, error() {}}
               });
 
         server = receiver.server;
@@ -2035,12 +2185,11 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
         await laneState.init();
 
         const receiver = createWakeReceiver({
-            manifest       : {schemaVersion: 1, routes: {[sub]: routeDef}},
-            state          : laneState,
-            manifestPath   : path.join(subDir, 'routes.json'),
-            readNativeOptIn: async () => ({agentId: 'neo-gemini-julia', family: 'antigravity', stateDir: subDir}),
-            clock          : () => nowMs,
-            logger         : {log() {}, warn: msg => warnings.push(msg), error() {}}
+            manifest    : {schemaVersion: 1, routes: {[sub]: routeDef}},
+            state       : laneState,
+            manifestPath: path.join(subDir, 'routes.json'),
+            clock       : () => nowMs,
+            logger      : {log() {}, warn: msg => warnings.push(msg), error() {}}
         });
 
         try {
@@ -2158,6 +2307,7 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
                   harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: instanceHome},
                   adapterConfig        : {
                       attemptTimeoutMs: 100,
+                      contextGate     : {maxContextTokens: 100, warnContextTokens: 90},
                       primarySession  : {instanceHome, appBundle: '/Applications/Antigravity.app', agentId: 'neo-gemini-julia', family: 'antigravity'}
                   }
               },
@@ -2169,24 +2319,18 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
               warnings     = [];
 
         let   nowMs             = Date.parse('2026-12-21T02:00:00.000Z'),
-              dropOrdinaryOptIn = false,
-              optInCallCount    = 0;
-        const subDir            = path.join(stateDir, 'reclaim-fresh-pointer'),
-              laneState         = new WakeReceiverState({stateDir: subDir});
+              deferOrdinaryGate = false;
+        const subDir    = path.join(stateDir, 'reclaim-fresh-pointer'),
+              laneState = new WakeReceiverState({stateDir: subDir});
         await laneState.init();
 
         const receiver = createWakeReceiver({
-            manifest       : {schemaVersion: 1, routes: {[sub]: routeDef}},
-            state          : laneState,
-            manifestPath   : path.join(subDir, 'routes.json'),
-            readNativeOptIn: async () => {
-                optInCallCount++;
-                // During the 10s pass, urgent drains first (call 1 -> enrolled), ordinary drains second (call 2 -> null).
-                if (dropOrdinaryOptIn && optInCallCount === 2) return null;
-                return {agentId: 'neo-gemini-julia', family: 'antigravity', stateDir: subDir}
-            },
-            clock          : () => nowMs,
-            logger         : {log() {}, warn: msg => warnings.push(msg), error() {}}
+            manifest    : {schemaVersion: 1, routes: {[sub]: routeDef}},
+            state       : laneState,
+            manifestPath: path.join(subDir, 'routes.json'),
+            contextProbe: async rec => deferOrdinaryGate && rec.eventId === 'ord-0s' ? {contextTokens: 200} : {contextTokens: 10},
+            clock       : () => nowMs,
+            logger      : {log() {}, warn: msg => warnings.push(msg), error() {}}
         });
 
         try {
@@ -2215,17 +2359,17 @@ test.describe('ai/daemons/wake/receiver — pending native spool & drain cost (#
             expect((await laneState.read(ordKey)).waitStage).toBe('waiting-for-chat-boundary');
             expect((await laneState.read(ordKey)).hostStagedAt).toBe(new Date(nowMs).toISOString());
 
-            // 10s: stage urgent wake (preempts normal pointer) while ordinary enrollment check transiently returns null.
+            // 10s: stage urgent wake (preempts normal pointer) while ordinary record transiently defers at context gate.
             nowMs += 10_000;
             const urgKey = await acceptOne('urg-10s', true);
-            optInCallCount    = 0;
-            dropOrdinaryOptIn = true;
+            deferOrdinaryGate = true;
             await receiver.drain();
-            dropOrdinaryOptIn = false;
-            expect((await laneState.read(ordKey)).deferReason).toBe('primary-session-enrollment-unproven');
+            deferOrdinaryGate = false;
+            expect((await laneState.read(ordKey)).deferReason).toBe('context-gate:200>100');
             expect((await laneState.read(ordKey)).waitStage).not.toBe('waiting-for-spool');
+            warnings.length = 0;
 
-            // 85s: feed urgent result, restore enrollment, and reclaim normal pointer via fresh write.
+            // 85s: feed urgent result and reclaim normal pointer via fresh write.
             nowMs += 75_000;
             const reclaimIso = new Date(nowMs).toISOString();
             await fs.writeFile(urgentPtr + '.result', JSON.stringify({

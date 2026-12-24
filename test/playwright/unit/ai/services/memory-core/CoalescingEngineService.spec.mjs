@@ -1391,7 +1391,7 @@ test.describe('CoalescingEngineService', () => {
                     agentIdentity        : '@roundtrip',
                     signingKey,
                     admits               : 'wake/digest',
-                    harnessTargetMetadata: {adapter: 'osascript', appName: 'Codex'},
+                    harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'coalesce-rt'},
                     adapterConfig        : {attemptTimeoutMs: 1000}
                 };
                 const manifest = {schemaVersion: 1, routes: {[subId]: route}};

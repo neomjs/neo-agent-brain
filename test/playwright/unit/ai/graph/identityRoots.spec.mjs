@@ -107,77 +107,31 @@ test.describe('ai/graph/identityRoots — explicit seed authority (#15431)', () 
  * self-registered runtime subscription and deliberately carries NO static template — asserted
  * below so a static route it does not need cannot be re-introduced.
  *
- * The static template stays machine-agnostic: the per-instance address is injected from the boot
- * environment, never committed — a per-operator path in the shared roster would break other forks
- * and checkouts.
+/**
+ * @summary Static wake-route template retirement guard.
+ *
+ * Fleet arms native `primary-session` wake routes at Start, and unmanaged seats subscribe with an
+ * explicit supported adapter; no identity root commits a static window target or adapterless
+ * `subscriptionTemplate`.
  */
-test.describe('ai/graph/identityRoots — same-app Claude wake routes', () => {
+test.describe('ai/graph/identityRoots — retired static wake templates (#1735)', () => {
     const findIdentity = id => IDENTITIES.find(node => node.type === 'AgentIdentity' && node.id === id);
 
-    const expectedTemplate = {
-        trigger              : 'SENT_TO_ME',
-        filters              : {priority: 'high'},
-        harnessTargetMetadata: {appName: 'Claude', tabShortcut: '3', focusSeedKey: 'space'}
-    };
-
-    // Identities that carry the static, machine-agnostic wake template.
-    for (const id of ['@neo-opus-ada', '@neo-opus-vega']) {
-        test(`${id} defines policy and GUI hints only — never a transport`, () => {
-            const entry = findIdentity(id);
-            expect(entry, `${id} must be a registered AgentIdentity root`).toBeTruthy();
-
-            const template = entry.properties?.subscriptionTemplate;
-            expect(
-                template,
-                `${id} must define a subscriptionTemplate so auto-bootstrap creates a WAKE_SUBSCRIPTION; ` +
-                `a missing one is read by checkSunsetted as a terminal sunset and resumes a fresh session every heartbeat`
-            ).toBeTruthy();
-            expect(template).toEqual(expectedTemplate);
-        });
-
-        test(`${id} commits no per-operator instance address (fork-portability invariant)`, () => {
-            const meta = findIdentity(id).properties.subscriptionTemplate.harnessTargetMetadata;
-            // The per-instance address is env-injected at boot (the boot envelope), never committed.
-            // Asserting their absence guards the invariant that a per-operator filesystem path can
-            // never leak into the shared, fork-shared roster.
-            expect(meta.instanceAddress, 'instanceAddress must not be committed').toBeUndefined();
-            expect(meta.userDataDir,     'userDataDir must not be committed').toBeUndefined();
-            expect(meta.addressType,     'addressType must not be committed').toBeUndefined();
-        });
-    }
-
-    test('NO identity template declares a transport — a committed one can never be deliverable', () => {
-        // The regression guard. Every template shipped `harnessTarget: 'bridge-daemon'`, which
-        // `buildReceiverManifest` withdraws by design — so `bootstrap()` minted rows the builder
-        // was built to reject, reported success, and left the seat reading `status: 'active'`
-        // while dark.
-        //
-        // Re-adding one cannot be made to work by choosing a better value, which is why this
-        // asserts ABSENCE rather than a correct target: the two things that make a route
-        // deliverable are both un-committable. The signing key is minted server-side at
-        // subscribe-time, and the address is per-machine and arrives via the boot envelope. A
-        // repository file can hold neither, so transport is derived at bootstrap from
-        // DELIVERABLE_HARNESS_TARGET — the same constant the manifest builder enforces.
+    test('NO identity carries a static subscriptionTemplate (window targets retired under #1735)', () => {
         const offenders = IDENTITIES
-            .filter(entry => entry.properties?.subscriptionTemplate?.harnessTarget !== undefined)
-            .map(entry => `${entry.id} → '${entry.properties.subscriptionTemplate.harnessTarget}'`);
+            .filter(entry => entry.properties?.subscriptionTemplate !== undefined)
+            .map(entry => entry.id);
 
         expect(
             offenders,
-            `subscriptionTemplate.harnessTarget is derived, never declared. Offending identities:\n${offenders.join('\n')}`
+            `Static window-target subscriptionTemplates are retired (#1735). Offending identities: ${offenders.join(', ')}`
         ).toEqual([]);
     });
 
-    // Self-registered-runtime identities carry NO static template: their wake route registers at
-    // runtime from a distinct boot env. @neo-opus-grace uses a self-registered WAKE_SUBSCRIPTION;
-    // @neo-fable-mnemosyne runs as a fully isolated Claude instance (its own --user-data-dir per @tobiu), whose
-    // distinct user-data-dir IS the per-instance address ada/vega's shared static tabShortcut lacks.
-    // Asserting absence prevents re-introducing a static route these identities do not need (and
-    // which would cross-leak).
-    for (const id of ['@neo-opus-grace', '@neo-fable-mnemosyne']) {
-        test(`${id} carries no static template (active via self-registered runtime subscription)`, () => {
+    for (const id of ['@neo-opus-ada', '@neo-opus-grace', '@neo-opus-vega', '@neo-fable-mnemosyne', '@neo-gemini-julia', '@neo-gpt-euclid']) {
+        test(`${id} carries no static subscriptionTemplate`, () => {
             const entry = findIdentity(id);
-            expect(entry).toBeTruthy();
+            expect(entry, `${id} must be a registered AgentIdentity root`).toBeTruthy();
             expect(entry.properties).not.toHaveProperty('subscriptionTemplate');
         });
     }
@@ -263,26 +217,6 @@ test.describe('ai/graph/identityRoots — Codex model lineage', () => {
             'OpenAI releases a successor Sol-tier model with material reasoning capability upgrade',
             'GPT-5.x family deprecation'
         ]);
-    });
-});
-
-test.describe('ai/graph/identityRoots — Codex wake route', () => {
-    const findIdentity = id => IDENTITIES.find(node => node.type === 'AgentIdentity' && node.id === id);
-
-    test('@neo-gpt-euclid routes SENT_TO_ME wake delivery through the verified Codex UI adapter (#13287)', () => {
-        const entry = findIdentity('@neo-gpt-euclid');
-
-        expect(entry, '@neo-gpt-euclid must be a registered AgentIdentity root').toBeTruthy();
-        expect(entry.properties.subscriptionTemplate).toMatchObject({
-            trigger              : 'SENT_TO_ME',
-            filters              : {priority: 'high'},
-            harnessTargetMetadata: {
-                adapter     : 'osascript',
-                appName     : 'Codex',
-                tabShortcut : null,
-                focusSeedKey: 'r'
-            }
-        });
     });
 });
 
