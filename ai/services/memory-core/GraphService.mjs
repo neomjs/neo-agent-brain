@@ -1585,7 +1585,9 @@ class GraphService extends Base {
      * drawn by relations may want to place apart.
      *
      * A budget keeps the best-connected nodes (degree, then id), so the unlinked go first, and the edges
-     * among them. `truncated` names a budget cut only: a row the viewer may not see is absent, not cut.
+     * among them. When kept edges still exceed `maxEdges`, structural edges are kept ahead of ephemeral
+     * message fan-out (ranked by endpoint degree within the split tier) and re-sorted lexicographically.
+     * `truncated` names a budget cut only: a row the viewer may not see is absent, not cut.
      *
      * The answer is columnar, because a tool result crosses the plane twice over (text and structured
      * content): `kinds` and `types` are dictionaries, `nodes` holds parallel `ids` / `kinds` / `labels`
