@@ -253,9 +253,9 @@ export function buildWakeReceiverManifest({
     // version can still hold sender-only `signingKey`/`url` inside its metadata, and republishing it
     // unchanged would keep leaking that into receiver state forever — the fix would only ever apply
     // to routes that happened to be rebuilt.
+    const isMissingAdapter       = meta => typeof meta?.adapter !== 'string' || meta.adapter.length === 0;
     const isRetiredOsascriptWake = (meta, admits) =>
-        meta?.adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE &&
-        ['Antigravity', 'Claude', 'Codex'].includes(meta.appName);
+        meta?.adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE && meta.appName !== 'OpenCode';
 
     const routes         = {},
           routeSummaries = [],
@@ -263,6 +263,14 @@ export function buildWakeReceiverManifest({
 
     for (const [id, route] of Object.entries(existingRoutes)) {
         const clean = sanitiseRoute(route);
+        if (clean?.harnessTargetMetadata && typeof clean.harnessTargetMetadata === 'object' && isMissingAdapter(clean.harnessTargetMetadata)) {
+            skipped.push({
+                subscriptionId        : id,
+                reason                : 'harnessTargetMetadata.adapter is missing; withdrew its previously published route',
+                withdrewPublishedRoute: true
+            });
+            continue
+        }
         if (isRetiredOsascriptWake(clean?.harnessTargetMetadata, clean?.admits)) {
             skipped.push({
                 subscriptionId        : id,
@@ -335,6 +343,11 @@ export function buildWakeReceiverManifest({
         const admits = receiverMetadata.adapter === 'primary-session'
             ? (admittedEventType({trigger}) || WAKE_DIGEST_EVENT_TYPE)
             : admittedEventType({trigger});
+
+        if (isMissingAdapter(receiverMetadata)) {
+            withdrawOwnedRoute(routes, id, skipped, 'harnessTargetMetadata.adapter is missing');
+            continue
+        }
 
         if (isRetiredOsascriptWake(receiverMetadata, admits)) {
             withdrawOwnedRoute(

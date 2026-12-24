@@ -336,14 +336,28 @@ install -d -m 700 \
 ```
 
 **A seat the Fleet launches needs none of the steps below.** When the Fleet
-starts a Codex Desktop or Claude Desktop seat on this plane, it subscribes the
-seat under the seat's own plane credential (only when no route reaches that
-window yet) and publishes the route; the seat's status reports `wakeRoute`
-`ready`, or `unarmed` with the reason. The recipe below is for seats the Fleet
-does not launch.
+starts a Claude Desktop, Codex Desktop, or Antigravity seat on this plane, it
+prepares and arms the seat's native `primary-session` wake route under the
+seat's own plane credential; the seat's status reports `wakeRoute` `ready`, or
+`unarmed` with the reason. The recipe below is for seats the Fleet does not
+launch.
 
-For a fresh install, each resident creates its own signed Shape-B route through
-its authenticated Memory Core connection:
+AppleScript (`osascript`) `wake/digest` routes are retired for Claude, Codex,
+and Antigravity — `ai:wake-manifest` withdraws them. An unmanaged seat that the
+Fleet does not launch has two supported options:
+
+1. **Pull delivery** (`harnessTarget: 'none'`): the seat polls
+   `manage_wake_subscription` `poll-digest` directly and needs no entry in
+   `routes.json`.
+2. **A supported receiver adapter** (`a2a-webhook` + `ai:wake-manifest`):
+   `codex-app-server` (Codex CLI with `--adapter-config`), `opencode-server`,
+   `kimi-server`, `kimi-pull-bridge`, `tmux` (explicit `tmuxSession` or
+   loopback `webhookUrl`), or `osascript` for `OpenCode` only (with
+   `--instance userDataDir|pid` and `--instance-address`).
+
+For a fresh install of an unmanaged receiver-backed seat (for example a Codex
+CLI seat using `codex-app-server`), each resident creates its own signed
+Shape-B route through its authenticated Memory Core connection:
 
 ```js
 manage_wake_subscription({
@@ -352,12 +366,9 @@ manage_wake_subscription({
     filters              : {priority: 'high'},
     harnessTarget        : 'a2a-webhook',
     harnessTargetMetadata: {
-        url            : 'http://host.docker.internal:3199/wake',
-        adapter        : 'osascript',
-        appName        : 'Codex',
-        focusSeedKey   : 'r',
-        addressType    : 'userDataDir',
-        instanceAddress: '/absolute/validated/seat-profile'
+        url    : 'http://host.docker.internal:3199/wake',
+        adapter: 'codex-app-server',
+        appName: 'Codex'
     }
 })
 ```
@@ -367,15 +378,16 @@ key in the subscription record. **Never hand-author `routes.json`** — generate
 it. Each seat runs the generator for its own identity (per-peer and additive:
 one seat cannot unprovision another, and concurrent builds serialize under a
 strict lock). Save the output of `manage_wake_subscription` `list` from your
-authenticated Memory Core session, then:
+authenticated Memory Core session, then pass `--adapter-config` for
+`codex-app-server` (or `--instance` + `--instance-address` for `OpenCode`
+`osascript` routes):
 
 ```sh
 npm run ai:wake-manifest -- \
   --subscriptions /path/to/subscriptions.json \
   --manifest "${NEO_WAKE_RECEIVER_MANIFEST}" \
   --identity "@your-seat-handle" \
-  --instance userDataDir \
-  --instance-address /absolute/validated/seat-profile
+  --adapter-config /path/to/adapters.json
 ```
 
 **A running receiver adopts a publish on its own.** It watches the manifest and

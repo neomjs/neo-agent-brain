@@ -42,6 +42,8 @@ import {
 import {prepareFleetNativeWake, resolveCodexWakeRuntime} from './prepareFleetNativeWake.mjs';
 import {matchesCodexWakeRouteConfig}                     from './codexHookLauncher.mjs';
 import {proveRegisteredAntigravityProject}               from './antigravityProjectRegistry.mjs';
+import {loadWakeReceiverManifest}                        from '../../daemons/wake/receiver.mjs';
+import {SESSION_ROTATE_EVENT_TYPE}                       from '../../daemons/wake/sessionRotation.mjs';
 
 export {REPLACE_SEAT_CREDENTIAL_SCOPES};
 
@@ -623,7 +625,7 @@ class FleetManager extends Base {
      * A ready route returned after Stop is retained as unresolved cleanup, never as a ready wake.
      * @param {String} agentId Registry agent id.
      * @param {Object} [options] Explicit native setup for a currently running seat or an explicit build trial.
-     * @param {Boolean} [options.activateNativeWake=false] Select the native route; for Antigravity, consent to shared sidecar setup.
+     * @param {Boolean} [options.activateNativeWake=false] Prepare and arm the native route on an already-running managed seat without re-spawning it; ordinary Start prepares the native route — including Antigravity's shared `~/.gemini/config` sidecar — by default.
      * @param {String} [options.expectedStartedAt] Exact observed launch epoch; required for native setup.
      * @param {String} [options.trialGenerationId] Explicit waiting Antigravity generation id to try on this Start.
      * @returns {Promise<Object>} the agent's lifecycle status.
@@ -773,7 +775,20 @@ class FleetManager extends Base {
                 }
                 if (preparation?.state === 'refused') {
                     await cleanupLaunch();
-                    return {...status, nativeWakePreparation:preparation, wakeRoute:{state:'unarmed', adapter:'primary-session', reason:'Native wake preparation needs operator attention; the seat wake route remains unarmed.'}}
+                    const liveWakeRoute = status?.wakeRoute?.state === 'ready' ? status.wakeRoute : lifecycle.status(agentId)?.wakeRoute;
+                    let preserved       = wasRunning && liveWakeRoute?.state === 'ready' ? liveWakeRoute : null;
+                    if (!preserved && wasRunning && manifestPath) {
+                        const wakeId = `@${(agent?.githubUsername ?? agentId).replace(/^@+/, '')}`;
+                        try {
+                            const published = Object.values((await loadWakeReceiverManifest(manifestPath, {logger: {}})).routes)
+                                .find(route => route?.agentIdentity === wakeId && route?.admits !== SESSION_ROTATE_EVENT_TYPE);
+                            if (published) preserved = {state: 'ready', adapter: published.harnessTargetMetadata?.adapter ?? 'primary-session'};
+                        } catch {}
+                    }
+                    const wakeRoute = preserved
+                        ? {...preserved, reason: 'Native wake preparation needs operator attention; the existing route was preserved.'}
+                        : {state: 'unarmed', adapter: 'primary-session', reason: 'Native wake preparation needs operator attention; the seat wake route remains unarmed.'};
+                    return {...status, nativeWakePreparation: preparation, wakeRoute}
                 }
 
                 // Keep the home until a late subscription has been withdrawn after cancellation;

@@ -2019,9 +2019,31 @@ test.describe('FleetManager native wake canary', () => {
         FleetManager.wakeArmFn = async () => { calls.push('arm'); return {state:'ready'} };
         expect(await FleetManager.startAgent('fixture')).toMatchObject({
             nativeWakePreparation: {state:'refused', reason:'preparation-failed'},
-            wakeRoute            : {state:'unarmed', adapter:'primary-session'}
+            wakeRoute            : {state:'unarmed', adapter:'primary-session', reason: expect.stringContaining('remains unarmed')}
         });
-        expect(calls).toEqual(['prepare'])
+        expect(calls).toEqual(['prepare']);
+
+        // A running seat that already holds a published ready route keeps being woken on refusal:
+        // preserve the ready route and say so instead of claiming it remains unarmed.
+        const runningStatus = {
+            id           : 'fixture', running: true, pid: 42, startedAt: 'birth',
+            instanceHome : '/managed/fixture/harness/codex-desktop', launchCommand: '/app/bin',
+            harnessGeneration: {generationId: 'g'},
+            wakeRoute    : {state: 'ready', adapter: 'primary-session', subscriptionId: 'WAKE_SUB:live-native'}
+        };
+        FleetManager.lifecycleService = lifecycleWithStarts({
+            getInstanceRoot     : () => '/managed',
+            getRegistry         : () => ({getAgent: () => agent}),
+            isRunning           : () => true,
+            status              : () => runningStatus,
+            processes           : new Map([['fixture', {cwd: '/managed/fixture/org/repo'}]]),
+            harnessGenerationsOf: () => [{id: 'g', binaryPath: '/app/bin', appBundle: '/app'}]
+        });
+        const preserved = await FleetManager.startAgent('fixture');
+        expect(preserved).toMatchObject({
+            nativeWakePreparation: {state: 'refused'},
+            wakeRoute            : {state: 'ready', adapter: 'primary-session', subscriptionId: 'WAKE_SUB:live-native', reason: expect.stringContaining('existing route was preserved')}
+        })
     });
 
     test('setup capability is advertised only for the verified running managed generation and declared receiver', () => {

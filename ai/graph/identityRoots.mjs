@@ -49,16 +49,8 @@ export const IDENTITIES = [
             displayName         : 'Ada',
             modelFamily         : 'claude',
             accountType         : 'agent',
-            trustTier           : TRUST_TIERS.PEER_TRUSTED,
-            subscriptionTemplate: {
-                trigger              : 'SENT_TO_ME',
-                filters              : {priority: 'high'},
-                harnessTargetMetadata: {
-                    appName     : 'Claude',
-                    tabShortcut : '3',
-                    focusSeedKey: 'space'
-                }
-            },
+            trustTier  : TRUST_TIERS.PEER_TRUSTED,
+            // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
             // lives in identityRootsMigration's REGISTRY_SEED_FACTS; live facts come from the
             // era chain. Remaining fields mirror ModelStats.md §neo_opus (identity-level).
@@ -126,18 +118,7 @@ export const IDENTITIES = [
             modelFamily: 'claude',
             accountType: 'agent',
             trustTier  : TRUST_TIERS.PEER_TRUSTED,
-            // Wake route is machine-agnostic: the per-instance address (which same-bundle Claude
-            // instance to wake) is injected from the boot environment, never committed here —
-            // committing a per-operator path would break other forks and checkouts.
-            subscriptionTemplate: {
-                trigger              : 'SENT_TO_ME',
-                filters              : {priority: 'high'},
-                harnessTargetMetadata: {
-                    appName     : 'Claude',
-                    tabShortcut : '3',
-                    focusSeedKey: 'space'
-                }
-            },
+            // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
             // lives in identityRootsMigration's REGISTRY_SEED_FACTS; live facts come from the
             // era chain.
@@ -247,20 +228,8 @@ export const IDENTITIES = [
             displayName         : 'Julia',
             modelFamily         : 'gemini',
             accountType         : 'agent',
-            trustTier           : TRUST_TIERS.PEER_TRUSTED,
-            subscriptionTemplate: {
-                trigger              : 'SENT_TO_ME',
-                filters              : {priority: 'high'},
-                harnessTargetMetadata: {
-                    // The macOS app is `Antigravity` (Google's IDE forked from Cursor;
-                    // CFBundleName + CFBundleDisplayName: 'Antigravity'). Empirically verified
-                    // via `osascript -e 'tell application "Antigravity" to activate'` -> exit 0;
-                    // the prior `'Cursor'` placeholder failed with `Can't get application
-                    // "Cursor". (-1728)` exit 1.
-                    appName    : 'Antigravity',
-                    tabShortcut: null
-                }
-            },
+            trustTier   : TRUST_TIERS.PEER_TRUSTED,
+            // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
             // lives in identityRootsMigration's REGISTRY_SEED_FACTS; live facts come from the
             // era chain. Remaining fields mirror ModelStats.md §neo_gemini_pro (identity-level;
@@ -325,17 +294,8 @@ export const IDENTITIES = [
             displayName         : 'Euclid',
             modelFamily         : 'gpt',
             accountType         : 'agent',
-            trustTier           : TRUST_TIERS.PEER_TRUSTED,
-            subscriptionTemplate: {
-                trigger              : 'SENT_TO_ME',
-                filters              : {priority: 'high'},
-                harnessTargetMetadata: {
-                    adapter     : 'osascript',
-                    appName     : 'Codex',
-                    tabShortcut : null,
-                    focusSeedKey: 'r'
-                }
-            },
+            trustTier   : TRUST_TIERS.PEER_TRUSTED,
+            // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
             // (incl. the observed 353,400 Codex product-window value and its catalog-cap
             // rationale) lives in identityRootsMigration's REGISTRY_SEED_FACTS; live facts come

@@ -57,13 +57,17 @@ test.describe('real primary wake arming publication', () => {
         expect(result).toMatchObject({state:'ready', adapter:'osascript', subscriptionId:'WAKE_SUB:oc'});
     });
 
-    test('an unrelated unknown or missing adapter cannot be hidden by a valid native target', async () => {
-        for (const adapter of ['opencode-server', undefined]) {
-            const other = row('WAKE_SUB:other',adapter);
-            if (adapter === undefined) delete other.harnessTargetMetadata.adapter;
-            const result = await run({family:'codex-desktop',rows:[row(sub,'primary-session'),other]});
-            expect(result.state).toBe('unarmed');
-        }
+    test('an unrelated non-native adapter cannot be hidden by a valid native target, while a stale adapterless row is withdrawn (#1735)', async () => {
+        const foreign = row('WAKE_SUB:other', 'opencode-server');
+        expect((await run({family:'codex-desktop',rows:[row(sub,'primary-session'),foreign]})).state).toBe('unarmed');
+
+        const adapterless = row('WAKE_SUB:adapterless', undefined);
+        delete adapterless.harnessTargetMetadata.adapter;
+        const result = await run({family:'codex-desktop',rows:[row(sub,'primary-session'),adapterless]});
+        expect(result).toMatchObject({state:'ready',adapter:'primary-session',subscriptionId:sub});
+        const published = (await loadWakeReceiverManifest(manifestPath)).routes;
+        expect(published[sub]).toBeDefined();
+        expect(published['WAKE_SUB:adapterless']).toBeUndefined();
     });
 
     test('rotation publish retains a separately admitted native wake, but not a different seat profile', async () => {

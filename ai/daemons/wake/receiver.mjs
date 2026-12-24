@@ -216,12 +216,17 @@ const STEP_WATCHDOG_INTERVAL_MS = 5 * 1000;
 /**
  * @summary Loads a 0600 route manifest without leaking signing keys into logs or state records.
  *
+ * Retired `osascript` wake routes and legacy adapterless routes are omitted with a warning naming
+ * the subscription and reason so one stale route on an upgraded host never prevents the receiver
+ * from serving healthy peers; malformed native, rotation, or active routes still fail closed.
+ *
  * @param {String} manifestPath Absolute JSON manifest path.
  * @param {Object} [options={}]
  * @param {Object} [options.fsModule=fs] Filesystem adapter (`stat`, `readFile`).
+ * @param {Object} [options.logger=console] Logger for skipped-route warnings.
  * @returns {Promise<Object>}
  */
-export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {}) {
+export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, logger = console} = {}) {
     if (!path.isAbsolute(manifestPath || '')) {
         throw new Error('Wake receiver requires an absolute manifest path');
     }
@@ -252,8 +257,32 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
         const metadata = route.harnessTargetMetadata;
         const adapter  = metadata.adapter;
 
+        if (typeof adapter !== 'string' || adapter.length === 0) {
+            delete manifest.routes[subscriptionId];
+            logger?.warn?.(`[Wake Receiver] skipping route '${subscriptionId}' (${route.agentIdentity}): harnessTargetMetadata.adapter is missing`);
+            continue;
+        }
         if (!PRODUCTION_ADAPTERS.has(adapter)) {
             throw new Error(`Wake receiver route '${subscriptionId}' has unsupported production adapter '${adapter}'`);
+        }
+        if (route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits)) {
+            throw new Error(`Wake receiver route '${subscriptionId}' admits unsupported envelope type '${route.admits}'`);
+        }
+        if (adapter === 'osascript') {
+            const admits = routeAdmits(route);
+            if (admits !== SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'OpenCode') {
+                delete manifest.routes[subscriptionId];
+                logger?.warn?.(
+                    `[Wake Receiver] skipping retired route '${subscriptionId}' (${route.agentIdentity}): ` +
+                    `cannot use osascript for ${admits} on app '${metadata.appName}'`
+                );
+                continue;
+            }
+            if (admits === SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'Claude') {
+                throw new Error(
+                    `Wake receiver route '${subscriptionId}' cannot use osascript for ${admits} on app '${metadata.appName}'`
+                );
+            }
         }
         if (
             !Number.isFinite(route.adapterConfig?.attemptTimeoutMs) ||
@@ -310,20 +339,6 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
             }
             if (!LOOPBACK_HOSTS.has(webhookUrl.hostname)) {
                 throw new Error(`Wake receiver route '${subscriptionId}' webhookUrl must stay loopback-only`);
-            }
-        }
-        if (route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits)) {
-            throw new Error(`Wake receiver route '${subscriptionId}' admits unsupported envelope type '${route.admits}'`);
-        }
-        if (adapter === 'osascript') {
-            const admits  = routeAdmits(route);
-            const allowed = admits === SESSION_ROTATE_EVENT_TYPE
-                ? metadata.appName === 'Claude'
-                : metadata.appName === 'OpenCode';
-            if (!allowed) {
-                throw new Error(
-                    `Wake receiver route '${subscriptionId}' cannot use osascript for ${admits} on app '${metadata.appName}'`
-                );
             }
         }
         // A rotation opens a fresh session for one seat: either on an instance-addressed Claude osascript
@@ -1263,7 +1278,7 @@ export async function startWakeReceiver({
     // Captured from the SAME operation that produces the manifest below, never from a later stat.
     // Statting afterwards records whatever is on disk THEN, which may already be a newer file this
     // process never loaded — and the comparison would then read "unchanged" forever.
-    const boot     = await loadManifestWithRevision(manifestPath);
+    const boot     = await loadManifestWithRevision(manifestPath, MANIFEST_READ_ATTEMPTS, logger);
     const manifest = boot.manifest;
     const state    = new WakeReceiverState({stateDir});
 
@@ -1343,7 +1358,7 @@ export async function startWakeReceiver({
      */
     const applyReload = async () => {
         try {
-            const {manifest: next, revision} = await loadManifestWithRevision(manifestPath),
+            const {manifest: next, revision} = await loadManifestWithRevision(manifestPath, MANIFEST_READ_ATTEMPTS, logger),
                   count                      = setManifest(next);
 
             servingRevision = revision;
@@ -1490,12 +1505,12 @@ async function readManifestRevision(manifestPath) {
  * @returns {Promise<{manifest:Object,revision:String}>}
  * @private
  */
-async function loadManifestWithRevision(manifestPath, attempts = MANIFEST_READ_ATTEMPTS) {
+async function loadManifestWithRevision(manifestPath, attempts = MANIFEST_READ_ATTEMPTS, logger = console) {
     let lastError = null;
 
     for (let attempt = 0; attempt < attempts; attempt++) {
         const revision = await readManifestRevision(manifestPath),
-              manifest = await loadWakeReceiverManifest(manifestPath),
+              manifest = await loadWakeReceiverManifest(manifestPath, {logger}),
               after    = await readManifestRevision(manifestPath);
 
         if (revision !== null && revision === after) {

@@ -128,21 +128,30 @@ test.describe('buildWakeReceiverManifest — route class', () => {
         expect(skipped[0].reason).toMatch(/not deliverable/i)
     });
 
-    test('reports the adapter the route will actually use, never a platform default', () => {
+    test('reports the adapter the route will actually use and withdraws adapterless subscriptions (#1735)', () => {
         const {routeSummaries} = buildWakeReceiverManifest({subscriptions: [webhookSubscription], instance: INSTANCE});
 
         // Falling back to the platform default once made the summary assert an adapter that was not
         // in the manifest — a false statement that reads as confirmation.
         expect(routeSummaries[0].adapter).toBe('osascript');
 
-        const noAdapter = buildWakeReceiverManifest({
-            subscriptions: [{
-                ...webhookSubscription,
-                harnessTargetMetadata: {...webhookSubscription.harnessTargetMetadata, adapter: undefined}
-            }]
+        const adapterless = buildWakeReceiverManifest({
+            subscriptions: [
+                webhookSubscription,
+                {
+                    ...webhookSubscription,
+                    id                   : 'WAKE_SUB:84dfc4da-0000-4000-8000-000000000099',
+                    harnessTargetMetadata: {...webhookSubscription.harnessTargetMetadata, adapter: undefined}
+                }
+            ],
+            instance: INSTANCE
         });
 
-        expect(noAdapter.routeSummaries[0].adapter).toBeNull()
+        expect(Object.keys(adapterless.manifest.routes)).toEqual([webhookSubscription.id]);
+        expect(adapterless.skipped).toEqual([expect.objectContaining({
+            subscriptionId: 'WAKE_SUB:84dfc4da-0000-4000-8000-000000000099',
+            reason        : expect.stringMatching(/adapter is missing/i)
+        })])
     });
 
     test('skips inactive records and refuses a set that yields no route at all', () => {
@@ -838,7 +847,7 @@ test.describe('runManifestBuilder — strict-lock + boot truths', () => {
             expect(published[codexSubscription.id].harnessTargetMetadata.appName).toBe('Codex');
             expect(published[retiredCodexSub.id]).toBeUndefined();
 
-            // Retired carried osascript wake routes for Codex/Antigravity/Claude are dropped cleanly during rebuild.
+            // Retired carried osascript wake routes and carried adapterless routes are dropped cleanly during rebuild.
             const cleaned = buildWakeReceiverManifest({
                 subscriptions : [webhookSubscription],
                 callerIdentity: '@neo-opus-ada',
@@ -849,11 +858,19 @@ test.describe('runManifestBuilder — strict-lock + boot truths', () => {
                         signingKey           : PEER_KEY,
                         harnessTargetMetadata: {adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', addressType: 'userDataDir', instanceAddress: '/seat/c'},
                         adapterConfig        : {attemptTimeoutMs: 10000}
+                    },
+                    'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000e0': {
+                        agentIdentity        : '@neo-opus-vega',
+                        signingKey           : PEER_KEY,
+                        harnessTargetMetadata: {appName: 'Claude', tabShortcut: '3', focusSeedKey: 'space'},
+                        adapterConfig        : {attemptTimeoutMs: 10000}
                     }
                 }
             });
             expect(Object.keys(cleaned.manifest.routes)).toEqual([webhookSubscription.id]);
             expect(cleaned.skipped.some(entry => entry.withdrewPublishedRoute && /retired for wake\/digest on app 'Codex'/.test(entry.reason))).toBe(true);
+            expect(cleaned.skipped.some(entry => entry.withdrewPublishedRoute && /adapter is missing/.test(entry.reason))).toBe(true);
+            await writeValidatedManifest({manifest: cleaned.manifest, targetPath: path.join(dir, 'cleaned.json')});
         } finally {
             await rm(dir, {force: true, recursive: true})
         }

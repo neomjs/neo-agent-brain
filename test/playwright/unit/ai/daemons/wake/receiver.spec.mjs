@@ -1,6 +1,7 @@
 import {test, expect} from '@playwright/test';
 import crypto         from 'node:crypto';
 import fs             from 'node:fs/promises';
+import http           from 'node:http';
 import net            from 'node:net';
 import os             from 'node:os';
 import path           from 'node:path';
@@ -295,24 +296,125 @@ test.describe('ai/daemons/wake/receiver', () => {
         }
     });
 
-    test('loadWakeReceiverManifest rejects retired osascript wake routes and omitted adapters, while keeping Claude rotation and OpenCode (#1735)', async () => {
-        const file = path.join(stateDir, 'retired-manifest.json');
-        for (const badMeta of [
-            {appName: 'Codex'},
-            {adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', addressType: 'userDataDir', instanceAddress: '/seat/c'},
-            {adapter: 'osascript', appName: 'Antigravity', addressType: 'userDataDir', instanceAddress: '/seat/a'},
-            {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/cl'}
-        ]) {
-            const invalid = structuredClone(manifest);
-            invalid.routes[subscriptionId].harnessTargetMetadata = badMeta;
-            await fs.writeFile(file, JSON.stringify(invalid), {mode: 0o600});
-            await expect(loadWakeReceiverManifest(file)).rejects.toThrow();
+    test('loadWakeReceiverManifest and startWakeReceiver omit retired osascript wake and adapterless routes with warnings and serve good routes (#1735)', async () => {
+        const file          = path.join(stateDir, 'mixed-retired-manifest.json');
+        const goodId        = 'WAKE_SUB:good-route';
+        const retiredId     = 'WAKE_SUB:retired-claude-wake';
+        const adapterlessId = 'WAKE_SUB:adapterless-codex';
+        const warnings      = [];
+        const testLogger    = {log() {}, warn: (...args) => warnings.push(args.join(' ')), error() {}};
+
+        const targetDeliveries = [];
+        const targetServer     = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', chunk => chunks.push(chunk));
+            req.on('end', () => {
+                targetDeliveries.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+                res.writeHead(200, {'content-type': 'application/json'});
+                res.end('{"ok":true}');
+            });
+        });
+        await new Promise(resolve => targetServer.listen(0, '127.0.0.1', resolve));
+
+        const probe = net.createServer();
+        await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+        const receiverPort = probe.address().port;
+        await new Promise(resolve => probe.close(resolve));
+
+        let started;
+        try {
+            const targetUrl = `http://127.0.0.1:${targetServer.address().port}/hook`;
+            const mixed     = {
+                schemaVersion: 1,
+                routes       : {
+                    [retiredId]: {
+                        agentIdentity        : '@neo-fable',
+                        signingKey,
+                        harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/cl'},
+                        adapterConfig        : {attemptTimeoutMs: 5000}
+                    },
+                    [adapterlessId]: {
+                        agentIdentity        : '@neo-gpt-euclid',
+                        signingKey,
+                        harnessTargetMetadata: {appName: 'Codex'},
+                        adapterConfig        : {attemptTimeoutMs: 5000}
+                    },
+                    [goodId]: {
+                        agentIdentity,
+                        signingKey,
+                        harnessTargetMetadata: {adapter: 'tmux', addressType: 'webhookUrl', instanceAddress: targetUrl},
+                        adapterConfig        : {attemptTimeoutMs: 5000}
+                    }
+                }
+            };
+            await fs.writeFile(file, JSON.stringify(mixed), {mode: 0o600});
+
+            const loaded = await loadWakeReceiverManifest(file, {logger: testLogger});
+            expect(Object.keys(loaded.routes)).toEqual([goodId]);
+            expect(warnings).toHaveLength(2);
+            expect(warnings.some(line => line.includes(retiredId) && line.includes("osascript") && line.includes("Claude"))).toBe(true);
+            expect(warnings.some(line => line.includes(adapterlessId) && line.includes('adapter is missing'))).toBe(true);
+
+            warnings.length = 0;
+            started = await startWakeReceiver({
+                manifestPath       : file,
+                stateDir           : path.join(stateDir, 'mixed-receiver-state'),
+                host               : '127.0.0.1',
+                port               : receiverPort,
+                logger             : testLogger,
+                reconcileIntervalMs: 60_000
+            });
+            expect(warnings).toHaveLength(2);
+
+            const sendSigned = async (subId, identity) => {
+                const eventId = `evt-${subId}`;
+                const body    = JSON.stringify(buildEnvelope({subscriptionId: subId, agentIdentity: identity, eventId}));
+                const sig     = crypto.createHmac('sha256', signingKey).update(body).digest('hex');
+                return fetch(`http://127.0.0.1:${receiverPort}/wake`, {
+                    method : 'POST',
+                    headers: {
+                        'content-type'              : 'application/json',
+                        'x-neo-wake-schema-version' : '1.0',
+                        'x-neo-wake-subscription-id': subId,
+                        'x-neo-wake-event-id'       : eventId,
+                        'x-neo-wake-signature'      : sig
+                    },
+                    body
+                });
+            };
+
+            expect((await sendSigned(retiredId, '@neo-fable')).status).toBe(404);
+            expect((await sendSigned(adapterlessId, '@neo-gpt-euclid')).status).toBe(404);
+            expect((await sendSigned(goodId, agentIdentity)).status).toBe(202);
+            await started.drain();
+            expect(targetDeliveries).toHaveLength(1);
+            expect(targetDeliveries[0].subscriptionId).toBe(goodId);
+
+            // Claude rotation stays allowed; broken rotation or native routes still fail closed.
+            const claudeRot = structuredClone(manifest);
+            claudeRot.routes[subscriptionId].admits = 'session/rotate';
+            claudeRot.routes[subscriptionId].harnessTargetMetadata = {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/cl'};
+            await fs.writeFile(file, JSON.stringify(claudeRot), {mode: 0o600});
+            expect(await loadWakeReceiverManifest(file, {logger: testLogger})).toEqual(claudeRot);
+
+            const badRot = structuredClone(claudeRot);
+            badRot.routes[subscriptionId].harnessTargetMetadata.appName = 'Codex';
+            await fs.writeFile(file, JSON.stringify(badRot), {mode: 0o600});
+            await expect(loadWakeReceiverManifest(file, {logger: testLogger})).rejects.toThrow(/cannot use osascript for session\/rotate/);
+
+            const badNative = structuredClone(manifest);
+            badNative.routes[subscriptionId].harnessTargetMetadata = {adapter: 'primary-session'};
+            await fs.writeFile(file, JSON.stringify(badNative), {mode: 0o600});
+            await expect(loadWakeReceiverManifest(file, {logger: testLogger})).rejects.toThrow(/invalid primary-session admission/);
+        } finally {
+            await started?.stopWatchingManifest?.();
+            if (started?.server) {
+                started.server.closeAllConnections?.();
+                await new Promise(resolve => started.server.close(resolve));
+            }
+            targetServer.closeAllConnections?.();
+            await new Promise(resolve => targetServer.close(resolve));
         }
-        const claudeRot = structuredClone(manifest);
-        claudeRot.routes[subscriptionId].admits = 'session/rotate';
-        claudeRot.routes[subscriptionId].harnessTargetMetadata = {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/cl'};
-        await fs.writeFile(file, JSON.stringify(claudeRot), {mode: 0o600});
-        expect(await loadWakeReceiverManifest(file)).toEqual(claudeRot);
     });
 
     test('a completed accept is reported to the liveness hook, and a refused request is not (#841)', async () => {
