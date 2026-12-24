@@ -356,6 +356,11 @@ class GraphService extends Base {
     }
 
     /**
+     * Settles once the last scene read asked for so far has ended.
+     * @member {Promise<undefined>} sceneQueue=Promise.resolve()
+     */
+    sceneQueue = Promise.resolve()
+    /**
      * The scene reads that have not ended, by viewer and budget.
      * @member {Map<String, Promise<Object>>} sceneReads=new Map()
      */
@@ -1629,13 +1634,17 @@ class GraphService extends Base {
             rlsUserId    = resolveRlsUserId(this.db?.storage?.RequestContextService),
             key          = JSON.stringify([rlsUserId, budget]);
 
-        if (!sceneReads.has(key)) {
-            sceneReads.set(key, Promise.allSettled([...sceneReads.values()])
-                .then(() => this.buildSceneGraph(budget, rlsUserId))
-                .finally(() => sceneReads.delete(key)))
+        let read = sceneReads.get(key);
+
+        if (!read) {
+            read = this.sceneQueue.then(() => this.buildSceneGraph(budget, rlsUserId)).finally(() => sceneReads.delete(key));
+
+            // the end of the read without its answer: a waiting read must not keep an earlier scene in memory
+            this.sceneQueue = read.then(() => {}, () => {});
+            sceneReads.set(key, read)
         }
 
-        return sceneReads.get(key)
+        return read
     }
 
     /**

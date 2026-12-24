@@ -20,6 +20,8 @@ import                                    'neo.mjs/src/manager/Instance.mjs';
 import SQLite                        from '../../../../../../ai/graph/storage/SQLite.mjs';
 import fs                            from 'fs-extra';
 import os                            from 'node:os';
+import v8                            from 'node:v8';
+import vm                            from 'node:vm';
 import path                          from 'path';
 import Ajv                           from 'ajv';
 import * as yaml                     from 'js-yaml';
@@ -196,6 +198,39 @@ test.describe('GraphService.readSceneGraph — the whole graph one viewer may se
             expect(answers[2].nodes.ids).toContain('other-y');
             expect(answers[2].nodes.ids).not.toContain('own-x');
             expect(passes, 'one read ends before the next one starts').toEqual(['Nodes', 'Edges', 'Nodes', 'Edges', 'Nodes', 'Edges'])
+        });
+
+        test('a finished scene is free as soon as its caller lets go of it, while other reads still wait', async () => {
+            v8.setFlagsFromString('--expose-gc');
+
+            const
+                gc    = vm.runInNewContext('gc'),
+                build = GraphService.buildSceneGraph;
+
+            let release;
+
+            // the second read stays open until the test has looked
+            GraphService.buildSceneGraph = async function(budget, ...args) {
+                budget.maxNodes === 2 && await new Promise(resolve => release = resolve);
+                return build.call(this, budget, ...args)
+            };
+
+            try {
+                const
+                    first  = GraphService.readSceneGraph().then(answer => new WeakRef(answer)),
+                    others = [GraphService.readSceneGraph({maxNodes: 2}), GraphService.readSceneGraph({maxNodes: 3})],
+                    scene  = await first;
+
+                await new Promise(resolve => setTimeout(resolve, 10));
+                gc();
+
+                expect(scene.deref(), 'nobody holds the first scene').toBeUndefined();
+
+                release();
+                expect((await Promise.all(others)).map(answer => answer.nodes.ids.length)).toEqual([2, 3])
+            } finally {
+                delete GraphService.buildSceneGraph
+            }
         });
 
         test('a failed read fails for its own callers: the waiting viewer is served and the next call reads again', async () => {
