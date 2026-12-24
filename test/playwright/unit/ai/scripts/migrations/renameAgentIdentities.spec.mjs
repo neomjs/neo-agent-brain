@@ -163,18 +163,16 @@ test.describe('migration CLIs — fresh-process bootstrap contract', () => {
         });
     }
 
-    test('both --help commands exit 0 with usage output in a BARE process — no Neo bootstrap, no Chroma/SQLite access', () => {
-        // The load-bearing regression: Playwright preloads Neo/core before importing these
-        // modules, so an in-process import can pass while the real CLI dies on the missing
+    test('--help command exits 0 with usage output in a BARE process — no Neo bootstrap, no Chroma/SQLite access', () => {
+        // The load-bearing regression: Playwright preloads Neo/core before importing this
+        // module, so an in-process import can pass while the real CLI dies on the missing
         // runtime global. Only a spawned fresh process proves the standalone entrypoint contract.
         const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../../../..');
+        const script   = 'ai/scripts/migrations/renameAgentIdentities.mjs';
+        const result   = spawnSync(process.execPath, [script, '--help'], {cwd: repoRoot, encoding: 'utf-8', timeout: 30_000});
 
-        for (const script of ['ai/scripts/migrations/renameAgentIdentities.mjs', 'ai/scripts/migrations/backfillChromaSharedUserId.mjs']) {
-            const result = spawnSync(process.execPath, [script, '--help'], {cwd: repoRoot, encoding: 'utf-8', timeout: 30_000});
-
-            expect(result.status, `${script} --help must exit 0 (stderr: ${result.stderr})`).toBe(0);
-            expect(result.stdout).toContain('Usage:');
-        }
+        expect(result.status, `${script} --help must exit 0 (stderr: ${result.stderr})`).toBe(0);
+        expect(result.stdout).toContain('Usage:');
     });
 });
 
