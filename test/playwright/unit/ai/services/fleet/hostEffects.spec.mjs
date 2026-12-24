@@ -35,6 +35,8 @@ import {
     withReceipt,
     withVerification
 } from '../../../../../../ai/services/fleet/setupRunRecord.mjs';
+import {normalizeAmbientPath, setupToolDirs} from '../../../../../../ai/services/fleet/ambientPath.mjs';
+import {createDefaultReaders}                from '../../../../../../ai/services/fleet/probePlacement.mjs';
 
 // Real filesystem under a temp root (modes are the point of AC-4); the command runner and the clock are fakes.
 
@@ -642,4 +644,45 @@ test.describe('hostEffects', () => {
         expect(refusedRoster.receipt.reason).toMatch(/symbolic link/);
         await expect(fs.access(path.join(root, 'config', 'roster-sym.env'))).rejects.toThrow();
     });
+});
+
+test.describe('the default runner, as the terminal wizard and the app use it (#2551)', () => {
+    const BARE = '/usr/bin:/bin:/usr/sbin:/sbin'; // what macOS hands an app from the Dock
+
+    test('the placement readers understand what it resolves: real commands, real answers', async () => {
+        const readers = createDefaultReaders({run: createHost().run});
+
+        expect((await readers.statfs()).rootFreeBytes).toBeGreaterThan(0);
+        expect((await readers.swap()).swapUsedBytes).toBeGreaterThanOrEqual(0);
+        expect(Array.isArray(await readers.hostUse())).toBe(true)
+    });
+
+    test('with macOS\'s bare PATH it finds a tool in the folders people install to', async () => {
+        const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-setup-tools-'));
+
+        for (const dir of ['.docker/bin', '.orbstack/bin', '.lmstudio/bin']) {
+            const tool = `neo-test-${dir.slice(1, 4)}`;
+
+            await fs.mkdir(path.join(homeDir, dir), {recursive: true});
+            await fs.writeFile(path.join(homeDir, dir, tool), '#!/bin/sh\necho "found $1"\n', {mode: 0o755});
+
+            expect((await createHost({env: {PATH: BARE}, homeDir}).run(tool, ['me'])).stdout).toBe('found me\n')
+        }
+
+        await expect(createHost({env: {PATH: BARE}, homeDir}).run('neo-test-nowhere', [])).rejects.toThrow('ENOENT')
+    });
+
+    test('a PATH with folders of its own reaches the command unchanged, and so does the rest of the environment', async () => {
+        const {stdout} = await createHost({env: {NEO_TEST_WORD: 'kept', PATH: '/custom/bin:/usr/bin:/bin'}, homeDir: '/home/somebody'}).run('/usr/bin/env', []);
+
+        expect(stdout.split('\n')).toEqual(expect.arrayContaining(['NEO_TEST_WORD=kept', 'PATH=/custom/bin:/usr/bin:/bin']))
+    });
+
+    test('the rule: each missing folder once and last, behind the organism\'s own', () => {
+        expect(normalizeAmbientPath(BARE)).toBe(`${BARE}:/opt/homebrew/bin:/usr/local/bin`);
+        expect(normalizeAmbientPath(`/app/shims:/usr/local/bin:${BARE}`)).toBe(`/app/shims:/usr/local/bin:${BARE}:/opt/homebrew/bin`);
+        expect(normalizeAmbientPath('/bin')).toBe('/bin');
+        expect(normalizeAmbientPath('')).toBe('');
+        expect(setupToolDirs('/Users/somebody')).toEqual(['/opt/homebrew/bin', '/usr/local/bin', '/Users/somebody/.docker/bin', '/Users/somebody/.orbstack/bin', '/Users/somebody/.lmstudio/bin'])
+    })
 });

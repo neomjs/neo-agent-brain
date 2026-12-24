@@ -728,11 +728,17 @@ export function partitionProcessInventory(text) {
  * instruments the ticket measured, one each; every entry may throw, and the probe turns a throw into
  * an `uncertainty` entry and an incomplete budget.
  * @param {Object}   [options]
- * @param {Function} [options.run]      `(file, args) => Promise<String>` returning stdout.
+ * @param {Function} [options.run]      `(file, args)`, resolving what the command printed: as `{stdout}`, the setup host's
+ *                                      runner ({@link module:ai/services/fleet/hostEffects.createHost}), or as text.
  * @param {String}   [options.hostType] `os.type()` override for tests.
  * @returns {Object}
  */
-export function createDefaultReaders({run = defaultRun, hostType = os.type()} = {}) {
+export function createDefaultReaders({run: runner = defaultRun, hostType = os.type()} = {}) {
+    const run = async (file, args) => {
+        const answer = await runner(file, args);
+        return answer?.stdout ?? answer
+    };
+
     return {
         totalmem: () => os.totalmem(),
         cores   : () => os.cpus().length,
