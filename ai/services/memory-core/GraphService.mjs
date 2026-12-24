@@ -13,6 +13,7 @@ import fsExtra                                 from 'fs-extra';
 import {isDeepStrictEqual}                     from 'node:util';
 import {normalizeNodeDescription, projectNode} from './nodeProjection.mjs';
 import {LEGACY_RAW_MEMORY_NODE_LABEL}          from './helpers/rawMemoryGraphIdentity.mjs';
+import {toSceneColumns}                        from './helpers/sceneColumns.mjs';
 import {
     ANCHORED_ISSUE_EDGE_TYPES,
     MESSAGE_ID_PREFIX,
@@ -353,6 +354,12 @@ class GraphService extends Base {
          */
         singleton: true
     }
+
+    /**
+     * The scene reads that have not ended, by viewer and budget.
+     * @member {Map<String, Promise<Object>>} sceneReads=new Map()
+     */
+    sceneReads = new Map()
 
     /**
      * Initializes the SQLite Database and Native Edge database structures.
@@ -1583,6 +1590,10 @@ class GraphService extends Base {
      * plane's other requests share this thread. So the read is not one atomic snapshot: a row written while
      * it runs may or may not be in the scene.
      *
+     * A read holds the whole graph while it runs, so only one runs at a time: calls of one viewer with one
+     * budget share it, and a read that differs waits for the ones before it. No answer outlives its read.
+     * Callers that share get one object, so they must not change it.
+     *
      * Only the durable store enumerates the whole graph, so without it the read throws rather than
      * answer the process cache as the graph.
      *
@@ -1609,6 +1620,32 @@ class GraphService extends Base {
      * @returns {Promise<Object>} `{kinds, types, actors, states, activitySources, nodes, edges, counts, budget, truncated}`.
      */
     async readSceneGraph({maxNodes = 250000, maxEdges = 500000} = {}) {
+        const
+            {sceneReads} = this,
+            budget       = {
+                maxNodes: Number.isFinite(maxNodes) && maxNodes > 0 ? Math.floor(maxNodes) : 250000,
+                maxEdges: Number.isFinite(maxEdges) && maxEdges > 0 ? Math.floor(maxEdges) : 500000
+            },
+            rlsUserId    = resolveRlsUserId(this.db?.storage?.RequestContextService),
+            key          = JSON.stringify([rlsUserId, budget]);
+
+        if (!sceneReads.has(key)) {
+            sceneReads.set(key, Promise.allSettled([...sceneReads.values()])
+                .then(() => this.buildSceneGraph(budget, rlsUserId))
+                .finally(() => sceneReads.delete(key)))
+        }
+
+        return sceneReads.get(key)
+    }
+
+    /**
+     * @summary One pass over the tables for one viewer, the read behind {@link GraphService#readSceneGraph}.
+     * @param {Object} budget `{maxNodes, maxEdges}`.
+     * @param {String|null} rlsUserId The viewer, resolved while its request was bound.
+     * @returns {Promise<Object>} The columnar answer.
+     * @private
+     */
+    async buildSceneGraph(budget, rlsUserId) {
         const sqlite = this.db?.storage?.db;
 
         if (!sqlite) {
@@ -1616,11 +1653,6 @@ class GraphService extends Base {
         }
 
         const
-            budget    = {
-                maxNodes: Number.isFinite(maxNodes) && maxNodes > 0 ? Math.floor(maxNodes) : 250000,
-                maxEdges: Number.isFinite(maxEdges) && maxEdges > 0 ? Math.floor(maxEdges) : 500000
-            },
-            rlsUserId = resolveRlsUserId(this.db.storage.RequestContextService),
             rlsArgs   = [rlsUserId, rlsUserId == null ? null : `@${rlsUserId}`],
             rlsClause = `(user_id = ? OR user_id = ? OR user_id IS NULL
                           OR json_extract(data, '$.properties.sharedEntity') = 1
@@ -1693,68 +1725,7 @@ class GraphService extends Base {
             }
         });
 
-        let nodes = [...visible.values()],
-            edges = [...links.keys()].sort().map(key => links.get(key));
-
-        if (nodes.length > budget.maxNodes) {
-            const byId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-
-            nodes = nodes
-                .sort((a, b) => (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0) || byId(a, b))
-                .slice(0, budget.maxNodes)
-                .sort(byId);
-
-            const kept = new Set(nodes.map(node => node.id));
-
-            edges = edges.filter(edge => kept.has(edge.source) && kept.has(edge.target))
-        }
-
-        edges = edges.slice(0, budget.maxEdges);
-
-        const
-            dictionary = () => {
-                const list = [], index = new Map();
-
-                return {list, code: value => index.get(value) ?? (index.set(value, list.length), list.push(value) - 1)}
-            },
-            kinds      = dictionary(),
-            types      = dictionary(),
-            actors     = dictionary(),
-            states     = dictionary(),
-            position   = new Map(nodes.map((node, index) => [node.id, index])),
-            flat       = new Array(edges.length * 3),
-            linked     = new Set();
-
-        edges.forEach(({source, target, type}, index) => {
-            flat[index * 3]     = position.get(source);
-            flat[index * 3 + 1] = position.get(target);
-            flat[index * 3 + 2] = types.code(type);
-            linked.add(source).add(target)
-        });
-
-        return {
-            kinds          : kinds.list,
-            types          : types.list,
-            actors         : actors.list,
-            states         : states.list,
-            activitySources: Object.fromEntries(Object.entries(sources).map(([kind, field]) => [kind, {field, sourceCapturedAt: null}])),
-            nodes          : {
-                ids            : nodes.map(node => node.id),
-                kinds          : nodes.map(node => kinds.code(node.kind)),
-                labels         : nodes.map(node => node.label),
-                authoredBy     : nodes.map(node => node.authoredBy === null ? -1 : actors.code(node.authoredBy)),
-                assignedTo     : nodes.map(node => node.assignedTo === null ? null : node.assignedTo.map(actors.code)),
-                memoryOf       : nodes.map(node => node.memoryOf === null ? -1 : actors.code(node.memoryOf)),
-                state          : nodes.map(node => node.state === null ? -1 : states.code(node.state)),
-                gravityWell    : nodes.map(node => node.gravityWell),
-                strategicWeight: nodes.map(node => node.strategicWeight),
-                lastActivityAt : nodes.map(node => node.lastActivityAt)
-            },
-            edges    : flat,
-            counts   : {nodes: nodes.length, edges: edges.length, unlinked: nodes.length - linked.size},
-            budget,
-            truncated: {nodes: nodes.length < visible.size, edges: edges.length < links.size}
-        };
+        return toSceneColumns({budget, degree, links, sources, visible})
     }
 
     /**
