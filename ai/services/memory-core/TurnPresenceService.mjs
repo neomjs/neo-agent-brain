@@ -101,6 +101,7 @@ class TurnPresenceService extends Base {
      * @param {Object} [options.capacity] The seat's plan-capacity reading, stored apart from the turn
      * interval ({@link TurnPresenceService#getCapacity}): it lands even when the event itself is a
      * no-op, and a malformed reading refuses the whole call before anything is written.
+     * @param {String|Date|Number} [options.capacityRecoveryAt] A host-witnessed successful turn at this instant; capacity-only action, no liveness interval mutation.
      * @param {String|Date|Number} [options.now=new Date()] Clock override for tests.
      * @returns {Object} Persisted turn-presence payload.
      */
@@ -113,6 +114,7 @@ class TurnPresenceService extends Base {
         wakeSubmitNonce,
         writerKey,
         capacity,
+        capacityRecoveryAt,
         now = new Date()
     } = {}) {
         GraphService.requireDb('TurnPresenceService.recordTurnPresence');
@@ -147,8 +149,16 @@ class TurnPresenceService extends Base {
 
         // Validated before any write, stored before the no-op exit: a reading describes the seat's plan,
         // not this turn, so a progress or terminal event that finds no open interval still delivers it.
-        if (action === 'capacity' && capacity == null) {
-            throw new Error('A capacity-only event requires a capacity reading.');
+        if (capacityRecoveryAt !== undefined && (action !== 'capacity' || capacity != null)) {
+            throw new Error('A capacity recovery is a capacity-only event, not a simultaneous quota observation.');
+        }
+        if (action === 'capacity' && capacity == null && capacityRecoveryAt === undefined) {
+            throw new Error('A capacity-only event requires a capacity reading or a witnessed recovery.');
+        }
+        if (capacityRecoveryAt !== undefined) {
+            const recovery = this._coerceDate(capacityRecoveryAt);
+            if (recovery.getTime() > nowDate.getTime()) throw new Error('Capacity recovery cannot be in the future.');
+            this._recoverSeatQuota(agentIdentity, recovery, true);
         }
         if (capacity !== undefined && capacity !== null) {
             this._writeCapacity(agentIdentity, this._normalizeCapacity(capacity, nowDate), nowDate);
@@ -467,9 +477,9 @@ class TurnPresenceService extends Base {
      * @param {Date} nowDate
      * @protected
      */
-    _recoverSeatQuota(agentIdentity, nowDate) {
-        const current = this._findCapacity(agentIdentity);
-        if (!current?.windows?.some(window => window.percentUsed >= 100) && !current?.quotaRecoveredAt) return;
+    _recoverSeatQuota(agentIdentity, nowDate, witnessed = false) {
+        const current = this._findCapacity(agentIdentity) || {};
+        if (!witnessed && !current.windows?.some(window => window.percentUsed >= 100) && !current.quotaRecoveredAt) return;
         const now = nowDate.toISOString();
         if (current.quotaRecoveredAt && Date.parse(current.quotaRecoveredAt) >= nowDate.getTime()) return;
 
@@ -479,8 +489,11 @@ class TurnPresenceService extends Base {
             name       : `SeatCapacity ${agentIdentity}`,
             description: 'Newest plan-capacity windows a seat reported: percent used, reset instant, observation time.',
             properties : {
+                agentIdentity,
+                userId:normalizeUserId(agentIdentity),
+                sharedEntity:false,
                 ...current,
-                windows: current.windows.filter(window => window.kind !== 'seat-quota' ||
+                windows: (current.windows || []).filter(window => window.kind !== 'seat-quota' ||
                     Date.parse(window.observedAt) > nowDate.getTime()),
                 quotaRecoveredAt: now,
                 updatedAt       : now

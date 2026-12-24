@@ -64,6 +64,7 @@ import {
     WAKE_DIGEST_EVENT_TYPE
 } from './sessionRotation.mjs';
 import {TERMINAL_STATES, WakeReceiverState}                      from './receiverState.mjs';
+import {startFleetNativeWakePump}                                from './fleetNativeWakePump.mjs';
 import {observePrimaryWakeSelection}                             from './primaryWakeSelection.mjs';
 import {readPrivateWakeJson as readPrivate, readNativeWakeOptIn} from './nativeWakeEnrollment.mjs';
 export {enrollNativeWake, readNativeWakeOptIn}                                  from './nativeWakeEnrollment.mjs';
@@ -88,7 +89,7 @@ function failureName(error) {
     return String(error?.code ?? error?.name ?? typeof error)
 }
 
-function statePathFor(stateDir, seat) {
+export function statePathFor(stateDir, seat) {
     if (!absolute(stateDir) || !/^@[a-z0-9][a-z0-9-]*$/.test(seat)) throw new Error('Invalid receiver seat');
     return path.join(stateDir, 'primary-sessions', seat.slice(1) + '.json')
 }
@@ -895,7 +896,7 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
         if (!pointer || !isKey(pointer.recordKey)) return;
         const sessionState = await readPrimarySessionWake({statePath}).catch(() => null);
         if (!await urgentSlotReady(sessionState?.urgentInflight)) return;
-        const anchor = await state.read(pointer.recordKey).catch(() => null);
+        const anchor  = await state.read(pointer.recordKey).catch(() => null);
         const planned = await planUncommittedUrgentTurn(pointer, anchor);
         if (!planned) return;
         const nextAnchorKey = planned.anchorRecord.recordKey,
@@ -1079,39 +1080,9 @@ export async function drainFleetPrimaryWakeRecord({state,stateDir,manifestPath,s
 }
 
 /**
- * @summary Owns native Codex dispatch in the host Fleet process. Antigravity's App sidecar
- * independently consumes its requests. An inactive host reads only its enrollment directory.
- * @returns {{stop:Function}} Stops scheduling and waits for an in-flight pass.
+ * @summary Host-owned Codex wake dispatch and independent, read-only native quota observation.
+ * Antigravity dispatch remains solely with the App sidecar.
  */
-export function startFleetPrimaryWakePump({manifestPath,verifyCodexRoute = async () => false,intervalMs=5000,logger=console,drainRecord=drainFleetPrimaryWakeRecord}) {
-    let timer, stopped=false, running=Promise.resolve();
-    async function tick() {
-        try {
-            const dir     = path.join(path.dirname(manifestPath),'primary-session-seats');
-            const entries = await fs.readdir(dir).catch(error => { if(error.code==='ENOENT') return []; throw error });
-            if (entries.length) {
-                const manifest = await readPrivate(manifestPath);
-                for (const [subscriptionId,route] of Object.entries(manifest?.routes ?? {})) {
-                    const config = route?.adapterConfig?.primarySession;
-                    if (config?.family !== 'codex-desktop' || route.harnessTargetMetadata?.adapter !== 'primary-session' ||
-                        routeAdmits(route) !== WAKE_DIGEST_EVENT_TYPE) continue;
-                    try {
-                        const enrollment = await readNativeWakeOptIn({manifestPath,agentId:config.agentId,family:config.family});
-                        if (!enrollment) continue;
-                        const stateDir = enrollment.stateDir, state=new WakeReceiverState({stateDir});
-                        await drainRecord({state,stateDir,manifestPath,subscriptionId,route,verifyCodexRoute})
-                    } catch (error) {
-                        logger.warn?.(`Native wake route ${subscriptionId} could not reconcile (${failureName(error)}); its signed record remains pending.`)
-                    }
-                }
-            }
-        } catch (error) { logger.warn?.(`Native wake pass could not reconcile a seat (${failureName(error)}); signed records remain pending.`) }
-        if (!stopped) schedule(intervalMs)
-    }
-    function schedule(delay) {
-        timer=setTimeout(() => { running=tick() },delay);
-        timer.unref?.()
-    }
-    schedule(0);
-    return {stop: async () => { stopped=true; clearTimeout(timer); await running }}
+export function startFleetPrimaryWakePump({drainRecord=drainFleetPrimaryWakeRecord,verifyCodexRoute=async()=>false,...options}) {
+    return startFleetNativeWakePump({...options,drainRecord,verifyCodexRoute,failureName})
 }

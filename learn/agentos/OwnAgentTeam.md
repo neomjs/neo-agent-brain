@@ -658,6 +658,15 @@ rejection. Capacity-only reports do not mint/refresh a turn interval or include 
 provider error text. A known hard-quota reset stays usable until its boundary; it is
 seat-local and is not copied into another seat's account pool.
 
+The native Codex Desktop and Antigravity observers use the host Fleet's existing
+native-wake enrollment and live managed Start proof. Only the current admitted root
+is read; a bounded stable transcript tail supplies provider-authored error evidence.
+A complete root turn with an actual subsequent model response can retire a witnessed
+hard rejection, without changing its turn presence or operator sleep. The host writes
+only normalized capacity data using the seat's own proved Memory Core binding.
+Unenrolled seats and missing, ambiguous or unstamped provider records remain unknown;
+an unknown record never guesses a reset or sends a wake.
+
 A Claude operator who knows the fixed subscription reset may set the optional
 `seat.claudeWeeklyReset` leaf (per-seat local AiConfig overlay or that seat's
 `NEO_SEAT_CLAUDE_WEEKLY_RESET` environment) to an explicit wall-clock rule such as

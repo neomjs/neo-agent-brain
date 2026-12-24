@@ -83,6 +83,7 @@ import {createPlaneWakeIdentitiesReader,
         createPlaneWakeObservationsReader}                               from './planeWakeIdentitiesReader.mjs';
 import {createCapacityThrottleReader}     from './capacityThrottleState.mjs';
 import {createFleetWakeSseConsumer}       from './fleetWakeSseConsumer.mjs';
+import {createFleetNativeQuotaObserver}   from './fleetNativeQuotaObserver.mjs';
 import {startFleetPrimaryWakePump}        from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {createHostWhoIsOnlineReader}      from './hostWhoIsOnlineReader.mjs';
 import {createPlaneWhoIsOnlineReader}     from './planeWhoIsOnlineReader.mjs';
@@ -1003,7 +1004,8 @@ async function boot() {
 
         if (FleetManager.wakeStateOptions.wakeReceiverManifestPath) {
             nativeWakePump = startFleetPrimaryWakePump({manifestPath:FleetManager.wakeStateOptions.wakeReceiverManifestPath,
-                verifyCodexRoute:(config, resident) => FleetManager.verifyCodexWakeRoute(config, resident)})
+                verifyCodexRoute:(config, resident) => FleetManager.verifyCodexWakeRoute(config, resident),
+                observeQuota:createFleetNativeQuotaObserver({fleet:FleetManager})})
         }
 
         const bridgeState = await settleFleetBridge({
