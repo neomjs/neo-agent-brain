@@ -909,7 +909,27 @@ test.describe('fleetCockpitStatus - Body-side cockpit DTO contract', () => {
 
         const unwired = createFleetCockpitStatus({agents: [{id: 'ada'}]});
         expect(unwired.harnessGenerations).toBeNull();
-        expect(unwired.rows[0]).toMatchObject({harnessGeneration: null, selectedHarnessGeneration: null, harnessUpdateAvailable: false})
+        expect(unwired.rows[0]).toMatchObject({harnessGeneration: null, selectedHarnessGeneration: null, pendingTrialGeneration: null, harnessUpdateAvailable: false});
+
+        // Antigravity seat running proven build with a waiting unproven build carries pendingTrialGeneration without setting harnessUpdateAvailable
+        const pendingTrial = {id: 'b'.repeat(64), shortVersion: '2.41.0', buildVersion: '2410'},
+              proven       = {generationId: 'a'.repeat(64), shortVersion: '2.38.0', buildVersion: '2380'},
+              agSnapshot   = createFleetCockpitStatus({
+                  agents       : [{id: 'julia', harnessType: 'antigravity'}],
+                  runtimeStatus: [{
+                      agentId                  : 'julia',
+                      state                    : 'running',
+                      running                  : true,
+                      harnessGeneration        : {family: 'antigravity', ...proven},
+                      selectedHarnessGeneration: proven,
+                      pendingTrialGeneration   : pendingTrial
+                  }]
+              });
+        expect(agSnapshot.rows[0]).toMatchObject({
+            selectedHarnessGeneration: proven,
+            pendingTrialGeneration   : pendingTrial,
+            harnessUpdateAvailable   : false
+        })
     });
 
     test('hoists per-seat sleep state from presenceStatus and defaults to null when awake or unwired (#2433)', () => {

@@ -149,7 +149,8 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                       ? laneOf(laneByLogin.get(publicAgent.githubUsername), {githubForge: !gitlab})
                       : null,
                   harnessGeneration         = runtime?.running && runtime?.harnessGeneration ? runtime.harnessGeneration : null,
-                  selectedHarnessGeneration = runtime?.selectedHarnessGeneration ?? null
+                  selectedHarnessGeneration = runtime?.selectedHarnessGeneration ?? null,
+                  pendingTrialGeneration    = runtime?.pendingTrialGeneration ?? null
 
             return {
                 id            : agentId,
@@ -229,6 +230,7 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                 launchAdmission       : runtime?.launchAdmission ?? null,
                 harnessGeneration,
                 selectedHarnessGeneration,
+                pendingTrialGeneration,
                 harnessUpdateAvailable: Boolean(
                     harnessGeneration?.generationId &&
                     selectedHarnessGeneration?.generationId &&

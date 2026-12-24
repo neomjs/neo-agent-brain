@@ -2459,7 +2459,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
         }
     });
 
-    test('a binding retry pins only the newest proven generation it was granted, and only its context validates a build other than the selected one', async () => {
+    test('normal Antigravity Start selects the newest proven build, explicit trialGenerationId pins only a waiting build, and binding retry stays pinned to newest proven (#2410)', async () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-generation-retry-')), origWarn = console.warn;
         install({agents: {seat: agentDef('seat', {harnessType: 'antigravity', metadata: {}})}});
         console.warn = () => {};
@@ -2493,18 +2493,34 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
                     harnessBindingRefusal: {family: 'antigravity', generationId, code}}),
                 retry   = FleetLifecycleService.harnessBindingRetry(refusal(ids.newer, 'route-mismatch'));
 
+            // AC-1: normal Start takes newest proven when both proven and unproven exist
+            const normalContext = await FleetLifecycleService.resolveAntigravityStartContext(agent);
+            expect(normalContext.capability.harnessGeneration.generationId).toBe(ids.proven);
+            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: normalContext})).resolves.toBe(normalContext.capability);
+
+            // AC-2: explicit trialGenerationId selects the waiting unproven build; forged shallow copy is refused
+            const trialContext = await FleetLifecycleService.resolveAntigravityStartContext(agent, null, {trialGenerationId: ids.newer});
+            expect(trialContext.capability.harnessGeneration.generationId).toBe(ids.newer);
+            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: trialContext})).resolves.toBe(trialContext.capability);
+            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: {...trialContext}}), 'the same pin outside the granted trial context is not the selected build')
+                .rejects.toThrow('the Antigravity runtime proof does not match its selected binary and profile context');
+
+            // AC-3: proven or gone trialGenerationId refuses with generation-not-waiting
+            await expect(FleetLifecycleService.resolveAntigravityStartContext(agent, null, {trialGenerationId: ids.proven}))
+                .rejects.toMatchObject({code: 'generation-not-waiting'});
+            await expect(FleetLifecycleService.resolveAntigravityStartContext(agent, null, {trialGenerationId: 'f'.repeat(64)}))
+                .rejects.toMatchObject({code: 'generation-not-waiting'});
+
+            // Binding retry semantics remain unchanged
             expect(retry).toEqual({family: 'antigravity', refusedGenerationId: ids.newer, code: 'route-mismatch', weight: 'late', generationId: ids.proven});
             expect(FleetLifecycleService.harnessBindingRetry(refusal(ids.newer, 'listener-unproven')).weight).toBe('early');
             expect(FleetLifecycleService.harnessBindingRetry(refusal(ids.newer, 'canceled')), 'a Stop counts against no build').toBeNull();
             expect(FleetLifecycleService.harnessBindingRetry(refusal(ids.proven, 'route-mismatch')), 'a proven build\'s refusal is not the build\'s').toBeNull();
             expect(FleetLifecycleService.harnessBindingRetry(Object.assign(new Error('x'), {code: 'ANTIGRAVITY_BINDING_FAILED'})), 'no refusal, no retry').toBeNull();
 
-            const context = await FleetLifecycleService.resolveAntigravityStartContext(agent, retry);
-
-            expect(context.capability.harnessGeneration.generationId).toBe(ids.proven);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: context})).resolves.toBe(context.capability);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: {...context}}), 'the same pin outside the retry is not the selected build')
-                .rejects.toThrow('the Antigravity runtime proof does not match its selected binary and profile context');
+            const retryContext = await FleetLifecycleService.resolveAntigravityStartContext(agent, retry);
+            expect(retryContext.capability.harnessGeneration.generationId).toBe(ids.proven);
+            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: retryContext})).resolves.toBe(retryContext.capability);
             await expect(FleetLifecycleService.resolveAntigravityStartContext(agent, {...retry}), 'a retry this service did not grant pins nothing')
                 .rejects.toThrow('a binding retry pins only the newest proven generation it was granted');
 

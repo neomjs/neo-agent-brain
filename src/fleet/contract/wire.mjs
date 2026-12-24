@@ -354,3 +354,71 @@ export function inspectFleetWireResponse(envelope, offer = createFleetWireOffer(
 
     return {ok: true}
 }
+
+/**
+ * @summary Parses a non-string `startAgent` Fleet wire request against closed parameter shapes:
+ * either an explicit Antigravity build trial `{agentId, trialGenerationId}` or native wake setup
+ * `{agentId, activateNativeWake: true, expectedStartedAt}`. Rejects unknown keys or bad values.
+ * @param {*} request Wire params value (non-string).
+ * @returns {{ok: true, agentId: String, options: Object}|{status: 'rejected', reason: String}}
+ */
+export function parseStartAgentWireRequest(request) {
+    if (!isRecord(request) || typeof request.agentId !== 'string' || !request.agentId.trim()) {
+        return {status: 'rejected', reason: 'The start request is invalid.'}
+    }
+
+    const keys = Object.keys(request).sort().join(',');
+
+    if (keys === 'agentId,trialGenerationId') {
+        if (typeof request.trialGenerationId !== 'string' || !request.trialGenerationId.trim()) {
+            return {status: 'rejected', reason: 'The trial start request is invalid.'}
+        }
+
+        return {ok: true, agentId: request.agentId, options: {trialGenerationId: request.trialGenerationId}}
+    }
+
+    if (keys !== 'activateNativeWake,agentId,expectedStartedAt' || request.activateNativeWake !== true ||
+        typeof request.expectedStartedAt !== 'string' || !Number.isFinite(Date.parse(request.expectedStartedAt))) {
+        return {status: 'rejected', reason: 'The native wake setup request is invalid.'}
+    }
+
+    return {ok: true, agentId: request.agentId, options: {activateNativeWake: true, expectedStartedAt: request.expectedStartedAt}}
+}
+
+/**
+ * @summary Parses a non-string `restartAgent` Fleet wire request against closed parameter shapes:
+ * `{agentId}` plus one or both of `expectedRuntimeGeneration` (64-hex) and `trialGenerationId`
+ * (non-empty string). Rejects bare `{agentId}`, unknown keys, or invalid values.
+ * @param {*} request Wire params value (non-string).
+ * @returns {{ok: true, agentId: String, options: Object}|{status: 'rejected', reason: String}}
+ */
+export function parseRestartAgentWireRequest(request) {
+    if (!isRecord(request) || typeof request.agentId !== 'string' || !request.agentId.trim()) {
+        return {status: 'rejected', reason: 'The runtime restart request is invalid.'}
+    }
+
+    const
+        allowed = new Set(['agentId', 'expectedRuntimeGeneration', 'trialGenerationId']),
+        keys    = Object.keys(request),
+        options = {};
+
+    if (keys.length < 2 || keys.some(key => !allowed.has(key))) {
+        return {status: 'rejected', reason: 'The runtime restart request is invalid.'}
+    }
+
+    if (Object.hasOwn(request, 'expectedRuntimeGeneration')) {
+        if (typeof request.expectedRuntimeGeneration !== 'string' || !/^[a-f0-9]{64}$/.test(request.expectedRuntimeGeneration)) {
+            return {status: 'rejected', reason: 'The runtime restart request is invalid.'}
+        }
+        options.expectedRuntimeGeneration = request.expectedRuntimeGeneration
+    }
+
+    if (Object.hasOwn(request, 'trialGenerationId')) {
+        if (typeof request.trialGenerationId !== 'string' || !request.trialGenerationId.trim()) {
+            return {status: 'rejected', reason: 'The runtime restart request is invalid.'}
+        }
+        options.trialGenerationId = request.trialGenerationId
+    }
+
+    return {ok: true, agentId: request.agentId, options}
+}

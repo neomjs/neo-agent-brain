@@ -26,6 +26,7 @@ import {
 }                                                                                    from './seatGitIdentity.mjs';
 import {readSeatModelCatalog}                                    from './seatModelCatalog.mjs';
 import {startAgentProvisioned}                                   from './startAgentProvisioned.mjs';
+import {assertWaitingTrialGeneration}                            from './harnessGeneration.mjs';
 import {createSeatHarnessProjector, summarizeHarnessGenerations} from './wireFleetHarnessAcquisition.mjs';
 import {readInstalledRuntimeGeneration, readRuntimeGeneration}   from './runtimeGeneration.mjs';
 import {REPLACE_SEAT_CREDENTIAL_SCOPES}                          from '../../../src/fleet/contract/wire.mjs';
@@ -622,13 +623,15 @@ class FleetManager extends Base {
      * operator's Skip ({@link skipAgentDependencies}) ends only the attempt's dependency install.
      * A ready route returned after Stop is retained as unresolved cleanup, never as a ready wake.
      * @param {String} agentId Registry agent id.
-     * @param {Object} [options] Explicit native setup for a currently running seat.
+     * @param {Object} [options] Explicit native setup for a currently running seat or an explicit build trial.
      * @param {Boolean} [options.activateNativeWake=false] Select the native route; for Antigravity, consent to shared sidecar setup.
      * @param {String} [options.expectedStartedAt] Exact observed launch epoch; required for native setup.
+     * @param {String} [options.trialGenerationId] Explicit waiting Antigravity generation id to try on this Start.
      * @returns {Promise<Object>} the agent's lifecycle status.
      */
-    async startAgent(agentId, {activateNativeWake = false, expectedStartedAt = null} = {}) {
+    async startAgent(agentId, {activateNativeWake = false, expectedStartedAt = null, trialGenerationId} = {}) {
         this.assertStartPermitted('startAgent', agentId);
+        if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle: this.getLifecycleService(), agentId, trialGenerationId, caller: 'FleetManager.startAgent'});
 
         const lifecycle            = this.getLifecycleService(),
               startSignal          = lifecycle.beginStart(agentId),
@@ -647,6 +650,7 @@ class FleetManager extends Base {
                 const participation = await this.seatParticipation(agentId);
                 startSignal.throwIfAborted();
                 this.assertStartPermitted('startAgent', agentId, participation);
+                if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: 'FleetManager.startAgent'});
                 const options = this.wakeStateOptions || {}, wasRunning = lifecycle.isRunning?.(agentId) === true;
                 if (activateNativeWake) {
                     const live = lifecycle.status(agentId);
@@ -708,8 +712,7 @@ class FleetManager extends Base {
                         admissionMark,
                         prepareNativeWake,
                         wakeBinding             : managed && declared && family === 'codex-desktop' ? {manifestPath, stateDir} : null,
-                        startSignal,
-                        agentId
+                        startSignal, agentId, ...(trialGenerationId !== undefined ? {trialGenerationId} : {})
                     });
                 } catch (error) {
                     await cleanupLaunch();
@@ -918,7 +921,7 @@ class FleetManager extends Base {
             try {
                 rotationRoute = await this.getRotationArmFn()({
                     agent, startSignal, instanceHome: status?.instanceHome, planeBase: this.planeBase,
-                    receiverBase: options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
+                    receiverBase  : options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
                     primarySession: agent?.harnessType === 'antigravity' ? primarySession : null,
                     tenantService, routeClass: 'rotation'
                 })
@@ -1239,11 +1242,12 @@ class FleetManager extends Base {
      * @param {String} agentId Registry agent id.
      * @param {Object} [options]
      * @param {String} [options.expectedRuntimeGeneration] Exact installed/next-Start identity the operator selected.
+     * @param {String} [options.trialGenerationId] Explicit waiting Antigravity generation id to try on the new Start.
      * @returns {Promise<Object>} the agent's lifecycle status (see {@link startAgent}).
      */
-    async restartAgent(agentId, {expectedRuntimeGeneration} = {}) {
+    async restartAgent(agentId, {expectedRuntimeGeneration, trialGenerationId} = {}) {
         this.assertStartPermitted('restartAgent', agentId, await this.seatParticipation(agentId));
-        this.assertRuntimeRestartTarget(expectedRuntimeGeneration);
+        this.assertStartTargets('restartAgent', agentId, {expectedRuntimeGeneration, trialGenerationId});
 
         const stopped = await this.stopAgent(agentId);
 
@@ -1251,23 +1255,25 @@ class FleetManager extends Base {
             throw new Error(`FleetManager.restartAgent: cleanup failed for agent '${agentId}'; refusing to spawn a replacement over ambiguous residual processes.`);
         }
 
-        this.assertRuntimeRestartTarget(expectedRuntimeGeneration);
-        return this.startAgent(agentId);
+        this.assertStartTargets('restartAgent', agentId, {expectedRuntimeGeneration, trialGenerationId});
+        return this.startAgent(agentId, trialGenerationId !== undefined ? {trialGenerationId} : undefined);
     }
 
     /**
-     * @summary Refuses an exact runtime promise before Stop and revalidates it before the new Start.
-     * @param {String} [expected] Installed runtime identity chosen by the operator; omitted for ordinary restart.
+     * @summary Refuses an exact runtime or waiting-trial target before Stop/Start and revalidates before Start.
+     * @param {String} method The refusing verb (`startAgent` or `restartAgent`).
+     * @param {String} agentId Registry agent id.
+     * @param {Object} [targets]
+     * @param {String} [targets.expectedRuntimeGeneration] Installed runtime identity chosen by the operator.
+     * @param {String} [targets.trialGenerationId] Waiting Antigravity generation id chosen by the operator.
      */
-    assertRuntimeRestartTarget(expected) {
-        if (expected === undefined) return;
-        const next      = this.getLifecycleService().installedRuntime?.generation;
-        const installed = next ? readInstalledRuntimeGeneration({directory: path.dirname(next.directory)}) : null;
-        if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected) || next?.id !== expected ||
-            installed?.state !== 'observed' || installed.id !== expected) {
-            throw Object.assign(new Error('FleetManager.restartAgent: the runtime target changed or is not verified; review it before restarting.'),
-                {code: 'runtime-target-changed'});
+    assertStartTargets(method, agentId, {expectedRuntimeGeneration, trialGenerationId} = {}) {
+        const lifecycle = this.getLifecycleService(), next = lifecycle.installedRuntime?.generation;
+        if (expectedRuntimeGeneration !== undefined) {
+            const installed = next ? readInstalledRuntimeGeneration({directory: path.dirname(next.directory)}) : null;
+            if (typeof expectedRuntimeGeneration !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRuntimeGeneration) || next?.id !== expectedRuntimeGeneration || installed?.state !== 'observed' || installed.id !== expectedRuntimeGeneration) throw Object.assign(new Error('FleetManager.restartAgent: the runtime target changed or is not verified; review it before restarting.'), {code: 'runtime-target-changed'})
         }
+        if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: `FleetManager.${method}`})
     }
 
     /**

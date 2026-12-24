@@ -394,6 +394,7 @@ async function provisionAgent({
     readParticipation = null,
     tenantService = null,
     admissionMark = null,
+    trialGenerationId = null,
     startSignal,
     instanceRoot,
     agentosRuntimeRoot,
@@ -495,8 +496,13 @@ async function provisionAgent({
 
     // A family that starts from harness generations admits a new installed build here, before anything reads the
     // harness (the catalog, the capability proof) or touches the checkout; one with no admitted build refuses here.
-    await lifecycleService.resolveHarnessGeneration(agent.harnessType);
-    startSignal.throwIfAborted();
+    // An explicit Antigravity build trial resolves its waiting build directly rather than bootstrapping.
+    const explicitTrial = retry === null && trialGenerationId !== null;
+
+    if (!explicitTrial || agent.harnessType !== 'antigravity') {
+        await lifecycleService.resolveHarnessGeneration(agent.harnessType);
+        startSignal.throwIfAborted()
+    }
 
     // Resolve Antigravity's selected native build, profile environment, and registry before credential reads or
     // checkout effects. The profile probe remains a closed-seat gate below, before any managed file is touched.
@@ -508,7 +514,9 @@ async function provisionAgent({
         }
 
         antigravityStartContext = validAntigravityStartContext(
-            await lifecycleService.resolveAntigravityStartContext(agent, retry)
+            explicitTrial
+                ? await lifecycleService.resolveAntigravityStartContext(agent, null, {trialGenerationId})
+                : await lifecycleService.resolveAntigravityStartContext(agent, retry)
         );
         startSignal.throwIfAborted()
     }

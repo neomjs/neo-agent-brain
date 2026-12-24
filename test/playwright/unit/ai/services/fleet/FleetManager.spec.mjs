@@ -3960,5 +3960,78 @@ test.describe('FleetManager & FleetLifecycleService harness generation wire summ
         });
         // Managed siblings remain unaffected.
         expect(after.grace.selectedHarnessGeneration).toMatchObject({generationId: newId, shortVersion: '18.35363.2'})
+    });
+
+    test('startAgent and restartAgent enforce waiting trialGenerationId before stopping or starting, and project pendingTrialGeneration (#2410)', async () => {
+        const
+            provenId  = 'a'.repeat(64),
+            waitingId = 'b'.repeat(64),
+            goneId    = 'f'.repeat(64);
+        let generations = [
+            {id: waitingId, shortVersion: '2.41.0', buildVersion: '2410', binaryPath: '/ag/2410'},
+            {id: provenId,  shortVersion: '2.38.0', buildVersion: '2380', binaryPath: '/ag/2380', provenAt: '2026-12-10T00:00:00.000Z'}
+        ];
+        const
+            provisions = [],
+            stops      = [],
+            agent      = {id: 'julia', harnessType: 'antigravity', githubUsername: 'neo-gemini-julia', launchOwner: 'fleet', metadata: {}};
+
+        FleetLifecycleService.registry                  = {listAgents: () => [agent], getAgent: () => agent, getDefinition: () => agent};
+        FleetLifecycleService.harnessGenerationOptIns   = {antigravity: true};
+        FleetLifecycleService.harnessGenerationStore    = {list: () => generations, readLedger: () => ({version: 1, admitted: [], rejected: []})};
+        FleetLifecycleService.processes.set('julia', {
+            state            : 'running', pid: 4040, startedAt: '2026-12-24T01:00:00.000Z',
+            harnessGeneration: {family: 'antigravity', generationId: provenId, shortVersion: '2.38.0', buildVersion: '2380'}
+        });
+        const
+            origStop        = FleetManager.stopAgent.bind(FleetManager),
+            origManagedRoot = FleetManager.managedRoot,
+            origProvision   = FleetManager.provisionAndStartFn;
+
+        FleetManager.managedRoot         = '/tmp/test-managed-root';
+        FleetManager.stopAgent           = async id => { stops.push(id); return {success: true, id, state: 'stopped'} };
+        FleetManager.provisionAndStartFn = async opts => {
+            provisions.push(opts.trialGenerationId ?? null);
+            return {id: opts.agentId, state: 'running', running: true, pid: 4041, startedAt: '2026-12-24T02:00:00.000Z'}
+        };
+
+        try {
+            // AC-4: seat row projects proven selectedHarnessGeneration + waiting pendingTrialGeneration
+            const runtimeRow = FleetManager.fleetRuntimeStatus().find(row => row.agentId === 'julia');
+            expect(runtimeRow.selectedHarnessGeneration).toEqual({generationId: provenId, shortVersion: '2.38.0', buildVersion: '2380'});
+            expect(runtimeRow.pendingTrialGeneration).toEqual({id: waitingId, shortVersion: '2.41.0', buildVersion: '2410'});
+            const cockpitBefore = createFleetCockpitStatus({agents: [agent], runtimeStatus: FleetManager.fleetRuntimeStatus()});
+            expect(cockpitBefore.rows[0].pendingTrialGeneration).toEqual({id: waitingId, shortVersion: '2.41.0', buildVersion: '2410'});
+
+            // AC-3: proven or gone trialGenerationId refuses before stop or provision
+            for (const staleId of [provenId, goneId]) {
+                await expect(FleetManager.startAgent('julia', {trialGenerationId: staleId})).rejects.toMatchObject({code: 'generation-not-waiting'});
+                await expect(FleetManager.restartAgent('julia', {trialGenerationId: staleId})).rejects.toMatchObject({code: 'generation-not-waiting'});
+            }
+            expect(stops).toEqual([]);
+            expect(provisions).toEqual([]);
+
+            // AC-2: waiting trialGenerationId passes through startAgent and restartAgent
+            await FleetManager.startAgent('julia', {trialGenerationId: waitingId});
+            await FleetManager.restartAgent('julia', {trialGenerationId: waitingId});
+            expect(stops).toEqual(['julia']);
+            expect(provisions).toEqual([waitingId, waitingId]);
+
+            // Race: if the build stops waiting during stopAgent, restartAgent refuses before spawning
+            FleetManager.stopAgent = async id => {
+                stops.push(id);
+                generations = [generations[1]];
+                return {success: true, id, state: 'stopped'}
+            };
+            await expect(FleetManager.restartAgent('julia', {trialGenerationId: waitingId})).rejects.toMatchObject({code: 'generation-not-waiting'});
+            expect(provisions).toHaveLength(2);
+            expect(FleetManager.fleetRuntimeStatus().find(row => row.agentId === 'julia').pendingTrialGeneration).toBeUndefined();
+            const cockpitAfter = createFleetCockpitStatus({agents: [agent], runtimeStatus: FleetManager.fleetRuntimeStatus()});
+            expect(cockpitAfter.rows[0].pendingTrialGeneration).toBeNull()
+        } finally {
+            FleetManager.stopAgent           = origStop;
+            FleetManager.managedRoot         = origManagedRoot;
+            FleetManager.provisionAndStartFn = origProvision
+        }
     })
 });
