@@ -3,11 +3,62 @@
  * @summary Pure projection of one viewer's graph rows into the columnar answer of `get_graph_scene`.
  */
 
+const
+    EPHEMERAL_KINDS = new Set([
+        'AGENT_TURN_PRESENCE',
+        'COMMUNITY_ACTIVITY',
+        'MESSAGE',
+        'OPERATOR_PRESENCE',
+        'SEAT_SLEEP',
+        'WAKE_SUBSCRIPTION'
+    ]),
+    MESSAGE_ROUTING_TYPES = new Set([
+        'DELIVERED_TO',
+        'IN_REPLY_TO',
+        'SENT_BY',
+        'SENT_TO'
+    ]),
+    compareCodeUnits = (a, b) => a < b ? -1 : a > b ? 1 : 0,
+    byId             = (a, b) => compareCodeUnits(a.id, b.id),
+    byEdgeKey        = (a, b) =>
+        compareCodeUnits(a.source, b.source) ||
+        compareCodeUnits(a.target, b.target) ||
+        compareCodeUnits(a.type ?? '', b.type ?? '');
+
+/**
+ * @summary Assigns a truncation priority tier to a scene edge so structural knowledge edges survive before
+ * ephemeral messaging fan-out when `edges.length > budget.maxEdges`.
+ *
+ * Tier 0: neither endpoint is an ephemeral messaging/telemetry kind (structural & knowledge spine).
+ * Tier 1: one ephemeral endpoint linked by a non-routing cross-reference (e.g. `TAGGED_CONCEPT`, `REFERENCES_TICKET`).
+ * Tier 2: pure mailbox routing (`DELIVERED_TO`, `SENT_TO`, `SENT_BY`, `IN_REPLY_TO`) or ephemeral-to-ephemeral edges.
+ * @param {Object} edge
+ * @param {Map<String, Object>} visible Visible nodes by id.
+ * @returns {Number} Priority tier (`0`, `1`, or `2`; lower is kept first).
+ */
+function edgePriorityTier(edge, visible) {
+    const
+        sourceEphemeral = EPHEMERAL_KINDS.has(visible.get(edge.source)?.kind),
+        targetEphemeral = EPHEMERAL_KINDS.has(visible.get(edge.target)?.kind);
+
+    if (!sourceEphemeral && !targetEphemeral) {
+        return 0
+    }
+
+    if (sourceEphemeral && targetEphemeral) {
+        return 2
+    }
+
+    return MESSAGE_ROUTING_TYPES.has(edge.type) ? 2 : 1
+}
+
 /**
  * @summary Cuts the rows to the budget and writes them as columns.
  *
  * The shape and what each column means stand on {@link Neo.ai.services.memory-core.GraphService#readSceneGraph},
- * which reads the rows. The dictionaries are built from the kept rows only.
+ * which reads the rows. The dictionaries are built from the kept rows only. When `edges` exceeds
+ * `budget.maxEdges`, structural edges are kept ahead of ephemeral message fan-out (ranked by endpoint degree
+ * within each tier), then re-sorted lexicographically so output remains byte-deterministic.
  * @param {Object} options
  * @param {Object} options.budget `{maxNodes, maxEdges}`.
  * @param {Map<String, Number>} options.degree Visible edges per node id.
@@ -18,11 +69,9 @@
  */
 export function toSceneColumns({budget, degree, links, sources, visible}) {
     let nodes = [...visible.values()],
-        edges = [...links.keys()].sort().map(key => links.get(key));
+        edges = [...links.values()];
 
     if (nodes.length > budget.maxNodes) {
-        const byId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-
         nodes = nodes
             .sort((a, b) => (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0) || byId(a, b))
             .slice(0, budget.maxNodes)
@@ -33,7 +82,19 @@ export function toSceneColumns({budget, degree, links, sources, visible}) {
         edges = edges.filter(edge => kept.has(edge.source) && kept.has(edge.target))
     }
 
-    edges = edges.slice(0, budget.maxEdges);
+    if (edges.length > budget.maxEdges) {
+        edges = edges
+            .map(edge => ({
+                deg : (degree.get(edge.source) ?? 0) + (degree.get(edge.target) ?? 0),
+                edge,
+                tier: edgePriorityTier(edge, visible)
+            }))
+            .sort((a, b) => a.tier - b.tier || b.deg - a.deg || byEdgeKey(a.edge, b.edge))
+            .slice(0, budget.maxEdges)
+            .map(entry => entry.edge)
+    }
+
+    edges.sort(byEdgeKey);
 
     const
         dictionary = () => {
