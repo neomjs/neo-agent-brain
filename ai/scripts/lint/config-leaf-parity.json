@@ -575,6 +575,7 @@
         "publicUrl",
         "remRunStateDir",
         "seat",
+        "seat.claudeWeeklyReset",
         "seat.operatorPresencePath",
         "seat.planeBase",
         "seat.planeBearer",

@@ -473,6 +473,63 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
         expect(shown()).toEqual([['weekly', 12, '2026-06-25T19:00:00.000Z'], ['five-hour', 40, null]]);
     });
 
+    test('capacity-only hard quota writes do not mint or refresh any turn, hold to a witnessed reset, and expire', async () => {
+        const observedAt = '2026-06-19T05:00:00.000Z',
+              resetsAt   = '2026-06-25T19:00:00.000Z',
+              report     = {action: 'capacity', capacity: {
+                  observedAt, source: 'codex-rate-limit-observer',
+                  windows: [{kind: 'seat-quota', percentUsed: 100, resetsAt}]
+              }, now: observedAt},
+              inputSchema = buildZodSchema(memoryCoreOpenApi, recordTurnPresenceOp);
+
+        expect(inputSchema.parse(report)).toMatchObject(report);
+        const first = await asAgent(() => TurnPresenceService.recordTurnPresence(report));
+        expect(turnPresenceOutputSchema.parse(first)).toMatchObject({status: 'recorded', action: 'capacity', agentIdentity: '@agent-turn'});
+        expect(TurnPresenceService.getFreshTurnPresence('@agent-turn', observedAt)).toBeNull();
+
+        await asAgent(() => TurnPresenceService.recordTurnPresence({action: 'start', turnId: 'running', now: observedAt}));
+        const before = TurnPresenceService.getFreshTurnPresence('@agent-turn', observedAt);
+        await asAgent(() => TurnPresenceService.recordTurnPresence({...report, now: '2026-06-19T05:15:00.000Z'}));
+        expect(TurnPresenceService.getFreshTurnPresence('@agent-turn', observedAt)).toEqual(before);
+        expect(TurnPresenceService.getCapacity('@agent-turn', '2026-06-24T05:00:00.000Z')).toMatchObject({
+            state: 'observed', windows: [{kind: 'seat-quota', percentUsed: 100, resetsAt, stale: false}]
+        });
+        expect(TurnPresenceService.getCapacity('@agent-turn', resetsAt)).toEqual({state: 'unobserved'});
+        expect(() => asAgent(() => TurnPresenceService.recordTurnPresence({action: 'capacity'}))).toThrow(/requires a capacity reading/);
+    });
+
+    test('a fresh successful turn retires only hard quota evidence, late receipts cannot re-bench it, unknown reset is not carried', async () => {
+        const report = (at, windows) => asAgent(() => TurnPresenceService.recordTurnPresence({
+            action: 'capacity', capacity: {source: 'quota-spec', observedAt: at, windows}, now: at
+        }));
+        const read = at => TurnPresenceService.getCapacity('@agent-turn', at);
+        await report('2026-06-19T05:00:00.000Z', [{kind: 'five-hour', percentUsed: 40},
+            {kind: 'seat-quota', percentUsed: 100, resetsAt: '2026-06-25T19:00:00.000Z'}]);
+        await report('2026-06-19T06:00:00.000Z', [{kind: 'seat-quota', percentUsed: 100}]);
+        expect(read('2026-06-19T06:01:00.000Z').windows.find(w => w.kind === 'seat-quota').resetsAt).toBeNull();
+
+        await asAgent(() => TurnPresenceService.recordTurnPresence({
+            action: 'terminal', terminalState: 'completed', source: 'add_memory', now: '2026-06-19T07:00:00.000Z'
+        }));
+        expect(read('2026-06-19T07:01:00.000Z').windows.map(w => w.kind)).toEqual(['five-hour']);
+        await report('2026-06-19T06:30:00.000Z', [{kind: 'seat-quota', percentUsed: 100}]);
+        expect(read('2026-06-19T07:01:00.000Z').windows.map(w => w.kind)).toEqual(['five-hour']);
+        await report('2026-06-19T08:00:00.000Z', [{kind: 'seat-quota', percentUsed: 100}]);
+        expect(read('2026-06-19T08:01:00.000Z').windows.map(w => w.kind)).toEqual(['five-hour', 'seat-quota']);
+        expect(read('2026-06-19T14:01:00.000Z').state).toBe('stale');
+    });
+
+    test('a successful turn leaves the actual measured full plan sample intact but publishes its recovery fence',async()=>{
+        const observedAt = '2026-06-19T05:00:00.000Z',now='2026-06-19T06:00:00.000Z';
+        await asAgent(()=>TurnPresenceService.recordTurnPresence({action:'capacity',now:observedAt,capacity:{
+            observedAt,windows:[{kind:'weekly',percentUsed:100,resetsAt:'2026-06-25T19:00:00.000Z'}]
+        }}));
+        await asAgent(()=>TurnPresenceService.recordTurnPresence({action:'terminal',terminalState:'completed',source:'add_memory',now}));
+        expect(TurnPresenceService.getCapacity('@agent-turn',now)).toMatchObject({
+            quotaRecoveredAt:now,windows:[{kind:'weekly',percentUsed:100,observedAt}]
+        });
+    });
+
     test('a malformed reading refuses the call before anything is written, and an account key never passes as a pool key', async () => {
         const attempt = capacity => () => asAgent(() => TurnPresenceService.recordTurnPresence({
             action: 'start',
@@ -505,6 +562,11 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
             source: 'spec'
         }));
 
+        await asAgent(() => TurnPresenceService.recordTurnPresence({action:'capacity',capacity:{
+            source:'quota-spec', windows:[{kind:'seat-quota',percentUsed:100,resetsAt:new Date(Date.now()+3600000).toISOString()}]
+        }}));
+        expect(TurnPresenceService.getCapacity('@agent-turn').windows[0].kind).toBe('seat-quota');
+
         const result = await asAgent(() => MemoryService.addMemory({
             prompt         : 'turn-presence prompt',
             decisionContext: 'turn-presence thought',
@@ -517,6 +579,7 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
         expect(node.properties.status).toBe('terminal');
         expect(node.properties.terminalState).toBe('completed');
         expect(node.properties.source).toBe('add_memory');
+        expect(TurnPresenceService.getCapacity('@agent-turn')).toEqual({state:'unobserved'});
     });
 
     test('a named event after add_memory closed its turn is a no-op: the turn stays closed (#1713)', async () => {

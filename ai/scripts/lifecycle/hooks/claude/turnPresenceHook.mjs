@@ -6,9 +6,10 @@ import {
     readHookPayload,
     recordTurnPresenceFromHook
 } from '../../../../mcp/server/memory-core/helpers/TurnPresenceHookWriter.mjs';
-import {readPlaneConfig, readSeatConfig, readTurnPresenceDeadlineMs} from '../seatConfig.mjs';
-import {isEntryModule}                                               from '../../../../services/shared/isEntryModule.mjs';
-import {findUserDataDir}                                             from './seatModelGuardHook.mjs';
+import {readClaudeWeeklyResetRule, readPlaneConfig, readSeatConfig, readTurnPresenceDeadlineMs} from '../seatConfig.mjs';
+import {isEntryModule}                                                                          from '../../../../services/shared/isEntryModule.mjs';
+import {hardQuotaCapacity, nextClaudeWeeklyReset}                                               from '../../../../daemons/wake/hardQuotaEvidence.mjs';
+import {findUserDataDir}                                                                        from './seatModelGuardHook.mjs';
 
 /**
  * @summary The key derivation's version, which prefixes every key; shared with `writerStampHook.mjs`. A changed
@@ -200,6 +201,8 @@ function resolveNote({action, hookPayload} = {}) {
  * @param {*} [options.hookPayload] Parsed Claude Code hook payload.
  * @param {String|Date|Number} [options.now] Clock override for tests.
  * @param {Object} [options.plane] Injected `{baseUrl, credential}`; read from the seat leaves when absent.
+ * @param {Function} [options.readWeeklyResetRule=readClaudeWeeklyResetRule] Operator's Claude-only weekly rule reader.
+ * @param {String} [options.timeZone] Claude's local renderer timezone for reset suffixes without an explicit zone.
  * @param {Function} [options.readSeat=readSeatConfig] Seat config reader ({@link readSeatConfig}); supplies `identity` across every path.
  * @param {Function} [options.record] Transport seam.
  * @param {Object} [options.turnStore] The session's turn ids; {@link sessionTurnStore} when absent.
@@ -216,18 +219,38 @@ export async function recordClaudeTurnPresence({
     now,
     plane,
     readSeat   = readSeatConfig,
+    readWeeklyResetRule = readClaudeWeeklyResetRule,
+    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
     record,
     turnStore  = sessionTurnStore(),
     mintTurnId = crypto.randomUUID
 } = {}) {
     const action    = resolveAction({actionArg, hookPayload}),
-          reading   = CAPACITY_ACTIONS.has(action) ? capacity === undefined ? readClaudeUsageCapacity({env, ancestry}) : capacity : null,
           sessionId = typeof hookPayload?.session_id === 'string' && hookPayload.session_id ? hookPayload.session_id : null,
           turnId    = !sessionId ? undefined : action === 'start' ? mintTurnId() : turnStore.read(sessionId) ?? undefined;
 
+    let reading = CAPACITY_ACTIONS.has(action) ? capacity === undefined ? readClaudeUsageCapacity({env, ancestry}) : capacity : null;
+    if (reading?.source === 'claude-desktop-usage-history' && reading.windows.some(window => window.kind === 'weekly' &&
+        window.percentUsed >= 100 && !window.resetsAt)) {
+        const rule = await readWeeklyResetRule(), resetsAt = nextClaudeWeeklyReset(rule, reading.observedAt);
+        if (resetsAt) reading = {...reading, windows: reading.windows.map(window =>
+            window.kind === 'weekly' && window.percentUsed >= 100 ? {...window, resetsAt} : window)};
+    }
+
+    // StopFailure names actual API errors, not conversational assistant text:
+    // https://code.claude.com/docs/en/hooks#stopfailure-input
+    // A generic rate_limit is also emitted for brief bursts; only an explicit
+    // hard-plan rejection may publish a full seat-local quota observation.
+    if (action === 'terminal' && normalizeHookEventName(hookPayload) === 'StopFailure' && hookPayload.error === 'rate_limit') {
+        const observedAt = now ?? new Date(),
+              candidates = [hookPayload.last_assistant_message, hookPayload.error_details]
+                  .map(message => hardQuotaCapacity({family: 'claude', message, observedAt, timeZone})).filter(Boolean);
+        reading = candidates.find(candidate => candidate.windows[0].resetsAt) ?? candidates[0] ?? null;
+    }
+
     // Without its session's own id a terminal event would close the seat's newest turn, which a session
     // prompted later may own, so the failed turn is left to expire instead
-    if (action === 'terminal' && !turnId) {
+    if (action === 'terminal' && !turnId && !reading) {
         return {status: 'skipped', reason: 'no turn id stored for this session, and the newest turn may be another session\'s'}
     }
 
@@ -237,8 +260,9 @@ export async function recordClaudeTurnPresence({
           seatIdentity  = sessionId ? (await readSeat())?.identity ?? null : null,
           writerKey     = seatIdentity && sessionId ? deriveWriterKey(seatIdentity, sessionId) : undefined;
 
-    const result = await recordTurnPresenceFromHook({
-        action,
+    const capacityOnly = action === 'terminal' && !turnId && Boolean(reading);
+    const result       = await recordTurnPresenceFromHook({
+        action: capacityOnly ? 'capacity' : action,
         ...(reading ? {capacity: reading} : {}),
         deadlineMs: deadlineMs ?? await readTurnPresenceDeadlineMs(ASYNC_ACTIONS.has(action) ? {async: true} : {registrationMs: SYNC_REGISTRATION_MS}),
         env,
@@ -249,7 +273,7 @@ export async function recordClaudeTurnPresence({
         source    : resolveSource({action, hookPayload}),
         ...(turnId    ? {turnId}    : {}),
         ...(writerKey ? {writerKey} : {}),
-        ...(normalizeHookEventName(hookPayload) === 'StopFailure' ? {terminalState: 'aborted'} : {}),
+        ...(!capacityOnly && normalizeHookEventName(hookPayload) === 'StopFailure' ? {terminalState: 'aborted'} : {}),
         ...(record ? {record} : {})
     });
 

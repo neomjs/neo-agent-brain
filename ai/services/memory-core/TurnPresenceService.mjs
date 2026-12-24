@@ -36,7 +36,7 @@ class TurnPresenceService extends Base {
      * @member {String[]} validActions
      * @protected
      */
-    validActions = ['start', 'progress', 'terminal']
+    validActions = ['start', 'progress', 'terminal', 'capacity']
 
     /**
      * @member {String[]} validTerminalStates
@@ -59,7 +59,7 @@ class TurnPresenceService extends Base {
      * @member {String[]} capacityWindowKinds
      * @protected
      */
-    capacityWindowKinds = ['five-hour', 'weekly', 'weekly-model']
+    capacityWindowKinds = ['five-hour', 'weekly', 'weekly-model', 'seat-quota']
 
     /**
      * Shape of a capacity reading's `poolKey`: an opaque lowercase hex hash. Matching the shape is what
@@ -86,7 +86,7 @@ class TurnPresenceService extends Base {
      * never re-open it; past its TTL its own progress still joins it, since a long tool call is the turn.
      *
      * @param {Object} options
-     * @param {'start'|'progress'|'terminal'} [options.action='start'] Event kind.
+     * @param {'start'|'progress'|'terminal'|'capacity'} [options.action='start'] Event kind. Capacity-only observations never change a turn interval.
      * @param {String} [options.turnId] Stable active-turn identifier. Optional throughout: `start`
      * mints one, `progress` and `terminal` resolve the newest active interval when it is omitted.
      * @param {'completed'|'blocked'|'aborted'|'stale'} [options.terminalState] Terminal state.
@@ -147,8 +147,14 @@ class TurnPresenceService extends Base {
 
         // Validated before any write, stored before the no-op exit: a reading describes the seat's plan,
         // not this turn, so a progress or terminal event that finds no open interval still delivers it.
+        if (action === 'capacity' && capacity == null) {
+            throw new Error('A capacity-only event requires a capacity reading.');
+        }
         if (capacity !== undefined && capacity !== null) {
             this._writeCapacity(agentIdentity, this._normalizeCapacity(capacity, nowDate), nowDate);
+        }
+        if (action === 'capacity') {
+            return {status: 'recorded', action, agentIdentity, id: this._buildCapacityId(agentIdentity)};
         }
 
         // `start` mints an interval; everything else joins an open one, the named turn or the newest. No
@@ -158,6 +164,15 @@ class TurnPresenceService extends Base {
                   : this._findNewestActiveTurn(agentIdentity, nowDate)?.turnId),
               nodeId       = targetTurnId && this._buildTurnPresenceId(agentIdentity, targetTurnId),
               current      = (nodeId && this._getTurnPresenceProperties(nodeId)) || {};
+
+        // A successful memory write is a real turn-end signal even on a beaconless
+        // deployment. A closed or missing named interval from a separate session is
+        // not a new successful turn. The recovery only retires seat-local quota
+        // evidence, not measured pool percentages or the operator's sleep record.
+        if (action === 'terminal' && terminalState === 'completed' &&
+            (source === 'add_memory' || targetTurnId && current.status === 'active')) {
+            this._recoverSeatQuota(agentIdentity, nowDate);
+        }
 
         if (!targetTurnId || (action !== 'start' && current.status === 'terminal')) {
             return {
@@ -279,15 +294,27 @@ class TurnPresenceService extends Base {
 
         const nowMs   = this._coerceDate(now).getTime(),
               staleMs = aiConfig.turnPresence.capacityStaleMs,
-              isStale = observedAt => nowMs - Date.parse(observedAt) > staleMs;
+              isStale = observedAt => nowMs - Date.parse(observedAt) > staleMs,
+              // A hard rejection with an explicit future boundary is a bounded
+              // hold, not a sampled percentage that needs refreshing every six
+              // hours. Unknown end times still age under the ordinary policy.
+              windows = props.windows.filter(window =>
+                  window.kind !== 'seat-quota' || !window.resetsAt || Date.parse(window.resetsAt) > nowMs
+              ).map(window => ({
+                  ...window,
+                  stale: !(window.kind === 'seat-quota' && window.resetsAt && Date.parse(window.resetsAt) > nowMs) &&
+                      isStale(window.observedAt)
+              }));
 
+        if (!windows.length) return {state: 'unobserved'};
         return {
-            state     : isStale(props.observedAt) ? 'stale' : 'observed',
+            state     : windows.some(window => !window.stale) ? 'observed' : 'stale',
             observedAt: props.observedAt,
             source    : props.source,
             model     : props.model   ?? null,
             poolKey   : props.poolKey ?? null,
-            windows   : props.windows.map(window => ({...window, stale: isStale(window.observedAt)}))
+            ...(props.quotaRecoveredAt ? {quotaRecoveredAt: props.quotaRecoveredAt} : {}),
+            windows
         };
     }
 
@@ -346,6 +373,10 @@ class TurnPresenceService extends Base {
                     throw new Error('Invalid capacity window: a weekly-model window must name its model.');
                 }
 
+                if (window.kind === 'seat-quota' && percentUsed !== 100) {
+                    throw new Error('A seat-quota window is an observed hard rejection, not an estimated percentage.');
+                }
+
                 return {
                     kind       : window.kind,
                     model      : window.kind === 'weekly-model' ? window.model.trim() : null,
@@ -390,12 +421,23 @@ class TurnPresenceService extends Base {
 
             if (previous && Date.parse(previous.observedAt) > Date.parse(window.observedAt)) continue;
 
-            const carriesReset = !window.resetsAt && previous?.resetsAt && Date.parse(previous.resetsAt) > Date.parse(window.observedAt);
+            if (window.kind === 'seat-quota' && current.quotaRecoveredAt &&
+                Date.parse(window.observedAt) <= Date.parse(current.quotaRecoveredAt)) continue;
+
+            // A fresh hard rejection may explicitly lack a reset after the provider
+            // moved the window; do not carry a previously guessed/obsolete boundary.
+            const carriesReset = window.kind !== 'seat-quota' && !window.resetsAt && previous?.resetsAt &&
+                Date.parse(previous.resetsAt) > Date.parse(window.observedAt);
 
             merged.set(key(window), carriesReset ? {...window, resetsAt: previous.resetsAt} : window);
         }
 
         const [newest, older] = newer ? [reading, current] : [current, reading];
+
+        // A delayed rejection from before a successful turn must not recreate
+        // the retired window or refresh the capacity observation.
+        if (reading.windows.every(window => window.kind === 'seat-quota' && current.quotaRecoveredAt &&
+            Date.parse(window.observedAt) <= Date.parse(current.quotaRecoveredAt))) return;
 
         GraphService.upsertNode({
             id         : this._buildCapacityId(agentIdentity),
@@ -404,14 +446,44 @@ class TurnPresenceService extends Base {
             description: 'Newest plan-capacity windows a seat reported: percent used, reset instant, observation time.',
             properties : {
                 agentIdentity,
-                observedAt  : newest.observedAt,
-                source      : newest.source,
-                model       : newest.model   ?? older.model   ?? null,
-                poolKey     : newest.poolKey ?? older.poolKey ?? null,
-                windows     : [...merged.values()],
+                observedAt: newest.observedAt,
+                source    : newest.source,
+                model     : newest.model   ?? older.model   ?? null,
+                poolKey   : newest.poolKey ?? older.poolKey ?? null,
+                windows   : [...merged.values()],
+                ...(current.quotaRecoveredAt ? {quotaRecoveredAt: current.quotaRecoveredAt} : {}),
                 updatedAt   : nowDate.toISOString(),
                 userId      : normalizeUserId(agentIdentity),
                 sharedEntity: false
+            }
+        });
+    }
+
+    /**
+     * @summary Retires hard-rejection windows older than a confirmed successful turn; measured percentages remain, but the prior full reading no longer proves this seat is blocked.
+     * Retain the recovery fence in the same capacity node to reject late host receipts.
+     * No new node or writes on the normal non-quota path.
+     * @param {String} agentIdentity
+     * @param {Date} nowDate
+     * @protected
+     */
+    _recoverSeatQuota(agentIdentity, nowDate) {
+        const current = this._findCapacity(agentIdentity);
+        if (!current?.windows?.some(window => window.percentUsed >= 100) && !current?.quotaRecoveredAt) return;
+        const now = nowDate.toISOString();
+        if (current.quotaRecoveredAt && Date.parse(current.quotaRecoveredAt) >= nowDate.getTime()) return;
+
+        GraphService.upsertNode({
+            id         : this._buildCapacityId(agentIdentity),
+            type       : 'SEAT_CAPACITY',
+            name       : `SeatCapacity ${agentIdentity}`,
+            description: 'Newest plan-capacity windows a seat reported: percent used, reset instant, observation time.',
+            properties : {
+                ...current,
+                windows: current.windows.filter(window => window.kind !== 'seat-quota' ||
+                    Date.parse(window.observedAt) > nowDate.getTime()),
+                quotaRecoveredAt: now,
+                updatedAt       : now
             }
         });
     }

@@ -3828,9 +3828,33 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             expect(byKind.weekly).toMatchObject({percentUsed: 91, resetsAt, observedAt: iso(T0ms - 10 * 60 * 1000)});
             expect(byKind['five-hour']).toMatchObject({percentUsed: 30});
 
-            // The terse answer does not pay for the read.
+            // The terse answer projects only sparse active holds, never raw pool diagnostics.
             const terse = await WakeSubscriptionService.whoIsOnline({now: new Date(T0)});
             expect(terse.pools).toBeUndefined();
+        });
+
+        test('terse hard-quota roster is sparse, retains known reset past sample freshness, and does not exhaust pool peers', async () => {
+            const TurnPresenceService = (await import('../../../../../../ai/services/memory-core/TurnPresenceService.mjs')).default,
+                  asSeat              = (id, fn) => RequestContextService.run({userId: normalizeUserId(id), agentIdentityNodeId: id}, fn),
+                  reset               = iso(T0ms + 6 * 24 * 60 * 60 * 1000),
+                  poolKey             = '1'.repeat(32),
+                  report              = (id, observedAt, windows) => asSeat(id, () => TurnPresenceService.recordTurnPresence({
+                      action: 'capacity', capacity: {observedAt, source: 'quota-spec', poolKey, windows}, now: observedAt
+                  }));
+
+            ['@neo-hard-q', '@neo-unknown-q', '@neo-healthy-q'].forEach(id => seedAgent(id));
+            await report('@neo-hard-q', iso(T0ms - 24 * 60 * 60 * 1000), [{kind: 'seat-quota', percentUsed: 100, resetsAt: reset}]);
+            await report('@neo-unknown-q', iso(T0ms - 10 * 60 * 1000), [{kind: 'seat-quota', percentUsed: 100}]);
+            await report('@neo-healthy-q', iso(T0ms - 5 * 60 * 1000), [{kind: 'weekly', percentUsed: 10}]);
+            const terse   = await WakeSubscriptionService.whoIsOnline({now: T0ms}),
+                  verbose = await WakeSubscriptionService.whoIsOnline({verbose: true, now: T0ms});
+            expect(terse.rateLimited).toEqual({'@neo-hard-q': reset, '@neo-unknown-q': 'unknown-reset'});
+            expect(verbose.rateLimited).toEqual(terse.rateLimited);
+            expect(terse.asleep?.['@neo-hard-q']).toBeUndefined();
+            expect(verbose.pools[poolKey].windows.map(w => w.kind)).toEqual(['weekly']);
+            expect(terse.pools).toBeUndefined();
+            const future = await WakeSubscriptionService.whoIsOnline({now: Date.parse(reset)});
+            expect(future.rateLimited).toBeUndefined();
         });
 
         test('the throttle reader gives each member its pool\'s newest windows: one exhausted week binds the plan, nothing crosses a pool or a capped model', async () => {

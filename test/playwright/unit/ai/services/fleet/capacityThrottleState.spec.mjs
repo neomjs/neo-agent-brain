@@ -4,7 +4,8 @@ import {
     createCapacityThrottleReader,
     exhaustedUntil,
     exhaustedUntilOf,
-    throttleStateFromCapacity
+    throttleStateFromCapacity,
+    withPoolWindows
 } from '../../../../../../ai/services/fleet/capacityThrottleState.mjs';
 import {readFleetThrottleStateSnapshot} from '../../../../../../ai/services/fleet/fleetThrottleStateAdapter.mjs';
 
@@ -71,6 +72,27 @@ test.describe('capacityThrottleState', () => {
 
         expect(exhaustedUntilOf(presence, NOW)).toEqual({'@neo-out': Date.parse(AHEAD), '@neo-pooled': Date.parse(AHEAD)});
         for (const answer of [null, {}, {agents: []}]) expect(exhaustedUntilOf(answer, NOW)).toEqual({})
+    });
+
+    test('a hard rejection names only its seat; it never becomes a pooled or invented reset', () => {
+        const quota = window('seat-quota', 100, {resetsAt: AHEAD});
+        const peer  = reading([window('weekly', 30)], {poolKey: 'p'});
+        expect(exhaustedUntil(reading([quota]), NOW)).toBe(Date.parse(AHEAD));
+        expect(exhaustedUntil(reading([quota]), Date.parse(AHEAD))).toBe(null);
+        expect(throttleStateFromCapacity(withPoolWindows(peer, {windows: [quota]}), NOW)).toBe('none');
+        // A seat-only rejection does not re-prove an old account membership.
+        const hard = reading([window('weekly', 20, {stale: true}), window('seat-quota', 100)]);
+        expect(exhaustedUntil(withPoolWindows(hard, {windows: [window('weekly',100,{resetsAt:AHEAD})]}), NOW)).toBe(null);
+        expect(throttleStateFromCapacity(hard, NOW)).toBe('rate-limited');
+    });
+
+    test('success invalidates an older full window for this seat without inventing a lower measured percentage',()=>{
+        const full = window('weekly',100,{resetsAt:AHEAD}), seat=reading([full],{quotaRecoveredAt:'2026-06-19T11:45:00.000Z'});
+        expect(exhaustedUntil(seat,NOW)).toBeNull();
+        expect(throttleStateFromCapacity(seat,NOW)).toBe('unknown');
+        expect(seat.windows[0].percentUsed).toBe(100);
+        const peerNewer = window('weekly',100,{resetsAt:AHEAD,observedAt:'2026-06-19T11:50:00.000Z'});
+        expect(exhaustedUntil(withPoolWindows(seat,{windows:[peerNewer]}),NOW)).toBe(Date.parse(AHEAD));
     });
 
     test('the adapter gets one verdict per registered seat from a single presence read per snapshot', async () => {

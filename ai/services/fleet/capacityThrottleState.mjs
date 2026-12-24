@@ -3,7 +3,7 @@
  * @summary The throttle axis's producer: the verdict a seat's plan-capacity reading supports.
  *
  * A seat is `rate-limited` while a window that binds it sits at 100 %: the 5-hour window, the weekly
- * all-models window, or a weekly window that caps the model the seat runs. It is `none` below that.
+ * all-models window, or a weekly window that caps the model the seat runs, or a seat-local hard quota rejection. It is `none` below that.
  * It is `unknown` when the reading is unobserved or stale, or when no binding window is still
  * current, because a percent observed before its window reset says nothing about now. The reading is
  * the one `who_is_online` projects per seat, with its pool's newest windows (`pools`), so the axis
@@ -34,6 +34,8 @@ function bindingWindows(capacity, now) {
 
     return capacity.windows.filter(window =>
         !window.stale &&
+        !(window.percentUsed >= 100 && capacity.quotaRecoveredAt &&
+            Date.parse(window.observedAt) <= Date.parse(capacity.quotaRecoveredAt)) &&
         (!window.resetsAt || Date.parse(window.resetsAt) > nowMs) &&
         (window.kind !== 'weekly-model' || (seatModel !== '' && seatModel.includes(String(window.model).toLowerCase())))
     )
@@ -109,12 +111,13 @@ export function exhaustedUntilOf(presence, now = Date.now()) {
  * @returns {Object|undefined}
  */
 export function withPoolWindows(capacity, pool) {
-    if (capacity?.state !== 'observed' || !pool?.windows?.length) return capacity;
+    if (capacity?.state !== 'observed' || !pool?.windows?.length ||
+        !capacity.windows?.some(window => window.kind !== 'seat-quota' && !window.stale)) return capacity;
 
     const key     = window => `${window.kind}:${window.model ?? ''}`,
           windows = new Map(capacity.windows.map(window => [key(window), window]));
 
-    pool.windows.forEach(window => windows.set(key(window), window));
+    pool.windows.filter(window => window.kind !== 'seat-quota').forEach(window => windows.set(key(window), window));
 
     return {...capacity, windows: [...windows.values()]}
 }

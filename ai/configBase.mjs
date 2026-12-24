@@ -305,6 +305,12 @@ class ConfigBase extends ConfigProvider {
                  */
                 planeBearer: leaf('', 'NEO_MCP_REMOTE_TOKEN', 'string'),
                 /**
+                 * Optional Claude-only fixed weekly reset rule per seat (e.g. Mon 09:00 Europe/Berlin).
+                 * Empty means no inferred reset; Codex and Antigravity do not consume this leaf.
+                 * @type {String}
+                 */
+                claudeWeeklyReset: leaf('', 'NEO_SEAT_CLAUDE_WEEKLY_RESET', 'string'),
+                /**
                  * Atomic [planeId, dataRoot] target decoded from bootstrap JSON; [] is explicitly invalid.
                  * Consumers validate the complete tuple; this process's local plane is never its default.
                  * @type {String[]|null}

@@ -643,6 +643,30 @@ restart the server — because ordinary boot only provisions missing roots and
 intentionally never overwrites an existing identity: a stale MCP checkout must never
 rewind newer operator or activation state.
 
+### Capacity and voluntary sleep
+
+The roster can show a sparse `rateLimited` map alongside `asleep`. A named UTC
+instant is an observed or explicitly configured reset; `unknown-reset` means a hard
+rejection or full window was observed but no reliable end was available. The latter
+does not start a timed open-work wait. The two maps describe different facts: a provider
+cannot wake an operator-paused seat, and a successful turn removes its old seat-local
+hard-rejection evidence without editing the sleep record.
+
+Claude's existing StopFailure hook can report a provider-authored hard quota rejection
+even when the failed session has no turn ID. A generic 429 or overload is not a hard plan
+rejection. Capacity-only reports do not mint/refresh a turn interval or include raw
+provider error text. A known hard-quota reset stays usable until its boundary; it is
+seat-local and is not copied into another seat's account pool.
+
+A Claude operator who knows the fixed subscription reset may set the optional
+`seat.claudeWeeklyReset` leaf (per-seat local AiConfig overlay or that seat's
+`NEO_SEAT_CLAUDE_WEEKLY_RESET` environment) to an explicit wall-clock rule such as
+`Mon 09:00 Europe/Berlin`. Empty is the default. The hook uses the rule only for a
+weekly full usage sample missing a reset; an ambiguous/nonexistent DST instant is refused.
+It is not a reset policy for the five-hour window, Codex or Antigravity, whose available
+quota windows may shift after extra resets. Do not copy a global static reset into a
+different seat's configuration.
+
 ## Bring Up The Team
 
 Provision teammates incrementally:
