@@ -55,7 +55,6 @@ import Neo                                                             from 'neo
 import * as core                                                       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager                                                 from 'neo.mjs/src/manager/Instance.mjs';
 import AiConfig                                                        from '../../config.mjs';
-import memoryCoreConfig                                                from '../../mcp/server/memory-core/config.mjs';
 import neuralLinkConfig                                                from '../../mcp/server/neural-link/config.mjs';
 import RequestContextService                                           from '../../mcp/server/shared/services/RequestContextService.mjs';
 import FleetControlBridge                                              from './FleetControlBridge.mjs';
@@ -90,7 +89,6 @@ import {createPlaneDeploymentStateReader} from './planeDeploymentStateReader.mjs
 import {createPlanePrLaneActivityReader}  from './planePrLaneActivityReader.mjs';
 import {readActiveWakeSubscriptionIdentities,
         readActiveWakeSubscriptionObservations}                          from '../memory-core/readActiveWakeSubscriptionIdentities.mjs';
-import {createTerminalDeliveryFailuresFileReader, resolveDaemonLiveness} from './fleetWakeStateAdapter.mjs';
 import {wireBootIdentityReadSource}                                      from './wireBootIdentityReadSource.mjs';
 import {wireDeploymentStateReadSource}                                   from './wireDeploymentStateReadSource.mjs';
 import {wireFleetActivityReadSource}                                     from './wireFleetActivityReadSource.mjs';
@@ -653,12 +651,11 @@ async function boot() {
 
         console.log(`[fleet] wake-state seam bound to the containerized plane at ${planeBase} (subscription axis plane-side; delivery liveness ${fleetWakeStreamConsumer ? 'observed from the composed wake stream' : 'unarmed — no fleet-surface credential declared'}; terminal receipts honest-unknown)`)
     } else {
-        // The `wakeDaemon` subtree is owned by the memory-core config, NOT Tier-1 `AiConfig` (which
-        // carries only the flat `wakeDaemonHeartbeatAlivePath` leaf) — so the daemon's own authority
-        // (`ai/daemons/wake/daemon.mjs`) is the one to mirror here.
+        // The dormant graph-attached wake daemon (`ai/daemons/wake/daemon.mjs`) is retired.
+        // Host mode binds the shared host-graph subscription scan and receiver coordinates, and
+        // leaves delivery liveness / terminal delivery failure receipts honestly `unknown` unless
+        // an explicit resolver is injected.
         FleetManager.wakeStateOptions = {
-            pidFilePath            : path.join(memoryCoreConfig.wakeDaemon.dataDir, 'wake-daemon.pid'),
-            deliveryFailureFilePath: path.join(memoryCoreConfig.wakeDaemon.dataDir, 'wake-delivery-failures.json'),
             // The same two projections of the shared host-graph scan the plane branch reads over
             // MCP — one query, both modes, no second copy free to drift.
             listActiveSubscriptionIdentities  : readActiveWakeSubscriptionIdentities,
@@ -681,8 +678,8 @@ async function boot() {
         }
 
         console.log(localPlaneBase
-            ? `[fleet] wake-state seam stays host-local (host plane: daemon PID file + host graph subscription scan); local own-mode MCP plane bound at ${localPlaneBase}`
-            : '[fleet] wake-state seam stays host-local (host plane: daemon PID file + host graph subscription scan)')
+            ? `[fleet] wake-state seam stays host-local (host graph subscription scan; delivery liveness + terminal receipts honest-unknown); local own-mode MCP plane bound at ${localPlaneBase}`
+            : '[fleet] wake-state seam stays host-local (host graph subscription scan; delivery liveness + terminal receipts honest-unknown)')
     }
 
     // The presence AXIS has ONE reader per mode and two consumers, the roster and the decomposed
@@ -709,22 +706,14 @@ async function boot() {
 
     // The decomposed wake-routes verb rides the SAME per-mode truth the fused wake axis was bound
     // to above — one authority per axis, never a second source. Presence joins over the roster's
-    // reader; host mode wraps the daemon PID-file liveness read and leaves terminal receipts
-    // honestly unbound until a host surface exists for them.
+    // reader; host mode leaves delivery liveness and terminal receipts honestly unbound unless an
+    // explicit resolver is provided.
     const wakeRoutes = wireFleetWakeRoutesSource({
         listAgents                        : () => FleetManager.getLifecycleService().getRegistry().listAgents(),
         resolveViewerIdentity             : () => RequestContextService.getAgentIdentityNodeId(),
         listActiveSubscriptionObservations: FleetManager.wakeStateOptions.listActiveSubscriptionObservations ?? null,
-        resolveDeliveryLiveness           : FleetManager.wakeStateOptions.resolveDeliveryLiveness ??
-            (FleetManager.wakeStateOptions.pidFilePath
-                ? () => resolveDaemonLiveness({pidFilePath: FleetManager.wakeStateOptions.pidFilePath})
-                : null),
-        resolveTerminalDeliveryFailures: FleetManager.wakeStateOptions.resolveTerminalDeliveryFailures ??
-            (FleetManager.wakeStateOptions.deliveryFailureFilePath
-                ? createTerminalDeliveryFailuresFileReader({
-                    deliveryFailureFilePath: FleetManager.wakeStateOptions.deliveryFailureFilePath
-                })
-                : null),
+        resolveDeliveryLiveness           : FleetManager.wakeStateOptions.resolveDeliveryLiveness ?? null,
+        resolveTerminalDeliveryFailures   : FleetManager.wakeStateOptions.resolveTerminalDeliveryFailures ?? null,
         // Arming reads the published wake-receiver manifest through the receiver's own loader. The
         // coordinate is deployment-declared through ONE env name (`NEO_WAKE_RECEIVER_MANIFEST`,
         // bound by the `fleet.wakeReceiverManifestPath` leaf) and rides the same wakeStateOptions

@@ -1,8 +1,8 @@
 /**
- * @summary Pure policy governing the wake daemon's event-coalescing and message-admission shape:
+ * @summary Pure policy governing wake event-coalescing and message-admission shape:
  * the rolling window, hard flush cap, post-flush refractory, and canonical mailbox-age horizon.
  *
- * **Failure mode this replaces (the wake-per-message cadence):** the daemon's original
+ * **Failure mode this replaces (the wake-per-message cadence):** the original
  * 30-second FIXED window armed on the first queued event and flushed at window end. That bundles
  * INTRA-burst traffic (one peer sending three messages in seconds) — but the dominant swarm cadence
  * is INTER-turn: lifecycle messages land 1–5 minutes apart during an active evening, so each caught
@@ -10,7 +10,7 @@
  * prompt + context reload), so a single-event wake spends tens of thousands of tokens to deliver
  * one message header.
  *
- * **The policy (mechanism in `daemon.mjs`, decisions here):**
+ * **The policy (consumed by `WakeSubscriptionService`, decisions here):**
  * - **Rolling window:** every newly queued event re-arms the flush timer to the full window —
  *   trailing arrivals join the digest instead of arming the next wake. Quiet-for-`window` flushes.
  * - **Hard cap:** the digest flushes no later than {@link COALESCE_HARD_CAP_MS} after its FIRST
@@ -28,14 +28,10 @@
  *   Admission itself ({@link isMessageWakeFresh}) and the flush-time partition
  *   ({@link partitionMessageWakesByFreshness}) both live here, consumed by every wake producer.
  *
- * Kept pure (no timers, DB, config, or daemon state) so the policy is unit-testable in isolation,
- * mirroring the daemon's other focused modules (`flushDeferPolicy.mjs`, `queries.mjs`,
- * `wokenWatermark.mjs`). The daemon supplies `firstQueuedAt` / `lastFlushAt`; this module only
- * decides delays and message-age admission.
- *
- * Memory Core now owns this policy for Shape B. The legacy Shape-C daemon imports the same
- * functions until the graph-tailing route is removed at cutover, so the transition cannot fork
- * the turn-priced wake contract.
+ * Kept pure (no timers, DB, config, or daemon state) so the policy is unit-testable in isolation.
+ * Memory Core (`WakeSubscriptionService`) owns this policy for Shape B wake coalescing and
+ * supplies `firstQueuedAt` / `lastFlushAt`; this module only decides delays and message-age
+ * admission.
  *
  * @module ai/services/memory-core/wakeCoalescePolicy
  */

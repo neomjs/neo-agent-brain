@@ -48,7 +48,7 @@ function getLatestTimestampMs(...values) {
  * scheduling module's specific destructure shape. This adapter lives inside the descriptor
  * so the collector can remain pure iteration rather than branch on task-specific shapes.
  *
- * Continuous tasks (`chroma`, `bridgeDaemon`, `mlx`) are intentionally NOT in this registry
+ * Continuous tasks (`chroma`, `neuralLinkBridge`, `mlx`) are intentionally NOT in this registry
  * — they are supervisor-restart-cooldown tasks handled directly in `Orchestrator#poll()`
  * before the cadence-driven pipeline runs. They have no cadence trigger, no due-check, and
  * no backpressure interaction. Forcing them into the descriptor model would add

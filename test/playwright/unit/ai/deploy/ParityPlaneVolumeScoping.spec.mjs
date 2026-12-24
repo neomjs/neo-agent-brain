@@ -583,7 +583,6 @@ test.describe('data-plane profile election — base and integration-fixture disp
             'NEO_ORCHESTRATOR_CHROMA_DAEMON_ENABLED',
             'NEO_ORCHESTRATOR_EMBED_DAEMON_ENABLED',
             'NEO_ORCHESTRATOR_MESSAGE_DAEMON_ENABLED',
-            'NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED',
             'NEO_ORCHESTRATOR_DEV_SERVER_ENABLED',
             'NEO_ORCHESTRATOR_PRIMARY_DEV_SYNC_ENABLED',
             'NEO_ORCHESTRATOR_KB_SYNC_ENABLED',
@@ -594,6 +593,9 @@ test.describe('data-plane profile election — base and integration-fixture disp
             // …and the plist must NOT restate it, or the two drift the first time one changes.
             expect(hostEdgePlistSource).not.toContain(`<key>${key}</key>`);
         }
+        // Retired bridgeDaemon toggle is absent from both the posture and the plist.
+        expect(hostEdgePosture.NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED).toBeUndefined();
+        expect(hostEdgePlistSource).not.toContain('<key>NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED</key>');
         expect(hostEdgePlistSource).not.toContain('.neo-ai-data');
         expect(hostEdgePlistSource).not.toContain('ai/daemons/wake/daemon.mjs');
         expect(hostEdgePlistSource).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);

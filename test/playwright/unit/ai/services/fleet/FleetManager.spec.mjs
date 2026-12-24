@@ -1362,11 +1362,9 @@ test.describe('Neo.ai.services.fleet.FleetManager — fleetWakeStatus (roster ×
     test('composes the roster with the injected wake truth sources — every registered agent gets a taxonomy row', async () => {
         FleetManager.lifecycleService = {getRegistry: () => ({listAgents: () => [{id: 'alice'}, {id: 'bob'}]})};
         FleetManager.wakeStateOptions = {
-            pidFilePath             : '/x/wake-daemon.pid',
-            readFile                : () => '4242',
-            probeProcess            : () => {},
-            readProcessCommand      : () => 'node /repo/ai/daemons/wake/daemon.mjs',
-            resolveSubscriptionState: agent => agent.id === 'alice' ? 'active' : 'none'
+            resolveDeliveryLiveness        : () => ({alive: true, reason: null}),
+            resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()}),
+            resolveSubscriptionState       : agent => agent.id === 'alice' ? 'active' : 'none'
         };
 
         const {capability, states} = await FleetManager.fleetWakeStatus();

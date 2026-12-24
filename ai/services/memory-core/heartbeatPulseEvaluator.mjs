@@ -1,23 +1,11 @@
 /**
- * @summary Pure, dependency-free wake-subscription evaluation shared by the standalone wake-daemon
- * and `WakeSubscriptionService` — the single source of truth for ALL wake-trigger matching
- * (`SENT_TO_ME` / `TASK_STATE_CHANGED` / `PERMISSION_GRANTED` / `HEARTBEAT_PULSE`).
+ * @summary Pure, dependency-free wake-subscription evaluation used by `WakeSubscriptionService` —
+ * the single source of truth for ALL wake-trigger matching (`SENT_TO_ME` / `TASK_STATE_CHANGED` /
+ * `PERMISSION_GRANTED` / `HEARTBEAT_PULSE`).
  *
- * Both `ai/daemons/wake/daemon.mjs` (the standalone poll loop) and `WakeSubscriptionService` (the
- * Memory-Core resync path) previously re-implemented the per-trigger eligibility logic, and had
- * silently DIVERGED: the service applied unread-filtering + `DELIVERED_TO` receipt handling + a
- * broader task match (originator OR assignee), while the daemon over-woke on already-read messages
- * and its `PERMISSION_GRANTED` keyed on a non-existent `HAS_PERMISSION` edge (dead code — it never
- * fired). This module consolidates the SERVICE's (correct, superset) logic into one pure `match()`
- * that both callers invoke — killing the dual-write and the daemon's drift.
- *
- * **Kept GraphService-free on purpose.** The wake-daemon is a lightweight standalone process with
- * its own SQLite connection; consuming a pure `match()` lets it share the canonical evaluation
- * without importing the full `WakeSubscriptionService` (which would pull in `GraphService` +
- * `CoalescingEngineService`). Each caller fetches its OWN entity data and injects it via the
- * `entityData` accessor bag; each caller also still owns its delivery shape (the daemon builds a
- * flat coalescing payload, the service wraps the match in its envelope) — only the matching is
- * consolidated here, not the data-fetch or the output format.
+ * Kept `GraphService`-free so matching stays unit-testable in isolation: the caller fetches its
+ * own entity data and injects it via the `entityData` accessor bag, while `WakeSubscriptionService`
+ * owns envelope wrapping and Shape-B delivery.
  */
 
 import {

@@ -13,7 +13,7 @@
  *  1. Cloud-deployment-mode boot: confirms the daemon reaches the `[Orchestrator]
  *     Started.` log line within a reasonable timeout, with no `UnhandledPromiseRejection`
  *     / uncaught error surfaces. Cloud profile defaults disable kbSync, primaryDevSync,
- *     bridgeDaemon, and swarmHeartbeat lanes — verifies those gates fire silently
+ *     and swarmHeartbeat lanes — verifies those gates fire silently
  *     rather than throwing on missing substrate.
  *  2. Local-deployment-mode swarm-heartbeat degrade-with-log: confirms the
  *     `[resolveSwarmHeartbeatTargets] 'self' resolved to self but selfIdentity is
@@ -306,8 +306,8 @@ test.describe('Orchestrator workspace-safety integration (#11948 / Sub-5 AC5 of 
         }
 
         // AC4: Cloud profile sentinel — confirms the daemon reached the Started log line.
-        // The lanes that need Neo-team substrate (swarmHeartbeat, primaryDevSync, kbSync,
-        // bridgeDaemon) are gated by resolveDeploymentEnabled() returning false in cloud
+        // The lanes that need Neo-team substrate (swarmHeartbeat, primaryDevSync, kbSync)
+        // are gated by resolveDeploymentEnabled() returning false in cloud
         // mode, so they neither initialize nor throw. Absence of init-failure log lines IS
         // the graceful-degradation signal in this profile.
         expect(logContent).not.toMatch(/\[Orchestrator\] Swarm heartbeat init failed/i);
@@ -407,7 +407,6 @@ test.describe('Orchestrator workspace-safety integration (#11948 / Sub-5 AC5 of 
                 NEO_DEBUG                                       : 'true',
                 // Disable side-lanes that would spawn external binaries or touch other
                 // shared substrate during the test window.
-                NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED   : 'false',
                 NEO_ORCHESTRATOR_KB_SYNC_ENABLED         : 'false',
                 NEO_ORCHESTRATOR_PRIMARY_DEV_SYNC_ENABLED: 'false'
             },

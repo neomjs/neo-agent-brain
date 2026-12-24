@@ -1,33 +1,8 @@
-import {test, expect}       from '@playwright/test';
-import fs                   from 'node:fs/promises';
-import path                 from 'node:path';
-import {fileURLToPath}      from 'node:url';
-import {readProcessCommand} from '../../../../../../ai/daemons/wake/instanceResolver.mjs';
+import {test, expect}                             from '@playwright/test';
+import {readProcessCommand}                       from '../../../../../../ai/daemons/wake/instanceResolver.mjs';
 import {dispatchLocalWake, formatLocalWakeDigest} from '../../../../../../ai/daemons/wake/localWakeAdapters.mjs';
 
-const REPO_ROOT       = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
-const DAEMON_PATH     = path.join(REPO_ROOT, 'ai/daemons/wake/daemon.mjs');
-const REMOVED_SYMBOLS = [
-    'spawnAsync', 'readProcessStartTime', 'deliverViaCodexAppServer', 'deliverViaOpencodeServer',
-    'postOpenCodeDigest', 'deliverViaKimiServer', 'deliverViaKimiPullBridge',
-    'deliverViaOsascriptWithRetry', 'deliverViaWebhookUrl', 'isConnectionRefused'
-];
-
-test.describe('ai/daemons/wake/daemon delegation boundary', () => {
-    test('daemon.mjs delegates transport delivery and retains no child_process, fetch, or osascript argv code', async () => {
-        const source = await fs.readFile(DAEMON_PATH, 'utf8');
-
-        expect(source).toMatch(/import\s*\{[^}]*\bdispatchLocalWake\b[^}]*\}\s*from\s*['"]\.\/localWakeAdapters\.mjs['"]/);
-        expect(source).not.toMatch(/['"](?:node:)?child_process['"]/);
-        expect(source).not.toMatch(/\b(?:spawn|execFile|execSync|spawnSync)\s*\(/);
-        expect(source).not.toMatch(/\bfetch\s*\(/);
-        expect(source).not.toContain('tell application');
-        expect(source).not.toMatch(/['"]-e['"]\s*,/);
-
-        for (const symbol of REMOVED_SYMBOLS) {
-            expect(source, `daemon.mjs must not retain ${symbol}`).not.toContain(symbol);
-        }
-    });
+test.describe('ai/daemons/wake local adapter delegation boundary', () => {
 
     test('dispatchLocalWake preserves pre-built digest and wakeSubmitNonce across codex-app-server and loopback webhooks', async () => {
         const digest  = '[WAKE][priority:high] 1 events for @neo-test:\n\n<!-- NEO_WAKE_SUBMIT_NONCE:11111111-2222-4333-8444-555555555555 -->';
@@ -194,9 +169,9 @@ test.describe('ai/daemons/wake/daemon delegation boundary', () => {
                 called++;
                 expect(cmd).toBe('ps');
                 expect(args).toEqual(['-p', '4242', '-o', 'command=']);
-                return {stdout: '  node ai/daemons/wake/daemon.mjs  \n'};
+                return {stdout: '  node ai/daemons/wake/receiver.mjs  \n'};
             }
-        })).resolves.toBe('node ai/daemons/wake/daemon.mjs');
+        })).resolves.toBe('node ai/daemons/wake/receiver.mjs');
         expect(called).toBe(1);
 
         for (const badPid of [0, -5, '4242', 1.5]) {

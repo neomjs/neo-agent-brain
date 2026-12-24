@@ -16,7 +16,7 @@
  * writes to `TaskStateService`, `HealthService`, or lease state. Caller is responsible
  * for state transitions when the winner actually executes.
  *
- * **Continuous tasks (chroma, bridgeDaemon, mlx) are NOT handled here** — those are
+ * **Continuous tasks (chroma, neuralLinkBridge, mlx) are NOT handled here** — those are
  * supervisor-restart-cooldown tasks handled directly in `Orchestrator#poll()` before
  * this pipeline runs. See `registry.mjs` head comment for the design rationale.
  *
@@ -129,7 +129,7 @@ function filterUnmetDependencies(candidates, runningSet) {
  *      entry simply expires before it runs. Ranking here means the bootstrap task actually
  *      executes. Admission-side fairness remains the second line of defence for holders that are
  *      already running.
- *   1c. **Fairness promotion (#504)** — the same placement argument, applied to the fairness gate
+ *   1c. **Fairness promotion** — the same placement argument, applied to the fairness gate
  *      itself: the eligible representative (bootstrap or staleness) is swapped for the registered
  *      waiter it would abstain for at admission, when that waiter is itself a candidate this poll.
  *      The rank gate and the starvation bound are the ledger's (`findWaiterToYieldTo`), read through
@@ -162,7 +162,7 @@ function selectByPriority(candidates, policyContext = {}) {
     // Legacy / no-metadata path: registry-order priority (earlier descriptors win).
     if (!taskMeta) return candidates[0];
 
-    // Fairness promotion (#504): the eligible representative may owe its slot to a registered
+    // Fairness promotion: the eligible representative may owe its slot to a registered
     // waiter it would only abstain for at admission — the same rank gate and starvation bound, read
     // here for the would-be winner. An admission-side yield spends the poll without dispatching
     // anybody; promoting the waiter at selection is what gets it dispatched. Fail-open like the

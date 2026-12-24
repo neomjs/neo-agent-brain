@@ -8,6 +8,7 @@ import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
 import {
     acquireAuthorityLeaseSurvivingSelfSuccession,
+    assertRetiredBridgeDaemonEnv,
     assertStarvationReceiptReadable,
     enforceSingleton,
     LOCAL_AI_CONFIG_FILE,
@@ -364,15 +365,28 @@ test.describe('ai/daemons/orchestrator/daemon.mjs (#11006/#11009)', () => {
         );
     });
 
-    test('keeps wake-daemon wake-only and routes maintenance ownership to the daemon class', () => {
-        const bridgeSource       = fs.readFileSync(path.resolve(process.cwd(), 'ai/daemons/wake/daemon.mjs'), 'utf8');
+    test('assertRetiredBridgeDaemonEnv refuses truthy NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED and permits false/unset (#2555)', () => {
+        for (const value of ['true', 'TRUE', ' true ', '1', ' 1 ']) {
+            expect(() => assertRetiredBridgeDaemonEnv({NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: value}), value)
+                .toThrow(/ai\/daemons\/wake\/receiver\.mjs/);
+        }
+
+        for (const env of [
+            {},
+            {NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: undefined},
+            {NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: ''},
+            {NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: 'false'},
+            {NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: 'FALSE'},
+            {NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: '0'}
+        ]) {
+            expect(() => assertRetiredBridgeDaemonEnv(env)).not.toThrow();
+        }
+    });
+
+    test('routes maintenance ownership to the daemon class', () => {
         const orchestratorSource = fs.readFileSync(path.resolve(process.cwd(), 'ai/daemons/orchestrator/daemon.mjs'), 'utf8');
         const daemonSource       = fs.readFileSync(path.resolve(process.cwd(), 'ai/daemons/orchestrator/Orchestrator.mjs'), 'utf8');
         const taskDefSource      = fs.readFileSync(path.resolve(process.cwd(), 'ai/daemons/orchestrator/taskDefinitions.mjs'), 'utf8');
-
-        expect(bridgeSource).not.toContain('summarize-sessions.mjs');
-        expect(bridgeSource).not.toContain('Piece C periodic summarization sweep');
-        expect(bridgeSource).not.toContain('checkSummarizationLifecycle');
 
         expect(orchestratorSource).toContain('./Orchestrator.mjs');
         expect(orchestratorSource).toContain('orchestrator-daemon.pid');

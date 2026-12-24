@@ -22,73 +22,17 @@ import {
     readActiveCodexHookBlock,
     readFleetWakeStateSnapshot,
     resolveAgentWakeState,
-    resolveDaemonLiveness,
     WAKE_SOURCE_LABEL,
     WAKE_STATES
 } from '../../../../../../ai/services/fleet/fleetWakeStateAdapter.mjs'
 import {createFleetCockpitStatus} from '../../../../../../ai/services/fleet/fleetCockpitStatus.mjs'
 
-const enoent = () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e }
-const esrch  = () => { const e = new Error('ESRCH');  e.code = 'ESRCH';  throw e }
-const eperm  = () => { const e = new Error('EPERM');  e.code = 'EPERM';  throw e }
-
 /**
  * Self-test for the wake axis of the S2 telltale taxonomy: observation-only truth (subscription
- * intent × daemon PID-file liveness), the graduated four-state mapping, and the fail-honest rule —
- * every unreadable source degrades to `unknown` with a reason, never to a healthy default.
+ * intent × delivery liveness × terminal delivery receipts), the graduated four-state mapping, and
+ * the fail-honest rule — every unreadable or unconfigured source degrades to `unknown` with a
+ * reason, never to a healthy default or fabricated `suppressed`.
  */
-test.describe('fleetWakeStateAdapter — daemon liveness (PID file + process probe)', () => {
-    test('no configured PID path is honestly unknown, never a guessed off', () => {
-        expect(resolveDaemonLiveness({})).toEqual({alive: 'unknown', reason: 'wake daemon PID file path not configured'})
-    })
-
-    test('a missing PID file is OBSERVED not-running (the exclusive-create contract)', () => {
-        expect(resolveDaemonLiveness({pidFilePath: '/x/wake.pid', readFile: enoent})).toEqual({alive: false, reason: null})
-    })
-
-    test('a live, identity-verified process reads alive; EPERM still verifies identity', () => {
-        const daemonCmd = () => 'node /repo/ai/daemons/wake/daemon.mjs'
-
-        expect(resolveDaemonLiveness({pidFilePath: '/x/wake.pid', readFile: () => '4242\n', probeProcess: () => {}, readProcessCommand: daemonCmd}).alive).toBe(true)
-        expect(resolveDaemonLiveness({pidFilePath: '/x/wake.pid', readFile: () => '4242', probeProcess: eperm, readProcessCommand: daemonCmd}).alive).toBe(true)
-    })
-
-    test('a stale PID file (ESRCH) is OBSERVED dead, with the staleness named', () => {
-        expect(resolveDaemonLiveness({pidFilePath: '/x/wake.pid', readFile: () => '4242', probeProcess: esrch}))
-            .toEqual({alive: false, reason: 'stale PID file: recorded process is gone'})
-    })
-
-    test('a responding PID is NOT the daemon until its command carries the launch marker — reuse reads observed-dead', () => {
-        expect(resolveDaemonLiveness({
-            pidFilePath       : '/x/wake.pid',
-            readFile          : () => '4242',
-            probeProcess      : () => {},
-            readProcessCommand: () => '/usr/bin/some-unrelated-tool --serve'
-        })).toEqual({alive: false, reason: 'PID reused by another process: recorded daemon is gone'})
-    })
-
-    test('an unreadable process identity degrades to unknown — a responding PID alone proves nothing', () => {
-        expect(resolveDaemonLiveness({
-            pidFilePath       : '/x/wake.pid',
-            readFile          : () => '4242',
-            probeProcess      : () => {},
-            readProcessCommand: () => null
-        })).toEqual({alive: 'unknown', reason: 'wake daemon process identity unreadable'})
-
-        expect(resolveDaemonLiveness({
-            pidFilePath       : '/x/wake.pid',
-            readFile          : () => '4242',
-            probeProcess      : () => {},
-            readProcessCommand: () => { throw new Error('ps unavailable') }
-        })).toEqual({alive: 'unknown', reason: 'ps unavailable'})
-    })
-
-    test('unreadable or malformed PID state degrades to unknown with the reason preserved', () => {
-        expect(resolveDaemonLiveness({pidFilePath: '/x/wake.pid', readFile: () => { throw new Error('EACCES: denied') }}))
-            .toEqual({alive: 'unknown', reason: 'EACCES: denied'})
-        expect(resolveDaemonLiveness({pidFilePath: '/x/wake.pid', readFile: () => 'not-a-pid'}).alive).toBe('unknown')
-    })
-})
 
 test.describe('fleetWakeStateAdapter — the graduated four-state mapping', () => {
     test('covers exactly the taxonomy', () => {
@@ -129,17 +73,17 @@ test.describe('fleetWakeStateAdapter — the graduated four-state mapping', () =
 })
 
 test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelope', () => {
-    const agents    = [{id: 'grace'}, {id: 'vega'}, {id: 'euclid'}],
-          daemonCmd = () => 'node /repo/ai/daemons/wake/daemon.mjs'
+    const agents        = [{id: 'grace'}, {id: 'vega'}, {id: 'euclid'}],
+          liveDelivery  = () => ({alive: true, reason: null}),
+          deadDelivery  = () => ({alive: false, reason: null}),
+          cleanFailures = () => ({state: 'observed', reason: null, byIdentity: new Map()})
 
     test('both sources readable: wired/observed capability and per-agent taxonomy rows', async () => {
         const {capability, states} = await readFleetWakeStateSnapshot({
             agents,
-            resolveSubscriptionState: agent => agent.id === 'vega' ? 'none' : 'active',
-            pidFilePath             : '/x/wake.pid',
-            readFile                : () => '4242',
-            probeProcess            : () => {},
-            readProcessCommand      : daemonCmd
+            resolveSubscriptionState       : agent => agent.id === 'vega' ? 'none' : 'active',
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(capability).toMatchObject({source: WAKE_SOURCE_LABEL, state: 'wired', confidence: 'observed', reason: null})
@@ -150,25 +94,39 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
         ])
     })
 
-    test('dead daemon: subscribed agents read suppressed — exactly the hand-disabled incident', async () => {
+    test('dead delivery authority: subscribed agents read suppressed — exactly the hand-disabled incident', async () => {
         const {states} = await readFleetWakeStateSnapshot({
             agents,
-            resolveSubscriptionState: () => 'active',
-            pidFilePath             : '/x/wake.pid',
-            readFile                : enoent
+            resolveSubscriptionState       : () => 'active',
+            resolveDeliveryLiveness        : deadDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(states.map(row => row.wake)).toEqual(['suppressed', 'suppressed', 'suppressed'])
     })
 
-    test('live daemon + terminal receipt is suppressed with an independent safe failure projection (#15677)', async () => {
+    test('omitting resolveDeliveryLiveness degrades active subscriptions honestly to unknown — never fabricated suppressed (#2555)', async () => {
+        const {capability, states} = await readFleetWakeStateSnapshot({
+            agents                         : [{id: 'grace'}, {id: 'vega'}],
+            resolveSubscriptionState       : agent => agent.id === 'grace' ? 'active' : 'none',
+            resolveTerminalDeliveryFailures: cleanFailures
+        })
+
+        expect(capability).toMatchObject({state: 'degraded', confidence: 'partial'})
+        expect(capability.reason).toContain('delivery liveness resolver not configured')
+        expect(states).toEqual([
+            {agentId: 'grace', wake: 'unknown', confidence: 'none',     source: WAKE_SOURCE_LABEL, reason: 'delivery liveness resolver not configured'},
+            {agentId: 'vega',  wake: 'off',     confidence: 'observed', source: WAKE_SOURCE_LABEL}
+        ])
+    })
+
+    test('live delivery + terminal receipt is suppressed with an independent safe failure projection (#15677)', async () => {
         const failedAt             = '2026-07-29T12:34:56.000Z'
         const {capability, states} = await readFleetWakeStateSnapshot({
             agents                          : [{id: 'grace', githubUsername: 'neo-opus-grace'}],
             listActiveSubscriptionIdentities: () => ['@neo-opus-grace'],
-            pidFilePath                     : '/x/wake.pid',
+            resolveDeliveryLiveness         : liveDelivery,
             deliveryFailureFilePath         : '/x/wake-delivery-failures.json',
-            readFile                        : () => '4242',
             readDeliveryFailureFile         : () => JSON.stringify({
                 'WAKE_SUB:grace': {
                     agentIdentity : '@neo-opus-grace',
@@ -176,9 +134,7 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
                     errorClass    : 'connection-refused',
                     failedAt
                 }
-            }),
-            probeProcess      : () => {},
-            readProcessCommand: daemonCmd
+            })
         })
 
         expect(capability).toMatchObject({state: 'wired', confidence: 'observed'})
@@ -200,11 +156,9 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
         const {capability, states} = await readFleetWakeStateSnapshot({
             agents                  : [{id: 'grace'}],
             resolveSubscriptionState: () => 'active',
-            pidFilePath             : '/x/wake.pid',
-            readFile                : () => '4242',
-            readDeliveryFailureFile : () => '{broken',
-            probeProcess            : () => {},
-            readProcessCommand      : daemonCmd
+            resolveDeliveryLiveness : liveDelivery,
+            deliveryFailureFilePath : '/x/wake-delivery-failures.json',
+            readDeliveryFailureFile : () => '{broken'
         })
 
         expect(states[0]).toMatchObject({
@@ -217,11 +171,9 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
 
     test('unknown-on-unreachable: no subscription reader degrades every row honestly, with reasons', async () => {
         const {capability, states} = await readFleetWakeStateSnapshot({
-            agents            : [{id: 'grace'}],
-            pidFilePath       : '/x/wake.pid',
-            readFile          : () => '4242',
-            probeProcess      : () => {},
-            readProcessCommand: daemonCmd
+            agents                         : [{id: 'grace'}],
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(capability).toMatchObject({state: 'degraded', confidence: 'partial'})
@@ -237,12 +189,10 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
 
     test('a throwing subscription reader degrades the capability and carries the failure reason', async () => {
         const {capability, states} = await readFleetWakeStateSnapshot({
-            agents                  : [{id: 'grace'}],
-            resolveSubscriptionState: () => { throw new Error('graph offline') },
-            pidFilePath             : '/x/wake.pid',
-            readFile                : () => '4242',
-            probeProcess            : () => {},
-            readProcessCommand      : daemonCmd
+            agents                         : [{id: 'grace'}],
+            resolveSubscriptionState       : () => { throw new Error('graph offline') },
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(capability).toMatchObject({state: 'degraded', confidence: 'partial'})
@@ -253,18 +203,16 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
         const {capability} = await readFleetWakeStateSnapshot({agents})
 
         expect(capability).toMatchObject({state: 'degraded', confidence: 'none'})
-        expect(capability.reason).toContain('PID file path not configured')
+        expect(capability.reason).toContain('delivery liveness resolver not configured')
         expect(capability.reason).toContain('subscription read path unavailable')
     })
 
     test('rows without an agent id are skipped; empty rosters return an empty observed set', async () => {
         const {states} = await readFleetWakeStateSnapshot({
-            agents                  : [{}, {id: 'grace'}],
-            resolveSubscriptionState: () => 'none',
-            pidFilePath             : '/x/wake.pid',
-            readFile                : () => '4242',
-            probeProcess            : () => {},
-            readProcessCommand      : daemonCmd
+            agents                         : [{}, {id: 'grace'}],
+            resolveSubscriptionState       : () => 'none',
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(states.map(row => row.agentId)).toEqual(['grace'])
@@ -277,10 +225,8 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
                 if (agent.id === 'vega') throw new Error('graph offline for vega')
                 return agent.id === 'grace' ? 'active' : 'none'
             },
-            pidFilePath       : '/x/wake.pid',
-            readFile          : () => '4242',
-            probeProcess      : () => {},
-            readProcessCommand: daemonCmd
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(states).toEqual([
@@ -294,12 +240,10 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
 
     test('an out-of-contract reader value degrades the CAPABILITY — garbage cannot hide under wired/observed', async () => {
         const {capability, states} = await readFleetWakeStateSnapshot({
-            agents                  : [{id: 'grace'}, {id: 'vega'}],
-            resolveSubscriptionState: agent => agent.id === 'grace' ? 'garbage' : 'active',
-            pidFilePath             : '/x/wake.pid',
-            readFile                : () => '4242',
-            probeProcess            : () => {},
-            readProcessCommand      : daemonCmd
+            agents                         : [{id: 'grace'}, {id: 'vega'}],
+            resolveSubscriptionState       : agent => agent.id === 'grace' ? 'garbage' : 'active',
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(states[0]).toMatchObject({wake: 'unknown', confidence: 'none', reason: 'truth source returned an out-of-contract value'})
@@ -310,12 +254,10 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
 
     test('row reasons are REDACTED before any Body projection — a transport dump cannot leak a token', async () => {
         const {states} = await readFleetWakeStateSnapshot({
-            agents                  : [{id: 'grace'}],
-            resolveSubscriptionState: () => { throw new Error('fetch failed: token=glpat-SECRET-abc123 rejected') },
-            pidFilePath             : '/x/wake.pid',
-            readFile                : () => '4242',
-            probeProcess            : () => {},
-            readProcessCommand      : daemonCmd
+            agents                         : [{id: 'grace'}],
+            resolveSubscriptionState       : () => { throw new Error('fetch failed: token=glpat-SECRET-abc123 rejected') },
+            resolveDeliveryLiveness        : liveDelivery,
+            resolveTerminalDeliveryFailures: cleanFailures
         })
 
         expect(states[0].reason).not.toContain('glpat-SECRET-abc123')
@@ -328,10 +270,8 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
         const {capability, states} = await readFleetWakeStateSnapshot({
             agents                          : [{id: 'grace', githubUsername: 'neo-opus-grace'}, {id: 'vega', githubUsername: 'neo-opus-vega'}],
             listActiveSubscriptionIdentities: () => { scans++; return ['@neo-opus-grace'] },
-            pidFilePath                     : '/x/wake.pid',
-            readFile                        : () => '4242',
-            probeProcess                    : () => {},
-            readProcessCommand              : daemonCmd
+            resolveDeliveryLiveness         : liveDelivery,
+            resolveTerminalDeliveryFailures : cleanFailures
         })
 
         expect(scans).toBe(1)
@@ -346,19 +286,16 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
         const {capability, states} = await readFleetWakeStateSnapshot({
             agents                          : [{id: 'grace'}],
             listActiveSubscriptionIdentities: () => { throw new Error('graph read surface unavailable') },
-            pidFilePath                     : '/x/wake.pid',
-            readFile                        : () => '4242',
-            probeProcess                    : () => {},
-            readProcessCommand              : daemonCmd
+            resolveDeliveryLiveness         : liveDelivery,
+            resolveTerminalDeliveryFailures : cleanFailures
         })
 
         expect(states[0]).toMatchObject({wake: 'unknown', confidence: 'none', reason: 'graph read surface unavailable'})
         expect(capability).toMatchObject({state: 'degraded', confidence: 'partial'})
     })
 
-    test('a failing bulk scan AND an unconfigured daemon report confidence none — a reader that only throws is not a source', async () => {
-        // The sibling case above keeps `partial` honestly: its PID probe still observes liveness.
-        // Strip that last source and NOTHING is observed, so the envelope must say so — the mere
+    test('a failing bulk scan AND an unconfigured delivery resolver report confidence none — a reader that only throws is not a source', async () => {
+        // Strip delivery liveness and NOTHING is observed, so the envelope must say so — the mere
         // existence of a (throw-only) reader function must not buy partial visibility.
         const {capability, states} = await readFleetWakeStateSnapshot({
             agents                          : [{id: 'grace'}],
@@ -367,7 +304,7 @@ test.describe('fleetWakeStateAdapter — the fleet snapshot + capability envelop
 
         expect(states[0]).toMatchObject({wake: 'unknown', confidence: 'none', reason: 'graph read surface unavailable'})
         expect(capability).toMatchObject({state: 'degraded', confidence: 'none'})
-        expect(capability.reason).toContain('PID file path not configured')
+        expect(capability.reason).toContain('delivery liveness resolver not configured')
     })
 
     test('every row state stays inside the closed four-state taxonomy, whatever the sources do', async () => {
@@ -406,15 +343,12 @@ test.describe('fleetWakeStateAdapter — injected delivery-axis resolvers (the p
         ])
     })
 
-    test('an injected resolver WINS over configured file paths — the entrypoint named a different authority', async () => {
+    test('an injected resolver WINS over configured receipt file paths — the entrypoint named a different authority', async () => {
         const {states} = await readFleetWakeStateSnapshot({
-            agents                  : [{id: 'grace'}],
-            resolveSubscriptionState: () => 'active',
-            // The file picture says LIVE daemon; the injected authority says delivery is down.
-            pidFilePath                    : '/x/wake.pid',
-            readFile                       : () => '4242',
-            probeProcess                   : () => {},
-            readProcessCommand             : () => 'node /repo/ai/daemons/wake/daemon.mjs',
+            agents                         : [{id: 'grace'}],
+            resolveSubscriptionState       : () => 'active',
+            deliveryFailureFilePath        : '/x/wake-delivery-failures.json',
+            readDeliveryFailureFile        : () => '{}',
             resolveDeliveryLiveness        : () => ({alive: false, reason: null}),
             resolveTerminalDeliveryFailures: () => ({state: 'observed', reason: null, byIdentity: new Map()})
         })

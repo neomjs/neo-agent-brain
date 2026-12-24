@@ -1,6 +1,6 @@
 /**
- * OpenCode seat-side wake-envelope writer (the seat half of the `opencode-server` wake-daemon
- * delivery route — the consuming route + its envelope contract live in the daemon's route JSDoc).
+ * OpenCode seat-side wake-envelope writer (the seat half of the `opencode-server` wake-receiver
+ * delivery route — the consuming route + its envelope contract live in `localWakeAdapters.mjs`).
  *
  * PLANT ME: copy this file into the seat's GLOBAL OpenCode plugins directory as
  * `~/.config/opencode/plugins/neo-wake-envelope.mjs`. OpenCode auto-loads plugin files from
@@ -41,12 +41,12 @@
  * must refuse turns a working route into a silent failure. The envelope carries no owner epoch —
  * `pid` / `pidStartedAt` belong to the kimi-pull-bridge envelope, a different artifact.
  *
- * The wake daemon's `deliverViaOpencodeServer` (`ai/daemons/wake/daemon.mjs`) re-reads this
- * envelope on every delivery, so the embedded server's random per-boot port and the live
- * session id never need a graph write. Credentials come from the seat's own spawn env
- * (`OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD`) — the same env-only secret
- * discipline as the rest of the seat substrate; the envelope file is chmod 0600 beside the
- * desktop's own `auth.json`.
+ * The wake receiver's `opencode-server` adapter (`ai/daemons/wake/localWakeAdapters.mjs`, invoked
+ * by `ai/daemons/wake/receiver.mjs`) re-reads this envelope on every delivery, so the embedded
+ * server's random per-boot port and the live session id never need a graph write. Credentials come
+ * from the seat's own spawn env (`OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD`) — the
+ * same env-only secret discipline as the rest of the seat substrate; the envelope file is chmod
+ * 0600 beside the desktop's own `auth.json`.
  *
  * Seat-isolation + correctness disciplines (learned from review falsifiers):
  * - The embedded server's address comes from the plugin input's authoritative `serverUrl`
@@ -78,8 +78,8 @@
  * so a once-written session id is the whole freshness check the frequent `session.updated`
  * events need.
  *
- * @summary OpenCode plugin that writes the wake-daemon seat envelope on operator-seat session.created and re-binds it on a restored session's first qualifying session.updated, with a load-time armament log.
- * @see ai/daemons/wake/daemon.mjs deliverViaOpencodeServer (the consuming route)
+ * @summary OpenCode plugin that writes the wake-receiver seat envelope on operator-seat session.created and re-binds it on a restored session's first qualifying session.updated, with a load-time armament log.
+ * @see ai/daemons/wake/localWakeAdapters.mjs deliverViaOpencodeServer (the consuming route, invoked by ai/daemons/wake/receiver.mjs)
  */
 export const NeoWakeEnvelope = async (ctx) => {
     const { project, client, $, directory } = ctx;

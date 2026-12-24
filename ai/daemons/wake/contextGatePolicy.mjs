@@ -38,8 +38,7 @@
  * returns `null`, the detector's own activity read (`lastKnownActivity.mjs`) is the guard that
  * keeps a working or fresh session from being nudged.
  *
- * Kept pure (no timers, fs, or fetch) so the policy is unit-testable in isolation, mirroring
- * `flushDeferPolicy.mjs`.
+ * Kept pure (no timers, fs, or fetch) so the policy is unit-testable in isolation.
  *
  * @module ai/daemons/wake/contextGatePolicy
  */

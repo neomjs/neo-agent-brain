@@ -12,7 +12,7 @@
  * A second loop drains the accepted-message WAL into the message collection the same way, so A2A
  * messages become semantically searchable (`MESSAGE_WAL_STORE` in `./drainCycle.mjs`).
  *
- * Sibling of `ai/daemons/wake/daemon.mjs`: same orchestrator supervision
+ * Sibling of `ai/daemons/message/daemon.mjs`: same orchestrator supervision
  * (`taskDefinitions.mjs` → `embedDaemon`, continuous task), same singleton PID lock, same
  * dual-sink logging contract. Drain logic lives in `./drainCycle.mjs` so specs exercise the
  * exact production path without spawning this process.
