@@ -168,7 +168,6 @@ export const ADR_0019_RULES = Object.freeze([
  */
 export const ALLOWLIST = Object.freeze({
     A1: new Set([
-        'ai/daemons/wake/daemon.mjs',
         'ai/services/fleet/devFleetServer.mjs'
     ]),
     A5               : new Set(),

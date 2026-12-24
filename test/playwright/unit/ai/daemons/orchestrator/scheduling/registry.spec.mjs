@@ -88,7 +88,7 @@ test.describe('orchestrator/scheduling/registry (#11862 Sub 18)', () => {
         const hostTasks      = new Map(hostReceipt.tasks.map(task => [task.task, task]));
         const containerTasks = new Map(containerReceipt.tasks.map(task => [task.task, task]));
 
-        expect(hostTasks.get('bridgeDaemon')).toMatchObject({
+        expect(hostTasks.get('neuralLinkBridge')).toMatchObject({
             role          : 'host-edge',
             authorityClass: 'host-edge',
             effectiveOwner: 'host-edge',
@@ -113,7 +113,7 @@ test.describe('orchestrator/scheduling/registry (#11862 Sub 18)', () => {
             effectiveOwner: 'container-plane',
             active        : true
         });
-        expect(containerTasks.get('bridgeDaemon').active).toBe(false);
+        expect(containerTasks.get('neuralLinkBridge').active).toBe(false);
         expect(containerTasks.get('primary-dev-sync').active).toBe(false);
         expect(containerTasks.get('chroma')).toMatchObject({
             authorityClass: 'shared-primitive',
@@ -140,7 +140,7 @@ test.describe('orchestrator/scheduling/registry (#11862 Sub 18)', () => {
             .toThrow(/Unclassified task "new-unclassified-lane"/);
 
         const lane = [{
-            task          : 'bridgeDaemon',
+            task          : 'neuralLinkBridge',
             kind          : 'continuous',
             authorityClass: ORCHESTRATOR_AUTHORITY_CLASS.hostEdge
         }];
@@ -415,10 +415,10 @@ test.describe('orchestrator/scheduling/registry (#11862 Sub 18)', () => {
         })).toMatchObject({taskName: 'core-corpus-projection', source: 'periodic-projection'});
     });
 
-    test('continuous tasks (chroma/bridgeDaemon/mlx) are intentionally NOT in registry', () => {
+    test('continuous tasks (chroma/neuralLinkBridge/mlx) are intentionally NOT in registry', () => {
         const names = TASK_REGISTRY.map(d => d.taskName);
         expect(names).not.toContain('chroma');
-        expect(names).not.toContain('bridgeDaemon');
+        expect(names).not.toContain('neuralLinkBridge');
         expect(names).not.toContain('mlx');
     });
 });

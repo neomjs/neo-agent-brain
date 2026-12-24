@@ -90,7 +90,7 @@ function createTestOrchestrator(config = {}) {
         writeLogFn: () => {}
     });
     TaskStateService.taskState = createInitialTaskState(taskDefinitions);
-    ['chroma', 'bridgeDaemon', 'neuralLinkBridge', 'mlx', 'ollama', 'lms'].forEach(name => {
+    ['chroma', 'neuralLinkBridge', 'mlx', 'ollama', 'lms'].forEach(name => {
         if (TaskStateService.taskState[name]) {
             TaskStateService.taskState[name].running = true;
         }
@@ -144,7 +144,6 @@ function createTestOrchestrator(config = {}) {
     // heavy lane does not compete with whichever scheduler path another test is exercising.
     AiConfig.orchestrator.corpusProjection.enabled = config.corpusProjectionEnabled ?? false;
     AiConfig.orchestrator.localOnly.primaryDevSyncEnabled          = config.primaryDevSyncEnabled          ?? false;
-    AiConfig.orchestrator.localOnly.bridgeDaemonEnabled            = config.bridgeDaemonEnabled            ?? true;
     AiConfig.orchestrator.localOnly.neuralLinkBridgeEnabled        = Object.hasOwn(config, 'neuralLinkBridgeEnabled') ? config.neuralLinkBridgeEnabled : true;
     // Default-disabled like primaryDevSyncEnabled: the embed-daemon lane has its own dedicated
     // test; every other test's supervision expectations stay scoped to the lanes under test.
@@ -273,7 +272,6 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         const hostEdge = createTestOrchestrator({
             authorityProfile     : ORCHESTRATOR_AUTHORITY_PROFILE.hostEdge,
             deploymentMode       : 'local',
-            bridgeDaemonEnabled  : true,
             embedDaemonEnabled   : true,
             messageDaemonEnabled : true,
             primaryDevSyncEnabled: true,
@@ -286,7 +284,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         const hostState = hostEdge.getAuthorityTaskState();
 
         expect(hostContinuous).toEqual(expect.arrayContaining([
-            'bridgeDaemon', 'neuralLinkBridge'
+            'neuralLinkBridge'
         ]));
         for (const taskName of ['chroma', 'embedDaemon', 'messageDaemon']) {
             expect(hostContinuous).not.toContain(taskName);
@@ -309,7 +307,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         expect(hostScheduled).not.toContain('defect-ledger-digest');
         // Its producer is placed with it: `ci-failure-ingest` writes the same plane-side mailbox.
         expect(hostScheduled).not.toContain('ci-failure-ingest');
-        expect(hostRecovery).toContain('bridgeDaemon');
+        expect(hostRecovery).toContain('neuralLinkBridge');
         expect(hostRecovery).not.toContain('summary');
         expect(hostRecovery).not.toContain('chroma');
         expect(hostState).not.toHaveProperty('summary');
@@ -317,7 +315,6 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         const containerPlane = createTestOrchestrator({
             authorityProfile     : ORCHESTRATOR_AUTHORITY_PROFILE.containerPlane,
             deploymentMode       : 'local',
-            bridgeDaemonEnabled  : true,
             embedDaemonEnabled   : true,
             messageDaemonEnabled : true,
             primaryDevSyncEnabled: true,
@@ -328,7 +325,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         const containerRecovery   = Object.keys(containerPlane.getAuthorityScopedTaskDefinitions());
 
         expect(containerContinuous).toEqual(expect.arrayContaining(['embedDaemon', 'messageDaemon']));
-        for (const taskName of ['bridgeDaemon', 'neuralLinkBridge']) {
+        for (const taskName of ['neuralLinkBridge']) {
             expect(containerContinuous).not.toContain(taskName);
         }
         // `kbSync` and `temporal-summary` are in this list, and their arrival is the other half of
@@ -344,7 +341,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         expect(containerScheduled).not.toContain('primary-dev-sync');
         expect(containerScheduled).not.toContain('swarm-heartbeat');
         expect(containerRecovery).toContain('summary');
-        expect(containerRecovery).not.toContain('bridgeDaemon');
+        expect(containerRecovery).not.toContain('neuralLinkBridge');
         expect(containerRecovery).not.toContain('primary-dev-sync');
     });
 
@@ -367,7 +364,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
                 topologyProfiles: ['host-edge', 'container-plane']
             });
             expect(receipt.generatedAt).toEqual(expect.any(String));
-            expect(receipt.tasks.find(({task}) => task === 'bridgeDaemon')).toMatchObject({
+            expect(receipt.tasks.find(({task}) => task === 'neuralLinkBridge')).toMatchObject({
                 role          : 'host-edge',
                 authorityClass: 'host-edge',
                 effectiveOwner: 'host-edge',
@@ -656,7 +653,7 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
             neuralLinkBridgeLivenessTimeoutMs: 50
         }));
 
-        expect(Object.keys(state)).toEqual(['chroma', 'bridgeDaemon', 'neuralLinkBridge', 'embedDaemon', 'messageDaemon', 'summary', 'memory-summary-backfill', 'kbSync', 'core-corpus-projection', 'backup', 'graphlog-compaction', 'temporal-summary', 'defect-ledger-digest', 'ci-failure-ingest', 'chromaDefrag', 'primary-dev-sync', 'tenant-repo-sync', 'community-reconciliation', 'dream', 'message-concept-harvest', 'golden-path', 'swarm-heartbeat', 'embed-drain-liveness-watchdog', 'rem-consolidation-liveness-watchdog', 'heavy-maintenance-starvation-watchdog', 'data-integrity-sweep', 'dated-items-overdue', 'task-expiry-sweep', 'session-rotation']);
+        expect(Object.keys(state)).toEqual(['chroma', 'neuralLinkBridge', 'embedDaemon', 'messageDaemon', 'summary', 'memory-summary-backfill', 'kbSync', 'core-corpus-projection', 'backup', 'graphlog-compaction', 'temporal-summary', 'defect-ledger-digest', 'ci-failure-ingest', 'chromaDefrag', 'primary-dev-sync', 'tenant-repo-sync', 'community-reconciliation', 'dream', 'message-concept-harvest', 'golden-path', 'swarm-heartbeat', 'embed-drain-liveness-watchdog', 'rem-consolidation-liveness-watchdog', 'heavy-maintenance-starvation-watchdog', 'data-integrity-sweep', 'dated-items-overdue', 'task-expiry-sweep', 'session-rotation']);
         expect(state.mlx).toBeUndefined();
         expect(state.memoryCoreChroma).toBeUndefined();
         expect(state.summary).toMatchObject({
@@ -855,16 +852,16 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         expect(started.find(entry => entry.taskName === 'message-concept-harvest')).toBeUndefined();
     });
 
-    test('does not restart bridge-daemon when deployment config disables local wake delivery', () => {
+    test('does not restart neuralLinkBridge when deployment config disables local bridge', () => {
         const started = [];
 
         const orchestrator = createTestOrchestrator({
-            bridgeDaemonEnabled: false,
-            kbSyncEnabled      : false
+            neuralLinkBridgeEnabled: false,
+            kbSyncEnabled          : false
         });
 
-        TaskStateService.taskState.bridgeDaemon.running   = false;
-        TaskStateService.taskState.bridgeDaemon.lastRunAt = 0;
+        TaskStateService.taskState.neuralLinkBridge.running   = false;
+        TaskStateService.taskState.neuralLinkBridge.lastRunAt = 0;
 
         orchestrator.processSupervisorService = {
             runTask(taskName, reason) {

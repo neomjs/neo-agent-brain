@@ -42,7 +42,7 @@ placed into a cloud container:
 |---|---|
 | `summary`, `backup`, `dream`, `golden-path` | Cloud-deployable maintenance lanes. They need reachable model/provider and storage substrates, but no local maintainer checkout. |
 | `kbSync` | Container-plane lane. It scans the Neo repo's own corpus, which the container image carries at its built revision — so it **runs** in a cloud deployment rather than being disabled. It is never re-pointed at tenant content; that is `tenant-repo-sync`'s lane. |
-| `bridgeDaemon`, `mlx`, `primary-dev-sync` | Host-edge lanes. They need the maintainer's checkout or desktop harness and must be disabled in a tenant cloud deployment. |
+| `neuralLinkBridge`, `mlx`, `primary-dev-sync` | Host-edge lanes. They need the maintainer's checkout, loopback bridge, or host-local model runtime and must be disabled in a tenant cloud deployment. (The legacy `bridgeDaemon` lane was retired in `#2555`; host-side `ai/daemons/wake/receiver.mjs` owns final-mile wake delivery outside the Orchestrator.) |
 | `chroma` | Shared primitive. Compose or the platform owns the Chroma process in cloud; the orchestrator does not supervise it. |
 
 Sub A (#11722) delivered the config-level deployment-mode surface. A cloud
@@ -53,10 +53,9 @@ lane back in. The explicit env overrides are:
 | Env var | Cloud default intent |
 |---|---|
 | `NEO_ORCHESTRATOR_PRIMARY_DEV_SYNC_ENABLED=false` | Prevents `git fetch` / `git pull`, worktree discovery, `.sync-metadata.json` resets, and local KB-sync cascades. |
-| `NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED=false` | Prevents desktop wake delivery through `osascript` / `tmux`. A2A message storage remains Memory Core behavior. |
 | `NEO_ORCHESTRATOR_GOLDEN_PATH_REPO_ENRICHMENT_ENABLED=false` | Keeps tenant deployments from emitting Neo-maintainer repo backlog/PR enrichment sections. |
 | `NEO_ORCHESTRATOR_MLX_ENABLED=false` | Keeps Apple-Silicon local inference out of the cloud profile; the `local-model` profile is a separate provider service, not an orchestrator child process. |
-| `NEO_MAILBOX_DEFAULT_REPLY_POLICY=blocked` | Keeps cloud A2A message writes tenant-bound through the Memory Core `CAN_REPLY_TO` / reachable-counterparty policy; local wake delivery remains disabled by the orchestrator bridge toggle. |
+| `NEO_MAILBOX_DEFAULT_REPLY_POLICY=blocked` | Keeps cloud A2A message writes tenant-bound through the Memory Core `CAN_REPLY_TO` / reachable-counterparty policy; final-mile wake delivery lives with the separately supervised host receiver (`ai/daemons/wake/receiver.mjs`), not an orchestrator child. (`NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED` is retired and fails loud if set to `true`.) |
 
 `NEO_ORCHESTRATOR_KB_SYNC_ENABLED` is deliberately **absent** from that table.
 `kbSyncEnabled` lives in the `cloudOnly` config group, where `null` means "use
@@ -68,9 +67,8 @@ Disabling `kbSync` would leave the shared Neo corpus with no producer at all.
 
 Sub D (#11725) owns the CI-safe negative proof that the cloud profile cannot run
 the forbidden host-edge behavior. The current unit substrate already asserts
-that cloud-mode default resolution disables `primary-dev-sync`,
-`bridgeDaemon`, and Golden Path repo enrichment unless an operator explicitly
-opts a lane back in.
+that cloud-mode default resolution disables `primary-dev-sync` and Golden Path
+repo enrichment unless an operator explicitly opts a lane back in.
 
 ## Section 3: Container Packaging
 
@@ -299,7 +297,6 @@ Supply these values per service/profile as needed:
 | `NEO_MAILBOX_DEFAULT_REPLY_POLICY=blocked` | MC | Enables the strict A2A reply policy for multi-tenant deployments. |
 | `NEO_AI_DEPLOYMENT_MODE=cloud` | Orchestrator | Selects the cloud maintenance profile. |
 | `NEO_ORCHESTRATOR_PRIMARY_DEV_SYNC_ENABLED=false` | Orchestrator | Disables local maintainer checkout sync. |
-| `NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED=false` | Orchestrator | Disables desktop wake delivery. |
 | `NEO_ORCHESTRATOR_GOLDEN_PATH_REPO_ENRICHMENT_ENABLED=false` | Orchestrator | Disables Neo-maintainer repo enrichment sections. |
 | `NEO_ORCHESTRATOR_MLX_ENABLED=false` | Orchestrator | Keeps local MLX supervision disabled. |
 | `NEO_ORCHESTRATOR_TENANT_REPO_SYNC_ENABLED` | Orchestrator | Master toggle for the `tenant-repo-sync` pull lane. Cloud profile default-on when `tenantRepos[]` is configured; local profile default-off. Set explicitly to override the deployment-profile default. |

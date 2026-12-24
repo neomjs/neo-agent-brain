@@ -302,14 +302,15 @@ test.describe('check-aiconfig-antipatterns guard — A1 module-level env re-deri
         expect(findAntipatterns(importHeader + 'const msg = `const x = process.env.NEO_HOST`;\n')).toEqual([])
     });
 
-    test('A1: rule-scoped grandfathering — the wake daemon is exempt for A1 only, and A1 stays independent of B3/A5 sets', () => {
+    test('A1: rule-scoped grandfathering — devFleetServer is exempt for A1 only, wake daemon left the allowlist, and A1 stays independent of B3/A5 sets', () => {
         const content = importHeader + "const DB_PATH = process.env.NEO_DB_PATH || './db';\nif (hasEnvValue('NEO_X')) { run(); }\n";
         const hits    = findAntipatterns(content);
 
         expect(hits.map(h => h.rule).sort()).toEqual(['A1', 'A5']);
-        expect(filterAllowlistedHits(hits, 'ai/daemons/wake/daemon.mjs').map(h => h.rule)).toEqual(['A5']);
+        expect(filterAllowlistedHits(hits, 'ai/services/fleet/devFleetServer.mjs').map(h => h.rule)).toEqual(['A5']);
         expect(filterAllowlistedHits(hits, 'ai/services/fresh/NewService.mjs').map(h => h.rule).sort()).toEqual(['A1', 'A5']);
-        expect(ALLOWLIST.A1.has('ai/daemons/wake/daemon.mjs')).toBe(true)
+        expect(ALLOWLIST.A1.has('ai/services/fleet/devFleetServer.mjs')).toBe(true);
+        expect(ALLOWLIST.A1.has('ai/daemons/wake/daemon.mjs')).toBe(false)
     });
 
     test('A1 CLI regression: an import-gated module-level re-derivation in a fresh ai/ file exits non-zero', () => {

@@ -15,15 +15,14 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
  *    isolated `EventEmitter` and injected `exit` port (`SIGINT` → `0`, `SIGTERM` → `0`,
  *    `uncaughtException` → `DAEMON_EXIT_CRASH`, `exit` → release-only, `onShutdown` ordering,
  *    and double-signal idempotency).
- * 2. Concise delegation checks verifying all four daemons delegate singleton locking and exit
+ * 2. Concise delegation checks verifying all three daemons delegate singleton locking and exit
  *    handler installation to `../shared/daemonSingleton.mjs` with zero bare `process.exit()`.
  */
 
 const DAEMONS = [
     {key: 'orchestrator', file: 'ai/daemons/orchestrator/daemon.mjs'},
     {key: 'embed',        file: 'ai/daemons/embed/daemon.mjs'},
-    {key: 'message',      file: 'ai/daemons/message/daemon.mjs'},
-    {key: 'wake',         file: 'ai/daemons/wake/daemon.mjs'}
+    {key: 'message',      file: 'ai/daemons/message/daemon.mjs'}
 ];
 
 /**

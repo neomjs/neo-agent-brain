@@ -123,7 +123,6 @@ export function buildHostEdgeEnv({stateDir = resolveHostEdgeStateDir()} = {}) {
         NEO_ORCHESTRATOR_TEMPORAL_SUMMARY_ENABLED: 'false',
 
         // Host-edge-class lanes this topology does not elect for the host edge:
-        NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED   : 'false',
         NEO_ORCHESTRATOR_DEV_SERVER_ENABLED      : 'false',
         NEO_ORCHESTRATOR_MLX_ENABLED             : 'false',
         NEO_ORCHESTRATOR_OLLAMA_ENABLED          : 'false',

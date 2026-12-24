@@ -404,7 +404,7 @@ function renderWakeHook() {
         ' *          --project-id <id> --directory <seatCheckout>',
         ' *',
         ' * Writes <data-home>/opencode/wake-envelope.json (atomic tmp+rename, chmod 0600) — the contract',
-        ' * consumed by the wake daemon\'s opencode-server route (ai/daemons/wake/daemon.mjs). Credentials',
+        ' * consumed by the wake receiver\'s opencode-server route (ai/daemons/wake/localWakeAdapters.mjs / receiver.mjs). Credentials',
         ' * are read from OPENCODE_SERVER_USERNAME / OPENCODE_SERVER_PASSWORD in the process env and never',
         ' * accepted as flags, so the secret never touches argv (ps-visible).',
         ' *',

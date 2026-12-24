@@ -418,7 +418,7 @@ services:
   # image via the generalized `SERVICE_ENTRYPOINT` arg. AiConfig defaults to the
   # cloud/container-plane scheduler profile — only the cloud-deployable lanes
   # (summary, backup, dream, golden-path) run; local-only lanes and local inference
-  # launchers (primary-dev-sync, kbSync, bridgeDaemon, MLX/LMS/Ollama) are disabled.
+  # launchers (primary-dev-sync, kbSync, MLX/LMS/Ollama) are disabled.
   # `cloud` profile — started by `docker compose --profile cloud up`.
   orchestrator:
     # The orchestrator spawns git; node as PID 1 never reaps a re-parented child, Docker's init does.

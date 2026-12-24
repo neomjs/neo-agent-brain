@@ -300,7 +300,6 @@ export class OrchestratorBase extends Base {
     get swarmHeartbeatIdentity()                   { return process.env.NEO_AGENT_IDENTITY?.trim() || undefined; }
     get primaryDevSyncEnabled()                    { return resolveDeploymentEnabled('primaryDevSyncEnabled'); }
     get chromaDaemonEnabled()                      { return resolveDeploymentEnabled('chromaDaemonEnabled'); }
-    get bridgeDaemonEnabled()                      { return resolveDeploymentEnabled('bridgeDaemonEnabled'); }
     get neuralLinkBridgeEnabled()                  { return resolveDeploymentEnabled('neuralLinkBridgeEnabled'); }
     get embedDaemonEnabled()                       { return resolveDeploymentEnabled('embedDaemonEnabled'); }
     get messageDaemonEnabled()                     { return resolveDeploymentEnabled('messageDaemonEnabled'); }

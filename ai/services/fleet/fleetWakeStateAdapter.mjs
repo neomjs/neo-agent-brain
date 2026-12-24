@@ -1,4 +1,3 @@
-import {spawnSync}         from 'node:child_process'
 import {isDeepStrictEqual} from 'node:util'
 import {redactCredentials} from './redactCredentials.mjs'
 import {
@@ -13,33 +12,22 @@ import path                       from 'node:path'
 
 /**
  * @module ai/services/fleet/fleetWakeStateAdapter
- * @summary Maps wake-subscription intent + wake-daemon liveness into per-agent wake-state
+ * @summary Maps wake-subscription intent + delivery liveness into per-agent wake-state
  * observation rows for the Fleet roster DTO — the wake axis of the S2 telltale taxonomy.
  *
  * The adapter reads OBSERVATION truth only, never control intent: subscription state comes through
  * an injected read path (the caller owns identity binding, mirroring `fleetA2AActivityAdapter`),
- * and daemon liveness comes from the wake daemon's exclusive-create PID file plus a
- * `process.kill(pid, 0)` existence probe. Terminal delivery failures come from the daemon-owned
- * atomic receipt file, independently readable even when the affected seat cannot receive A2A.
- * Watermark/state-file mtime is deliberately NOT a
- * liveness signal: the watermark advances only on delivery activity, so a quiet fleet would be
- * indistinguishable from a dead daemon. The `setWakeEnabled` control verb mutates state that this
- * producer independently observes — the two never share a source.
+ * and delivery liveness / terminal delivery failures arrive through entrypoint-injected resolvers
+ * (`resolveDeliveryLiveness` / `resolveTerminalDeliveryFailures`) or an explicit receipt-file path.
+ * The `setWakeEnabled` control verb mutates state that this producer independently observes — the
+ * two never share a source.
  *
- * Fail-honest discipline (the graduated taxonomy's honest-degradation rule): every unreadable
- * source degrades to `unknown` with a reason — absence of truth is never rendered as a healthy
- * default. The adapter itself never resolves configuration — config resolution belongs to process
- * entrypoints and this module is not one: the PID file path is injected by the composing
- * entrypoint; without it, liveness is honestly `unknown`.
- *
- * The delivery axes are RESOLVER-INJECTABLE at the same entrypoint boundary: a deployment whose
- * delivery authority is not a host daemon (a containerized plane owning delivery, with its own
- * vouching surface) injects `resolveDeliveryLiveness` / `resolveTerminalDeliveryFailures` instead
- * of file paths that would measure a process which no longer exists — an absent retired daemon's
- * PID file reads as OBSERVED not-running and would fabricate `suppressed` for every active
- * subscription. Injected resolvers carry the exact same return contracts as the built-in sources
- * and degrade identically: a throw or an out-of-contract answer becomes `unknown` with the reason
- * preserved, never a fabricated state.
+ * Fail-honest discipline (the graduated taxonomy's honest-degradation rule): every unreadable or
+ * unconfigured source degrades to `unknown` with a reason — absence of truth is never rendered as
+ * a healthy default or a fabricated `suppressed`. The adapter itself never resolves configuration —
+ * config resolution belongs to process entrypoints. Injected resolvers carry explicit return
+ * contracts and degrade identically: a throw or an out-of-contract answer becomes `unknown` with
+ * the reason preserved, never a fabricated state.
  */
 
 export const WAKE_STATES = Object.freeze(['on', 'off', 'suppressed', 'unknown'])
@@ -65,95 +53,8 @@ export const CODEX_HOOK_WAKE_REASONS = Object.freeze({
 const WAKE_RECORD_KEY_PATTERN = /^[a-f0-9]{64}$/
 const WAKE_PRINCIPAL_PATTERN  = /^@[a-z0-9][a-z0-9-]*$/
 
-/*
- * The daemon-identity marker: the wake daemon's own launch path fragment, matched against the
- * probed process's command line. A responding PID proves that SOME process answers — the OS
- * recycles PIDs, so without a command match a reused PID would impersonate a live daemon.
- */
-export const WAKE_DAEMON_COMMAND_MARKER = 'daemons/wake/daemon.mjs'
-
 /**
- * @summary Resolves wake-daemon liveness from its PID file — observed, stale-aware,
- * reuse-aware, fail-honest.
- *
- * The daemon creates its PID file with the exclusive-create flag, so a missing file is OBSERVED
- * not-running (`alive: false`), not an unknown. A present file still requires two proofs: the
- * process probe (`ESRCH` proves the recorded process is gone — a stale file; `EPERM` proves a
- * process exists) AND a process-identity check — the OS recycles PIDs, so the responding process's
- * command line must carry the daemon's own launch marker before the probe counts as the daemon.
- * A responding PID whose command lacks the marker is OBSERVED dead-with-reuse; an unreadable
- * command line (or any other failure — unreadable file, malformed content, unexpected probe
- * error) degrades to `'unknown'` with the reason preserved.
- * @param {Object} options={}
- * @param {String|null} [options.pidFilePath] Absolute path to the daemon's PID file; `null` ⇒ unknown.
- * @param {Function} [options.readFile] `(path) => String` override for tests; defaults to `node:fs`.
- * @param {Function} [options.probeProcess] `(pid) => void` throwing ESRCH/EPERM; defaults to `process.kill(pid, 0)`.
- * @param {Function} [options.readProcessCommand] `(pid) => String|null` override for tests;
- *     defaults to a `ps -p <pid> -o command=` read. `null`/throw ⇒ identity unknown.
- * @returns {{alive: Boolean|'unknown', reason: String|null}}
- */
-export function resolveDaemonLiveness({
-    pidFilePath = null,
-    readFile = path => fs.readFileSync(path, 'utf8'),
-    probeProcess = pid => process.kill(pid, 0),
-    readProcessCommand = readProcessCommandViaPs
-} = {}) {
-    if (!pidFilePath) {
-        return {alive: 'unknown', reason: 'wake daemon PID file path not configured'}
-    }
-
-    let raw
-
-    try {
-        raw = readFile(pidFilePath)
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return {alive: false, reason: null}
-        }
-        return {alive: 'unknown', reason: normalizeReason(error)}
-    }
-
-    const pid = Number(String(raw).trim())
-
-    if (!Number.isSafeInteger(pid) || pid <= 0) {
-        return {alive: 'unknown', reason: 'malformed wake daemon PID file'}
-    }
-
-    try {
-        probeProcess(pid)
-    } catch (error) {
-        if (error?.code === 'ESRCH') {
-            return {alive: false, reason: 'stale PID file: recorded process is gone'}
-        }
-        if (error?.code !== 'EPERM') {
-            return {alive: 'unknown', reason: normalizeReason(error)}
-        }
-        // EPERM: a process exists at that pid — identity still unverified, fall through.
-    }
-
-    // A responding PID is not yet the daemon: verify process identity against the launch marker,
-    // or a recycled PID would impersonate a live daemon.
-    let command
-
-    try {
-        command = readProcessCommand(pid)
-    } catch (error) {
-        return {alive: 'unknown', reason: normalizeReason(error)}
-    }
-
-    if (command == null || command === '') {
-        return {alive: 'unknown', reason: 'wake daemon process identity unreadable'}
-    }
-
-    if (!String(command).includes(WAKE_DAEMON_COMMAND_MARKER)) {
-        return {alive: false, reason: 'PID reused by another process: recorded daemon is gone'}
-    }
-
-    return {alive: true, reason: null}
-}
-
-/**
- * @summary Read the daemon-owned terminal delivery-failure receipts once per Fleet snapshot.
+ * @summary Read terminal delivery-failure receipts once per Fleet snapshot.
  * Missing means no terminal failure has ever been recorded; malformed/unreadable means unknown,
  * never healthy-by-default.
  * @param {Object} options={}
@@ -238,22 +139,6 @@ export function createTerminalDeliveryFailuresFileReader({deliveryFailureFilePat
         deliveryFailureFilePath,
         ...(readDeliveryFailureFile && {readDeliveryFailureFile})
     })
-}
-
-/**
- * @summary Default process-identity reader: the probed pid's command line via `ps` (portable across
- * macOS/Linux). Returns `null` when `ps` yields nothing (the identity stays unknown, never guessed).
- * @param {Number} pid
- * @returns {String|null}
- */
-function readProcessCommandViaPs(pid) {
-    const result = spawnSync('ps', ['-p', String(pid), '-o', 'command='], {encoding: 'utf8'})
-
-    if (result.status !== 0) return null
-
-    const command = (result.stdout || '').trim()
-
-    return command === '' ? null : command
 }
 
 /**
@@ -356,7 +241,7 @@ export function readActiveCodexHookBlock({
  * fabricate precision.
  * @param {Object} options={}
  * @param {'active'|'none'|'unknown'} options.subscriptionState One agent's wake-subscription intent.
- * @param {Boolean|'unknown'} options.daemonAlive Daemon liveness from {@link resolveDaemonLiveness}.
+ * @param {Boolean|'unknown'} options.daemonAlive Observed delivery liveness (`true` / `false` / `'unknown'`).
  * @param {'none'|'failed'|'unknown'} [options.deliveryFailureState='none'] Terminal receipt axis.
  * @param {Boolean} [options.nativeHookBlocked=false] True when a live Codex wake-hook admission block is observed.
  * @returns {'on'|'off'|'suppressed'|'unknown'}
@@ -397,28 +282,24 @@ export function resolveAgentWakeState({subscriptionState, daemonAlive, deliveryF
  * @param {Function} [options.wakeIdentityFor] `(agent) => String` mapping a fleet roster row onto
  *     its wake identity. Default: `'@' + (githubUsername ?? id)` — the swarm's mailbox-identity
  *     convention; override at the entrypoint if the deployment maps identities differently.
- * @param {String|null} [options.pidFilePath] Wake daemon PID file path (entrypoint-resolved).
- * @param {String|null} [options.deliveryFailureFilePath] Daemon-owned terminal receipt path. When
- *     omitted beside a configured PID path, defaults to `wake-delivery-failures.json` in that same
- *     injected directory; no config or env is resolved here.
+ * @param {String|null} [options.deliveryFailureFilePath] Explicit terminal receipt file path; when
+ *     omitted alongside `resolveTerminalDeliveryFailures`, terminal delivery failures degrade
+ *     honestly to `unknown`.
  * @param {String|null} [options.wakeReceiverStateDir] Host wake-receiver state directory used to
  *     inspect active Codex primary-session spool `.status` blocks (`native-recipient:codex-hook-*`).
  * @param {String|null} [options.wakeReceiverManifestPath] Host wake-receiver manifest path used to
  *     prove a pending Codex hook block still belongs to an active `primary-session` route.
  * @param {Function} [options.loadWakeManifest=loadWakeReceiverManifest] Loader seam for manifest reads.
- * @param {Function|null} [options.resolveDeliveryLiveness] Axis-level replacement for the PID-file
- *     liveness source: `() => {alive: Boolean|'unknown', reason: String|null}` (sync or async).
- *     When provided, the PID-file path is not consulted for liveness — the entrypoint has named a
- *     different delivery authority. Throw or out-of-contract ⇒ `alive: 'unknown'` with the reason.
+ * @param {Function|null} [options.resolveDeliveryLiveness] Delivery-liveness resolver:
+ *     `() => {alive: Boolean|'unknown', reason: String|null}` (sync or async). Omitted ⇒ honestly
+ *     `{alive: 'unknown', reason: 'delivery liveness resolver not configured'}`. Throw or
+ *     out-of-contract ⇒ `alive: 'unknown'` with the reason.
  * @param {Function|null} [options.resolveTerminalDeliveryFailures] Axis-level replacement for the
  *     receipt-file source: `() => {state: 'observed'|'unknown', reason: String|null,
  *     byIdentity: Map<String,Object[]>}` (sync or async). Same degradation contract as its file
  *     sibling; rows must be pre-sorted newest-first per identity if order matters to the caller.
- * @param {Function} [options.readFile] Test seam for {@link resolveDaemonLiveness}.
  * @param {Function} [options.readDeliveryFailureFile] Test seam for terminal receipt reads.
  * @param {Function} [options.readPrimarySessionFile] Test seam for {@link readActiveCodexHookBlock}.
- * @param {Function} [options.probeProcess] Test seam for {@link resolveDaemonLiveness}.
- * @param {Function} [options.readProcessCommand] Test seam for {@link resolveDaemonLiveness}.
  * @param {Date|String} [options.capturedAt] Capture timestamp.
  * @returns {Promise<{capability: Object, states: Object[]}>} `states` rows:
  *     `{agentId, wake, confidence, source}` (+ `reason` when `wake` is `unknown`).
@@ -428,18 +309,14 @@ export async function readFleetWakeStateSnapshot({
     resolveSubscriptionState = null,
     listActiveSubscriptionIdentities = null,
     wakeIdentityFor = agent => `@${agent.githubUsername ?? agent.id}`,
-    pidFilePath = null,
     deliveryFailureFilePath = null,
     wakeReceiverStateDir = null,
     wakeReceiverManifestPath = null,
     loadWakeManifest = loadWakeReceiverManifest,
     resolveDeliveryLiveness = null,
     resolveTerminalDeliveryFailures = null,
-    readFile,
     readDeliveryFailureFile,
     readPrimarySessionFile,
-    probeProcess,
-    readProcessCommand,
     capturedAt = new Date()
 } = {}) {
     // The bulk reader wins when provided: one fresh scan per snapshot becomes a per-agent
@@ -463,17 +340,11 @@ export async function readFleetWakeStateSnapshot({
     }
     const liveness = resolveDeliveryLiveness
         ? await resolveInjectedLiveness(resolveDeliveryLiveness)
-        : resolveDaemonLiveness({
-            pidFilePath,
-            ...(readFile           && {readFile}),
-            ...(probeProcess       && {probeProcess}),
-            ...(readProcessCommand && {readProcessCommand})
-        })
+        : {alive: 'unknown', reason: 'delivery liveness resolver not configured'}
     const failures = resolveTerminalDeliveryFailures
         ? await resolveInjectedFailures(resolveTerminalDeliveryFailures)
         : readTerminalDeliveryFailures({
-            deliveryFailureFilePath: deliveryFailureFilePath ||
-                (pidFilePath ? path.join(path.dirname(pidFilePath), 'wake-delivery-failures.json') : null),
+            deliveryFailureFilePath,
             ...(readDeliveryFailureFile && {readDeliveryFailureFile})
         })
 

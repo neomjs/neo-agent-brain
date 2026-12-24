@@ -485,6 +485,33 @@ export async function startOrchestrator(options = {}) {
 }
 
 /**
+ * @summary Refuses orchestrator boot loudly when `NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED` is set
+ * to a truthy value (`true` / `1`), naming the retired wake-daemon lane and its replacement
+ * (`ai/daemons/wake/receiver.mjs` / `com.neomjs.agent-os-wake`). Falsy (`false` / `0`) and unset
+ * values pass cleanly so existing cloud/host overlays continue booting without churn.
+ * @param {Object<String, String|undefined>} [env=process.env]
+ */
+export function assertRetiredBridgeDaemonEnv(env = process.env) {
+    const raw = env?.NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED;
+
+    if (raw == null) {
+        return;
+    }
+
+    const normalized = String(raw).trim().toLowerCase();
+
+    if (normalized === 'true' || normalized === '1') {
+        throw new Error(
+            'NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED=true is no longer supported: the dormant ' +
+            'graph-attached wake daemon (ai/daemons/wake/daemon.mjs) and bridgeDaemon lane have ' +
+            'been retired. Final-mile wake delivery is owned by the separately supervised ' +
+            'graphless host receiver (ai/daemons/wake/receiver.mjs / com.neomjs.agent-os-wake). ' +
+            'Remove NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED or set it to false.'
+        );
+    }
+}
+
+/**
  * @summary THE orchestrator boot sequence — the single ordered gate every launcher passes through.
  *
  * Exported rather than inlined into the CLI guard because `hostEdge.mjs` is a second legitimate
@@ -498,16 +525,20 @@ export async function startOrchestrator(options = {}) {
  * misconfigured process dies, and so does the one that was working. So a launch this function
  * rejects must write NOTHING — no state directory, no PID file, no log.
  *
- * Two gates, in order:
- * 1. **Config freshness** — a stale overlay missing a leaf its template added, named with the
+ * Three gates, in order:
+ * 1. **Retired bridgeDaemon toggle** — refuses `NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED=true|1`
+ *    loudly, pointing operators to `ai/daemons/wake/receiver.mjs`.
+ * 2. **Config freshness** — a stale overlay missing a leaf its template added, named with the
  *    actionable `--migrate-config` fix rather than a cryptic downstream crash. `authorityProfile`
  *    carries no default, so an undeclared role surfaces here as a required-env finding.
- * 2. **Role validity** — membership in the frozen profile enum. Requiredness proves non-empty and
+ * 3. **Role validity** — membership in the frozen profile enum. Requiredness proves non-empty and
  *    typed; it cannot prove that `container-plain` is not a role.
  *
  * @returns {Promise<void>}
  */
 export async function bootOrchestratorCli() {
+    assertRetiredBridgeDaemonEnv();
+
     const {findings} = AiConfig.validateRequiredEnv({entrypoint: 'orchestrator-daemon'});
 
     await assertConfigFresh({requiredFindings: findings});

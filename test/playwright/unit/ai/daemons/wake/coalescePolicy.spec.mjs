@@ -3,8 +3,6 @@ import {
     COALESCE_HARD_CAP_MS,
     computeFlushDelayMs,
     computeFlushHoldMs,
-    computeQueueFlushDelayMs,
-    computeQueueFlushHoldMs,
     computeUrgentFlushDelayMs,
     computeUrgentFlushHoldMs,
     groupWakeEventsByBucket,
@@ -266,26 +264,7 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
             expect(isUrgentWakeEvent({type: 'message', messageId: 'M-5', priority: 'high',   sentAt: freshIso}, T0)).toBe(true);
             expect(isUrgentWakeEvent({type: 'message', messageId: 'M-6', priority: 'normal', sentAt: freshIso}, T0)).toBe(false);
             expect(isUrgentWakeEvent({type: 'message', messageId: 'M-7', priority: 'high',   sentAt: staleIso}, T0)).toBe(false);
-            expect(isUrgentWakeEvent({type: 'task',    taskId   : 'T-2', priority: 'high',   sentAt: freshIso}, T0)).toBe(false);
-
-            // Queue wrappers keep ordinary refractory off urgent wakes while preserving ordinary batching
-            const baseOpts = {
-                now                : T0 + 1_000,
-                windowMs           : 150_000,
-                firstQueuedAt      : T0 + 1_000,
-                firstUrgentQueuedAt: T0 + 1_000,
-                lastFlushAt        : T0,
-                lastUrgentFlushAt  : 0,
-                refractoryMs       : POST_FLUSH_REFRACTORY_MS,
-                urgentWindowMs     : 50,
-                urgentRefractoryMs : 5_000,
-                capMs              : COALESCE_HARD_CAP_MS
-            };
-
-            expect(computeQueueFlushDelayMs({...baseOpts, urgent: false})).toBe(599_000);
-            expect(computeQueueFlushDelayMs({...baseOpts, urgent: true})).toBe(50);
-            expect(computeQueueFlushHoldMs({...baseOpts,  urgent: false})).toBe(599_000);
-            expect(computeQueueFlushHoldMs({...baseOpts,  urgent: true})).toBe(0);
+            expect(isUrgentWakeEvent({type: 'task',    taskId   : 'T-2', priority: 'high',   sentAt: freshIso}, T0)).toBe(false)
         });
 
         test('isUrgentWakeEnvelope validates urgent wake/digest envelopes and rejects stale or ordinary digests', () => {

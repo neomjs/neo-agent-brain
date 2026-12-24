@@ -2540,10 +2540,10 @@ class ConfigBase extends ConfigProvider {
                  * without changing remote graph-backed A2A / Memory Core behavior.
                  * `null` means "use the deployment profile default" (`local` enables,
                  * `cloud` disables); set `true` only when explicitly opting a lane back in.
-                 * Exceptions default `false`: `bridgeDaemonEnabled` and
-                 * `swarmHeartbeatEnabled`. These control the graph-attached wake child and
-                 * heartbeat lane respectively; the separately supervised graphless receiver
-                 * has its own lifecycle. All remain env-overridable to re-enable.
+                 * Exception defaults `false`: `swarmHeartbeatEnabled`, which controls the
+                 * heartbeat lane; the separately supervised graphless wake receiver
+                 * (`ai/daemons/wake/receiver.mjs`) has its own lifecycle. All remain
+                 * env-overridable to re-enable.
                  * @type {Object}
                  */
                 localOnly: {
@@ -2551,10 +2551,6 @@ class ConfigBase extends ConfigProvider {
                     // Local profile may supervise a child Chroma process; cloud profile
                     // reaches the compose-owned `chroma` peer container instead.
                     chromaDaemonEnabled    : leaf(null, 'NEO_ORCHESTRATOR_CHROMA_DAEMON_ENABLED', 'boolean'),
-                    // Gates the Orchestrator's graph-attached wake/daemon.mjs child, which matches,
-                    // coalesces and delivers GraphLog events. Defaults OFF. The separately supervised
-                    // graphless wake/receiver.mjs final mile is outside this gate.
-                    bridgeDaemonEnabled    : leaf(false, 'NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED', 'boolean'),
                     neuralLinkBridgeEnabled: leaf(null, 'NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED', 'boolean'),
                     // The embed daemon durably drains the add_memory WAL into the content store
                     // (ai/daemons/embed/daemon.mjs). Local profile supervises it as a child

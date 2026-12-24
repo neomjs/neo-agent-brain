@@ -72,7 +72,8 @@ const ORCHESTRATOR_REF = '#12139 / #12065';
  */
 const RETIRED_PRIMITIVES = [
     'shared/chunkPath.mjs',
-    'shared/archivePath.mjs'
+    'shared/archivePath.mjs',
+    'daemons/wake/daemon.mjs'
 ];
 
 /**
@@ -96,7 +97,8 @@ const RETIRED_CONFIG_FLAGS = [
     'autoGoldenPath',
     'realTimeMemoryParsing',
     'autoIngestFileSystem',
-    'autoSync'
+    'autoSync',
+    'bridgeDaemonEnabled'
 ];
 
 /**

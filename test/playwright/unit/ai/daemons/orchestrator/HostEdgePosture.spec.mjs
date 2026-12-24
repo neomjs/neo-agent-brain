@@ -72,7 +72,6 @@ const NON_LAUNCHER_REFERENCES = Object.freeze([
     'ai/daemons/kb-alerting/daemon.mjs',
     'ai/daemons/orchestrator/Orchestrator.mjs',
     'ai/daemons/orchestrator/daemon.mjs',
-    'ai/daemons/wake/daemon.mjs',
     'deploy/cloud/Dockerfile',
     'src/composition/orchestrator/hostEdgeProfile.mjs',
     'ai/scripts/lint/lint-config-template-ssot.mjs'
@@ -300,6 +299,18 @@ test.describe('#16229 — a refused launch is a genuine no-op', () => {
         expect(created, 'an invalid role must not create its state directory').toBe(false);
     });
 
+    test('retired NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED=true refuses before enforceSingleton and names wake/receiver.mjs (#2555)', () => {
+        const {created, status, stderr} = probeRefusal({
+            [ROLE_ENV]                            : ORCHESTRATOR_AUTHORITY_PROFILE.hostEdge,
+            NEO_AI_DEPLOYMENT_MODE                : 'local',
+            NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED: 'true'
+        });
+
+        expect(status, `expected a refusal, got status ${status}: ${stderr}`).not.toBe(0);
+        expect(stderr).toContain('ai/daemons/wake/receiver.mjs');
+        expect(created, 'a refused retired bridgeDaemon launch must not create its state directory').toBe(false);
+    });
+
     test('POSITIVE CONTROL: the same probe with a valid role gets PAST the guard', () => {
         // Without this control the two refusals above prove nothing — any startup failure
         // (a missing module, a bad cwd) would satisfy them. This asserts the probe harness itself
@@ -313,7 +324,6 @@ test.describe('#16229 — a refused launch is a genuine no-op', () => {
             NEO_ORCHESTRATOR_CHROMA_DAEMON_ENABLED  : 'false',
             NEO_ORCHESTRATOR_EMBED_DAEMON_ENABLED   : 'false',
             NEO_ORCHESTRATOR_MESSAGE_DAEMON_ENABLED : 'false',
-            NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED  : 'false',
             NEO_ORCHESTRATOR_DEV_SERVER_ENABLED     : 'false',
             NEO_ORCHESTRATOR_NL_BRIDGE_ENABLED      : 'false',
             NEO_ORCHESTRATOR_SWARM_HEARTBEAT_ENABLED: 'false'

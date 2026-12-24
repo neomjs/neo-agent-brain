@@ -357,11 +357,12 @@ class FleetManager extends Base {
      */
     provisionAndStartFn = null
     /**
-     * Wake-state observation options for {@link fleetWakeStatus} — `{pidFilePath,
-     * resolveSubscriptionState}` per the `fleetWakeStateAdapter` contract. `null` ⇒ every source is
-     * honestly `unknown`: this service is not a config entrypoint — config resolution belongs to the
-     * composing process entrypoint, which resolves the daemon PID path + the identity-bound
-     * subscription read path and injects them here. Plain field, mirroring the sibling seams.
+     * Wake-state observation options for {@link fleetWakeStatus} — `{resolveDeliveryLiveness,
+     * resolveTerminalDeliveryFailures, resolveSubscriptionState}` per the `fleetWakeStateAdapter`
+     * contract. `null` ⇒ every source is honestly `unknown`: this service is not a config
+     * entrypoint — config resolution belongs to the composing process entrypoint, which injects
+     * the delivery-liveness and subscription read paths here. Plain field, mirroring the sibling
+     * seams.
      * @member {Object|null} wakeStateOptions=null
      */
     wakeStateOptions = null
@@ -1090,8 +1091,8 @@ class FleetManager extends Base {
      *
      * Delegates to `fleetWakeStateAdapter.readFleetWakeStateSnapshot` with the registry roster (one
      * row per REGISTERED agent, same one-agent-set rule as the sibling views) plus the injected
-     * {@link #member-wakeStateOptions}. Observation truth only: subscription intent × daemon PID-file
-     * liveness × the daemon-owned terminal delivery-failure receipts; the `setWakeEnabled` control
+     * {@link #member-wakeStateOptions}. Observation truth only: subscription intent × injected
+     * delivery liveness × terminal delivery-failure receipts; the `setWakeEnabled` control
      * verb mutates state this view independently observes.
      * Fail-honest: with no injected options every row reads `unknown` under a `degraded/none`
      * capability — "we cannot see" stays distinguishable from "the fleet is off"; the state is never

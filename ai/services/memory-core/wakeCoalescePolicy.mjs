@@ -1,8 +1,8 @@
 /**
- * @summary Pure policy governing the wake daemon's event-coalescing and message-admission shape:
+ * @summary Pure policy governing wake event-coalescing and message-admission shape:
  * the rolling window, hard flush cap, post-flush refractory, and canonical mailbox-age horizon.
  *
- * **Failure mode this replaces (the wake-per-message cadence):** the daemon's original
+ * **Failure mode this replaces (the wake-per-message cadence):** the original
  * 30-second FIXED window armed on the first queued event and flushed at window end. That bundles
  * INTRA-burst traffic (one peer sending three messages in seconds) — but the dominant swarm cadence
  * is INTER-turn: lifecycle messages land 1–5 minutes apart during an active evening, so each caught
@@ -10,7 +10,7 @@
  * prompt + context reload), so a single-event wake spends tens of thousands of tokens to deliver
  * one message header.
  *
- * **The policy (mechanism in `daemon.mjs`, decisions here):**
+ * **The policy (consumed by `WakeSubscriptionService`, decisions here):**
  * - **Rolling window:** every newly queued event re-arms the flush timer to the full window —
  *   trailing arrivals join the digest instead of arming the next wake. Quiet-for-`window` flushes.
  * - **Hard cap:** the digest flushes no later than {@link COALESCE_HARD_CAP_MS} after its FIRST
@@ -28,14 +28,10 @@
  *   Admission itself ({@link isMessageWakeFresh}) and the flush-time partition
  *   ({@link partitionMessageWakesByFreshness}) both live here, consumed by every wake producer.
  *
- * Kept pure (no timers, DB, config, or daemon state) so the policy is unit-testable in isolation,
- * mirroring the daemon's other focused modules (`flushDeferPolicy.mjs`, `queries.mjs`,
- * `wokenWatermark.mjs`). The daemon supplies `firstQueuedAt` / `lastFlushAt`; this module only
- * decides delays and message-age admission.
- *
- * Memory Core now owns this policy for Shape B. The legacy Shape-C daemon imports the same
- * functions until the graph-tailing route is removed at cutover, so the transition cannot fork
- * the turn-priced wake contract.
+ * Kept pure (no timers, DB, config, or daemon state) so the policy is unit-testable in isolation.
+ * Memory Core (`WakeSubscriptionService`) owns this policy for Shape B wake coalescing and
+ * supplies `firstQueuedAt` / `lastFlushAt`; this module only decides delays and message-age
+ * admission.
  *
  * @module ai/services/memory-core/wakeCoalescePolicy
  */
@@ -591,74 +587,6 @@ export function computeUrgentFlushHoldMs({
         capRemaining        = Math.max(0, (firstUrgentQueuedAt + capMs) - now);
 
     return Math.min(refractoryRemaining, capRemaining)
-}
-
-/**
- * @summary Builds the pure arm-time/flush-time timing bag for a queued subscription from its
- * queue state and `wakeDispatch` leaves (destructured by name to remain proxy-safe).
- * @param {Object}      opts
- * @param {Number}      opts.now
- * @param {Object[]}    opts.queue
- * @param {Number}      opts.firstQueuedAt
- * @param {Number|null} [opts.firstUrgentQueuedAt=null]
- * @param {Number}      [opts.lastFlushAt=0]
- * @param {Number}      [opts.lastUrgentFlushAt=0]
- * @param {Number|null} [opts.overrideSeconds]
- * @param {Object}      opts.wakeDispatch
- * @returns {Object}
- */
-export function buildQueueCoalescePolicyInput({
-    now,
-    queue               = [],
-    firstQueuedAt,
-    firstUrgentQueuedAt = null,
-    lastFlushAt         = 0,
-    lastUrgentFlushAt   = 0,
-    overrideSeconds,
-    wakeDispatch
-}) {
-    const {
-        coalesceWindowSeconds,
-        flushRefractorySeconds,
-        flushHardCapSeconds,
-        urgentCoalesceWindowMs,
-        urgentFlushRefractorySeconds
-    } = wakeDispatch;
-    const capMs = flushHardCapSeconds * 1000;
-
-    return {
-        now,
-        urgent             : queue.some(event => isUrgentWakeEvent(event, now)),
-        windowMs           : resolveCoalesceWindowMs({overrideSeconds, defaultSeconds: coalesceWindowSeconds, capMs}),
-        firstQueuedAt,
-        firstUrgentQueuedAt: firstUrgentQueuedAt ?? firstQueuedAt,
-        lastFlushAt,
-        lastUrgentFlushAt,
-        refractoryMs       : flushRefractorySeconds * 1000,
-        urgentWindowMs     : urgentCoalesceWindowMs,
-        urgentRefractoryMs : urgentFlushRefractorySeconds * 1000,
-        capMs
-    }
-}
-
-/**
- * @summary Resolves arm-time flush delay for a queue that may hold fresh urgent events.
- * @param {Object}  opts Policy inputs shared across ordinary and urgent flush scheduling.
- * @param {Boolean} opts.urgent Whether the queue holds at least one fresh urgent message event.
- * @returns {Number} Timer delay in ms.
- */
-export function computeQueueFlushDelayMs(opts) {
-    return opts.urgent ? computeUrgentFlushDelayMs(opts) : computeFlushDelayMs(opts)
-}
-
-/**
- * @summary Resolves flush-time hold remaining for a queue that may hold fresh urgent events.
- * @param {Object}  opts Policy inputs shared across ordinary and urgent flush holds.
- * @param {Boolean} opts.urgent Whether the queue holds at least one fresh urgent message event.
- * @returns {Number} Remaining hold in ms (`0` = flush now).
- */
-export function computeQueueFlushHoldMs(opts) {
-    return opts.urgent ? computeUrgentFlushHoldMs(opts) : computeFlushHoldMs(opts)
 }
 
 /**

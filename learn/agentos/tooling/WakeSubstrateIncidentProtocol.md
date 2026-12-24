@@ -24,7 +24,7 @@ Once declared, the protocol's freeze rule applies until reactivation evidence is
 
 ## The Freeze Rule
 
-**While an incident is active, no individual local fix authorizes wake-substrate reactivation.** Heartbeat stays off, the wake safety gate stays `tripped` (or `disabled`), the wake daemon stays stopped, and `WAKE_GATE_OVERRIDE=1` is NOT set unless the operator explicitly authorizes a controlled validation step.
+**While an incident is active, no individual local fix authorizes wake-substrate reactivation.** Heartbeat stays off, the wake safety gate stays `tripped` (or `disabled`), the host wake receiver stays stopped, and `WAKE_GATE_OVERRIDE=1` is NOT set unless the operator explicitly authorizes a controlled validation step.
 
 This rule exists because the failure mode is cross-layer. Empirical experience has shown the swarm repeatedly marking one of the eight wake-substrate layers green and discovering a failure at a neighboring layer:
 
@@ -48,9 +48,9 @@ Before any wake daemon, Memory Core MCP, or harness app restart during an active
 ### Process inventory
 
 ```bash
-# Wake daemon
-cat .neo-ai-data/wake-daemon/wake-daemon.pid 2>/dev/null
-ps aux | grep -E "daemons/wake/daemon" | grep -v grep
+# Host wake receiver (`com.neomjs.agent-os-wake`; replaced the retired graph-attached wake daemon in #2555)
+launchctl print gui/$(id -u)/com.neomjs.agent-os-wake 2>/dev/null
+ps aux | grep -E "daemons/wake/receiver" | grep -v grep
 
 # Orchestrator daemon — drives the swarm-heartbeat lane since #11766
 # (there is no standalone swarm-heartbeat process anymore)

@@ -9,7 +9,7 @@ import {generateOpenCodeSeatConfig}                   from '../../../../../../ai
 import {NeoWakeEnvelope}                              from '../../../../../../ai/services/fleet/opencodeWakeEnvelopePlugin.mjs';
 
 /**
- * The opencode-server route's "two producers, one contract" (`ai/daemons/wake/daemon.mjs`): the
+ * The opencode-server route's "two producers, one contract" (`ai/daemons/wake/localWakeAdapters.mjs` / `receiver.mjs`): the
  * seat-config boot hook and the OpenCode plant both write the seat envelope, and last-writer-wins is a
  * no-op only while both write what the reader admits. Every arm runs a producer's REAL output through
  * the REAL reader and owner guard (`dispatchLocalWake`), never a fixture shaped like the contract.

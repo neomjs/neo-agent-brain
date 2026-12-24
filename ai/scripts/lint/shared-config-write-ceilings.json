@@ -7,7 +7,7 @@
     "ceilings": {
         "test/playwright/unit/ai/daemons/orchestrator/Orchestrator.cloudOnlyGate.spec.mjs": 5,
         "test/playwright/unit/ai/daemons/orchestrator/Orchestrator.invariants.spec.mjs": 45,
-        "test/playwright/unit/ai/daemons/orchestrator/Orchestrator.spec.mjs": 65,
+        "test/playwright/unit/ai/daemons/orchestrator/Orchestrator.spec.mjs": 64,
         "test/playwright/unit/ai/daemons/orchestrator/services/DeploymentStateBridgeService.spec.mjs": 57,
         "test/playwright/unit/ai/daemons/orchestrator/services/SwarmHeartbeatService.spec.mjs": 6,
         "test/playwright/unit/ai/daemons/orchestrator/services/TenantRepoSyncService.spec.mjs": 13,

@@ -820,7 +820,7 @@ function assertFullMaterializationEffect(envelope, summary, priorState, material
  *
  * The push-based ingestion path (`ingest_source_files`, `npm run ai:kb-push-client`,
  * `npm run ai:ingest-tenant`) is unchanged. This lane is the additive PULL complement
- * for cloud tenant deployments. Host-edge lanes (`primary-dev-sync`, `bridgeDaemon`) are
+ * for cloud tenant deployments. Host-edge lanes (`primary-dev-sync`, `neuralLinkBridge`) are
  * unaffected. The container-plane `kbSync` lane remains the shared Neo-corpus scan and is never
  * re-pointed at tenant content; this lane owns tenant GitMirror acquisition instead.
  *

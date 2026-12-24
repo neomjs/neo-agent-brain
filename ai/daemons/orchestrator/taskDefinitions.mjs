@@ -335,15 +335,6 @@ export function buildTaskDefinitions({
                 return verdict.alive;
             }
         },
-        // `bridgeDaemon` lane id is a frozen lane-taxonomy / continuousTasks wire constant —
-        // kept verbatim on the wake-daemon rename so the orchestrator keeps scheduling the lane.
-        bridgeDaemon: {
-            label          : 'wake daemon',
-            command        : nodeBin,
-            args           : [path.resolve(scriptDir, '../daemons/wake/daemon.mjs')],
-            pidFileName    : 'wake-daemon.pid',
-            expectedCommand: 'daemons/wake/daemon.mjs'
-        },
         ...(hasNeuralLinkBridgePort ? {
             neuralLinkBridge: {
                 label                  : 'Neural Link Bridge',

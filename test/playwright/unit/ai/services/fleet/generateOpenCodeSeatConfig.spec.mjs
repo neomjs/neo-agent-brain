@@ -118,7 +118,9 @@ test.describe('generateOpenCodeSeatConfig (OpenCode seat scaffold emission)', ()
         // Verified against `origin/dev` at `bea77518…` before rebasing, so this bump is attributable to
         // the hook and not to inherited drift.
         // The explicit /seat/memory/** grant is the sole change from the prior artifact digest.
-        expect(digest).toBe('e9e4707d9ffab4bef77230eb2fd466b6693a420c90bf09c3dd4771c92c69f9e5')
+        // Bumped 2026-12-24: `/seat/write-wake-envelope.mjs` header comment updated from the retired
+        // wake daemon to the wake receiver (`localWakeAdapters.mjs` / `receiver.mjs`). Sole differing artifact.
+        expect(digest).toBe('deeaf7feac2776e4c9bdedb627895963a58d2774bfeb4f3e3454f1a0ed05ac14')
     });
 
     test('remote map replaces only selected servers with the exact OpenCode HTTP adapter grammar', () => {

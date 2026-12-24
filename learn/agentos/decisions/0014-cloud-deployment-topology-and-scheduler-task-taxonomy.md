@@ -61,7 +61,7 @@ The resulting authority class is deliberately absent; read it from `TASK_AUTHORI
 | Lane | Kind | Host dependency, and what it implies |
 |---|---|---|
 | `chroma` | compose-managed container | The unified vector store — ADR 0003, as amended by ADR 0017 (single flat `unified` store, dev/prod parity). It is a compose-managed container with its own `healthcheck:`, **not** an `Orchestrator`-supervised child: `hostEdgeProfile.mjs` sets `NEO_ORCHESTRATOR_CHROMA_DAEMON_ENABLED: 'false'`, so the host-edge role does not supervise it either. No lane owns it and the lanes that use it are container-plane, which is why it is `shared-primitive` rather than a lane of its own. |
-| `bridgeDaemon` | continuous | `ai/daemons/wake/daemon.mjs` delivers A2A wake digests to *local desktop agent harnesses* via `osascript` (macOS) / `tmux` keystroke simulation. **Requires a desktop harness to key into.** (A2A *message storage* via the MC server is separate and has no host dependency — distinct from this wake-*delivery* daemon.) |
+| `bridgeDaemon` *(retired 2026-12-24, #2555)* | continuous (retired) | Historically `ai/daemons/wake/daemon.mjs` delivered A2A wake digests to *local desktop agent harnesses* via `osascript` (macOS) / `tmux` keystroke simulation. **Retired in `#2555` (`#69` Option B)** — replaced by the separately supervised graphless host receiver (`ai/daemons/wake/receiver.mjs` / `com.neomjs.agent-os-wake`); see the 2026-12-24 amendment below. |
 | `mlx` | continuous (default off) | `mlx_lm.server` is macOS / Apple-Silicon local inference. **Requires host-local inference.** Model inference elsewhere is a *provider-profile* decision (external API default; a self-hosted container is a variant), not an `Orchestrator` child. Already `NEO_ORCHESTRATOR_MLX_ENABLED`-gated, default `false`. |
 | `summary` | periodic, heavy | `summarize-sessions.mjs` digests agent sessions from the graph and writes summaries back. **No host dependency** — verified, no git / spawn. Needs a model-provider endpoint. |
 | `kbSync` | periodic, heavy | `syncKnowledgeBase.mjs` runs `KB_DatabaseService.syncDatabase()` — a full re-scan of the Neo repo's own corpus. D0 recorded this as checkout-bound; it has since been made to run without the maintainer checkout (#16556), which is why its authority class today is not what D0 assumed. **The audit finding stands; the conclusion drawn from it moved.** |
@@ -462,6 +462,30 @@ above. The topology decision itself remains accepted.
 **Revalidation trigger:** re-evaluate this amendment if `kbSync` stops scanning an image-carried
 checkout, `get_class_hierarchy` becomes tenant-aware, hierarchy ceases to participate in chunk
 identity, or tenant acquisition no longer runs through an exact revision reader.
+
+### 2026-12-24 — `bridgeDaemon` lane and dormant wake daemon retired (#2555, #69 Option B)
+
+Under Brain Baseline v1 (`#191`) and `#69` Option B (`IC_kwDOUBzDFM8AAAAB3ziybA`), the dormant
+graph-attached wake daemon (`ai/daemons/wake/daemon.mjs`) and its `Orchestrator` continuous lane
+(`bridgeDaemon` / `localOnly.bridgeDaemonEnabled`) are **retired and deleted** rather than adding
+an MCP read surface to maintain a second wake deliverer.
+
+- **Active replacement:** final-mile host wake delivery belongs solely to the separately supervised
+  graphless Shape-B receiver (`ai/daemons/wake/receiver.mjs` / `com.neomjs.agent-os-wake`), paired
+  with `ai/daemons/wake/localWakeAdapters.mjs` (including `opencode-server`, `primary-session`,
+  `codex-app-server`, `kimi`, `tmux`, and loopback `webhook` routes) and container Memory Core's
+  `WakeSubscriptionService`.
+- **Fail-loud boot contract:** `bridgeDaemonEnabled` is removed from `ai/configBase.mjs` and
+  guarded against re-introduction in `ai/scripts/diagnostics/check-retired-primitives.mjs`.
+  `bootOrchestratorCli()` refuses `NEO_ORCHESTRATOR_BRIDGE_DAEMON_ENABLED=true|1` before
+  `enforceSingleton()`, naming `ai/daemons/wake/receiver.mjs` as the replacement, while falsy and
+  unset overlays continue booting cleanly.
+- **ADR successor-risk verdict:** `adr-amendment-required` — the two-role authority topology
+  (`host-edge` / `container-plane` / `shared-primitive`) and the D0 separation of wake delivery from
+  containerized A2A message storage remain Accepted and unchanged.
+
+**Revalidation trigger:** none unless a future architecture introduces a new Orchestrator-supervised
+wake-delivery child process, which triggers §9 lane classification before implementation.
 
 ## 9. Status / Lifecycle
 
