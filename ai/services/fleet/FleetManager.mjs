@@ -28,7 +28,7 @@ import {readSeatModelCatalog}                                    from './seatMod
 import {startAgentProvisioned}                                   from './startAgentProvisioned.mjs';
 import {assertWaitingTrialGeneration}                            from './harnessGeneration.mjs';
 import {createSeatHarnessProjector, summarizeHarnessGenerations} from './wireFleetHarnessAcquisition.mjs';
-import {readInstalledRuntimeGeneration, readRuntimeGeneration}   from './runtimeGeneration.mjs';
+import {assertRuntimeRestartTarget, readInstalledRuntimeGeneration, readRuntimeGeneration} from './runtimeGeneration.mjs';
 import {REPLACE_SEAT_CREDENTIAL_SCOPES}                          from '../../../src/fleet/contract/wire.mjs';
 import {randomUUID}                                              from 'node:crypto';
 import path                                                      from 'node:path';
@@ -1246,8 +1246,16 @@ class FleetManager extends Base {
      * @returns {Promise<Object>} the agent's lifecycle status (see {@link startAgent}).
      */
     async restartAgent(agentId, {expectedRuntimeGeneration, trialGenerationId} = {}) {
+        const lifecycle = this.getLifecycleService();
+
         this.assertStartPermitted('restartAgent', agentId, await this.seatParticipation(agentId));
-        this.assertStartTargets('restartAgent', agentId, {expectedRuntimeGeneration, trialGenerationId});
+
+        if (expectedRuntimeGeneration !== undefined) {
+            assertRuntimeRestartTarget({installedRuntime: lifecycle.installedRuntime, expectedRuntimeGeneration});
+        }
+        if (trialGenerationId !== undefined) {
+            assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: 'FleetManager.restartAgent'});
+        }
 
         const stopped = await this.stopAgent(agentId);
 
@@ -1255,25 +1263,11 @@ class FleetManager extends Base {
             throw new Error(`FleetManager.restartAgent: cleanup failed for agent '${agentId}'; refusing to spawn a replacement over ambiguous residual processes.`);
         }
 
-        this.assertStartTargets('restartAgent', agentId, {expectedRuntimeGeneration, trialGenerationId});
-        return this.startAgent(agentId, trialGenerationId !== undefined ? {trialGenerationId} : undefined);
-    }
-
-    /**
-     * @summary Refuses an exact runtime or waiting-trial target before Stop/Start and revalidates before Start.
-     * @param {String} method The refusing verb (`startAgent` or `restartAgent`).
-     * @param {String} agentId Registry agent id.
-     * @param {Object} [targets]
-     * @param {String} [targets.expectedRuntimeGeneration] Installed runtime identity chosen by the operator.
-     * @param {String} [targets.trialGenerationId] Waiting Antigravity generation id chosen by the operator.
-     */
-    assertStartTargets(method, agentId, {expectedRuntimeGeneration, trialGenerationId} = {}) {
-        const lifecycle = this.getLifecycleService(), next = lifecycle.installedRuntime?.generation;
         if (expectedRuntimeGeneration !== undefined) {
-            const installed = next ? readInstalledRuntimeGeneration({directory: path.dirname(next.directory)}) : null;
-            if (typeof expectedRuntimeGeneration !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRuntimeGeneration) || next?.id !== expectedRuntimeGeneration || installed?.state !== 'observed' || installed.id !== expectedRuntimeGeneration) throw Object.assign(new Error('FleetManager.restartAgent: the runtime target changed or is not verified; review it before restarting.'), {code: 'runtime-target-changed'})
+            assertRuntimeRestartTarget({installedRuntime: lifecycle.installedRuntime, expectedRuntimeGeneration});
         }
-        if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: `FleetManager.${method}`})
+
+        return this.startAgent(agentId, trialGenerationId !== undefined ? {trialGenerationId} : undefined);
     }
 
     /**

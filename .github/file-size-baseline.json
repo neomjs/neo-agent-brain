@@ -12,7 +12,7 @@
     "ai/scripts/maintenance/restore.mjs": 1024,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetControlBridge.mjs": 1127,
-    "ai/services/fleet/FleetLifecycleService.mjs": 2421,
+    "ai/services/fleet/FleetLifecycleService.mjs": 2402,
     "ai/services/fleet/FleetManager.mjs": 1277,
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2631,
     "ai/services/fleet/publishExecutor.mjs": 1358,

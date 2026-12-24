@@ -1204,8 +1204,10 @@ class FleetControlBridge extends Base {
      * the pane. Fail-closed on a provisioning failure (the harness is not spawned); a refusal the start
      * path words answers as data, so the operator reads its reason.
      * @param {String|Object} request Registry id, `{agentId, trialGenerationId}` to try a waiting
-     * Antigravity build, or `{agentId, expectedStartedAt, activateNativeWake: true}` when the operator
-     * selected native wake setup for this seat.
+     * Antigravity build on a stopped seat (an already-running seat returns its running status without
+     * starting a trial; use {@link restartAgent} to trial a waiting build on a running seat), or
+     * `{agentId, expectedStartedAt, activateNativeWake: true}` when the operator selected native wake
+     * setup for this seat.
      * @returns {Promise<Object>} The lifecycle status and wake result, or a typed refusal (including
      * `code: 'generation-not-waiting'` when `trialGenerationId` is proven, rejected, or gone).
      */

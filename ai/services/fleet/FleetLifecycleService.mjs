@@ -34,8 +34,8 @@ import {isOnInstance}                                                           
 import {cleanupCodexDesktopCrashpad, probeCodexDesktopCapabilities}                       from './manageCodexDesktopRuntime.mjs';
 import {HARNESS_GENERATION_FAMILIES, assertWaitingTrialGeneration, isHarnessGenerationId, listHarnessGenerations,
         markHarnessGenerationProven, materializeHarnessGeneration, readHarnessBundleInfo, readHarnessGenerationLedger,
-        readHarnessHostGate, recordHarnessGenerationBindingRefusal, resolveWaitingTrialGeneration,
-        retireHarnessGenerations, selectStartHarnessGeneration}                         from './harnessGeneration.mjs';
+        readHarnessHostGate, recordHarnessGenerationBindingRefusal, retireHarnessGenerations,
+        selectStartHarnessGeneration}                                                     from './harnessGeneration.mjs';
 import {AntigravityProjectBindingRefusal, classifyBindingRefusal}                 from './antigravityProjectBinding.mjs';
 import {GIT_IDENTITY_ENV, gitIdentityEnv}                                         from './seatGitIdentity.mjs';
 import {readRuntimeGeneration, readRuntimeGenerationRecord, runtimeGenerationPin} from './runtimeGeneration.mjs';
@@ -575,15 +575,6 @@ class FleetLifecycleService extends Base {
      * @private
      */
     harnessBindingRetries = new WeakSet()
-
-    /**
-     * The Antigravity Start contexts {@link resolveAntigravityStartContext} resolved for a binding retry
-     * (`{kind: 'retry'}`) or an explicit operator build trial (`{kind: 'trial', generationId}`): the only
-     * contexts {@link validateAntigravityStartContext} lets run a generation other than the selected one.
-     * @member {WeakMap<Object, Object>} harnessStartContextPins
-     * @private
-     */
-    harnessStartContextPins = new WeakMap()
 
     /**
      * Grace period after `SIGTERM` before `stop` escalates to `SIGKILL`.
@@ -4012,13 +4003,9 @@ class FleetLifecycleService extends Base {
      *     A family that opted in to harness generations proves paths inside its selected generation,
      *     and the proof carries that pin as `harnessGeneration`.
      */
-    async assertRemoteMcpCapability(agent, {antigravityStartContext} = {}) {
+    async assertRemoteMcpCapability(agent) {
         if (agent?.harnessType === 'antigravity') {
-            const context = antigravityStartContext ?? await this.resolveAntigravityStartContext(agent);
-
-            this.validateAntigravityStartContext(agent, context);
-
-            return context.capability
+            return (await this.resolveAntigravityStartContext(agent)).capability
         }
 
         const
@@ -4080,9 +4067,11 @@ class FleetLifecycleService extends Base {
      * @returns {Promise<Object>} `{capability, processEnvironment, registryDirectory}` with no credentials.
      */
     async resolveAntigravityStartContext(agent, retry = null, {trialGenerationId = null} = {}) {
-        if (agent?.harnessType !== 'antigravity' || agent.metadata?.launch || !SURVIVING_HARNESS_TYPES.has(agent.harnessType)) {
+        if (agent?.harnessType !== 'antigravity' || agent.metadata?.launch ||
+            !SURVIVING_HARNESS_TYPES.has(agent.harnessType)) {
             throw new Error(`FleetLifecycleService.resolveAntigravityStartContext: agent '${agent?.id || 'unknown'}' is not a curated Antigravity seat.`)
         }
+
         if (retry !== null && (!this.harnessBindingRetries.has(retry) || this.newestProvenHarnessGeneration('antigravity')?.id !== retry.generationId)) {
             throw new Error('FleetLifecycleService.resolveAntigravityStartContext: a binding retry pins only the newest proven generation it was granted.')
         }
@@ -4115,51 +4104,18 @@ class FleetLifecycleService extends Base {
             throw new Error(`FleetLifecycleService.resolveAntigravityStartContext: selected Antigravity runtime is unsupported (${nativeRuntime?.reason || 'runtime-unproven'}).`)
         }
 
-        const
-            capability = {harnessType: 'antigravity', binaryPath: launchBinaryPath, launchBinaryPath, nativeRuntime, ...(pinned && {harnessGeneration: pinned.harnessGeneration})},
-            context    = {capability, processEnvironment, registryDirectory: path.join(processEnvironment.HOME, '.gemini', 'config', 'projects')};
+        const capability = {
+            harnessType: 'antigravity',
+            binaryPath : launchBinaryPath,
+            launchBinaryPath,
+            nativeRuntime,
+            ...(pinned && {harnessGeneration: pinned.harnessGeneration})
+        };
 
-        if (retry) this.harnessStartContextPins.set(context, {kind: 'retry'});
-        else if (trialGenerationId !== null && generation) this.harnessStartContextPins.set(context, {kind: 'trial', generationId: generation.id});
-
-        return context
-    }
-
-    /**
-     * @summary Validate that a reused Antigravity start context names the currently selected binary,
-     * a supported runtime probe, and the matching per-home project registry. A context resolved for a
-     * binding retry names the newest proven generation, and one resolved for an explicit trial names
-     * that still-waiting trial generation. This accepts the exact proof from
-     * {@link resolveAntigravityStartContext} without repeating its file hashing.
-     * @param {Object} agent Raw registry definition.
-     * @param {Object} context Context returned by {@link resolveAntigravityStartContext}.
-     * @returns {void}
-     * @private
-     */
-    validateAntigravityStartContext(agent, context) {
-        const environment = this.validateResolvedProcessEnvironment(context?.processEnvironment);
-
-        if (agent?.harnessType !== 'antigravity' || agent.metadata?.launch || !SURVIVING_HARNESS_TYPES.has(agent.harnessType) || !path.isAbsolute(environment.HOME || '')) {
-            throw new Error('FleetLifecycleService.assertRemoteMcpCapability: the Antigravity start context is invalid.')
-        }
-
-        const
-            pin        = this.harnessStartContextPins.get(context) ?? null,
-            generation = pin?.kind === 'retry'
-                ? this.newestProvenHarnessGeneration('antigravity')
-                : pin?.kind === 'trial'
-                    ? resolveWaitingTrialGeneration({family: 'antigravity', generations: this.harnessGenerationsOf('antigravity'), trialGenerationId: pin.generationId})
-                    : this.selectedHarnessGeneration('antigravity'),
-            configuredBinary = generation ? generation.binaryPath : this.getHarnessBinaryPath('antigravity'),
-            selectedBinary   = configuredBinary && this.resolveExecutable(configuredBinary, environment.PATH),
-            capability       = context.capability;
-
-        if (!selectedBinary || capability?.harnessType !== 'antigravity' ||
-            capability.binaryPath !== selectedBinary || capability.launchBinaryPath !== selectedBinary ||
-            (capability.harnessGeneration?.generationId ?? null) !== (generation?.id ?? null) ||
-            capability.nativeRuntime?.available !== true ||
-            context.registryDirectory !== path.join(environment.HOME, '.gemini', 'config', 'projects')) {
-            throw new Error('FleetLifecycleService.assertRemoteMcpCapability: the Antigravity runtime proof does not match its selected binary and profile context.')
+        return {
+            capability,
+            processEnvironment,
+            registryDirectory: path.join(processEnvironment.HOME, '.gemini', 'config', 'projects')
         }
     }
 

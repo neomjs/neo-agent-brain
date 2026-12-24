@@ -550,3 +550,29 @@ export function readInstalledRuntimeGeneration({directory, fileSystem = fsSync})
         return {state: 'unknown', id: null, identity: null, reason: 'installed-slot-unverified'};
     }
 }
+
+/**
+ * @summary Refuses an exact runtime restart target unless it still matches both the serving Fleet's
+ * next-Start selection and a fresh observation of the installed package slot.
+ * @param {Object} options
+ * @param {Object|null} options.installedRuntime Serving Fleet's next-Start runtime binding.
+ * @param {String} options.expectedRuntimeGeneration Installed runtime identity chosen by the operator.
+ * @param {Object} [options.fileSystem] Synchronous filesystem seam.
+ * @throws {Error} With `code: 'runtime-target-changed'` when the target changed or is unverified.
+ */
+export function assertRuntimeRestartTarget({installedRuntime, expectedRuntimeGeneration, fileSystem = fsSync}) {
+    const
+        next      = installedRuntime?.generation,
+        installed = next ? readInstalledRuntimeGeneration({directory: path.dirname(next.directory), fileSystem}) : null;
+
+    if (typeof expectedRuntimeGeneration !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(expectedRuntimeGeneration) ||
+        next?.id !== expectedRuntimeGeneration ||
+        installed?.state !== 'observed' ||
+        installed.id !== expectedRuntimeGeneration) {
+        throw Object.assign(
+            new Error('FleetManager.restartAgent: the runtime target changed or is not verified; review it before restarting.'),
+            {code: 'runtime-target-changed'}
+        )
+    }
+}

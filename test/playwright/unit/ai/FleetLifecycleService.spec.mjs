@@ -1822,11 +1822,6 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
             expect(probeCalls).toEqual([{selectedBinaryPath:binary}]);
             expect(fs.existsSync(path.join(root, 'instances'))).toBe(false);
 
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {
-                antigravityStartContext:context
-            })).resolves.toBe(context.capability);
-            expect(probeCalls).toHaveLength(1);
-
             runtime = {available:false, reason:'unsupported-app-version'};
             await expect(FleetLifecycleService.resolveAntigravityStartContext(agent))
                 .rejects.toThrow(/unsupported-app-version/);
@@ -2445,15 +2440,13 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
             FleetLifecycleService.antigravityRuntimeProbeFn = async () => ({available: true, reason: null, fingerprints: {}});
 
             const
-                agent                            = FleetLifecycleService.getRegistry().getDefinition('seat'),
-                context                          = await FleetLifecycleService.resolveAntigravityStartContext(agent),
-                {harnessGeneration, ...unpinned} = context.capability;
+                agent               = FleetLifecycleService.getRegistry().getDefinition('seat'),
+                context             = await FleetLifecycleService.resolveAntigravityStartContext(agent),
+                {harnessGeneration} = context.capability;
 
             expect(context.capability).toMatchObject({binaryPath: binary, launchBinaryPath: binary});
             expect(harnessGeneration).toEqual({family: 'antigravity', generationId: 'a'.repeat(64), shortVersion: '1.23', buildVersion: '1.23.0'});
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: context})).resolves.toBe(context.capability);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: {...context, capability: unpinned}}))
-                .rejects.toThrow('the Antigravity runtime proof does not match its selected binary and profile context')
+            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent)).resolves.toEqual(context.capability)
         } finally {
             fs.rmSync(root, {recursive: true, force: true})
         }
@@ -2496,14 +2489,10 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
             // AC-1: normal Start takes newest proven when both proven and unproven exist
             const normalContext = await FleetLifecycleService.resolveAntigravityStartContext(agent);
             expect(normalContext.capability.harnessGeneration.generationId).toBe(ids.proven);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: normalContext})).resolves.toBe(normalContext.capability);
 
-            // AC-2: explicit trialGenerationId selects the waiting unproven build; forged shallow copy is refused
+            // AC-2: explicit trialGenerationId selects the waiting unproven build
             const trialContext = await FleetLifecycleService.resolveAntigravityStartContext(agent, null, {trialGenerationId: ids.newer});
             expect(trialContext.capability.harnessGeneration.generationId).toBe(ids.newer);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: trialContext})).resolves.toBe(trialContext.capability);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: {...trialContext}}), 'the same pin outside the granted trial context is not the selected build')
-                .rejects.toThrow('the Antigravity runtime proof does not match its selected binary and profile context');
 
             // AC-3: proven or gone trialGenerationId refuses with generation-not-waiting
             await expect(FleetLifecycleService.resolveAntigravityStartContext(agent, null, {trialGenerationId: ids.proven}))
@@ -2520,7 +2509,6 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
 
             const retryContext = await FleetLifecycleService.resolveAntigravityStartContext(agent, retry);
             expect(retryContext.capability.harnessGeneration.generationId).toBe(ids.proven);
-            await expect(FleetLifecycleService.assertRemoteMcpCapability(agent, {antigravityStartContext: retryContext})).resolves.toBe(retryContext.capability);
             await expect(FleetLifecycleService.resolveAntigravityStartContext(agent, {...retry}), 'a retry this service did not grant pins nothing')
                 .rejects.toThrow('a binding retry pins only the newest proven generation it was granted');
 
