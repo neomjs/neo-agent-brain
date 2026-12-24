@@ -411,7 +411,8 @@ test.describe('probePlacement — production readers over fixture command output
 });
 
 test.describe('probePlacement — the reader-facing verdict: unobserved is told from unsupported, with a cause and a next step (#956)', () => {
-    const DAEMON_DOWN = "Command failed: docker info --format '{{.MemTotal}} {{.NCPU}} {{.OperatingSystem}}'\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?";
+    const DAEMON_DOWN = "Command failed: docker info --format '{{.MemTotal}} {{.NCPU}} {{.OperatingSystem}}'\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+          API_DOWN    = "Command failed: docker info --format '{{.MemTotal}} {{.NCPU}} {{.OperatingSystem}}'\nfailed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory";
 
     test('AC-1: the VM reader absent and the rest observed is an unverified recommendation that names Docker and the one thing to do — never a refusal of every preset', async () => {
         const probe = await probePlacement({readers: fixtureReaders({vmInfo: () => { throw new Error(DAEMON_DOWN) }})});
@@ -461,6 +462,10 @@ test.describe('probePlacement — the reader-facing verdict: unobserved is told 
     test('the failure classes come from the reader\'s own word: Docker stopped or missing only from a Docker reader, lms missing only from the model reader, the rest generic', () => {
         expect(describeUncertainty('vmInfo', DAEMON_DOWN)).toEqual({class: 'docker-stopped', cause: 'Docker Desktop is not running', nextStep: 'start Docker Desktop, then re-read'});
         expect(describeUncertainty('containerStats', 'Is the docker daemon running?').class).toBe('docker-stopped');
+        // Docker 29's command line, for `docker info`, `docker stats` and `docker compose ls` alike
+        expect(describeUncertainty('vmInfo', API_DOWN)).toEqual({class: 'docker-stopped', cause: 'Docker Desktop is not running', nextStep: 'start Docker Desktop, then re-read'});
+        expect(describeUncertainty('composeLs', API_DOWN).class).toBe('docker-stopped');
+        expect(describeUncertainty('hostUse', API_DOWN).class).toBe('unreadable');
         expect(describeUncertainty('vmInfo', 'spawn docker ENOENT')).toEqual({class: 'docker-missing', cause: 'Docker is not installed', nextStep: 'install Docker Desktop, then re-read'});
         expect(describeUncertainty('loadedModels', 'spawn lms ENOENT').class).toBe('lms-missing');
         // a non-Docker reader never yields the Docker sentence, whatever its error says

@@ -79,9 +79,10 @@ export const READER_FACTS = Object.freeze({
  * | `unreadable` | `<fact>` could not be read | re-read; if it repeats, report the reason |
  * | `vm-reservation-policy` | `<fact>` could not be observed; the policy estimate stands in | none: the estimate is conservative |
  *
- * The Docker sentences come only from the Docker readers' own error text (the daemon's "Is the docker
- * daemon running?" or the shell's `ENOENT` for the `docker` binary) — a generic failed read never
- * becomes a Docker diagnosis (the ticket's trap: guessing Docker from an unspecified failure).
+ * The Docker sentences come only from the Docker readers' own error text (the command line's "failed to
+ * connect to the docker API", its older "Cannot connect to the Docker daemon", or the shell's `ENOENT` for
+ * the `docker` binary) — a generic failed read never becomes a Docker diagnosis (the ticket's trap:
+ * guessing Docker from an unspecified failure).
  */
 export const UNCERTAINTY_VOCABULARY = Object.freeze({
     'docker-stopped'       : Object.freeze({cause: 'Docker Desktop is not running',                                nextStep: 'start Docker Desktop, then re-read'}),
@@ -95,7 +96,7 @@ export const UNCERTAINTY_VOCABULARY = Object.freeze({
 
 const
     DOCKER_READERS         = new Set(['vmInfo', 'containerStats', 'composeLs', 'composePorts']),
-    DOCKER_STOPPED_SIGNAL  = /cannot connect to the docker daemon|is the docker daemon running/i,
+    DOCKER_STOPPED_SIGNAL  = /(?:cannot|failed to) connect to the docker (?:daemon|api)|is the docker daemon running/i,
     MISSING_BINARY_SIGNAL  = /\bENOENT\b/,
     UNEXPECTED_FORM_SIGNAL = /^(?:unreadable |not a )/;
 
