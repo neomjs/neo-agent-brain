@@ -745,4 +745,104 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix);
         }
     });
+
+    test('split-tier edge budgeting matches full global tier+degree ranking across tier-0, tier-1, and tier-2 splits (#2562)', async () => {
+        const
+            GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
+            originalDb   = GraphService.db,
+            dbPath       = path.join(os.tmpdir(), `graph-scene-split-tier-${globalThis.crypto.randomUUID()}.sqlite`),
+            storage      = Neo.create(SQLite, {dbPath});
+
+        try {
+            await storage.ready();
+            storage.RequestContextService = {getUserId: () => null};
+
+            const
+                msgNodes = Array.from({length: 4}, (_, index) => node(`MESSAGE:000${index}`, {kind: 'MESSAGE'})),
+                msgEdges = msgNodes.flatMap((msg, index) => [
+                    edge(`m-del-${index}`, msg.id, 'AGENT:*',            'DELIVERED_TO'),
+                    edge(`m-to-${index}`,  msg.id, 'AGENT:*',            'SENT_TO'),
+                    edge(`m-by-${index}`,  msg.id, '@neo-gemini-maryam', 'SENT_BY')
+                ]);
+
+            storage.addNodes([
+                node('AGENT:*',                             {kind: 'BroadcastSentinel'}),
+                node('@neo-gemini-maryam',                  {kind: 'AgentIdentity'}),
+                node('neo-mjs',                             {kind: 'CONCEPT'}),
+                node('agent-os',                            {kind: 'CONCEPT'}),
+                node('dream-pipeline',                      {kind: 'CONCEPT'}),
+                node('file:learn/agentos/DreamPipeline.md', {kind: 'FILE'}),
+                node('issue-2562',                          {kind: 'ISSUE'}),
+                ...msgNodes
+            ]);
+
+            storage.addEdges([
+                ...msgEdges,
+                // Two tier-1 cross-references with distinct endpoint degrees so splitting tier 1 exercises degree ranking
+                edge('m-tag-0', 'MESSAGE:0000',   'dream-pipeline',                      'TAGGED_CONCEPT'),
+                edge('m-tag-1', 'MESSAGE:0001',   'neo-mjs',                             'TAGGED_CONCEPT'),
+                // Four tier-0 structural edges
+                edge('s-1',     'neo-mjs',        'agent-os',                            'PARENT_CONCEPT'),
+                edge('s-2',     'agent-os',       'dream-pipeline',                      'PARENT_CONCEPT'),
+                edge('s-3',     'dream-pipeline', 'file:learn/agentos/DreamPipeline.md', 'EXPLAINED_BY'),
+                edge('s-4',     'issue-2562',     'dream-pipeline',                      'RELATES_TO')
+            ]);
+
+            GraphService.db = {storage};
+
+            // Tier-0 split (2 of 4 structural edges)
+            expect(rowsOf(await GraphService.readSceneGraph({maxEdges: 2})).edges).toEqual([
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md'
+            ]);
+
+            // Exact tier-0 boundary (all 4 structural edges, zero tier-1/2)
+            expect(rowsOf(await GraphService.readSceneGraph({maxEdges: 4})).edges).toEqual([
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md',
+                'issue-2562 -RELATES_TO-> dream-pipeline',
+                'neo-mjs -PARENT_CONCEPT-> agent-os'
+            ]);
+
+            // Tier-1 split (all 4 tier-0 + higher-degree tier-1 `MESSAGE:0000 -> dream-pipeline` beating `MESSAGE:0001 -> neo-mjs`)
+            expect(rowsOf(await GraphService.readSceneGraph({maxEdges: 5})).edges).toEqual([
+                'MESSAGE:0000 -TAGGED_CONCEPT-> dream-pipeline',
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md',
+                'issue-2562 -RELATES_TO-> dream-pipeline',
+                'neo-mjs -PARENT_CONCEPT-> agent-os'
+            ]);
+
+            // Exact tier-0 + tier-1 boundary (all 4 tier-0 + both tier-1, zero tier-2)
+            expect(rowsOf(await GraphService.readSceneGraph({maxEdges: 6})).edges).toEqual([
+                'MESSAGE:0000 -TAGGED_CONCEPT-> dream-pipeline',
+                'MESSAGE:0001 -TAGGED_CONCEPT-> neo-mjs',
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md',
+                'issue-2562 -RELATES_TO-> dream-pipeline',
+                'neo-mjs -PARENT_CONCEPT-> agent-os'
+            ]);
+
+            // Tier-2 split (all 4 tier-0 + both tier-1 untouched + top 2 tier-2 routing edges by degree then edge key)
+            expect(rowsOf(await GraphService.readSceneGraph({maxEdges: 8})).edges).toEqual([
+                'MESSAGE:0000 -DELIVERED_TO-> AGENT:*',
+                'MESSAGE:0000 -SENT_TO-> AGENT:*',
+                'MESSAGE:0000 -TAGGED_CONCEPT-> dream-pipeline',
+                'MESSAGE:0001 -TAGGED_CONCEPT-> neo-mjs',
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md',
+                'issue-2562 -RELATES_TO-> dream-pipeline',
+                'neo-mjs -PARENT_CONCEPT-> agent-os'
+            ]);
+
+            // Untruncated budget keeps all 18 edges and marks truncated.edges false
+            const full = await GraphService.readSceneGraph({maxEdges: 18});
+            expect(full.counts.edges).toBe(18);
+            expect(full.truncated).toEqual({nodes: false, edges: false});
+        } finally {
+            GraphService.db = originalDb;
+            if (storage.db?.open) storage.db.close();
+            for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix);
+        }
+    });
 });

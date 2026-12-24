@@ -57,8 +57,9 @@ function edgePriorityTier(edge, visible) {
  *
  * The shape and what each column means stand on {@link Neo.ai.services.memory-core.GraphService#readSceneGraph},
  * which reads the rows. The dictionaries are built from the kept rows only. When `edges` exceeds
- * `budget.maxEdges`, structural edges are kept ahead of ephemeral message fan-out (ranked by endpoint degree
- * within each tier), then re-sorted lexicographically so output remains byte-deterministic.
+ * `budget.maxEdges`, edges are partitioned into three priority tiers so structural edges survive ahead of
+ * ephemeral message fan-out, ranking by endpoint degree only within the single tier that crosses
+ * `budget.maxEdges`, then re-sorted lexicographically so output remains byte-deterministic.
  * @param {Object} options
  * @param {Object} options.budget `{maxNodes, maxEdges}`.
  * @param {Map<String, Number>} options.degree Visible edges per node id.
@@ -83,15 +84,43 @@ export function toSceneColumns({budget, degree, links, sources, visible}) {
     }
 
     if (edges.length > budget.maxEdges) {
-        edges = edges
-            .map(edge => ({
-                deg : (degree.get(edge.source) ?? 0) + (degree.get(edge.target) ?? 0),
-                edge,
-                tier: edgePriorityTier(edge, visible)
-            }))
-            .sort((a, b) => a.tier - b.tier || b.deg - a.deg || byEdgeKey(a.edge, b.edge))
-            .slice(0, budget.maxEdges)
-            .map(entry => entry.edge)
+        const
+            tiers = [[], [], []],
+            kept  = [];
+
+        for (const edge of edges) {
+            tiers[edgePriorityTier(edge, visible)].push(edge)
+        }
+
+        for (const tier of tiers) {
+            const room = budget.maxEdges - kept.length;
+
+            if (room <= 0) {
+                break
+            }
+
+            if (tier.length <= room) {
+                for (const edge of tier) {
+                    kept.push(edge)
+                }
+            } else {
+                const ranked = tier
+                    .map(edge => ({
+                        deg: (degree.get(edge.source) ?? 0) + (degree.get(edge.target) ?? 0),
+                        edge
+                    }))
+                    .sort((a, b) => b.deg - a.deg || byEdgeKey(a.edge, b.edge))
+                    .slice(0, room);
+
+                for (const entry of ranked) {
+                    kept.push(entry.edge)
+                }
+
+                break
+            }
+        }
+
+        edges = kept
     }
 
     edges.sort(byEdgeKey);
