@@ -875,8 +875,8 @@ paths:
                 type: object
                 description: >
                   Terse default: {generatedAt, operatorPresence, asleep, axes, summary, windows, reviewLoad, undeliverable,
-                  withdrawn, online[], idle[], dark[], neverConnected[], benched[]}. With verbose:true: {generatedAt,
-                  operatorPresence, asleep, axes, signalStatus, pools, agents[]}.
+                  withdrawn, rateLimited, online[], idle[], dark[], neverConnected[], benched[]}. With verbose:true: {generatedAt,
+                  operatorPresence, asleep, rateLimited, axes, signalStatus, pools, agents[]}.
                 properties:
                   generatedAt:
                     type: string
@@ -890,6 +890,13 @@ paths:
                       The seats that sleep on purpose (voluntary set_seat_sleep or sunset handover wakeAt):
                       identity → UTC ISO wake time, or operator when only the operator wakes them. Empty
                       when none sleeps; omitted when sleep records are unreadable.
+                  rateLimited:
+                    type: object
+                    additionalProperties: {type: string}
+                    description: >
+                      Seats with an active hard quota or a binding full plan window: identity to
+                      UTC ISO reset instant, or unknown-reset if no end is known. Omitted when empty.
+                      Separate from voluntary/operator asleep; an unknown reset does not start a timed wait.
                   axes:
                     type: object
                     description: >
@@ -1068,6 +1075,10 @@ paths:
                             source: {type: string}
                             model: {type: string, nullable: true}
                             poolKey: {type: string, nullable: true}
+                            quotaRecoveredAt:
+                              type: string
+                              format: date-time
+                              description: Latest successful seat turn that invalidates older full windows for wake rotation, without changing their measured percentages.
                             windows:
                               type: array
                               items: {type: object}
@@ -3985,6 +3996,7 @@ paths:
         bounds for the same `turnId`, and `terminal` closes the interval. When `progress` or
         `terminal` omits `turnId`, the newest active turn for the bound identity is used — and
         when no interval is open, the call is a no-op rather than an error.
+        `capacity` requires a capacity reading and never creates, refreshes or closes an interval.
 
         This is the surface a harness hook writes through. A hook cannot open the served store
         itself: in a containerized deployment the graph lives on a Docker named volume with no
@@ -5891,9 +5903,9 @@ components:
       properties:
         action:
           type: string
-          enum: [start, progress, terminal]
+          enum: [start, progress, terminal, capacity]
           default: start
-          description: Event kind. `start` creates/refreshes the interval, `progress` refreshes it, and `terminal` closes it.
+          description: Event kind. `start` creates/refreshes the interval, `progress` refreshes it, and `terminal` closes it. `capacity` writes only the capacity reading.
         turnId:
           type: string
           description: Stable active-turn id. Optional throughout — `start` generates one, while `progress` and `terminal` resolve the newest active turn when it is omitted. A harness hook reaching this surface over MCP holds no turn id of its own, so requiring one would force it to read the store directly.
@@ -5943,7 +5955,8 @@ components:
                 properties:
                   kind:
                     type: string
-                    enum: [five-hour, weekly, weekly-model]
+                    enum: [five-hour, weekly, weekly-model, seat-quota]
+                    description: A seat-quota window is an actual hard quota rejection (100 percent) whose scope is the seat, not the account pool. It is not a guessed five-hour or weekly window.
                   model:
                     type: string
                     description: The capped model; required for `weekly-model`.
@@ -5975,7 +5988,7 @@ components:
           example: no-active-turn
         action:
           type: string
-          enum: [start, progress, terminal]
+          enum: [start, progress, terminal, capacity]
           example: start
         id:
           type: string

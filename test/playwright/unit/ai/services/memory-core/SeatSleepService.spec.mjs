@@ -314,8 +314,8 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
                 if (targetIdentity === '@neo-gemini-maryam') throw new Error('simulated push storage error');
                 return {status: 'skipped', reason: 'route-temporarily-inactive', targetIdentity}
             },
-            windowMs     : WINDOW_MS,
-            now          : Date.parse(PAST_WAKE)
+            windowMs: WINDOW_MS,
+            now     : Date.parse(PAST_WAKE)
         });
         expect(failedPass).toEqual({woken: 0, settledEarly: 0, handedToRotation: 0, deferred: 2});
         expect(readSeatSleepRecord(sqlite(), '@neo-gemini-maryam')).toMatchObject({state: 'asleep', wakeDelivery: {state: 'retry', lastStatus: 'error'}});
@@ -476,6 +476,21 @@ test.describe('Neo.ai.services.memory-core.SeatSleepService', () => {
         expect(afterWake.agents.find(a => a.identity === '@neo-gemini-maryam')?.sleep).toBeNull();
         expect(afterWake.asleep['@neo-gpt-euclid']).toBe('operator');
         expect(afterWake.asleep['@neo-fable-mnemosyne']).toBe(WAKE_AT)
+    });
+
+    test('hard quota projection and recovery never overwrite an operator-only sleep',async()=>{
+        const TurnPresenceService = (await import('../../../../../../ai/services/memory-core/TurnPresenceService.mjs')).default;
+        set(euclid,{action:'sleep',wakeAt:'operator',reason:'operator pause'});
+        await as(euclid,()=>TurnPresenceService.recordTurnPresence({action:'capacity',now:T1,capacity:{
+            observedAt:T1,source:'codex-desktop-rate-limit-observer',windows:[{kind:'seat-quota',percentUsed:100,resetsAt:WAKE_AT}]
+        }}));
+        const first = await WakeSubscriptionService.whoIsOnline({now:T1});
+        expect(first.asleep['@neo-gpt-euclid']).toBe('operator');
+        expect(first.rateLimited['@neo-gpt-euclid']).toBe(WAKE_AT);
+        await as(euclid,()=>TurnPresenceService.recordTurnPresence({action:'terminal',terminalState:'completed',source:'add_memory',now:T2}));
+        const recovered = await WakeSubscriptionService.whoIsOnline({now:T2});
+        expect(recovered.rateLimited?.['@neo-gpt-euclid']).toBeUndefined();
+        expect(recovered.asleep['@neo-gpt-euclid']).toBe('operator');
     });
 
     test('AC-4 & AC-5: set_seat_sleep({action: wake}) wakes a legacy sunset-handover sleep early and routes through MCP toolService', async () => {

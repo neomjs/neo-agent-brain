@@ -35,6 +35,16 @@ export async function readSeatConfig() {
 }
 
 /**
+ * @summary The optional Claude-only operator-declared weekly reset rule.
+ * @returns {Promise<String>}
+ */
+export async function readClaudeWeeklyResetRule() {
+    await bootNeo();
+    const {default: AiConfig} = await import('../../../config.mjs');
+    return AiConfig.seat.claudeWeeklyReset;
+}
+
+/**
  * @summary The turn-presence writer's view of the seat's plane: its Memory Core endpoint and credential.
  * @returns {Promise<Object>} `{baseUrl, credential}`; `baseUrl` is empty when the seat names no plane
  */

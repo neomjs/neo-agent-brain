@@ -62,7 +62,7 @@ export function readToolJson(result) {
  * @param {Object} options
  * @param {String} options.baseUrl Fully-resolved MCP endpoint, injected by the entrypoint.
  * @param {String} options.identity Seat identity naming WHICH agent this beacon belongs to. Required.
- * @param {'start'|'progress'|'terminal'} [options.action='start'] Event kind.
+ * @param {'start'|'progress'|'terminal'|'capacity'} [options.action='start'] Event kind.
  * @param {String} [options.credential=''] Bearer credential; empty means a tokenless plane, which
  * decides admission itself and fail-closed.
  * @param {String} [options.note] Bounded diagnostic note.

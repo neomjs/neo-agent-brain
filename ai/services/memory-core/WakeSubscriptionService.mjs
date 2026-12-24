@@ -18,6 +18,7 @@ import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, match
 import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
 import {trustTierOf}                                                                            from '../../graph/agentIdentityTrust.mjs';
 import {createTenantFamilyResolver, readTenantFamilyRosterSource}                               from '../graph/tenantFamilyRoster.mjs';
+import {projectCapacityRoster}                                                                  from './helpers/capacityProjection.mjs';
 import {PRESENCE_STATES}                                                                        from '../fleet/fleetPresenceStateAdapter.mjs';
 import {deriveReviewLoad, REVIEW_LOAD_TRAIL_HORIZON_MS}                                         from './helpers/reviewLoadProjection.mjs';
 import {
@@ -819,7 +820,7 @@ class WakeSubscriptionService extends Base {
      *   `seats` from the in-memory host-axes copy (`wired/observed` while fresh, `stale/none` past
      *   `whoIsOnline.hostAxesTtlMs`, `degraded/none` when absent/restarted) and the remaining
      *   host-originated axes as `degraded/none` envelopes, `pools` groups the seats' plan-capacity
-     *   readings ({@link WakeSubscriptionService#_capacityPools}), and each agent row is
+     *   readings ({@link projectCapacityRoster}), and each agent row is
      *   `{identity, name, family, participationStatus, online, state, reason, signals, seats, axes, reviewLoad, wake, capacity}` —
      *   per-row `seats` is `Array<{seatId, harnessType}>` sorted by `seatId` (including `[]` when a
      *   fresh snapshot positively reports zero seats) or `null` when `axes.seats` is degraded/stale
@@ -865,16 +866,19 @@ class WakeSubscriptionService extends Base {
         const nodes     = this._listAgentIdentityNodes(family, familyResolver),
               projected = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver));
 
-        if (verbose) {
-            // Read here, not in the row projection: the terse answer never pays for it.
-            const capacityByIdentity = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)]));
+        // Both roster shapes use the exact same capacity/pool verdict as the
+        // Fleet open-work rotation. The terse answer reveals only a sparse map.
+        const capacityByIdentity       = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
+              {pools, quotaProjection} = projectCapacityRoster(capacityByIdentity, nowMs);
 
+        if (verbose) {
             return {
                 generatedAt,
                 operatorPresence,
                 asleep,
                 axes,
-                pools       : this._capacityPools(capacityByIdentity),
+                pools,
+                ...quotaProjection,
                 signalStatus: 'Precedence: (1) participationStatus hard gate; (2) a fresh turn-presence beacon, ' +
                               'which decides online before any absence verdict — add_memory lands at turn ' +
                               'boundaries, so a first or long turn is present without a recent write; (3) ' +
@@ -927,6 +931,7 @@ class WakeSubscriptionService extends Base {
             generatedAt,
             operatorPresence,
             asleep,
+            ...quotaProjection,
             // The presence envelope is the default answer's honesty (the plane declaration), so it
             // stays terse-side; the three host-originated envelopes would repeat byte-identical
             // "nothing published" on every call — diagnostics by definition — so terse DECLARES
@@ -963,53 +968,6 @@ class WakeSubscriptionService extends Base {
             )])) : {}),
             ...buckets
         };
-    }
-
-    /**
-     * @summary Groups the seats' plan-capacity readings by pool: each pool's members and, per window,
-     * the newest observation any member reported.
-     *
-     * Every window is the account's, so two seats on one plan cross-check each other, and a seat that
-     * last reported hours ago still reads its pool's current week. A newer window without a reset
-     * keeps a member's reset that still lies ahead of it, the rule the seat's own node applies. A stale
-     * reading keeps its seat among the members but supplies no window.
-     *
-     * @param {Map<String, Object>} capacityByIdentity identity → {@link TurnPresenceService#getCapacity}.
-     * @returns {Object} poolKey → `{members: String[], windows: Object[]}`; empty when no seat reported a pool.
-     * @protected
-     */
-    _capacityPools(capacityByIdentity) {
-        const pools = {};
-
-        for (const [identity, capacity] of capacityByIdentity) {
-            if (!capacity.poolKey) continue;
-
-            const pool = pools[capacity.poolKey] ??= {members: [], windows: []};
-
-            pool.members.push(identity);
-
-            for (const window of capacity.windows) {
-                if (window.stale) continue;
-
-                const index = pool.windows.findIndex(known => known.kind === window.kind && known.model === window.model);
-
-                if (index === -1) {
-                    pool.windows.push({...window});
-                    continue
-                }
-
-                const known = pool.windows[index],
-                      newer = Date.parse(window.observedAt) > Date.parse(known.observedAt) ? window : known,
-                      older = newer === window ? known : window;
-
-                pool.windows[index] = {
-                    ...newer,
-                    resetsAt: newer.resetsAt ?? (older.resetsAt && Date.parse(older.resetsAt) > Date.parse(newer.observedAt) ? older.resetsAt : null)
-                }
-            }
-        }
-
-        return pools
     }
 
     /**

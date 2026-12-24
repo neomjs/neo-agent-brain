@@ -664,6 +664,43 @@ test.describe('the Claude hook\'s capacity reading', () => {
         expect(ANCESTRY_BUDGET_MS).toBeLessThan(HOOK_PROCESS_SHARE_MS / 2)
     });
 
+    test('an actual StopFailure hard quota reports capacity without a stored turn or model tokens; transient 429 does not', async () => {
+        const calls  = [], now = '2026-12-24T11:00:00.000Z',
+              common = {
+                  deadlineMs:500, env:{NEO_AGENT_IDENTITY:'AGENT:neo-opus-grace'},
+                  plane:{baseUrl:'http://plane.test/mc/mcp',credential:''},
+                  readSeat:async()=>({identity:'AGENT:neo-opus-grace'}),
+                  timeZone:'Europe/Berlin',now,
+                  record:async args=>{calls.push(args);return {status:'recorded'}},
+                  turnStore:{read:()=>null,write:()=>{},remove:()=>{}}
+              },
+              hookPayload = {hook_event_name:'StopFailure',session_id:'quota-session',error:'rate_limit',error_details:'429 Too Many Requests'};
+        await recordClaudeTurnPresence({...common,hookPayload:{...hookPayload,last_assistant_message:'API Error: Rate limit reached'}});
+        expect(calls).toHaveLength(0);
+        await recordClaudeTurnPresence({...common,hookPayload:{...hookPayload,last_assistant_message:"You've hit your limit · resets 3pm (Europe/Berlin)"}});
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).toMatchObject({action:'capacity',capacity:{source:'claude-rate-limit-observer',observedAt:now,
+            windows:[{kind:'seat-quota',percentUsed:100,resetsAt:'2026-12-24T14:00:00.000Z'}]}});
+        expect(calls[0].terminalState).toBeUndefined();
+        expect(calls[0].turnId).toBeUndefined();
+        expect(JSON.stringify(calls[0])).not.toContain('hit your limit');
+        await recordClaudeTurnPresence({...common,turnStore:{...common.turnStore,read:()=> 'turn-actual'},
+            hookPayload:{...hookPayload,last_assistant_message:"You've hit your limit."}});
+        expect(calls[1]).toMatchObject({action:'terminal',turnId:'turn-actual',terminalState:'aborted',
+            capacity:{windows:[{kind:'seat-quota',percentUsed:100}]}});
+        expect(calls[1].capacity.windows[0].resetsAt).toBeUndefined();
+    });
+
+    test('an explicit fixed weekly rule fills only a full Claude week, never the five-hour window',async()=>{
+        const calls = [],sample= {source:'claude-desktop-usage-history',observedAt:'2026-12-24T11:00:00.000Z',
+            windows:[{kind:'five-hour',percentUsed:100},{kind:'weekly',percentUsed:100}]};
+        await recordClaudeTurnPresence({actionArg:'start',capacity:sample,deadlineMs:500,
+            env:{NEO_AGENT_IDENTITY:'AGENT:neo-opus-grace'},plane:{baseUrl:'http://plane.test/mc/mcp',credential:''},
+            readWeeklyResetRule:async()=> 'Mon 09:00 Europe/Berlin',record:async args=>{calls.push(args);return {status:'recorded'}}});
+        expect(calls[0].capacity.windows).toEqual([{kind:'five-hour',percentUsed:100},
+            {kind:'weekly',percentUsed:100,resetsAt:'2026-12-28T08:00:00.000Z'}]);
+    });
+
     test('a StopFailure closes the failed turn as aborted and names its error', async () => {
         const calls = [];
 

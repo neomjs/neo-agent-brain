@@ -92,7 +92,7 @@ export function readHookPayload({stdin = process.stdin} = {}) {
  * @param {Number} options.deadlineMs Injected the same way, by the calling hook's registration
  * (`seatConfig.readTurnPresenceDeadlineMs`): the one budget for the whole MCP exchange. A hook projected
  * before its runtime moved the deadline to the entrypoint injects none, and gets a named skip.
- * @param {'start'|'progress'|'terminal'} [options.action='start'] Event kind.
+ * @param {'start'|'progress'|'terminal'|'capacity'} [options.action='start'] Event kind.
  * @param {Object} [options.capacity] The seat's plan-capacity reading, resolved by the calling hook's
  * entrypoint like everything else here; forwarded as given.
  * @param {Object} [options.env=process.env] Environment source.
@@ -130,7 +130,7 @@ export async function recordTurnPresenceFromHook({
         return {status: 'skipped', reason: 'no NEO_AGENT_IDENTITY in the hook environment', action};
     }
 
-    const validActions = ['start', 'progress', 'terminal'];
+    const validActions = ['start', 'progress', 'terminal', 'capacity'];
     if (!validActions.includes(action)) {
         throw new Error(`Invalid turn presence action '${action}'. Must be one of: ${validActions.join(', ')}.`);
     }
