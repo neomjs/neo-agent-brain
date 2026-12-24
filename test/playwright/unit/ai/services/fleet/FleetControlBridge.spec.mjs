@@ -828,6 +828,38 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
             .resolves.toMatchObject({ok: true, result: {status: 'rejected', code: 'runtime-target-changed'}});
     });
 
+    test('startAgent and restartAgent carry optional trialGenerationId and surface generation-not-waiting refusals (#2410)', async () => {
+        const trialGenerationId = 'd'.repeat(64), expectedRuntimeGeneration = 'a'.repeat(64);
+        managerStub.startAgent   = async (id, options) => { calls.push(['start', id, options]); return {id, state: 'running'} };
+        managerStub.restartAgent = async (id, options) => { calls.push(['restart', id, options]); return {id, state: 'running'} };
+
+        await expect(dispatchFleetRequest(createFleetWireRequest('startAgent', {agentId: 'julia', trialGenerationId}), FleetControlBridge))
+            .resolves.toMatchObject({ok: true, result: {id: 'julia', state: 'running'}});
+        await expect(dispatchFleetRequest(createFleetWireRequest('restartAgent', {agentId: 'julia', trialGenerationId}), FleetControlBridge))
+            .resolves.toMatchObject({ok: true, result: {id: 'julia', state: 'running'}});
+        await expect(dispatchFleetRequest(createFleetWireRequest('restartAgent', {agentId: 'julia', expectedRuntimeGeneration, trialGenerationId}), FleetControlBridge))
+            .resolves.toMatchObject({ok: true, result: {id: 'julia', state: 'running'}});
+        expect(calls).toEqual([
+            ['start', 'julia', {trialGenerationId}],
+            ['restart', 'julia', {trialGenerationId}],
+            ['restart', 'julia', {expectedRuntimeGeneration, trialGenerationId}]
+        ]);
+
+        for (const bad of [{agentId: 'julia', trialGenerationId: ''}, {agentId: 'julia', trialGenerationId: null}, {agentId: 'julia', trialGenerationId, extra: 1}]) {
+            await expect(FleetControlBridge.startAgent(bad)).resolves.toMatchObject({status: 'rejected'});
+            await expect(FleetControlBridge.restartAgent(bad)).resolves.toMatchObject({status: 'rejected'});
+        }
+        expect(calls).toHaveLength(3);
+
+        // Stale/proven/rejected/gone trialGenerationId survives the wire with code 'generation-not-waiting'
+        managerStub.startAgent   = async () => { throw Object.assign(new Error("FleetManager.startAgent: harness generation 'dddddddddddd' is not waiting for trial."), {code: 'generation-not-waiting'}) };
+        managerStub.restartAgent = async () => { throw Object.assign(new Error("FleetManager.restartAgent: harness generation 'dddddddddddd' is not waiting for trial."), {code: 'generation-not-waiting'}) };
+        await expect(dispatchFleetRequest(createFleetWireRequest('startAgent', {agentId: 'julia', trialGenerationId}), FleetControlBridge))
+            .resolves.toMatchObject({ok: true, result: {status: 'rejected', code: 'generation-not-waiting'}});
+        await expect(dispatchFleetRequest(createFleetWireRequest('restartAgent', {agentId: 'julia', trialGenerationId}), FleetControlBridge))
+            .resolves.toMatchObject({ok: true, result: {status: 'rejected', code: 'generation-not-waiting'}});
+    });
+
     test('skipAgentDependencies delegates to the manager, and the wire routes it', async () => {
         expect(FleetControlBridge.skipAgentDependencies('alice')).toEqual({id: 'alice', skippedStarts: 1});
         await expect(dispatchFleetRequest(createFleetWireRequest('skipAgentDependencies', 'alice'), FleetControlBridge))

@@ -169,6 +169,24 @@ test.describe('installed Fleet client contract', () => {
             ...response,
             protocol: {...response.protocol, capabilities: [...response.protocol.capabilities, 'unoffered']}
         }, offer).ok).toBe(false);
+
+        const hex64 = 'a'.repeat(64);
+        expect(contract.parseStartAgentWireRequest({agentId: 'julia', trialGenerationId: hex64})).toEqual({
+            ok: true, agentId: 'julia', options: {trialGenerationId: hex64}
+        });
+        expect(contract.parseStartAgentWireRequest({agentId: 'julia', trialGenerationId: ''}).status).toBe('rejected');
+        expect(contract.parseStartAgentWireRequest({agentId: 'julia', activateNativeWake: true, expectedStartedAt: '2026-12-24T01:00:00.000Z'})).toEqual({
+            ok: true, agentId: 'julia', options: {activateNativeWake: true, expectedStartedAt: '2026-12-24T01:00:00.000Z'}
+        });
+        expect(contract.parseStartAgentWireRequest({agentId: 'julia', trialGenerationId: hex64, extra: 1}).status).toBe('rejected');
+        expect(contract.parseRestartAgentWireRequest({agentId: 'julia', trialGenerationId: hex64})).toEqual({
+            ok: true, agentId: 'julia', options: {trialGenerationId: hex64}
+        });
+        expect(contract.parseRestartAgentWireRequest({agentId: 'julia', expectedRuntimeGeneration: hex64, trialGenerationId: hex64})).toEqual({
+            ok: true, agentId: 'julia', options: {expectedRuntimeGeneration: hex64, trialGenerationId: hex64}
+        });
+        expect(contract.parseRestartAgentWireRequest({agentId: 'julia'}).status).toBe('rejected');
+        expect(contract.parseRestartAgentWireRequest({agentId: 'julia', expectedRuntimeGeneration: 'bad'}).status).toBe('rejected')
     });
 
     test('loads from an isolated node_modules package with no Brain dependencies or runtime root', () => {

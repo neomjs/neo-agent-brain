@@ -245,6 +245,115 @@ export function selectHarnessGeneration({root, family} = {}) {
 }
 
 /**
+ * @summary The generation an opted-in family's normal Start launches from its newest-first present
+ * admissions. Antigravity proves builds at Start, so once a build is proven a normal Start stays on
+ * the newest proven build rather than launching a newer unproven build; before any build is proven,
+ * it takes the newest admitted build to bootstrap. Families without binding proof keep the newest
+ * admitted build.
+ * @param {Object} options
+ * @param {String} options.family A key of {@link HARNESS_GENERATION_FAMILIES}.
+ * @param {Array<Object>} [options.generations=[]] Present admitted generations, newest admission first.
+ * @returns {Object|null}
+ */
+export function selectStartHarnessGeneration({family, generations = []} = {}) {
+    if (!Array.isArray(generations) || !generations.length) return null;
+
+    if (family === 'antigravity') {
+        return generations.find(entry => Boolean(entry?.provenAt)) ?? generations[0]
+    }
+
+    return generations[0]
+}
+
+/**
+ * @summary The newest admitted Antigravity build awaiting an explicit operator trial: present,
+ * lacking `provenAt`, and held behind an already-proven build that normal Starts use. Returns `null`
+ * for families without binding proof, when no proven build exists yet (normal Start already runs the
+ * newest admitted build), or when the newest admitted build is already proven.
+ * @param {Object} options
+ * @param {String} options.family A key of {@link HARNESS_GENERATION_FAMILIES}.
+ * @param {Array<Object>} [options.generations=[]] Present admitted generations, newest admission first.
+ * @returns {{id: String, shortVersion: String, buildVersion: String}|null}
+ */
+export function pendingTrialHarnessGeneration({family, generations = []} = {}) {
+    if (family !== 'antigravity' || !Array.isArray(generations) || !generations.length) return null;
+
+    const [newest] = generations;
+
+    if (!newest || newest.provenAt || !isHarnessGenerationId(newest.id)) return null;
+    if (!generations.some(entry => Boolean(entry?.provenAt))) return null;
+
+    return {id: newest.id, shortVersion: newest.shortVersion, buildVersion: newest.buildVersion}
+}
+
+/**
+ * @summary Resolves one explicit Antigravity trial build from the family's newest-first present
+ * admissions. Only an admitted, present, unproven Antigravity build newer than any proven build is
+ * waiting for trial; a proven, rejected, missing, or superseded build returns `null`.
+ * @param {Object} options
+ * @param {String} options.family A key of {@link HARNESS_GENERATION_FAMILIES}.
+ * @param {Array<Object>} [options.generations=[]] Present admitted generations, newest admission first.
+ * @param {*} options.trialGenerationId Operator-requested trial generation id.
+ * @returns {Object|null}
+ */
+export function resolveWaitingTrialGeneration({family, generations = [], trialGenerationId} = {}) {
+    if (family !== 'antigravity' || !isHarnessGenerationId(trialGenerationId) || !Array.isArray(generations)) {
+        return null
+    }
+
+    const
+        index       = generations.findIndex(entry => entry?.id === trialGenerationId),
+        provenIndex = generations.findIndex(entry => Boolean(entry?.provenAt));
+
+    if (index === -1 || generations[index].provenAt || (provenIndex !== -1 && index > provenIndex)) return null;
+
+    return generations[index]
+}
+
+/**
+ * @summary Validates an explicit Antigravity trial build request and throws a typed
+ * `generation-not-waiting` refusal when the seat is not a curated opted-in Antigravity seat or the
+ * build is proven, rejected, gone, or superseded. Accepts either resolved `{agent, optedIn, generations}`
+ * or `{lifecycle, agentId}` to read them from the lifecycle collaborator.
+ * @param {Object} options
+ * @param {Object|null} [options.lifecycle=null] Optional `FleetLifecycleService` collaborator.
+ * @param {String|null} [options.agentId=null] Seat id when resolving through `lifecycle`.
+ * @param {Object|null} [options.agent=null] Raw seat definition when validating for a specific seat.
+ * @param {String} [options.family=agent?.harnessType] Harness family.
+ * @param {Boolean} [options.optedIn=false] Whether the family starts from admitted generations.
+ * @param {Array<Object>} [options.generations=[]] Present admitted generations, newest admission first.
+ * @param {*} options.trialGenerationId Operator-requested trial generation id.
+ * @param {String} [options.caller='harnessGeneration'] Caller prefix for domain refusal matching.
+ * @returns {Object} The matching waiting generation entry.
+ * @throws {Error} Refusal carrying `code: 'generation-not-waiting'`.
+ */
+export function assertWaitingTrialGeneration({
+    lifecycle = null, agentId = null, agent = null, family, optedIn, generations, trialGenerationId, caller = 'harnessGeneration'
+} = {}) {
+    if (lifecycle && agent === null && agentId) {
+        const registry = lifecycle.getRegistry?.();
+        agent = registry?.getDefinition?.(agentId) ?? registry?.getAgent?.(agentId) ?? null
+    }
+    const
+        resolvedFamily = family ?? agent?.harnessType,
+        resolvedOpted  = optedIn ?? (lifecycle?.harnessGenerationsOptedIn?.(resolvedFamily) === true),
+        resolvedGens   = generations ?? (lifecycle?.harnessGenerationsOf?.(resolvedFamily) ?? []),
+        curated        = !agent || (agent.harnessType === 'antigravity' && !agent.metadata?.launch),
+        selected       = curated && resolvedOpted ? resolveWaitingTrialGeneration({family: resolvedFamily, generations: resolvedGens, trialGenerationId}) : null;
+
+    if (!selected) {
+        const label = typeof trialGenerationId === 'string' && trialGenerationId.trim() ? trialGenerationId.trim().slice(0, 12) : 'unknown';
+
+        throw Object.assign(
+            new Error(`${caller}: harness generation '${label}' is not waiting for trial.`),
+            {code: 'generation-not-waiting'}
+        )
+    }
+
+    return selected
+}
+
+/**
  * @summary Whether this host lets a family's seats run its admitted generations. A family without a host
  * gate is always ready. Claude Desktop is ready only while its own updater is off by policy, because that
  * updater would replace the bundle under its seats and relaunch the default app.
@@ -443,7 +552,13 @@ function retire({directory, held, now}) {
     let keep;
 
     try {
-        keep = new Set([...present.slice(0, KEPT_NEWEST).map(entry => entry.id), ...held()])
+        const newestProven = present.find(entry => Boolean(entry.provenAt));
+
+        keep = new Set([
+            ...present.slice(0, KEPT_NEWEST).map(entry => entry.id),
+            ...(newestProven ? [newestProven.id] : []),
+            ...held()
+        ])
     } catch (error) {
         return {retired, kept: present.map(entry => entry.id), reason: error?.message ?? String(error)}
     }

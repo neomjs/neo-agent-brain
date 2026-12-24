@@ -35,7 +35,8 @@ import {
 import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery,
         relayManualFamilyAct, seatFamilyDetailUnavailable,
         unwiredManualFamilyActResponse}                                    from './familyManualAct.mjs';
-import {FLEET_COCKPIT_SOURCES}                                from '../../../src/fleet/contract/cockpit.mjs';
+import {FLEET_COCKPIT_SOURCES}                                    from '../../../src/fleet/contract/cockpit.mjs';
+import {parseRestartAgentWireRequest, parseStartAgentWireRequest} from '../../../src/fleet/contract/wire.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -44,7 +45,8 @@ import {FLEET_COCKPIT_SOURCES}                                from '../../../src
  * @type {String[]}
  */
 const START_REFUSAL_CALLERS = Object.freeze([
-    'FleetManager.startAgent', 'FleetManager.restartAgent', 'startAgentProvisioned', 'FleetLifecycleService.start', 'FleetLifecycleService.assertRemoteMcpCapability'
+    'FleetManager.startAgent', 'FleetManager.restartAgent', 'startAgentProvisioned', 'FleetLifecycleService.start',
+    'FleetLifecycleService.assertRemoteMcpCapability', 'FleetLifecycleService.resolveAntigravityStartContext'
 ]);
 
 /**
@@ -1201,18 +1203,18 @@ class FleetControlBridge extends Base {
      * its harness inside that checkout. The PAT is resolved + injected Node-side; it never crosses to
      * the pane. Fail-closed on a provisioning failure (the harness is not spawned); a refusal the start
      * path words answers as data, so the operator reads its reason.
-     * @param {String|Object} request Registry id, or `{agentId, expectedStartedAt, activateNativeWake: true}` when
-     * the operator selected native wake setup for this seat.
-     * @returns {Promise<Object>} The lifecycle status and wake result, or a typed refusal.
+     * @param {String|Object} request Registry id, `{agentId, trialGenerationId}` to try a waiting
+     * Antigravity build on a stopped seat (an already-running seat returns its running status without
+     * starting a trial; use {@link restartAgent} to trial a waiting build on a running seat), or
+     * `{agentId, expectedStartedAt, activateNativeWake: true}` when the operator selected native wake
+     * setup for this seat.
+     * @returns {Promise<Object>} The lifecycle status and wake result, or a typed refusal (including
+     * `code: 'generation-not-waiting'` when `trialGenerationId` is proven, rejected, or gone).
      */
     async startAgent(request) {
         if (typeof request === 'string') return startOutcome(() => this.getManager().startAgent(request));
-        if (!request || Object.keys(request).sort().join(',') !== 'activateNativeWake,agentId,expectedStartedAt' ||
-            typeof request.agentId !== 'string' || !request.agentId.trim() || request.activateNativeWake !== true ||
-            typeof request.expectedStartedAt !== 'string' || !Number.isFinite(Date.parse(request.expectedStartedAt))) {
-            return {status: 'rejected', reason: 'The native wake setup request is invalid.'};
-        }
-        return startOutcome(() => this.getManager().startAgent(request.agentId, {activateNativeWake: true, expectedStartedAt: request.expectedStartedAt}));
+        const parsed = parseStartAgentWireRequest(request);
+        return parsed.status === 'rejected' ? parsed : startOutcome(() => this.getManager().startAgent(parsed.agentId, parsed.options));
     }
 
     /**
@@ -1237,18 +1239,15 @@ class FleetControlBridge extends Base {
     /**
      * @summary Restart a running agent through the provisioned path (repo re-ensured, harness runs in
      * ITS checkout). Restarting a non-running agent is just a provisioned start, with its refusals.
-     * @param {String|Object} request Registry id, or `{agentId, expectedRuntimeGeneration}` for an exact installed-runtime choice.
-     * @returns {Promise<Object>} the agent's lifecycle status, or `{status: 'rejected', reason}`.
+     * @param {String|Object} request Registry id, or `{agentId, expectedRuntimeGeneration?, trialGenerationId?}`
+     * for an exact installed-runtime choice and/or an explicit waiting Antigravity build trial.
+     * @returns {Promise<Object>} the agent's lifecycle status, or `{status: 'rejected', reason, code?}`
+     * (including `code: 'generation-not-waiting'` when `trialGenerationId` is proven, rejected, or gone).
      */
     async restartAgent(request) {
         if (typeof request === 'string') return startOutcome(() => this.getManager().restartAgent(request));
-        if (!request || Array.isArray(request) || Object.keys(request).sort().join(',') !== 'agentId,expectedRuntimeGeneration' ||
-            typeof request.agentId !== 'string' || !request.agentId || typeof request.expectedRuntimeGeneration !== 'string' ||
-            !/^[a-f0-9]{64}$/.test(request.expectedRuntimeGeneration)) {
-            return {status: 'rejected', reason: 'The runtime restart request is invalid.'};
-        }
-        const {agentId, expectedRuntimeGeneration} = request;
-        return startOutcome(() => this.getManager().restartAgent(agentId, {expectedRuntimeGeneration}));
+        const parsed = parseRestartAgentWireRequest(request);
+        return parsed.status === 'rejected' ? parsed : startOutcome(() => this.getManager().restartAgent(parsed.agentId, parsed.options));
     }
 
     /**

@@ -3,15 +3,19 @@ import fs             from 'node:fs';
 import os             from 'node:os';
 import path           from 'node:path';
 import {
+    assertWaitingTrialGeneration,
     harnessGenerationId,
     isBindingRejection,
     listHarnessGenerations,
     markHarnessGenerationProven,
     materializeHarnessGeneration,
+    pendingTrialHarnessGeneration,
     readHarnessHostGate,
     recordHarnessGenerationBindingRefusal,
+    resolveWaitingTrialGeneration,
     retireHarnessGenerations,
-    selectHarnessGeneration
+    selectHarnessGeneration,
+    selectStartHarnessGeneration
 } from '../../../../../../ai/services/fleet/harnessGeneration.mjs';
 
 const CODEX = {bundleId: 'com.openai.codex', teamId: '2DC432GLL2'};
@@ -400,5 +404,64 @@ test.describe('harnessGeneration', () => {
         fs.mkdirSync(familyDir(), {recursive: true});
         fs.writeFileSync(path.join(familyDir(), 'ledger.json'), '{not json');
         expect(() => selectHarnessGeneration({root, family: 'codex-desktop'})).toThrow(/ledger-invalid/)
+    });
+
+    test('Antigravity normal Start prefers newest proven, falls back to bootstrap newest admitted, and surfaces waiting trial cleanly (#2410)', () => {
+        const
+            proven   = {id: 'a'.repeat(64), shortVersion: '2.38.0', buildVersion: '2380', provenAt: '2026-12-10T00:00:00.000Z'},
+            older    = {id: 'b'.repeat(64), shortVersion: '2.37.0', buildVersion: '2370', provenAt: '2026-12-01T00:00:00.000Z'},
+            unproven = {id: 'c'.repeat(64), shortVersion: '2.40.0', buildVersion: '2400'},
+            olderUnp = {id: 'd'.repeat(64), shortVersion: '2.39.0', buildVersion: '2390'};
+
+        // Proven + newer unproven: normal Start picks proven; waiting trial names newest unproven
+        expect(selectStartHarnessGeneration({family: 'antigravity', generations: [unproven, proven, older]})).toBe(proven);
+        expect(pendingTrialHarnessGeneration({family: 'antigravity', generations: [unproven, proven, older]}))
+            .toEqual({id: unproven.id, shortVersion: '2.40.0', buildVersion: '2400'});
+        expect(resolveWaitingTrialGeneration({family: 'antigravity', generations: [unproven, proven, older], trialGenerationId: unproven.id})).toBe(unproven);
+        expect(resolveWaitingTrialGeneration({family: 'antigravity', generations: [unproven, proven, older], trialGenerationId: proven.id})).toBeNull();
+        expect(resolveWaitingTrialGeneration({family: 'antigravity', generations: [unproven, proven, older], trialGenerationId: 'f'.repeat(64)})).toBeNull();
+
+        // Older unproven behind newer proven is superseded, never waiting
+        expect(pendingTrialHarnessGeneration({family: 'antigravity', generations: [proven, olderUnp]})).toBeNull();
+        expect(resolveWaitingTrialGeneration({family: 'antigravity', generations: [proven, olderUnp], trialGenerationId: olderUnp.id})).toBeNull();
+
+        // Bootstrap (0 proven builds): normal Start takes newest admitted; no separate waiting trial banner
+        expect(selectStartHarnessGeneration({family: 'antigravity', generations: [unproven]})).toBe(unproven);
+        expect(pendingTrialHarnessGeneration({family: 'antigravity', generations: [unproven]})).toBeNull();
+        expect(resolveWaitingTrialGeneration({family: 'antigravity', generations: [unproven], trialGenerationId: unproven.id})).toBe(unproven);
+
+        // Non-Antigravity families have no binding proof: always take newest admitted and never emit pendingTrialGeneration
+        expect(selectStartHarnessGeneration({family: 'claude-desktop', generations: [unproven, proven]})).toBe(unproven);
+        expect(pendingTrialHarnessGeneration({family: 'claude-desktop', generations: [unproven, proven]})).toBeNull();
+        expect(resolveWaitingTrialGeneration({family: 'codex-desktop', generations: [unproven, proven], trialGenerationId: unproven.id})).toBeNull();
+
+        // Typed refusal for proven, gone, malformed, non-opted-in, or custom-launch seats
+        for (const bad of [
+            {optedIn: true,  generations: [unproven, proven], trialGenerationId: proven.id},
+            {optedIn: true,  generations: [unproven, proven], trialGenerationId: 'e'.repeat(64)},
+            {optedIn: true,  generations: [unproven, proven], trialGenerationId: 'not-a-generation-id'},
+            {optedIn: false, generations: [unproven, proven], trialGenerationId: unproven.id},
+            {optedIn: true,  generations: [unproven, proven], trialGenerationId: unproven.id, agent: {harnessType: 'antigravity', metadata: {launch: {command: '/x'}}}},
+            {optedIn: true,  generations: [unproven, proven], trialGenerationId: unproven.id, agent: {harnessType: 'claude-desktop', metadata: {}}}
+        ]) {
+            expect(() => assertWaitingTrialGeneration({family: 'antigravity', caller: 'FleetManager.startAgent', ...bad}))
+                .toThrow(expect.objectContaining({code: 'generation-not-waiting'}))
+        }
+    });
+
+    test('retirement preserves the newest proven build even when two newer unproven builds wait untried (#2410)', async () => {
+        const
+            ag     = {bundleId: 'com.google.antigravity', teamId: 'EQHXZ8M8AV', executable: 'Electron'},
+            source = makeSource(roots, 'Electron'),
+            first  = await materializeHarnessGeneration({root, family: 'antigravity', sourceBundle: source, seams: build({...ag, shortVersion: '2.38.0', buildVersion: '2380', cdhash: '1'.repeat(64)})}),
+            second = await materializeHarnessGeneration({root, family: 'antigravity', sourceBundle: source, seams: build({...ag, shortVersion: '2.39.0', buildVersion: '2390', cdhash: '2'.repeat(64)})}),
+            third  = await materializeHarnessGeneration({root, family: 'antigravity', sourceBundle: source, seams: build({...ag, shortVersion: '2.40.0', buildVersion: '2400', cdhash: '3'.repeat(64)})});
+
+        await markHarnessGenerationProven({root, family: 'antigravity', id: first.id});
+        const retired = await retireHarnessGenerations({root, family: 'antigravity', held: () => []});
+
+        expect(retired.retired).toEqual([]);
+        expect(retired.kept).toEqual([third.id, second.id, first.id]);
+        expect(fs.existsSync(first.binaryPath)).toBe(true)
     })
 });

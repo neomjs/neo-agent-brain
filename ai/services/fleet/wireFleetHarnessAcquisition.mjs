@@ -4,6 +4,7 @@ import {acquireCodexDesktopUpdate}  from './codexDesktopUpdate.mjs';
 import {
     HARNESS_GENERATION_FAMILIES,
     isHarnessGenerationId,
+    pendingTrialHarnessGeneration,
     selectHarnessGeneration
 } from './harnessGeneration.mjs';
 import {launchRefusalOf}            from '../../../src/fleet/contract/launchAuthority.mjs';
@@ -171,11 +172,13 @@ export function wireHarnessReasonCode(reason, {fallback = 'acquisition-failed', 
 
 /**
  * @summary Creates a per-read projector for `FleetManager#fleetRuntimeStatus` that memoizes per-family
- * selected generations and reads unredacted seat definitions to project per-seat harness fields:
- * `harnessGeneration` is reported ONLY while the seat is running, and `selectedHarnessGeneration` is
- * stamped ONLY when the seat's next managed Start actually uses admitted generations (curated launch
- * with no `metadata.launch` override and no launch refusal). Unreadable ledgers degrade cleanly to
- * `null` without throwing.
+ * selected and waiting-trial generations and reads unredacted seat definitions to project per-seat
+ * harness fields: `harnessGeneration` is reported ONLY while the seat is running,
+ * `selectedHarnessGeneration` names the build the next normal managed Start takes (newest proven for
+ * Antigravity, or newest admitted before any build is proven), and `pendingTrialGeneration` names
+ * `{id, shortVersion, buildVersion}` when a newer admitted Antigravity build awaits an explicit
+ * trial (omitted on raw runtime rows when none waits; normalized to `null` by `fleetCockpitStatus`).
+ * Unreadable ledgers degrade cleanly without throwing.
  * @param {Object} lifecycle `FleetLifecycleService` collaborator.
  * @returns {Function} `(row, agent, status) => void`
  */
@@ -198,7 +201,8 @@ export function createSeatHarnessProjector(lifecycle) {
             typeof lifecycle?.selectedHarnessGeneration !== 'function') return;
 
         if (!familyCache.has(family)) {
-            let selected = null;
+            let selected     = null,
+                pendingTrial = null;
 
             try {
                 const entry = lifecycle.selectedHarnessGeneration(family);
@@ -212,12 +216,29 @@ export function createSeatHarnessProjector(lifecycle) {
                 }
             } catch {}
 
-            familyCache.set(family, selected)
+            try {
+                const candidate = typeof lifecycle.pendingTrialHarnessGeneration === 'function'
+                    ? lifecycle.pendingTrialHarnessGeneration(family)
+                    : lifecycle.harnessGenerationsOptedIn?.(family) && typeof lifecycle.harnessGenerationsOf === 'function'
+                        ? pendingTrialHarnessGeneration({family, generations: lifecycle.harnessGenerationsOf(family)})
+                        : null;
+
+                if (isHarnessGenerationId(candidate?.id)) {
+                    pendingTrial = {
+                        id          : candidate.id,
+                        shortVersion: safeVersion(candidate.shortVersion),
+                        buildVersion: safeVersion(candidate.buildVersion)
+                    }
+                }
+            } catch {}
+
+            familyCache.set(family, {selected, pendingTrial})
         }
 
-        const selected = familyCache.get(family);
+        const {selected, pendingTrial} = familyCache.get(family);
 
-        if (selected != null) row.selectedHarnessGeneration = selected
+        if (selected != null)     row.selectedHarnessGeneration = selected;
+        if (pendingTrial != null) row.pendingTrialGeneration    = pendingTrial
     }
 }
 

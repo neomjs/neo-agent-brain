@@ -1629,6 +1629,49 @@ test.describe('startAgentProvisioned (Fleet Manager spawn-time repo provisioning
         expect(recorded).toEqual([])
     });
 
+    test('explicit trialGenerationId runs the waiting build on attempt 1, and retries on proven without trialGenerationId when binding fails (#2410)', async () => {
+        const
+            agents         = repoAgent('seat'),
+            targetRepoRoot = '/managed/seat/neomjs-neo',
+            project        = {id: '154e7ad7-ab8c-4445-bd6b-9ac6bdddcd0f', name: 'seat', root: targetRepoRoot},
+            trialId        = 'd'.repeat(64),
+            resolveArgs    = [],
+            recorded       = [],
+            refusal        = bindingFailure(trialId, 'route-mismatch'),
+            retry          = Object.freeze({family: 'antigravity', refusedGenerationId: trialId, code: 'route-mismatch', weight: 'late', generationId: 'a'.repeat(64)}),
+            lifecycle      = makeLifecycle({agents, startHandler: async (id, opts) => {
+                if (lifecycle.calls.start.length === 1) throw refusal;
+                return {id, running: true, state: 'running', cwd: opts.cwd, pid: 4242, startedAt: '2026-10-01T20:00:00.000Z'}
+            }}),
+            baseResolve    = lifecycle.resolveAntigravityStartContext;
+
+        agents.seat.harnessType = 'antigravity';
+        lifecycle.resolveAntigravityStartContext = async (agent, retryArg, opts) => {
+            resolveArgs.push({retry: retryArg ?? null, trialGenerationId: opts?.trialGenerationId ?? null});
+            return baseResolve(agent)
+        };
+        lifecycle.harnessBindingRetry         = () => retry;
+        lifecycle.recordHarnessBindingRefusal = async granted => { recorded.push(granted); return {rejected: true} };
+
+        const status = await startAgentProvisioned({
+            lifecycleService     : lifecycle,
+            agentId              : 'seat',
+            managedRoot          : '/managed',
+            trialGenerationId    : trialId,
+            ensureRepo           : makeEnsureRepo(targetRepoRoot),
+            prepareWorkspace     : makePrepareWorkspace(undefined, {antigravityProject: project}),
+            agentosRuntimeRoot   : '/installed/neo',
+            excludeWorkspaceFiles: () => ({repoRoot: targetRepoRoot, paths: [], verified: true})
+        });
+
+        expect(status).toMatchObject({id: 'seat', state: 'running'});
+        expect(resolveArgs).toEqual([
+            {retry: null, trialGenerationId: trialId},
+            {retry, trialGenerationId: null}
+        ]);
+        expect(recorded).toEqual([retry])
+    });
+
     test('Antigravity refuses project binding when the selected runtime fingerprint changes during the same Start', async () => {
         const
             agents     = repoAgent('seat'), targetRepoRoot = '/managed/seat/neomjs-neo',

@@ -347,6 +347,30 @@ test.describe('wireFleetHarnessAcquisition', () => {
         );
         expect(row.harnessGeneration.generationId).toBe(gen4Id);
         expect(row.selectedHarnessGeneration.generationId).toBe(gen4Id);
+        expect(row.pendingTrialGeneration).toBeUndefined();
+
+        // Antigravity projector exposes proven selectedHarnessGeneration + unproven pendingTrialGeneration
+        const
+            provenAgId  = 'a'.repeat(64),
+            waitingAgId = 'b'.repeat(64),
+            agGens      = [
+                {id: waitingAgId, shortVersion: '2.41.0', buildVersion: '2410'},
+                {id: provenAgId,  shortVersion: '2.38.0', buildVersion: '2380', provenAt: '2026-12-10T00:00:00.000Z'}
+            ],
+            agLifecycle = {
+                harnessGenerationsOptedIn: family => family === 'antigravity',
+                harnessGenerationsOf     : family => family === 'antigravity' ? agGens : [],
+                selectedHarnessGeneration: family => family === 'antigravity' ? agGens[1] : null,
+                getRegistry              : () => ({getDefinition: () => ({id: 'neo-gemini-julia', harnessType: 'antigravity'})})
+            },
+            agRow = {};
+        createSeatHarnessProjector(agLifecycle)(
+            agRow,
+            {id: 'neo-gemini-julia', harnessType: 'antigravity'},
+            {running: true, harnessGeneration: {generationId: provenAgId, shortVersion: '2.38.0', buildVersion: '2380'}}
+        );
+        expect(agRow.selectedHarnessGeneration).toEqual({generationId: provenAgId, shortVersion: '2.38.0', buildVersion: '2380'});
+        expect(agRow.pendingTrialGeneration).toEqual({id: waitingAgId, shortVersion: '2.41.0', buildVersion: '2410'});
 
         // Manifest failure surfaces exact closed wire code without dropping selectedVersion
         mode = 'manifest-timeout';
