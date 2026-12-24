@@ -2421,7 +2421,8 @@ paths:
                           description: The target node ID for the relationship edge.
                         semanticVectorId:
                           type: string
-                          description: The adjacent node's semantic vector identifier, when present.
+                          nullable: true
+                          description: The adjacent node's semantic vector identifier, or null when cleared or absent.
                   totalCount:
                     type: integer
                     description: Total visible neighbors matching the active filters before pagination.

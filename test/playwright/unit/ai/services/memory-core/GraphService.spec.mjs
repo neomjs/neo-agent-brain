@@ -13,14 +13,15 @@ setup({
     }
 });
 
-import {test, expect}  from '@playwright/test';
-import Neo             from 'neo.mjs/src/Neo.mjs';
-import * as core       from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
-import fs              from 'fs-extra';
-import path            from 'path';
-import os              from 'os';
-import {getPaths}      from '../../../../../../ai/graph/queries/traversal.mjs';
+import {test, expect}           from '@playwright/test';
+import {AjvJsonSchemaValidator} from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
+import Neo                      from 'neo.mjs/src/Neo.mjs';
+import * as core                from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager          from 'neo.mjs/src/manager/Instance.mjs';
+import fs                       from 'fs-extra';
+import path                     from 'path';
+import os                       from 'os';
+import {getPaths}               from '../../../../../../ai/graph/queries/traversal.mjs';
 import {
     createGraphBootSeedManifest,
     evaluateGraphBootSeedFreshness
@@ -1952,6 +1953,29 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
         await SystemLifecycleService.initAsync();
 
         expect(GraphService.db.nodes.get(seedRootId)?.label).toBe('BroadcastSentinel');
+    });
+
+    test('get_neighbors outputSchema accepts neighbors with null, string, or omitted semanticVectorId (#2558)', async () => {
+        await GraphService.upsertNode({id: 'root-concept', type: 'CONCEPT', name: 'Root Concept'});
+        await GraphService.upsertNode({id: 'repaired-concept', type: 'CONCEPT', name: 'Repaired Concept', semanticVectorId: null});
+        await GraphService.upsertNode({id: 'embedded-concept', type: 'CONCEPT', name: 'Embedded Concept', semanticVectorId: 'vec-123'});
+        await GraphService.upsertNode({id: 'plain-concept', type: 'CONCEPT', name: 'Plain Concept'});
+
+        await GraphService.linkNodes('root-concept', 'repaired-concept', 'PARENT_CONCEPT', 1.0);
+        await GraphService.linkNodes('root-concept', 'embedded-concept', 'PARENT_CONCEPT', 0.9);
+        await GraphService.linkNodes('root-concept', 'plain-concept',    'PARENT_CONCEPT', 0.8);
+
+        const
+            {listTools} = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs'),
+            tool        = listTools().tools.find(item => item.name === 'get_neighbors'),
+            validate    = new AjvJsonSchemaValidator().getValidator(tool.outputSchema),
+            wirePayload = JSON.parse(JSON.stringify(await GraphService.getNeighbors({id: 'root-concept'})));
+
+        expect(tool?.outputSchema).toBeDefined();
+        expect(wirePayload.neighbors.find(n => n.id === 'repaired-concept')?.semanticVectorId).toBeNull();
+        expect(wirePayload.neighbors.find(n => n.id === 'embedded-concept')?.semanticVectorId).toBe('vec-123');
+        expect(wirePayload.neighbors.find(n => n.id === 'plain-concept')).not.toHaveProperty('semanticVectorId');
+        expect(validate(wirePayload), 'wire payload must validate against listed get_neighbors outputSchema').toMatchObject({valid: true});
     });
 });
 
