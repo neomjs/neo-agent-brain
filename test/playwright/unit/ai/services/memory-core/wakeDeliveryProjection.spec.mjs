@@ -4,7 +4,6 @@ import os                         from 'node:os';
 import path                       from 'node:path';
 import {expect, test}             from '@playwright/test';
 import {createWakeReceiver}       from '../../../../../../ai/daemons/wake/receiver.mjs';
-import {enrollNativeWake}         from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {WakeReceiverState}        from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {SPOOL_CONTENTION_REASONS} from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
 import {
@@ -577,7 +576,7 @@ test.describe('projectWakeRecordStage & projectWakeDeliveryStages — stage and 
                         agentIdentity        : '@roundtrip',
                         signingKey,
                         admits               : 'wake/digest',
-                        harnessTargetMetadata: {adapter: 'osascript', appName: 'Codex'},
+                        harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'roundtrip'},
                         adapterConfig        : {attemptTimeoutMs: 1000}
                     }
                 }
@@ -827,7 +826,6 @@ test.describe('projectWakeRecordStage & projectWakeDeliveryStages — stage and 
             };
             const manifest = {schemaVersion: 1, routes: {[subId]: route}};
             await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
-            await enrollNativeWake({manifestPath, stateDir: state.stateDir, agentId: 'stalled-seat', family: 'antigravity'});
 
             const accepted = (await state.accept({
                 subscriptionId: subId,

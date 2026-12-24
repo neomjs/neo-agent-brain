@@ -1624,8 +1624,7 @@ test.describe('FleetManager native wake canary', () => {
             FleetManager.managedRoot = root;
             FleetManager.wakeStateOptions = {
                 wakeReceiverBase    : 'http://127.0.0.1:3199', wakeReceiverManifestPath: manifestPath,
-                wakeReceiverStateDir: stateDir,
-                readNativeWakeOptIn : async () => ({agentId: 'fixture', family: 'codex-desktop', stateDir})
+                wakeReceiverStateDir: stateDir
             };
             FleetManager.provisionAndStartFn = async () => status;
             FleetManager.wakeArmFn = async input => { routes.push(input.primarySession); return {state: 'ready'} };
@@ -1710,8 +1709,7 @@ test.describe('FleetManager native wake canary', () => {
             FleetManager.managedRoot = root;
             FleetManager.wakeStateOptions = {
                 wakeReceiverBase    : 'http://127.0.0.1:3199', wakeReceiverManifestPath: manifestPath,
-                wakeReceiverStateDir: stateDir,
-                readNativeWakeOptIn : async () => ({agentId: 'fixture', family: 'codex-desktop', stateDir})
+                wakeReceiverStateDir: stateDir
             };
             FleetManager.provisionAndStartFn = async () => status;
             FleetManager.wakeArmFn = async input => {
@@ -1858,8 +1856,7 @@ test.describe('FleetManager native wake canary', () => {
             expect((await prepareFleetNativeWake({agent, instanceHome, workspaceRoot, manifestPath, stateDir})).state).toBe('prepared');
             FleetManager.lifecycleService = lifecycle;
             FleetManager.wakeStateOptions = {
-                wakeReceiverManifestPath: manifestPath, wakeReceiverStateDir: stateDir,
-                readNativeWakeOptIn     : async () => ({agentId: 'seat-a', family: 'codex-desktop', stateDir})
+                wakeReceiverManifestPath: manifestPath, wakeReceiverStateDir: stateDir
             };
             FleetManager.wakeArmFn = async input => {
                 calls.push(input);
@@ -1877,7 +1874,8 @@ test.describe('FleetManager native wake canary', () => {
             });
             delete FleetManager.wakeStateOptions.wakeReceiverStateDir;
             expect((await FleetManager.armSeatWake('seat-a', status)).wakeRoute.state).toBe('ready');
-            expect(calls[1].primarySession.family).toBe('codex-desktop');
+            expect(calls[1].primarySession).toBeNull();
+            FleetManager.wakeStateOptions.wakeReceiverStateDir = stateDir;
             status.harnessGeneration.generationId = 'wrong';
             expect((await FleetManager.armSeatWake('seat-a', status)).wakeRoute.state).toBe('unarmed');
             expect(calls).toHaveLength(2)
@@ -1886,7 +1884,7 @@ test.describe('FleetManager native wake canary', () => {
         }
     });
     for (const running of [false, true]) {
-        test(`Start stages a ${running ? 'running' : 'fresh'} Codex seat but enrolls only on explicit activation`, async () => {
+        test(`default Start prepares and arms native delivery for a ${running ? 'running' : 'fresh'} Codex seat without enrollment (#1735)`, async () => {
             const
                 root         = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-stage-current-'))),
                 workspace    = path.join(root, 'fixture', 'org', 'repo'),
@@ -1909,8 +1907,7 @@ test.describe('FleetManager native wake canary', () => {
             fs.writeFileSync(manifestPath, '{}', {mode: 0o600});
 
             try {
-                let   enrollment = null;
-                const lifecycle  = lifecycleWithStarts({
+                const lifecycle = lifecycleWithStarts({
                     getInstanceRoot     : () => root,
                     getRegistry         : () => ({getAgent: () => agent, getDefinition: () => agent}),
                     probeSeat           : () => 'live',
@@ -1926,15 +1923,9 @@ test.describe('FleetManager native wake canary', () => {
                     wakeReceiverBase        : 'http://127.0.0.1:3199',
                     wakeReceiverManifestPath: manifestPath,
                     wakeReceiverStateDir    : stateDir,
-                    readNativeWakeOptIn     : async () => enrollment,
                     prepareFleetNativeWake  : async input => {
                         calls.push(['prepare', input]);
                         return prepareFleetNativeWake(input)
-                    },
-                    enrollNativeWake: async input => {
-                        calls.push(['enroll', input]);
-                        enrollment = {stateDir: input.stateDir};
-                        return enrollment
                     }
                 };
                 FleetManager.provisionAndStartFn = async ({prepareNativeWake}) => ({
@@ -1947,7 +1938,7 @@ test.describe('FleetManager native wake canary', () => {
                 });
                 FleetManager.wakeArmFn = async input => {
                     calls.push(['arm', input.primarySession]);
-                    return {state: 'ready'}
+                    return {state: 'ready', adapter: 'primary-session'}
                 };
                 FleetManager.rotationArmFn = async () => null;
 
@@ -1958,14 +1949,15 @@ test.describe('FleetManager native wake canary', () => {
                     expect(preparedHook.hooks.UserPromptSubmit[0].hooks[0].command).toContain(process.execPath)
                 }
                 expect(calls.map(entry => entry[0])).toEqual(['prepare', 'arm']);
-                expect(calls[1][1]).toBeNull();
+                expect(calls[1][1]).toMatchObject({agentId: 'fixture', family: 'codex-desktop'});
+                expect(fs.existsSync(path.join(root, 'primary-session-seats'))).toBe(false);
                 calls.length = 0;
 
                 const activated = await FleetManager.startAgent('fixture', {activateNativeWake: true, expectedStartedAt: 'birth'});
                 if (running) {
                     expect(activated).toMatchObject({nativeWakePreparation: {state: 'prepared'}});
-                    expect(calls.map(entry => entry[0])).toEqual(['prepare', 'enroll', 'arm']);
-                    expect(calls[2][1]).toMatchObject({agentId: 'fixture', family: 'codex-desktop'})
+                    expect(calls.map(entry => entry[0])).toEqual(['prepare', 'arm']);
+                    expect(calls[1][1]).toMatchObject({agentId: 'fixture', family: 'codex-desktop'})
                 } else {
                     expect(activated).toMatchObject({nativeWakePreparation: {state: 'refused', reason: 'running-seat-changed'}});
                     expect(calls).toEqual([])
@@ -1975,51 +1967,61 @@ test.describe('FleetManager native wake canary', () => {
             }
         })
     }
-    for (const running of [false, true]) {
-        test(`ordinary Start of an unselected ${running ? 'running' : 'fresh'} Antigravity seat has no native setup failure`, async () => {
-            const agent = {
-                id      : 'fixture', harnessType: 'antigravity', launchOwner: 'fleet',
-                seatHome: '/managed/fixture', metadata: {repo: {repoSlug: 'org/repo'}}
-            };
-            const status = {id: agent.id, state: 'running', running: true};
-            const calls  = [];
-            FleetManager.managedRoot = '/managed';
-            FleetManager.lifecycleService = lifecycleWithStarts({
-                getInstanceRoot: () => '/managed',
-                getRegistry    : () => ({getAgent: () => agent}),
-                isRunning      : () => running, status: () => status
-            });
-            FleetManager.wakeStateOptions = {
-                wakeReceiverBase      : 'http://127.0.0.1:3199', wakeReceiverManifestPath: '/receiver/routes.json',
-                wakeReceiverStateDir  : '/receiver/state', readNativeWakeOptIn: async () => null,
-                prepareFleetNativeWake: async () => { throw new Error('unselected shared setup must not run') }
-            };
-            FleetManager.provisionAndStartFn = async ({prepareNativeWake}) => {
-                expect(prepareNativeWake).toBeNull();
-                return status
-            };
-            FleetManager.wakeArmFn = async ({primarySession}) => { calls.push(primarySession); return {state: 'ready'} };
-            FleetManager.rotationArmFn = async () => null;
+    test('ordinary Start of a managed Antigravity seat prepares shared sidecar by default and stays unarmed on refusal (#1735)', async () => {
+        const agent = {
+            id      : 'fixture', harnessType: 'antigravity', launchOwner: 'fleet',
+            seatHome: '/managed/fixture', metadata: {repo: {repoSlug: 'org/repo'}}
+        };
+        const status = {id: agent.id, state: 'running', running: true, pid: 42, startedAt: 'birth',
+            instanceHome: '/managed/fixture/harness/antigravity', launchCommand: '/app/bin', harnessGeneration: {generationId: 'g'}};
+        const calls = [];
+        FleetManager.managedRoot = '/managed';
+        FleetManager.lifecycleService = lifecycleWithStarts({
+            getInstanceRoot     : () => '/managed',
+            getRegistry         : () => ({getAgent: () => agent}),
+            isRunning           : () => false, status: () => status,
+            processes           : new Map([['fixture', {cwd: '/managed/fixture/org/repo'}]]),
+            harnessGenerationsOf: () => [{id: 'g', binaryPath: '/app/bin', appBundle: '/app/Antigravity.app'}]
+        });
+        let prepResult = {state: 'refused', reason: 'preparation-failed'};
+        FleetManager.wakeStateOptions = {
+            wakeReceiverBase      : 'http://127.0.0.1:3199', wakeReceiverManifestPath: '/receiver/routes.json',
+            wakeReceiverStateDir  : '/receiver/state',
+            prepareFleetNativeWake: async input => { calls.push(input.allowSharedConfig); return prepResult }
+        };
+        FleetManager.provisionAndStartFn = async ({prepareNativeWake}) => {
+            expect(typeof prepareNativeWake).toBe('function');
+            return {...status, nativeWakePreparation: await prepareNativeWake({agent, instanceHome: status.instanceHome, workspaceRoot: '/managed/fixture/org/repo'})}
+        };
+        FleetManager.wakeArmFn = async () => { calls.push('arm'); return {state: 'ready'} };
+        FleetManager.rotationArmFn = async () => null;
 
-            const result = await FleetManager.startAgent(agent.id);
-            expect(result).not.toHaveProperty('nativeWakePreparation');
-            expect(result.wakeRoute).toEqual({state: 'ready'});
-            expect(calls).toEqual([null])
-        })
-    }
+        const refused = await FleetManager.startAgent(agent.id);
+        expect(calls).toEqual([true]);
+        expect(refused).toMatchObject({
+            nativeWakePreparation: {state: 'refused', reason: 'preparation-failed'},
+            wakeRoute            : {state: 'unarmed', adapter: 'primary-session'}
+        });
+    });
 
-    test('a different receiver cannot prepare, enroll or replace an existing native route', async () => {
+    test('preparation refusal on Start keeps wakeRoute unarmed on primary-session without calling wakeArmFn (#1735)', async () => {
         const agent = {id:'fixture',harnessType:'codex-desktop',launchOwner:'fleet',seatHome:'/managed/fixture',metadata:{repo:{repoSlug:'org/repo'}}}, calls = [];
-        FleetManager.lifecycleService = lifecycleWithStarts({getInstanceRoot:() => '/managed',getRegistry:() => ({getAgent:() => agent}), isRunning:() => true,
+        FleetManager.lifecycleService = lifecycleWithStarts({getInstanceRoot:() => '/managed',getRegistry:() => ({getAgent:() => agent}), isRunning:() => false,
             status:() => ({id:'fixture',running:true,pid:42,startedAt:'birth'})});
         FleetManager.managedRoot = '/managed';
         FleetManager.wakeStateOptions = {wakeReceiverBase:'http://127.0.0.1:3199', wakeReceiverManifestPath:'/receiver/routes.json',
-            wakeReceiverStateDir:'/receiver/state',readNativeWakeOptIn:async () => ({stateDir:'/other/state'}),
-            prepareFleetNativeWake:async () => calls.push('prepare'), enrollNativeWake:async () => calls.push('enroll')};
-        FleetManager.provisionAndStartFn = async ({prepareNativeWake}) => { expect(prepareNativeWake).toBeNull(); return {id:'fixture',running:true,pid:42,startedAt:'birth'} };
+            wakeReceiverStateDir:'/receiver/state',
+            prepareFleetNativeWake:async () => { calls.push('prepare'); return {state:'refused',reason:'preparation-failed'} }};
+        FleetManager.provisionAndStartFn = async ({prepareNativeWake}) => ({
+            id                   : 'fixture', running: true, pid: 42, startedAt: 'birth',
+            nativeWakePreparation: await prepareNativeWake({agent, instanceHome: '/managed/fixture/harness/codex-desktop', workspaceRoot: '/managed/fixture/org/repo'})
+        });
         FleetManager.wakeArmFn = async () => { calls.push('arm'); return {state:'ready'} };
-        expect(await FleetManager.startAgent('fixture',{activateNativeWake:true,expectedStartedAt:'birth'})).toMatchObject({nativeWakePreparation:{state:'refused',reason:'receiver-mismatch'}});
-        expect(calls).toEqual([])
+        expect(await FleetManager.startAgent('fixture')).toMatchObject({
+            nativeWakePreparation: {state:'refused', reason:'preparation-failed'},
+            wakeRoute            : {state:'unarmed', adapter:'primary-session'}
+        });
+        expect(calls).toEqual(['prepare'])
     });
 
     test('setup capability is advertised only for the verified running managed generation and declared receiver', () => {
@@ -2051,7 +2053,7 @@ test.describe('FleetManager native wake canary', () => {
             harnessGenerationsOf:() => [{id:'g',binaryPath:'/app/bin',appBundle:'/app'}]});
         FleetManager.managedRoot = '/managed';
         FleetManager.wakeStateOptions = {wakeReceiverBase:'http://127.0.0.1:3199',wakeReceiverManifestPath:'/receiver/routes.json',
-            wakeReceiverStateDir:'/receiver/state',readNativeWakeOptIn:async () => null,
+            wakeReceiverStateDir:'/receiver/state',
             prepareFleetNativeWake:async () => ({state:'refused',reason:'preparation-failed'})};
         FleetManager.provisionAndStartFn = async () => { calls.push('spawn'); return status };
         FleetManager.wakeArmFn = async () => { calls.push('arm'); return {state:'ready'} };
@@ -2063,7 +2065,7 @@ test.describe('FleetManager native wake canary', () => {
         expect(calls).toEqual([])
     });
 
-    test('running Start stages and activates only the selected private Codex home with the real enrollment', async () => {
+    test('running Start stages and arms only the selected private Codex home natively without enrollment (#1735)', async () => {
         const root         = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-native-start-'))),
               instanceHome = path.join(root,'fixture','harness','codex-desktop'), home = path.join(instanceHome,'codex-home'),
               other        = path.join(root,'other'), workspace = path.join(root,'fixture','org','repo'), stateDir = path.join(root,'state'),
@@ -2085,20 +2087,20 @@ test.describe('FleetManager native wake canary', () => {
             FleetManager.provisionAndStartFn = async options => { calls.push('provision'); return startAgentProvisioned(options) };
             FleetManager.wakeArmFn = async input => { calls.push(input.primarySession ? 'native' : 'legacy'); return {state:'ready'} };
             FleetManager.rotationArmFn = async () => null;
-            await FleetManager.startAgent('fixture');
-            expect(calls).toEqual(['provision','legacy']);
+            expect(await FleetManager.startAgent('fixture')).toMatchObject({nativeWakePreparation:{state:'prepared',trust:'unverified'}});
+            expect(calls).toEqual(['provision','native']);
             expect(JSON.parse(fs.readFileSync(hookFile,'utf8')).hooks.Stop[0].hooks[0].command).toBe('foreign');
-            expect(fs.existsSync(path.join(root,'primary-session-seats','fixture.json'))).toBe(false);
+            expect(fs.existsSync(path.join(root, 'primary-session-seats'))).toBe(false);
             calls.length = 0;
             expect(await FleetManager.startAgent('fixture',{activateNativeWake:true,expectedStartedAt:startedAt})).toMatchObject({nativeWakePreparation:{state:'prepared',trust:'unverified'}});
             expect(calls).toEqual(['native']);
-            expect(JSON.parse(fs.readFileSync(path.join(root,'primary-session-seats','fixture.json'),'utf8'))).toMatchObject({agentId:'fixture',family:'codex-desktop',stateDir});
+            expect(fs.existsSync(path.join(root, 'primary-session-seats'))).toBe(false);
             expect(fs.readFileSync(configFile,'utf8')).toBe(trustBefore);
             expect(fs.readdirSync(other)).toEqual([])
         } finally { fs.rmSync(root,{recursive:true,force:true}) }
     });
 
-    test('Stop during preparation prevents enrollment and route publication', async () => {
+    test('Stop during preparation prevents route publication', async () => {
         const agent   = {id:'fixture',harnessType:'codex-desktop',launchOwner:'fleet',seatHome:'/managed/fixture',metadata:{repo:{repoSlug:'org/repo'}}}, calls = [],
               status  = {id:'fixture',running:true,pid:42,startedAt:'birth',instanceHome:'/managed/fixture/harness/codex-desktop',launchCommand:'/app/bin',harnessGeneration:{generationId:'g'}},
               entered = Promise.withResolvers(), release = Promise.withResolvers();
@@ -2107,9 +2109,8 @@ test.describe('FleetManager native wake canary', () => {
             harnessGenerationsOf:() => [{id:'g',binaryPath:'/app/bin',appBundle:'/app'}]});
         FleetManager.lifecycleService = lifecycle; FleetManager.managedRoot = '/managed';
         FleetManager.wakeStateOptions = {wakeReceiverBase:'http://127.0.0.1:3199',wakeReceiverManifestPath:'/receiver/routes.json',
-            wakeReceiverStateDir:'/receiver/state',readNativeWakeOptIn:async () => null,
-            prepareFleetNativeWake:async () => { entered.resolve(); await release.promise; return {state:'prepared'} },
-            enrollNativeWake:async () => calls.push('enroll')};
+            wakeReceiverStateDir:'/receiver/state',
+            prepareFleetNativeWake:async () => { entered.resolve(); await release.promise; return {state:'prepared'} }};
         FleetManager.provisionAndStartFn = async () => { calls.push('provision'); return status };
         FleetManager.wakeArmFn = async () => { calls.push('arm'); return {state:'ready'} };
         const pending = FleetManager.startAgent('fixture',{activateNativeWake:true,expectedStartedAt:'birth'});
@@ -2125,7 +2126,7 @@ test.describe('FleetManager native wake canary', () => {
         FleetManager.lifecycleService = lifecycleWithStarts({getInstanceRoot:() => '/managed',getRegistry:() => ({getAgent:() => agent}),isRunning:() => false});
         FleetManager.managedRoot = '/managed';
         FleetManager.wakeStateOptions = {wakeReceiverBase:'http://127.0.0.1:3199',wakeReceiverManifestPath:'/receiver/routes.json',
-            wakeReceiverStateDir:'/receiver/state',readNativeWakeOptIn:async () => null};
+            wakeReceiverStateDir:'/receiver/state'};
         FleetManager.provisionAndStartFn = async ({prepareNativeWake}) => { expect(prepareNativeWake).toBeNull(); return {id:'fixture',running:true} };
         FleetManager.wakeArmFn = async () => ({state:'ready'}); FleetManager.rotationArmFn = async () => null;
         agent.launchOwner = 'external'; await FleetManager.startAgent('fixture');
@@ -2446,6 +2447,14 @@ test.describe('Neo.ai.services.fleet.FleetManager — pending Start cancellation
             FleetManager.wakeArmFn = async options => {
                 const route = await armFleetSeatWake({
                     ...options,
+                    primarySession: {
+                        instanceHome  : '/fixture/ada/harness/codex-desktop',
+                        appBundle     : '/app/Codex.app',
+                        agentId       : 'ada',
+                        family        : 'codex-desktop',
+                        hookNodePath  : '/bin/node',
+                        hookModulePath: '/brain/hook.mjs'
+                    },
                     createClient: () => ({
                         init    : async () => ({ok: true}),
                         callTool: async (name, {action}) => {

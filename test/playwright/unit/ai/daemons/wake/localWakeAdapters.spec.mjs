@@ -164,18 +164,22 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
 
     // A skip is the one outcome that delivers nothing and fails nothing, so its reason is the only account
     // of why a wake or a rotation never reached its seat.
-    test('every skip names its cause (#1781)', async () => {
-        const route = harnessTargetMetadata => ({route: {agentIdentity, harnessTargetMetadata, adapterConfig: {attemptTimeoutMs: 100}}}),
-              cases = [
-                  [record('carrier-pigeon'), {}, 'unknown-adapter:carrier-pigeon'],
-                  [record('tmux'), {}, 'tmux-session-missing'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'Claude'})), {platform: 'linux'}, 'osascript-needs-darwin:linux'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'Notes'})), {platform: 'darwin'}, 'osascript-unsupported-app:Notes'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'Codex'})), {platform: 'darwin'}, 'codex-focus-seed-missing'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'Claude'})),
-                      {platform: 'darwin', getDefaultTarget: async () => ({status: 'ambiguous'})}, 'default-target-ambiguous:Claude'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'Claude'})),
-                      {platform: 'darwin', getDefaultTarget: async () => ({status: 'probe-failed'})}, 'default-target-probe-failed:Claude']
+    test('every skip names its cause and retired A2A osascript wakes never spawn (#1781, #1735)', async () => {
+        const route   = harnessTargetMetadata => ({route: {agentIdentity, harnessTargetMetadata, adapterConfig: {attemptTimeoutMs: 100}}}),
+              noSpawn = {spawnAsync: async () => { throw new Error('osascript must never spawn for skipped/retired wake') }},
+              cases   = [
+                  [record(undefined, route({})), {platform: 'darwin', ...noSpawn}, 'adapter-missing'],
+                  [record('carrier-pigeon'), noSpawn, 'unknown-adapter:carrier-pigeon'],
+                  [record('tmux'), noSpawn, 'tmux-session-missing'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})), {platform: 'linux', ...noSpawn}, 'osascript-needs-darwin:linux'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'Notes'})), {platform: 'darwin', ...noSpawn}, 'osascript-unsupported-app:Notes'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'Antigravity', addressType: 'userDataDir', instanceAddress: '/seats/a'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Antigravity'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seats/c'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Claude'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', addressType: 'pid', instanceAddress: '44567'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Codex'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})),
+                      {platform: 'darwin', getDefaultTarget: async () => ({status: 'ambiguous'}), ...noSpawn}, 'default-target-ambiguous:OpenCode'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})),
+                      {platform: 'darwin', getDefaultTarget: async () => ({status: 'probe-failed'}), ...noSpawn}, 'default-target-probe-failed:OpenCode']
               ];
 
         for (const [wake, effects, outcomeReason] of cases) {
@@ -238,7 +242,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
                 agentIdentity,
                 harnessTargetMetadata: {
                     adapter        : 'osascript',
-                    appName        : 'Claude',
+                    appName        : 'OpenCode',
                     addressType    : 'pid',
                     instanceAddress: '1234'
                 },
@@ -256,7 +260,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         const verbose = await dispatchLocalWake(addressed, {
             platform             : 'darwin',
             resolveGuiInstancePid: async () => {
-                throw new Error(`No running Claude instance found for userDataDir='${'/seat'.repeat(100)}'.`);
+                throw new Error(`No running OpenCode instance found for userDataDir='${'/seat'.repeat(100)}'.`);
             }
         });
 
@@ -297,7 +301,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
                 agentIdentity,
                 harnessTargetMetadata: {
                     adapter: 'osascript',
-                    appName: 'Claude'
+                    appName: 'OpenCode'
                 },
                 adapterConfig: {attemptTimeoutMs: 1000}
             }
@@ -309,7 +313,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
                 status       : 'single-instance',
                 pid          : null,
                 instanceCount: 1,
-                bundleName   : 'Claude'
+                bundleName   : 'OpenCode'
             }),
             spawnAsync: async (command, args) => {
                 expect(command).toBe('osascript');
@@ -352,22 +356,32 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
     });
 
 
-    test('addressed Codex resolves one automation process and never falls back to a sibling', async () => {
-        const scripts   = [], targetPid = 44567;
-        const addressed = record('osascript', {
+    test('addressed Claude session/rotate resolves one automation process and never falls back to a sibling', async () => {
+        const scripts  = [], targetPid = 44567;
+        const rotation = record('osascript', {
+            acceptedAt: new Date().toISOString(),
+            envelope  : {
+                schemaVersion: '1.0',
+                eventType    : 'session/rotate',
+                eventId      : 'session-rotate:MESSAGE:r-addr',
+                agentIdentity,
+                payload      : {receiptMessageId: 'MESSAGE:r-addr', oldSessionId: 'session-old', reason: 'sunset_restart', prompt: '/context-recovery'}
+            },
             route: {
                 agentIdentity,
                 harnessTargetMetadata: {
-                    adapter        : 'osascript', appName: 'Codex', addressType: 'pid',
-                    instanceAddress: String(targetPid), focusSeedKey: 'r'
+                    adapter        : 'osascript', appName: 'Claude', addressType: 'pid',
+                    instanceAddress: String(targetPid)
                 },
                 adapterConfig: {attemptTimeoutMs: 1000}
             }
         });
 
-        expect(await dispatchLocalWake(addressed, {
+        expect(await dispatchLocalWake(rotation, {
             platform             : 'darwin',
             resolveGuiInstancePid: async () => targetPid,
+            readHumanIdleMs      : () => 20_000,
+            readScreenLocked     : () => false,
             spawnAsync           : async (command, args) => {
                 expect(command).toBe('osascript');
                 scripts.push(args.join('\n'));
@@ -386,8 +400,8 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             expect(script).toContain('tell application process id targetAutomationId');
             expect(script).not.toContain('first application process whose unix id is');
             expect(script).not.toContain('first process whose unix id is');
-            expect(script).not.toContain('tell application "Codex" to activate');
-            expect(script).not.toContain('id of application "Codex"');
+            expect(script).not.toContain('tell application "Claude" to activate');
+            expect(script).not.toContain('id of application "Claude"');
             expect(script).not.toContain('tell targetProcess');
         }
         expect(dialog).toContain('interactiveDialogProbe');
@@ -402,6 +416,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             'before wake paste', 'before user input restore clipboard set', 'before user input restore paste']) {
             expect(delivery).toContain(`my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "${phase}")`);
         }
+        expect(delivery).toContain('keystroke "n" using command down');
         expect(delivery).toContain('key code 36');
         expect(delivery).toContain('set the clipboard to savedClipboard');
         expect(delivery.indexOf('error "Exact target process missing"')).toBeLessThan(delivery.indexOf('set savedClipboard'));
@@ -523,14 +538,14 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         const uiRecord         = record('osascript', {
             route: {
                 agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
                 adapterConfig        : {attemptTimeoutMs: 1000}
             }
         });
 
         expect(await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'Claude'}),
+            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
             // The dialog-gate probe is read-only and runs once before delivery; its own
             // failure must fail OPEN without consuming the delivery retry budget.
             spawnAsync      : async (command, args) => {
@@ -555,14 +570,14 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         const uiRecord = record('osascript', {
             route: {
                 agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
                 adapterConfig        : {attemptTimeoutMs: 1000}
             }
         });
 
         const outcome = await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'Claude'}),
+            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
             spawnAsync      : async (command, args) => {
                 if (args.some(a => String(a).includes('interactiveDialogProbe'))) {
                     throw new Error('AX tree unavailable for dialog probe')
@@ -581,14 +596,14 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         const uiRecord = record('osascript', {
             route: {
                 agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
                 adapterConfig        : {attemptTimeoutMs: 1000}
             }
         });
 
         const outcome = await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'Claude'}),
+            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
             log             : {error: line => logged.push(line)},
             // The real spawnAsync rejects with the child's captured stderr; this is that value.
             spawnAsync      : async () => { throw new Error('kTCCServicePostEvent denied (-1743)') }
@@ -609,14 +624,14 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         const uiRecord = record('osascript', {
             route: {
                 agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
                 adapterConfig        : {attemptTimeoutMs: 1000}
             }
         });
 
         const outcome = await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'Claude'}),
+            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
             log             : {error: line => logged.push(line)},
             // spawnAsync's own fallback when the child wrote nothing to stderr.
             spawnAsync      : async () => { throw new Error('osascript exited with code 1') }
@@ -635,14 +650,14 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             route: {
                 agentIdentity,
                 signingKey           : key,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
                 adapterConfig        : {attemptTimeoutMs: 1000}
             }
         });
 
         const outcome = await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'Claude'}),
+            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
             log             : {error: line => logged.push(line)},
             spawnAsync      : async () => { throw new Error('script error at line 3') }
         });
@@ -697,85 +712,22 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         expect(script).not.toContain('key code 53');
     });
 
-    test('an Antigravity userDataDir route focuses the composer with Cmd+I, dismisses autocomplete with Space before Return, and fails closed on wrong instance (#1035, #1542)', async () => {
-        const scripts = [];
-        let osascriptArgs;
-        let resolvedQuery;
-        const antigravityRecord = record('osascript', {
-            route: {
-                agentIdentity        : '@neo-gemini-pro',
-                harnessTargetMetadata: {
-                    adapter        : 'osascript',
-                    appName        : 'Antigravity',
-                    addressType    : 'userDataDir',
-                    instanceAddress: '/agents/neo-gemini-pro/harness/antigravity'
-                },
-                adapterConfig: {attemptTimeoutMs: 1000}
-            }
-        });
-
-        expect(await dispatchLocalWake(antigravityRecord, {
-            platform             : 'darwin',
-            resolveGuiInstancePid: async query => {
-                resolvedQuery = query;
-                return 92475;
-            },
-            spawnAsync: async (command, args) => {
-                expect(command).toBe('osascript');
-                osascriptArgs = args;
-                scripts.push(args.join('\n'));
-            }
-        })).toBe('delivered');
-
-        expect(resolvedQuery).toMatchObject({
-            appName        : 'Antigravity',
-            addressType    : 'userDataDir',
-            instanceAddress: '/agents/neo-gemini-pro/harness/antigravity'
-        });
-
-        expect(scripts).toHaveLength(2);
-        for (const candidateScript of scripts) {
-            expect(candidateScript).toContain('set targetProcessId to "92475"');
-            expect(candidateScript).toContain('set targetAutomationId to id of candidate');
-            expect(candidateScript).toContain('tell application process id targetAutomationId');
-            expect(candidateScript).not.toContain('tell application "Antigravity" to activate');
-            expect(candidateScript).not.toContain('id of application "Antigravity"');
-            expect(candidateScript).not.toContain('first process whose unix id is 92475');
-            expect(candidateScript).not.toContain('first application process whose unix id is');
+    test('retired Antigravity and Codex osascript wakes never resolve a pid or spawn osascript (#1735)', async () => {
+        let resolved = 0, spawned = 0;
+        for (const [appName, meta] of [
+            ['Antigravity', {adapter: 'osascript', appName: 'Antigravity', addressType: 'userDataDir', instanceAddress: '/agents/neo-gemini-pro/harness/antigravity'}],
+            ['Codex',       {adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', addressType: 'userDataDir', instanceAddress: '/agents/neo-gpt-euclid/harness/codex-desktop/electron-profile'}],
+            ['Claude',      {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/agents/neo-opus-ada/harness/claude-desktop'}]
+        ]) {
+            const retired = record('osascript', {route: {agentIdentity, harnessTargetMetadata: meta, adapterConfig: {attemptTimeoutMs: 1000}}});
+            expect(await dispatchLocalWake(retired, {
+                platform             : 'darwin',
+                resolveGuiInstancePid: async () => { resolved++; return 92475 },
+                spawnAsync           : async () => { spawned++ }
+            }), appName).toEqual({outcome: 'skipped', outcomeReason: `osascript-wake-retired:${appName}`});
         }
-
-        const script = osascriptArgs.join('\n');
-
-        expect(script).toContain('set frontmost of application process id targetAutomationId to true');
-        expect((script.match(/tell application process id targetAutomationId/g) ?? [])).toHaveLength(3);
-        // Antigravity 2.x binds focusInput to Cmd+I (idempotent composer focus, not Cmd+Shift+I).
-        expect(script).toContain('keystroke "i" using command down');
-        expect(script).not.toContain('using {command down, shift down}');
-        // Preserves and restores any in-progress operator draft around the wake paste.
-        expect(script).toContain('before prompt clear');
-        expect(script).toContain('before user input restore paste');
-        // Terminates any trailing Lexical '@'-mention token with Space (key code 49) rather than Escape
-        // (key code 53), which blurs the composer to BODY when no popup is open.
-        expect(script).toContain('key code 49');
-        expect(script).not.toContain('key code 53');
-        expect(script).toContain('key code 36');
-        expect(script.indexOf('key code 49')).toBeLessThan(script.indexOf('key code 36'));
-
-        // Wrong or missing userDataDir instance fails closed before spawning osascript.
-        let spawnedOnMismatch = false;
-        expect(await dispatchLocalWake(antigravityRecord, {
-            platform             : 'darwin',
-            resolveGuiInstancePid: async () => {
-                throw new Error("No running Antigravity instance found for userDataDir='/agents/neo-gemini-pro/harness/antigravity'.");
-            },
-            spawnAsync: async () => {
-                spawnedOnMismatch = true;
-            }
-        })).toEqual({
-            outcome      : 'skipped',
-            outcomeReason: "instance-unresolved: No running Antigravity instance found for userDataDir='/agents/neo-gemini-pro/harness/antigravity'."
-        });
-        expect(spawnedOnMismatch).toBe(false);
+        expect(resolved).toBe(0);
+        expect(spawned).toBe(0);
     });
 
     test.describe('probeSessionContext (#16682 context gate)', () => {

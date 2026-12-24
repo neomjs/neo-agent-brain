@@ -2520,100 +2520,57 @@ test.describe('Wake Daemon', () => {
         expect(fs.existsSync(mockOutPath)).toBe(false);
     });
 
-    test('Antigravity chorded shortcut generates correct osascript using command and shift down', async () => {
-        const subId   = 'sub_' + crypto.randomUUID();
-        const agentId = '@test-agent-antigravity';
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(agentId, JSON.stringify({
-            id        : agentId,
-            label     : 'AGENT',
-            properties: { name: 'Test Agent Antigravity' }
-        }));
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(subId, JSON.stringify({
-            id        : subId,
-            label     : 'WAKE_SUBSCRIPTION',
-            properties: {
-                agentIdentity        : agentId,
-                harnessTarget        : 'bridge-daemon',
-                status               : 'active',
-                trigger              : 'SENT_TO_ME',
-                harnessTargetMetadata: {
-                    adapter       : 'osascript',
-                    appName       : 'Antigravity',
-                    coalesceWindow: 1
-                }
-            }
-        }));
-
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(subId, 'nodes');
-
-        // Create mock osascript to capture args without actually running AppleScript
+    test('retired Antigravity, Codex, Claude osascript wakes and missing adapters never spawn osascript (#1735)', async () => {
         const binDir = path.join(DAEMON_DIR, 'bin');
         fs.ensureDirSync(binDir);
         writeMockPs(binDir);
         const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_out.json');
+        const mockOutPath       = path.join(DAEMON_DIR, 'mock_retired_out.json');
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
         fs.chmodSync(mockOsascriptPath, 0o755);
 
+        const cases = [
+            {agentId: '@test-retired-agy',    meta: {adapter: 'osascript', appName: 'Antigravity', coalesceWindow: 1},           expectLog: 'osascript-wake-retired:Antigravity'},
+            {agentId: '@test-retired-codex',  meta: {adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', coalesceWindow: 1}, expectLog: 'osascript-wake-retired:Codex'},
+            {agentId: '@test-retired-claude', meta: {adapter: 'osascript', appName: 'Claude', coalesceWindow: 1},                expectLog: 'osascript-wake-retired:Claude'},
+            {agentId: '@test-missing-adapter', meta: {appName: 'OpenCode', coalesceWindow: 1},                                   expectLog: 'harnessTargetMetadata.adapter is missing'}
+        ];
+
+        for (const item of cases) {
+            item.subId = insertWakeSubscription(db, {agentId: item.agentId, harnessTargetMetadata: item.meta});
+        }
+
         daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
 
-        let stdoutLog = '';
-
-        // We know bridge-daemon will log INFO when it finishes osascript
-        const deliveryPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver event within timeout')), 10000);
-
-            daemonProcess.stdout.on('data', (data) => {
-                const out = data.toString();
-                stdoutLog += out;
-                if (out.includes('[Wake Daemon] Delivered ' + subId)) {
+        let   combinedLog = '';
+        const allRefused  = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error(`Daemon did not refuse all retired wakes within timeout:\n${combinedLog}`)), 10000);
+            const inspect = data => {
+                combinedLog += data.toString();
+                for (const item of cases) {
+                    if (combinedLog.includes(`[Wake Daemon] Delivered ${item.subId}`) || combinedLog.includes(`[Wake Daemon] Submit attempted ${item.subId}`)) {
+                        clearTimeout(timeout);
+                        reject(new Error(`Daemon delivered retired wake ${item.subId}`));
+                        return;
+                    }
+                }
+                if (cases.every(item => combinedLog.includes(item.subId) && combinedLog.includes(item.expectLog))) {
                     clearTimeout(timeout);
                     resolve();
                 }
-            });
-            daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
+            };
+            daemonProcess.stdout.on('data', inspect);
+            daemonProcess.stderr.on('data', inspect);
             daemonProcess.on('error', reject);
         });
 
         await waitForDaemonReady(daemonProcess);
+        for (const item of cases) {
+            insertMessageWake(db, {agentId: item.agentId, subject: `Retired ${item.agentId}`});
+        }
 
-        const msgId = 'msg_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(msgId, JSON.stringify({
-            id        : msgId,
-            label     : 'MESSAGE',
-            properties: {
-                from    : '@sender',
-                priority: 'normal',
-                sentAt  : new Date().toISOString(),
-                subject : 'Test Antigravity Event'
-            }
-        }));
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(msgId, 'nodes');
-
-        const edgeId = 'edge_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(edgeId, JSON.stringify({
-            id    : edgeId,
-            source: msgId,
-            target: agentId,
-            type  : 'SENT_TO'
-        }), msgId, agentId, 'SENT_TO');
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(edgeId, 'edges');
-
-        await deliveryPromise;
-
-        const mockOutput = fs.readFileSync(mockOutPath, 'utf8');
-        const args       = JSON.parse(mockOutput);
-
-        expect(args.join(' ')).toContain('keystroke "i" using command down');
-        expect(args.join(' ')).toContain('key code 49');
-        expect(args.join(' ')).toContain('tell application "Antigravity" to activate');
-        expect(args.join(' ')).not.toContain('key code 53');
-        expect(stdoutLog).toContain(
-            'scenario=direct-message; route=osascript; adapterSource=metadata; app=Antigravity; ' +
-            'counts=messages:1,tasks:0,permissions:0,heartbeats:0'
-        );
+        await allRefused;
+        expect(fs.existsSync(mockOutPath)).toBe(false);
     });
 
     test('delivers wake events via opencode-server adapter without osascript fallback (#15394)', async () => {
@@ -2762,8 +2719,8 @@ test.describe('Wake Daemon', () => {
             hostname     : '127.0.0.1',
             port         : deadPort,
             ...authority,
-            username     : 'wake-user-old',
-            password     : 'wake-pass-old'
+            username: 'wake-user-old',
+            password: 'wake-pass-old'
         });
         insertWakeSubscription(db, {
             subId,
@@ -2798,8 +2755,8 @@ test.describe('Wake Daemon', () => {
                         hostname     : '127.0.0.1',
                         port         : livePort,
                         ...authority,
-                        username     : 'wake-user-new',
-                        password     : 'wake-pass-new'
+                        username: 'wake-user-new',
+                        password: 'wake-pass-new'
                     });
                 }
                 if (output.includes(`[Wake Dispatch] ${agentId}: outcome=delivered`)) {
@@ -3686,269 +3643,13 @@ test.describe('Wake Daemon', () => {
         }
     });
 
-    test('Claude default focus seed emits r -> Cmd+Z before prompt clear and guards frontmost (#10987, #10422)', async () => {
-        const subId   = 'sub_' + crypto.randomUUID();
-        const agentId = '@test-agent-claude';
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(agentId, JSON.stringify({
-            id        : agentId,
-            label     : 'AGENT',
-            properties: { name: 'Test Agent Claude' }
-        }));
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(subId, JSON.stringify({
-            id        : subId,
-            label     : 'WAKE_SUBSCRIPTION',
-            properties: {
-                agentIdentity        : agentId,
-                harnessTarget        : 'bridge-daemon',
-                status               : 'active',
-                trigger              : 'SENT_TO_ME',
-                harnessTargetMetadata: {
-                    adapter       : 'osascript',
-                    appName       : 'Claude',
-                    coalesceWindow: 1
-                }
-            }
-        }));
-
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(subId, 'nodes');
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir);
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_claude_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
-
-        const deliveryPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver event within timeout')), 10000);
-
-            daemonProcess.stdout.on('data', (data) => {
-                const out = data.toString();
-                if (out.includes('[Wake Daemon] Delivered ' + subId)) {
-                    clearTimeout(timeout);
-                    resolve();
-                }
-            });
-            daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
-            daemonProcess.on('error', reject);
-        });
-
-        await waitForDaemonReady(daemonProcess);
-
-        const msgId = 'msg_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(msgId, JSON.stringify({
-            id        : msgId,
-            label     : 'MESSAGE',
-            properties: {
-                from    : '@sender',
-                priority: 'normal',
-                sentAt  : new Date().toISOString(),
-                subject : 'Test Claude Event'
-            }
-        }));
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(msgId, 'nodes');
-
-        const edgeId = 'edge_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(edgeId, JSON.stringify({
-            id    : edgeId,
-            source: msgId,
-            target: agentId,
-            type  : 'SENT_TO'
-        }), msgId, agentId, 'SENT_TO');
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(edgeId, 'edges');
-
-        await deliveryPromise;
-
-        const args                      = JSON.parse(fs.readFileSync(mockOutPath, 'utf8'));
-        const scriptContent             = args.filter((_, i) => args[i - 1] === '-e').join('\n');
-        const activateIndex             = scriptContent.indexOf('tell application "Claude" to activate');
-        const tabIndex                  = scriptContent.indexOf('keystroke "3" using command down');
-        const rIndex                    = scriptContent.indexOf('keystroke "r"');
-        const zIndex                    = scriptContent.indexOf('keystroke "z" using command down');
-        const clearIndex                = scriptContent.indexOf('keystroke "a" using command down');
-        const guardAfterActivationIndex = scriptContent.indexOf('my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "after activation")');
-        const guardBeforeClearIndex     = scriptContent.indexOf('my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before prompt clear")');
-        const guardBeforeWakeSetIndex   = scriptContent.indexOf('my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before wake clipboard set")');
-        const wakePayloadIndex          = scriptContent.indexOf('set the clipboard to wakePayload');
-        const guardBeforeWakePasteIndex = scriptContent.indexOf('my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before wake paste")');
-        const pasteIndex                = scriptContent.indexOf('keystroke "v" using command down');
-
-        expect(activateIndex).toBeGreaterThan(-1);
-        expect(scriptContent).toContain('on assertTargetFrontmost(appName, targetBundleId, targetProcessId, targetAutomationId, phase)');
-        expect(scriptContent).toContain('set targetBundleId to id of application "Claude"');
-        expect(scriptContent).toContain('bundle identifier of frontmostProcess');
-        expect(scriptContent).toContain('set the clipboard to savedClipboard\n    error errMsg');
-        expect(tabIndex).toBeGreaterThan(activateIndex);
-        expect(guardAfterActivationIndex).toBeGreaterThan(activateIndex);
-        expect(guardAfterActivationIndex).toBeLessThan(tabIndex);
-        expect(rIndex).toBeGreaterThan(tabIndex);
-        expect(zIndex).toBeGreaterThan(rIndex);
-        expect(guardBeforeClearIndex).toBeGreaterThan(zIndex);
-        expect(guardBeforeClearIndex).toBeLessThan(clearIndex);
-        expect(clearIndex).toBeGreaterThan(zIndex);
-        expect(guardBeforeWakeSetIndex).toBeGreaterThan(clearIndex);
-        expect(guardBeforeWakeSetIndex).toBeLessThan(wakePayloadIndex);
-        expect(guardBeforeWakePasteIndex).toBeGreaterThan(wakePayloadIndex);
-        expect(guardBeforeWakePasteIndex).toBeLessThan(pasteIndex);
-        expect(scriptContent).not.toContain('key code 49');
-    });
-
-    test('default Codex route targets the arg-less ChatGPT.app resident by pid (#15054)', async () => {
-        const agentId = '@test-codex-default-resident';
-        const subId   = insertWakeSubscription(db, {
-            agentId,
-            harnessTargetMetadata: {
-                adapter       : 'osascript',
-                appName       : 'Codex',
-                coalesceWindow: 1,
-                focusSeedKey  : 'r'
-            }
-        });
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir, [
-            '3778 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT',
-            '37111 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --user-data-dir=/Users/example/.codex-app-instances/emmy'
-        ].join('\n'));
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_default_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
-
-        const deliveryPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon failed to deliver the default Codex wake within timeout')), 10000);
-
-            daemonProcess.stdout.on('data', data => {
-                if (data.toString().includes(`[Wake Daemon] Submit attempted ${subId}`)) {
-                    clearTimeout(timeout);
-                    resolve()
-                }
-            });
-            daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
-            daemonProcess.on('error', reject)
-        });
-
-        await waitForDaemonReady(daemonProcess);
-        insertMessageWake(db, {agentId, subject: 'Default Codex Resident Wake'});
-        await deliveryPromise;
-
-        const args          = JSON.parse(fs.readFileSync(mockOutPath, 'utf8'));
-        const scriptContent = args.filter((_, i) => args[i - 1] === '-e').join('\n');
-
-        expect(scriptContent).toContain('set targetProcessId to "3778"');
-        expect(scriptContent).toContain('set frontmost of application process id targetAutomationId to true');
-        expect(scriptContent).toContain('tell application process id targetAutomationId');
-        expect(scriptContent).not.toContain('tell application "Codex" to activate');
-        expect(scriptContent).not.toContain('first process whose unix id is')
-    });
-
-    test('ambiguous Codex default route fails closed before osascript (#15054)', async () => {
-        const agentId = '@test-codex-ambiguous-default';
-        const subId   = insertWakeSubscription(db, {
-            agentId,
-            harnessTargetMetadata: {
-                adapter       : 'osascript',
-                appName       : 'Codex',
-                coalesceWindow: 1,
-                focusSeedKey  : 'r'
-            }
-        });
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir, [
-            '3778 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT',
-            '37111 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT'
-        ].join('\n'));
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_ambiguous_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', 'unexpected delivery');\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
-
-        const refusalPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the ambiguous Codex wake within timeout')), 10000);
-            const inspect = data => {
-                if (data.toString().includes(`Skipped delivery for ${subId} via osascript: default-target-ambiguous:Codex`)) {
-                    clearTimeout(timeout);
-                    resolve()
-                }
-            };
-
-            daemonProcess.stdout.on('data', inspect);
-            daemonProcess.stderr.on('data', inspect);
-            daemonProcess.on('error', reject)
-        });
-
-        await waitForDaemonReady(daemonProcess);
-        insertMessageWake(db, {agentId, subject: 'Ambiguous Codex Resident Wake'});
-        await refusalPromise;
-
-        expect(fs.existsSync(mockOutPath)).toBe(false)
-    });
-
-    test('default Codex route fails closed when only an addressed sibling resident is running (#15054)', async () => {
-        const agentId = '@test-codex-addressed-only';
-        const subId   = insertWakeSubscription(db, {
-            agentId,
-            harnessTargetMetadata: {
-                adapter       : 'osascript',
-                appName       : 'Codex',
-                coalesceWindow: 1,
-                focusSeedKey  : 'r'
-            }
-        });
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir, [
-            '37111 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --user-data-dir=/Users/example/.codex-app-instances/emmy',
-            '37122 37111 /Applications/ChatGPT.app/Contents/Frameworks/ChatGPT Helper.app/Contents/MacOS/ChatGPT Helper --type=renderer --user-data-dir=/Users/example/.codex-app-instances/emmy'
-        ].join('\n'));
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_addressed_only_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', 'unexpected delivery');\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR});
-
-        const refusalPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon did not refuse the addressed-only Codex wake within timeout')), 10000);
-            const inspect = data => {
-                if (data.toString().includes(`Skipped delivery for ${subId} via osascript: default-target-ambiguous:Codex`)) {
-                    clearTimeout(timeout);
-                    resolve()
-                }
-            };
-
-            daemonProcess.stdout.on('data', inspect);
-            daemonProcess.stderr.on('data', inspect);
-            daemonProcess.on('error', reject)
-        });
-
-        await waitForDaemonReady(daemonProcess);
-        insertMessageWake(db, {agentId, subject: 'Addressed-only Codex Resident Wake'});
-        await refusalPromise;
-
-        expect(fs.existsSync(mockOutPath)).toBe(false)
-    });
-
     test('addressType pid dispatch targets the resolved process id when HarnessPresence is fresh (#12422)', async () => {
         const agentId = '@test-agent-pid-address';
         const subId   = insertWakeSubscription(db, {
             agentId,
             harnessTargetMetadata: {
                 adapter        : 'osascript',
-                appName        : 'Antigravity',
+                appName        : 'OpenCode',
                 coalesceWindow : 1,
                 instanceAddress: '4242',
                 addressType    : 'pid'
@@ -3990,7 +3691,7 @@ test.describe('Wake Daemon', () => {
         expect(scriptContent).toContain('set targetProcessId to "4242"');
         expect(scriptContent).toContain('set frontmost of application process id targetAutomationId to true');
         expect(scriptContent).toContain('tell application process id targetAutomationId');
-        expect(scriptContent).not.toContain('tell application "Antigravity" to activate');
+        expect(scriptContent).not.toContain('tell application "OpenCode" to activate');
         expect(scriptContent).not.toContain('first process whose unix id is');
     });
 
@@ -4051,13 +3752,13 @@ test.describe('Wake Daemon', () => {
 
     test('userDataDir bypasses the HarnessPresence freshness gate when a live process resolves (#12571)', async () => {
         const agentId     = '@test-agent-userdatadir-live';
-        const userDataDir = '/Users/example/.claude-instances/test-live';
+        const userDataDir = '/Users/example/.opencode-instances/test-live';
         const mainPid     = 47474;
         const subId       = insertWakeSubscription(db, {
             agentId,
             harnessTargetMetadata: {
                 adapter        : 'osascript',
-                appName        : 'Claude',
+                appName        : 'OpenCode',
                 coalesceWindow : 1,
                 instanceAddress: userDataDir,
                 addressType    : 'userDataDir'
@@ -4068,8 +3769,8 @@ test.describe('Wake Daemon', () => {
 
         const binDir = path.join(DAEMON_DIR, 'bin');
         fs.ensureDirSync(binDir);
-        // Mock ps: a live Claude main carrying the target --user-data-dir → getInstancePid resolves it.
-        writeMockPs(binDir, `${mainPid} 1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=${userDataDir}`);
+        // Mock ps: a live OpenCode main carrying the target --user-data-dir → getInstancePid resolves it.
+        writeMockPs(binDir, `${mainPid} 1 /Applications/OpenCode.app/Contents/MacOS/OpenCode --user-data-dir=${userDataDir}`);
         const mockOsascriptPath = path.join(binDir, 'osascript');
         const mockOutPath       = path.join(DAEMON_DIR, 'mock_userdatadir_live_out.json');
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
@@ -4102,18 +3803,18 @@ test.describe('Wake Daemon', () => {
         expect(scriptContent).toContain(`set targetProcessId to "${mainPid}"`);
         expect(scriptContent).toContain('set frontmost of application process id targetAutomationId to true');
         expect(scriptContent).toContain('tell application process id targetAutomationId');
-        expect(scriptContent).not.toContain('tell application "Claude" to activate');
+        expect(scriptContent).not.toContain('tell application "OpenCode" to activate');
         expect(scriptContent).not.toContain('first process whose unix id is');
     });
 
     test('userDataDir still fails closed when no live process maps to the address (#12571)', async () => {
         const agentId     = '@test-agent-userdatadir-dead';
-        const userDataDir = '/Users/example/.claude-instances/test-dead';
+        const userDataDir = '/Users/example/.opencode-instances/test-dead';
         const subId       = insertWakeSubscription(db, {
             agentId,
             harnessTargetMetadata: {
                 adapter        : 'osascript',
-                appName        : 'Claude',
+                appName        : 'OpenCode',
                 coalesceWindow : 1,
                 instanceAddress: userDataDir,
                 addressType    : 'userDataDir'
@@ -4125,7 +3826,7 @@ test.describe('Wake Daemon', () => {
         const binDir = path.join(DAEMON_DIR, 'bin');
         fs.ensureDirSync(binDir);
         // Mock ps: NO process carries the target --user-data-dir → getInstancePid returns null.
-        writeMockPs(binDir, `47475 1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/example/.claude-instances/other`);
+        writeMockPs(binDir, `47475 1 /Applications/OpenCode.app/Contents/MacOS/OpenCode --user-data-dir=/Users/example/.opencode-instances/other`);
         const mockOsascriptPath = path.join(binDir, 'osascript');
         const mockOutPath       = path.join(DAEMON_DIR, 'mock_userdatadir_dead_out.json');
         fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
@@ -4143,13 +3844,13 @@ test.describe('Wake Daemon', () => {
                     clearTimeout(timeout);
                     reject(new Error('Daemon delivered a userDataDir wake despite no live process'));
                 }
-                if (out.includes(`Skipped delivery for ${subId} via osascript: instance-unresolved:`) && out.includes('No running Claude instance found for userDataDir')) {
+                if (out.includes(`Skipped delivery for ${subId} via osascript: instance-unresolved:`) && out.includes('No running OpenCode instance found for userDataDir')) {
                     clearTimeout(timeout);
                     resolve();
                 }
             });
             daemonProcess.stderr.on('data', data => {
-                if (data.toString().includes('No running Claude instance found for userDataDir')) { clearTimeout(timeout); resolve(); }
+                if (data.toString().includes('No running OpenCode instance found for userDataDir')) { clearTimeout(timeout); resolve(); }
             });
             daemonProcess.on('error', reject);
         });
@@ -4353,374 +4054,6 @@ test.describe('Wake Daemon', () => {
         expect(req.url).toBe('/wake');
         expect(payload.digest).toContain('Webhook Address Wake');
         expect(payload.subscriptionId).toMatch(/^sub_/);
-    });
-
-    test('Codex UI wake fails closed when no validated focusSeedKey is configured (#10664)', async () => {
-        // An earlier hypothesis — that a Codex Space-seed could mirror the Claude focus-seed fix —
-        // was empirically falsified by manual matrix validation 2026-05-03. Space and Enter
-        // apply only a focus outline; printable keys can focus but mutate prompt content —
-        // updated evidence shows the probe char APPENDS to the existing draft rather than
-        // fully replacing it, but appending IS mutation that the subsequent Cmd+A/Cmd+X
-        // clear captures and the wake paste overwrites. No safe non-mutating composer-focus
-        // primitive exists for Codex Desktop today. The bridge-daemon MUST fail closed for
-        // Codex without an explicit `meta.focusSeedKey` opt-in (single-key non-mutating
-        // primitive only) — refusing to proceed past the destructive Cmd+A / Cmd+X clear
-        // sequence — until either operator opts in via verified single-key metadata, OR
-        // the Codex app-server adapter supersedes UI-keystroke delivery. The
-        // probe-and-undo candidate `r → Cmd+Z → Cmd+A → Cmd+X` under @neo-gpt-euclid's 5-row
-        // matrix investigation is a multi-step SEQUENCE, NOT a single-key seed; if it
-        // proves safe it needs a distinct implementation path (sequence primitive or
-        // app-server route), NOT a `focusSeedKey: 'r'` opt-in.
-        //
-        // This test is a defense-in-depth check: the bridge refuses to send any
-        // osascript keystroke for a Codex subscription that lacks an explicit
-        // composer-focus primitive.
-        const subId   = 'sub_' + crypto.randomUUID();
-        const agentId = '@test-agent-codex-fail-closed';
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(agentId, JSON.stringify({
-            id        : agentId,
-            label     : 'AGENT',
-            properties: { name: 'Test Agent Codex Fail-Closed' }
-        }));
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(subId, JSON.stringify({
-            id        : subId,
-            label     : 'WAKE_SUBSCRIPTION',
-            properties: {
-                agentIdentity        : agentId,
-                harnessTarget        : 'bridge-daemon',
-                status               : 'active',
-                trigger              : 'SENT_TO_ME',
-                harnessTargetMetadata: {
-                    adapter       : 'osascript',
-                    appName       : 'Codex',
-                    coalesceWindow: 1
-                    // No focusSeedKey configured — bridge MUST refuse delivery
-                }
-            }
-        }));
-
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(subId, 'nodes');
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir);
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_failclosed_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
-
-        // Wait for the fail-closed warning log line (proxy for the deliver-or-refuse decision).
-        const refusalPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon did not emit Codex fail-closed warning within timeout')), 10000);
-
-            daemonProcess.stdout.on('data', (data) => {
-                const out = data.toString();
-                if (out.includes(`Codex UI wake delivery refused for ${subId}`)) {
-                    clearTimeout(timeout);
-                    resolve();
-                }
-                // Negative case: if the daemon ever logs an osascript attempt for this subId, the
-                // fail-closed guard didn't fire. Reject so the test fails loudly.
-                if (
-                    out.includes(`[Wake Daemon] Delivered ${subId}`) ||
-                    out.includes(`[Wake Daemon] Submit attempted ${subId}`)
-                ) {
-                    clearTimeout(timeout);
-                    reject(new Error('Daemon attempted Codex wake despite missing focusSeedKey — fail-closed guard regressed'));
-                }
-            });
-            daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
-            daemonProcess.on('error', reject);
-        });
-
-        await waitForDaemonReady(daemonProcess);
-
-        const msgId = 'msg_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(msgId, JSON.stringify({
-            id        : msgId,
-            label     : 'MESSAGE',
-            properties: {
-                from    : '@sender',
-                priority: 'normal',
-                sentAt  : new Date().toISOString(),
-                subject : 'Test Codex Event'
-            }
-        }));
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(msgId, 'nodes');
-
-        const edgeId = 'edge_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(edgeId, JSON.stringify({
-            id    : edgeId,
-            source: msgId,
-            target: agentId,
-            type  : 'SENT_TO'
-        }), msgId, agentId, 'SENT_TO');
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(edgeId, 'edges');
-
-        await refusalPromise;
-
-        // Confirm osascript was never called. The mock writes argv to mockOutPath only when
-        // invoked — so file-absent ⇒ refusal-fired-correctly. Defense-in-depth assertion.
-        expect(fs.existsSync(mockOutPath)).toBe(false);
-    });
-
-    test('Codex wake submit attempt emits specific sequence r -> Cmd+Z -> Cmd+A/X -> paste -> Esc -> Enter (#10667, #13287, #13480)', async () => {
-        const subId   = 'sub_' + crypto.randomUUID();
-        const agentId = '@test-agent-codex-cleanup';
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(agentId, JSON.stringify({
-            id        : agentId,
-            label     : 'AGENT',
-            properties: { name: 'Test Agent Codex Cleanup' }
-        }));
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(subId, JSON.stringify({
-            id        : subId,
-            label     : 'WAKE_SUBSCRIPTION',
-            properties: {
-                agentIdentity        : agentId,
-                harnessTarget        : 'bridge-daemon',
-                status               : 'active',
-                trigger              : 'SENT_TO_ME',
-                harnessTargetMetadata: {
-                    adapter       : 'osascript',
-                    appName       : 'Codex',
-                    coalesceWindow: 1,
-                    focusSeedKey  : 'r'
-                }
-            }
-        }));
-
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(subId, 'nodes');
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir);
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_cleanup_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
-
-        let stdoutLog = '';
-
-        const deliveryPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon did not attempt Codex wake submit within timeout')), 10000);
-
-            daemonProcess.stdout.on('data', (data) => {
-                const out = data.toString();
-                stdoutLog += out;
-                if (out.includes(`Submit attempted ${subId}`)) {
-                    clearTimeout(timeout);
-                    resolve();
-                }
-            });
-            daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
-            daemonProcess.on('error', reject);
-        });
-
-        await waitForDaemonReady(daemonProcess);
-
-        const msgId = 'msg_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(msgId, JSON.stringify({
-            id        : msgId,
-            label     : 'MESSAGE',
-            properties: {
-                from    : '@sender',
-                priority: 'normal',
-                sentAt  : new Date().toISOString(),
-                subject : 'Test Codex Cleanup'
-            }
-        }));
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(msgId, 'nodes');
-
-        const edgeId = 'edge_' + crypto.randomUUID();
-        db.prepare('INSERT INTO Edges (id, data, source, target, type) VALUES (?, ?, ?, ?, ?)').run(edgeId, JSON.stringify({
-            id    : edgeId,
-            source: msgId,
-            target: agentId,
-            type  : 'SENT_TO'
-        }), msgId, agentId, 'SENT_TO');
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(edgeId, 'edges');
-
-        await deliveryPromise;
-
-        const rawArgs       = JSON.parse(fs.readFileSync(mockOutPath, 'utf-8'));
-        const scriptContent = rawArgs.filter((_, i) => rawArgs[i - 1] === '-e').join('\n');
-
-        const rIndex      = scriptContent.indexOf('keystroke "r"');
-        const zIndex      = scriptContent.indexOf('keystroke "z" using command down');
-        const aIndex      = scriptContent.indexOf('keystroke "a" using command down');
-        const xIndex      = scriptContent.indexOf('keystroke "x" using command down');
-        const pasteIndex  = scriptContent.indexOf('keystroke "v" using command down');
-        const escapeIndex = scriptContent.indexOf('key code 53');
-        const enterIndex  = scriptContent.indexOf('key code 36');
-
-        expect(rIndex).toBeGreaterThan(-1);
-        expect(zIndex).toBeGreaterThan(rIndex);
-        expect(aIndex).toBeGreaterThan(zIndex);
-        expect(xIndex).toBeGreaterThan(aIndex);
-        expect(pasteIndex).toBeGreaterThan(xIndex);
-        expect(escapeIndex).toBeGreaterThan(pasteIndex);
-        expect(enterIndex).toBeGreaterThan(escapeIndex);
-        expect(rawArgs.at(-1)).toContain('[WAKE][priority:normal]');
-        expect(rawArgs.at(-1)).toContain('Test Codex Cleanup');
-        expect(rawArgs.at(-1)).not.toContain('lifecycle-first');
-        expect(stdoutLog).toContain(`[Wake Daemon] Submit attempted ${subId} via osascript to Codex`);
-        expect(stdoutLog).not.toContain(`[Wake Daemon] Delivered ${subId} via osascript to Codex`);
-        expect(stdoutLog).toContain(
-            'scenario=direct-message; route=osascript; adapterSource=metadata; app=Codex; ' +
-            'counts=messages:1,tasks:0,permissions:0,heartbeats:0; ' +
-            'submitProof=attempted; turnStartProof=live-required'
-        );
-    });
-
-    test('Codex UI wake submits pure-heartbeat interactively (idle-gated at emit, not delivery)', async () => {
-        const subId   = 'sub_' + crypto.randomUUID();
-        const agentId = '@test-agent-codex-pure-heartbeat';
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(agentId, JSON.stringify({
-            id        : agentId,
-            label     : 'AGENT',
-            properties: { name: 'Test Agent Codex Pure Heartbeat' }
-        }));
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(subId, JSON.stringify({
-            id        : subId,
-            label     : 'WAKE_SUBSCRIPTION',
-            properties: {
-                agentIdentity        : agentId,
-                harnessTarget        : 'bridge-daemon',
-                status               : 'active',
-                trigger              : 'SENT_TO_ME',
-                harnessTargetMetadata: {
-                    adapter       : 'osascript',
-                    appName       : 'Codex',
-                    coalesceWindow: 1,
-                    focusSeedKey  : 'r'
-                }
-            }
-        }));
-
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(subId, 'nodes');
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir);
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_pure_heartbeat_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
-
-        let stdoutLog = '';
-
-        daemonProcess.stdout.on('data', data => stdoutLog += data.toString());
-        daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
-
-        await new Promise(resolve => setTimeout(resolve, 1000));
-
-        const pulseId = `HEARTBEAT_PULSE:${agentId}:${crypto.randomUUID()}`;
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(pulseId, 'heartbeat_pulse');
-
-        await new Promise(resolve => setTimeout(resolve, 5000));
-
-        expect(fs.existsSync(mockOutPath)).toBe(true);
-        expect(stdoutLog).toContain(`Submit attempted ${subId}`);
-        expect(stdoutLog).not.toContain(`Suppressed ${subId}`);
-    });
-
-    test('Codex UI wake attempts actionable message submit and drops coalesced heartbeat event (#13456, #13480)', async () => {
-        const subId   = 'sub_' + crypto.randomUUID();
-        const agentId = '@test-agent-codex-mixed-submit';
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(agentId, JSON.stringify({
-            id        : agentId,
-            label     : 'AGENT',
-            properties: { name: 'Test Agent Codex Mixed Submit' }
-        }));
-
-        db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)').run(subId, JSON.stringify({
-            id        : subId,
-            label     : 'WAKE_SUBSCRIPTION',
-            properties: {
-                agentIdentity        : agentId,
-                harnessTarget        : 'bridge-daemon',
-                status               : 'active',
-                trigger              : 'SENT_TO_ME',
-                harnessTargetMetadata: {
-                    adapter       : 'osascript',
-                    appName       : 'Codex',
-                    coalesceWindow: 1,
-                    focusSeedKey  : 'r'
-                }
-            }
-        }));
-
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(subId, 'nodes');
-
-        const binDir = path.join(DAEMON_DIR, 'bin');
-        fs.ensureDirSync(binDir);
-        writeMockPs(binDir);
-        const mockOsascriptPath = path.join(binDir, 'osascript');
-        const mockOutPath       = path.join(DAEMON_DIR, 'mock_codex_mixed_submit_out.json');
-        fs.writeFileSync(mockOsascriptPath, `#!/usr/bin/env node\nimport fs from 'fs';\nfs.writeFileSync('${mockOutPath}', JSON.stringify(process.argv.slice(2)));\n`);
-        fs.chmodSync(mockOsascriptPath, 0o755);
-
-        daemonProcess = spawnDarwinDaemon({ ...process.env, PATH: `${path.resolve(binDir)}:${process.env.PATH}`, NEO_MEMORY_DB_PATH: DB_PATH, NEO_AI_DAEMON_DIR: DAEMON_DIR });
-
-        let stdoutLog = '';
-
-        const deliveryPromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error('Daemon did not attempt actionable Codex wake submit within timeout')), 10000);
-
-            daemonProcess.stdout.on('data', (data) => {
-                const out = data.toString();
-                stdoutLog += out;
-                if (out.includes(`Submit attempted ${subId}`)) {
-                    clearTimeout(timeout);
-                    resolve();
-                }
-            });
-            daemonProcess.stderr.on('data', data => console.error('[DAEMON STDERR]', data.toString()));
-            daemonProcess.on('error', reject);
-        });
-
-        await waitForDaemonReady(daemonProcess);
-
-        insertMessageWake(db, {agentId, subject: 'Codex Mixed Submit'});
-        const pulseId = `HEARTBEAT_PULSE:${agentId}:${crypto.randomUUID()}`;
-        db.prepare('INSERT INTO GraphLog (entity_id, entity_type) VALUES (?, ?)').run(pulseId, 'heartbeat_pulse');
-
-        await deliveryPromise;
-
-        const rawArgs       = JSON.parse(fs.readFileSync(mockOutPath, 'utf-8'));
-        const scriptContent = rawArgs.filter((_, i) => rawArgs[i - 1] === '-e').join('\n');
-        const pasteIndex    = scriptContent.indexOf('keystroke "v" using command down');
-        const escapeIndex   = scriptContent.indexOf('key code 53');
-        const enterIndex    = scriptContent.indexOf('key code 36');
-        const digest        = rawArgs.at(-1);
-
-        expect(pasteIndex).toBeGreaterThan(-1);
-        expect(escapeIndex).toBeGreaterThan(pasteIndex);
-        expect(enterIndex).toBeGreaterThan(escapeIndex);
-        expect(digest).toContain('Codex Mixed Submit');
-        expect(digest).toContain('message events');
-        expect(digest).not.toContain('heartbeat pulses');
-        expect(digest).not.toContain('lifecycle-first');
-        expect(stdoutLog).toContain(`[Wake Daemon] Submit attempted ${subId} via osascript to Codex`);
-        expect(stdoutLog).not.toContain(`[Wake Daemon] Delivered ${subId} via osascript to Codex`);
-        expect(stdoutLog).toContain(
-            'scenario=direct-message; route=osascript; adapterSource=metadata; app=Codex; ' +
-            'counts=messages:1,tasks:0,permissions:0,heartbeats:0; ' +
-            'submitProof=attempted; turnStartProof=live-required'
-        );
     });
 
     test('getNodesData and getEdgesData deterministically chunk queries by SQLITE_IN_CLAUSE_BATCH_SIZE', () => {

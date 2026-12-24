@@ -15,7 +15,7 @@ import {createFleetWakeFanout} from '../../../../../../ai/services/fleet/fleetWa
 const source = fs.readFileSync(new URL('../../../../../../ai/services/fleet/devFleetServer.mjs', import.meta.url), 'utf8');
 
 /** @summary Execute the actual post-admission boot statements with isolated transport/observer seams. */
-function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
+function bootSlice({enabled = true, plane = true, start, manifestPath = null, stateDir = manifestPath ? '/fixture/receiver/state' : null}) {
     const begin = source.indexOf('        // Claim the transport before starting an observer'),
         end     = source.indexOf('        // AWAITED plane teardown', begin);
     if (begin < 0 || end < 0) throw new Error('Fleet boot statement anchors changed');
@@ -27,12 +27,12 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             superviseFleetBridge  : () => ({stop() {}}),
             FLEET_BRIDGE_STATES   : {READY: 'ready'},
             neuralLinkConfig      : {port: 1},
-            FleetManager          : {wakeStateOptions:{wakeReceiverManifestPath:manifestPath},
+            FleetManager          : {wakeStateOptions:{wakeReceiverManifestPath:manifestPath, wakeReceiverStateDir:stateDir},
                 verifyCodexWakeRoute:(route, resident) => route === 'route' && resident === 'resident'},
-            startFleetPrimaryWakePump  : ({manifestPath, verifyCodexRoute}) => {
+            startFleetPrimaryWakePump  : ({manifestPath, stateDir, verifyCodexRoute}) => {
                 expect(verifyCodexRoute('route','resident')).toBe(true);
                 expect(verifyCodexRoute('route','another')).toBe(false);
-                events.push(['native-pump',manifestPath]);
+                events.push(['native-pump',manifestPath,stateDir]);
                 return {stop() {}}
             },
             AiConfig   : {fleet: {openWorkWakes: enabled, bearerHandshake: false, harnessGenerations: {checkIntervalHours: 6}}},
@@ -121,7 +121,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             await h.run();
             // the harness acquisition is wired after the observer in every mode, reading the lifecycle's context
             const acquire = ['acquire', {family: 'codex-desktop', optedIn: false}, 6 * 3_600_000];
-            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath]] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy', 'host-axes'] : [], ...wakes ? ['watch-replies', 'host-disk'] : [], 'observe', acquire]);
+            expect(h.events).toEqual(['listen', ...manifestPath ? [['native-pump',manifestPath,'/fixture/receiver/state']] : [], ...wakes ? ['wake'] : [], ...plane ? ['copy', 'host-axes'] : [], ...wakes ? ['watch-replies', 'host-disk'] : [], 'observe', acquire]);
             expect(h.manager.harnessAcquisitionStatusReader?.()).toEqual([{family: 'claude-desktop', state: 'checked', outcome: 'rejected'}]);
             h.acquireOptions().onUpdate();
             expect(h.topics).toEqual(['health', 'roster']);

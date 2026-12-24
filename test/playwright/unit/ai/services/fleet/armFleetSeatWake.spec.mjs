@@ -35,6 +35,14 @@ const
         githubUsername: 'neo-gpt-sophie',
         mcpTarget     : {kind: 'tenant', tenantId: 'local'}
     }),
+    PRIMARY  = Object.freeze({
+        instanceHome  : HOME,
+        appBundle     : '/opt/generation/Codex.app',
+        agentId       : AGENT.id,
+        family        : 'codex-desktop',
+        hookNodePath  : '/bin/node',
+        hookModulePath: '/brain/hook.mjs'
+    }),
     // The one route every start asks the plane for.
     CANONICAL = Object.freeze({
         action               : 'subscribe',
@@ -42,12 +50,8 @@ const
         filters              : {},
         harnessTarget        : 'a2a-webhook',
         harnessTargetMetadata: {
-            adapter        : 'osascript',
-            appName        : 'Codex',
-            focusSeedKey   : 'r',
-            url            : `${RECEIVER}/wake`,
-            addressType    : 'userDataDir',
-            instanceAddress: PROFILE
+            adapter: 'primary-session',
+            url    : `${RECEIVER}/wake`
         }
     });
 
@@ -88,7 +92,7 @@ function row({id = 'WAKE_SUB:stale', trigger = 'SENT_TO_ME', filters = {}, url =
         filters,
         harnessTarget        : 'a2a-webhook',
         routeDeliverable     : true,
-        harnessTargetMetadata: {adapter: 'osascript', appName: 'Codex', url, addressType: 'userDataDir', instanceAddress: PROFILE}
+        harnessTargetMetadata: {adapter: 'primary-session', url}
     }
 }
 
@@ -131,21 +135,24 @@ async function publishListed({listSubscriptions}) {
 }
 
 function arm({agent = AGENT, plane = fakePlane(), publish = async () => ({armed: true, subscriptionIds: ['WAKE_SUB:minted']}), ...overrides} = {}) {
-    const armCalls = [];
+    const armCalls       = [],
+          defaultPrimary = overrides.routeClass === 'rotation' ? null
+              : agent.harnessType === 'codex-desktop' && !('primarySession' in overrides) ? PRIMARY : null;
 
     return {
         armCalls,
         plane,
         result: armFleetSeatWake({
             agent,
-            instanceHome : HOME,
-            planeBase    : PLANE,
-            receiverBase : RECEIVER,
-            manifestPath : MANIFEST,
-            tenantService: tenantService(),
-            createClient : plane.createClient,
-            armRoute     : async options => { armCalls.push(options); return publish(options) },
-            logger       : {info() {}, warn() {}, error() {}},
+            instanceHome  : HOME,
+            planeBase     : PLANE,
+            receiverBase  : RECEIVER,
+            manifestPath  : MANIFEST,
+            primarySession: defaultPrimary,
+            tenantService : tenantService(),
+            createClient  : plane.createClient,
+            armRoute      : async options => { armCalls.push(options); return publish(options) },
+            logger        : {info() {}, warn() {}, error() {}},
             ...overrides
         })
     }
@@ -177,7 +184,7 @@ test.describe('armFleetSeatWake — the address is the launch profile', () => {
         expect(claude.args[0]).toBe(`--user-data-dir=${deriveHarnessWakeAddress({harnessType: 'claude-desktop', instanceHome: '/agents/a/harness/claude-desktop'}).instanceAddress}`);
     });
 
-    test('a Fleet-launched Antigravity seat arms its userDataDir route and reuses it on repeat Start (#1035)', async () => {
+    test('a Fleet-launched Antigravity seat arms its native primary-session route and reuses it on repeat Start (#1035, #1735)', async () => {
         const antigravityHome  = '/agents/neo-gemini-pro/harness/antigravity',
               antigravityAgent = Object.freeze({
                   id            : 'neo-gemini-pro',
@@ -185,17 +192,22 @@ test.describe('armFleetSeatWake — the address is the launch profile', () => {
                   githubUsername: 'neo-gemini-pro',
                   mcpTarget     : {kind: 'tenant', tenantId: 'local'}
               }),
+              agyPrimary       = {
+                  instanceHome: antigravityHome,
+                  appBundle   : '/opt/generation/Antigravity.app',
+                  agentId     : antigravityAgent.id,
+                  family      : 'antigravity',
+                  projectId   : 'proj-1',
+                  projectRoot : '/agents/neo-gemini-pro/neomjs/neo'
+              },
               expectedRoute    = {
                   action               : 'subscribe',
                   trigger              : 'SENT_TO_ME',
                   filters              : {},
                   harnessTarget        : 'a2a-webhook',
                   harnessTargetMetadata: {
-                      adapter        : 'osascript',
-                      appName        : 'Antigravity',
-                      url            : `${RECEIVER}/wake`,
-                      addressType    : 'userDataDir',
-                      instanceAddress: antigravityHome
+                      adapter: 'primary-session',
+                      url    : `${RECEIVER}/wake`
                   }
               },
               first            = fakePlane({proof: {ok: true, identity: '@neo-gemini-pro'}}),
@@ -214,25 +226,37 @@ test.describe('armFleetSeatWake — the address is the launch profile', () => {
                   subscribed: {subscriptionId: 'WAKE_SUB:minted', status: 'existing'}
               });
 
-        const {result, armCalls} = arm({agent: antigravityAgent, instanceHome: antigravityHome, plane: first});
+        const {result, armCalls} = arm({agent: antigravityAgent, instanceHome: antigravityHome, primarySession: agyPrimary, plane: first});
 
         expect(await result).toEqual({
             state          : 'ready',
-            reason         : null,
-            adapter        : 'osascript',
+            reason         : 'route published; recipient not yet witnessed',
+            adapter        : 'primary-session',
             addressType    : 'userDataDir',
             instanceAddress: antigravityHome,
-            subscriptionId : 'WAKE_SUB:minted'
+            subscriptionId : 'WAKE_SUB:minted',
+            recipientState : 'unknown'
         });
         expect(first.subscribeCalls()).toEqual([expectedRoute]);
         expect(armCalls[0]).toMatchObject({
-            manifestPath: MANIFEST,
-            tuple       : {identity: '@neo-gemini-pro', instanceAddress: antigravityHome, instanceType: 'userDataDir'}
+            manifestPath     : MANIFEST,
+            tuple            : {identity: '@neo-gemini-pro', instanceAddress: antigravityHome, instanceType: 'userDataDir'},
+            adapterConfigById: {'WAKE_SUB:minted': {primarySession: agyPrimary}}
         });
 
-        expect(await arm({agent: antigravityAgent, instanceHome: antigravityHome, plane: second, publish: publishListed}).result)
-            .toMatchObject({state: 'ready', subscriptionId: 'WAKE_SUB:minted'});
+        expect(await arm({agent: antigravityAgent, instanceHome: antigravityHome, primarySession: agyPrimary, plane: second, publish: publishListed}).result)
+            .toMatchObject({state: 'ready', adapter: 'primary-session', subscriptionId: 'WAKE_SUB:minted'});
         expect(second.subscribeCalls()).toEqual(first.subscribeCalls());
+
+        // Without native admission, Antigravity and Codex stay unarmed on primary-session and never fall back to osascript.
+        expect(GUI_WAKE_DISPATCH).not.toHaveProperty('antigravity');
+        expect(GUI_WAKE_DISPATCH).not.toHaveProperty('codex-desktop');
+        expect(GUI_WAKE_DISPATCH).toHaveProperty('opencode-desktop');
+        for (const [family, home] of [['antigravity', antigravityHome], ['codex-desktop', HOME]]) {
+            const unready = arm({agent: {...antigravityAgent, harnessType: family}, instanceHome: home, primarySession: null});
+            expect(await unready.result).toMatchObject({state: 'unarmed', adapter: 'primary-session', reason: 'primary-session host admission is unavailable'});
+            expect(unready.plane.subscribeCalls()).toHaveLength(0);
+        }
     });
 
     test('a family the Fleet does not launch as a window has no wake address and no route slot', async () => {
@@ -333,11 +357,12 @@ test.describe('armFleetSeatWake — one route per seat, subscribed as the seat',
 
         expect(await result).toEqual({
             state          : 'ready',
-            reason         : null,
-            adapter        : 'osascript',
+            reason         : 'route published; recipient not yet witnessed',
+            adapter        : 'primary-session',
             addressType    : 'userDataDir',
             instanceAddress: PROFILE,
-            subscriptionId : 'WAKE_SUB:minted'
+            subscriptionId : 'WAKE_SUB:minted',
+            recipientState : 'unknown'
         });
 
         expect(plane.calls.created).toEqual({baseUrl: `${PLANE}/mc/mcp`, credential: 'seat-credential'});
@@ -546,8 +571,8 @@ test.describe('armFleetSeatWake — the rotation route class', () => {
     });
 
     test('an enrolled Antigravity Start arms one primary-session SESSION_ROTATE route and fails closed on incomplete admission (#2443)', async () => {
-        const agyHome   = '/agents/neo-gemini-maryam/harness/antigravity',
-              agyAgent  = Object.freeze({
+        const agyHome  = '/agents/neo-gemini-maryam/harness/antigravity',
+              agyAgent = Object.freeze({
                   id            : 'neo-gemini-maryam',
                   harnessType   : 'antigravity',
                   githubUsername: 'neo-gemini-maryam',

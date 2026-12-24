@@ -44,9 +44,9 @@ const wakeRecord = (overrides = {}) => ({
         agentIdentity        : '@neo-gemini-maryam',
         harnessTargetMetadata: {
             adapter        : 'osascript',
-            appName        : 'Antigravity',
+            appName        : 'OpenCode',
             addressType    : 'userDataDir',
-            instanceAddress: '/seats/maryam/antigravity'
+            instanceAddress: '/seats/maryam/opencode'
         },
         adapterConfig: {attemptTimeoutMs: 5_000, dialogProbe: false}
     },
@@ -310,7 +310,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         });
 
         // Stuck host: first attempt recycles and defers as system-events-recycled (never activation-lost).
-        const rec       = rotationRecord({acceptedAt: new Date(nowMs).toISOString()});
+        const rec        = rotationRecord({acceptedAt: new Date(nowMs).toISOString()});
         const firstStuck = await dispatchLocalWake(rec, deps());
 
         expect(firstStuck).toEqual({outcome: 'deferred', outcomeReason: 'system-events-recycled'});
@@ -355,7 +355,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
     });
 
     test('AC-4 receiver integration: receiver passes stateDir, retries deferred rotation without counting activation-lost, and heals on relaunch', async () => {
-        const state       = new WakeReceiverState({stateDir});
+        const state = new WakeReceiverState({stateDir});
         await state.init();
 
         const killed   = [];
@@ -475,7 +475,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
     });
 
     test('receiver bounds repeated non-stuck system-events-unavailable rotation defers instead of spinning until holdUntil', async () => {
-        const state    = new WakeReceiverState({stateDir});
+        const state = new WakeReceiverState({stateDir});
         await state.init();
 
         let   attempts = 0;

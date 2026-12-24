@@ -30,9 +30,9 @@ const baseRecord = subscriptionId => ({
         agentIdentity        : '@neo-preview',
         harnessTargetMetadata: {
             adapter        : 'osascript',
-            appName        : 'Claude',
+            appName        : 'OpenCode',
             addressType    : 'pid',
-            instanceAddress: '/Users/tobiasuhlig/Library/Application Support/Claude'
+            instanceAddress: '/Users/tobiasuhlig/Library/Application Support/OpenCode'
         },
         adapterConfig: {attemptTimeoutMs: 10_000}
     }

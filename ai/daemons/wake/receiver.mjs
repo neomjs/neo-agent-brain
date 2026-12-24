@@ -57,11 +57,10 @@ import {
     isUrgentWakeRecord,
     primaryWakeSpoolPath,
     readPrimaryWakeBatchReceipt,
-    primaryWakeSeatForAddress,
     stagePrimaryWake,
     urgentPrimaryWakeSpoolPath
 } from './primaryWakeSpool.mjs';
-import {readNativeWakeOptIn, readPrivateWakeJson}    from './nativeWakeEnrollment.mjs';
+import {readPrivateWakeJson}                         from './nativeWakeEnrollment.mjs';
 import {antigravityOwnerLockOptions, withOutboxLock} from './outboxLock.mjs';
 import {readPrimarySessionWake}                      from './primarySessionWake.mjs';
 import {
@@ -251,7 +250,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
             throw new Error(`Wake receiver route '${subscriptionId}' requires harnessTargetMetadata`);
         }
         const metadata = route.harnessTargetMetadata;
-        const adapter  = metadata.adapter || (process.platform === 'darwin' ? 'osascript' : 'tmux');
+        const adapter  = metadata.adapter;
 
         if (!PRODUCTION_ADAPTERS.has(adapter)) {
             throw new Error(`Wake receiver route '${subscriptionId}' has unsupported production adapter '${adapter}'`);
@@ -313,16 +312,21 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs} = {
                 throw new Error(`Wake receiver route '${subscriptionId}' webhookUrl must stay loopback-only`);
             }
         }
-        if (adapter === 'osascript' && (
-            !['Antigravity', 'Claude', 'Codex', 'OpenCode'].includes(metadata.appName) ||
-            (metadata.appName === 'Codex' && !metadata.focusSeedKey)
-        )) {
-            throw new Error(`Wake receiver route '${subscriptionId}' has incomplete osascript target metadata`);
-        }
         if (route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits)) {
             throw new Error(`Wake receiver route '${subscriptionId}' admits unsupported envelope type '${route.admits}'`);
         }
-        // A rotation opens a fresh session for one seat: either on an instance-addressed osascript
+        if (adapter === 'osascript') {
+            const admits  = routeAdmits(route);
+            const allowed = admits === SESSION_ROTATE_EVENT_TYPE
+                ? metadata.appName === 'Claude'
+                : metadata.appName === 'OpenCode';
+            if (!allowed) {
+                throw new Error(
+                    `Wake receiver route '${subscriptionId}' cannot use osascript for ${admits} on app '${metadata.appName}'`
+                );
+            }
+        }
+        // A rotation opens a fresh session for one seat: either on an instance-addressed Claude osascript
         // route or on a host-admitted Antigravity primary-session route validated above.
         if (route.admits === SESSION_ROTATE_EVENT_TYPE && !(
             adapter === 'primary-session' || (
@@ -387,7 +391,6 @@ export function createWakeReceiver({
     state,
     dispatch           = dispatchLocalWake,
     dispatchPrimary    = stagePrimaryWake,
-    readNativeOptIn    = readNativeWakeOptIn,
     readSpoolPointer   = readPrivateWakeJson,
     manifestPath       = null,
     contextProbe       = probeSessionContext,
@@ -578,14 +581,24 @@ export function createWakeReceiver({
                 }
             }
 
+            const isRetiredGuiWake = (meta, isRot) => {
+                if (isRot || !meta) return false;
+                if (meta.addressType === 'webhookUrl') return false;
+                if (!meta.adapter) return true;
+                return meta.adapter === 'osascript' && meta.appName !== 'OpenCode';
+            };
+
             for (const record of remaining) {
-                // Only a presently admitted route may send a native wake. A legacy pending snapshot may
-                // adopt the native route, but a native snapshot is never downgraded back to GUI typing.
-                const current   = activeManifest.routes[record.subscriptionId],
-                      oldNative = record.route?.harnessTargetMetadata?.adapter === 'primary-session',
-                      newNative = current?.harnessTargetMetadata?.adapter === 'primary-session',
-                      isRot     = isSessionRotation(record.envelope);
-                if (oldNative || newNative) {
+                // Only a presently admitted route may send a native wake. A historical legacy GUI wake
+                // snapshot upgrades onto its seat's live native route, and never types or downgrades.
+                const current    = activeManifest.routes[record.subscriptionId],
+                      oldMeta    = record.route?.harnessTargetMetadata,
+                      curMeta    = current?.harnessTargetMetadata,
+                      oldNative  = oldMeta?.adapter === 'primary-session',
+                      newNative  = curMeta?.adapter === 'primary-session',
+                      isRot      = isSessionRotation(record.envelope),
+                      retiredGui = isRetiredGuiWake(oldMeta, isRot) || isRetiredGuiWake(curMeta, isRot);
+                if (oldNative || newNative || retiredGui) {
                     if (!current || current.agentIdentity !== record.route?.agentIdentity ||
                         current.agentIdentity !== record.envelope?.agentIdentity ||
                         record.envelope?.subscriptionId !== record.subscriptionId ||
@@ -593,6 +606,15 @@ export function createWakeReceiver({
                         if (isRot && isRotationExpired(record, clock()) && !await track('drain', hasPrimaryRotationCreatedAttempt(record, state.stateDir)).catch(() => false)) {
                             await watched.transition(record.recordKey, 'pending', 'failed', {
                                 outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: new Date(clock()).toISOString()
+                            });
+                            continue;
+                        }
+                        if (!oldNative && retiredGui && (oldMeta?.appName === 'Claude' || curMeta?.appName === 'Claude')) {
+                            await watched.transition(record.recordKey, 'pending', 'skipped', {
+                                outcomeReason         : 'osascript-wake-retired:Claude',
+                                holdStartedAt         : null,
+                                lastTranscriptGrowthAt: null,
+                                dispatchFinishedAt    : new Date(clock()).toISOString()
                             });
                             continue;
                         }
@@ -814,45 +836,7 @@ export function createWakeReceiver({
                     // throwing would change the retry semantics, and the cause belongs on the record
                     // regardless of how the adapter chose to end.
                     const native         = dispatching.route?.harnessTargetMetadata?.adapter === 'primary-session',
-                          nativeRotation = native && isSessionRotation(dispatching.envelope),
-                          metadata       = dispatching.route?.harnessTargetMetadata;
-                    if (native) {
-                        const config = dispatching.route?.adapterConfig?.primarySession;
-                        let enrollment;
-                        try { enrollment = manifestPath && await readNativeOptIn({manifestPath, agentId: config?.agentId, family: config?.family}) }
-                        catch { /* unavailable enrollment must hold, never fall back */ }
-                        if (!enrollment || enrollment.stateDir !== state.stateDir) {
-                            await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                                deferReason: 'primary-session-enrollment-unproven', holdStartedAt: null, lastTranscriptGrowthAt: null, ...pendingGatePatch
-                            });
-                            if (nativeRotation) scheduleRotationRetry();
-                            continue;
-                        }
-                    }
-                    if (!native && !isSessionRotation(dispatching.envelope) && manifestPath && metadata?.adapter === 'osascript' &&
-                        ['Codex', 'Antigravity'].includes(metadata.appName) && metadata.addressType === 'userDataDir') {
-                        const family = metadata.appName === 'Codex' ? 'codex-desktop' : 'antigravity',
-                              seat   = primaryWakeSeatForAddress({family,instanceAddress:path.normalize(metadata.instanceAddress || ''),allowUnmatchedProfile:true}), agentId = seat?.agentId;
-                        if (seat) {
-                            let optIn;
-                            try {
-                                const optPath = path.join(path.dirname(manifestPath), 'primary-session-seats', `${agentId}.json`);
-                                const exists  = await fs.lstat(optPath).then(() => true, error => {
-                                    if (error.code === 'ENOENT') return false;
-                                    throw error
-                                });
-                                optIn = exists ? await readNativeOptIn({manifestPath, agentId, family}) : null;
-                            }
-                            catch {
-                                await watched.transition(record.recordKey, 'dispatching', 'pending', {deferReason: 'primary-session-opt-in-unreadable', ...pendingGatePatch});
-                                continue;
-                            }
-                            if (optIn) {
-                                await watched.transition(record.recordKey, 'dispatching', 'pending', {deferReason: 'primary-session-cutover-pending', ...pendingGatePatch});
-                                continue;
-                            }
-                        }
-                    }
+                          nativeRotation = native && isSessionRotation(dispatching.envelope);
                     // the adapters write their lines through the receiver's logger, so each one carries its time
                     const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath, now: clock}) : dispatch(dispatching, {log: logger, stateDir: state.stateDir, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
                         (dispatching.route?.adapterConfig?.attemptTimeoutMs || 0) + stepBoundsMs.dispatch, record.subscriptionId);

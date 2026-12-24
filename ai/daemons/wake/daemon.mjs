@@ -27,16 +27,16 @@
 // at module-load. `InstanceManager` binds `Neo.find` / `Neo.findFirst` / `Neo.get`
 // aliases + sets `Base.instanceManagerAvailable=true` + consumes pre-singleton
 // `Neo.idMap`. All 3 MUST run before consumed class imports.
-import Neo                                       from 'neo.mjs/src/Neo.mjs';
-import * as core                                 from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager                           from 'neo.mjs/src/manager/Instance.mjs';
-import AiConfig                                  from '../../config.mjs';
-import {writeFileAtomicSync}                     from '../../services/shared/atomicFileWrite.mjs';
-import memoryCoreConfig                          from '../../mcp/server/memory-core/config.mjs';
-import {assertConfigFresh}                       from '../../scripts/setup/initServerConfigs.mjs';
-import {buildWakeDigest, getHighestWakePriority} from './wakeDigestBuilder.mjs';
+import Neo                                                 from 'neo.mjs/src/Neo.mjs';
+import * as core                                           from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager                                     from 'neo.mjs/src/manager/Instance.mjs';
+import AiConfig                                            from '../../config.mjs';
+import {writeFileAtomicSync}                               from '../../services/shared/atomicFileWrite.mjs';
+import memoryCoreConfig                                    from '../../mcp/server/memory-core/config.mjs';
+import {assertConfigFresh}                                 from '../../scripts/setup/initServerConfigs.mjs';
+import {buildWakeDigest, getHighestWakePriority}           from './wakeDigestBuilder.mjs';
 import {enforceDaemonSingleton, installDaemonExitHandlers} from '../shared/daemonSingleton.mjs';
-import nodeCrypto                                            from 'node:crypto';
+import nodeCrypto                                          from 'node:crypto';
 
 import fs              from 'fs-extra';
 import path            from 'path';
@@ -1049,15 +1049,12 @@ function formatWakeDeliveryEvidence(evidence, {adapter, adapterSource, appName})
 
     const counts = evidence.counts || {};
 
-    const scenario       = evidence.scenario || 'unknown',
-          submitBoundary = adapter === 'osascript' && appName === 'Codex'
-              ? '; submitProof=attempted; turnStartProof=live-required'
-              : '',
-          nonceBoundary  = evidence.wakeSubmitNonce ? `; wakeSubmitNonce=${evidence.wakeSubmitNonce}` : '';
+    const scenario      = evidence.scenario || 'unknown',
+          nonceBoundary = evidence.wakeSubmitNonce ? `; wakeSubmitNonce=${evidence.wakeSubmitNonce}` : '';
 
     return ` (scenario=${scenario}; route=${adapter}; adapterSource=${adapterSource}; app=${appName || ''}; ` +
         `counts=messages:${counts.messages || 0},tasks:${counts.tasks || 0},` +
-        `permissions:${counts.permissions || 0},heartbeats:${counts.heartbeats || 0}${submitBoundary}${nonceBoundary})`;
+        `permissions:${counts.permissions || 0},heartbeats:${counts.heartbeats || 0}${nonceBoundary})`;
 }
 
 /**
@@ -1097,7 +1094,7 @@ function formatWakeCorrelationEvidence(evidence = {}) {
  * @returns {Boolean}
  */
 function isCodexSubmitProofAdapter({adapter, appName}) {
-    return appName === 'Codex' && (adapter === 'osascript' || adapter === 'test-codex-submit');
+    return appName === 'Codex' && adapter === 'test-codex-submit';
 }
 
 /**
@@ -1297,14 +1294,18 @@ function classifyDeliveryFailure(error, adapter) {
 async function deliverDigestBounded(subscription, digest, deliveryEvidence = {}) {
     const meta                           = subscription.properties?.harnessTargetMetadata || {};
     const {instanceAddress, addressType} = resolveInstanceAddress(meta);
-    const defaultAdapter                 = process.platform === 'darwin' ? 'osascript' : 'tmux';
-    const adapter                        = meta.adapter || defaultAdapter;
-    const adapterSource                  = meta.adapter ? 'metadata' : 'platform-default';
+    const adapter                        = meta.adapter || (addressType === 'webhookUrl' ? 'webhook' : null);
+    const adapterSource                  = meta.adapter ? 'metadata' : (adapter ? 'address-type' : 'missing');
     const wakeSubmitNonce                = isCodexSubmitProofAdapter({adapter, appName: meta.appName}) ? crypto.randomUUID() : null;
     const dispatchDigest                 = wakeSubmitNonce ? appendCodexWakeSubmitNonce(digest, wakeSubmitNonce) : digest;
     const proofEvidence                  = wakeSubmitNonce ? {...deliveryEvidence, wakeSubmitNonce} : deliveryEvidence;
     const evidenceLabel                  = formatWakeDeliveryEvidence(proofEvidence, {adapter, adapterSource, appName: meta.appName});
     const requiresFreshTargetPresence    = Boolean(addressType && addressType !== 'userDataDir' && instanceAddress);
+
+    if (!adapter) {
+        writeLog('ERROR', `[Wake Daemon] Cannot deliver subscription ${subscription.id}: harnessTargetMetadata.adapter is missing. Skipping delivery.${evidenceLabel}`);
+        return 'skipped';
+    }
 
     if (adapter === 'osascript' && AiConfig.orchestrator.deploymentMode === 'cloud') {
         writeLog('WARN',
@@ -1349,9 +1350,9 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
         subscriptionId: subscription.id,
         digest        : dispatchDigest,
         route         : {
-            agentIdentity        : subscription.properties?.agentIdentity || null,
+            agentIdentity: subscription.properties?.agentIdentity || null,
             harnessTargetMetadata,
-            adapterConfig        : {attemptTimeoutMs: timeoutMs, codexBinary}
+            adapterConfig: {attemptTimeoutMs: timeoutMs, codexBinary}
         }
     };
 
@@ -1381,9 +1382,6 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
             writeLog('INFO', `[Wake Daemon] Dispatched ${subscription.id} via codex-app-server send-message-v2${evidenceLabel}`);
         } else if (adapter === 'tmux') {
             writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via tmux to session ${harnessTargetMetadata.tmuxSession || instanceAddress}${evidenceLabel}`);
-        } else if (adapter === 'osascript' && meta.appName === 'Codex') {
-            writeLog('INFO', `[Wake Daemon] Submit attempted ${subscription.id} via osascript to Codex${evidenceLabel}`);
-            scheduleCodexTurnStartProof(subscription, submitAttemptedAt, proofEvidence);
         } else {
             writeLog('INFO', `[Wake Daemon] Delivered ${subscription.id} via ${adapter}${evidenceLabel}`);
         }
@@ -1406,8 +1404,6 @@ async function deliverDigestBounded(subscription, digest, deliveryEvidence = {})
             writeLog('ERROR', `[Wake Daemon] Unknown adapter '${adapter}' for subscription ${subscription.id}`);
         } else if (outcomeReason === 'osascript-unsupported-app:undefined' || (adapter === 'osascript' && !meta.appName)) {
             writeLog('ERROR', `[Wake Daemon] Cannot deliver subscription ${subscription.id}: harnessTargetMetadata.appName is missing/empty. Skipping delivery.${evidenceLabel}`);
-        } else if (outcomeReason === 'codex-focus-seed-missing') {
-            writeLog('WARN', `[Wake Daemon] Codex UI wake delivery refused for ${subscription.id}: no validated composer-focus primitive (codex-focus-seed-missing).`);
         } else {
             writeLog('WARN', `[Wake Daemon] Skipped delivery for ${subscription.id} via ${adapter}: ${outcomeReason}${evidenceLabel}`);
         }

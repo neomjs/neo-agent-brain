@@ -3,9 +3,6 @@
  * @summary Graphless host-app shortcut defaults shared by wake delivery and lifecycle routing.
  */
 const APP_HARNESS_DEFAULTS = Object.freeze({
-    Antigravity: Object.freeze({
-        tabShortcut: 'i'
-    }),
     Claude: Object.freeze({
         tabShortcut         : '3',
         focusSeedSequence   : 'r-undo',

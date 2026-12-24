@@ -24,22 +24,21 @@ import {
     proveSeatForgeAccount,
     resolveSeatGitIdentity
 }                                                                                    from './seatGitIdentity.mjs';
-import {readSeatModelCatalog}                                    from './seatModelCatalog.mjs';
-import {startAgentProvisioned}                                   from './startAgentProvisioned.mjs';
-import {assertWaitingTrialGeneration}                            from './harnessGeneration.mjs';
-import {createSeatHarnessProjector, summarizeHarnessGenerations} from './wireFleetHarnessAcquisition.mjs';
+import {readSeatModelCatalog}                                                              from './seatModelCatalog.mjs';
+import {startAgentProvisioned}                                                             from './startAgentProvisioned.mjs';
+import {assertWaitingTrialGeneration}                                                      from './harnessGeneration.mjs';
+import {createSeatHarnessProjector, summarizeHarnessGenerations}                           from './wireFleetHarnessAcquisition.mjs';
 import {assertRuntimeRestartTarget, readInstalledRuntimeGeneration, readRuntimeGeneration} from './runtimeGeneration.mjs';
-import {REPLACE_SEAT_CREDENTIAL_SCOPES}                          from '../../../src/fleet/contract/wire.mjs';
-import {randomUUID}                                              from 'node:crypto';
-import path                                                      from 'node:path';
-import fs                                                        from 'node:fs/promises';
-import {isDeepStrictEqual}                                       from 'node:util';
+import {REPLACE_SEAT_CREDENTIAL_SCOPES}                                                    from '../../../src/fleet/contract/wire.mjs';
+import {randomUUID}                                                                        from 'node:crypto';
+import path                                                                                from 'node:path';
+import fs                                                                                  from 'node:fs/promises';
+import {isDeepStrictEqual}                                                                 from 'node:util';
 import {
     stageAntigravityLaunchCensus,
     bindAntigravityLaunchGeneration,
     cleanupAntigravityLaunchCensus
 }                                                              from '../../daemons/wake/antigravitySessionWake.mjs';
-import {enrollNativeWake, readNativeWakeOptIn}           from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {prepareFleetNativeWake, resolveCodexWakeRuntime} from './prepareFleetNativeWake.mjs';
 import {matchesCodexWakeRouteConfig}                     from './codexHookLauncher.mjs';
 import {proveRegisteredAntigravityProject}               from './antigravityProjectRegistry.mjs';
@@ -664,26 +663,19 @@ class FleetManager extends Base {
                 if (activateNativeWake && !managed) return {...lifecycle.status(agentId), nativeWakePreparation:{state:'refused', reason:'unsupported-seat'}};
                 const manifestPath = options.wakeReceiverManifestPath, stateDir = options.wakeReceiverStateDir;
                 const declared     = [manifestPath, stateDir].every(value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value) && Boolean(options.wakeReceiverBase);
-                let   existing     = null, preparation;
-                if (supported && manifestPath) {
-                    try {
-                        existing = await (options.readNativeWakeOptIn || readNativeWakeOptIn)({manifestPath, agentId, family});
-                        if (existing && stateDir && existing.stateDir !== stateDir) preparation = {state:'refused', reason:'receiver-mismatch'}
-                    } catch { preparation = {state:'refused', reason:'enrollment-unavailable'} }
-                }
-                const mayPrepare    = family !== 'antigravity' || activateNativeWake || Boolean(existing);
+                let   preparation;
                 const cleanupLaunch = () => family === 'antigravity' && stateDir
                     ? cleanupAntigravityLaunchCensus({stateDir, agentId, launchId: nativeLaunchId}).catch(() => {})
                     : Promise.resolve();
-                const prepareNativeWake = managed && declared && mayPrepare && !preparation ? async input => {
+                const prepareNativeWake = managed && declared ? async input => {
                     startSignal.throwIfAborted();
                     if (input?.agent?.id !== agentId || input.agent.harnessType !== family || input.instanceHome !== managed.instanceHome ||
                         input.workspaceRoot !== managed.workspaceRoot) return {state:'refused', reason:'seat-mismatch'};
-                    const authorized = family === 'antigravity' && (activateNativeWake || Boolean(existing));
-                    const result     = await (options.prepareFleetNativeWake || prepareFleetNativeWake)({...input, manifestPath, stateDir,
-                        allowSharedConfig: authorized});
+                    const allowSharedConfig = family === 'antigravity';
+                    const result            = await (options.prepareFleetNativeWake || prepareFleetNativeWake)({...input, manifestPath, stateDir,
+                        allowSharedConfig});
                     startSignal.throwIfAborted();
-                    if (!wasRunning && authorized && result?.state === 'prepared' && input.antigravityProject?.id && input.appDataDir) {
+                    if (!wasRunning && allowSharedConfig && result?.state === 'prepared' && input.antigravityProject?.id && input.appDataDir) {
                         await stageAntigravityLaunchCensus({
                             stateDir,
                             appDataDir  : input.appDataDir,
@@ -740,12 +732,12 @@ class FleetManager extends Base {
                             recheck.harnessGeneration?.generationId !== live.harnessGeneration.generationId) throw new Error('launch changed');
                         if (family === 'codex-desktop') assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
                         const hookRuntime = family === 'codex-desktop' ? await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
-                            workspaceRoot:record.cwd, manifestPath, stateDir, runtime:live.runtimeGeneration, enrolled:Boolean(existing), verifyRuntime:verifyWakeRuntime}) : {};
+                            workspaceRoot:record.cwd, manifestPath, stateDir, runtime:live.runtimeGeneration, enrolled:false, verifyRuntime:verifyWakeRuntime}) : {};
                         if (family === 'codex-desktop') {
                             recheckCodexRuntimeStart(lifecycle, agentId, status, record, live.runtimeGeneration)
                         }
                         preparation = await prepareNativeWake({agent, instanceHome:live.instanceHome, workspaceRoot:record.cwd, configDir, ...hookRuntime});
-                        if (family === 'antigravity' && activateNativeWake && !existing && preparation?.state === 'prepared' && antigravityReceipt) {
+                        if (family === 'antigravity' && preparation?.state === 'prepared' && antigravityReceipt) {
                             await stageAntigravityLaunchCensus({
                                 stateDir,
                                 appDataDir     : antigravityAppDataDir,
@@ -755,7 +747,7 @@ class FleetManager extends Base {
                                 projectId      : antigravityReceipt.projectId,
                                 projectRoot    : record.cwd,
                                 generation     : `${live.pid}:${live.startedAt}`,
-                                resetGeneration: true,
+                                resetGeneration: false,
                                 authorized     : true
                             });
                         }
@@ -771,12 +763,6 @@ class FleetManager extends Base {
                         return {...current, nativeWakePreparation:{state:'refused', reason:'running-seat-changed'}}
                     }
                 }
-                if (activateNativeWake && supported && !existing && preparation?.state === 'prepared') {
-                    try {
-                        existing = await (options.enrollNativeWake || enrollNativeWake)({manifestPath, stateDir, agentId, family, signal:startSignal});
-                        startSignal.throwIfAborted()
-                    } catch { preparation = {state:'refused', reason:'enrollment-failed'} }
-                }
                 if (activateNativeWake && supported && !declared && !preparation) preparation = {state:'refused', reason:'receiver-not-declared'};
                 if (preparation?.state === 'prepared' && family === 'codex-desktop') {
                     preparation = {...preparation, trust:'unverified', nextStep:'Review the seat hook in Codex settings and submit an ordinary prompt to confirm it runs in this session.'}
@@ -785,9 +771,9 @@ class FleetManager extends Base {
                 } else if (preparation?.state === 'refused') {
                     preparation = {...preparation, nextStep:'Check the seat wake setup and receiver configuration, then try again.'}
                 }
-                if (preparation?.state === 'refused' && (existing || activateNativeWake) || preparation?.reason === 'receiver-mismatch' || preparation?.reason === 'enrollment-unavailable') {
+                if (preparation?.state === 'refused') {
                     await cleanupLaunch();
-                    return {...status, nativeWakePreparation:preparation, wakeRoute:{state:'unarmed', reason:'Native wake preparation needs operator attention; the existing route was preserved.'}}
+                    return {...status, nativeWakePreparation:preparation, wakeRoute:{state:'unarmed', adapter:'primary-session', reason:'Native wake preparation needs operator attention; the seat wake route remains unarmed.'}}
                 }
 
                 // Keep the home until a late subscription has been withdrawn after cancellation;
@@ -862,43 +848,39 @@ class FleetManager extends Base {
                 ? await this.getTenantService() : null;
 
             startSignal?.throwIfAborted();
-            if (['codex-desktop', 'antigravity'].includes(agent?.harnessType) && options.wakeReceiverManifestPath) {
-                const optIn = await (options.readNativeWakeOptIn || readNativeWakeOptIn)({manifestPath: options.wakeReceiverManifestPath, agentId, family: agent.harnessType});
-                if (optIn) {
-                    if (options.wakeReceiverStateDir && optIn.stateDir !== options.wakeReceiverStateDir) throw new Error('native wake receiver state does not match enrollment');
-                    const {live, record, generation} = nativeWakeLaunch(lifecycle, agentId, status, agent.harnessType);
-                    primarySession = {instanceHome: live.instanceHome, appBundle: generation.appBundle, agentId, family: agent.harnessType};
-                    if (agent.harnessType === 'codex-desktop') {
-                        assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
-                        let unchanged;
-                        const {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath} = await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
-                            workspaceRoot:record.cwd, manifestPath:options.wakeReceiverManifestPath, stateDir:optIn.stateDir,
-                            runtime:live.runtimeGeneration, enrolled:true, verifyRuntime, retainArtifact:check => { unchanged = check }});
-                        if (!(await fs.stat(hookModulePath)).isFile()) throw new Error('native wake hook module is unavailable');
-                        primarySession = {...primarySession, hookNodePath, hookModulePath, ...(hookLauncherPath ? {hookLauncherPath} : {})};
-                        this.#codexWakeRoutes.set(record, {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath ?? null, runtime:live.runtimeGeneration, unchanged});
+            if (['codex-desktop', 'antigravity'].includes(agent?.harnessType) && options.wakeReceiverManifestPath && options.wakeReceiverStateDir) {
+                const {live, record, generation} = nativeWakeLaunch(lifecycle, agentId, status, agent.harnessType);
+                primarySession = {instanceHome: live.instanceHome, appBundle: generation.appBundle, agentId, family: agent.harnessType};
+                if (agent.harnessType === 'codex-desktop') {
+                    assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
+                    let unchanged;
+                    const {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath} = await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
+                        workspaceRoot:record.cwd, manifestPath:options.wakeReceiverManifestPath, stateDir:options.wakeReceiverStateDir,
+                        runtime:live.runtimeGeneration, enrolled:true, verifyRuntime, retainArtifact:check => { unchanged = check }});
+                    if (!(await fs.stat(hookModulePath)).isFile()) throw new Error('native wake hook module is unavailable');
+                    primarySession = {...primarySession, hookNodePath, hookModulePath, ...(hookLauncherPath ? {hookLauncherPath} : {})};
+                    this.#codexWakeRoutes.set(record, {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath ?? null, runtime:live.runtimeGeneration, unchanged});
+                }
+                if (agent.harnessType === 'antigravity') {
+                    const {receipt} = await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record});
+                    if (nativeLaunchId) {
+                        await bindAntigravityLaunchGeneration({
+                            stateDir    : options.wakeReceiverStateDir,
+                            agentId,
+                            launchId    : nativeLaunchId,
+                            instanceHome: live.instanceHome,
+                            projectId   : receipt.projectId,
+                            projectRoot : record.cwd,
+                            generation  : `${live.pid}:${live.startedAt}`
+                        });
                     }
-                    if (agent.harnessType === 'antigravity') {
-                        const {receipt} = await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record});
-                        if (nativeLaunchId) {
-                            await bindAntigravityLaunchGeneration({
-                                stateDir    : optIn.stateDir,
-                                agentId,
-                                launchId    : nativeLaunchId,
-                                instanceHome: live.instanceHome,
-                                projectId   : receipt.projectId,
-                                projectRoot : record.cwd,
-                                generation  : `${live.pid}:${live.startedAt}`
-                            });
-                        }
-                        primarySession = {...primarySession, projectId: receipt.projectId, projectRoot: record.cwd};
-                    }
-                    const recheck = lifecycle.status(agentId);
-                    if (!recheck.running || recheck.pid !== live.pid || recheck.startedAt !== live.startedAt ||
-                        recheck.harnessGeneration?.generationId !== live.harnessGeneration.generationId) throw new Error('native wake launch changed during admission');
-                    if (agent.harnessType === 'codex-desktop') {
-                        recheckCodexRuntimeStart(lifecycle, agentId, status, record, live.runtimeGeneration)
-                    }
+                    primarySession = {...primarySession, projectId: receipt.projectId, projectRoot: record.cwd};
+                }
+                const recheck = lifecycle.status(agentId);
+                if (!recheck.running || recheck.pid !== live.pid || recheck.startedAt !== live.startedAt ||
+                    recheck.harnessGeneration?.generationId !== live.harnessGeneration.generationId) throw new Error('native wake launch changed during admission');
+                if (agent.harnessType === 'codex-desktop') {
+                    recheckCodexRuntimeStart(lifecycle, agentId, status, record, live.runtimeGeneration)
                 }
             }
             wakeRoute = await this.getWakeArmFn()({

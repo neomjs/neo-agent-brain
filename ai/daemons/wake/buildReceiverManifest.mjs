@@ -253,11 +253,26 @@ export function buildWakeReceiverManifest({
     // version can still hold sender-only `signingKey`/`url` inside its metadata, and republishing it
     // unchanged would keep leaking that into receiver state forever — the fix would only ever apply
     // to routes that happened to be rebuilt.
-    const routes = Object.fromEntries(
-              Object.entries(existingRoutes).map(([id, route]) => [id, sanitiseRoute(route)])
-          ),
+    const isRetiredOsascriptWake = (meta, admits) =>
+        meta?.adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE &&
+        ['Antigravity', 'Claude', 'Codex'].includes(meta.appName);
+
+    const routes         = {},
           routeSummaries = [],
           skipped        = [];
+
+    for (const [id, route] of Object.entries(existingRoutes)) {
+        const clean = sanitiseRoute(route);
+        if (isRetiredOsascriptWake(clean?.harnessTargetMetadata, clean?.admits)) {
+            skipped.push({
+                subscriptionId        : id,
+                reason                : `adapter 'osascript' is retired for ${WAKE_DIGEST_EVENT_TYPE} on app '${clean.harnessTargetMetadata.appName}'; withdrew its previously published route`,
+                withdrewPublishedRoute: true
+            });
+            continue
+        }
+        routes[id] = clean
+    }
 
     for (const subscription of subscriptions) {
         const {id, status, agentIdentity, harnessTarget, harnessTargetMetadata, trigger} = subscription || {};
@@ -315,15 +330,29 @@ export function buildWakeReceiverManifest({
                 !SENDER_ONLY_METADATA_KEYS.includes(key) && !RECORD_ROUTING_METADATA_KEYS.includes(key))
         );
 
-        // The loader-gate trap, refused: an osascript route needs the receiver-side GUI tuple, and
-        // the record cannot supply it (its addressType/instanceAddress are sender-side webhook
-        // routing — mapping them through passes the loader and then fails every dispatch silently).
-        // Without an explicit tuple this becomes a NAMED skip, never an undeliverable route.
+        // A rotation route admits only `session/rotate`; a wake route carries no field and admits
+        // `wake/digest`, so every manifest published before rotation existed reads unchanged.
+        const admits = receiverMetadata.adapter === 'primary-session'
+            ? (admittedEventType({trigger}) || WAKE_DIGEST_EVENT_TYPE)
+            : admittedEventType({trigger});
+
+        if (isRetiredOsascriptWake(receiverMetadata, admits)) {
+            withdrawOwnedRoute(
+                routes, id, skipped,
+                `adapter 'osascript' is retired for ${WAKE_DIGEST_EVENT_TYPE} on app '${receiverMetadata.appName}'`
+            );
+            continue
+        }
+
+        // The loader-gate trap, refused: an osascript/primary-session route needs the receiver-side
+        // GUI tuple, and the record cannot supply it (its addressType/instanceAddress are sender-side
+        // webhook routing — mapping them through passes the loader and then fails every dispatch
+        // silently). Without an explicit tuple this becomes a NAMED skip, never an undeliverable route.
         if (receiverMetadata.adapter === 'osascript' || receiverMetadata.adapter === 'primary-session') {
             if (!instance || typeof instance.address !== 'string' || !instance.address) {
                 skipped.push({
                     subscriptionId: id,
-                    reason        : `adapter 'osascript' requires a GUI instance tuple (--instance pid|userDataDir + --instance-address); ` +
+                    reason        : `adapter '${receiverMetadata.adapter}' requires a GUI instance tuple (--instance pid|userDataDir + --instance-address); ` +
                         'not derivable from the subscription record, and inferring it can wake the wrong seat on a multi-instance host — ' +
                         'refusing to emit an undeliverable route that reads healthy',
                     withdrewPublishedRoute: false
@@ -355,11 +384,6 @@ export function buildWakeReceiverManifest({
             supplied.primarySession = primarySession;
         }
         const {contextGate: contextGateOverride, ...adapterConfigExtra} = supplied;
-        // A rotation route admits only `session/rotate`; a wake route carries no field and admits
-        // `wake/digest`, so every manifest published before rotation existed reads unchanged.
-        const admits = receiverMetadata.adapter === 'primary-session'
-            ? (admittedEventType({trigger}) || WAKE_DIGEST_EVENT_TYPE)
-            : admittedEventType({trigger});
         // The floor lifts only a budget the receiver would admit: an invalid one stays, and is refused.
         const typesLong = admits === SESSION_ROTATE_EVENT_TYPE && Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0;
 

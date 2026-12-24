@@ -42,7 +42,7 @@ import {
 } from './systemEventsRecovery.mjs';
 import {selectWakeDirective} from './wakeLaneDirective.mjs';
 
-const LOOPBACK_HOSTS     = new Set(['127.0.0.1', 'localhost', '::1']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 /**
  * @summary Returns true when a URL or envelope hostname resolves to a local loopback literal.
@@ -194,13 +194,12 @@ function formatPullRequestStateEcho(summary = {}) {
  *   A skip always names its cause ({@link skipped}).
  */
 export async function dispatchLocalWake(record, dependencies = {}) {
-    const meta           = record?.route?.harnessTargetMetadata || {};
-    const adapterConfig  = record?.route?.adapterConfig || {};
-    const defaultAdapter = process.platform === 'darwin' ? 'osascript' : 'tmux';
-    const adapter        = meta.adapter || defaultAdapter;
-    const timeoutMs      = adapterConfig.attemptTimeoutMs;
-    const controller     = new AbortController();
-    const rotation       = isSessionRotation(record?.envelope);
+    const meta          = record?.route?.harnessTargetMetadata || {};
+    const adapterConfig = record?.route?.adapterConfig || {};
+    const adapter       = meta.adapter || (meta.addressType === 'webhookUrl' ? 'webhook' : null);
+    const timeoutMs     = adapterConfig.attemptTimeoutMs;
+    const controller    = new AbortController();
+    const rotation      = isSessionRotation(record?.envelope);
     // A rotation types its own first prompt; a caller-supplied digest preserves coalesced
     // wording and submit nonces; otherwise format the Shape-B envelope.
     const digest = rotation
@@ -352,6 +351,9 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
     }
     if (adapter === 'osascript') {
         return deliverOsascript({adapterConfig, digest, effects, meta, record, signal});
+    }
+    if (!adapter) {
+        return skipped('adapter-missing');
     }
 
     return skipped(`unknown-adapter:${adapter}`);
@@ -736,25 +738,32 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
 
     const resolvedMeta = applyHarnessMetadataDefaults(meta);
     const appName      = resolvedMeta.appName;
-    if (!['Antigravity', 'Claude', 'Codex', 'OpenCode'].includes(appName)) return skipped(`osascript-unsupported-app:${appName}`);
-    if (appName === 'Codex' && !resolvedMeta.focusSeedKey) return skipped('codex-focus-seed-missing');
+    const rotation     = isSessionRotation(record?.envelope);
 
-    let   instancePid     = null;
-    const rotation        = isSessionRotation(record?.envelope);
-    const addressType     = resolvedMeta.addressType || (resolvedMeta.userDataDir ? 'userDataDir' : null);
-    const instanceAddress = resolvedMeta.instanceAddress
-        || (addressType === 'userDataDir' ? resolvedMeta.userDataDir : null);
-
-    // A rotation opens a session in one seat's window and submits a prompt there. It needs the app's
-    // fresh-session shortcut and the seat's own instance, never the app-name default target, and it
-    // types only at a pause in keyboard and pointer, read at the typing boundary below.
+    // A rotation opens a session in one seat's window and submits a prompt there. Only Claude Desktop
+    // uses osascript for session/rotate (Antigravity rotates natively via primary-session). A2A
+    // wake/digest typing is retired for Antigravity, Claude, and Codex; only OpenCode remains here
+    // until evaluated separately.
     if (rotation) {
         if (!resolvedMeta.freshSessionShortcut) {
             return {outcome: 'failed', outcomeReason: `session-rotate-without-fresh-session-shortcut:${appName}`}
         }
-        if (addressType !== 'pid' && addressType !== 'userDataDir') {
-            return {outcome: 'failed', outcomeReason: 'session-rotate-requires-addressed-instance'}
+        if (appName !== 'Claude') {
+            return {outcome: 'failed', outcomeReason: `session-rotate-unsupported-app:${appName}`}
         }
+    } else if (['Antigravity', 'Claude', 'Codex'].includes(appName)) {
+        return skipped(`osascript-wake-retired:${appName}`);
+    } else if (appName !== 'OpenCode') {
+        return skipped(`osascript-unsupported-app:${appName}`);
+    }
+
+    let   instancePid     = null;
+    const addressType     = resolvedMeta.addressType || (resolvedMeta.userDataDir ? 'userDataDir' : null);
+    const instanceAddress = resolvedMeta.instanceAddress
+        || (addressType === 'userDataDir' ? resolvedMeta.userDataDir : null);
+
+    if (rotation && addressType !== 'pid' && addressType !== 'userDataDir') {
+        return {outcome: 'failed', outcomeReason: 'session-rotate-requires-addressed-instance'}
     }
 
     if (addressType === 'pid' || addressType === 'userDataDir') {
@@ -1080,9 +1089,6 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
             ? '      key code 49'
             : `      keystroke "${escapeAppleScript(focusSeedKey)}"`);
         args.push('-e', '      delay 0.2');
-        if (appName === 'Codex' && focusSeedKey === 'r') {
-            args.push('-e', '      keystroke "z" using command down', '-e', '      delay 0.2');
-        }
     }
     // Typed after the draft is cut and before the prompt is pasted: the composer is empty, so the command's
     // Return submits nothing of the person's.
@@ -1118,11 +1124,6 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
         ...modelCommandLines,
         '-e', '      keystroke "v" using command down',
         '-e', '      delay 0.5',
-        ...(appName === 'Antigravity'
-            ? ['-e', '      key code 49', '-e', '      delay 0.45']
-            : appName === 'Codex'
-                ? ['-e', '      key code 53', '-e', '      delay 0.45']
-                : []),
         '-e', '      key code 36',
         '-e', '      delay 1.0',
         '-e', '    end tell',
@@ -1225,7 +1226,7 @@ async function spawnOsascriptOnce(effects, args, subscriptionId) {
  */
 export async function probeSessionContext(record, dependencies = {}) {
     const meta    = record?.route?.harnessTargetMetadata || {};
-    const adapter = meta.adapter || (process.platform === 'darwin' ? 'osascript' : 'tmux');
+    const adapter = meta.adapter || null;
     const effects = {
         fetch  : globalThis.fetch,
         fs,
