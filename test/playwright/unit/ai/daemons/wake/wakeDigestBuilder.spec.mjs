@@ -5,7 +5,7 @@ import {
     WAKE_LANE_DIRECTIVE
 } from '../../../../../../ai/daemons/wake/wakeLaneDirective.mjs';
 
-// Event shapes mirror the daemon's own mapper (`ai/daemons/wake/daemon.mjs` switch on `result.type`):
+// Event shapes consumed by `buildWakeDigest` (`wakeDigestBuilder.mjs`):
 // message carries `sentAt`, task carries `lastModifiedAt`, permission and heartbeat carry no clock.
 const msg = (subject, sentAt, extra = {}) => ({
     type: 'message', messageId: `M-${subject}`, from: '@bob', subject, priority: 'normal', sentAt, logId: 1, ...extra
