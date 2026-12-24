@@ -228,6 +228,21 @@ docker compose --env-file .env \
 **Start at login.** `brew services start colima` registers the VM as a login service. The containers
 run with `restart: unless-stopped`, so after a reboot the plane comes back by itself.
 
+That needs Lima 2.3.0 or newer (`limactl --version`). macOS ends the VM's process at every shutdown,
+and an older Lima keeps its process number. When another program gets that number at the next boot,
+Colima does not start (`vz driver is running but host agent is not` in `colima.log`), and the login
+service does not try again. The repair:
+
+```sh
+# has to print nothing: the number belongs to no limactl any more
+ps -o command= -p "$(cat ~/.colima/_lima/colima/vz.pid)" | grep limactl
+
+mv ~/.colima/_lima/colima/vz.pid ~/.colima/_lima/colima/vz.pid.old
+launchctl kickstart "gui/$(id -u)/homebrew.mxcl.colima"
+```
+
+Don't use `limactl stop --force` here: it kills the program that holds the number now.
+
 **Give memory back.** Linux fills the VM's free memory with file cache, and a page it frees keeps its
 old bytes. macOS cannot tell that such a page is free, so within hours the VM costs its full size.
 Two kernel settings change that ([measurements](https://github.com/neomjs/neo-agent-brain/issues/2462)).
