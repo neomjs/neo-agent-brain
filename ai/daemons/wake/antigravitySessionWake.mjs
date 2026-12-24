@@ -1,10 +1,11 @@
-import Database    from 'better-sqlite3';
-import protobuf    from 'protobufjs/minimal.js';
-import path        from 'node:path';
-import crypto      from 'node:crypto';
-import fs          from 'node:fs';
-import {execFile}  from 'node:child_process';
-import {promisify} from 'node:util';
+import Database                                                                   from 'better-sqlite3';
+import {nativeQuotaPathMatches, readNativeQuotaTail, antigravityQuotaFromRecords} from './nativeQuotaObservation.mjs';
+import protobuf                                                                   from 'protobufjs/minimal.js';
+import path                                                                       from 'node:path';
+import crypto                                                                     from 'node:crypto';
+import fs                                                                         from 'node:fs';
+import {execFile}                                                                 from 'node:child_process';
+import {promisify}                                                                from 'node:util';
 
 /** @module ai/daemons/wake/antigravitySessionWake
  * Read-only target validation and sidecar-local Antigravity dispatch. Project membership does not
@@ -199,6 +200,23 @@ function transcriptFor(appDataDir, threadId) {
     return path.join(parent, 'transcript.jsonl');
 }
 
+
+/** @summary Read stable provider error evidence from an already admitted Antigravity root. */
+export async function readAntigravityQuotaObservation({appDataDir,databasePath,projectId,threadId,timeZone=null,now=Date.now(),previousStamp=null}){
+    const target = readAntigravityWakeTarget({databasePath,projectId,threadId});
+    if(!target)return null;
+    const file   = transcriptFor(appDataDir,threadId),
+          handle = await fs.promises.open(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+    try{
+        const previous = previousStamp?.status===target.status?previousStamp:null,
+              tail     = await readNativeQuotaTail(handle,previous);
+        if(!tail||!await nativeQuotaPathMatches(file,tail.stamp)||
+            readAntigravityWakeTarget({databasePath,projectId,threadId})?.status!==target.status)return null;
+        const stamp = {...tail.stamp,status:target.status};
+        return tail.unchanged?{stamp,unchanged:true}:{stamp,observation:antigravityQuotaFromRecords(tail.records,{now,timeZone,idle:target.status==='CASCADE_RUN_STATUS_IDLE'})}
+    }
+    finally{await handle.close()}
+}
 
 /** @summary Recognizes only the native sidecar system envelope containing the exact opaque wake. */
 export function isAntigravityWakeSystemMessage(item, text) {

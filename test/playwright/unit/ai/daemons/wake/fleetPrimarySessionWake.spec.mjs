@@ -1,10 +1,10 @@
-import {test, expect}                                                                                                                 from '@playwright/test';
-import fs                                                                                                                             from 'node:fs/promises';
-import os                                                                                                                             from 'node:os';
-import path                                                                                                                           from 'node:path';
-import {randomUUID}                                                                                                                   from 'node:crypto';
-import {RECORD_RETENTION_MS, WakeReceiverState}                                                                                       from '../../../../../../ai/daemons/wake/receiverState.mjs';
-import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, enrollNativeWake, readNativeWakeOptIn, consumeNativeWakePrompt} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
+import {test, expect}                                                                                                                                            from '@playwright/test';
+import fs                                                                                                                                                        from 'node:fs/promises';
+import os                                                                                                                                                        from 'node:os';
+import path                                                                                                                                                      from 'node:path';
+import {randomUUID}                                                                                                                                              from 'node:crypto';
+import {RECORD_RETENTION_MS, WakeReceiverState}                                                                                                                  from '../../../../../../ai/daemons/wake/receiverState.mjs';
+import {dispatchFleetPrimarySessionWake, drainFleetPrimaryWakeRecord, enrollNativeWake, readNativeWakeOptIn, consumeNativeWakePrompt, startFleetPrimaryWakePump} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
 import {
     ACTIVE_TURN_UNAVAILABLE_REASON,
     CODEX_HOOK_DIAGNOSTIC_REASONS,
@@ -15,11 +15,11 @@ import {
     STALLED_ACTIVE_TURN_REASON,
     urgentPrimaryWakeSpoolPath
 } from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
-import {readAntigravityTranscriptProgress}                            from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
-import {runAntigravitySidecar, runAntigravitySidecarWithShutdown}     from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
-import {readPrimarySessionWake}                                       from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
-import {runPrimarySessionWakeCli}                                     from '../../../../../../ai/scripts/fleet/primarySessionWake.mjs';
-import {withOutboxLock}                    from '../../../../../../ai/daemons/wake/outboxLock.mjs';
+import {readAntigravityTranscriptProgress}                        from '../../../../../../ai/daemons/wake/antigravitySessionWake.mjs';
+import {runAntigravitySidecar, runAntigravitySidecarWithShutdown} from '../../../../../../ai/daemons/wake/antigravityWakeSidecar.mjs';
+import {readPrimarySessionWake}                                   from '../../../../../../ai/daemons/wake/primarySessionWake.mjs';
+import {runPrimarySessionWakeCli}                                 from '../../../../../../ai/scripts/fleet/primarySessionWake.mjs';
+import {withOutboxLock}                                           from '../../../../../../ai/daemons/wake/outboxLock.mjs';
 
 let tempDir, state, manifestPath, stateDir;
 test.beforeEach(async () => {
@@ -40,6 +40,30 @@ test('enrolling one host agent is explicit and idempotent; another family or sta
     expect(await readNativeWakeOptIn({...input,agentId:'peer'})).toBe(null);
     await expect(readNativeWakeOptIn({...input,family:'antigravity'})).rejects.toThrow();
     await expect(enrollNativeWake({...input,agentId:'../fixture'})).rejects.toThrow()
+});
+
+test('native quota observation is independent of queued mail, single-flight per enrolled seat and independent of Codex dispatch',async()=>{
+    const families = ['codex-desktop','antigravity'],routes={},seen=[],drained=[],warnings=[],
+          hold     = Promise.withResolvers(),ready=Promise.withResolvers();
+    for(const family of families){
+        const agentId = 'fixture-'+family;
+        await enrollNativeWake({manifestPath,stateDir,agentId,family});
+        routes['sub-'+family]={agentIdentity:'@'+agentId,admits:'wake/digest',harnessTargetMetadata:{adapter:'primary-session'},
+            adapterConfig:{primarySession:{family,agentId}}};
+    }
+    await fs.writeFile(manifestPath,JSON.stringify({schemaVersion:1,routes}));
+    const pump = startFleetPrimaryWakePump({manifestPath,intervalMs:10,logger:{warn:message=>warnings.push(message)},
+        drainRecord:async({route})=>{drained.push(route.adapterConfig.primarySession.family);if(drained.length===2)ready.resolve()},
+        observeQuota:async({route})=>{seen.push(route.adapterConfig.primarySession.family);await hold.promise;
+            if(route.adapterConfig.primarySession.family==='antigravity')throw new Error('PRIVATE TRANSCRIPT CONTENT')}
+    });
+    let timer;
+    try{
+        await Promise.race([ready.promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('dispatch starved')),2000)})]);
+        expect(seen.sort()).toEqual([...families].sort());
+        expect(drained).toEqual(['codex-desktop','codex-desktop']);
+    }finally{clearTimeout(timer);const stopping=pump.stop();hold.resolve();await stopping}
+    expect(warnings).toEqual(['Native quota observation unavailable (Error).']);
 });
 
 test('Stop while enrollment waits on the lock leaves no new marker and preserves an existing one', async () => {
@@ -1257,17 +1281,17 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
     const rec1          = await makeRecord('not-sent-retry');
     let   sendCalls     = 0;
     const baseTransport = {
-        reconcileAntigravityStarts   : async () => {},
-        latestAntigravityWakeTarget  : async () => ({root: true, threadId, startSequence: 1, status: 'CASCADE_RUN_STATUS_IDLE', workspaceRoot: workspace}),
+        reconcileAntigravityStarts    : async () => {},
+        latestAntigravityWakeTarget   : async () => ({root: true, threadId, startSequence: 1, status: 'CASCADE_RUN_STATUS_IDLE', workspaceRoot: workspace}),
         verifyAntigravityWakeAdmission: async () => ({verified: true}),
-        captureAntigravityWakeCursor : () => ({path: 't', offset: 0}),
-        sendAntigravitySessionWake   : async () => { sendCalls++; return {status: 'accepted'} },
+        captureAntigravityWakeCursor  : () => ({path: 't', offset: 0}),
+        sendAntigravitySessionWake    : async () => { sendCalls++; return {status: 'accepted'} },
         readAntigravityWakeThreadState: () => ({status: 'CASCADE_RUN_STATUS_IDLE', terminated: false}),
-        readAntigravityWakeReceipt   : () => ({outcome: 'unknown'})
+        readAntigravityWakeReceipt    : () => ({outcome: 'unknown'})
     };
     const inspectResident = async () => ({pid: 901, startedAt: 'birth', generation, workspaceRoot: workspace});
     const makeSidecar     = signal => ({
-        appPid: 901, appStart: 'birth', appBundle, instanceHome,
+        appPid     : 901, appStart: 'birth', appBundle, instanceHome,
         environment: {ANTIGRAVITY_AGENTAPI_EXE: '/bin/echo'},
         signal
     });
@@ -1287,7 +1311,7 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
     // Two follow-up passes with fresh signals on the same valid route/root/generation send exactly once.
     const fresh1 = new AbortController(),
           fresh2 = new AbortController();
-    const res2   = await dispatchFleetPrimarySessionWake({...rec1, route}, {
+    const res2 = await dispatchFleetPrimarySessionWake({...rec1, route}, {
         state, stateDir, manifestPath, appDataDir: tempDir,
         sidecar             : makeSidecar(fresh1.signal),
         antigravityTransport: baseTransport,
@@ -1313,10 +1337,10 @@ test('aborted pre-transport not-sent clears the slot for retry while possible-se
         ...(await readPrimarySessionWake({statePath})),
         inflight: null
     }), {mode: 0o600});
-    const rec2        = await makeRecord('possible-send-control');
-    let   possCalls   = 0;
-    const possAbort   = new AbortController();
-    const possTx      = {
+    const rec2      = await makeRecord('possible-send-control');
+    let   possCalls = 0;
+    const possAbort = new AbortController();
+    const possTx    = {
         ...baseTransport,
         sendAntigravitySessionWake: async () => {
             possCalls++;

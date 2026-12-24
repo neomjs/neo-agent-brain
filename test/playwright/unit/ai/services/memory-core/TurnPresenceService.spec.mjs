@@ -530,6 +530,25 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
         });
     });
 
+    test('an explicit native recovery fences older quota even before its receipt, but neither creates nor refreshes a turn', async () => {
+        const at     = '2026-06-19T07:00:00.000Z',
+              report = (observedAt) => asAgent(() => TurnPresenceService.recordTurnPresence({
+                  action:'capacity',now:at,capacity:{observedAt,windows:[{kind:'seat-quota',percentUsed:100}]}
+              })),
+              recovery = {action:'capacity',capacityRecoveryAt:'2026-06-19T06:00:00.000Z',now:at};
+        expect(buildZodSchema(memoryCoreOpenApi,recordTurnPresenceOp).parse(recovery)).toMatchObject(recovery);
+        expect(await asAgent(()=>TurnPresenceService.recordTurnPresence(recovery))).toMatchObject({status:'recorded',action:'capacity'});
+        expect(TurnPresenceService.getFreshTurnPresence('@agent-turn',at)).toBeNull();
+        await report('2026-06-19T05:30:00.000Z');
+        expect(TurnPresenceService.getCapacity('@agent-turn',at)).toEqual({state:'unobserved'});
+        await report('2026-06-19T06:30:00.000Z');
+        expect(TurnPresenceService.getCapacity('@agent-turn',at).windows).toHaveLength(1);
+        await asAgent(()=>TurnPresenceService.recordTurnPresence(recovery));
+        expect(TurnPresenceService.getCapacity('@agent-turn',at).windows).toHaveLength(1);
+        expect(()=>asAgent(()=>TurnPresenceService.recordTurnPresence({...recovery,capacityRecoveryAt:'2026-06-19T08:00:00.000Z'}))).toThrow('future');
+        expect(()=>asAgent(()=>TurnPresenceService.recordTurnPresence({...recovery,action:'start'}))).toThrow('capacity-only');
+    });
+
     test('a malformed reading refuses the call before anything is written, and an account key never passes as a pool key', async () => {
         const attempt = capacity => () => asAgent(() => TurnPresenceService.recordTurnPresence({
             action: 'start',

@@ -3996,7 +3996,7 @@ paths:
         bounds for the same `turnId`, and `terminal` closes the interval. When `progress` or
         `terminal` omits `turnId`, the newest active turn for the bound identity is used — and
         when no interval is open, the call is a no-op rather than an error.
-        `capacity` requires a capacity reading and never creates, refreshes or closes an interval.
+        `capacity` requires a capacity reading or a witnessed capacityRecoveryAt and never creates, refreshes or closes an interval.
 
         This is the surface a harness hook writes through. A hook cannot open the served store
         itself: in a containerized deployment the graph lives on a Docker named volume with no
@@ -5965,6 +5965,10 @@ components:
                   resetsAt:
                     type: string
                     format: date-time
+        capacityRecoveryAt:
+          type: string
+          format: date-time
+          description: Actual host-observed successful turn timestamp; accepted only for capacity-only action without a simultaneous capacity reading.
         now:
           description: Optional clock override for tests.
           oneOf:

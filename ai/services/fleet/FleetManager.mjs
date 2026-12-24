@@ -46,7 +46,7 @@ import {proveRegisteredAntigravityProject}               from './antigravityProj
 export {REPLACE_SEAT_CREDENTIAL_SCOPES};
 
 /** @summary Verifies a seat's private `.neo-fleet-project-binding.json` receipt against its active workspace and Antigravity registry. */
-async function proveAntigravityNativeWakeProject({lifecycle, agentId, live, record}) {
+export async function proveAntigravityNativeWakeProject({lifecycle, agentId, live, record}) {
     const receiptFile = path.join(live.instanceHome, '.neo-fleet-project-binding.json'), stat = await fs.lstat(receiptFile);
     if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077)) throw new Error('native wake project receipt is not private');
     const receipt = JSON.parse(await fs.readFile(receiptFile, 'utf8')), hostHome = lifecycle.snapshotAmbientProcessEnvironment().HOME;
@@ -56,7 +56,7 @@ async function proveAntigravityNativeWakeProject({lifecycle, agentId, live, reco
 }
 
 /** @summary Re-proves the running launch, generation and workspace before a native wake effect. */
-function nativeWakeLaunch(lifecycle, agentId, status, family, generations = null) {
+export function nativeWakeLaunch(lifecycle, agentId, status, family, generations = null) {
     const live       = lifecycle.status(agentId), record = lifecycle.processes?.get(agentId),
           generation = (generations ?? lifecycle.harnessGenerationsOf?.(family))?.find(row => row.id === live?.harnessGeneration?.generationId);
     if (!live?.running || live.pid !== status?.pid || live.startedAt !== status?.startedAt ||
@@ -85,7 +85,7 @@ function recheckCodexRuntimeStart(lifecycle, agentId, status, record, runtime) {
 }
 
 /** @summary Derives the only managed home and workspace eligible for native wake preparation. */
-function nativeWakeSeat(agent, managedRoot, lifecycle) {
+export function nativeWakeSeat(agent, managedRoot, lifecycle) {
     const workspaceRoot = deriveManagedCheckout({agent, managedRoot});
     try {
         return workspaceRoot && {instanceHome:deriveAgentInstanceHome({instanceRoot:lifecycle.getInstanceRoot(),agentId:agent.id,harnessType:agent.harnessType}),workspaceRoot}
@@ -918,7 +918,7 @@ class FleetManager extends Base {
             try {
                 rotationRoute = await this.getRotationArmFn()({
                     agent, startSignal, instanceHome: status?.instanceHome, planeBase: this.planeBase,
-                    receiverBase: options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
+                    receiverBase  : options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
                     primarySession: agent?.harnessType === 'antigravity' ? primarySession : null,
                     tenantService, routeClass: 'rotation'
                 })

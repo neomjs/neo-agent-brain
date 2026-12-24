@@ -22,6 +22,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import Database                       from 'better-sqlite3';
 import {
     readAntigravityWakeTarget,
+    readAntigravityQuotaObservation,
     readAntigravityWakeThreadState,
     sendAntigravitySessionWake,
     captureAntigravityWakeCursor,
@@ -97,6 +98,35 @@ test('selects only an explicit live root in the selected project', () => {
         db.prepare('UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = ?').run(a);
         expect(readAntigravityWakeTarget({databasePath, projectId:'project', threadId:a})).toBeNull();
     } finally { db.close(); fs.rmSync(root, {recursive:true, force:true}) }
+});
+
+test('quota reader admits only the root database row and rechecks idle even without a transcript append', async()=>{
+    const root  = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'agy-quota-'))),databasePath=path.join(root,'summary.db'),
+          db    = new Database(databasePath),threadId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          child = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',dir=path.join(root,'brain',threadId,'.system_generated','logs'),
+          file  = path.join(dir,'transcript.jsonl'),now=Date.parse('2026-12-24T11:00:00Z'),
+          row   = (type,source,step_index,content)=>JSON.stringify({type,source,step_index,content,status:'DONE',
+              created_at:'2026-12-24T10:0'+step_index+':00Z'})+'\n',
+          read=previousStamp=>readAntigravityQuotaObservation({appDataDir:root,databasePath,projectId:'project',threadId,now,previousStamp});
+    try{
+        db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, project_id TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, killed INTEGER, source TEXT, status TEXT)');
+        prepareFixtureDb(db);
+        insertFixture(db,threadId,'project','',0,0,'','CASCADE_RUN_STATUS_IDLE');
+        insertFixture(db,child,'project',threadId,1,0,'','CASCADE_RUN_STATUS_IDLE');
+        fs.mkdirSync(dir,{recursive:true});
+        fs.writeFileSync(file,row('ERROR_MESSAGE','SYSTEM',1,'RESOURCE_EXHAUSTED: model quota exhausted.'));
+        const first = await read();
+        expect(first.observation).toMatchObject({kind:'limit',capacity:{windows:[{kind:'seat-quota',percentUsed:100}]}});
+        expect(await read(first.stamp)).toEqual({stamp:first.stamp,unchanged:true});
+        db.prepare('UPDATE conversation_summaries SET status=? WHERE conversation_id=?').run('CASCADE_RUN_STATUS_RUNNING',threadId);
+        fs.appendFileSync(file,row('USER_INPUT','USER_EXPLICIT',2,'private')+row('PLANNER_RESPONSE','MODEL',3,'private'));
+        const running = await read(first.stamp);expect(running.observation.kind).toBe('limit');
+        db.prepare('UPDATE conversation_summaries SET status=? WHERE conversation_id=?').run('CASCADE_RUN_STATUS_IDLE',threadId);
+        expect((await read(running.stamp)).observation).toMatchObject({kind:'recovered',afterLimit:true});
+        expect(await readAntigravityQuotaObservation({appDataDir:root,databasePath,projectId:'project',threadId:child,now})).toBeNull();
+        fs.renameSync(file,file+'.other');fs.symlinkSync(file+'.other',file);
+        await expect(read()).rejects.toThrow();
+    }finally{db.close();fs.rmSync(root,{recursive:true,force:true})}
 });
 
 test('uses the provided sidecar executor without shell and never reports a turn', async () => {
@@ -1528,7 +1558,7 @@ test('Antigravity native rotation primitives validate loopback origin, read last
         fs.mkdirSync(projectRoot, {recursive: true});
         fs.writeFileSync(path.join(instanceHome, '.neo-fleet-seat-lease.json'), JSON.stringify({
             agentId: 'neo-gemini-maryam', harnessType: 'antigravity', pid: 55, pidStartedAt: 'start',
-            cwd: projectRoot, harnessGenerationId: 'gen-hash'
+            cwd    : projectRoot, harnessGenerationId: 'gen-hash'
         }), {mode: 0o600});
         const manifestPath = path.join(root, 'routes.json');
         const sharedConfig = {agentId: 'neo-gemini-maryam', family: 'antigravity', instanceHome, appBundle, projectId: 'proj-maryam', projectRoot};
@@ -1550,8 +1580,8 @@ test('Antigravity native rotation primitives validate loopback origin, read last
         expect(verifyAntigravityWakeAdmission({databasePath, appDataDir, projectId: 'proj-maryam', threadId: newId, generation: '55:start', statePath})).toEqual({verified: true});
 
         // Direct executeAntigravitySessionRotation: tag-reconciled creation holds pending on registration failure and retries without re-creating or re-listing.
-        let storedAttempt = null, createCalls = 0, listCalls = 0, failReg = true;
-        const rotRecord = {
+        let   storedAttempt = null, createCalls = 0, listCalls = 0, failReg = true;
+        const rotRecord     = {
             recordKey     : 'c'.repeat(64),
             subscriptionId: 'WAKE_SUB:rot',
             acceptedAt    : new Date(nowMs).toISOString(),

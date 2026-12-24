@@ -29,7 +29,12 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null}) {
             neuralLinkConfig      : {port: 1},
             FleetManager          : {wakeStateOptions:{wakeReceiverManifestPath:manifestPath},
                 verifyCodexWakeRoute:(route, resident) => route === 'route' && resident === 'resident'},
-            startFleetPrimaryWakePump  : ({manifestPath, verifyCodexRoute}) => {
+            createFleetNativeQuotaObserver: ({fleet}) => {
+                expect(fleet).toBe(seams.FleetManager);
+                return () => true
+            },
+            startFleetPrimaryWakePump  : ({manifestPath, verifyCodexRoute, observeQuota}) => {
+                expect(observeQuota()).toBe(true);
                 expect(verifyCodexRoute('route','resident')).toBe(true);
                 expect(verifyCodexRoute('route','another')).toBe(false);
                 events.push(['native-pump',manifestPath]);

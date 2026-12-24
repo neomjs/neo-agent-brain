@@ -4,15 +4,16 @@
  * Rollout identity is evidence of a root, never of current ownership. The caller owns the
  * selection and its generation fence. A successful queue command is not a delivery receipt.
  */
-import Database                        from 'better-sqlite3';
-import fs                              from 'node:fs/promises';
-import {constants as fsConstants}      from 'node:fs';
-import path                            from 'node:path';
-import {execFile, execFileSync, spawn} from 'node:child_process';
-import {createHash}                    from 'node:crypto';
-import {isDeepStrictEqual, promisify}  from 'node:util';
-import {codexThreadStartMs}            from './primaryWakeSelection.mjs';
-import {CODEX_HOOK_ADMISSION_REASONS}  from './primaryWakeSpool.mjs';
+import Database                                                             from 'better-sqlite3';
+import {nativeQuotaPathMatches, readNativeQuotaTail, codexQuotaFromRecords} from './nativeQuotaObservation.mjs';
+import fs                                                                   from 'node:fs/promises';
+import {constants as fsConstants}                                           from 'node:fs';
+import path                                                                 from 'node:path';
+import {execFile, execFileSync, spawn}                                      from 'node:child_process';
+import {createHash}                                                         from 'node:crypto';
+import {isDeepStrictEqual, promisify}                                       from 'node:util';
+import {codexThreadStartMs}                                                 from './primaryWakeSelection.mjs';
+import {CODEX_HOOK_ADMISSION_REASONS}                                       from './primaryWakeSpool.mjs';
 import {
     buildCodexWakeHookCommand,
     buildCodexWakePullCommand,
@@ -481,6 +482,20 @@ export async function readCodexWakeActivity({home, threadId, receiptOffset}) {
         }
         return {state: 'unknown'}
     } finally { await handle.close() }
+}
+
+/**
+ * @summary Reads an already selected Codex root's bounded provider error / successful turn evidence.
+ * Caller proves the current managed root, seat and generation before publishing.
+ */
+export async function readCodexQuotaObservation({home,threadId,timeZone=null,now=Date.now(),previousStamp=null}){
+    const target = await readCodexWakeTarget({home,threadId}),{handle}=await openRollout(home,target.rolloutPath,threadId);
+    try{
+        const tail = await readNativeQuotaTail(handle,previousStamp);
+        if(!tail||!await nativeQuotaPathMatches(target.rolloutPath,tail.stamp))return null;
+        return tail.unchanged?tail:{stamp:tail.stamp,observation:codexQuotaFromRecords(tail.records,{now,timeZone})}
+    }
+    finally{await handle.close()}
 }
 
 /**

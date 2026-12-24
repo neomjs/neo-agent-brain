@@ -10,6 +10,7 @@ import {
     listCodexWakeTargets,
     materializeCodexWakeAdmission,
     readCodexWakeActivity,
+    readCodexQuotaObservation,
     readCodexWakeReceipt,
     readCodexWakeTarget,
     sendCodexSessionWake,
@@ -213,6 +214,22 @@ test.describe('Codex session wake', () => {
         await fs.writeFile(file, line(meta()));
         await fs.writeFile(file, line(meta({forked_from_id: id})));
         await expect(readCodexWakeTarget({home, threadId: id})).rejects.toThrow('fork')
+    });
+
+    test('quota reader uses the admitted canonical root and refuses a fork or a symlink', async () => {
+        const observedAt = '2026-12-24T10:00:00.000Z',now=Date.parse(observedAt)+1000,
+              error      = {type:'event_msg',timestamp:observedAt,payload:{type:'error',turn_id:turn,root_turn_id:turn,
+                  codex_error_info:'usage_limit_exceeded',message:"You've hit your usage limit. Try again later."}},
+              read=previousStamp=>readCodexQuotaObservation({home,threadId:id,now,previousStamp});
+        await fs.appendFile(file,line(error));
+        const first = await read();
+        expect(first.observation).toMatchObject({kind:'limit',observedAt,capacity:{windows:[{kind:'seat-quota',percentUsed:100}]}});
+        expect(await read(first.stamp)).toEqual({stamp:first.stamp,unchanged:true});
+        await fs.writeFile(file,line(meta({forked_from_id:id}))+line(error));
+        await expect(read()).rejects.toThrow('fork');
+        const other = file+'.other';
+        await fs.rename(file,other);await fs.symlink(other,file);
+        await expect(read()).rejects.toThrow();
     });
 
     test('queues with isolated environment and reports enqueue, never delivery', async () => {
@@ -541,9 +558,9 @@ test.describe('Codex session wake', () => {
     });
 
     test('a large compaction after the queued receipt preserves proof and later ambiguity', async () => {
-        const text = `[NEO_WAKE_V1:${queueId}] [WAKE]`, proof = line(start()) + line(message(text)) + line(context(turn));
+        const text            = `[NEO_WAKE_V1:${queueId}] [WAKE]`, proof = line(start()) + line(message(text)) + line(context(turn));
         const {receiptOffset} = await readCodexWakeTarget({home, threadId: id});
-        const read = () => readCodexWakeReceipt({home, threadId: id, text, receiptToken: id, receiptOffset});
+        const read            = () => readCodexWakeReceipt({home, threadId: id, text, receiptToken: id, receiptOffset});
         await fs.appendFile(file, proof + line({type: 'compacted', payload: 'x'.repeat(23_390_011)}));
         expect(await read()).toEqual({state: 'turn-started', threadId: id, turnId: turn});
         await fs.appendFile(file, proof);
