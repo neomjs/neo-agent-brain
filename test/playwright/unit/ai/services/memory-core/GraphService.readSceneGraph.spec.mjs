@@ -137,10 +137,10 @@ test.describe('GraphService.readSceneGraph — the whole graph one viewer may se
         expect(answer.truncated).toEqual({nodes: true, edges: true})
     });
 
-    test('an edge budget cuts the edge list in its order and leaves the nodes whole', async () => {
+    test('an edge budget keeps the best-connected structural edges first and leaves the nodes whole', async () => {
         const answer = await GraphService.readSceneGraph({maxEdges: 1});
 
-        expect(rowsOf(answer).edges).toEqual(['shared-a -REL-> own-x']);
+        expect(rowsOf(answer).edges).toEqual(['shared-a -REL-> shared-b']);
         expect(answer.counts, 'unlinked counts the answer: the nodes no answered edge names').toEqual({nodes: 5, edges: 1, unlinked: 3});
         expect(answer.truncated).toEqual({nodes: false, edges: true})
     });
@@ -665,6 +665,82 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
         } finally {
             GraphService.db = originalDb;
             db.destroy();
+            if (storage.db?.open) storage.db.close();
+            for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix);
+        }
+    });
+
+    test('edge budget preserves lowercase structural edges ahead of MESSAGE routing fan-out and stays byte-deterministic (#2557)', async () => {
+        const
+            GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
+            originalDb   = GraphService.db,
+            dbPath       = path.join(os.tmpdir(), `graph-scene-edge-priority-${globalThis.crypto.randomUUID()}.sqlite`),
+            storage      = Neo.create(SQLite, {dbPath});
+
+        try {
+            await storage.ready();
+            storage.RequestContextService = {getUserId: () => null};
+
+            const
+                msgNodes = Array.from({length: 6}, (_, index) => node(`MESSAGE:000${index}`, {kind: 'MESSAGE'})),
+                msgEdges = msgNodes.flatMap((msg, index) => [
+                    edge(`m-del-${index}`,  msg.id, 'AGENT:*',            'DELIVERED_TO'),
+                    edge(`m-to-${index}`,   msg.id, 'AGENT:*',            'SENT_TO'),
+                    edge(`m-by-${index}`,   msg.id, '@neo-gemini-maryam', 'SENT_BY')
+                ]);
+
+            storage.addNodes([
+                node('AGENT:*',                              {kind: 'BroadcastSentinel'}),
+                node('@neo-gemini-maryam',                   {kind: 'AgentIdentity'}),
+                node('neo-mjs',                              {kind: 'CONCEPT'}),
+                node('agent-os',                             {kind: 'CONCEPT'}),
+                node('dream-pipeline',                       {kind: 'CONCEPT'}),
+                node('file:learn/agentos/DreamPipeline.md',  {kind: 'FILE'}),
+                node('issue-2557',                           {kind: 'ISSUE'}),
+                ...msgNodes
+            ]);
+
+            storage.addEdges([
+                ...msgEdges,
+                edge('m-tag-0', 'MESSAGE:0000',   'dream-pipeline',                     'TAGGED_CONCEPT'),
+                edge('s-1',     'neo-mjs',        'agent-os',                           'PARENT_CONCEPT'),
+                edge('s-2',     'agent-os',       'dream-pipeline',                     'PARENT_CONCEPT'),
+                edge('s-3',     'dream-pipeline', 'file:learn/agentos/DreamPipeline.md', 'EXPLAINED_BY'),
+                edge('s-4',     'issue-2557',     'dream-pipeline',                     'RELATES_TO')
+            ]);
+
+            GraphService.db = {storage};
+
+            const
+                first  = await GraphService.readSceneGraph({maxEdges: 6}),
+                second = await GraphService.readSceneGraph({maxEdges: 6}),
+                rows   = rowsOf(first);
+
+            expect(JSON.stringify(second), 'repeated truncated reads must be byte-identical').toBe(JSON.stringify(first));
+            expect(first.truncated).toEqual({nodes: false, edges: true});
+            expect(first.counts.edges).toBe(6);
+
+            // All 4 lowercase structural edges (tier 0) + the non-routing MESSAGE->CONCEPT cross-link (tier 1) survive ahead of routing fan-out
+            expect(rows.edges).toEqual([
+                'MESSAGE:0000 -DELIVERED_TO-> AGENT:*',
+                'MESSAGE:0000 -TAGGED_CONCEPT-> dream-pipeline',
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md',
+                'issue-2557 -RELATES_TO-> dream-pipeline',
+                'neo-mjs -PARENT_CONCEPT-> agent-os'
+            ]);
+
+            // Unlinked count matches the exact nodes omitted by the kept edges (5 unlinked MESSAGE nodes + @neo-gemini-maryam = 6)
+            expect(first.counts.unlinked).toBe(6);
+
+            // When tier-0 structural edges alone exceed maxEdges, highest-degree hubs beat lower-degree uppercase leaves
+            const tight = await GraphService.readSceneGraph({maxEdges: 2});
+            expect(rowsOf(tight).edges).toEqual([
+                'agent-os -PARENT_CONCEPT-> dream-pipeline',
+                'dream-pipeline -EXPLAINED_BY-> file:learn/agentos/DreamPipeline.md'
+            ]);
+        } finally {
+            GraphService.db = originalDb;
             if (storage.db?.open) storage.db.close();
             for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix);
         }
