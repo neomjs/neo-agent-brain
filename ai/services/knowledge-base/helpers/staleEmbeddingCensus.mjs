@@ -3,11 +3,9 @@
  *
  * **Why a scan and not a query.** The discriminator is the ABSENCE of a metadata field, and ChromaDB
  * has no `$exists` operator — a row missing a key is invisible to every `where` clause that mentions
- * that key, and `$ne` does not rescue it for the same reason. This repository has learned that four
- * times already and written it down each time:
+ * that key, and `$ne` does not rescue it for the same reason. This repository has learned that
+ * repeatedly and written it down each time:
  *
- * - `ai/scripts/migrations/backfillChromaSharedUserId.mjs` — untagged rows *"are invisible to ANY
- *   where-clause that mentions `userId` (no `$exists` operator)"*;
  * - `ai/services/memory-core/MemoryService.mjs` — *"ChromaDB does not support `$exists: false`,
  *   handled post-query"*, twice;
  * - `ai/services/memory-core/HealthService.mjs` — *"Chroma where-filters cannot reliably falsify

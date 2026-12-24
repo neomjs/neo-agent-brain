@@ -6,7 +6,7 @@
  * `--reverse --offline` restores exactly what an apply re-keyed.
  *
  * Rows written before writes carried an identity hold `userId: 'shared'` and no `agentIdentity`
- * (`backfillChromaSharedUserId.mjs` gave them the shared tag). The team still reads them, but nothing ties
+ * (the retired shared-userId backfill gave them the shared tag). The team still reads them, but nothing ties
  * them to their author, so identity-scoped recall and summaries miss them.
  *
  * The operator names the identity, its aliases, its harness markers, any unambiguous `metadata.agent` labels and any

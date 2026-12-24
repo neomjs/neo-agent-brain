@@ -930,7 +930,6 @@ export async function buildBackupStateBlock(backupPath, fs, path) {
  * @param {Object} [options]
  * @param {Boolean} [options.summaryCollection=false] Whether to apply summary-specific checks.
  * @returns {Object}
- * @see ai/scripts/migrations/backfillChromaSharedUserId.mjs
  */
 export function buildChromaMigrationStats(metadatas, {summaryCollection = false} = {}) {
     const stats = {
@@ -1887,16 +1886,14 @@ class HealthService extends Base {
      *
      * Legacy records can lack the `userId` metadata key entirely, and restored session summaries
      * can also be tagged to one summarizing peer while `participatingAgents` names a different
-     * core-swarm peer. Both shapes are invisible to the intended tenant-aware reads until the
-     * backfill runner (`ai/scripts/migrations/backfillChromaSharedUserId.mjs`) tags them with
-     * `userId: 'shared'`. Chroma where-filters cannot reliably falsify absent metadata-key cases
-     * across versions, so this method scans metadata directly instead of inferring from `$ne`.
+     * core-swarm peer. Both shapes are invisible to the intended tenant-aware reads until tagged
+     * with `userId: 'shared'`. Chroma where-filters cannot reliably falsify absent metadata-key
+     * cases across versions, so this method scans metadata directly instead of inferring from `$ne`.
      *
      * Returns `{available: false, ...zeros}` when the ChromaDB client is unreachable
      * (substrate-readiness signal, not a migration error).
      *
      * @returns {Promise<Object>} Actionable debt plus untagged and summary-visibility details.
-     * @see ai/scripts/migrations/backfillChromaSharedUserId.mjs — the runner that tags untagged records
      * @private
      */
     async #checkChromaMigrationState() {

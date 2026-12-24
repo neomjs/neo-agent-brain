@@ -16,9 +16,8 @@
  *
  * Absence is not expressible as a filter. ChromaDB has no `$exists` operator, so a row missing a key
  * is invisible to every `where` clause that mentions it, and `$ne` fails for the same reason. This is
- * recorded independently in `ai/scripts/migrations/backfillChromaSharedUserId.mjs`, twice in
- * `ai/services/memory-core/MemoryService.mjs`, and in `HealthService`'s own scan
- * (*"Chroma where-filters cannot reliably falsify absent metadata-key cases across versions"*). A
+ * recorded independently twice in `ai/services/memory-core/MemoryService.mjs` and in `HealthService`'s
+ * own scan (*"Chroma where-filters cannot reliably falsify absent metadata-key cases across versions"*). A
  * filtered version of this census would report zero affected rows against a corpus full of them and
  * read as a clean bill of health — so the scan shape is a constraint, not an implementation detail.
  *

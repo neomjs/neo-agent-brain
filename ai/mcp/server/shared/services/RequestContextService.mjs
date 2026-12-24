@@ -10,11 +10,10 @@ import {TRUST_TIERS}                  from '../../../../graph/trustTiers.mjs';
  *
  * Reads in tenant-aware mode use `where: {$or: [{userId: <current>}, {userId: SHARED_USER_ID}]}`,
  * granting every authenticated tenant access to their own data PLUS the shared baseline.
- * The migration runner (`ai/scripts/migrations/backfillChromaSharedUserId.mjs`) tags unscoped
- * ChromaDB records lacking a `userId` key with this sentinel so the additive
- * read filter can return them. New raw-memory writes tag with the resolved per-tenant userId;
- * session summaries involving named core swarm maintainers intentionally use `SHARED_USER_ID`
- * so the compressed navigation artifact remains visible to every named peer.
+ * Legacy ChromaDB records lacking a `userId` key were backfilled with this sentinel so the
+ * additive read filter can return them. New raw-memory writes tag with the resolved per-tenant
+ * userId; session summaries involving named core swarm maintainers intentionally use
+ * `SHARED_USER_ID` so the compressed navigation artifact remains visible to every named peer.
  *
  * @member {String}
  */
